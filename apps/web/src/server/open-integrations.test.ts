@@ -37,6 +37,7 @@ import {
   type AutomationDraft,
 } from "@owneverything/contracts";
 import {
+  coreSchema,
   safeOutboundFetch,
   setWorkspaceAppEnabled,
   validateOutboundTarget,
@@ -1027,7 +1028,8 @@ if (!process.env["DATABASE_URL"]) {
       assert.ok(personalToken.secret?.startsWith("oe_user_"));
       const personalSecret = personalToken.secret;
 
-      await withAllowedPrivateHosts(mocks.allHostPorts, async () => {
+      try {
+        await withAllowedPrivateHosts(mocks.allHostPorts, async () => {
         const documensoSendsBefore = mocks.documenso.sendRequests.length;
         const posthogQueriesBefore = mocks.posthog.queryRequests.length;
 
@@ -1438,6 +1440,11 @@ if (!process.env["DATABASE_URL"]) {
           );
         assert.equal(tasksAfterIgnored.length, 1);
       });
+      } finally {
+        await t.platform.db
+          .delete(coreSchema.configurationRevisions)
+          .where(eq(coreSchema.configurationRevisions.organizationId, org));
+      }
     },
   );
 }
