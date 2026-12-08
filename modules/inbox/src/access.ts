@@ -1,0 +1,224 @@
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import {
+  ActionError,
+  isManagedAgent,
+  requireManagedAgent,
+  requireWorkspaceMember,
+  workspaceRole,
+  type ActionContext,
+  type EventBus,
+} from "@owneverything/core";
+import { MailboxRecord } from "@owneverything/contracts";
+import { mailboxes, threads, replies } from "./schema.ts";
+export const now = () => new Date().toISOString();
+export const unavailable = () =>
+  new ActionError("NOT_FOUND", "Mailbox or conversation is unavailable");
+export const conflict = () =>
+  new ActionError(
+    "CONFLICT",
+    "This record changed; reload and review before continuing",
+  );
+export async function human(c: ActionContext, write = false) {
+  const role = await requireWorkspaceMember(c);
+  if (write && role === "viewer")
+    throw new ActionError("FORBIDDEN", "An owner or editor is required");
+  return role;
+}
+export async function mailbox(id: string, c: ActionContext, lock = false) {
+  const q = c.tx
+    .select()
+    .from(mailboxes)
+    .where(
+      and(eq(mailboxes.organizationId, c.organizationId), eq(mailboxes.id, id)),
+    );
+  const [m] = await (lock ? q.for("update") : q);
+  if (!m) throw unavailable();
+  return m;
+}
+export async function access(
+  id: string,
+  c: ActionContext,
+  write = false,
+  lock = false,
+  owner = false,
+) {
+  await human(c, write);
+  const m = await mailbox(id, c, lock);
+  if (m.ownerId !== c.actor.id && (owner || !m.memberIds.includes(c.actor.id)))
+    throw unavailable();
+  return m;
+}
+export async function thread(
+  id: string,
+  c: ActionContext,
+  write = false,
+  lock = false,
+) {
+  const get = async () => {
+    const [t] = await c.tx
+      .select()
+      .from(threads)
+      .where(
+        and(eq(threads.organizationId, c.organizationId), eq(threads.id, id)),
+      );
+    if (!t) throw unavailable();
+    return t;
+  };
+  let t = await get();
+  const m = await access(t.mailboxId, c, write, lock);
+  if (lock) t = await get();
+  return { t, m };
+}
+export async function reply(id: string, c: ActionContext, lock = false) {
+  const get = async () => {
+    const [r] = await c.tx
+      .select()
+      .from(replies)
+      .where(
+        and(eq(replies.organizationId, c.organizationId), eq(replies.id, id)),
+      );
+    if (!r) throw unavailable();
+    return r;
+  };
+  let r = await get();
+  const pair = await thread(r.threadId, c, true, lock);
+  if (lock) r = await get();
+  return { ...pair, r };
+}
+export async function actorMailboxUserId(c: ActionContext, write = false) {
+  if (c.actor.kind === "agent") {
+    if (!(await isManagedAgent(c))) {
+      throw new ActionError("FORBIDDEN", "Workspace membership is required");
+    }
+    const identity = await requireManagedAgent(c);
+    if (write && identity.role === "viewer") {
+      throw new ActionError("FORBIDDEN", "An owner or editor is required");
+    }
+    if (c.approvedBy) {
+      const approverRole = await workspaceRole(
+        c.tx,
+        c.organizationId,
+        c.approvedBy,
+      );
+      if (!approverRole || (write && approverRole === "viewer")) {
+        throw new ActionError("FORBIDDEN", "An owner or editor is required");
+      }
+      return c.approvedBy;
+    }
+    return identity.ownerUserId;
+  }
+  await human(c, write);
+  return c.actor.id;
+}
+export async function accessForActor(
+  id: string,
+  c: ActionContext,
+  write = false,
+  lock = false,
+) {
+  const userId = await actorMailboxUserId(c, write);
+  const m = await mailbox(id, c, lock);
+  if (m.ownerId !== userId && !m.memberIds.includes(userId)) {
+    throw unavailable();
+  }
+  if (c.actor.kind === "agent" && c.approvedBy) {
+    const identity = await requireManagedAgent(c);
+    if (
+      m.ownerId !== identity.ownerUserId &&
+      !m.memberIds.includes(identity.ownerUserId)
+    ) {
+      throw unavailable();
+    }
+  }
+  return m;
+}
+export async function threadForActor(
+  id: string,
+  c: ActionContext,
+  write = false,
+  lock = false,
+) {
+  const get = async () => {
+    const [t] = await c.tx
+      .select()
+      .from(threads)
+      .where(
+        and(eq(threads.organizationId, c.organizationId), eq(threads.id, id)),
+      );
+    if (!t) throw unavailable();
+    return t;
+  };
+  let t = await get();
+  const m = await accessForActor(t.mailboxId, c, write, lock);
+  if (lock) t = await get();
+  return { t, m };
+}
+export async function replyForActor(
+  id: string,
+  c: ActionContext,
+  lock = false,
+) {
+  const get = async () => {
+    const [r] = await c.tx
+      .select()
+      .from(replies)
+      .where(
+        and(eq(replies.organizationId, c.organizationId), eq(replies.id, id)),
+      );
+    if (!r) throw unavailable();
+    return r;
+  };
+  let r = await get();
+  const pair = await threadForActor(r.threadId, c, true, lock);
+  if (lock) r = await get();
+  return { ...pair, r };
+}
+export async function active(
+  m: typeof mailboxes.$inferSelect,
+  c: ActionContext,
+) {
+  const role = await workspaceRole(c.tx, c.organizationId, m.ownerId);
+  return (
+    m.enabled &&
+    !!m.credential &&
+    !!m.email &&
+    (role === "owner" || role === "editor")
+  );
+}
+export const mailboxRecord = (
+  m: typeof mailboxes.$inferSelect,
+  userId: string,
+) =>
+  MailboxRecord.parse({
+    ...m,
+    connected: !!m.credential,
+    canManage: m.ownerId === userId,
+  });
+export async function changed(
+  bus: EventBus,
+  c: ActionContext,
+  id: string,
+  kind: string,
+  version: number,
+) {
+  await bus.publish(
+    {
+      id: randomUUID(),
+      type: "inbox.changed",
+      aggregateId: id,
+      organizationId: c.organizationId,
+      occurredAt: now(),
+      actor: c.actor,
+      payload: { id, kind, version },
+    },
+    { tx: c.tx },
+  );
+  return { id, version };
+}
+export async function worker(_: unknown, c: ActionContext) {
+  if (c.actor.kind !== "service" || c.actor.id !== "inbox.worker")
+    throw new ActionError("FORBIDDEN", "Inbox worker required");
+}
+
+export type InboxRolePermissions = Readonly<Record<"owner" | "editor" | "viewer", readonly string[]>>;

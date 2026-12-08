@@ -1,0 +1,74 @@
+import { getWorkspace } from "./workspace.ts";
+import { handleDocumentFileGet } from "./document-files.ts";
+import { handleAction } from "./http.ts";
+import { handleExternalApps } from "./external-apps.ts";
+import { handleInvitation } from "./invitations.ts";
+import { healthResponse } from "./health.ts";
+import { liveEventHandlers } from "./live-events.ts";
+import { handleSetup } from "./setup.ts";
+
+type Handler = (context: { request: Request }) => Promise<Response>;
+
+/**
+ * Server route handlers. Mount each in a route file as
+ * `createFileRoute('/api/...')({ server: { handlers } })` so the route stays
+ * server-only and is pruned from the browser route tree.
+ */
+export const actionHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleAction(request, getWorkspace()),
+};
+
+export const documentFileHandlers: { GET: Handler; POST: Handler } = {
+  GET: ({ request }) =>
+    handleDocumentFileGet(
+      request,
+      getWorkspace(),
+      new URL(request.url).searchParams.get("id") ?? "",
+    ),
+  POST: ({ request }) => handleAction(request, getWorkspace(), true),
+};
+
+export const documentFileGetHandler: (context: {
+  request: Request;
+  params: { id: string };
+}) => Promise<Response> = ({ request, params }) =>
+  handleDocumentFileGet(request, getWorkspace(), params.id);
+
+export const documentFileItemHandlers: {
+  GET: (context: { request: Request; params: { id: string } }) => Promise<Response>;
+} = {
+  GET: documentFileGetHandler,
+};
+
+export const invitationHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleInvitation(request, getWorkspace()),
+};
+
+export const setupHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleSetup(request, getWorkspace()),
+};
+
+export const externalAppHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleExternalApps(request, getWorkspace()),
+};
+
+/** Unauthenticated readiness probe used by containers and Compose. */
+export const healthHandlers: { GET: () => Promise<Response> } = {
+  GET: () => healthResponse(getWorkspace),
+};
+
+const authHandler: Handler = async ({ request }) => {
+  const workspace = getWorkspace();
+  const response = workspace
+    ? await workspace.auth.handler(request)
+    : new Response("Authentication is disabled in demo mode", { status: 404 });
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+};
+
+export const authHandlers: { GET: Handler; POST: Handler } = {
+  GET: authHandler,
+  POST: authHandler,
+};
+
+export { liveEventHandlers };

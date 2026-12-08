@@ -1,0 +1,119 @@
+# Notifications
+
+The workspace has one in-app inbox for everything that needs a person:
+mentions and direct messages, pending agent approvals (in `/approvals`), critical
+alerts, and anything an installed plugin chooses to send. Core owns the store
+and the actions; modules and customer plugins produce notifications without
+depending on each other. See [ADR 0054](adr/0054-unified-notifications.md).
+
+## Use the inbox
+
+1. Sign in to a configured workspace. The **Notifications** icon on the left
+   rail shows how many unread notifications you have from sources you have not
+   muted. The count refreshes every 30 seconds while the page is visible, when
+   the window regains focus and after you mark something done.
+2. On Home, choose the **Inbox** view, or open **Notifications** from the rail.
+   Filter by **Show** (unread or all), **Application** and **Kind**.
+3. Choose a title, or press Enter on it, to open the record in the side panel.
+   Opening does not mark it done. Press `j` and `k` to move between items and
+   `e` to mark the current item done.
+4. Choose **Done** on an item, select several and choose **Mark selected done**,
+   or choose **Mark all done**. Mark all done stops at the newest item on the
+   screen, so anything that arrives meanwhile stays unread. Marking done never
+   changes the record itself.
+5. Open **Quiet settings** to mute whole applications. Muted applications are
+   hidden from the inbox and the badge; their notifications are still stored, and
+   unmuting shows them again.
+
+Notifications are in-app only. Nothing makes a sound, sends email or push, or
+asks for desktop notification permission.
+
+A notification is a pointer, not a copy. It stores a short title, an optional
+one-line summary and a record reference. Opening it goes through the target
+module's own permission check, so if you can no longer read the record you see
+the module's unavailable state and only the stored title remains.
+
+## What produces notifications
+
+| Source | Kind | When | Recipients |
+| --- | --- | --- | --- |
+| Messaging | `mention` | A message mentions you | Mentioned participants, never the sender |
+| Messaging | `direct` | Someone sends you a direct message | The other participant |
+| Support | `assigned` | A ticket is created for you or reassigned to you by someone else | The new assignee |
+| Support | `sla-breach` | The SLA sweep records a first-response or resolution breach | The assignee, once per ticket and target |
+| Ops | `critical-alert` | A critical alert opens or fires again | Current workspace owners |
+| Documents | `comment-mention` | A comment mentions you | Mentioned members who can read the document, never the author |
+| Calendar | `reminder` | An occurrence's reminder falls due (checked once a minute) | The organizer and member attendees who have not declined |
+
+Mark all read in a Messaging conversation and deleting a message or document
+comment also clear the matching inbox items. Calendar reminders come from a
+once-a-minute scheduled job; see [Calendar](calendar.md#reminders-in-the-inbox).
+
+## Produce notifications from a plugin
+
+Call the core helper from server code, inside the transaction of the mutation
+that caused it:
+
+```ts
+import { createNotifications, type ServerPlugin } from "@owneverything/core";
+
+// Inside an action handler, with `actions` from install() and the handler's ctx:
+await createNotifications(actions, ctx, {
+  source: "my-plugin",            // your installed plugin's name
+  kind: "approval-requested",     // your own category
+  recipientIds: [approverId],     // current members who can read the record
+  title: "An approval is waiting for you",
+  summary: "Quarterly vendor review",  // optional, one line
+  record: { module: "my-plugin", type: "approval", id: approval.id },
+  dedupKey: `approval:${approval.id}`,
+});
+```
+
+- Choose recipients who can read the record. A notification never grants
+  access, and core cannot check another module's permissions.
+- Keep titles generic enough to stay appropriate if the recipient later loses
+  access. Never put message bodies, secrets or customer content in a title.
+- The dedup key is unique per recipient and source. Reuse the same key for the
+  same event, so retries and repeated deliveries create one row. Include a
+  version or occurrence when a later event deserves a new notification.
+- Call `resolveNotifications(actions, ctx, { source, records })` (or
+  `dedupKeys` instead of `records`) when the underlying item is handled
+  elsewhere.
+- In event subscribers, run a mutation through `execute` with a service
+  principal as usual and call the helper inside it.
+
+`notification:create` is service-only: no browser role holds it, and the
+helper adds it only for the one in-process call. To change notification policy
+for a customer (drop a kind, add recipients), override
+`workspace.notification.create` with an explicit plugin rather than editing a
+producer.
+
+## Actions
+
+| Action | Permission | Purpose |
+| --- | --- | --- |
+| `workspace.notification.create` | `notification:create` | Trusted producers notify members, deduplicated per recipient. |
+| `workspace.notification.resolve` | `notification:create` | Producers mark their notifications about records done. |
+| `workspace.notification.list` | `notification:read` | Your own notifications, unread or all, by source and kind, keyset paged. |
+| `workspace.notification.count` | `notification:read` | Your unread count for the badge, capped. |
+| `workspace.notification.acknowledge` | `notification:read` | Mark one of yours done; optional `expectedVersion`. |
+| `workspace.notification.acknowledgeAll` | `notification:read` | Mark yours done through the newest one you saw. |
+| `workspace.notification.preference.get/set` | `notification:read` | Your muted sources, with an expected version. |
+
+Every change publishes `workspace.notification.changed` with notification IDs
+only. Grant `notification:read` to every workspace role in your host's role map.
+
+## Browser contribution
+
+`@owneverything/host/notifications` exports the Inbox web module; add it to
+`defineWebHost({ modules })`. Its rail count uses the optional
+`WebModule.badge` contribution, which any module can provide: a label, a
+declared permission and a `count(actions)` function. Dispatch
+`BADGE_REFRESH_EVENT` from `@owneverything/core/web` on `window` after a change
+that affects a count.
+
+## Not yet implemented
+
+Email and push delivery (a future `notifications.channel` port), per-kind
+muting, digests, snoozing, retention of acknowledged rows, real-time delivery
+and notifications for agents.

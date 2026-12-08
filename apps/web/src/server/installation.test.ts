@@ -1,0 +1,113 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { captureInstallation, checkUpgrade } from "@owneverything/host/cli";
+import {
+  createTestPlatform,
+  skipWithoutDatabase,
+} from "@owneverything/testing";
+import { buildReferenceSurface } from "../api-surface/reference.ts";
+import { installationOptions } from "./installation.ts";
+import { serverHost } from "./workspace.ts";
+
+test(
+  "reference installation capture includes every enabled page and the complete published event contracts",
+  skipWithoutDatabase(),
+  async () => {
+    const fixture = await createTestPlatform({ plugins: serverHost.plugins });
+    try {
+      const manifest = await captureInstallation(
+        serverHost,
+        installationOptions,
+        process.env["DATABASE_URL"]!,
+      );
+      assert.deepEqual(manifest.enabledModules, [
+        "crm",
+        "projects",
+        "support",
+        "documents",
+        "messaging",
+        "agents",
+        "memory",
+        "inbox",
+        "ops",
+        "github",
+        "calendar",
+        "reports",
+        "automations",
+        "remote-plugins",
+        "team",
+      ]);
+      assert.deepEqual(
+        manifest.api.events,
+        (await buildReferenceSurface()).events,
+      );
+      assert.deepEqual(Object.keys(manifest.api.events), [
+        "agents.agent.paused",
+        "agents.agent.resumed",
+        "agents.management.changed",
+        "agents.run.changed",
+        "automations.configuration.published",
+        "calendar.attendance.changed",
+        "calendar.calendar.changed",
+        "calendar.event.changed",
+        "calendar.feed.changed",
+        "crm.deal.won",
+        "crm.listEntry.changed",
+        "documents.comment.changed",
+        "github.item.changed",
+        "github.pull_request.merged",
+        "github.repository.changed",
+        "inbox.changed",
+        "memory.changed",
+        "memory.entry.archived",
+        "memory.entry.created",
+        "memory.entry.updated",
+        "memory.reply.changed",
+        "ops.alert.changed",
+        "ops.source.changed",
+        "projects.comment.changed",
+        "projects.cycle.changed",
+        "projects.milestone.changed",
+        "projects.project.created",
+        "remote-plugins.app.changed",
+        "remote-plugins.plugin.changed",
+        "remote-plugins.run.changed",
+        "support.cannedReply.changed",
+        "support.relation.changed",
+        "support.sla.breached",
+        "support.ticket.merged",
+        "support.ticket.unmerged",
+      ]);
+      // The prior reference CLI installed Agents but omitted its enabled page
+      // and event schemas. Correcting that metadata must not require a data
+      // migration or reject an otherwise matching saved installation.
+      const legacy = await captureInstallation(
+        serverHost,
+        {
+          ...installationOptions,
+          enabledModules: installationOptions.enabledModules.filter(
+            (name) => name !== "agents",
+          ),
+          events: installationOptions.events!.filter(
+            (event) => !event.type.startsWith("agents."),
+          ),
+        },
+        process.env["DATABASE_URL"]!,
+      );
+      const upgrade = await checkUpgrade(
+        legacy,
+        serverHost,
+        installationOptions,
+        process.env["DATABASE_URL"]!,
+      );
+      assert.equal(upgrade.compatible, true, upgrade.errors.join("\n"));
+      assert(
+        Object.values(upgrade.pendingMigrations).every(
+          (entries) => entries.length === 0,
+        ),
+      );
+    } finally {
+      await fixture.close();
+    }
+  },
+);

@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1793482553010,
+      "tag": "0000_remote_plugins",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796449114713,
+      "tag": "0001_freezing_bedlam",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796709365574,
+      "tag": "0002_fat_lionheart",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796710637245,
+      "tag": "0003_bouncy_namorita",
+      "breakpoints": true
+    }
+  ]
+}

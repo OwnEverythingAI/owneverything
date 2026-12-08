@@ -1,0 +1,17 @@
+/*
+ * The host stylesheet. Cascade layers make the order explicit:
+ *
+ *   base    element defaults (`styles/base.css`)
+ *   legacy  screen rules that predate the design system (`styles/legacy.css`)
+ *   system  the shell, page frame and shared components (`styles/system.css`)
+ *
+ * A later layer wins over an earlier one whatever the selector specificity.
+ * Module stylesheets and `@owneverything/ui` are unlayered, so a module can
+ * always refine a system component for its own screen. Tokens are unlayered
+ * custom properties (`styles/tokens.css`).
+ */
+@layer base, legacy, system;
+@import "./styles/tokens.css";
+@import "./styles/base.css" layer(base);
+@import "./styles/legacy.css" layer(legacy);
+@import "./styles/system.css" layer(system);

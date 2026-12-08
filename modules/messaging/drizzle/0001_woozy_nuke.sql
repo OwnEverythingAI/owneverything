@@ -1,0 +1,1 @@
+ALTER TABLE "messaging_messages" ADD CONSTRAINT "messaging_parent_same_channel_fk" FOREIGN KEY ("organization_id","channel_id","parent_id") REFERENCES "public"."messaging_messages"("organization_id","channel_id","id") ON DELETE no action ON UPDATE no action;

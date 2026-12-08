@@ -1,0 +1,438 @@
+.memory-page .eyebrow {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.memory-view-tabs {
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.memory-view-tabs .view-tab.active:after {
+  bottom: -1px;
+}
+.memory-knowledge-toolbar {
+  align-items: end;
+}
+.memory-knowledge-toolbar .memory-search-label {
+  flex: 1 1 280px;
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.memory-knowledge-toolbar input[type="search"] {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 13px;
+}
+.memory-knowledge-toolbar button.primary {
+  background: var(--primary);
+  color: var(--primary-text);
+  border-color: var(--primary);
+}
+.memory-filters {
+  margin-bottom: 14px;
+}
+.memory-filter-field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.memory-form-field {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 16px;
+  font-size: 12px;
+}
+.record-edit-form .memory-form-field label {
+  margin-bottom: 0;
+}
+.memory-filters input {
+  min-width: 130px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+}
+.memory-entry-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 12px;
+}
+.memory-entry-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  padding: 14px 16px;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.memory-entry-card.archived {
+  opacity: 0.78;
+  background: var(--sidebar);
+}
+.memory-entry-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.memory-entry-title {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: left;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.memory-entry-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.memory-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+}
+.memory-badge.memory-kind-decision,
+.memory-badge.memory-kind-playbook {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.memory-badge.memory-badge-active {
+  color: var(--text);
+}
+.memory-badge.memory-badge-archived {
+  color: var(--muted);
+}
+.memory-entry-excerpt {
+  margin: 0;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.memory-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.memory-tag {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  color: var(--muted);
+  font-size: 12px;
+}
+.memory-tag.active {
+  background: var(--selected);
+  color: var(--text);
+  border-color: var(--accent);
+}
+.memory-entry-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.memory-entry-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.memory-entry-row-actions button {
+  font-size: 12px;
+  padding: 5px 9px;
+}
+.memory-toolbar label {
+  min-width: 0;
+  flex: 0 1 380px;
+}
+.memory-toolbar select {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  padding: 8px;
+}
+.memory-capture-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.memory-capture-note p {
+  margin: 0;
+  max-width: 72ch;
+}
+.memory-capture-note button {
+  font-size: 12px;
+}
+.memory-page .table-scroll {
+  overflow-x: auto;
+}
+.memory-record {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.memory-record section {
+  margin-top: 24px;
+}
+.memory-record article {
+  border-left: 2px solid var(--border);
+  padding: 8px 14px;
+  margin: 12px 0;
+}
+.memory-record article p {
+  margin-bottom: 0;
+}
+.memory-record .record-fields {
+  min-width: 0;
+}
+.memory-record input[type="checkbox"] {
+  width: auto;
+  justify-self: start;
+}
+.memory-record button {
+  margin-right: 6px;
+  margin-bottom: 6px;
+}
+.memory-record-actions {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.memory-conflict-banner {
+  border: 1px solid var(--accent);
+  background: var(--selected);
+  border-radius: 7px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  display: grid;
+  gap: 8px;
+}
+.memory-conflict-banner p {
+  margin: 0;
+}
+.memory-entry-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+  margin: 0 0 12px;
+}
+.memory-provenance-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px 14px;
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+.memory-provenance-grid dt {
+  color: var(--muted);
+  font-weight: 550;
+}
+.memory-provenance-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.memory-source-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.memory-revision-list {
+  list-style: none;
+  padding: 0;
+  margin: 10px 0 0;
+  display: grid;
+  gap: 10px;
+}
+.memory-revision-item {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 10px 12px;
+  background: var(--card);
+  display: grid;
+  gap: 6px;
+}
+.memory-revision-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  font-size: 12px;
+}
+.memory-revision-diff summary {
+  font-size: 12px;
+  color: var(--accent);
+}
+.memory-revision-snapshot {
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--sidebar);
+  font-size: 12px;
+}
+.memory-diff-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.memory-diff-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}
+.memory-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.memory-interview-dialog {
+  width: min(580px, calc(100vw - 32px));
+}
+.memory-interview-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.memory-interview-head h2 {
+  margin: 2px 0 0;
+  font-size: 16px;
+}
+.memory-interview-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  margin-bottom: 18px;
+}
+.memory-interview-progress > span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 180ms ease;
+}
+.memory-interview-step {
+  display: grid;
+  gap: 10px;
+}
+.memory-interview-prompt {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--text);
+  line-height: 1.45;
+}
+.memory-interview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.memory-interview-review {
+  max-height: 46dvh;
+  overflow-y: auto;
+}
+.memory-interview-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.memory-interview-item {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--sidebar);
+}
+.memory-interview-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.memory-interview-item-head input {
+  flex: 1;
+  min-width: 0;
+  font-weight: 550;
+}
+.memory-interview-mcp-tip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.memory-interview-tip-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.memory-interview-link {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+@media (max-width: 640px) {
+  .memory-toolbar label {
+    flex: 1 1 100%;
+  }
+  .memory-filters input,
+  .memory-filters select {
+    min-width: 0;
+    width: 100%;
+  }
+  .memory-diff-grid,
+  .memory-record .record-field-pair {
+    grid-template-columns: 1fr;
+  }
+}

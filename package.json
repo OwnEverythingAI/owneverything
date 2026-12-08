@@ -1,0 +1,44 @@
+{
+  "name": "owneverything",
+  "private": true,
+  "version": "0.5.0",
+  "license": "Apache-2.0",
+  "engines": {
+    "node": "^22.18.0 || >=24.0.0",
+    "pnpm": ">=10"
+  },
+  "packageManager": "pnpm@10.18.1",
+  "scripts": {
+    "typecheck": "pnpm -r --if-present run typecheck",
+    "test": "pnpm -r --workspace-concurrency=1 --if-present run test",
+    "check:boundaries": "depcruise --config .dependency-cruiser.cjs packages modules apps templates examples deploy",
+    "check": "pnpm typecheck && pnpm check:boundaries && pnpm test",
+    "dev": "pnpm --filter @owneverything/web dev",
+    "build": "pnpm --filter @owneverything/web build",
+    "start": "pnpm --filter @owneverything/web start",
+    "test:e2e": "pnpm --filter @owneverything/web test:e2e",
+    "test:e2e:auth": "pnpm --filter @owneverything/web test:e2e:auth",
+    "crm": "pnpm --filter @owneverything/web exec tsx scripts/crm.ts",
+    "auth": "pnpm --filter @owneverything/web exec tsx scripts/auth.ts",
+    "worker": "pnpm --filter @owneverything/web exec tsx scripts/worker.ts",
+    "api:snapshot": "pnpm --filter @owneverything/web exec tsx scripts/api-snapshot.ts",
+    "mcp": "pnpm --silent --filter @owneverything/web exec tsx scripts/mcp.ts",
+    "create-plugin": "pnpm --filter @owneverything/web exec tsx scripts/create-plugin.ts",
+    "installation": "pnpm --filter @owneverything/web exec tsx scripts/installation.ts",
+    "backup": "pnpm --filter @owneverything/web exec tsx scripts/backup.ts",
+    "stack": "pnpm --filter @owneverything/web exec tsx scripts/stack.ts",
+    "test:agent-management": "node tests/agent-management/run.mjs",
+    "package:installation": "node scripts/package-installation.mjs",
+    "test:plugin-packages": "node tests/plugin-packages/run.mjs",
+    "test:operating-loop": "node tests/operating-loop/run.mjs",
+    "test:e2e:setup": "pnpm --filter @owneverything/web test:e2e:setup",
+    "preview:seed": "pnpm --filter @owneverything/web exec tsx scripts/seed-preview.ts",
+    "test:package-tarballs": "node scripts/verify-package-tarballs.mjs",
+    "publish:dry-run": "pnpm -r --filter \"./packages/*\" --filter \"./modules/*\" publish --dry-run --no-git-checks"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "dependency-cruiser": "^17.0.0",
+    "typescript": "^5.9.0"
+  }
+}

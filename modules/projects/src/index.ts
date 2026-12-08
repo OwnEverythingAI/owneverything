@@ -1,0 +1,141 @@
+import { z } from "zod";
+import {
+  CycleStatus,
+  defineEvent,
+  type EventDefinition,
+  Id,
+  PLUGIN_API_VERSION,
+  type PluginManifest,
+} from "@owneverything/contracts";
+
+export const ProjectCreated = defineEvent(
+  "projects.project.created",
+  z.object({
+    projectId: Id,
+    customerId: Id.nullable(),
+    ownerId: Id.nullable(),
+  }),
+);
+export const ProjectCycleChanged = defineEvent(
+  "projects.cycle.changed",
+  z.strictObject({
+    id: Id,
+    version: z.number().int().positive(),
+    status: CycleStatus,
+    operation: z.enum(["created", "updated", "completed"]),
+  }),
+);
+export const ProjectMilestoneChanged = defineEvent(
+  "projects.milestone.changed",
+  z.strictObject({
+    id: Id,
+    projectId: Id,
+    version: z.number().int().positive(),
+    operation: z.enum(["created", "updated", "deleted"]),
+  }),
+);
+export const ProjectCommentChanged = defineEvent(
+  "projects.comment.changed",
+  z.strictObject({
+    id: Id,
+    taskId: Id,
+    projectId: Id,
+    version: z.number().int().positive(),
+    change: z.enum(["created", "edited", "deleted"]),
+    mentions: z.array(
+      z.strictObject({
+        id: Id,
+        kind: z.enum(["user", "agent"]),
+      }),
+    ),
+  }),
+);
+/** Events with a contract payload schema. The plugin API snapshot records these. */
+export const events: readonly EventDefinition[] = [
+  ProjectCreated,
+  ProjectCycleChanged,
+  ProjectMilestoneChanged,
+  ProjectCommentChanged,
+];
+
+export const manifest: PluginManifest = {
+  name: "projects",
+  version: "0.5.0",
+  apiVersion: `^${PLUGIN_API_VERSION}`,
+  description: "Persistent projects, issue-tracking tasks, and customer onboarding.",
+  entities: ["customer", "person"],
+  publishes: [
+    ProjectCreated.type,
+    "projects.project.changed",
+    "projects.task.changed",
+    "projects.task-view.changed",
+    "projects.label.changed",
+    "projects.configuration.published",
+    ProjectCycleChanged.type,
+    ProjectMilestoneChanged.type,
+    ProjectCommentChanged.type,
+  ],
+  subscribes: ["crm.deal.won"],
+  actions: [
+    "projects.project.create",
+    "projects.project.update",
+    "projects.project.list",
+    "projects.project.search",
+    "projects.project.get",
+    "projects.project.assertVersion",
+    "projects.task.create",
+    "projects.task.update",
+    "projects.task.bulkUpdate",
+    "projects.task.list",
+    "projects.task.get",
+    "projects.task.search",
+    "projects.task.calendar",
+    "projects.task.stats",
+    "projects.task.resolve",
+    "projects.task.relations",
+    "projects.task.activity",
+    "projects.task.triage",
+    "projects.label.list",
+    "projects.label.create",
+    "projects.label.update",
+    "projects.cycle.list",
+    "projects.cycle.get",
+    "projects.cycle.create",
+    "projects.cycle.update",
+    "projects.cycle.complete",
+    "projects.milestone.list",
+    "projects.milestone.create",
+    "projects.milestone.update",
+    "projects.milestone.delete",
+    "projects.comment.list",
+    "projects.comment.mentionable",
+    "projects.comment.create",
+    "projects.comment.update",
+    "projects.comment.delete",
+    "projects.workflow.get",
+    "projects.workflow.history",
+    "projects.workflow.revision.get",
+    "projects.workflow.preview",
+    "projects.workflow.publish",
+    "projects.workflow.revert",
+    "projects.taskView.list",
+    "projects.taskView.get",
+    "projects.taskView.create",
+    "projects.taskView.update",
+    "projects.taskView.delete",
+    "projects.onboarding.template",
+    "projects.onboarding.assign",
+    "projects.onboarding.create",
+    "projects.configuration.get",
+    "projects.configuration.revision.get",
+    "projects.configuration.preview",
+    "projects.configuration.publish",
+    "projects.configuration.revert",
+  ],
+  permissions: [
+    "project:read",
+    "project:write",
+    "onboarding:run",
+    "configuration:publish",
+  ],
+};

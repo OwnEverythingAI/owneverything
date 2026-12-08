@@ -1,0 +1,36 @@
+{
+  "name": "@owneverything/contracts",
+  "version": "0.5.0",
+  "description": "Zod schemas for OwnEverything shared entities, events, actions and plugin manifests.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "packages/contracts"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/packages/contracts#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "name": "@owneverything/mod-remote-plugins",
+  "version": "0.5.0",
+  "description": "OwnEverything Remote Plugins module: reviewed manifests, durable runs and a credentialed gateway for code that runs outside the application.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "modules/remote-plugins"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/modules/remote-plugins#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./server": "./src/server.ts",
+    "./schema": "./src/schema.ts",
+    "./worker": "./src/worker.ts",
+    "./local": "./src/local.ts",
+    "./gateway-client": "./src/gateway-client.ts",
+    "./web": "./src/web.tsx"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "!src/fixtures",
+    "drizzle",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 'src/**/*.test.ts'",
+    "db:generate": "drizzle-kit generate"
+  },
+  "dependencies": {
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/core": "workspace:*",
+    "@phosphor-icons/react": "2.1.10",
+    "zod": "^4.0.0",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "react": "19.3.1",
+    "@types/node": "^24.0.0",
+    "drizzle-kit": "0.31.11"
+  },
+  "peerDependencies": {
+    "react": "19.3.1"
+  }
+}

@@ -1,0 +1,167 @@
+import { rolePermissions } from "./role-permissions.ts";
+import { contractEvents } from "./events.ts";
+import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
+import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
+import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
+import type { ServerPlugin, OutboxOptions } from "@owneverything/core";
+import { nangoOAuthBrokerPlugin } from "@owneverything/core";
+import {
+  corePlugins,
+  createPlatform as createHostPlatform,
+} from "@owneverything/host/server";
+import { serverPlugin as crm } from "@owneverything/mod-crm/server";
+import { serverPlugin as projects } from "@owneverything/mod-projects/server";
+import { serverPlugin as support } from "@owneverything/mod-support/server";
+import { serverPlugin as documents } from "@owneverything/mod-documents/server";
+import { serverPlugin as messaging } from "@owneverything/mod-messaging/server";
+import { createMemoryServerPlugin } from "@owneverything/mod-memory/server";
+import {
+  slackOutboundPlugin,
+  SlackOutboundConfig,
+} from "@owneverything/mod-memory/slack-outbound";
+import { serverPlugin as ops } from "@owneverything/mod-ops/server";
+import { serverPlugin as github } from "@owneverything/mod-github/server";
+import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
+import { serverPlugin as reports } from "@owneverything/mod-reports/server";
+import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
+import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
+import { localSubprocessRuntimePlugin } from "@owneverything/mod-remote-plugins/local";
+import {
+  anthropicManagedAgentProviderPlugin,
+  googleManagedAgentProviderPlugin,
+  ollamaManagedAgentProviderPlugin,
+  openAICompatibleManagedAgentProviderPlugin,
+  openAIManagedAgentProviderPlugin,
+} from "@owneverything/mod-agents/providers";
+
+function safePublicUrl(
+  raw: string | undefined,
+  pathname: string,
+): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  try {
+    return new URL(pathname, trimmed).toString();
+  } catch {
+    return undefined;
+  }
+}
+
+const inboxEncryptionKey =
+  process.env["OWNEVERYTHING_INBOX_ENCRYPTION_KEY"]?.trim();
+const inboxGoogleClientId =
+  process.env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_ID"]?.trim();
+const inboxGoogleClientSecret =
+  process.env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_SECRET"]?.trim();
+const inboxCallbackUrl = safePublicUrl(
+  process.env["OWNEVERYTHING_PUBLIC_URL"],
+  "/api/inbox/google/callback",
+);
+const agentEncryptionKey =
+  process.env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
+const rawPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
+const localPort = /^\d+$/.test(process.env["PORT"]?.trim() ?? "")
+  ? process.env["PORT"]!.trim()
+  : "3000";
+const remoteGatewayUrl = safePublicUrl(rawPublicUrl, "/api/mcp");
+const agentGatewayUrl =
+  remoteGatewayUrl ??
+  (!rawPublicUrl ? `http://127.0.0.1:${localPort}/api/mcp` : undefined);
+const localArtifactsEnv =
+  process.env["OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS"]?.trim();
+const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
+const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
+
+/**
+ * One list for web, CLI and worker; customer hosts append their policy plugins here.
+ * Core plugins (team, workspace) come first so modules can invoke `workspace.*` and `team.*`.
+ */
+export const defaultPlugins: readonly ServerPlugin[] = [
+  ...corePlugins,
+  crm,
+  projects,
+  support,
+  documents,
+  messaging,
+  createMemoryServerPlugin({ rolePermissions }),
+  // Outbound Slack replies (ADR 0041): the bot token is injected here, never read by the adapter.
+  slackOutboundPlugin(
+    (() => {
+      const parsed = SlackOutboundConfig.safeParse({
+        teamId: process.env["OWNEVERYTHING_SLACK_TEAM_ID"],
+        botToken: process.env["OWNEVERYTHING_SLACK_BOT_TOKEN"],
+      });
+      return parsed.success ? parsed.data : undefined;
+    })(),
+  ),
+  ops,
+  github,
+  // Shared and personal calendars (ADR 0050). Feeds recheck the member's current role.
+  createCalendarServerPlugin({ rolePermissions }),
+  // Read-only operating reports over other modules' public read actions (ADR 0055).
+  reports,
+  createInboxServerPlugin({
+    rolePermissions,
+    ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),
+    ...(inboxGoogleClientId ? { googleClientId: inboxGoogleClientId } : {}),
+    ...(inboxCallbackUrl ? { callbackUrl: inboxCallbackUrl } : {}),
+  }),
+  gmailInboxPlugin(
+    inboxGoogleClientId && inboxGoogleClientSecret
+      ? {
+          clientId: inboxGoogleClientId,
+          clientSecret: inboxGoogleClientSecret,
+        }
+      : undefined,
+  ),
+  createAgentsServerPlugin({
+    rolePermissions,
+    ...(agentEncryptionKey ? { encryptionKey: agentEncryptionKey } : {}),
+    ...(agentGatewayUrl ? { gatewayUrl: agentGatewayUrl } : {}),
+  }),
+  anthropicManagedAgentProviderPlugin(),
+  openAIManagedAgentProviderPlugin(),
+  googleManagedAgentProviderPlugin(),
+  openAICompatibleManagedAgentProviderPlugin(),
+  ollamaManagedAgentProviderPlugin(),
+  // Typed event-to-action rules (ADR 0043). They run with the responsible
+  // member's current grants from this role map.
+  createAutomationsPlugin({ rolePermissions, events: contractEvents }),
+  // Remote plugins (ADR 0044). The local subprocess adapter is for development
+  // only and is NOT isolation.
+  createRemotePluginsServerPlugin({
+    rolePermissions,
+    ...(remoteGatewayUrl ? { gatewayUrl: remoteGatewayUrl } : {}),
+    ...(agentGatewayUrl ? { externalAppGatewayUrl: agentGatewayUrl } : {}),
+  }),
+  localSubprocessRuntimePlugin(
+    localArtifactsEnv
+      ? {
+          artifacts: localArtifactsEnv
+            .split(",")
+            .map((path) => path.trim())
+            .filter(Boolean)
+            .map((path) => ({ path })),
+        }
+      : undefined,
+  ),
+  nangoOAuthBrokerPlugin(
+    nangoUrl && nangoSecretKey
+      ? {
+          baseUrl: nangoUrl,
+          secretKey: nangoSecretKey,
+          allowLoopbackHttp: true,
+          allowPrivateNetwork: true,
+        }
+      : undefined,
+  ),
+];
+
+/** The customer composition root passes its own explicit list; later overrides must name their targets. */
+export function createPlatform(
+  databaseUrl: string,
+  contributions: readonly ServerPlugin[] = defaultPlugins,
+  outboxOptions: OutboxOptions = {},
+) {
+  return createHostPlatform(databaseUrl, contributions, outboxOptions);
+}

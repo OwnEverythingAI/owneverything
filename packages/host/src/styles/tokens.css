@@ -1,0 +1,166 @@
+/*
+ * Design tokens. Every screen, module and `@owneverything/ui` primitive reads
+ * these custom properties; none should hard-code a colour, radius or control
+ * size. Light is the default; dark applies from the saved override
+ * (`data-theme`) or the system preference.
+ */
+:root {
+  /* Surfaces */
+  --bg: #ffffff;
+  --sidebar: #f8f8f9;
+  --card: #ffffff;
+  --raised: #ffffff;
+  --hover: #f1f1f3;
+  --press: #e8e8eb;
+  --selected: #edf0fc;
+  --overlay: rgb(15 16 22 / 0.32);
+
+  /* Lines */
+  --border: #e9e9ec;
+  --border-strong: #d9d9de;
+
+  /* Text */
+  --text: #1b1c20;
+  --muted: #62646e;
+  --faint: #8b8d98;
+
+  /* Accent and intent */
+  --accent: #4a5bd1;
+  --accent-hover: #3f4fc0;
+  --primary: #4a5bd1;
+  --primary-hover: #3f4fc0;
+  --primary-text: #ffffff;
+  --danger: #c2412d;
+  --danger-soft: #fcefec;
+  --danger-text: #ffffff;
+  --success: #2a7a52;
+  --success-soft: #e7f4ec;
+  --warn: #96600b;
+  --warn-soft: #fbf2df;
+
+  /* Categorical hues for status dots, labels and avatars */
+  --hue-gray: #9a9ca6;
+  --hue-blue: #5b8def;
+  --hue-purple: #8d7fd6;
+  --hue-amber: #d19a2e;
+  --hue-green: #4fa37c;
+  --hue-red: #d8604d;
+
+  /* Type */
+  --font-sans: "Inter Variable", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 24px;
+
+  /* Geometry */
+  --r-sm: 4px;
+  --r-md: 6px;
+  --r-lg: 8px;
+  --r-xl: 12px;
+  --control-h-sm: 24px;
+  --control-h: 28px;
+  --control-h-lg: 32px;
+  --row-h: 36px;
+  --gutter: 24px;
+  --rail-w: 48px;
+  --sidebar-w: 244px;
+  --topbar-h: 44px;
+  --reading-w: 1080px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgb(16 17 26 / 0.05);
+  --shadow-pop: 0 0 0 1px rgb(16 17 26 / 0.04), 0 8px 24px rgb(16 17 26 / 0.12);
+  --shadow-modal: 0 0 0 1px rgb(16 17 26 / 0.05), 0 24px 64px rgb(16 17 26 / 0.22);
+  --shadow-panel: -8px 0 28px rgb(16 17 26 / 0.08);
+
+  /* Motion */
+  --fast: 110ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --bg: #18191c;
+  --sidebar: #131417;
+  --card: #1e1f23;
+  --raised: #222328;
+  --hover: #232429;
+  --press: #2b2c33;
+  --selected: #262b45;
+  --overlay: rgb(0 0 0 / 0.5);
+  --border: #27282d;
+  --border-strong: #383a41;
+  --text: #ececef;
+  --muted: #9d9fa9;
+  --faint: #70727c;
+  --accent: #93a2fa;
+  --accent-hover: #a9b5fb;
+  --primary: #5766dc;
+  --primary-hover: #6574e6;
+  --primary-text: #ffffff;
+  --danger: #f0806c;
+  --danger-soft: #3a211d;
+  --danger-text: #1a1b1f;
+  --success: #6fcf9b;
+  --success-soft: #1c3327;
+  --warn: #e3b55f;
+  --warn-soft: #3a2f18;
+  --hue-gray: #7d808b;
+  --hue-blue: #6f9bf2;
+  --hue-purple: #9d90e3;
+  --hue-amber: #d9a441;
+  --hue-green: #5db58b;
+  --hue-red: #e2705d;
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+  --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 8px 24px rgb(0 0 0 / 0.5);
+  --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px rgb(0 0 0 / 0.6);
+  --shadow-panel: -8px 0 28px rgb(0 0 0 / 0.35);
+  color-scheme: dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #18191c;
+    --sidebar: #131417;
+    --card: #1e1f23;
+    --raised: #222328;
+    --hover: #232429;
+    --press: #2b2c33;
+    --selected: #262b45;
+    --overlay: rgb(0 0 0 / 0.5);
+    --border: #27282d;
+    --border-strong: #383a41;
+    --text: #ececef;
+    --muted: #9d9fa9;
+    --faint: #70727c;
+    --accent: #93a2fa;
+    --accent-hover: #a9b5fb;
+    --primary: #5766dc;
+    --primary-hover: #6574e6;
+    --primary-text: #ffffff;
+    --danger: #f0806c;
+    --danger-soft: #3a211d;
+    --danger-text: #1a1b1f;
+    --success: #6fcf9b;
+    --success-soft: #1c3327;
+    --warn: #e3b55f;
+    --warn-soft: #3a2f18;
+    --hue-gray: #7d808b;
+    --hue-blue: #6f9bf2;
+    --hue-purple: #9d90e3;
+    --hue-amber: #d9a441;
+    --hue-green: #5db58b;
+    --hue-red: #e2705d;
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
+    --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 8px 24px rgb(0 0 0 / 0.5);
+    --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px rgb(0 0 0 / 0.6);
+    --shadow-panel: -8px 0 28px rgb(0 0 0 / 0.35);
+    color-scheme: dark;
+  }
+}

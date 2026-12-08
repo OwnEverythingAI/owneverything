@@ -1,0 +1,77 @@
+/**
+ * @owneverything/mcp
+ *
+ * A Model Context Protocol server over the action runtime. It serves read
+ * actions and mutations marked `agentInvocable` over stdio for an
+ * operator-started agent (ADR 0016) and over HTTP for agents holding an
+ * owner-issued credential (ADR 0039). It depends only on core and contracts,
+ * never on a module or the host, and it is server code: do not import it from
+ * browser bundles.
+ */
+export {
+  agentPermissions,
+  agentPrincipal,
+  permissionSets,
+  readAgentConfig,
+  StartupError,
+  type AgentConfig,
+} from "./principal.ts";
+export {
+  ACTIONS_RESOURCE_URI,
+  agentActions,
+  agentReceiptKey,
+  agentTools,
+  createAgentMcpServer,
+  createMcpServer,
+  createReadOnlyMcpServer,
+  MutationArguments,
+  personalAiToolsForPrincipal,
+  personalReceiptKey,
+  readOnlyActions,
+  readOnlyTools,
+  SERVER_NAME,
+  SERVER_VERSION,
+  toMcpToolName,
+  type ReadOnlyPlatform,
+  type ServerOptions,
+} from "./server.ts";
+export {
+  isAllowedRedirectUri,
+  isApprovedRedirectUri,
+  mcpOAuthAuthorizationServerHandlers,
+  mcpOAuthAuthorizeHandlers,
+  mcpOAuthProtectedResourceHandlers,
+  mcpOAuthRegisterHandlers,
+  mcpOAuthTokenHandlers,
+  type McpOAuthOptions,
+  type McpOAuthStoreOverrides,
+} from "./oauth.ts";
+export {
+  exportPublicJwks,
+  handleOidcDiscovery,
+  handleOidcJwks,
+  handleOidcUserinfo,
+  lookupOidcUser,
+  oidcDiscoveryHandlers,
+  oidcJwksHandlers,
+  oidcUserinfoHandlers,
+  signOidcIdToken,
+  verifyOidcIdToken,
+  type OidcIdTokenClaims,
+  type OidcJwks,
+  type OidcPublicJwk,
+  type OidcSigningAlg,
+  type OidcUserProfile,
+  type OidcUserinfoOptions,
+  type SignOidcIdTokenInput,
+  type VerifyOidcIdTokenExpected,
+} from "./oidc.ts";
+export {
+  handleMcpHttpRequest,
+  MCP_HTTP_MAX_BODY_BYTES,
+  mcpHttpHandlers,
+  type HttpServerOptions,
+  type McpWorkspace,
+} from "./http.ts";
+export { startStdioServer } from "./stdio.ts";
+export { runMcpCli, type ClosablePlatform } from "./cli.ts";

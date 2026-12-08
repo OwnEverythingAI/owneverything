@@ -1,0 +1,1 @@
+DROP TABLE "document_comment_mentions" CASCADE;

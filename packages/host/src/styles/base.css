@@ -1,0 +1,289 @@
+/*
+ * Element defaults. These sit in the lowest cascade layer, so any class rule
+ * can refine them. A bare `<button>`, `<input>`, `<select>`, `<table>` or
+ * `<dialog>` should already look like part of the product.
+ */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+:root {
+  font-family: var(--font-sans);
+  font-size: var(--text-base);
+  font-synthesis: none;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+::selection {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+/* Type */
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+  font-weight: 600;
+}
+h1 {
+  font-size: var(--text-xl);
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+h2 {
+  font-size: var(--text-md);
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+}
+h3,
+h4 {
+  font-size: var(--text-base);
+  line-height: 1.35;
+}
+p {
+  text-wrap: pretty;
+}
+small {
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+th,
+td,
+summary,
+label,
+nav,
+dt,
+dd {
+  line-height: 1.35;
+}
+code,
+kbd,
+pre,
+samp {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+kbd {
+  display: inline-block;
+  min-width: 18px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--sidebar);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  text-align: center;
+}
+hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 16px 0;
+}
+
+/* Controls */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button,
+a,
+input,
+select,
+textarea,
+summary {
+  -webkit-tap-highlight-color: transparent;
+}
+button,
+a,
+summary {
+  touch-action: manipulation;
+}
+button,
+summary,
+select {
+  cursor: pointer;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 16px;
+  transition:
+    background-color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease),
+    color var(--fast) var(--ease),
+    opacity var(--fast) var(--ease);
+}
+button:hover {
+  background: var(--hover);
+}
+button:active:not(:disabled) {
+  background: var(--press);
+}
+button:disabled,
+button[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+button[aria-busy="true"] {
+  cursor: progress;
+  opacity: 0.75;
+}
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea) {
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-base);
+  line-height: 16px;
+  transition:
+    border-color var(--fast) var(--ease),
+    box-shadow var(--fast) var(--ease);
+}
+:where(textarea) {
+  line-height: 1.5;
+  resize: vertical;
+}
+input::placeholder,
+textarea::placeholder {
+  color: var(--faint);
+  opacity: 1;
+}
+:where(input, select, textarea):disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: 26px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%238b8d98' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  text-overflow: ellipsis;
+}
+input[type="checkbox"],
+input[type="radio"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+input[type="date"],
+input[type="time"],
+input[type="datetime-local"] {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Focus: one ring everywhere, drawn inside fields and just outside buttons. */
+:where(button, a, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+:where(input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+:where(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"]), select, textarea):hover:not(:disabled, :focus) {
+  border-color: var(--faint);
+}
+
+/* Tables */
+table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
+  font-size: var(--text-base);
+}
+th {
+  height: 32px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  background: transparent;
+}
+td,
+th {
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+}
+td {
+  height: 40px;
+}
+th:first-child,
+td:first-child {
+  padding-left: 12px;
+}
+tbody tr:hover td {
+  background: var(--hover);
+}
+
+/* Dialogs */
+dialog {
+  width: min(460px, calc(100vw - 32px));
+  max-height: 90dvh;
+  padding: 24px;
+  border: 0;
+  border-radius: var(--r-xl);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--shadow-modal);
+}
+dialog::backdrop {
+  background: var(--overlay);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto;
+    transition-duration: 0.01ms;
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+  }
+}

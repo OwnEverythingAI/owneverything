@@ -1,0 +1,214 @@
+{
+  "schemaVersion": 2,
+  "id": "umami",
+  "name": "Umami",
+  "version": "1.0.0",
+  "description": "Privacy-first open-source web analytics for inspecting website traffic, active visitors, and pageview metrics.",
+  "category": "operations",
+  "trustTier": "curated",
+  "ssoSupport": "api_key_only",
+  "instance": {
+    "defaultBaseUrl": "http://umami:3000",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/api/heartbeat"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "Authorization",
+      "prefix": "Bearer ",
+      "secretKey": "apiToken"
+    },
+    "fields": [
+      {
+        "key": "apiToken",
+        "label": "API Token",
+        "type": "secret",
+        "required": true,
+        "description": "Umami JWT or API key sent as a Bearer token in the Authorization header."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_websites",
+        "description": "List tracked websites configured in Umami.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Page number to retrieve."
+            },
+            "pageSize": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of websites per page."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/websites",
+          "query": {
+            "page": "{{input.page}}",
+            "pageSize": "{{input.pageSize}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "websites": "data",
+            "count": "count"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "get_website_stats",
+        "description": "Fetch summary pageviews, visitors, bounces, and total time for an Umami website over a time range.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "websiteId": {
+              "type": "string",
+              "description": "Umami website UUID."
+            },
+            "startAt": {
+              "type": "integer",
+              "description": "Start timestamp in Unix milliseconds."
+            },
+            "endAt": {
+              "type": "integer",
+              "description": "End timestamp in Unix milliseconds."
+            }
+          },
+          "required": ["websiteId", "startAt", "endAt"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/websites/{{input.websiteId}}/stats",
+          "query": {
+            "startAt": "{{input.startAt}}",
+            "endAt": "{{input.endAt}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "pageviews": "pageviews",
+            "visitors": "visitors",
+            "visits": "visits",
+            "bounces": "bounces",
+            "totaltime": "totaltime"
+          },
+          "maxBytes": 16384
+        }
+      },
+      {
+        "name": "get_active_visitors",
+        "description": "Fetch the count of active visitors on an Umami website over the last 5 minutes.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "websiteId": {
+              "type": "string",
+              "description": "Umami website UUID."
+            }
+          },
+          "required": ["websiteId"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/websites/{{input.websiteId}}/active"
+        },
+        "response": {
+          "pick": {
+            "visitors": "visitors"
+          },
+          "maxBytes": 4096
+        }
+      },
+      {
+        "name": "get_website_metrics",
+        "description": "Fetch top URLs, referrers, browsers, or countries for an Umami website over a time range.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "websiteId": {
+              "type": "string",
+              "description": "Umami website UUID."
+            },
+            "startAt": {
+              "type": "integer",
+              "description": "Start timestamp in Unix milliseconds."
+            },
+            "endAt": {
+              "type": "integer",
+              "description": "End timestamp in Unix milliseconds."
+            },
+            "type": {
+              "type": "string",
+              "description": "Metric breakdown type (url, referrer, browser, os, device, country, event)."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of metric rows to return."
+            }
+          },
+          "required": ["websiteId", "startAt", "endAt", "type"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/websites/{{input.websiteId}}/metrics",
+          "query": {
+            "startAt": "{{input.startAt}}",
+            "endAt": "{{input.endAt}}",
+            "type": "{{input.type}}",
+            "limit": "{{input.limit}}"
+          }
+        },
+        "response": {
+          "maxBytes": 32768
+        }
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Umami",
+      "path": "/websites"
+    }
+  },
+  "deploy": {
+    "runtimeClass": "standard",
+    "image": "ghcr.io/umami-software/umami:postgresql-latest@sha256:3a7d6bc4a873db874c0674fd38cddb2507d416dc7beccacd19e2d196d02222a0",
+    "licenseSpdx": "MIT",
+    "port": 3000,
+    "healthPath": "/api/heartbeat",
+    "postgres": {
+      "database": "umami",
+      "role": "umami",
+      "envVar": "DATABASE_URL"
+    },
+    "env": {
+      "DATABASE_TYPE": "postgresql",
+      "APP_SECRET": "${COMPANION_APP_SECRET}",
+      "DISABLE_TELEMETRY": "1"
+    },
+    "bootstrap": {
+      "kind": "none"
+    }
+  }
+}

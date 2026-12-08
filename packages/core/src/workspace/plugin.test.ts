@@ -1,0 +1,295 @@
+import { ConfigurationRegistry } from "../configuration/registry.ts";
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { WorkspaceCompany, WorkspaceMember } from "@owneverything/contracts";
+import { z } from "zod";
+import { ActionRegistry, AttributeRegistry, type Principal } from "../actions/registry.ts";
+import { ActionRuntime } from "../actions/runtime.ts";
+import { setMembership } from "../auth/admin.ts";
+import { user } from "../auth/schema.ts";
+import { createDb, migrateCore, type Db } from "../db/index.ts";
+import { companies } from "../db/records.ts";
+import { InMemoryEventBus } from "../events/in-memory.ts";
+import { PluginRegistry } from "../plugins/registry.ts";
+import { PortRegistry } from "../plugins/ports.ts";
+import { workspaceManifest } from "./manifest.ts";
+import {
+  isWorkspaceMember,
+  requireWorkspaceMember,
+  workspaceMemberNames,
+  workspaceRole,
+} from "./members.ts";
+import { workspacePlugin } from "./plugin.ts";
+
+test("workspace manifest declares core-owned shared-entity permissions", () => {
+  const plugins = new PluginRegistry();
+  plugins.register(workspaceManifest);
+  const actions = new ActionRegistry(plugins);
+  workspacePlugin.install({
+    configurations: new ConfigurationRegistry(),
+    actions,
+    attributes: new AttributeRegistry(plugins),
+    bus: new InMemoryEventBus(),
+    execute: () => Promise.reject(new Error("unused")),
+    ports: new PortRegistry(plugins),
+  });
+  assert.deepEqual(
+    actions.describe().map((a) => [a.name, a.permission, a.mutation]),
+    [
+      ["workspace.company.list", "customer:read", false],
+      ["workspace.member.list", "member:read", false],
+      ["workspace.agentCredential.list", "agent:manage", false],
+      ["workspace.agentCredential.issue", "agent:manage", true],
+      ["workspace.agentCredential.rotate", "agent:manage", true],
+      ["workspace.agentCredential.revoke", "agent:manage", true],
+      ["workspace.personalToken.list", "personal-token:self", false],
+      ["workspace.personalToken.issue", "personal-token:self", true],
+      ["workspace.personalToken.revoke", "personal-token:self", true],
+      ["workspace.notification.create", "notification:create", true],
+      ["workspace.notification.resolve", "notification:create", true],
+      ["workspace.notification.list", "notification:read", false],
+      ["workspace.notification.count", "notification:read", false],
+      ["workspace.notification.acknowledge", "notification:read", true],
+      ["workspace.notification.acknowledgeAll", "notification:read", true],
+      ["workspace.notification.preference.get", "notification:read", false],
+      ["workspace.notification.preference.set", "notification:read", true],
+      ["workspace.agent.list", "agent:manage", false],
+      ["workspace.agent.get", "agent:manage", false],
+      ["workspace.agent.register", "agent:manage", true],
+      ["workspace.agent.update", "agent:manage", true],
+      ["workspace.agent.enable", "agent:manage", true],
+      ["workspace.agent.disable", "agent:manage", true],
+      ["workspace.agent.reassign", "agent:manage", true],
+      ["workspace.agent.setGrants", "agent:manage", true],
+      ["workspace.agent.setPolicy", "agent:manage", true],
+      ["workspace.audit.list", "audit:read", false],
+      ["workspace.audit.events", "audit:read", false],
+      ["workspace.audit.forRecord", "record-activity:read", false],
+      ["workspace.audit.configuration.get", "audit:read", false],
+      ["workspace.audit.configuration.publish", "configuration:publish", true],
+      ["workspace.audit.retention.apply", "audit:retain", true],
+      ["workspace.app.list", "app:manage", false],
+      ["workspace.app.enable", "app:manage", true],
+      ["workspace.app.disable", "app:manage", true],
+      ["workspace.app.configure", "app:manage", true],
+      ["workspace.approval.list", "approval:read", false],
+      ["workspace.approval.get", "approval:read", false],
+      ["workspace.approval.count", "approval:read", false],
+      ["workspace.approval.approve", "approval:manage", true],
+      ["workspace.approval.reject", "approval:manage", true],
+      ["workspace.approval.batchApprove", "approval:manage", true],
+      ["workspace.connection.list", "connection:read", false],
+      ["workspace.connection.get", "connection:read", false],
+      ["workspace.connection.create", "connection:manage", true],
+      ["workspace.connection.update", "connection:manage", true],
+      ["workspace.connection.disconnect", "connection:manage", true],
+      ["workspace.externalApp.list", "app:manage", false],
+      ["workspace.externalApp.install", "app:manage", true],
+      ["workspace.externalApp.enable", "app:manage", true],
+      ["workspace.externalApp.disable", "app:manage", true],
+      ["workspace.externalApp.configure", "app:manage", true],
+      ["workspace.externalApp.rotateWebhookSecret", "app:manage", true],
+      ["workspace.externalApp.remove", "app:manage", true],
+      ["workspace.externalApp.recordHealth", "app:manage", true],
+      ["workspace.externalApp.deliveries", "app:manage", false],
+      ["workspace.externalTool.list", "connection:read", false],
+      ["workspace.externalTool.status", "connection:read", false],
+      ["workspace.externalTool.invoke", "connection:manage", true],
+      ["workspace.externalLink.list", "connection:read", false],
+      ["workspace.externalLink.upsert", "connection:manage", true],
+      ["workspace.externalLink.delete", "connection:manage", true],
+    ],
+  );
+  for (const permission of [
+    "customer:read",
+    "customer:write",
+    "person:read",
+    "person:write",
+    "member:read",
+    "agent:manage",
+    "notification:read",
+    "notification:create",
+    "audit:read",
+    "record-activity:read",
+    "audit:retain",
+    "app:manage",
+    "approval:read",
+    "approval:manage",
+    "connection:read",
+    "connection:manage",
+    "personal-token:self",
+  ])
+    assert.ok(workspaceManifest.permissions.includes(permission), permission);
+});
+
+// Integration tests. Run only when DATABASE_URL is set.
+const url = process.env["DATABASE_URL"];
+const skip = url ? false : "DATABASE_URL not set";
+let db: Db;
+let close: (() => Promise<void>) | undefined;
+before(async () => {
+  if (!url) return;
+  ({ db, close } = createDb(url));
+  await migrateCore(db);
+});
+after(async () => {
+  await close?.();
+});
+
+async function person(name: string, organizationId: string | null, role: "owner" | "editor" | "viewer" = "editor") {
+  const id = randomUUID();
+  const now = new Date();
+  await db.insert(user).values({
+    id,
+    name,
+    email: `${id}@example.test`,
+    createdAt: now,
+    updatedAt: now,
+  });
+  if (organizationId) await setMembership(db, organizationId, id, role);
+  return id;
+}
+function platform() {
+  const plugins = new PluginRegistry();
+  const actions = new ActionRegistry(plugins);
+  plugins.register(workspacePlugin.manifest);
+  workspacePlugin.install({
+    configurations: new ConfigurationRegistry(),
+    actions,
+    attributes: new AttributeRegistry(plugins),
+    bus: new InMemoryEventBus(),
+    execute: () => Promise.reject(new Error("unused")),
+    ports: new PortRegistry(plugins),
+  });
+  return new ActionRuntime(db, actions);
+}
+
+test(
+  "workspace lists tenant companies and current members by ID with pagination and live membership",
+  { skip },
+  async () => {
+    const runtime = platform();
+    const org = `workspace-${randomUUID()}`;
+    const other = `workspace-${randomUUID()}`;
+    const ids = [randomUUID(), randomUUID(), randomUUID()].sort();
+    for (const [index, id] of ids.entries())
+      await db
+        .insert(companies)
+        .values({ organizationId: org, id, name: `Example company ${index}` });
+    await db
+      .insert(companies)
+      .values({ organizationId: other, id: randomUUID(), name: "Other tenant" });
+    const owner = await person("Example owner", org, "owner");
+    const viewer = await person("Example viewer", org, "viewer");
+    await person("Other tenant member", other);
+    const actor = (id: string): Principal => ({
+      organizationId: org,
+      actor: { kind: "user", id },
+      permissions: ["customer:read", "member:read"],
+    });
+    const call = (principal: Principal, name: string, input: unknown) =>
+      runtime.execute(name, input, principal);
+
+    const first = z
+      .array(WorkspaceCompany)
+      .parse(await call(actor(viewer), "workspace.company.list", { limit: 2 }));
+    assert.deepEqual(
+      first.map((c) => c.id),
+      ids.slice(0, 2),
+    );
+    const rest = z.array(WorkspaceCompany).parse(
+      await call(actor(viewer), "workspace.company.list", {
+        after: first.at(-1)!.id,
+      }),
+    );
+    assert.deepEqual(
+      rest.map((c) => c.name),
+      ["Example company 2"],
+    );
+
+    const members = z
+      .array(WorkspaceMember)
+      .parse(await call(actor(owner), "workspace.member.list", {}));
+    assert.deepEqual(
+      members.map((m) => m.id),
+      [owner, viewer].sort(),
+    );
+    assert.deepEqual(Object.keys(members[0]!).sort(), ["id", "name"]);
+    const page = z.array(WorkspaceMember).parse(
+      await call(actor(owner), "workspace.member.list", {
+        limit: 1,
+        after: members[0]!.id,
+      }),
+    );
+    assert.deepEqual(page, [members[1]]);
+
+    await assert.rejects(
+      call(
+        { ...actor(owner), permissions: ["customer:read"] },
+        "workspace.member.list",
+        {},
+      ),
+      /Missing permission: member:read/,
+    );
+    await assert.rejects(
+      call(
+        { ...actor(owner), permissions: ["member:read"] },
+        "workspace.company.list",
+        {},
+      ),
+      /Missing permission: customer:read/,
+    );
+    const outsider = await person("Former member", null);
+    await assert.rejects(
+      call(actor(outsider), "workspace.member.list", {}),
+      /membership is required/,
+    );
+    // Host-trusted service principals (CLI, workers) may list without a membership row.
+    assert.equal(
+      z.array(WorkspaceMember).parse(
+        await call(
+          { ...actor(owner), actor: { kind: "service", id: "example-operator" } },
+          "workspace.member.list",
+          {},
+        ),
+      ).length,
+      2,
+    );
+  },
+);
+
+test(
+  "membership helpers report live roles and current member names only",
+  { skip },
+  async () => {
+    const org = `workspace-${randomUUID()}`;
+    const zed = await person("Zed member", org, "viewer");
+    const amy = await person("Amy member", org, "owner");
+    const outsider = await person("Outside person", `workspace-${randomUUID()}`);
+    assert.equal(await workspaceRole(db, org, amy), "owner");
+    assert.equal(await workspaceRole(db, org, outsider), null);
+    assert.equal(await isWorkspaceMember(db, org, zed), true);
+    assert.equal(await isWorkspaceMember(db, org, outsider), false);
+    assert.deepEqual(
+      (await workspaceMemberNames(db, org)).map((m) => m.name),
+      ["Amy member", "Zed member"],
+    );
+    assert.deepEqual(
+      await workspaceMemberNames(db, org, [zed, outsider]),
+      [{ id: zed, name: "Zed member" }],
+    );
+    assert.deepEqual(await workspaceMemberNames(db, org, []), []);
+    const ctx = (id: string, kind: "user" | "service" = "user") => ({
+      organizationId: org,
+      actor: { kind, id },
+      permissions: [],
+      tx: db,
+    });
+    assert.equal(await requireWorkspaceMember(ctx(zed)), "viewer");
+    for (const denied of [ctx(outsider), ctx(amy, "service")])
+      await assert.rejects(requireWorkspaceMember(denied), /membership is required/);
+    await setMembership(db, org, zed, null);
+    await assert.rejects(requireWorkspaceMember(ctx(zed)), /membership is required/);
+  },
+);

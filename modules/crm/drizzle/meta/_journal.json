@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1793128028834,
+      "tag": "0000_deals",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793483703733,
+      "tag": "0001_pipelines_activities",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796690060090,
+      "tag": "0002_colossal_zeigeist",
+      "breakpoints": true
+    }
+  ]
+}

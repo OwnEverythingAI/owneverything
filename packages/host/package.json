@@ -1,0 +1,70 @@
+{
+  "name": "@owneverything/host",
+  "version": "0.5.0",
+  "description": "The OwnEverything web shell, server handlers, platform factory, and operator CLIs. A customer repository composes it.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "packages/host"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/packages/host#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    "./web": "./src/web.ts",
+    "./team": "./src/team.tsx",
+    "./notifications": "./src/notifications.tsx",
+    "./audit": "./src/audit.tsx",
+    "./approvals": "./src/approvals.tsx",
+    "./catalog": "./src/catalog.tsx",
+    "./compose": "./src/compose.ts",
+    "./server": "./src/server/index.ts",
+    "./server-entry": "./src/server/entry.ts",
+    "./cli": "./src/cli/index.ts",
+    "./plugin-installer": "./src/cli/plugin-installer.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx --test 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.3.0",
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/core": "workspace:*",
+    "@owneverything/ui": "workspace:*",
+    "@phosphor-icons/react": "2.1.10",
+    "@tanstack/react-query": "5.108.6",
+    "zod": "^4.0.0",
+    "drizzle-orm": "0.45.4"
+  },
+  "peerDependencies": {
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.169.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.169.4",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "tsx": "4.23.15",
+    "vite": "8.3.5"
+  }
+}

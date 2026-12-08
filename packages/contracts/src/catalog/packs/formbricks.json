@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 2,
+  "id": "formbricks",
+  "name": "Formbricks",
+  "version": "1.0.0",
+  "description": "Open-source surveys and customer feedback intake with Standard Webhooks delivery and triage recipes.",
+  "category": "support",
+  "trustTier": "curated",
+  "ssoSupport": "oidc_free",
+  "instance": {
+    "defaultBaseUrl": "https://app.formbricks.com",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/api/v1/management/surveys"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "x-api-key",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "Management API Key",
+        "type": "secret",
+        "required": true,
+        "description": "Formbricks Management API key sent in the x-api-key header."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Signing Secret",
+        "type": "secret",
+        "required": false,
+        "description": "Standard Webhooks / Svix signing secret (whsec_...) for inbound survey response webhooks."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_surveys",
+        "description": "List surveys configured in a Formbricks environment.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of surveys to return."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/management/surveys",
+          "query": {
+            "limit": "{{input.limit}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "surveys": "data"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "list_responses",
+        "description": "List customer survey responses from Formbricks.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "surveyId": {
+              "type": "string",
+              "description": "Optional survey ID filter."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of responses to return."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/management/responses",
+          "query": {
+            "surveyId": "{{input.surveyId}}",
+            "limit": "{{input.limit}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "responses": "data"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "create_webhook",
+        "description": "Register a new outbound webhook subscription in Formbricks.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "description": "Display name for the webhook subscription."
+            },
+            "url": {
+              "type": "string",
+              "description": "Destination HTTPS webhook URL."
+            },
+            "triggers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Formbricks trigger names (for example responseFinished)."
+            },
+            "surveyIds": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Optional list of survey IDs to scope the webhook."
+            }
+          },
+          "required": ["url", "triggers"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/management/webhooks",
+          "body": {
+            "name": "{{input.name}}",
+            "url": "{{input.url}}",
+            "triggers": "{{input.triggers}}",
+            "surveyIds": "{{input.surveyIds}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "id": "data.id",
+            "url": "data.url",
+            "triggers": "data.triggers"
+          },
+          "maxBytes": 16384
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "formbricks-responses",
+        "verifier": {
+          "kind": "standard_webhooks_svix",
+          "secretKey": "webhookSecret",
+          "toleranceSeconds": 300
+        },
+        "deliveryIdPath": "data.id",
+        "deliveryIdHeader": "webhook-id",
+        "eventTypePath": "event",
+        "events": [
+          {
+            "externalEvent": "responseFinished",
+            "eventSlug": "response_finished",
+            "description": "Fired when a respondent completes a Formbricks survey.",
+            "extract": {
+              "responseId": {
+                "path": "data.id",
+                "type": "string"
+              },
+              "surveyId": {
+                "path": "data.surveyId",
+                "type": "string"
+              },
+              "personEmail": {
+                "path": "data.personAttributes.email",
+                "type": "string"
+              },
+              "summary": {
+                "path": "data.data.summary",
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Formbricks",
+      "path": "/environments"
+    }
+  },
+  "starterRecipes": [
+    {
+      "id": "formbricks-feedback-triage",
+      "kind": "automation",
+      "name": "Create Support ticket on completed feedback survey",
+      "description": "When ext.formbricks.response_finished fires, open a Support triage ticket for customer feedback.",
+      "enabledByDefault": false,
+      "config": {
+        "triggerEvent": "ext.formbricks.response_finished",
+        "action": "support.ticket.create",
+        "template": {
+          "subject": "Survey feedback ({{event.surveyId}})",
+          "description": "Formbricks response {{event.responseId}} from {{event.personEmail}}: {{event.summary}}"
+        }
+      }
+    }
+  ],
+  "deploy": {
+    "runtimeClass": "light",
+    "image": "ghcr.io/formbricks/formbricks:latest@sha256:a22854ff11a31fcc0115be0332ccb3adaa27d2b24dc0d1c527832ce341b06762",
+    "licenseSpdx": "AGPL-3.0-only",
+    "port": 3000,
+    "healthPath": "/api/health",
+    "postgres": {
+      "database": "formbricks",
+      "role": "formbricks",
+      "envVar": "DATABASE_URL"
+    },
+    "env": {
+      "WEBAPP_URL": "${COMPANION_PUBLIC_URL}",
+      "NEXTAUTH_URL": "${COMPANION_PUBLIC_URL}",
+      "NEXTAUTH_SECRET": "${COMPANION_APP_SECRET}",
+      "ENCRYPTION_KEY": "${COMPANION_ENCRYPTION_KEY}",
+      "CRON_SECRET": "${COMPANION_CRON_SECRET}",
+      "TELEMETRY_DISABLED": "1"
+    },
+    "bootstrap": {
+      "kind": "none"
+    }
+  }
+}

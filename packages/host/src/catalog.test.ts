@@ -1,0 +1,628 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  RouterProvider,
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/react-router";
+import {
+  APP_CATALOG,
+  BUNDLED_INTEGRATION_CATALOG,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
+  ExternalAppManifest,
+  PLUGIN_API_VERSION,
+  STARTER_APP_IDS,
+  getBundledIntegrationPack,
+  type ExternalAppView,
+  type PluginManifest,
+} from "@owneverything/contracts";
+import type { ActionClient, WebModule } from "@owneverything/core/web";
+import {
+  APP_CATEGORY_LABELS,
+  CATALOG_CATEGORIES,
+  CatalogContent,
+  ExternalAppManifestDiffSchema,
+  buildConfigurePayload,
+  buildCustomTrustReview,
+  buildExternalConfigurePayload,
+  buildExternalInstallPayload,
+  buildReadOnlyCatalogApps,
+  createConfigDraft,
+  createConfigDraftFromFields,
+  curatedPackToolSummary,
+  defaultCuratedCatalogEntries,
+  extractHttpToolApprovalOverrides,
+  extractInboundWebhookEventOptions,
+  filterCatalogApps,
+  filterCuratedCatalogEntries,
+  filterExternalApps,
+  formatSsoSupportBadge,
+  resolveCatalogVersionAvailable,
+  summarizeManifestDiff,
+} from "./catalog.tsx";
+import { filterEnabledModules } from "./context.ts";
+import { WorkspaceShell } from "./shell/workspace-shell.tsx";
+
+test("CATALOG_CATEGORIES includes every AppCategory present in APP_CATALOG", () => {
+  const expected = new Set(APP_CATALOG.map((entry) => entry.category));
+  assert.equal(CATALOG_CATEGORIES.length, expected.size);
+  for (const item of CATALOG_CATEGORIES) {
+    assert.ok(expected.has(item.id));
+    assert.equal(item.label, APP_CATEGORY_LABELS[item.id]);
+  }
+});
+
+test("buildReadOnlyCatalogApps maps APP_CATALOG with enabled status and no secrets", () => {
+  const apps = buildReadOnlyCatalogApps(["projects", "crm"]);
+  assert.equal(apps.length, APP_CATALOG.length);
+  const projects = apps.find((a) => a.id === "projects")!;
+  const crm = apps.find((a) => a.id === "crm")!;
+  const support = apps.find((a) => a.id === "support")!;
+  assert.equal(projects.enabled, true);
+  assert.equal(projects.starter, true);
+  assert.equal(crm.enabled, true);
+  assert.equal(crm.starter, false);
+  assert.equal(support.enabled, false);
+  assert.deepEqual(support.secretKeys, []);
+  assert.deepEqual(support.config, {});
+});
+
+test("filterCatalogApps filters by starter, category, and case-insensitive search fields", () => {
+  const apps = buildReadOnlyCatalogApps([...STARTER_APP_IDS]);
+
+  assert.equal(filterCatalogApps(apps, "", "all").length, APP_CATALOG.length);
+  assert.deepEqual(
+    filterCatalogApps(apps, "", "starter").map((a) => a.id),
+    [...STARTER_APP_IDS],
+  );
+  assert.deepEqual(
+    filterCatalogApps(apps, "", "revenue").map((a) => a.id),
+    ["crm"],
+  );
+  // Matches by name, description, id, and category label
+  assert.deepEqual(
+    filterCatalogApps(apps, "  Support ", "all").map((a) => a.id),
+    ["support", "ops", "reports"],
+  );
+  assert.deepEqual(
+    filterCatalogApps(apps, "canned replies", "all").map((a) => a.id),
+    ["support"],
+  );
+  assert.deepEqual(
+    filterCatalogApps(apps, "pull requests", "all").map((a) => a.id),
+    ["github"],
+  );
+  assert.deepEqual(
+    filterCatalogApps(apps, "remote-plugins", "all").map((a) => a.id),
+    ["remote-plugins"],
+  );
+  assert.deepEqual(
+    filterCatalogApps(apps, "Communication", "all").map((a) => a.id),
+    ["messaging", "inbox"],
+  );
+});
+
+test("buildConfigurePayload validates URLs, omits blank secrets, and routes cleared fields to clearKeys", () => {
+  const supportBase = buildReadOnlyCatalogApps(["support"]).find(
+    (a) => a.id === "support",
+  )!;
+  const configuredSupport = {
+    ...supportBase,
+    configured: true,
+    config: {
+      defaultSlaHours: "12",
+      inboundWebhookUrl: "https://hooks.example.test/support",
+    },
+    secretKeys: ["webhookSecret"],
+  };
+
+  // Untouched secret is omitted; non-secret updates stay in config.
+  const draft1 = createConfigDraft(configuredSupport);
+  draft1.configValues["defaultSlaHours"] = "24";
+  const payload1 = buildConfigurePayload(configuredSupport, draft1);
+  assert.deepEqual(payload1, {
+    appId: "support",
+    config: {
+      defaultSlaHours: "24",
+      inboundWebhookUrl: "https://hooks.example.test/support",
+    },
+  });
+
+  // Clearing optional url/string and clearing stored secret routes both to clearKeys without overlap.
+  const draft2 = createConfigDraft(configuredSupport);
+  draft2.configValues["inboundWebhookUrl"] = "";
+  draft2.clearSecrets.add("webhookSecret");
+  draft2.secretDrafts["webhookSecret"] = "should-be-ignored-when-clearing";
+  const payload2 = buildConfigurePayload(configuredSupport, draft2);
+  assert.deepEqual(payload2, {
+    appId: "support",
+    config: { defaultSlaHours: "12" },
+    clearKeys: ["inboundWebhookUrl", "webhookSecret"],
+  });
+
+  // Setting a new secret places it in secrets only.
+  const draft3 = createConfigDraft(supportBase);
+  draft3.configValues["inboundWebhookUrl"] = "https://hooks.example.test/new";
+  draft3.secretDrafts["webhookSecret"] = "whsec_live_123";
+  const payload3 = buildConfigurePayload(supportBase, draft3);
+  assert.deepEqual(payload3, {
+    appId: "support",
+    config: { inboundWebhookUrl: "https://hooks.example.test/new" },
+    secrets: { webhookSecret: "whsec_live_123" },
+  });
+
+  // Invalid URL throws descriptive error before calling server.
+  const draftBadUrl = createConfigDraft(supportBase);
+  draftBadUrl.configValues["inboundWebhookUrl"] = "ftp://invalid.example.test";
+  assert.throws(
+    () => buildConfigurePayload(supportBase, draftBadUrl),
+    /must use http or https/,
+  );
+
+  const draftMalformedUrl = createConfigDraft(supportBase);
+  draftMalformedUrl.configValues["inboundWebhookUrl"] = "not-a-url";
+  assert.throws(
+    () => buildConfigurePayload(supportBase, draftMalformedUrl),
+    /must be a valid http\(s\) URL/,
+  );
+});
+
+test("CatalogContent SSR renders read-only for demo and non-owners, and controls for owners", () => {
+  const starterWorkspace = {
+    mode: "demo" as const,
+    setupRequired: false,
+    user: null,
+    access: false,
+    permissions: [],
+    enabledApps: [...STARTER_APP_IDS],
+  };
+
+  const demoHtml = renderToStaticMarkup(
+    createElement(CatalogContent, {
+      workspace: starterWorkspace,
+      Dialog: "dialog",
+    }),
+  );
+  assert.match(demoHtml, /App Catalog/);
+  assert.match(demoHtml, /aria-label="Search applications"/);
+  assert.match(demoHtml, />All</);
+  assert.match(demoHtml, />Starter</);
+  assert.match(demoHtml, />Revenue</);
+  assert.match(demoHtml, /Starter applications are enabled by default/);
+  assert.doesNotMatch(demoHtml, />Enable</);
+  assert.doesNotMatch(demoHtml, />Disable</);
+  assert.doesNotMatch(demoHtml, />Configure</);
+
+  const editorClient: ActionClient = {
+    permissions: ["project:read", "project:write"],
+    async execute() {
+      return [];
+    },
+  };
+  const editorHtml = renderToStaticMarkup(
+    createElement(CatalogContent, {
+      workspace: {
+        ...starterWorkspace,
+        mode: "local",
+        user: { id: "u1", name: "Editor" },
+        access: true,
+        permissions: [...editorClient.permissions],
+      },
+      actions: editorClient,
+      Dialog: "dialog",
+    }),
+  );
+  assert.match(
+    editorHtml,
+    /Only workspace owners can enable, disable, or configure applications/,
+  );
+  assert.doesNotMatch(editorHtml, />Enable</);
+  assert.doesNotMatch(editorHtml, />Configure</);
+
+  const ownerClient: ActionClient = {
+    permissions: ["app:manage", "project:read"],
+    async execute() {
+      return [];
+    },
+  };
+  const ownerHtml = renderToStaticMarkup(
+    createElement(CatalogContent, {
+      workspace: {
+        ...starterWorkspace,
+        mode: "local",
+        user: { id: "u0", name: "Owner" },
+        access: true,
+        permissions: [...ownerClient.permissions],
+      },
+      actions: ownerClient,
+      Dialog: "dialog",
+    }),
+  );
+  assert.match(
+    ownerHtml,
+    /Manage starter and catalog applications enabled in this workspace/,
+  );
+  assert.match(ownerHtml, />Enable</);
+  assert.match(ownerHtml, />Disable</);
+  assert.match(ownerHtml, />Configure</);
+  assert.match(ownerHtml, /Loading applications…/);
+  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Enable<\/button>/);
+  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Disable<\/button>/);
+  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Configure<\/button>/);
+});
+
+function stubWebModule(name: string, title: string): WebModule {
+  const manifest: PluginManifest = {
+    name,
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: [],
+    permissions: [],
+    publishes: [],
+    subscribes: [],
+    actions: [],
+  };
+  return {
+    manifest,
+    title,
+    description: `${title} description`,
+    component: () => null,
+  };
+}
+
+async function renderShellHtml(
+  allModules: readonly WebModule[],
+  enabledApps: readonly string[],
+): Promise<string> {
+  const enabledModules = filterEnabledModules(allModules, enabledApps);
+  const rootRoute = createRootRoute({
+    beforeLoad: () => ({
+      host: { modules: allModules },
+      workspace: {
+        mode: "demo" as const,
+        setupRequired: false,
+        user: null,
+        access: false,
+        permissions: [] as string[],
+        enabledApps: [...enabledApps],
+      },
+    }),
+    component: () =>
+      createElement(WorkspaceShell, {
+        modules: enabledModules,
+        signedIn: false,
+        children: createElement("div", null, "Body"),
+      }),
+  });
+  const indexRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/",
+    component: () => createElement("div"),
+  });
+  const moduleRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: "/$module",
+    component: () => createElement("div"),
+  });
+  const router = createRouter({
+    routeTree: rootRoute.addChildren([indexRoute, moduleRoute]),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
+  });
+  await router.load();
+  return renderToStaticMarkup(createElement(RouterProvider, { router }));
+}
+
+test("WorkspaceShell partitions app modules before host modules with a rail divider and omits disabled catalog apps", async () => {
+  const modules = [
+    stubWebModule("projects", "Projects"),
+    stubWebModule("documents", "Documents"),
+    stubWebModule("memory", "Memory"),
+    stubWebModule("agents", "Agents"),
+    stubWebModule("approvals", "Approvals"),
+    stubWebModule("catalog", "App Catalog"),
+    stubWebModule("notifications", "Notifications"),
+    stubWebModule("audit", "Audit"),
+    stubWebModule("team", "Team"),
+    // Intentionally place crm after host modules to verify shell partitioning.
+    stubWebModule("crm", "CRM"),
+    stubWebModule("support", "Support"),
+  ];
+
+  const starterHtml = await renderShellHtml(modules, [...STARTER_APP_IDS]);
+  assert.match(starterHtml, /aria-label="Overview"/);
+  assert.match(starterHtml, /aria-label="Projects"/);
+  assert.match(starterHtml, /aria-label="Documents"/);
+  assert.match(starterHtml, /aria-label="Memory"/);
+  assert.match(starterHtml, /aria-label="Agents"/);
+  assert.match(starterHtml, /aria-label="Approvals"/);
+  assert.match(starterHtml, /aria-label="App Catalog"/);
+  assert.match(starterHtml, /aria-label="Notifications"/);
+  assert.match(starterHtml, /aria-label="Audit"/);
+  assert.match(starterHtml, /aria-label="Team"/);
+  assert.match(starterHtml, /class="rail-divider"/);
+  assert.doesNotMatch(starterHtml, /aria-label="CRM"/);
+  assert.doesNotMatch(starterHtml, /aria-label="Support"/);
+
+  const withCrmHtml = await renderShellHtml(modules, [...STARTER_APP_IDS, "crm"]);
+  assert.match(withCrmHtml, /aria-label="CRM"/);
+  const crmIndex = withCrmHtml.indexOf('aria-label="CRM"');
+  const dividerIndex = withCrmHtml.indexOf('class="rail-divider"');
+  const catalogIndex = withCrmHtml.indexOf('aria-label="App Catalog"');
+  assert.ok(crmIndex > 0 && dividerIndex > crmIndex && catalogIndex > dividerIndex);
+});
+
+test("external app catalog helpers filter and build install/configure payloads without leaking secrets", () => {
+  const manifest = ExternalAppManifest.parse({
+    id: "ref-app",
+    name: "Reference External App",
+    version: "0.5.0",
+    description: "Syncs tasks to memory",
+    category: "extensions",
+    baseUrl: "http://127.0.0.1:4100",
+    setupSchema: [
+      { key: "notePrefix", label: "Note Prefix", type: "string" },
+      { key: "apiKey", label: "API Key", type: "secret" },
+    ],
+  });
+
+  const installDraft = createConfigDraftFromFields(manifest.setupSchema);
+  installDraft.configValues["notePrefix"] = "[Ref]";
+  installDraft.secretDrafts["apiKey"] = "sk-ext-1234";
+  const installPayload = buildExternalInstallPayload(
+    manifest,
+    "http://127.0.0.1:4100/app.json",
+    installDraft,
+  );
+  assert.deepEqual(installPayload, {
+    manifest,
+    manifestUrl: "http://127.0.0.1:4100/app.json",
+    enabled: true,
+    config: { notePrefix: "[Ref]" },
+    secrets: { apiKey: "sk-ext-1234" },
+  });
+
+  const view: ExternalAppView = {
+    id: "11111111-1111-4111-8111-111111111111",
+    slug: manifest.id,
+    name: manifest.name,
+    version: manifest.version,
+    description: manifest.description,
+    category: "extensions",
+    agentId: "external-app:11111111-1111-4111-8111-111111111111",
+    manifestUrl: "http://127.0.0.1:4100/app.json",
+    manifest,
+    state: "enabled",
+    enabled: true,
+    configured: true,
+    config: { notePrefix: "[Ref]" },
+    secretKeys: ["apiKey"],
+    hasWebhookSecret: true,
+    webhookSecretVersion: 1,
+    autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+    capabilities: [],
+    subscribes: [],
+    setupSchema: manifest.setupSchema,
+    registeredBy: "user-1",
+    responsibleUserId: "user-1",
+    healthStatus: "healthy",
+    lastHealthCheckAt: null,
+    lastHealthError: null,
+    rowVersion: 1,
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  assert.equal(filterExternalApps([view], "", "all").length, 1);
+  assert.equal(filterExternalApps([view], "", "starter").length, 0);
+  assert.equal(filterExternalApps([view], "memory", "extensions").length, 1);
+  assert.equal(filterExternalApps([view], "nope", "all").length, 0);
+
+  const editDraft = createConfigDraftFromFields(view.setupSchema, view.config);
+  editDraft.clearSecrets.add("apiKey");
+  const configPayload = buildExternalConfigurePayload(view, editDraft);
+  assert.deepEqual(configPayload, {
+    id: view.id,
+    expectedVersion: 1,
+    config: { notePrefix: "[Ref]" },
+    clearKeys: ["apiKey"],
+  });
+});
+
+test("curated integrations library helpers format SSO badges, tool counts, filters, and update badges", () => {
+  const entries = defaultCuratedCatalogEntries();
+  assert.equal(entries.length, 7);
+  assert.deepEqual(
+    entries.map((e) => e.id).sort(),
+    ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+  );
+
+  assert.deepEqual(formatSsoSupportBadge("oidc_free"), {
+    label: "OIDC Included",
+    hue: "green",
+  });
+  assert.deepEqual(formatSsoSupportBadge("enterprise_paywalled"), {
+    label: "Upstream SSO Paywall",
+    hue: "amber",
+  });
+  assert.deepEqual(formatSsoSupportBadge("api_key_only"), {
+    label: "API Key",
+    hue: "gray",
+  });
+
+  assert.equal(curatedPackToolSummary("documenso").label, "3 tools");
+  assert.equal(curatedPackToolSummary("n8n").label, "2 tools + MCP");
+  assert.equal(curatedPackToolSummary("listmonk").httpToolCount, 4);
+
+  assert.equal(filterCuratedCatalogEntries(entries, "", "all").length, 7);
+  assert.equal(filterCuratedCatalogEntries(entries, "", "starter").length, 0);
+  assert.deepEqual(
+    filterCuratedCatalogEntries(entries, "", "revenue").map((e) => e.id),
+    ["documenso", "calcom"],
+  );
+  assert.deepEqual(
+    filterCuratedCatalogEntries(entries, "OIDC Included", "all").map(
+      (e) => e.id,
+    ),
+    ["documenso", "listmonk", "formbricks"],
+  );
+
+  const availableFromCatalog = resolveCatalogVersionAvailable(
+    { slug: "documenso", version: "0.9.0", catalogVersionAvailable: null },
+    BUNDLED_INTEGRATION_CATALOG.entries,
+  );
+  assert.equal(availableFromCatalog, "1.0.0");
+
+  const upToDate = resolveCatalogVersionAvailable(
+    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: null },
+    BUNDLED_INTEGRATION_CATALOG.entries,
+  );
+  assert.equal(upToDate, null);
+
+  const explicitUpdate = resolveCatalogVersionAvailable(
+    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: "1.2.0" },
+    BUNDLED_INTEGRATION_CATALOG.entries,
+  );
+  assert.equal(explicitUpdate, "1.2.0");
+});
+
+test("CatalogContent SSR renders the Curated Integrations Library with all 6 packs and badges", () => {
+  const html = renderToStaticMarkup(
+    createElement(CatalogContent, {
+      workspace: {
+        mode: "demo",
+        setupRequired: false,
+        user: null,
+        access: false,
+        permissions: [],
+        enabledApps: [...STARTER_APP_IDS],
+      },
+      Dialog: "dialog",
+    }),
+  );
+  assert.match(html, /Curated Integrations Library/);
+  for (const name of [
+    "Documenso",
+    "Cal.com",
+    "Listmonk",
+    "PostHog",
+    "Formbricks",
+    "n8n",
+  ]) {
+    assert.match(html, new RegExp(name.replace(".", "\\.")));
+  }
+  assert.match(html, />Curated</);
+  assert.match(html, />OIDC Included</);
+  assert.match(html, />Upstream SSO Paywall</);
+  assert.match(html, /2 tools \+ MCP/);
+  // Demo mode remains strictly read-only without Connect/Configure buttons
+  assert.doesNotMatch(html, />Connect</);
+  assert.doesNotMatch(html, />Configure</);
+});
+
+test("v2 pack install/configure builders preserve connection fields, opt-in webhooks, and per-tool approval overrides", () => {
+  const documenso = getBundledIntegrationPack("documenso")!;
+  const webhookOptions = extractInboundWebhookEventOptions(documenso);
+  assert.deepEqual(
+    webhookOptions.map((o) => o.eventSlug),
+    ["document_signed", "document_rejected"],
+  );
+
+  const defaultOverrides = extractHttpToolApprovalOverrides(documenso);
+  assert.deepEqual(defaultOverrides, {
+    "ext.documenso.list_documents": "auto",
+    "ext.documenso.get_document": "auto",
+    "ext.documenso.send_envelope": "always_approve",
+  });
+
+  const draft = createConfigDraftFromFields(documenso.connection.fields);
+  draft.secretDrafts["apiKey"] = "api_live_secret_123";
+  const payload = buildExternalInstallPayload(
+    documenso,
+    "https://integrations.owneverything.org/packs/documenso.json",
+    draft,
+    {
+      baseUrl: "https://sign.example.test",
+      trustTier: "curated",
+      enabledWebhookEvents: [],
+      toolApprovalOverrides: defaultOverrides,
+    },
+  );
+  assert.equal(payload.baseUrl, "https://sign.example.test");
+  assert.equal(payload.trustTier, "curated");
+  assert.deepEqual(payload.enabledWebhookEvents, []);
+  assert.deepEqual(payload.secrets, { apiKey: "api_live_secret_123" });
+  assert.deepEqual(payload.toolApprovalOverrides, defaultOverrides);
+});
+
+test("buildCustomTrustReview enforces structural external_effect floor until verifiedRead is explicitly opted in", () => {
+  const customPostHog = ExternalAppManifest.parse({
+    ...getBundledIntegrationPack("posthog")!,
+    trustTier: "custom",
+  });
+
+  // Unconfirmed custom pack floors POST run_query at external_effect
+  const unconfirmed = buildCustomTrustReview(customPostHog, [], []);
+  assert.equal(unconfirmed.isUnverified, true);
+  assert.equal(unconfirmed.warningTitle, "Unverified custom pack");
+  assert.equal(unconfirmed.targetHost, "us.posthog.com");
+  assert.equal(unconfirmed.inboundWebhooks.length, 1);
+  assert.deepEqual(unconfirmed.inboundWebhooks[0]?.eventSlugs, [
+    "action_triggered",
+  ]);
+
+  const runQueryUnconfirmed = unconfirmed.httpTools.find(
+    (t) => t.name === "run_query",
+  )!;
+  assert.equal(runQueryUnconfirmed.method, "POST");
+  assert.equal(runQueryUnconfirmed.verifiedReadRequested, true);
+  assert.equal(runQueryUnconfirmed.verifiedReadConfirmed, false);
+  assert.equal(runQueryUnconfirmed.effectiveRiskTier, "external_effect");
+
+  // Once owner explicitly opts in to verifiedRead for run_query, effective tier becomes read
+  const confirmed = buildCustomTrustReview(customPostHog, [], ["run_query"]);
+  const runQueryConfirmed = confirmed.httpTools.find(
+    (t) => t.name === "run_query",
+  )!;
+  assert.equal(runQueryConfirmed.verifiedReadConfirmed, true);
+  assert.equal(runQueryConfirmed.effectiveRiskTier, "read");
+});
+
+test("summarizeManifestDiff parses diff responses and formats human-readable review lines", () => {
+  const diff = ExternalAppManifestDiffSchema.parse({
+    versionChanged: { from: "1.0.0", to: "1.1.0" },
+    baseUrlChanged: {
+      from: "https://app.documenso.com",
+      to: "https://eu.documenso.com",
+    },
+    addedTools: [
+      {
+        name: "delete_document",
+        method: "DELETE",
+        riskTier: "external_effect",
+        defaultApproval: "always_approve",
+      },
+    ],
+    removedTools: ["send_envelope"],
+    changedTools: [
+      { name: "list_documents", fromRisk: "read", toRisk: "admin" },
+    ],
+    addedWebhooks: ["document_opened"],
+    removedWebhooks: ["document_rejected"],
+    addedActions: ["crm.deal.update"],
+    removedActions: [],
+    hasChanges: true,
+  });
+
+  const lines = summarizeManifestDiff(diff);
+  assert.ok(lines.some((line) => line.includes("v1.0.0 -> v1.1.0")));
+  assert.ok(lines.some((line) => line.includes("eu.documenso.com")));
+  assert.ok(lines.some((line) => line.includes("delete_document")));
+  assert.ok(lines.some((line) => line.includes("send_envelope")));
+  assert.ok(lines.some((line) => line.includes("read -> admin")));
+  assert.ok(lines.some((line) => line.includes("document_opened")));
+  assert.ok(lines.some((line) => line.includes("crm.deal.update")));
+});

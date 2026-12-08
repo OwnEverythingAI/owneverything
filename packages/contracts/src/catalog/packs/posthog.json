@@ -1,0 +1,218 @@
+{
+  "schemaVersion": 2,
+  "id": "posthog",
+  "name": "PostHog",
+  "version": "1.0.0",
+  "description": "Product analytics for running audited HogQL read queries, inspecting insights, and capturing product events.",
+  "category": "operations",
+  "trustTier": "curated",
+  "ssoSupport": "enterprise_paywalled",
+  "instance": {
+    "defaultBaseUrl": "https://us.posthog.com",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/api/users/@me/"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "Authorization",
+      "prefix": "Bearer ",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "Personal API Key",
+        "type": "secret",
+        "required": true,
+        "description": "PostHog personal API key with query and insight read scopes.",
+        "placeholder": "phx_..."
+      },
+      {
+        "key": "projectApiKey",
+        "label": "Project API Key",
+        "type": "string",
+        "required": false,
+        "description": "Optional PostHog project capture key used by capture_event.",
+        "placeholder": "phc_..."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Header Secret",
+        "type": "secret",
+        "required": false,
+        "description": "Shared secret verified against the x-posthog-webhook-secret request header."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "run_query",
+        "description": "Execute a read-only HogQL analytics query against a PostHog project.",
+        "riskTier": "read",
+        "verifiedRead": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "projectId": {
+              "type": "string",
+              "description": "PostHog project ID."
+            },
+            "query": {
+              "type": "string",
+              "description": "Read-only HogQL SELECT query to execute."
+            }
+          },
+          "required": ["projectId", "query"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/projects/{{input.projectId}}/query/",
+          "body": {
+            "query": {
+              "kind": "HogQLQuery",
+              "query": "{{input.query}}"
+            }
+          }
+        },
+        "response": {
+          "pick": {
+            "columns": "columns",
+            "results": "results"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "list_insights",
+        "description": "List saved analytics insights in a PostHog project.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "projectId": {
+              "type": "string",
+              "description": "PostHog project ID."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Maximum number of insights to return."
+            },
+            "search": {
+              "type": "string",
+              "description": "Optional search string for filtering insight names."
+            }
+          },
+          "required": ["projectId"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/projects/{{input.projectId}}/insights/",
+          "query": {
+            "limit": "{{input.limit}}",
+            "search": "{{input.search}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "insights": "results",
+            "count": "count"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "capture_event",
+        "description": "Capture a structured analytics event in PostHog.",
+        "riskTier": "external_effect",
+        "defaultApproval": "auto",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "event": {
+              "type": "string",
+              "description": "PostHog event name to record."
+            },
+            "distinctId": {
+              "type": "string",
+              "description": "Distinct user or account identifier."
+            },
+            "properties": {
+              "type": "object",
+              "description": "Optional flat event properties."
+            }
+          },
+          "required": ["event", "distinctId"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/capture/",
+          "body": {
+            "api_key": "{{config.projectApiKey}}",
+            "event": "{{input.event}}",
+            "distinct_id": "{{input.distinctId}}",
+            "properties": "{{input.properties}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "status": "status"
+          },
+          "maxBytes": 8192
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "posthog-actions",
+        "verifier": {
+          "kind": "header_secret",
+          "headerName": "x-posthog-webhook-secret",
+          "secretKey": "webhookSecret"
+        },
+        "deliveryIdPath": "event.uuid",
+        "eventTypePath": "event.event",
+        "events": [
+          {
+            "externalEvent": "action.triggered",
+            "eventSlug": "action_triggered",
+            "description": "Fired when a PostHog webhook destination delivers an action trigger.",
+            "extract": {
+              "actionName": {
+                "path": "action.name",
+                "type": "string"
+              },
+              "distinctId": {
+                "path": "person.distinct_id",
+                "type": "string"
+              },
+              "personEmail": {
+                "path": "person.properties.email",
+                "type": "string"
+              },
+              "timestamp": {
+                "path": "event.timestamp",
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "PostHog",
+      "path": "/insights"
+    }
+  }
+}

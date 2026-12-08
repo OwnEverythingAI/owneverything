@@ -1,0 +1,35 @@
+# OwnEverything — 1-click Render Blueprint (Web + Embedded Worker + Postgres 17).
+# See deploy/README.md for post-deploy first-owner setup.
+
+databases:
+  - name: owneverything-db
+    postgresMajorVersion: "17"
+    plan: basic-256mb
+
+services:
+  - type: web
+    name: owneverything
+    runtime: docker
+    plan: standard
+    dockerfilePath: ./deploy/Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: owneverything-db
+          property: connectionString
+      - key: OWNEVERYTHING_AUTH_MODE
+        value: local
+      - key: OWNEVERYTHING_ORGANIZATION_ID
+        value: workspace
+      - key: OWNEVERYTHING_AUTH_SECRET
+        generateValue: true
+      # Set to the exact HTTPS origin of this service (no trailing slash),
+      # e.g. https://owneverything.onrender.com or your custom domain.
+      - key: OWNEVERYTHING_PUBLIC_URL
+        sync: false
+      # Generate locally with `openssl rand -base64 32` (exact 32 base64-encoded bytes).
+      # Keep stable across restarts so saved provider API keys stay readable.
+      - key: OWNEVERYTHING_AGENT_ENCRYPTION_KEY
+        sync: false

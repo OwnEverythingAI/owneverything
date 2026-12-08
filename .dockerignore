@@ -1,0 +1,18 @@
+# Keep the build context to tracked source. Dependencies and output are rebuilt.
+**/node_modules
+**/.output
+**/.output-migrate
+**/.nitro
+**/.tanstack
+**/dist
+**/test-results
+**/playwright-report
+**/coverage
+**/*.tsbuildinfo
+.git
+.github
+.claude
+**/.env
+**/.env.*
+!**/.env.example
+**/.DS_Store

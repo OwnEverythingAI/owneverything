@@ -1,0 +1,1 @@
+ALTER TABLE "agents_onboarding" ADD CONSTRAINT "agents_onboarding_organization_id_connection_id_agents_connections_organization_id_id_fk" FOREIGN KEY ("organization_id","connection_id") REFERENCES "public"."agents_connections"("organization_id","id") ON DELETE no action ON UPDATE no action;

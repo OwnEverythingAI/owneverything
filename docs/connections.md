@@ -1,0 +1,33 @@
+# External Connections & Capability Ports
+
+OwnEverything separates **domain capability ports** in `@owneverything/contracts`, **credential storage and locking** in `@owneverything/core`, and **vendor or broker adapters** composed at startup. This keeps self-hosting at two containers (`app` + `postgres`, Apache 2.0) while allowing optional out-of-process credential brokers such as Nango when needed.
+
+## Core Connections Vault (`workspace_connections`)
+
+`@owneverything/core` owns a shared `workspace_connections` table and `workspace.connection.*` actions (`list`, `get`, `create`, `update`, `disconnect`):
+
+- **Scopes & privacy:**
+  - `workspace`: Shared workspace credentials managed exclusively by live workspace `owner` members (`connection:manage`).
+  - `member`: Personal connections owned by a single member (`ownerUserId`). Owners never gain implicit visibility into another member's private connections.
+- **Sealed secrets:** Secrets (`accessToken`, `refreshToken`, `apiKey`, `webhookSecret`, etc.) are sealed at rest with AES-256-GCM using `OWNEVERYTHING_CONNECTION_ENCRYPTION_KEY` (falling back to `OWNEVERYTHING_APP_ENCRYPTION_KEY` or HKDF from `OWNEVERYTHING_AUTH_SECRET`). Ciphertext AAD binds `[organizationId, id, secretVersion]`, so metadata updates preserve encrypted payloads untouched and only `secretKeys` are returned in API views.
+- **Lease-locked token refresh (`refreshConnectionToken`):** Concurrent workers coordinate refreshes using a short-lived database lease (`refresh_locked_until` / `refresh_lock_owner`), calling `OAuthBroker.getAccessToken` strictly outside database transactions so rotating refresh tokens are never invalidated by parallel workers or held open across PgBouncer pools.
+
+## OAuth Brokers (`connections.oauth-broker`)
+
+`OAuthBrokerPort` (`"connections.oauth-broker"`) abstracts OAuth authorization, code exchange, token refresh, and revocation behind two built-in patterns:
+
+1. **Direct OAuth (`createDirectOAuthBroker`):** Self-hosted installations supply their own OAuth `clientId` / `clientSecret` pairs and talk directly to provider token endpoints with zero extra services.
+2. **Nango Broker (`createNangoOAuthBroker` / `nangoOAuthBrokerPlugin`):** When `OWNEVERYTHING_NANGO_URL` and `OWNEVERYTHING_NANGO_SECRET_KEY` are configured on the server, `connections-nango` registers `OAuthBrokerPort` backed by a Nango instance (for example on a Managed Cloud control plane or an opt-in Compose profile). Master OAuth client secrets stay inside Nango while OwnEverything receives scoped access tokens.
+
+## Domain-Shaped Capability Ports
+
+New integration contracts in `@owneverything/contracts` follow domain boundaries rather than vendor names ([ADR 0023](adr/0023-capability-ports-and-adapter-plugins.md)):
+
+| Port Key | Contract | Purpose |
+| --- | --- | --- |
+| `connections.oauth-broker` | `OAuthBroker` | Direct or Nango-brokered OAuth lifecycle |
+| `scm.client` | `ScmClient` | Source-control outbound calls (GitHub, GitLab, Gitea; supersedes `github.client` for new adapters) |
+| `payments.provider` | `PaymentsProvider` | Customer lookup, invoices, and payment links (Stripe, Braintree, etc.) |
+| `inbox.mail` | `InboxProvider` | Mailbox sync and reviewed reply sends |
+| `calendar.provider` | `CalendarProvider` | External calendar busy-time synchronization |
+| `ops.telemetry-store` | `OpsTelemetryStore` | External raw logs/traces/metrics store |

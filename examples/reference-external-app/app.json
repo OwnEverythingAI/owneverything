@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "reference-external-app",
+  "name": "Reference External App",
+  "version": "0.5.0",
+  "description": "Minimal standalone external app verifying signed webhooks and calling back into OwnEverything via /api/mcp.",
+  "category": "extensions",
+  "baseUrl": "http://127.0.0.1:4100",
+  "healthPath": "/health",
+  "webhookPath": "/webhook",
+  "subscribes": [
+    "projects.task.changed",
+    "crm.deal.won",
+    "memory.entry.created"
+  ],
+  "requestedActions": [
+    "memory.entry.search",
+    "memory.entry.get",
+    "memory.entry.create"
+  ],
+  "setupSchema": [
+    {
+      "key": "notePrefix",
+      "label": "Memory Note Prefix",
+      "type": "string",
+      "description": "Optional prefix applied to memory entries written from incoming events.",
+      "placeholder": "[Reference App]"
+    },
+    {
+      "key": "apiKey",
+      "label": "Upstream API Key",
+      "type": "secret",
+      "description": "Optional external service token demonstrating encrypted setupSchema secrets."
+    }
+  ],
+  "webhookTimeoutMs": 10000,
+  "credentialTtlSeconds": 300
+}

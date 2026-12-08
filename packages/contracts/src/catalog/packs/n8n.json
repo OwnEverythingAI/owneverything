@@ -1,0 +1,157 @@
+{
+  "schemaVersion": 2,
+  "id": "n8n",
+  "name": "n8n",
+  "version": "1.0.0",
+  "description": "Workflow automation engine connected over REST API and Streamable HTTP MCP for multi-step orchestration.",
+  "category": "automation",
+  "trustTier": "curated",
+  "ssoSupport": "enterprise_paywalled",
+  "instance": {
+    "defaultBaseUrl": "https://n8n.example.com",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/healthz"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "X-N8N-API-KEY",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "n8n API Key",
+        "type": "secret",
+        "required": true,
+        "description": "n8n REST API key sent in the X-N8N-API-KEY header."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Signing Secret",
+        "type": "secret",
+        "required": false,
+        "description": "HMAC-SHA256 timestamped signing secret for x-n8n-signature workflow completion webhooks."
+      }
+    ]
+  },
+  "outbound": {
+    "mcpServer": {
+      "path": "/mcp"
+    },
+    "httpTools": [
+      {
+        "name": "list_workflows",
+        "description": "List workflows configured in the connected n8n instance.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "active": {
+              "type": "boolean",
+              "description": "Optional filter for active or inactive workflows."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 250,
+              "description": "Maximum number of workflows to return."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/workflows",
+          "query": {
+            "active": "{{input.active}}",
+            "limit": "{{input.limit}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "workflows": "data"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "trigger_webhook",
+        "description": "Trigger an n8n workflow webhook endpoint with a JSON payload.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "webhookPath": {
+              "type": "string",
+              "description": "Webhook path segment registered in n8n under /webhook/."
+            },
+            "payload": {
+              "type": "object",
+              "description": "Optional JSON payload delivered to the n8n workflow."
+            }
+          },
+          "required": ["webhookPath"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/webhook/{{input.webhookPath}}",
+          "body": "{{input.payload}}"
+        },
+        "response": {
+          "maxBytes": 32768
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "n8n-workflows",
+        "verifier": {
+          "kind": "hmac_timestamp_v1",
+          "headerName": "x-n8n-signature",
+          "secretKey": "webhookSecret",
+          "toleranceSeconds": 300
+        },
+        "deliveryIdPath": "executionId",
+        "eventTypePath": "event",
+        "events": [
+          {
+            "externalEvent": "workflow.completed",
+            "eventSlug": "workflow_completed",
+            "description": "Fired when an n8n workflow posts a completion callback to OwnEverything.",
+            "extract": {
+              "executionId": {
+                "path": "executionId",
+                "type": "string"
+              },
+              "workflowId": {
+                "path": "workflowId",
+                "type": "string"
+              },
+              "workflowName": {
+                "path": "workflowName",
+                "type": "string"
+              },
+              "status": {
+                "path": "status",
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "n8n",
+      "path": "/home/workflows"
+    }
+  }
+}

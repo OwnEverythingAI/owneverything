@@ -1,0 +1,593 @@
+import { z } from "zod";
+import { defineEvent } from "./events.ts";
+
+export const STARTER_APP_IDS = [
+  "projects",
+  "documents",
+  "memory",
+  "agents",
+] as const;
+
+export const CATALOG_APP_IDS = [
+  "crm",
+  "support",
+  "messaging",
+  "calendar",
+  "inbox",
+  "github",
+  "ops",
+  "reports",
+  "automations",
+  "remote-plugins",
+] as const;
+
+export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
+
+export const AppId = z.enum(ALL_APP_IDS);
+export type AppId = z.infer<typeof AppId>;
+
+export const AppCategory = z.enum([
+  "work",
+  "knowledge",
+  "agents",
+  "revenue",
+  "support",
+  "communication",
+  "engineering",
+  "operations",
+  "automation",
+  "extensions",
+]);
+export type AppCategory = z.infer<typeof AppCategory>;
+
+export const AppConfigField = z.strictObject({
+  key: z.string().min(1).max(100),
+  label: z.string().min(1).max(100),
+  type: z.enum(["string", "url", "boolean", "secret"]),
+  required: z.boolean().optional(),
+  description: z.string().max(400).optional(),
+  placeholder: z.string().max(200).optional(),
+});
+export type AppConfigField = z.infer<typeof AppConfigField>;
+
+export const AppCatalogEntry = z.strictObject({
+  id: AppId,
+  name: z.string().min(1),
+  category: AppCategory,
+  description: z.string().min(1),
+  starter: z.boolean(),
+  defaultEnabled: z.boolean(),
+  pluginNames: z.array(z.string().min(1)),
+  permissions: z.array(z.string().min(1)),
+  fields: z.array(AppConfigField),
+});
+export type AppCatalogEntry = z.infer<typeof AppCatalogEntry>;
+
+export const APP_CATALOG: readonly AppCatalogEntry[] = [
+  {
+    id: "projects",
+    name: "Projects",
+    category: "work",
+    description:
+      "Projects, tasks, issues, workflow statuses, and workspace request intake.",
+    starter: true,
+    defaultEnabled: true,
+    pluginNames: ["projects"],
+    permissions: ["project:read", "project:write", "onboarding:run"],
+    fields: [
+      {
+        key: "defaultKeyPrefix",
+        label: "Default project key prefix",
+        type: "string",
+        description: "Suggested key prefix for newly created projects.",
+        placeholder: "PROJ",
+      },
+    ],
+  },
+  {
+    id: "documents",
+    name: "Documents",
+    category: "knowledge",
+    description:
+      "Collaborative spaces, rich documents, comments, and file attachments.",
+    starter: true,
+    defaultEnabled: true,
+    pluginNames: ["documents"],
+    permissions: ["documents:read", "documents:write"],
+    fields: [
+      {
+        key: "defaultVisibility",
+        label: "Default space visibility",
+        type: "string",
+        description: "Default visibility applied to new document spaces.",
+        placeholder: "workspace",
+      },
+    ],
+  },
+  {
+    id: "memory",
+    name: "Memory",
+    category: "knowledge",
+    description:
+      "Shared business memory (facts, decisions, playbooks, learnings), Slack capture, reviewed briefs, and replies.",
+    starter: true,
+    defaultEnabled: true,
+    pluginNames: ["memory", "memory-slack-outbound"],
+    permissions: [
+      "memory:read",
+      "memory:write",
+      "memory:configure",
+      "memory:capture",
+      "memory:reply",
+      "memory:send",
+    ],
+    fields: [
+      {
+        key: "slackTeamId",
+        label: "Slack Team ID",
+        type: "string",
+        description: "Workspace Slack team identifier for channel capture.",
+        placeholder: "T01234567",
+      },
+      {
+        key: "slackBotToken",
+        label: "Slack Bot Token",
+        type: "secret",
+        description: "Bot token used for outbound Slack replies.",
+        placeholder: "xoxb-...",
+      },
+      {
+        key: "slackSigningSecret",
+        label: "Slack Signing Secret",
+        type: "secret",
+        description: "Signing secret to verify inbound Slack event payloads.",
+      },
+    ],
+  },
+  {
+    id: "agents",
+    name: "Agents",
+    category: "agents",
+    description:
+      "Managed agent connections, budgets, runs, and workspace-assisted execution.",
+    starter: true,
+    defaultEnabled: true,
+    pluginNames: [
+      "agents",
+      "agents-managed-anthropic",
+      "agents-managed-openai",
+      "agents-managed-openai-compatible",
+      "agents-managed-ollama",
+    ],
+    permissions: ["agents:run", "agents:report", "agents:manage"],
+    fields: [
+      {
+        key: "defaultModel",
+        label: "Default Model",
+        type: "string",
+        description: "Default model identifier for agent runs.",
+        placeholder: "claude-sonnet-4-6",
+      },
+      {
+        key: "anthropicApiKey",
+        label: "Anthropic API Key",
+        type: "secret",
+        description: "Optional workspace Anthropic credential.",
+        placeholder: "sk-ant-...",
+      },
+      {
+        key: "openaiApiKey",
+        label: "OpenAI API Key",
+        type: "secret",
+        description: "Optional workspace OpenAI credential.",
+        placeholder: "sk-...",
+      },
+    ],
+  },
+  {
+    id: "crm",
+    name: "CRM",
+    category: "revenue",
+    description:
+      "Companies, contacts, deals, pipeline stages, and customer timeline links.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["crm"],
+    permissions: ["deal:read", "deal:write", "activity:read", "activity:write"],
+    fields: [
+      {
+        key: "defaultCurrency",
+        label: "Default Currency",
+        type: "string",
+        description: "Three-letter ISO currency code for new deals.",
+        placeholder: "USD",
+      },
+      {
+        key: "enforceDealApproval",
+        label: "Require Deal Approval",
+        type: "boolean",
+        description: "Require explicit approval attributes on won deals.",
+      },
+    ],
+  },
+  {
+    id: "support",
+    name: "Support",
+    category: "support",
+    description:
+      "Customer support tickets, queues, SLA timers, canned replies, and merging.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["support"],
+    permissions: ["support:read", "support:write", "support:sla"],
+    fields: [
+      {
+        key: "defaultSlaHours",
+        label: "Default SLA (hours)",
+        type: "string",
+        description: "Fallback response SLA target for new tickets.",
+        placeholder: "24",
+      },
+      {
+        key: "inboundWebhookUrl",
+        label: "Escalation Webhook URL",
+        type: "url",
+        description: "Optional webhook endpoint notified on SLA breaches.",
+        placeholder: "https://hooks.example.com/support",
+      },
+      {
+        key: "webhookSecret",
+        label: "Webhook Signing Secret",
+        type: "secret",
+        description: "Secret used to sign outbound support webhook payloads.",
+      },
+    ],
+  },
+  {
+    id: "messaging",
+    name: "Messaging",
+    category: "communication",
+    description:
+      "Team channels, direct conversations, threads, and reaction activity.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["messaging"],
+    permissions: ["messaging:read", "messaging:write", "messaging:automate"],
+    fields: [
+      {
+        key: "allowExternalWebhooks",
+        label: "Allow External Webhooks",
+        type: "boolean",
+        description: "Allow automations to trigger external message relays.",
+      },
+    ],
+  },
+  {
+    id: "calendar",
+    name: "Calendar",
+    category: "work",
+    description:
+      "Shared and personal calendars, recurring events, reminders, and ICS feeds.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["calendar"],
+    permissions: [
+      "calendar:read",
+      "calendar:write",
+      "calendar:feed",
+      "calendar:serve",
+      "calendar:remind",
+    ],
+    fields: [
+      {
+        key: "defaultTimeZone",
+        label: "Default Time Zone",
+        type: "string",
+        description: "IANA time zone for workspace-wide calendar events.",
+        placeholder: "UTC",
+      },
+      {
+        key: "publicFeedsEnabled",
+        label: "Enable ICS Feeds",
+        type: "boolean",
+        description: "Allow members to issue read-only calendar feed tokens.",
+      },
+    ],
+  },
+  {
+    id: "inbox",
+    name: "Inbox",
+    category: "communication",
+    description:
+      "Connected customer email mailboxes, thread triage, and reviewed replies.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["inbox", "inbox-gmail"],
+    permissions: [
+      "inbox:read",
+      "inbox:write",
+      "inbox:send",
+      "inbox:manage",
+      "inbox:run",
+    ],
+    fields: [
+      {
+        key: "googleClientId",
+        label: "Google OAuth Client ID",
+        type: "string",
+        description: "OAuth client ID for Gmail mailbox sync.",
+      },
+      {
+        key: "googleClientSecret",
+        label: "Google OAuth Client Secret",
+        type: "secret",
+        description: "OAuth client secret for Gmail mailbox sync.",
+      },
+      {
+        key: "syncEnabled",
+        label: "Background Sync Enabled",
+        type: "boolean",
+        description: "Sync connected mailboxes on the worker schedule.",
+      },
+    ],
+  },
+  {
+    id: "github",
+    name: "GitHub",
+    category: "engineering",
+    description:
+      "Signed GitHub webhook intake linking pull requests, issues, and releases.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["github"],
+    permissions: [
+      "github:read",
+      "github:write",
+      "github:configure",
+      "github:ingest",
+    ],
+    fields: [
+      {
+        key: "defaultOwner",
+        label: "Default GitHub Organization",
+        type: "string",
+        description: "Default owner/organization slug for repository setup.",
+        placeholder: "acme",
+      },
+      {
+        key: "webhookSecret",
+        label: "Webhook Secret",
+        type: "secret",
+        description: "HMAC-SHA256 secret configured on GitHub webhooks.",
+      },
+      {
+        key: "apiToken",
+        label: "GitHub API Token",
+        type: "secret",
+        description: "Optional personal or app token for metadata lookups.",
+      },
+    ],
+  },
+  {
+    id: "ops",
+    name: "Ops",
+    category: "operations",
+    description:
+      "Signed alert intake, incident tracking, and linked support remediation.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["ops"],
+    permissions: ["ops:read", "ops:write", "ops:configure", "ops:ingest"],
+    fields: [
+      {
+        key: "defaultSourceKey",
+        label: "Default Alert Source Key",
+        type: "string",
+        description: "Primary alert source identifier.",
+        placeholder: "production",
+      },
+      {
+        key: "webhookSecret",
+        label: "Alert Signing Secret",
+        type: "secret",
+        description: "HMAC secret for verifying inbound alert deliveries.",
+      },
+    ],
+  },
+  {
+    id: "reports",
+    name: "Reports",
+    category: "operations",
+    description:
+      "Cross-workspace operating reports across pipeline, delivery, and support.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["reports"],
+    permissions: ["reports:read"],
+    fields: [
+      {
+        key: "includeForecasts",
+        label: "Include Pipeline Forecasts",
+        type: "boolean",
+        description: "Display weighted pipeline summaries in reports.",
+      },
+    ],
+  },
+  {
+    id: "automations",
+    name: "Automations",
+    category: "automation",
+    description:
+      "Published event-to-action rules reacting to workspace outbox events.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["automations"],
+    permissions: ["automations:read", "automations:run"],
+    fields: [
+      {
+        key: "maxConcurrentRuns",
+        label: "Max Concurrent Runs",
+        type: "string",
+        description: "Maximum automation rules evaluated concurrently.",
+        placeholder: "10",
+      },
+      {
+        key: "webhookSigningSecret",
+        label: "Outbound Signing Secret",
+        type: "secret",
+        description: "Optional secret used when automations sign deliveries.",
+      },
+    ],
+  },
+  {
+    id: "remote-plugins",
+    name: "Remote Plugins",
+    category: "extensions",
+    description:
+      "External apps and remote plugin runners connected over MCP and webhooks.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["remote-plugins", "remote-plugins-local"],
+    permissions: [
+      "remote-plugins:read",
+      "remote-plugins:manage",
+      "remote-plugins:run",
+      "remote-plugins:report",
+    ],
+    fields: [
+      {
+        key: "runnerEndpoint",
+        label: "Runner Endpoint URL",
+        type: "url",
+        description: "Base HTTP endpoint for external app runners.",
+        placeholder: "https://apps.example.com",
+      },
+      {
+        key: "runnerToken",
+        label: "Runner Bearer Token",
+        type: "secret",
+        description: "Shared token authenticating external runner callbacks.",
+      },
+    ],
+  },
+];
+
+const ENTRY_BY_ID = new Map<AppId, AppCatalogEntry>(
+  APP_CATALOG.map((entry) => [entry.id, entry]),
+);
+
+const PLUGIN_TO_APP_ID = new Map<string, AppId>(
+  APP_CATALOG.flatMap((entry) =>
+    entry.pluginNames.map((pluginName) => [pluginName, entry.id] as const),
+  ),
+);
+
+/**
+ * Permissions exclusively owned by catalog/starter apps.
+ * Core-owned shared permissions (`customer:*`, `person:*`, `configuration:publish`,
+ * `member:read`, `agent:manage`, `notification:*`, `audit:*`, `record-activity:read`,
+ * `team:*`, `app:manage`) and custom plugin permissions MUST NOT appear here.
+ */
+export const APP_OWNED_PERMISSIONS: Readonly<Record<string, AppId>> =
+  Object.fromEntries(
+    APP_CATALOG.flatMap((entry) =>
+      entry.permissions.map((permission) => [permission, entry.id] as const),
+    ),
+  );
+
+export function getAppCatalogEntry(
+  appId: string,
+): AppCatalogEntry | undefined {
+  return ENTRY_BY_ID.get(appId as AppId);
+}
+
+export function appIdForPlugin(pluginName: string): AppId | null {
+  return PLUGIN_TO_APP_ID.get(pluginName) ?? null;
+}
+
+export function filterPermissionsByEnabledApps(
+  permissions: readonly string[],
+  enabledAppIds: ReadonlySet<string> | readonly string[],
+): string[] {
+  const enabled =
+    enabledAppIds instanceof Set ? enabledAppIds : new Set(enabledAppIds);
+  return permissions.filter((permission) => {
+    const owner = Object.hasOwn(APP_OWNED_PERMISSIONS, permission)
+      ? APP_OWNED_PERMISSIONS[permission]
+      : undefined;
+    return owner === undefined || enabled.has(owner);
+  });
+}
+
+export const WorkspaceAppConfigValue = z.union([
+  z.string().max(4000),
+  z.boolean(),
+]);
+export type WorkspaceAppConfigValue = z.infer<typeof WorkspaceAppConfigValue>;
+
+export const ListWorkspaceApps = z.strictObject({});
+export type ListWorkspaceApps = z.infer<typeof ListWorkspaceApps>;
+
+export const EnableWorkspaceApp = z.strictObject({
+  appId: AppId,
+});
+export type EnableWorkspaceApp = z.infer<typeof EnableWorkspaceApp>;
+
+export const DisableWorkspaceApp = z.strictObject({
+  appId: AppId,
+});
+export type DisableWorkspaceApp = z.infer<typeof DisableWorkspaceApp>;
+
+export const ConfigureWorkspaceApp = z.strictObject({
+  appId: AppId,
+  config: z
+    .record(z.string().min(1).max(100), WorkspaceAppConfigValue)
+    .optional(),
+  secrets: z
+    .record(z.string().min(1).max(100), z.string().min(1).max(4000))
+    .optional(),
+  clearKeys: z.array(z.string().min(1).max(100)).max(50).optional(),
+});
+export type ConfigureWorkspaceApp = z.infer<typeof ConfigureWorkspaceApp>;
+
+export const WorkspaceAppView = z.strictObject({
+  id: AppId,
+  name: z.string(),
+  category: AppCategory,
+  description: z.string(),
+  starter: z.boolean(),
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  config: z.record(z.string(), WorkspaceAppConfigValue),
+  secretKeys: z.array(z.string()),
+  fields: z.array(AppConfigField),
+  configuredAt: z.iso.datetime().nullable(),
+  updatedAt: z.iso.datetime().nullable(),
+});
+export type WorkspaceAppView = z.infer<typeof WorkspaceAppView>;
+
+export const workspaceAppEvents = [
+  defineEvent(
+    "workspace.app.enabled",
+    z.strictObject({
+      appId: AppId,
+      enabled: z.literal(true),
+    }),
+  ),
+  defineEvent(
+    "workspace.app.disabled",
+    z.strictObject({
+      appId: AppId,
+      enabled: z.literal(false),
+    }),
+  ),
+  defineEvent(
+    "workspace.app.configured",
+    z.strictObject({
+      appId: AppId,
+      configuredKeys: z.array(z.string()),
+      secretKeys: z.array(z.string()),
+      configuredAt: z.iso.datetime().nullable(),
+    }),
+  ),
+] as const;

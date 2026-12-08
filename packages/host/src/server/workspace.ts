@@ -1,0 +1,118 @@
+import { STARTER_APP_IDS, type AppId } from "@owneverything/contracts";
+import type { Principal } from "@owneverything/core";
+import { listEnabledAppIds } from "@owneverything/core";
+import {
+  createAuth,
+  readAuthConfig,
+  requirePrincipal,
+  AccessError,
+  type AuthConfig,
+  type RolePermissions,
+  type WorkspaceAuth,
+} from "@owneverything/core/auth";
+import { createPlatform } from "./platform.ts";
+import { configuredServerHost, type ServerHost } from "./host.ts";
+import { workspaceSetupAvailable } from "@owneverything/core/auth/setup";
+import { announceWorkspaceSetup } from "./setup.ts";
+
+export type Workspace = {
+  config: AuthConfig;
+  platform: ReturnType<typeof createPlatform>;
+  auth: WorkspaceAuth;
+  rolePermissions?: RolePermissions;
+  principal: (headers: Headers) => Promise<Principal>;
+} | null;
+
+export function createWorkspace(
+  env: NodeJS.ProcessEnv,
+  host: ServerHost,
+): Workspace {
+  const config = readAuthConfig(env);
+  if (!config) return null;
+  if (!env["DATABASE_URL"])
+    throw new Error("DATABASE_URL is required for authentication");
+  const platform = createPlatform(env["DATABASE_URL"], host.plugins);
+  const auth = createAuth(platform.db, config);
+  return {
+    config,
+    platform,
+    auth,
+    rolePermissions: host.rolePermissions,
+    principal: (headers: Headers) =>
+      requirePrincipal(
+        platform.db,
+        auth,
+        config.organizationId,
+        headers,
+        host.rolePermissions,
+      ),
+  };
+}
+
+let workspace: Workspace | undefined;
+export function getWorkspace() {
+  if (workspace === undefined) {
+    workspace = createWorkspace(process.env, configuredServerHost());
+    if (workspace) {
+      const platform = workspace.platform;
+      if (process.env["OWNEVERYTHING_EMBEDDED_WORKER"] !== "0") {
+        platform.events.start();
+        platform.jobs.start(workspace.config.organizationId);
+        if (process.env["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"] !== "0") {
+          platform.workers.start(workspace.config.organizationId);
+        }
+      }
+      // Close the pool on shutdown too; open connections otherwise keep the process alive.
+      for (const signal of ["SIGINT", "SIGTERM"] as const)
+        process.once(signal, () => {
+          void platform
+            .close()
+            .catch(() => console.error("Unable to close the workspace worker"));
+        });
+    }
+  }
+  if (workspace)
+    void announceWorkspaceSetup(workspace).catch(() =>
+      console.error("Unable to check first-owner setup; verify database migrations"),
+    );
+  return workspace;
+}
+
+export async function workspaceStatus(headers: Headers) {
+  const workspace = getWorkspace();
+  if (!workspace)
+    return {
+      mode: "demo" as const,
+      setupRequired: false,
+      user: null,
+      access: false,
+      permissions: [] as string[],
+      enabledApps: [...STARTER_APP_IDS] as AppId[],
+    };
+  const current = await workspace.auth.api.getSession({ headers });
+  let permissions: readonly string[] = [];
+  let access = false;
+  let enabledApps: AppId[] = [];
+  if (current) {
+    try {
+      permissions = (await workspace.principal(headers)).permissions;
+      access = true;
+      enabledApps = await listEnabledAppIds(
+        workspace.platform.db,
+        workspace.config.organizationId,
+      );
+    } catch (error) {
+      if (!(error instanceof AccessError)) throw error;
+    }
+  }
+  return {
+    mode: workspace.config.mode,
+    setupRequired: await workspaceSetupAvailable(workspace.platform.db, workspace.config),
+    user: current ? { id: current.user.id, name: current.user.name } : null,
+    access,
+    permissions,
+    enabledApps,
+  };
+}
+
+export type WorkspaceStatus = Awaited<ReturnType<typeof workspaceStatus>>;

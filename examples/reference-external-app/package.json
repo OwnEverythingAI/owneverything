@@ -1,0 +1,11 @@
+{
+  "name": "@example/reference-external-app",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone reference external app demonstrating OwnEverything app.json discovery, HMAC-SHA256 webhook verification, and scoped /api/mcp callbacks.",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

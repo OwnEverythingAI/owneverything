@@ -1,0 +1,268 @@
+{
+  "schemaVersion": 2,
+  "id": "calcom",
+  "name": "Cal.com",
+  "version": "1.0.0",
+  "description": "Open-source scheduling for viewing customer bookings, managing event types, and linking meetings to CRM contacts.",
+  "category": "revenue",
+  "trustTier": "curated",
+  "ssoSupport": "enterprise_paywalled",
+  "instance": {
+    "defaultBaseUrl": "https://api.cal.com",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/v2/me"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "Authorization",
+      "prefix": "Bearer ",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "type": "secret",
+        "required": true,
+        "description": "Cal.com v2 API key used for reading bookings and managing scheduling actions.",
+        "placeholder": "cal_live_..."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Signing Secret",
+        "type": "secret",
+        "required": false,
+        "description": "HMAC-SHA256 secret used to verify x-cal-signature-256 webhook deliveries."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_bookings",
+        "description": "List Cal.com bookings filtered by status or attendee email.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "description": "Optional booking status filter (upcoming, past, cancelled, unconfirmed)."
+            },
+            "attendeeEmail": {
+              "type": "string",
+              "description": "Optional attendee email address filter."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/v2/bookings",
+          "headers": {
+            "cal-api-version": "2024-08-13"
+          },
+          "query": {
+            "status": "{{input.status}}",
+            "attendeeEmail": "{{input.attendeeEmail}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "bookings": "data"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "get_event_types",
+        "description": "List configured Cal.com event types available for booking.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {}
+        },
+        "request": {
+          "method": "GET",
+          "path": "/v2/event-types",
+          "headers": {
+            "cal-api-version": "2024-06-14"
+          }
+        },
+        "response": {
+          "pick": {
+            "eventTypes": "data"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "cancel_booking",
+        "description": "Cancel an existing Cal.com booking and update the linked CRM contact record.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "bookingUid": {
+              "type": "string",
+              "description": "Unique booking UID to cancel."
+            },
+            "cancellationReason": {
+              "type": "string",
+              "description": "Reason sent to attendees explaining why the booking was cancelled."
+            },
+            "contactId": {
+              "type": "string",
+              "description": "Optional CRM contact ID to attach or update the booking link on."
+            },
+            "title": {
+              "type": "string",
+              "description": "Optional booking title shown on the linked CRM contact card."
+            }
+          },
+          "required": ["bookingUid"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/v2/bookings/{{input.bookingUid}}/cancel",
+          "headers": {
+            "cal-api-version": "2024-08-13"
+          },
+          "body": {
+            "cancellationReason": "{{input.cancellationReason}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "uid": "data.uid",
+            "status": "data.status",
+            "title": "data.title"
+          },
+          "maxBytes": 16384
+        },
+        "link": {
+          "module": "crm",
+          "recordType": "contact",
+          "recordId": "{{input.contactId}}",
+          "externalType": "booking",
+          "externalId": "{{input.bookingUid}}",
+          "title": "{{input.title}}",
+          "status": "Cancelled",
+          "badgeTone": "warning",
+          "deepLinkUrl": "{{baseUrl}}/bookings/{{input.bookingUid}}"
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "calcom-bookings",
+        "verifier": {
+          "kind": "hmac_sha256_hex",
+          "headerName": "x-cal-signature-256",
+          "secretKey": "webhookSecret"
+        },
+        "deliveryIdPath": "payload.uid",
+        "eventTypePath": "triggerEvent",
+        "events": [
+          {
+            "externalEvent": "BOOKING_CREATED",
+            "eventSlug": "booking_created",
+            "description": "Fired when an attendee creates a new Cal.com booking.",
+            "extract": {
+              "bookingUid": {
+                "path": "payload.uid",
+                "type": "string"
+              },
+              "title": {
+                "path": "payload.title",
+                "type": "string"
+              },
+              "attendeeEmail": {
+                "path": "payload.attendees[0].email",
+                "type": "string"
+              },
+              "startTime": {
+                "path": "payload.startTime",
+                "type": "string"
+              }
+            },
+            "updateLink": {
+              "externalType": "booking",
+              "externalId": "{{extract.bookingUid}}",
+              "title": "{{extract.title}}",
+              "status": "Scheduled",
+              "badgeTone": "success"
+            }
+          },
+          {
+            "externalEvent": "BOOKING_CANCELLED",
+            "eventSlug": "booking_cancelled",
+            "description": "Fired when a Cal.com booking is cancelled by host or attendee.",
+            "extract": {
+              "bookingUid": {
+                "path": "payload.uid",
+                "type": "string"
+              },
+              "title": {
+                "path": "payload.title",
+                "type": "string"
+              },
+              "attendeeEmail": {
+                "path": "payload.attendees[0].email",
+                "type": "string"
+              },
+              "startTime": {
+                "path": "payload.startTime",
+                "type": "string"
+              }
+            },
+            "updateLink": {
+              "externalType": "booking",
+              "externalId": "{{extract.bookingUid}}",
+              "status": "Cancelled",
+              "badgeTone": "warning"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Cal.com",
+      "path": "/bookings"
+    },
+    "recordCards": [
+      {
+        "targetModule": "crm",
+        "targetType": "contact",
+        "externalType": "booking",
+        "title": "Bookings"
+      }
+    ]
+  },
+  "starterRecipes": [
+    {
+      "id": "calcom-booking-crm-note",
+      "kind": "automation",
+      "name": "Log CRM activity when Cal.com booking is created",
+      "description": "When ext.calcom.booking_created fires, log a scheduled call activity in CRM.",
+      "enabledByDefault": false,
+      "config": {
+        "triggerEvent": "ext.calcom.booking_created",
+        "action": "crm.activity.create",
+        "template": {
+          "title": "Scheduled call: {{event.title}}",
+          "description": "Cal.com booking {{event.bookingUid}} with {{event.attendeeEmail}} at {{event.startTime}}."
+        }
+      }
+    }
+  ]
+}

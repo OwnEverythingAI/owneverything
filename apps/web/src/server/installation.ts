@@ -1,0 +1,47 @@
+import { events as inbox } from "@owneverything/mod-inbox";
+import type { InstallationOptions } from "@owneverything/host/cli";
+import { events as crm } from "@owneverything/mod-crm";
+import { events as projects } from "@owneverything/mod-projects";
+import { events as agents } from "@owneverything/mod-agents";
+import { events as memory } from "@owneverything/mod-memory";
+import { events as ops } from "@owneverything/mod-ops";
+import { events as github } from "@owneverything/mod-github";
+import { events as calendar } from "@owneverything/mod-calendar";
+import { events as automations } from "@owneverything/mod-automations";
+import { events as remotePlugins } from "@owneverything/mod-remote-plugins";
+import { events as documents } from "@owneverything/mod-documents";
+import { events as support } from "@owneverything/mod-support";
+
+export const installationOptions: InstallationOptions = {
+  enabledModules: [
+    "crm",
+    "projects",
+    "support",
+    "documents",
+    "messaging",
+    "agents",
+    "memory",
+    "inbox",
+    "ops",
+    "github",
+    "calendar",
+    "reports",
+    "automations",
+    "remote-plugins",
+    "team",
+  ],
+  events: [
+    ...crm,
+    ...projects,
+    ...agents,
+    ...memory,
+    ...inbox,
+    ...ops,
+    ...github,
+    ...calendar,
+    ...automations,
+    ...remotePlugins,
+    ...documents,
+    ...support,
+  ],
+};

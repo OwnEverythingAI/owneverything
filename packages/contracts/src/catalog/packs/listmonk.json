@@ -1,0 +1,294 @@
+{
+  "schemaVersion": 2,
+  "id": "listmonk",
+  "name": "Listmonk",
+  "version": "1.0.0",
+  "description": "Self-hosted newsletter and mailing list manager for subscriber sync and human-reviewed campaign launches.",
+  "category": "communication",
+  "trustTier": "curated",
+  "ssoSupport": "oidc_free",
+  "instance": {
+    "defaultBaseUrl": "http://listmonk:9000",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/api/health"
+    }
+  },
+  "connection": {
+    "kind": "basic",
+    "authInjection": {
+      "kind": "basic",
+      "usernameKey": "username",
+      "passwordKey": "apiToken"
+    },
+    "fields": [
+      {
+        "key": "username",
+        "label": "API Username",
+        "type": "string",
+        "required": true,
+        "description": "Listmonk API username used for HTTP Basic authentication.",
+        "placeholder": "api-bot"
+      },
+      {
+        "key": "apiToken",
+        "label": "API Token",
+        "type": "secret",
+        "required": true,
+        "description": "Listmonk API user token paired with the API username."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Bearer Token",
+        "type": "secret",
+        "required": false,
+        "description": "Bearer token required on inbound Listmonk bounce webhook requests."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_lists",
+        "description": "List mailing lists configured in Listmonk.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Page number to retrieve."
+            },
+            "perPage": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Number of lists per page."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/lists",
+          "query": {
+            "page": "{{input.page}}",
+            "per_page": "{{input.perPage}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "lists": "data.results",
+            "total": "data.total"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "list_campaigns",
+        "description": "List newsletter campaigns and delivery status from Listmonk.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Page number to retrieve."
+            },
+            "perPage": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Number of campaigns per page."
+            },
+            "status": {
+              "type": "string",
+              "description": "Optional campaign status filter (draft, scheduled, running, finished)."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/campaigns",
+          "query": {
+            "page": "{{input.page}}",
+            "per_page": "{{input.perPage}}",
+            "status": "{{input.status}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "campaigns": "data.results",
+            "total": "data.total"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "add_subscriber",
+        "description": "Add a subscriber to one or more Listmonk mailing lists.",
+        "riskTier": "external_effect",
+        "defaultApproval": "auto",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "email": {
+              "type": "string",
+              "description": "Subscriber email address."
+            },
+            "name": {
+              "type": "string",
+              "description": "Subscriber display name."
+            },
+            "status": {
+              "type": "string",
+              "description": "Subscriber status (enabled or blocklisted)."
+            },
+            "lists": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "description": "Listmonk list IDs to subscribe the contact to."
+            }
+          },
+          "required": ["email", "name"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/subscribers",
+          "body": {
+            "email": "{{input.email}}",
+            "name": "{{input.name}}",
+            "status": "{{input.status}}",
+            "lists": "{{input.lists}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "id": "data.id",
+            "email": "data.email",
+            "status": "data.status"
+          },
+          "maxBytes": 16384
+        }
+      },
+      {
+        "name": "send_campaign",
+        "description": "Launch a drafted Listmonk newsletter campaign to all target subscribers.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "campaignId": {
+              "type": "string",
+              "description": "Listmonk campaign ID to start sending."
+            }
+          },
+          "required": ["campaignId"]
+        },
+        "request": {
+          "method": "PUT",
+          "path": "/api/campaigns/{{input.campaignId}}/status",
+          "body": {
+            "status": "running"
+          }
+        },
+        "response": {
+          "pick": {
+            "id": "data.id",
+            "name": "data.name",
+            "status": "data.status"
+          },
+          "maxBytes": 16384
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "listmonk-bounces",
+        "verifier": {
+          "kind": "bearer_token",
+          "secretKey": "webhookSecret"
+        },
+        "deliveryIdPath": "id",
+        "eventTypePath": "event",
+        "events": [
+          {
+            "externalEvent": "subscriber.bounced",
+            "eventSlug": "subscriber_bounced",
+            "description": "Fired when a Listmonk email delivery bounces for a subscriber.",
+            "extract": {
+              "email": {
+                "path": "data.email",
+                "type": "string"
+              },
+              "bounceType": {
+                "path": "data.type",
+                "type": "string"
+              },
+              "campaignId": {
+                "path": "data.campaign_id",
+                "type": "number"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Listmonk",
+      "path": "/admin/campaigns"
+    }
+  },
+  "starterRecipes": [
+    {
+      "id": "listmonk-bounce-review-task",
+      "kind": "automation",
+      "name": "Create follow-up task when newsletter subscriber bounces",
+      "description": "When ext.listmonk.subscriber_bounced fires, create a task to verify the customer email address.",
+      "enabledByDefault": false,
+      "config": {
+        "triggerEvent": "ext.listmonk.subscriber_bounced",
+        "action": "projects.task.create",
+        "template": {
+          "title": "Verify bounced subscriber: {{event.email}}",
+          "description": "Listmonk recorded a {{event.bounceType}} bounce on campaign {{event.campaignId}}."
+        }
+      }
+    }
+  ],
+  "deploy": {
+    "runtimeClass": "standard",
+    "image": "listmonk/listmonk:v4.1.0@sha256:e14920d4e340ddaf5fc12ac6fe7e1a66277544427a58ad874171a17c3cfd83bd",
+    "licenseSpdx": "AGPL-3.0-only",
+    "port": 9000,
+    "healthPath": "/health",
+    "postgres": {
+      "database": "listmonk",
+      "role": "listmonk",
+      "envVar": "LISTMONK_DB__DATABASE"
+    },
+    "env": {
+      "LISTMONK_APP__ADDRESS": "0.0.0.0:9000",
+      "LISTMONK_DB__HOST": "postgres",
+      "LISTMONK_DB__PORT": "5432",
+      "LISTMONK_DB__USER": "listmonk",
+      "LISTMONK_DB__PASSWORD": "${COMPANION_DB_PASSWORD}",
+      "LISTMONK_DB__SSL_MODE": "disable",
+      "LISTMONK_ADMIN_USER": "admin",
+      "LISTMONK_ADMIN_PASSWORD": "${COMPANION_APP_SECRET}"
+    },
+    "bootstrap": {
+      "kind": "command",
+      "command": ["./listmonk", "--install", "--idempotent", "--yes"]
+    }
+  }
+}

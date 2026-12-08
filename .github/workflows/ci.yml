@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.18.0", 24]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: owneverything
+          POSTGRES_PASSWORD: owneverything
+          POSTGRES_DB: owneverything_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owneverything -d owneverything_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://owneverything:owneverything@localhost:5432/owneverything_test
+      # The apps/web typecheck exceeds Node's default heap since the workspace grew past 25 modules.
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Type check, check boundaries, and run all tests
+        run: pnpm check
+      - name: Verify publishable package tarballs
+        run: pnpm test:package-tarballs
+      - name: Build the production web app
+        run: pnpm build
+      - name: Build the customer repository template
+        run: pnpm --filter owneverything-customer-template build
+
+  image:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate Compose configuration
+        run: |
+          docker compose -f deploy/docker-compose.yml config --quiet
+          services="$(docker compose -f deploy/docker-compose.yml config --services | sort | tr '\n' ' ')"
+          test "$services" = "app postgres "
+      - name: Build the runtime and tools targets
+        run: |
+          docker build -f deploy/Dockerfile --target tools -t owneverything:ci-tools .
+          docker build -f deploy/Dockerfile -t owneverything:ci .
+      - name: Smoke test the runtime image in demo mode
+        run: |
+          docker run -d --name owneverything-ci -p 127.0.0.1:3000:3000 owneverything:ci
+          trap 'docker rm -f owneverything-ci >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health; then exit 0; fi
+            sleep 1
+          done
+          docker logs owneverything-ci
+          exit 1
+      - name: Smoke test 2-container Postgres boot migrations
+        run: |
+          docker network create owneverything-ci-net
+          docker run -d --name owneverything-ci-pg --network owneverything-ci-net \
+            -e POSTGRES_USER=owneverything -e POSTGRES_PASSWORD=owneverything \
+            -e POSTGRES_DB=owneverything postgres:17
+          trap 'docker rm -f -v owneverything-ci-app owneverything-ci-pg >/dev/null 2>&1 || true; docker network rm owneverything-ci-net >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if docker exec owneverything-ci-pg pg_isready -U owneverything -d owneverything >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker run -d --name owneverything-ci-app --network owneverything-ci-net -p 127.0.0.1:3001:3000 \
+            -e DATABASE_URL=postgres://owneverything:owneverything@owneverything-ci-pg:5432/owneverything \
+            -e OWNEVERYTHING_AUTH_MODE=local \
+            -e OWNEVERYTHING_PUBLIC_URL=http://127.0.0.1:3001 \
+            -e OWNEVERYTHING_ORGANIZATION_ID=ci-local \
+            -e OWNEVERYTHING_AUTH_SECRET="$(openssl rand -base64 48)" \
+            owneverything:ci
+          for _ in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:3001/api/health | grep -q '"database":"ok"'; then exit 0; fi
+            sleep 1
+          done
+          docker logs owneverything-ci-app
+          exit 1

@@ -1,0 +1,59 @@
+{
+  "name": "@owneverything/core",
+  "version": "0.5.0",
+  "description": "The OwnEverything substrate: identity, organisations, permissions, audit, the event bus, migrations and the plugin registry.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "packages/core"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/packages/core#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./plugins": "./src/plugins/registry.ts",
+    "./web": "./src/plugins/web.ts",
+    "./auth": "./src/auth/index.ts",
+    "./auth/admin": "./src/auth/admin.ts",
+    "./auth/team": "./src/auth/team.ts",
+    "./team-manifest": "./src/auth/team-manifest.ts",
+    "./workspace": "./src/workspace/plugin.ts",
+    "./workspace-manifest": "./src/workspace/manifest.ts",
+    "./auth/setup": "./src/auth/setup.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "drizzle",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test --test-concurrency=1 'src/**/*.test.ts'",
+    "db:generate": "drizzle-kit generate"
+  },
+  "dependencies": {
+    "@better-auth/drizzle-adapter": "1.7.14",
+    "@owneverything/contracts": "workspace:*",
+    "better-auth": "1.7.14",
+    "drizzle-orm": "0.45.4",
+    "postgres": "3.4.9",
+    "semver": "7.8.1",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/semver": "^7.8.0",
+    "drizzle-kit": "0.31.11"
+  }
+}

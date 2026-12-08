@@ -1,0 +1,325 @@
+import type { ComponentPropsWithRef, ComponentType, ReactNode } from "react";
+import type { PluginManifest } from "@owneverything/contracts";
+import type { RecordReference } from "@owneverything/contracts";
+import type { WorkspaceSearchPage } from "@owneverything/contracts";
+
+export type { RecordReference } from "@owneverything/contracts";
+
+/** Implemented by the host. A reference never grants access to a record. */
+export interface RecordNavigation {
+  open(reference: RecordReference): void;
+  /** Navigate to the module-native full-page detail route `/$module/$recordType/$recordId`. */
+  openFullPage?(reference: RecordReference): void;
+  close(): void;
+  /** Changes after a contribution reports a successful mutation. */
+  readonly revision: number;
+}
+
+export interface WebRecordTimelineItem {
+  readonly id: string;
+  readonly module: string;
+  readonly sourceType: string;
+  readonly timestamp: string;
+  readonly title: string;
+  readonly summary?: string;
+  readonly actorLabel?: string;
+  readonly badge?: string;
+  readonly recordRef?: RecordReference;
+}
+
+export interface WebRecordTimelineContribution {
+  readonly id: string;
+  readonly title: string;
+  readonly target: { readonly module: string; readonly type?: string };
+  readonly permission?: string;
+  load(context: {
+    readonly actions: ActionClient;
+    readonly reference: RecordReference;
+  }): Promise<readonly WebRecordTimelineItem[]>;
+}
+
+export interface RecordPageProps {
+  reference: RecordReference;
+  actions?: ActionClient;
+  records: RecordNavigation;
+  /** Presentation mode: `"peek"` in the side-peek drawer, `"full"` on `/$module/$recordType/$recordId`. */
+  presentation?: "peek" | "full";
+  /** Call after a successful mutation so underlying lists can refresh. */
+  onChanged(): void;
+  /** Optional host presentation for unsaved edits and in-flight writes. */
+  draft?: RecordDraftGuard;
+  confirm?: ConfirmAction;
+  /** Cross-module timeline contributions matching this record and caller permissions. */
+  timelineContributions?: readonly WebRecordTimelineContribution[];
+  /** Host-owned embed renderer for rich text blocks (ADR 0069). */
+  readonly embedRenderer?: EmbedRenderer | undefined;
+  /** Host-owned cross-record mention provider for rich text chips (ADR 0069). */
+  readonly recordMentions?: RecordMentionProvider | undefined;
+}
+
+export interface ConfirmationRequest {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  /** Presentation hint: `danger` marks a destructive confirmation. */
+  tone?: "danger";
+}
+/** Host-owned presentation; a choice never replaces server authorization. */
+export type ConfirmAction = (request: ConfirmationRequest) => Promise<boolean>;
+
+export interface RecordDraftGuard {
+  /** Report the whole current editor state; successful saves clear dirty only. */
+  report(state: { dirty: boolean; pending: boolean }): void;
+  /** Use before local reloads or other operations that replace the draft. */
+  confirmDiscard(): Promise<boolean>;
+}
+
+/** A module-owned view rendered inside the host-owned panel. */
+export interface WebRecordContribution {
+  readonly type: string;
+  readonly title: string;
+  readonly component: ComponentType<RecordPageProps>;
+  /**
+   * Whether this record type supports `/$module/$recordType/$recordId` full-page routes.
+   * Defaults to `true`. Set `false` to keep panel-only.
+   */
+  readonly fullPage?: boolean;
+  /** Optional lightweight metadata lookup used by cross-record mention chips (ADR 0069). */
+  readonly resolve?:
+    | ((context: {
+        readonly reference: RecordReference;
+        readonly actions: ActionClient;
+      }) => Promise<{
+        readonly title: string;
+        readonly status?: string | undefined;
+        readonly subtitle?: string | undefined;
+      } | null>)
+    | undefined;
+}
+
+export interface WebEmbedRenderProps {
+  readonly module: string;
+  readonly viewKey: string;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly actions: ActionClient;
+  readonly records?: RecordNavigation | undefined;
+  readonly compact?: boolean | undefined;
+}
+
+export interface WebEmbedPickerProps {
+  readonly actions: ActionClient;
+  readonly initialConfig?: Readonly<Record<string, unknown>> | undefined;
+  onConfirm(config: Readonly<Record<string, unknown>>, summaryLabel?: string): void;
+  onCancel(): void;
+}
+
+/** A module-owned live view embeddable inside other modules (ADR 0069). */
+export interface WebEmbedContribution {
+  /** Slug identifier unique within this module, e.g. "issues", "records", "list". */
+  readonly viewKey: string;
+  readonly title: string;
+  readonly description?: string | undefined;
+  /** Required permission to pick or render this embed; must appear in manifest.permissions. */
+  readonly permission: string;
+  /** Optional validator/normalizer for untrusted Markdown directive config objects. */
+  readonly validateConfig?:
+    | ((raw: Readonly<Record<string, unknown>>) => Readonly<Record<string, unknown>>)
+    | undefined;
+  readonly component: ComponentType<WebEmbedRenderProps>;
+  readonly pickerComponent?: ComponentType<WebEmbedPickerProps> | undefined;
+}
+
+export interface WebEmbedDescriptor {
+  readonly module: string;
+  readonly viewKey: string;
+  readonly title: string;
+  readonly description?: string | undefined;
+  readonly hasPicker: boolean;
+}
+
+export interface EmbedRenderer {
+  listAvailable(): readonly WebEmbedDescriptor[];
+  render(input: {
+    module: string;
+    viewKey: string;
+    config: Readonly<Record<string, unknown>>;
+    compact?: boolean | undefined;
+  }): ReactNode;
+  renderPicker?(input: {
+    module: string;
+    viewKey: string;
+    initialConfig?: Readonly<Record<string, unknown>> | undefined;
+    onConfirm: (config: Readonly<Record<string, unknown>>, summaryLabel?: string) => void;
+    onCancel: () => void;
+  }): ReactNode;
+}
+
+export interface RecordMentionItem {
+  readonly reference: RecordReference;
+  readonly title: string;
+  readonly subtitle?: string | undefined;
+  readonly status?: string | undefined;
+  readonly moduleTitle: string;
+  readonly typeTitle: string;
+  readonly href: string;
+}
+
+export interface RecordMentionProvider {
+  search(query: string, signal?: AbortSignal): Promise<readonly RecordMentionItem[]>;
+  resolve?(reference: RecordReference): Promise<RecordMentionItem | null>;
+  open(reference: RecordReference, options?: { fullPage?: boolean }): void;
+}
+
+/**
+ * A module-owned section rendered below another module's record view in the
+ * host panel (ADR 0049), such as linked pull requests on a task. It loads its
+ * own data through authorized actions and never reads the target's state. The
+ * target module need not be installed; the section then never appears.
+ */
+export interface WebRecordSection {
+  readonly target: { readonly module: string; readonly type: string };
+  readonly title: string;
+  readonly component: ComponentType<RecordPageProps>;
+}
+
+/** One native module can provide the persistent workspace composer. */
+export interface WebComposerContribution {
+  readonly title: string;
+  readonly placeholder: string;
+  readonly permission: string;
+  submit(input: {
+    body: string;
+    idempotencyKey: string;
+    actions: ActionClient;
+  }): Promise<RecordReference>;
+}
+
+/** Module-owned server search behind the ordinary authorized action client. */
+export interface WebSearchContribution {
+  readonly key: string;
+  readonly title: string;
+  readonly permission: string;
+  search(input: {
+    query: string;
+    limit: number;
+    cursor?: string;
+    actions: ActionClient;
+  }): Promise<WorkspaceSearchPage>;
+}
+
+/** Window event a contribution dispatches after a change that affects rail counts. */
+export const BADGE_REFRESH_EVENT = "owneverything:badge-refresh";
+
+export interface WebBadgeContribution {
+  /** Names what is counted for assistive technology, for example "unread notifications". */
+  readonly label: string;
+  /** The count loads only for principals holding this declared permission. */
+  readonly permission: string;
+  count(actions: ActionClient): Promise<{ value: number; more: boolean }>;
+}
+
+/** Host-supplied transport. The server resolves identity and enforces permissions. */
+export interface ActionClient {
+  readonly permissions: readonly string[];
+  execute(
+    name: string,
+    input: unknown,
+    idempotencyKey?: string,
+  ): Promise<unknown>;
+}
+export interface ModulePageProps {
+  confirm?: ConfirmAction;
+  /** Host presentation for transient forms; defaults to a native dialog elsewhere. */
+  Dialog?: ComponentType<ComponentPropsWithRef<"dialog">> | "dialog";
+  actions?: ActionClient;
+  records?: RecordNavigation;
+  /** Public, module-namespaced link context. Never store secrets or record data. */
+  viewState?: {
+    readonly value: Readonly<Record<string, unknown>>;
+    replace(value: Readonly<Record<string, unknown>>): void;
+  };
+  /** Host-owned navigation slot. Rendering here preserves the page's React state. */
+  navigation?: {
+    render: (content: ReactNode) => ReactNode;
+    close: () => void;
+  };
+  /** Host-owned embed renderer for rich text blocks (ADR 0069). */
+  readonly embedRenderer?: EmbedRenderer | undefined;
+  /** Host-owned cross-record mention provider for rich text chips (ADR 0069). */
+  readonly recordMentions?: RecordMentionProvider | undefined;
+}
+
+export interface WebCommandContext {
+  actions: ActionClient;
+  records: RecordNavigation;
+  navigate(to: string): void;
+}
+
+/** Module-contributed command surfaced in the host command palette. */
+export interface WebCommandContribution {
+  readonly id: string;
+  readonly title: string;
+  readonly section?: "create" | "navigation" | "action";
+  readonly keywords?: string;
+  readonly shortcut?: string;
+  readonly permission?: string;
+  run(context: WebCommandContext): void | Promise<void>;
+}
+
+/** Build-time web contribution. The manifest name owns the /<name> route. */
+export interface WebModule {
+  readonly manifest: PluginManifest;
+  readonly title: string;
+  readonly description: string;
+  readonly component: ComponentType<ModulePageProps>;
+  readonly records?: readonly WebRecordContribution[];
+  /** Sections this module adds to other modules' record panels. */
+  readonly recordSections?: readonly WebRecordSection[];
+  /** Cross-module timeline feeds this module contributes to other modules' records. */
+  readonly recordTimeline?: readonly WebRecordTimelineContribution[];
+  readonly composer?: WebComposerContribution;
+  readonly search?: readonly WebSearchContribution[];
+  readonly commands?: readonly WebCommandContribution[];
+  /** Optional actionable Home surface, loaded only in authenticated workspaces. */
+  readonly home?: {
+    readonly title: string;
+    readonly component: ComponentType<ModulePageProps>;
+    /** Lower values come first; ties keep composition order. Defaults to 0. */
+    readonly order?: number;
+  };
+  /**
+   * Optional count shown on this module's rail icon (ADR 0054), such as
+   * unread notifications. The host loads it through the action client while
+   * the page is visible, on focus, on navigation and when a contribution
+   * dispatches `BADGE_REFRESH_EVENT` on `window`. It is never a permission.
+   */
+  readonly badge?: WebBadgeContribution;
+  readonly icon?: ComponentType<{ size?: number }>;
+  readonly viewLabel?: string;
+  /** Full-height workspace with module-owned contextual navigation. */
+  readonly layout?: "workspace";
+  /** Live embeddable views contributed by this module (ADR 0069). */
+  readonly embedViews?: readonly WebEmbedContribution[] | undefined;
+}
+
+const MONTHS = [
+  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+] as const;
+/**
+ * A calendar day (`YYYY-MM-DD`, or the date part of an ISO timestamp) as short
+ * text: `Nov 7`, or `Nov 7, 2027` outside the current year. Fixed English month
+ * names keep server and browser renders identical. Unparseable input is
+ * returned unchanged.
+ */
+export function formatDay(value: string, now: Date = new Date()): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
+  const month = match ? MONTHS[Number(match[2]) - 1] : undefined;
+  if (!match || !month) return value;
+  const day = Number(match[3]);
+  const year = Number(match[1]);
+  return year === now.getUTCFullYear()
+    ? `${month} ${day}`
+    : `${month} ${day}, ${year}`;
+}

@@ -1,0 +1,48 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1793132985427,
+      "tag": "0000_curvy_viper",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793254326874,
+      "tag": "0001_slim_mimic",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1793482958067,
+      "tag": "0002_awesome_exiles",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1793496472701,
+      "tag": "0003_status_compatibility_family",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796394600427,
+      "tag": "0004_unify_task_status_filter",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796682053652,
+      "tag": "0005_chilly_hulk",
+      "breakpoints": true
+    }
+  ]
+}

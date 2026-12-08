@@ -1,0 +1,300 @@
+{
+  "schemaVersion": 2,
+  "id": "documenso",
+  "name": "Documenso",
+  "version": "1.0.0",
+  "description": "Open-source e-signatures for sending contracts from deals and tracking live signature status.",
+  "category": "revenue",
+  "trustTier": "curated",
+  "ssoSupport": "oidc_free",
+  "instance": {
+    "defaultBaseUrl": "https://app.documenso.com",
+    "baseUrlEditable": true,
+    "healthCheck": {
+      "method": "GET",
+      "path": "/api/v1/documents"
+    }
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "Authorization",
+      "prefix": "Bearer ",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "API Key",
+        "type": "secret",
+        "required": true,
+        "description": "Documenso API token used to read documents and send signing envelopes.",
+        "placeholder": "api_..."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook Signing Secret",
+        "type": "secret",
+        "required": false,
+        "description": "HMAC-SHA256 secret used to verify x-documenso-signature webhook deliveries."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_documents",
+        "description": "List e-signature documents from Documenso.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "page": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Page number to retrieve."
+            },
+            "perPage": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Number of documents per page."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/documents",
+          "query": {
+            "page": "{{input.page}}",
+            "perPage": "{{input.perPage}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "documents": "documents",
+            "totalPages": "totalPages"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "get_document",
+        "description": "Fetch details and recipient signing status for a Documenso document.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": "string",
+              "description": "Documenso document ID."
+            }
+          },
+          "required": ["documentId"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v1/documents/{{input.documentId}}"
+        },
+        "response": {
+          "pick": {
+            "id": "id",
+            "title": "title",
+            "status": "status",
+            "recipients": "recipients"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "send_envelope",
+        "description": "Send a prepared Documenso document out for external signature and link it to a CRM deal.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "documentId": {
+              "type": "string",
+              "description": "Documenso document ID to send."
+            },
+            "dealId": {
+              "type": "string",
+              "description": "Optional CRM deal ID to attach the signature envelope link to."
+            },
+            "title": {
+              "type": "string",
+              "description": "Contract title shown on the linked CRM deal card."
+            },
+            "sendEmail": {
+              "type": "boolean",
+              "description": "Whether to email signing invitations to recipients."
+            },
+            "sendCompletionEmails": {
+              "type": "boolean",
+              "description": "Whether to email completed copies when signed."
+            }
+          },
+          "required": ["documentId"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/v1/documents/{{input.documentId}}/send",
+          "body": {
+            "sendEmail": "{{input.sendEmail}}",
+            "sendCompletionEmails": "{{input.sendCompletionEmails}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "id": "id",
+            "title": "title",
+            "status": "status"
+          },
+          "maxBytes": 16384
+        },
+        "link": {
+          "module": "crm",
+          "recordType": "deal",
+          "recordId": "{{input.dealId}}",
+          "externalType": "envelope",
+          "externalId": "{{response.id}}",
+          "title": "Contract: {{input.title}}",
+          "status": "Sent",
+          "badgeTone": "info",
+          "deepLinkUrl": "{{baseUrl}}/documents/{{response.id}}"
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "documenso-events",
+        "verifier": {
+          "kind": "hmac_sha256_hex",
+          "headerName": "x-documenso-signature",
+          "secretKey": "webhookSecret"
+        },
+        "deliveryIdPath": "id",
+        "eventTypePath": "event",
+        "events": [
+          {
+            "externalEvent": "document.completed",
+            "eventSlug": "document_signed",
+            "description": "Fired when all recipients finish signing a Documenso document.",
+            "extract": {
+              "documentId": {
+                "path": "payload.id",
+                "type": "string"
+              },
+              "title": {
+                "path": "payload.title",
+                "type": "string"
+              },
+              "recipientEmail": {
+                "path": "payload.recipients[0].email",
+                "type": "string"
+              },
+              "status": {
+                "path": "payload.status",
+                "type": "string"
+              }
+            },
+            "updateLink": {
+              "externalType": "envelope",
+              "externalId": "{{extract.documentId}}",
+              "status": "Signed",
+              "badgeTone": "success"
+            }
+          },
+          {
+            "externalEvent": "document.rejected",
+            "eventSlug": "document_rejected",
+            "description": "Fired when a recipient rejects a Documenso document.",
+            "extract": {
+              "documentId": {
+                "path": "payload.id",
+                "type": "string"
+              },
+              "title": {
+                "path": "payload.title",
+                "type": "string"
+              },
+              "recipientEmail": {
+                "path": "payload.recipients[0].email",
+                "type": "string"
+              },
+              "status": {
+                "path": "payload.status",
+                "type": "string"
+              }
+            },
+            "updateLink": {
+              "externalType": "envelope",
+              "externalId": "{{extract.documentId}}",
+              "status": "Rejected",
+              "badgeTone": "danger"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Documenso",
+      "path": "/documents"
+    },
+    "recordCards": [
+      {
+        "targetModule": "crm",
+        "targetType": "deal",
+        "externalType": "envelope",
+        "title": "Signatures"
+      }
+    ]
+  },
+  "starterRecipes": [
+    {
+      "id": "documenso-signed-onboarding-task",
+      "kind": "automation",
+      "name": "Create onboarding task when contract is signed",
+      "description": "When ext.documenso.document_signed fires, create a customer onboarding task in Projects.",
+      "enabledByDefault": false,
+      "config": {
+        "triggerEvent": "ext.documenso.document_signed",
+        "action": "projects.task.create",
+        "template": {
+          "title": "Onboard customer: {{event.title}}",
+          "description": "Documenso contract {{event.documentId}} signed by {{event.recipientEmail}}."
+        }
+      }
+    }
+  ],
+  "deploy": {
+    "runtimeClass": "light",
+    "image": "documenso/documenso:latest@sha256:f9976d2142d34ee89506e161b0a5ec859a0c327f3fe0a398b46d3941fc8dd35e",
+    "licenseSpdx": "AGPL-3.0-only",
+    "port": 3000,
+    "healthPath": "/api/health",
+    "postgres": {
+      "database": "documenso",
+      "role": "documenso",
+      "envVar": "NEXT_PRIVATE_DATABASE_URL"
+    },
+    "env": {
+      "NEXT_PUBLIC_WEBAPP_URL": "${COMPANION_PUBLIC_URL}",
+      "NEXTAUTH_URL": "${COMPANION_PUBLIC_URL}",
+      "NEXTAUTH_SECRET": "${COMPANION_APP_SECRET}",
+      "NEXT_PRIVATE_ENCRYPTION_KEY": "${COMPANION_ENCRYPTION_KEY}",
+      "NEXT_PRIVATE_ENCRYPTION_SECONDARY_KEY": "${COMPANION_ENCRYPTION_KEY_SECONDARY}",
+      "NEXT_PRIVATE_DIRECT_DATABASE_URL": "${COMPANION_DATABASE_URL}",
+      "PORT": "3000"
+    },
+    "bootstrap": {
+      "kind": "none"
+    }
+  }
+}

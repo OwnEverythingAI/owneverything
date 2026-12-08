@@ -1,0 +1,72 @@
+.automations-page .table-scroll {
+  overflow-x: auto;
+}
+.automations-page code {
+  overflow-wrap: anywhere;
+}
+.automation-error {
+  color: var(--danger, inherit);
+  font-size: 0.875em;
+  overflow-wrap: anywhere;
+}
+.automation-form {
+  min-width: 0;
+}
+.automation-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.automation-row select,
+.automation-row input {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.automation-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.automation-check input {
+  width: auto;
+}
+.automation-preview ul {
+  padding-left: 20px;
+}
+.automation-toolbar {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+.automation-toolbar button {
+  font-size: 12px;
+}
+.automations-page td.automation-status {
+  min-width: 96px;
+}
+.automations-page td.automation-status button {
+  display: flex;
+  margin-top: 6px;
+  font-size: 12px;
+}
+.automation-history {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border);
+}
+.automation-history li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.automation-history button {
+  font-size: 12px;
+}

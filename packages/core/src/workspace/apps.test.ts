@@ -1,0 +1,867 @@
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { z } from "zod";
+import {
+  APP_CATALOG,
+  APP_OWNED_PERMISSIONS,
+  CATALOG_APP_IDS,
+  PLUGIN_API_VERSION,
+  STARTER_APP_IDS,
+  WorkspaceAppView,
+  appIdForPlugin,
+  filterPermissionsByEnabledApps,
+  getAppCatalogEntry,
+  workspaceAppEvents,
+} from "@owneverything/contracts";
+import {
+  ActionError,
+  ActionRegistry,
+  AttributeRegistry,
+  type Principal,
+} from "../actions/registry.ts";
+import { ActionRuntime } from "../actions/runtime.ts";
+import { createAuth, requirePrincipal, type AuthConfig } from "../auth/index.ts";
+import { setMembership } from "../auth/admin.ts";
+import { user } from "../auth/schema.ts";
+import { ConfigurationRegistry } from "../configuration/registry.ts";
+import { createDb, migrateCore, type Db } from "../db/index.ts";
+import { actionFailures, actionReceipts } from "../db/records.ts";
+import { outbox } from "../db/schema.ts";
+import { InMemoryEventBus } from "../events/in-memory.ts";
+import { PostgresOutboxEventBus } from "../events/postgres-outbox.ts";
+import { PluginRegistry } from "../plugins/registry.ts";
+import { PortRegistry } from "../plugins/ports.ts";
+import {
+  ScheduledJobRegistry,
+  runScheduledJobs,
+} from "../plugins/schedules.ts";
+import {
+  isAppEnabled,
+  listEnabledAppIds,
+  openAppSecrets,
+  readAppSecrets,
+  setWorkspaceAppEnabled,
+} from "./apps.ts";
+import { workspacePlugin } from "./plugin.ts";
+
+test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and permission filtering", () => {
+  assert.deepEqual([...STARTER_APP_IDS], [
+    "projects",
+    "documents",
+    "memory",
+    "agents",
+  ]);
+  assert.deepEqual([...CATALOG_APP_IDS], [
+    "crm",
+    "support",
+    "messaging",
+    "calendar",
+    "inbox",
+    "github",
+    "ops",
+    "reports",
+    "automations",
+    "remote-plugins",
+  ]);
+  assert.equal(APP_CATALOG.length, 14);
+  for (const id of STARTER_APP_IDS) {
+    const entry = getAppCatalogEntry(id);
+    assert.ok(entry);
+    assert.equal(entry.starter, true);
+    assert.equal(entry.defaultEnabled, true);
+  }
+  for (const id of CATALOG_APP_IDS) {
+    const entry = getAppCatalogEntry(id);
+    assert.ok(entry);
+    assert.equal(entry.starter, false);
+    assert.equal(entry.defaultEnabled, false);
+  }
+  assert.equal(appIdForPlugin("memory-slack-outbound"), "memory");
+  assert.equal(appIdForPlugin("agents-managed-anthropic"), "agents");
+  assert.equal(appIdForPlugin("agents-managed-openai"), "agents");
+  assert.equal(appIdForPlugin("inbox-gmail"), "inbox");
+  assert.equal(appIdForPlugin("remote-plugins-local"), "remote-plugins");
+  assert.equal(appIdForPlugin("workspace"), null);
+  assert.equal(appIdForPlugin("team"), null);
+  assert.equal(appIdForPlugin("deal-approval"), null);
+
+  for (const corePerm of [
+    "customer:read",
+    "customer:write",
+    "person:read",
+    "person:write",
+    "configuration:publish",
+    "member:read",
+    "agent:manage",
+    "notification:read",
+    "notification:create",
+    "audit:read",
+    "record-activity:read",
+    "team:manage",
+    "app:manage",
+  ]) {
+    assert.equal(Object.hasOwn(APP_OWNED_PERMISSIONS, corePerm), false, corePerm);
+  }
+
+  const filtered = filterPermissionsByEnabledApps(
+    [
+      "customer:read",
+      "person:write",
+      "configuration:publish",
+      "app:manage",
+      "custom:approve",
+      "project:read",
+      "deal:read",
+      "support:write",
+      "remote-plugins:manage",
+    ],
+    STARTER_APP_IDS,
+  );
+  assert.deepEqual(filtered, [
+    "customer:read",
+    "person:write",
+    "configuration:publish",
+    "app:manage",
+    "custom:approve",
+    "project:read",
+  ]);
+});
+
+const url = process.env["DATABASE_URL"];
+const skip = url ? false : "DATABASE_URL not set";
+let db: Db;
+let close: (() => Promise<void>) | undefined;
+
+before(async () => {
+  if (!url) return;
+  ({ db, close } = createDb(url));
+  await migrateCore(db);
+});
+after(async () => {
+  await close?.();
+});
+
+async function createUser(
+  organizationId: string,
+  role: "owner" | "editor" | "viewer" | null,
+) {
+  const id = randomUUID();
+  const now = new Date();
+  await db.insert(user).values({
+    id,
+    name: `User ${role ?? "outsider"}`,
+    email: `${id}@example.test`,
+    createdAt: now,
+    updatedAt: now,
+  });
+  if (role) await setMembership(db, organizationId, id, role);
+  return id;
+}
+
+function buildTestRuntime() {
+  const plugins = new PluginRegistry();
+  const actions = new ActionRegistry(plugins);
+  const bus = new PostgresOutboxEventBus(db);
+  const schedules = new ScheduledJobRegistry(plugins);
+  plugins.register(workspacePlugin.manifest);
+  workspacePlugin.install({
+    configurations: new ConfigurationRegistry(),
+    actions,
+    attributes: new AttributeRegistry(plugins),
+    bus: bus.forSubscriber("workspace"),
+    execute: (...args) => runtime.execute(...args),
+    ports: new PortRegistry(plugins),
+    schedules,
+  });
+
+  // Synthetic plugins matching catalog/custom IDs to verify Dimensions 3, 4, 5 without importing modules/*.
+  plugins.register({
+    name: "crm",
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: ["customer"],
+    permissions: ["deal:read", "deal:write"],
+    publishes: [],
+    subscribes: [],
+    actions: ["crm.ping", "crm.mutate"],
+  });
+  actions.register("crm", {
+    name: "crm.ping",
+    description: "Read test",
+    permission: "deal:read",
+    mutation: false,
+    input: z.strictObject({}),
+    output: z.object({ ok: z.literal(true) }),
+    handler: async () => ({ ok: true as const }),
+  });
+  actions.register("crm", {
+    name: "crm.mutate",
+    description: "Write test",
+    permission: "deal:write",
+    mutation: true,
+    input: z.strictObject({}),
+    output: z.object({ ok: z.literal(true) }),
+    handler: async () => ({ ok: true as const }),
+  });
+
+  plugins.register({
+    name: "support",
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: [],
+    permissions: ["support:sla"],
+    publishes: [],
+    subscribes: [],
+    actions: ["support.sla.sweep"],
+  });
+  let slaRuns = 0;
+  actions.register("support", {
+    name: "support.sla.sweep",
+    description: "Scheduled job test",
+    permission: "support:sla",
+    mutation: true,
+    input: z.strictObject({}),
+    output: z.object({ ran: z.number() }),
+    handler: async () => {
+      slaRuns++;
+      return { ran: slaRuns };
+    },
+  });
+  schedules.register("support", {
+    action: "support.sla.sweep",
+    intervalMs: 60_000,
+    permissions: ["support:sla"],
+  });
+
+  plugins.register({
+    name: "custom-plugin",
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: [],
+    permissions: ["custom:read", "support:sla"],
+    publishes: [],
+    subscribes: [],
+    actions: ["custom-plugin.ping", "custom-plugin.invoke-support"],
+  });
+  actions.register("custom-plugin", {
+    name: "custom-plugin.ping",
+    description: "Custom plugin action",
+    permission: "custom:read",
+    mutation: false,
+    input: z.strictObject({}),
+    output: z.object({ ok: z.literal(true) }),
+    handler: async () => ({ ok: true as const }),
+  });
+  actions.register("custom-plugin", {
+    name: "custom-plugin.invoke-support",
+    description: "Cross-plugin invoke test",
+    permission: "custom:read",
+    mutation: true,
+    input: z.strictObject({}),
+    output: z.object({ ran: z.number() }),
+    handler: async (_input, ctx) =>
+      z
+        .object({ ran: z.number() })
+        .parse(await actions.invoke("support.sla.sweep", {}, ctx)),
+  });
+
+  const runtime = new ActionRuntime(db, actions);
+  return {
+    actions,
+    runtime,
+    bus,
+    schedules,
+    getSlaRuns: () => slaRuns,
+  };
+}
+
+test(
+  "F9: workspace.app.{list,enable,disable,configure} enforces owner auth, idempotency, schema validation, encryption, and strict redaction",
+  { skip },
+  async () => {
+    const prevAppKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+    const prevAuthSecret = process.env["OWNEVERYTHING_AUTH_SECRET"];
+    delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+    delete process.env["OWNEVERYTHING_AUTH_SECRET"];
+    try {
+      const { runtime } = buildTestRuntime();
+      const org = `apps-f9-${randomUUID()}`;
+      const ownerId = await createUser(org, "owner");
+      const editorId = await createUser(org, "editor");
+      const outsiderId = await createUser(org, null);
+
+      const asUser = (id: string, permissions: string[] = ["app:manage"]): Principal => ({
+        organizationId: org,
+        actor: { kind: "user", id },
+        permissions,
+      });
+
+      // 1. Fresh org defaults: 4 starter enabled, 10 catalog disabled (including remote-plugins).
+      const initial = z
+        .array(WorkspaceAppView)
+        .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
+      assert.equal(initial.length, 14);
+      assert.deepEqual(
+        initial.filter((a) => a.enabled).map((a) => a.id),
+        ["projects", "documents", "memory", "agents"],
+      );
+      assert.equal(
+        initial.find((a) => a.id === "remote-plugins")?.enabled,
+        false,
+      );
+      for (const app of initial) {
+        assert.deepEqual(app.config, {});
+        assert.deepEqual(app.secretKeys, []);
+        assert.equal(app.configured, false);
+      }
+
+      // 2. Authorization: editor, outsider, agent, service, missing permission all rejected.
+      for (const denied of [
+        asUser(editorId, ["app:manage"]),
+        asUser(outsiderId, ["app:manage"]),
+        asUser(ownerId, []),
+        {
+          organizationId: org,
+          actor: { kind: "agent" as const, id: "agent-1" },
+          permissions: ["app:manage"],
+        },
+        {
+          organizationId: org,
+          actor: { kind: "service" as const, id: "svc-1" },
+          permissions: ["app:manage"],
+        },
+      ]) {
+        await assert.rejects(
+          runtime.execute("workspace.app.list", {}, denied),
+          (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+        );
+        await assert.rejects(
+          runtime.execute(
+            "workspace.app.enable",
+            { appId: "crm" },
+            denied,
+            randomUUID(),
+          ),
+          (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+        );
+      }
+
+      // 3. Enable / disable idempotency + outbox events.
+      const enabledCrm = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.enable",
+          { appId: "crm" },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(enabledCrm.enabled, true);
+      await runtime.execute(
+        "workspace.app.enable",
+        { appId: "crm" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      const disabledCrm = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.disable",
+          { appId: "crm" },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(disabledCrm.enabled, false);
+      await runtime.execute(
+        "workspace.app.disable",
+        { appId: "crm" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+
+      const appEvents = await db
+        .select()
+        .from(outbox)
+        .where(eq(outbox.organizationId, org));
+      assert.deepEqual(
+        appEvents.map((e) => [e.type, e.payload]),
+        [
+          ["workspace.app.enabled", { appId: "crm", enabled: true }],
+          ["workspace.app.disabled", { appId: "crm", enabled: false }],
+        ],
+      );
+
+      // 4. Fail-closed secret encryption when no key env is configured, without echoing secrets.
+      const secretToken = "sk-secret-test-never-leak-987654";
+      await assert.rejects(
+        runtime.execute(
+          "workspace.app.configure",
+          {
+            appId: "github",
+            config: { defaultOwner: "acme" },
+            secrets: { webhookSecret: secretToken },
+          },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /encryption is not configured/i.test(err.message) &&
+          !err.message.includes(secretToken),
+      );
+
+      // 5. Reject secret passed in config, unknown field, bad URL without echoing values.
+      process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] =
+        randomBytes(32).toString("base64");
+      for (const bad of [
+        { appId: "github", config: { webhookSecret: secretToken } },
+        { appId: "github", config: { unknownField: secretToken } },
+        { appId: "support", config: { inboundWebhookUrl: "ftp://bad.example" } },
+        { appId: "github", secrets: { defaultOwner: "not-a-secret" } },
+        {
+          appId: "github",
+          config: { defaultOwner: "acme" },
+          clearKeys: ["defaultOwner"],
+        },
+      ]) {
+        await assert.rejects(
+          runtime.execute(
+            "workspace.app.configure",
+            bad,
+            asUser(ownerId),
+            randomUUID(),
+          ),
+          (err: unknown) =>
+            err instanceof ActionError &&
+            err.code === "INVALID_INPUT" &&
+            !err.message.includes(secretToken) &&
+            !err.message.includes("ftp://bad.example"),
+        );
+      }
+
+      // 6. Seal secrets + strict redaction across configure, list, action_receipts, action_failures, outbox.
+      const secondSecret = "ghp-secret-test-token-123456";
+      const configureKey = randomUUID();
+      const configured = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configure",
+          {
+            appId: "github",
+            config: { defaultOwner: "acme-corp" },
+            secrets: {
+              webhookSecret: secretToken,
+              apiToken: secondSecret,
+            },
+          },
+          asUser(ownerId),
+          configureKey,
+        ),
+      );
+      assert.equal(configured.configured, true);
+      assert.deepEqual(configured.config, { defaultOwner: "acme-corp" });
+      assert.deepEqual(configured.secretKeys, ["apiToken", "webhookSecret"]);
+      assert.ok(configured.configuredAt);
+
+      const listedAfter = z
+        .array(WorkspaceAppView)
+        .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
+      const githubView = listedAfter.find((a) => a.id === "github")!;
+      assert.deepEqual(githubView.config, { defaultOwner: "acme-corp" });
+      assert.deepEqual(githubView.secretKeys, ["apiToken", "webhookSecret"]);
+
+      const receipts = await db
+        .select()
+        .from(actionReceipts)
+        .where(eq(actionReceipts.organizationId, org));
+      const failures = await db
+        .select()
+        .from(actionFailures)
+        .where(eq(actionFailures.organizationId, org));
+      const allOutbox = await db
+        .select()
+        .from(outbox)
+        .where(eq(outbox.organizationId, org));
+
+      const serialized = JSON.stringify({
+        configured,
+        listedAfter,
+        receipts,
+        failures,
+        allOutbox,
+      });
+      assert.equal(serialized.includes(secretToken), false);
+      assert.equal(serialized.includes(secondSecret), false);
+
+      const configEvent = allOutbox.find(
+        (row) => row.type === "workspace.app.configured",
+      );
+      assert.ok(configEvent);
+      assert.deepEqual(Object.keys(configEvent.payload as object).sort(), [
+        "appId",
+        "configuredAt",
+        "configuredKeys",
+        "secretKeys",
+      ]);
+
+      // 7. Decrypt secrets + verify AAD & key tamper rejection.
+      const decrypted = await readAppSecrets(db, org, "github");
+      assert.deepEqual(decrypted, {
+        webhookSecret: secretToken,
+        apiToken: secondSecret,
+      });
+      await assert.rejects(
+        readAppSecrets(db, org, "github", randomBytes(32).toString("base64")),
+        (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      );
+      const wrongOrgOpen = () =>
+        openAppSecrets(
+          "ZmFrZWl2MTIzNDU2.ZmFrZXRhZzEyMzQ1Njc4.Y2lwaGVy",
+          Buffer.from(
+            process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]!,
+            "base64",
+          ),
+          `other-${org}`,
+          "github",
+          1,
+        );
+      assert.throws(wrongOrgOpen);
+
+      // 7b. Non-secret config update & clearKeys must preserve secret AAD version synchronization
+      // and must not require OWNEVERYTHING_APP_ENCRYPTION_KEY.
+      const savedKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]!;
+      delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      const updatedConfigOnly = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configure",
+          { appId: "github", config: { defaultOwner: "acme-updated" } },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.deepEqual(updatedConfigOnly.config, { defaultOwner: "acme-updated" });
+      assert.deepEqual(updatedConfigOnly.secretKeys, ["apiToken", "webhookSecret"]);
+
+      const clearedNonSecret = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configure",
+          { appId: "github", clearKeys: ["defaultOwner"] },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.deepEqual(clearedNonSecret.config, {});
+      assert.deepEqual(clearedNonSecret.secretKeys, ["apiToken", "webhookSecret"]);
+
+      process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = savedKey;
+      assert.deepEqual(await readAppSecrets(db, org, "github"), {
+        webhookSecret: secretToken,
+        apiToken: secondSecret,
+      });
+
+      const rotatedSecret = "ghp-secret-rotated-token-654321";
+      await runtime.execute(
+        "workspace.app.configure",
+        { appId: "github", secrets: { apiToken: rotatedSecret } },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      assert.deepEqual(await readAppSecrets(db, org, "github"), {
+        webhookSecret: secretToken,
+        apiToken: rotatedSecret,
+      });
+
+      // 8. HKDF fallback from OWNEVERYTHING_AUTH_SECRET works for new sealing.
+      delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      process.env["OWNEVERYTHING_AUTH_SECRET"] =
+        "hkdf-test-auth-secret-at-least-32-chars";
+      const hkdfSecret = "sk-hkdf-secret-value";
+      await runtime.execute(
+        "workspace.app.configure",
+        { appId: "ops", secrets: { webhookSecret: hkdfSecret } },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      assert.deepEqual(await readAppSecrets(db, org, "ops"), {
+        webhookSecret: hkdfSecret,
+      });
+
+      // 9. clearKeys removes secret + config keys cleanly and emits configuredAt: null.
+      const cleared = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configure",
+          { appId: "ops", clearKeys: ["webhookSecret"] },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(cleared.configured, false);
+      assert.equal(cleared.configuredAt, null);
+      assert.deepEqual(cleared.secretKeys, []);
+      assert.deepEqual(await readAppSecrets(db, org, "ops"), {});
+
+      const emptyConfigured = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configure",
+          { appId: "reports", config: {} },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(emptyConfigured.configured, false);
+      assert.equal(emptyConfigured.configuredAt, null);
+
+      const configuredSchema = workspaceAppEvents.find(
+        (e) => e.type === "workspace.app.configured",
+      )!.payload;
+      const postClearEvents = await db
+        .select()
+        .from(outbox)
+        .where(eq(outbox.organizationId, org));
+      const opsClearEvent = postClearEvents
+        .filter((e) => e.type === "workspace.app.configured")
+        .find((e) => (e.payload as { appId: string; secretKeys: string[] }).appId === "ops" && (e.payload as { secretKeys: string[] }).secretKeys.length === 0);
+      assert.ok(opsClearEvent);
+      assert.equal(configuredSchema.parse(opsClearEvent.payload).configuredAt, null);
+      const reportsEmptyEvent = postClearEvents
+        .filter((e) => e.type === "workspace.app.configured")
+        .find((e) => (e.payload as { appId: string }).appId === "reports");
+      assert.ok(reportsEmptyEvent);
+      assert.equal(configuredSchema.parse(reportsEmptyEvent.payload).configuredAt, null);
+    } finally {
+      if (prevAppKey === undefined)
+        delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      else process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = prevAppKey;
+      if (prevAuthSecret === undefined)
+        delete process.env["OWNEVERYTHING_AUTH_SECRET"];
+      else process.env["OWNEVERYTHING_AUTH_SECRET"] = prevAuthSecret;
+    }
+  },
+);
+
+test(
+  "F10 Dimensions 3-6: ActionRuntime, PostgresOutboxEventBus, ScheduledJobRegistry, and requirePrincipal enforce runtime app gating",
+  { skip },
+  async () => {
+    const { actions, runtime, bus, schedules, getSlaRuns } = buildTestRuntime();
+    const orgA = `gate-a-${randomUUID()}`;
+    const orgB = `gate-b-${randomUUID()}`;
+    const ownerA = await createUser(orgA, "owner");
+
+    // Dimension 3: ActionRuntime and ActionRegistry.invoke reject disabled catalog apps even for service principals, while allowing custom/core.
+    const crmService: Principal = {
+      organizationId: orgA,
+      actor: { kind: "service", id: "svc" },
+      permissions: ["deal:read", "deal:write", "custom:read", "support:sla"],
+    };
+    await assert.rejects(
+      runtime.execute("crm.ping", {}, crmService),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /App "crm" is disabled/.test(err.message),
+    );
+    await assert.rejects(
+      runtime.execute("crm.mutate", {}, crmService, randomUUID()),
+      (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      runtime.execute("custom-plugin.invoke-support", {}, crmService, randomUUID()),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /App "support" is disabled/.test(err.message),
+    );
+    assert.equal(getSlaRuns(), 0);
+    // Core/custom non-catalog actions invoked directly never touch tx for workspace_apps.
+    assert.deepEqual(
+      await actions.invoke("custom-plugin.ping", {}, { ...crmService, tx: {} as never }),
+      { ok: true },
+    );
+    const failureRows = await db
+      .select()
+      .from(actionFailures)
+      .where(eq(actionFailures.organizationId, orgA));
+    assert.ok(
+      failureRows.some(
+        (r) => r.action === "crm.mutate" && r.outcome === "FORBIDDEN",
+      ),
+    );
+    assert.deepEqual(
+      await runtime.execute("custom-plugin.ping", {}, crmService),
+      { ok: true },
+    );
+
+    assert.equal(await isAppEnabled(db, orgA, "crm"), false);
+    await setWorkspaceAppEnabled(db, orgA, "crm", true);
+    assert.equal(await isAppEnabled(db, orgA, "crm"), true);
+    assert.deepEqual(await runtime.execute("crm.ping", {}, crmService), {
+      ok: true,
+    });
+
+    // Dimension 4: PostgresOutboxEventBus skips subscribers of disabled apps per org, delivers enabled orgs, marks deliveredAt.
+    await db.delete(outbox);
+    await setWorkspaceAppEnabled(db, orgB, "automations", true);
+    const seenAuto: string[] = [];
+    const seenProjects: string[] = [];
+    bus
+      .forSubscriber("automations")
+      .subscribe("test.ping", async (event) => {
+        seenAuto.push(event.organizationId);
+      });
+    bus
+      .forSubscriber("projects")
+      .subscribe("test.ping", async (event) => {
+        seenProjects.push(event.organizationId);
+      });
+    for (const orgId of [orgA, orgB]) {
+      await bus.publish({
+        id: randomUUID(),
+        type: "test.ping",
+        organizationId: orgId,
+        aggregateId: randomUUID(),
+        occurredAt: new Date().toISOString(),
+        actor: { kind: "service", id: "test" },
+        payload: {},
+      });
+    }
+    assert.equal(await bus.drain(), 2);
+    assert.deepEqual(seenAuto, [orgB]);
+    assert.deepEqual(seenProjects.sort(), [orgA, orgB].sort());
+    const drainedRows = await db.select().from(outbox);
+    assert.ok(drainedRows.every((row) => row.deliveredAt !== null));
+
+    await setWorkspaceAppEnabled(db, orgA, "automations", true);
+    await bus.publish({
+      id: randomUUID(),
+      type: "test.ping",
+      organizationId: orgA,
+      aggregateId: randomUUID(),
+      occurredAt: new Date().toISOString(),
+      actor: { kind: "service", id: "test" },
+      payload: {},
+    });
+    await bus.drain();
+    assert.deepEqual(seenAuto, [orgB, orgA]);
+
+    // Dimension 5: runScheduledJobs skips disabled support.sla.sweep without setting bucket, then runs once enabled.
+    const last = new Map<string, number>();
+    const now = new Date("2026-12-04T12:00:00Z");
+    const ranDisabled = await runScheduledJobs(
+      runtime,
+      schedules.list(),
+      orgA,
+      now,
+      last,
+    );
+    assert.deepEqual(ranDisabled, ["workspace.audit.retention.apply"]);
+    assert.equal(getSlaRuns(), 0);
+    assert.equal(last.has("support.sla.sweep"), false);
+    assert.equal(last.has("workspace.audit.retention.apply"), true);
+
+    await setWorkspaceAppEnabled(db, orgA, "support", true);
+    const ranEnabled = await runScheduledJobs(
+      runtime,
+      schedules.list(),
+      orgA,
+      now,
+      last,
+    );
+    assert.deepEqual(ranEnabled, ["support.sla.sweep"]);
+    assert.equal(getSlaRuns(), 1);
+    assert.equal(last.has("support.sla.sweep"), true);
+    assert.deepEqual(
+      await runtime.execute(
+        "custom-plugin.invoke-support",
+        {},
+        crmService,
+        randomUUID(),
+      ),
+      { ran: 2 },
+    );
+
+    // Dimension 6: requirePrincipal filters disabled-app permissions while keeping core/starter/custom permissions.
+    const origin = "http://127.0.0.1:3000";
+    const authConfig: AuthConfig = {
+      mode: "local",
+      baseURL: origin,
+      secret: "test-auth-secret-for-apps-gating-1234",
+      organizationId: orgA,
+    };
+    const auth = createAuth(db, authConfig);
+    const provisioner = createAuth(db, authConfig, { provisioning: true });
+    const email = `${randomUUID()}@example.test`;
+    const password = "Local-test-password-9284";
+    const created = await provisioner.api.signUpEmail({
+      body: { email, password, name: "Owner" },
+    });
+    await setMembership(db, orgA, created.user.id, "owner");
+    const signIn = await auth.handler(
+      new Request(`${origin}/api/auth/sign-in/email`, {
+        method: "POST",
+        headers: {
+          origin,
+          "content-type": "application/json",
+          "x-real-ip": "198.18.10.10",
+        },
+        body: JSON.stringify({ email, password }),
+      }),
+    );
+    assert.equal(signIn.status, 200);
+    const cookie = signIn.headers
+      .getSetCookie()
+      .map((c) => c.split(";")[0])
+      .join("; ");
+    const headers = new Headers({ cookie });
+    const roles = {
+      owner: [
+        "customer:read",
+        "person:write",
+        "configuration:publish",
+        "app:manage",
+        "project:read",
+        "deal:read",
+        "github:read",
+        "remote-plugins:manage",
+        "custom:approve",
+      ],
+      editor: [],
+      viewer: [],
+    };
+    const beforeEnable = await requirePrincipal(db, auth, orgA, headers, roles);
+    assert.deepEqual(beforeEnable.permissions, [
+      "customer:read",
+      "person:write",
+      "configuration:publish",
+      "app:manage",
+      "project:read",
+      "deal:read",
+      "custom:approve",
+    ]);
+    await setWorkspaceAppEnabled(db, orgA, "github", true);
+    const afterEnable = await requirePrincipal(db, auth, orgA, headers, roles);
+    assert.ok(afterEnable.permissions.includes("github:read"));
+    assert.ok(!afterEnable.permissions.includes("remote-plugins:manage"));
+    assert.ok((await listEnabledAppIds(db, orgA)).includes("github"));
+    assert.ok(ownerA);
+  },
+);
+
+test("InMemoryEventBus remains usable", async () => {
+  const bus = new InMemoryEventBus();
+  let called = 0;
+  bus.subscribe("x.y", async () => {
+    called++;
+  });
+  await bus.publish({
+    id: randomUUID(),
+    type: "x.y",
+    organizationId: randomUUID(),
+    aggregateId: randomUUID(),
+    occurredAt: new Date().toISOString(),
+    actor: { kind: "service", id: "s" },
+    payload: {},
+  });
+  assert.equal(called, 1);
+});

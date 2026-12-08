@@ -1,0 +1,230 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, desc } from "drizzle-orm";
+import { z } from "zod";
+import { ActionError, type ServerPlugin } from "@owneverything/core";
+import {
+  InboxChange,
+  InboxResult,
+  ReplyContent,
+} from "@owneverything/contracts";
+import {
+  active,
+  actorMailboxUserId,
+  changed,
+  conflict,
+  now,
+  reply,
+  replyForActor,
+  threadForActor,
+} from "./access.ts";
+import { messages, replies } from "./schema.ts";
+export function installReplies({
+  actions,
+  bus,
+}: Parameters<ServerPlugin["install"]>[0]) {
+  actions.register("inbox", {
+    name: "inbox.reply.save",
+    description:
+      "Save exact recipient and plain-text reply for separate human approval; does not send email.",
+    permission: "inbox:send",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: true,
+    input: ReplyContent.extend({
+      threadId: z.uuid(),
+      id: z.uuid().optional(),
+      expectedVersion: z.number().int().positive().optional(),
+    }),
+    output: InboxResult,
+    authorize: async (i, c) => {
+      await threadForActor(i.threadId, c, true);
+      if (i.id) {
+        const { r } = await replyForActor(i.id, c);
+        if (r.threadId !== i.threadId) throw conflict();
+      }
+    },
+    handler: async (i, c) => {
+      const { t } = await threadForActor(i.threadId, c, true, true);
+      let id = i.id,
+        version = 1;
+      if (id) {
+        const { r } = await replyForActor(id, c);
+        if (
+          r.version !== i.expectedVersion ||
+          !["draft", "cancelled"].includes(r.status)
+        )
+          throw conflict();
+        version = r.version + 1;
+        await c.tx
+          .update(replies)
+          .set({
+            to: i.to,
+            body: i.body,
+            status: "draft",
+            approvedAt: null,
+            approvedBy: null,
+            error: null,
+            version,
+          })
+          .where(
+            and(
+              eq(replies.organizationId, c.organizationId),
+              eq(replies.id, id),
+            ),
+          );
+      } else {
+        id = randomUUID();
+        const [last] = await c.tx
+          .select()
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, c.organizationId),
+              eq(messages.threadId, t.id),
+              eq(messages.deleted, false),
+              eq(messages.direction, "inbound"),
+            ),
+          )
+          .orderBy(desc(messages.sentAt))
+          .limit(1);
+        if (!last)
+          throw new ActionError(
+            "INVALID_INPUT",
+            "No retained incoming message to reply to",
+          );
+        await c.tx.insert(replies).values({
+          organizationId: c.organizationId,
+          id,
+          mailboxId: t.mailboxId,
+          threadId: t.id,
+          to: i.to,
+          body: i.body,
+          subject: last.subject,
+          inReplyTo: last.internetMessageId,
+          createdAt: now(),
+        });
+      }
+      return changed(bus, c, id, "reply-draft", version);
+    },
+  });
+  actions.register("inbox", {
+    name: "inbox.reply.approve",
+    description:
+      "Approve the exact saved reply version for one external send. Recipient and body are immutable after approval.",
+    permission: "inbox:send",
+    mutation: true,
+    riskTier: "external_effect",
+    agentInvocable: true,
+    input: InboxChange,
+    output: InboxResult,
+    authorize: async (i, c) => {
+      await replyForActor(i.id, c);
+    },
+    handler: async (i, c) => {
+      const { r, m } = await replyForActor(i.id, c, true);
+      if (r.version !== i.expectedVersion || r.status !== "draft")
+        throw conflict();
+      if (!(await active(m, c)))
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Connect and enable the mailbox before sending",
+        );
+      const approverId = await actorMailboxUserId(c, true);
+      await c.tx
+        .update(replies)
+        .set({
+          status: "queued",
+          approvedBy: approverId,
+          approvedAt: now(),
+          credentialVersion: m.credentialVersion,
+          version: r.version + 1,
+        })
+        .where(
+          and(
+            eq(replies.organizationId, c.organizationId),
+            eq(replies.id, r.id),
+          ),
+        );
+      return changed(bus, c, r.id, "reply-approved", r.version + 1);
+    },
+  });
+  actions.register("inbox", {
+    name: "inbox.reply.cancel",
+    description:
+      "Cancel an unsent draft or queued reply. A submitted send cannot be recalled.",
+    permission: "inbox:send",
+    mutation: true,
+    riskTier: "internal_write",
+    input: InboxChange,
+    output: InboxResult,
+    authorize: async (i, c) => {
+      await reply(i.id, c);
+    },
+    handler: async (i, c) => {
+      const { r } = await reply(i.id, c, true);
+      if (
+        r.version !== i.expectedVersion ||
+        !["draft", "queued"].includes(r.status)
+      )
+        throw conflict();
+      await c.tx
+        .update(replies)
+        .set({ status: "cancelled", version: r.version + 1 })
+        .where(
+          and(
+            eq(replies.organizationId, c.organizationId),
+            eq(replies.id, r.id),
+          ),
+        );
+      return changed(bus, c, r.id, "reply-cancelled", r.version + 1);
+    },
+  });
+  actions.register("inbox", {
+    name: "inbox.reply.reconcile",
+    description:
+      "After checking the provider, record whether an uncertain reply was sent. Never retries an uncertain external send automatically.",
+    permission: "inbox:manage",
+    mutation: true,
+    riskTier: "admin",
+    input: InboxChange.extend({
+      sent: z.boolean(),
+      providerId: z.string().min(1).max(200).nullable(),
+      confirmed: z.literal(true),
+    }),
+    output: InboxResult,
+    authorize: async (i, c) => {
+      const { m } = await reply(i.id, c);
+      if (m.ownerId !== c.actor.id)
+        throw new ActionError("FORBIDDEN", "Mailbox owner required");
+    },
+    handler: async (i, c) => {
+      const { r, m } = await reply(i.id, c, true);
+      if (
+        r.version !== i.expectedVersion ||
+        r.status !== "uncertain" ||
+        m.leaseToken
+      )
+        throw conflict();
+      if (i.sent && !i.providerId)
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Record the provider message ID for a confirmed send",
+        );
+      await c.tx
+        .update(replies)
+        .set({
+          status: i.sent ? "sent" : "cancelled",
+          providerId: i.sent ? i.providerId : null,
+          error: null,
+          version: r.version + 1,
+        })
+        .where(
+          and(
+            eq(replies.organizationId, c.organizationId),
+            eq(replies.id, r.id),
+          ),
+        );
+      return changed(bus, c, r.id, "reply-reconciled", r.version + 1);
+    },
+  });
+}

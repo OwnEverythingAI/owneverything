@@ -1,0 +1,47 @@
+{
+  "name": "owneverything-customer-template",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 3000",
+    "build": "vite build",
+    "start": "node .output/server/index.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx --test --test-concurrency=1 'src/**/*.test.ts'",
+    "actions": "tsx scripts/actions.ts",
+    "auth": "tsx scripts/auth.ts",
+    "worker": "tsx scripts/worker.ts",
+    "api:snapshot": "tsx scripts/api-snapshot.ts",
+    "mcp": "tsx scripts/mcp.ts",
+    "create-plugin": "tsx scripts/create-plugin.ts",
+    "installation": "tsx scripts/installation.ts",
+    "backup": "tsx scripts/backup.ts",
+    "plugins": "tsx scripts/plugins.ts"
+  },
+  "dependencies": {
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/core": "workspace:*",
+    "@owneverything/host": "workspace:*",
+    "@owneverything/mcp": "workspace:*",
+    "@owneverything/mod-crm": "workspace:*",
+    "@tanstack/react-router": "1.170.46",
+    "@tanstack/react-start": "1.169.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "^4.0.0",
+    "@owneverything/mod-automations": "workspace:*"
+  },
+  "devDependencies": {
+    "@owneverything/testing": "workspace:*",
+    "@types/node": "^24.0.0",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "6.1.2",
+    "nitro": "3.0.260903-beta",
+    "tsx": "4.23.15",
+    "typescript": "^5.9.0",
+    "vite": "8.3.5",
+    "@types/semver": "^7.8.0"
+  }
+}

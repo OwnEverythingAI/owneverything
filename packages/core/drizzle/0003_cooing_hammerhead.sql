@@ -1,0 +1,1 @@
+ALTER TABLE "auth_session" ADD COLUMN "policy_version" text NOT NULL;

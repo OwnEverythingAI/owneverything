@@ -1,0 +1,151 @@
+# Typed automations
+
+An automation is a small rule published as configuration
+([ADR 0043](adr/0043-typed-automations.md)): **when** one typed event happens,
+**if** every condition on its payload matches, **then** call one public action
+with an input built from payload fields and fixed values. Publishing a rule
+needs no build or deploy. There is no expression language, branching, chaining,
+scheduling or templating; anything more is a [plugin](plugins.md).
+
+## Example
+
+"When a project is created for a customer, add a kickoff task to it":
+
+```json
+{
+  "id": "6f1c3a52-6a0e-4c4f-9a43-0f8d1f6f2d10",
+  "name": "Kickoff task for customer projects",
+  "enabled": true,
+  "event": "projects.project.created",
+  "conditions": [{ "field": "customerId", "operator": "notEquals", "value": null }],
+  "action": "projects.task.create",
+  "input": [
+    { "property": "projectId", "field": "projectId" },
+    { "property": "title", "value": "Schedule the kickoff call" }
+  ]
+}
+```
+
+The browser page at `/automations` builds this with selects; you do not write
+JSON by hand.
+
+## What a rule can contain
+
+- **Event:** one event type that a composed plugin declares in `publishes` and
+  whose typed payload the composition passes to the module (each module's
+  `events` export). The module's own events are excluded.
+- **Conditions (optional, up to 10, all must match):** one top-level payload
+  field compared with `equals` or `notEquals` (a string, number, boolean or
+  `null`), `greaterThan` or `lessThan` (a number), or `in` (a list of strings or
+  numbers). A missing field compares as `null`; lists and objects never match.
+- **Action:** one registered public action whose input is an object, mutation
+  or read. The module's own actions are excluded.
+- **Input (up to 30 mappings):** each top-level input property comes from one
+  payload field or one fixed JSON value. Every required property must be
+  mapped. Payload fields that are missing on an event are left out, so the
+  action's defaults apply.
+- **Enabled flag** and a **responsible member**, assigned by the server.
+
+Up to 50 rules live in one revision of the `automations.rules` configuration.
+
+## Whose permissions a rule uses
+
+Each rule runs as its **responsible member**, with that person's *current*
+role permissions from the host role map, and only while they are still a
+workspace member. When you publish, every new or changed rule (including one
+you re-enable) becomes your responsibility, and you must hold the permission of
+each enabled rule's action. Rules you leave unchanged, or only disable, keep
+their responsible member.
+
+If the responsible member leaves the workspace or loses the action's
+permission, the rule stops taking effect: each matching event records a failed
+run explaining why, and the action is not called. Re-publish the rule under a
+member who has access to restore it.
+
+Publishing, previewing and reverting require `configuration:publish` and live
+membership. Agents, services and automations cannot publish. Viewing rules,
+the catalog and the run log requires `automations:read`.
+
+The action runs through the ordinary action runtime as
+`{ kind: "user", id: <member>, automation: { id, revisionId } }`, so its retry
+receipt, any record that stores the actor, and events it publishes name both
+the rule and the member. Events published by an automation's action never
+trigger another automation.
+
+## Running, retries and failures
+
+The module subscribes through the event bus. The outbox worker (`pnpm worker`)
+delivers each committed event after the transaction that published it. For
+each enabled rule on that event type whose conditions match, the module calls
+the action with the retry key `automation:<rule id>:<revision id>:<event id>`.
+A redelivered event reuses that receipt, so it cannot create a second task.
+
+Every run is recorded with its outcome, attempt count and a sanitized error.
+Action errors (permission, conflict, validation) are final and are not
+retried. Unexpected errors are recorded and handed back to the outbox, which
+retries with its own backoff and dead-letters after its maximum attempts. The
+module never calls external services itself.
+
+Without a running worker, rules are published but nothing runs. Rules react to
+events that happen after publication; past events are not replayed.
+
+## Preview, publish, revert and upgrades
+
+- **Preview** (`automations.configuration.preview`) shows whether the event,
+  the action, each condition field and each input mapping resolve, who will be
+  responsible and whether they currently have the action's permission. It
+  publishes nothing.
+- **Publish** (`automations.configuration.publish`) takes the whole rule list
+  and the expected current revision, validates it, and appends an immutable
+  revision with an audit receipt and an `automations.configuration.published`
+  event. Enable, disable and remove are publications too.
+- **Revert** (`automations.configuration.revert`) republishes an earlier
+  revision as a new one after validating it against today's composition. A
+  revision that names an event, action or input the installation no longer has
+  cannot be reverted to.
+- **Upgrades:** `pnpm installation check` (ADR 0017) blocks an upgrade whose
+  candidate composition no longer declares an event, action or input that the
+  current published revision references, including disabled rules. Edit or
+  remove the rule first, then upgrade.
+
+## Compose the module
+
+Server half (after the plugins whose actions and events rules may use):
+
+```ts
+import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
+
+export const plugins = [
+  ...corePlugins,
+  crm,
+  projects,
+  createAutomationsPlugin({ rolePermissions, events: [...crmEvents, ...projectsEvents] }),
+];
+```
+
+Grant `automations:read` to the roles that should see rules and runs (the
+reference app grants it to every role), and
+`configuration:publish` to the roles that may publish them. `automations:run`
+is service-only; never grant it to a role. Add `webModule` from
+`@owneverything/mod-automations/web` to the browser composition, and add the
+module's `events` to the installation options and API snapshot. The reference
+app passes `contractEvents` from `apps/web/src/server/events.ts`.
+
+## Actions
+
+| Action | Permission | Purpose |
+| --- | --- | --- |
+| `automations.configuration.get` | `automations:read` | Current rules, history, run counts, members |
+| `automations.catalog` | `automations:read` | Selectable events and actions with their fields |
+| `automations.run.list` | `automations:read` | Recent runs, newest first |
+| `automations.configuration.preview` | `configuration:publish` | Validate without publishing |
+| `automations.configuration.publish` | `configuration:publish` | Publish a revision |
+| `automations.configuration.revert` | `configuration:publish` | Republish an earlier revision |
+| `automations.dispatch.match`, `automations.run.record` | `automations:run` | Worker only |
+
+## Limits
+
+Typed events only; top-level fields only; type checks compare JSON Schema
+types and the action's own input schema remains authoritative. No schedules,
+manual runs, replays, failure notifications or nested paths. Run rows are kept
+per rule and revision and are not pruned yet.

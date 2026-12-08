@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1793325886251,
+      "tag": "0000_short_starfox",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1793481350115,
+      "tag": "0001_smiling_shatterstar",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796445199407,
+      "tag": "0002_watery_frightful_four",
+      "breakpoints": true
+    }
+  ]
+}

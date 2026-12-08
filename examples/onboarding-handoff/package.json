@@ -1,0 +1,37 @@
+{
+  "name": "@example/onboarding-handoff",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "files": [
+    "server.ts",
+    "README.md",
+    "AGENT_BRIEF.md"
+  ],
+  "exports": {
+    "./server": "./server.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "peerDependencies": {
+    "@owneverything/core": "^0.5.0",
+    "@owneverything/contracts": "^0.5.0"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@owneverything/core": "workspace:*",
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/testing": "workspace:*",
+    "@owneverything/host": "workspace:*",
+    "@owneverything/mod-projects": "workspace:*",
+    "@owneverything/mod-messaging": "workspace:*",
+    "@owneverything/mod-crm": "workspace:*",
+    "tsx": "4.23.15",
+    "typescript": "^5.9.0"
+  }
+}

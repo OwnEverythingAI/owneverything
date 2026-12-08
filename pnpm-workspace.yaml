@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+  - modules/*
+  - apps/*
+  - templates/*
+  - examples/*
+  - deploy/*

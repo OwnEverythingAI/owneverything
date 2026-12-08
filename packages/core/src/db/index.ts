@@ -1,0 +1,174 @@
+import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
+import { migrate as drizzleMigrate } from "drizzle-orm/postgres-js/migrator";
+import postgres from "postgres";
+import { sql } from "drizzle-orm";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { coreSchema } from "./schema.ts";
+
+export type Db = PostgresJsDatabase<typeof coreSchema>;
+
+/**
+ * Either the root database or a transaction. Modules pass this into core so
+ * that business rows and outbox events land in the same transaction (ADR 0004).
+ */
+export type DbExecutor = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+export function createDb(connectionString: string): {
+  db: Db;
+  close: () => Promise<void>;
+} {
+  const client = postgres(connectionString, { max: 10 });
+  const db = drizzle(client, { schema: coreSchema });
+  return { db, close: () => client.end() };
+}
+
+export const coreMigrationsFolder = fileURLToPath(
+  new URL("../../drizzle", import.meta.url),
+);
+
+const migrationsDirOverride = new AsyncLocalStorage<string>();
+
+/**
+ * Runs `fn` with a scoped migrations root directory overriding
+ * `OWNEVERYTHING_MIGRATIONS_DIR` without mutating `process.env`.
+ */
+export function withMigrationsDir<T>(
+  migrationsDir: string | undefined,
+  fn: () => T,
+): T {
+  const trimmed = migrationsDir?.trim();
+  return trimmed ? migrationsDirOverride.run(trimmed, fn) : fn();
+}
+
+/**
+ * Resolves a migration folder, honoring scoped `withMigrationsDir` or
+ * `OWNEVERYTHING_MIGRATIONS_DIR/<owner>` when set (e.g. inside the bundled
+ * container runtime image or standalone migrate bundle).
+ */
+export function resolveMigrationsFolder(
+  owner: string,
+  fallback: string,
+): string {
+  if (!/^[a-z][a-z0-9-]{0,39}$/.test(owner))
+    throw new Error("Invalid migration owner");
+  const override =
+    migrationsDirOverride.getStore() ??
+    process.env["OWNEVERYTHING_MIGRATIONS_DIR"]?.trim();
+  return override ? join(override, owner) : fallback;
+}
+
+/** Runs core's own migrations. Modules will register theirs through the same mechanism. */
+export async function migrateCore(db: Db): Promise<void> {
+  await checkedMigrate(
+    db,
+    resolveMigrationsFolder("core", coreMigrationsFolder),
+    "__drizzle_migrations",
+  );
+}
+
+/** Each plugin owns a distinct journal; callers migrate core first, then enabled plugins. */
+export async function migratePlugin(
+  db: Db,
+  name: string,
+  migrationsFolder: string,
+): Promise<void> {
+  if (!/^[a-z][a-z0-9-]{0,39}$/.test(name))
+    throw new Error("Invalid migration owner");
+  await checkedMigrate(
+    db,
+    resolveMigrationsFolder(name, migrationsFolder),
+    `plugin_${name.replaceAll("-", "_")}_migrations`,
+  );
+}
+
+/** Refuse edited history and code downgrades before applying new migrations. Run as one deployment job. */
+async function checkedMigrate(
+  db: Db,
+  migrationsFolder: string,
+  table: string,
+): Promise<void> {
+  const migrations = readMigrationFiles({ migrationsFolder });
+  const [journal] = await db.execute(
+    sql`select to_regclass(${`drizzle.${table}`}) as name`,
+  );
+  if (journal?.["name"]) {
+    const applied = await db.execute(
+      sql`select hash, created_at from ${sql.identifier("drizzle")}.${sql.identifier(table)} order by created_at`,
+    );
+    for (const [index, row] of [...applied].entries()) {
+      const migration = migrations[index];
+      if (
+        !migration ||
+        migration.folderMillis !== Number(row["created_at"]) ||
+        migration.hash !== row["hash"]
+      )
+        throw new Error(
+          `Migration history mismatch for ${table}; restore matching code or add a forward migration`,
+        );
+    }
+  }
+  await drizzleMigrate(db, { migrationsFolder, migrationsTable: table });
+}
+
+const TRANSIENT_PG_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "CONNECT_TIMEOUT",
+  "57P03",
+  "08001",
+  "08006",
+]);
+
+function isTransientPgError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { code?: unknown; cause?: unknown };
+  if (typeof record.code === "string" && TRANSIENT_PG_CODES.has(record.code)) {
+    return true;
+  }
+  return isTransientPgError(record.cause);
+}
+
+/**
+ * Acquires a session-scoped PostgreSQL advisory lock on a single dedicated
+ * connection (retrying transient startup errors) before executing `fn`.
+ */
+export async function withMigrationAdvisoryLock<T>(
+  connectionString: string,
+  fn: () => Promise<T>,
+  options: { retryTimeoutMs?: number; retryDelayMs?: number } = {},
+): Promise<T> {
+  const retryTimeoutMs = options.retryTimeoutMs ?? 15_000;
+  const retryDelayMs = options.retryDelayMs ?? 1000;
+  const deadline = Date.now() + retryTimeoutMs;
+  const lockClient = postgres(connectionString, {
+    max: 1,
+    connect_timeout: 5,
+  });
+  let locked = false;
+  try {
+    for (;;) {
+      try {
+        await lockClient`select pg_advisory_lock(hashtextextended('owneverything:migrate', 0))`;
+        locked = true;
+        break;
+      } catch (error) {
+        if (!isTransientPgError(error) || Date.now() >= deadline) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+    }
+    return await fn();
+  } finally {
+    if (locked) {
+      await lockClient`select pg_advisory_unlock(hashtextextended('owneverything:migrate', 0))`.catch(
+        () => {},
+      );
+    }
+    await lockClient.end().catch(() => {});
+  }
+}

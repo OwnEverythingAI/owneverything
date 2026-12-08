@@ -1,0 +1,437 @@
+import { z } from "zod";
+import {
+  ActionRiskTier,
+  AgentAutonomyPolicy,
+  AutonomyDecision,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
+  appIdForPlugin,
+  type Actor,
+  type RecordReference,
+} from "@owneverything/contracts";
+import { PluginRegistry } from "../plugins/registry.ts";
+import type { DbExecutor } from "../db/index.ts";
+import { isAppEnabled } from "../workspace/app-enablement.ts";
+
+export class ActionError extends Error {
+  readonly code: "NOT_FOUND" | "FORBIDDEN" | "CONFLICT" | "INVALID_INPUT";
+  constructor(code: ActionError["code"], message: string) {
+    super(message);
+    this.code = code;
+    this.name = "ActionError";
+  }
+}
+/** Supplied by a trusted server-side identity adapter, never by request JSON. */
+export interface Principal {
+  organizationId: string;
+  actor: Actor;
+  permissions: readonly string[];
+  /**
+   * When set, the only actions this principal may call through
+   * `ActionRuntime.execute` (ADR 0044). Actions they invoke internally are not
+   * restricted. Run credentials set it from the remote plugin's manifest.
+   */
+  allowedActions?: readonly string[];
+  /** Autonomy policy governing agent risk tiers and per-action overrides (F18). */
+  autonomyPolicy?: AgentAutonomyPolicy;
+  /** Optional caller-supplied explanation persisted on intercepted approvals (F18). */
+  approvalReason?: string;
+  /**
+   * True when authenticated as a managed agent identity (`oe_agent_` / `oe_run_`),
+   * which is excluded from `operatorOnly` actions (F16).
+   */
+  managedAgent?: boolean;
+}
+export interface ActionContext extends Principal {
+  tx: DbExecutor;
+  /**
+   * Registers a best-effort callback to run in a fresh standalone transaction
+   * strictly AFTER the enclosing mutation transaction has rolled back and
+   * released its locks and pool connection. Present only during mutation
+   * handler execution in `ActionRuntime.execute`; never available to `authorize`.
+   */
+  onAbort?(fn: (tx: DbExecutor) => Promise<void>): void;
+  /** Retry receipt key of the enclosing mutation. Never supplied by action input. */
+  receiptKey?: string;
+  /**
+   * Records a reference to a record this mutation touched on its retry
+   * receipt (ADR 0060). Present only inside a mutation with a receipt; use
+   * `touchRecord` to call it safely. References are identifiers, never content.
+   */
+  touch?(reference: RecordReference): void;
+  /**
+   * User ID of the human member who resolved an intercepted approval (F18).
+   * Populated only by `workspace.approval.approve` / `batchApprove`.
+   */
+  approvedBy?: string;
+}
+export interface ActionDefinition<I, O> {
+  name: string;
+  description: string;
+  permission: string;
+  mutation: boolean;
+  /**
+   * Risk tier for agent autonomy policy evaluation (F18).
+   * Defaults to `"read"` when `!mutation`, `"internal_write"` when `mutation`.
+   */
+  riskTier?: ActionRiskTier;
+  /**
+   * Whether agents may call this action through MCP transports (ADR 0039).
+   * Mutations default to `false` and may opt in with `true`.
+   * Read actions default to `true` and may opt out with `false` when
+   * restricted to human members or internal services.
+   */
+  agentInvocable?: boolean;
+  /**
+   * Whether managed agents (`oe_agent_` / `oe_run_`) may call this action over
+   * HTTP MCP (F16). Defaults to `true` when `agentInvocable` is true; set to
+   * `false` for `operatorOnly` read actions available only to unregistered
+   * operator agents.
+   */
+  managedAgentCallable?: boolean;
+  /**
+   * Whether a signed-in member acting through a Personal AI Connection
+   * (`oe_user_` or MCP OAuth 2.1, ADR 0062) may call this action over MCP.
+   * Defaults to `riskTier !== "admin"`, so operational reads, internal writes,
+   * and external effects are callable while security-administration (`admin`)
+   * actions stay browser/CLI-only unless explicitly opted in.
+   */
+  personalAiCallable?: boolean;
+  /**
+   * Top-level output fields returned to this caller only, such as a one-time
+   * secret (ADR 0039). They are omitted from the stored retry receipt, so a
+   * replay returns the result without them. Each must be optional in `output`.
+   */
+  secretResultFields?: readonly string[];
+  input: z.ZodType<I>;
+  output: z.ZodType<O>;
+  /**
+   * Records this action touched, derived from its parsed input and output
+   * (ADR 0060). Applied after every successful invocation, including nested
+   * ones, and stored on the enclosing mutation's receipt. Never changes the
+   * action's contract; unwired actions record no references.
+   */
+  touches?(
+    input: NoInfer<I>,
+    output: NoInfer<O>,
+  ): readonly (RecordReference | null | undefined)[];
+  preValidate?(input: I): Promise<void> | void;
+  validate?(input: I): void;
+  authorize?(input: NoInfer<I>, context: ActionContext): Promise<void>;
+  handler(input: I, context: ActionContext): Promise<O>;
+}
+export interface RegisteredAction {
+  readonly plugin: string;
+  name: string;
+  description: string;
+  permission: string;
+  mutation: boolean;
+  riskTier: ActionRiskTier;
+  agentInvocable: boolean;
+  managedAgentCallable: boolean;
+  personalAiCallable: boolean;
+  secretResultFields: readonly string[];
+  input: z.ZodType;
+  output: z.ZodType;
+  preValidate?(input: unknown): Promise<void>;
+  validate(input: unknown): void;
+  authorize(input: unknown, context: ActionContext): Promise<void>;
+  handler(input: unknown, context: ActionContext): Promise<unknown>;
+  touches?(input: unknown, output: unknown): readonly (RecordReference | null | undefined)[];
+}
+export interface ActionOverride {
+  plugin: string;
+  action: string;
+  /** Input is parsed before entry; output is validated before transaction commit. */
+  handler(
+    input: unknown,
+    context: ActionContext,
+    next: () => Promise<unknown>,
+  ): Promise<unknown>;
+}
+
+export class ActionRegistry {
+  readonly #actions = new Map<string, RegisteredAction>();
+  readonly #overrides = new Map<string, ActionOverride>();
+  readonly plugins: PluginRegistry;
+  constructor(plugins: PluginRegistry) {
+    this.plugins = plugins;
+  }
+  register<I, O>(plugin: string, definition: ActionDefinition<I, O>): void {
+    const manifest = this.plugins.get(plugin);
+    if (
+      !manifest?.actions.includes(definition.name) ||
+      !definition.name.startsWith(`${plugin}.`)
+    )
+      throw new Error(`Undeclared action: ${definition.name}`);
+    if (!manifest.permissions.includes(definition.permission))
+      throw new Error(`Undeclared permission: ${definition.permission}`);
+    if (this.#actions.has(definition.name))
+      throw new Error(`Duplicate action: ${definition.name}`);
+    if (definition.agentInvocable && !definition.mutation)
+      throw new Error(
+        `${definition.name}: agentInvocable applies to mutations; read actions are always agent-callable`,
+      );
+    const secretResultFields = [...(definition.secretResultFields ?? [])];
+    if (secretResultFields.length) {
+      const shape =
+        definition.output instanceof z.ZodObject
+          ? (definition.output.shape as Record<string, z.ZodType>)
+          : null;
+      for (const field of secretResultFields)
+        if (!shape?.[field]?.safeParse(undefined).success)
+          throw new Error(
+            `${definition.name}: secret result field ${field} must be an optional output field`,
+          );
+    }
+    const riskTier =
+      definition.riskTier ?? (definition.mutation ? "internal_write" : "read");
+    const agentInvocable = definition.agentInvocable ?? !definition.mutation;
+    const managedAgentCallable =
+      agentInvocable && (definition.managedAgentCallable ?? true);
+    const personalAiCallable =
+      definition.personalAiCallable ?? riskTier !== "admin";
+    const { preValidate, touches, ...rest } = definition;
+    this.#actions.set(definition.name, {
+      ...rest,
+      plugin,
+      riskTier,
+      agentInvocable,
+      managedAgentCallable,
+      personalAiCallable,
+      secretResultFields,
+      authorize: async (input, context) =>
+        definition.authorize?.(definition.input.parse(input), context),
+      ...(preValidate
+        ? {
+            preValidate: async (input: unknown) => {
+              await preValidate(definition.input.parse(input));
+            },
+          }
+        : {}),
+      validate: (input) => definition.validate?.(definition.input.parse(input)),
+      handler: (input, context) =>
+        definition.handler(definition.input.parse(input), context),
+      ...(touches
+        ? {
+            touches: (input: unknown, output: unknown) =>
+              touches(input as I, output as O),
+          }
+        : {}),
+    });
+  }
+  /** One explicit override per action. Composition order never chooses a winner. */
+  override(override: ActionOverride): void {
+    const action = this.get(override.action);
+    if (
+      !this.plugins
+        .get(override.plugin)
+        ?.permissions.includes(action.permission)
+    )
+      throw new Error(`Override plugin must declare ${action.permission}`);
+    if (this.#overrides.has(override.action))
+      throw new Error(`Ambiguous override: ${override.action}`);
+    this.#overrides.set(override.action, override);
+  }
+  get(name: string): RegisteredAction {
+    const action = this.#actions.get(name);
+    if (!action) throw new ActionError("NOT_FOUND", `Unknown action: ${name}`);
+    return action;
+  }
+  describe() {
+    return [...this.#actions.values()].map((a) => ({
+      plugin: a.plugin,
+      name: a.name,
+      description: a.description,
+      permission: a.permission,
+      mutation: a.mutation,
+      riskTier: a.riskTier,
+      agentInvocable: a.agentInvocable,
+      managedAgentCallable: a.managedAgentCallable,
+      personalAiCallable: a.personalAiCallable,
+      // Describe what callers send and receive; transforms (such as email
+      // normalization) are implementation details of the parsed value.
+      inputSchema: z.toJSONSchema(a.input, { io: "input" }),
+      outputSchema: z.toJSONSchema(a.output, { unrepresentable: "any" }),
+      override: this.#overrides.get(a.name)?.plugin ?? null,
+    }));
+  }
+  async invoke(
+    name: string,
+    input: unknown,
+    context: ActionContext,
+  ): Promise<unknown> {
+    const action = this.get(name);
+    const appId = appIdForPlugin(action.plugin);
+    if (
+      appId !== null &&
+      !(await isAppEnabled(context.tx, context.organizationId, action.plugin))
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        `App "${appId}" is disabled in this workspace`,
+      );
+    }
+    if (!context.permissions.includes(action.permission))
+      throw new ActionError(
+        "FORBIDDEN",
+        `Missing permission: ${action.permission}`,
+      );
+    const parsed = action.input.parse(input);
+    action.validate(parsed);
+    const { onAbort: _onAbort, ...authContext } = context;
+    await action.authorize(parsed, authContext);
+    const override = this.#overrides.get(name);
+    let called = false;
+    const next = () => {
+      if (called) throw new Error("An action override may call next only once");
+      called = true;
+      return action.handler(parsed, context);
+    };
+    const output = action.output.parse(
+      await (override ? override.handler(parsed, context, next) : next()),
+    );
+    if (action.touches && context.touch)
+      for (const reference of action.touches(parsed, output))
+        if (reference) context.touch(reference);
+    return output;
+  }
+}
+
+/**
+ * Actions an agent may call over MCP (ADR 0039): every read action and every
+ * mutation marked `agentInvocable`, in registration order.
+ */
+export function agentCallableActions(actions: ActionRegistry) {
+  return actions.describe().filter((a) => !a.mutation || a.agentInvocable);
+}
+
+/** Permissions that guard at least one agent-callable action. */
+export function agentCallablePermissions(actions: ActionRegistry): Set<string> {
+  return new Set(agentCallableActions(actions).map((a) => a.permission));
+}
+
+/** Resolves the autonomy decision for one action under an agent's policy (F18). */
+export function resolveAutonomyDecision(
+  policy: AgentAutonomyPolicy,
+  action: { name: string; riskTier: ActionRiskTier },
+): AutonomyDecision {
+  return policy.actionOverrides[action.name] ?? policy[action.riskTier];
+}
+
+/**
+ * Agent-callable actions permitted for a specific principal and enabled app set (F16).
+ */
+export function agentCallableActionsForPrincipal(
+  actions: ActionRegistry,
+  principal: Principal,
+  enabledAppIds?: ReadonlySet<string> | readonly string[],
+) {
+  const enabled =
+    enabledAppIds === undefined
+      ? null
+      : enabledAppIds instanceof Set
+        ? enabledAppIds
+        : new Set(enabledAppIds);
+  const policy = principal.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY;
+  return agentCallableActions(actions).filter((action) => {
+    if (!action.agentInvocable) return false;
+    if (principal.managedAgent && !action.managedAgentCallable) return false;
+    if (enabled !== null) {
+      const appId = appIdForPlugin(action.plugin);
+      if (appId !== null && !enabled.has(appId)) return false;
+    }
+    if (!principal.permissions.includes(action.permission)) return false;
+    if (principal.allowedActions && !principal.allowedActions.includes(action.name))
+      return false;
+    if (
+      principal.actor.kind === "agent" &&
+      principal.actor.runId &&
+      action.name === "agents.run.complete"
+    ) {
+      return true;
+    }
+    return resolveAutonomyDecision(policy, action) !== "deny";
+  });
+}
+
+/**
+ * Actions callable through a Personal AI Connection (ADR 0062).
+ */
+export function personalAiCallableActions(actions: ActionRegistry) {
+  return actions.describe().filter((a) => a.personalAiCallable);
+}
+
+/**
+ * Personal-AI-callable actions permitted for one member principal and enabled app set (ADR 0062).
+ */
+export function personalAiCallableActionsForPrincipal(
+  actions: ActionRegistry,
+  principal: Principal,
+  enabledAppIds?: ReadonlySet<string> | readonly string[],
+) {
+  const enabled =
+    enabledAppIds === undefined
+      ? null
+      : enabledAppIds instanceof Set
+        ? enabledAppIds
+        : new Set(enabledAppIds);
+  return personalAiCallableActions(actions).filter((action) => {
+    if (enabled !== null) {
+      const appId = appIdForPlugin(action.plugin);
+      if (appId !== null && !enabled.has(appId)) return false;
+    }
+    if (!principal.permissions.includes(action.permission)) return false;
+    if (principal.allowedActions && !principal.allowedActions.includes(action.name))
+      return false;
+    return true;
+  });
+}
+
+/** Records a touched reference when the context belongs to a mutation with a receipt (ADR 0060). */
+export function touchRecord(
+  context: Pick<ActionContext, "touch">,
+  reference: RecordReference,
+): void {
+  context.touch?.(reference);
+}
+
+/** Namespaced field definitions are installed explicitly, not arbitrary JSON. */
+export class AttributeRegistry {
+  readonly #fields = new Map<string, { entity: string; schema: z.ZodType }>();
+  readonly plugins: PluginRegistry;
+  constructor(plugins: PluginRegistry) {
+    this.plugins = plugins;
+  }
+  register(
+    plugin: string,
+    entity: "company" | "contact" | "deal",
+    name: string,
+    schema: z.ZodType,
+  ): void {
+    if (!this.plugins.get(plugin)) throw new Error(`Unknown plugin: ${plugin}`);
+    if (!/^[a-z][a-zA-Z0-9]*$/.test(name))
+      throw new Error("Invalid attribute name");
+    const key = `${plugin}.${name}`;
+    if (this.#fields.has(`${entity}:${key}`))
+      throw new Error(`Duplicate attribute: ${key}`);
+    this.#fields.set(`${entity}:${key}`, { entity, schema });
+  }
+  validate(entity: string, attributes: Record<string, unknown>) {
+    for (const [name, value] of Object.entries(attributes)) {
+      const field = this.#fields.get(`${entity}:${name}`);
+      if (!field)
+        throw new ActionError(
+          "INVALID_INPUT",
+          `Unknown ${entity} attribute: ${name}`,
+        );
+      field.schema.parse(value);
+    }
+  }
+  describe() {
+    return [...this.#fields].map(([key, field]) => ({
+      name: key.slice(key.indexOf(":") + 1),
+      entity: field.entity,
+      schema: z.toJSONSchema(field.schema),
+    }));
+  }
+}

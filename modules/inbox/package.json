@@ -1,0 +1,57 @@
+{
+  "name": "@owneverything/mod-inbox",
+  "version": "0.5.0",
+  "description": "OwnEverything Inbox module: connected customer email, reviewed replies and linked work.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "modules/inbox"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/modules/inbox#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./web": "./src/web.tsx",
+    "./server": "./src/server.ts",
+    "./worker": "./src/worker.ts",
+    "./gmail": "./src/gmail.ts",
+    "./oauth": "./src/oauth.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "drizzle",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "db:generate": "drizzle-kit generate",
+    "test": "node --import tsx --test 'src/*.test.ts'"
+  },
+  "dependencies": {
+    "@phosphor-icons/react": "2.1.10",
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/core": "workspace:*",
+    "zod": "^4.0.0",
+    "drizzle-orm": "0.45.4"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "react": "19.3.1",
+    "drizzle-kit": "0.31.11",
+    "tsx": "4.23.15"
+  },
+  "peerDependencies": {
+    "react": "19.3.1"
+  }
+}

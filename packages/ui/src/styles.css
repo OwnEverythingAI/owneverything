@@ -1,0 +1,690 @@
+/* @owneverything/ui — token-styled browser primitives (light & dark mode safe). */
+@import "./editor/editor.css";
+
+/* Avatar */
+.oe-avatar {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--oe-avatar-hue, var(--hue-gray)) 22%, var(--card));
+  color: color-mix(in srgb, var(--oe-avatar-hue, var(--hue-gray)) 62%, var(--text));
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  user-select: none;
+}
+.oe-avatar-square {
+  border-radius: 28%;
+}
+.oe-avatar-empty {
+  border: 1px dashed var(--border-strong);
+  background: transparent;
+}
+.oe-avatar-tint-0 { --oe-avatar-hue: var(--hue-blue); }
+.oe-avatar-tint-1 { --oe-avatar-hue: var(--hue-purple); }
+.oe-avatar-tint-2 { --oe-avatar-hue: var(--hue-green); }
+.oe-avatar-tint-3 { --oe-avatar-hue: var(--hue-amber); }
+.oe-avatar-tint-4 { --oe-avatar-hue: var(--hue-red); }
+.oe-avatar-tint-5 { --oe-avatar-hue: var(--hue-gray); }
+
+/* Popover */
+.oe-popover-anchor {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.oe-popover {
+  z-index: 60;
+  min-width: 220px;
+  max-width: min(360px, calc(100vw - 24px));
+  padding: 4px;
+  border: 0;
+  border-radius: var(--r-lg);
+  background: var(--raised, var(--card));
+  color: var(--text);
+  box-shadow: var(--shadow-pop, 0 8px 24px rgb(0 0 0 / 0.16));
+  outline: none;
+}
+
+/* Combobox */
+.oe-combobox-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 140px;
+  min-height: var(--control-h, 28px);
+  padding: 5px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-base, 13px);
+  font-weight: 400;
+  line-height: 16px;
+  cursor: pointer;
+  transition:
+    background-color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease);
+}
+
+.oe-combobox-trigger:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+/* Inside a property list the trigger reads as plain text until hovered. */
+.property-list .oe-combobox-trigger {
+  width: 100%;
+  min-width: 0;
+  padding-left: 8px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.property-list .oe-combobox-trigger:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.oe-combobox-trigger-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oe-combobox-placeholder {
+  color: var(--faint, var(--muted));
+}
+
+.oe-combobox-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 240px;
+}
+
+.oe-combobox-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 2px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.oe-combobox-search {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-h, 28px);
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-base, 13px);
+  outline: none;
+}
+
+.oe-combobox-clear {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-xs, 11px);
+  cursor: pointer;
+}
+
+.oe-combobox-clear:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.oe-combobox-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.oe-combobox-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-base, 13px);
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--fast) var(--ease);
+}
+
+.oe-combobox-option:hover:not(:disabled),
+.oe-combobox-option.is-active {
+  background: var(--hover);
+}
+
+.oe-combobox-option.is-selected {
+  background: var(--hover);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.oe-combobox-option:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.oe-combobox-option-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.oe-combobox-option-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.oe-combobox-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oe-combobox-option-desc {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-xs, 11px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.oe-combobox-empty {
+  padding: 12px 8px;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  text-align: center;
+}
+
+.oe-combobox-create {
+  margin-top: 2px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+/* FilterChipBar */
+.oe-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.oe-filter-conjunction {
+  min-height: var(--control-h-sm, 24px);
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: var(--text-xs, 11px);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.oe-filter-conjunction:hover:not(:disabled) {
+  background: var(--press);
+  color: var(--text);
+}
+
+.oe-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--control-h-sm, 24px);
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-sm, 12px);
+}
+
+.oe-filter-chip-field {
+  margin-right: 2px;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.oe-filter-chip-op,
+.oe-filter-chip-value {
+  max-width: 150px;
+  min-height: 20px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background-color: transparent;
+  color: var(--text);
+  font-size: var(--text-sm, 12px);
+}
+
+select.oe-filter-chip-op,
+select.oe-filter-chip-value {
+  padding-right: 20px;
+  background-position: right 5px center;
+}
+
+.oe-filter-chip-op:hover:not(:disabled, :focus),
+.oe-filter-chip-value:hover:not(:disabled, :focus) {
+  background-color: var(--hover);
+}
+
+.oe-filter-chip-remove {
+  padding: 3px 5px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--faint, var(--muted));
+  line-height: 1;
+  cursor: pointer;
+}
+
+.oe-filter-chip-remove:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* Quiet toolbar buttons: add a filter, clear filters, columns, add a column. */
+.oe-filter-add,
+.oe-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: var(--control-h-sm, 24px);
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--fast) var(--ease),
+    color var(--fast) var(--ease);
+}
+
+.oe-filter-add:hover:not(:disabled),
+.oe-filter-clear:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* DataTable */
+.oe-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.oe-table-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.oe-table-scroll {
+  width: 100%;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg);
+}
+
+.oe-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  color: var(--text);
+  font-size: var(--text-base, 13px);
+  text-align: left;
+}
+
+.oe-table th,
+.oe-table td {
+  height: var(--row-h, 36px);
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.oe-table td {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.oe-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  height: 32px;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+  user-select: none;
+}
+
+.oe-table tbody tr:last-child td {
+  border-bottom-color: transparent;
+}
+
+.oe-table tbody tr:hover td {
+  background: var(--hover);
+}
+
+.oe-table tbody tr.is-selected td {
+  background: var(--selected);
+}
+
+.oe-table tbody tr.is-clickable {
+  cursor: pointer;
+}
+
+.oe-table tfoot td {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  height: 32px;
+  border-top: 1px solid var(--border);
+  border-bottom: 0;
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+}
+
+.oe-table .is-numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.oe-table-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0 -6px;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.oe-table-sort-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.oe-table th[aria-sort="ascending"] .oe-table-sort-btn,
+.oe-table th[aria-sort="descending"] .oe-table-sort-btn {
+  color: var(--text);
+}
+
+.oe-table-resizer {
+  position: absolute;
+  top: 6px;
+  right: 0;
+  bottom: 6px;
+  width: 5px;
+  border-radius: 2px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.oe-table-resizer:hover,
+.oe-table-resizer.is-resizing {
+  background: var(--accent);
+}
+
+.oe-table th.oe-table-select-col,
+.oe-table td.oe-table-select-col {
+  width: 36px;
+  padding-right: 4px;
+  text-align: center;
+  text-overflow: clip;
+}
+
+.oe-table-empty {
+  padding: 28px 16px;
+  color: var(--muted);
+  font-size: var(--text-base, 13px);
+  text-align: center;
+}
+
+.oe-table-column-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 220px;
+}
+
+.oe-table-column-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 4px 0 8px;
+  border-radius: var(--r-md);
+}
+
+.oe-table-column-row:hover {
+  background: var(--hover);
+}
+
+.oe-table-column-row label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-base, 13px);
+  cursor: pointer;
+}
+
+.oe-table-column-order {
+  display: inline-flex;
+  gap: 1px;
+}
+
+.oe-table-column-order button {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  cursor: pointer;
+}
+
+.oe-table-column-order button:hover:not(:disabled) {
+  background: var(--press);
+  color: var(--text);
+}
+
+/* SortableList */
+.oe-sortable-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.oe-sortable-item {
+  border-radius: var(--r-md);
+  transition: opacity var(--fast) var(--ease);
+}
+
+.oe-sortable-item.is-dragging {
+  opacity: 0.6;
+}
+
+/* Toast */
+.oe-toast-region {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(380px, calc(100vw - 32px));
+  pointer-events: none;
+}
+
+.oe-toast {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 0;
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--r-lg);
+  background: var(--raised, var(--card));
+  color: var(--text);
+  font-size: var(--text-base, 13px);
+  box-shadow: var(--shadow-pop, 0 8px 24px rgb(0 0 0 / 0.16));
+  pointer-events: auto;
+}
+
+.oe-toast[data-variant="info"] {
+  border-left-color: var(--accent);
+}
+
+.oe-toast[data-variant="success"] {
+  border-left-color: var(--success);
+}
+
+.oe-toast[data-variant="warning"] {
+  border-left-color: var(--warn);
+}
+
+.oe-toast[data-variant="error"] {
+  border-left-color: var(--danger);
+}
+
+.oe-toast-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.oe-toast-title {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.oe-toast-desc {
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+}
+
+.oe-toast-actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.oe-toast-action-btn,
+.oe-toast-dismiss {
+  min-height: var(--control-h-sm, 24px);
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.oe-toast-dismiss {
+  padding: 2px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.oe-toast-dismiss:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+/* AutosaveIndicator */
+.oe-autosave {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+}
+
+.oe-autosave[data-state="saved"] {
+  color: var(--success);
+}
+
+.oe-autosave[data-state="error"] {
+  color: var(--danger);
+}
+
+.oe-autosave[data-state="conflict"] {
+  color: var(--warn);
+}
+
+.oe-autosave-btn {
+  min-height: var(--control-h-sm, 24px);
+  padding: 2px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.oe-autosave-btn:hover {
+  background: var(--hover);
+}

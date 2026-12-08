@@ -1,0 +1,285 @@
+.inbox-page input:not([type="checkbox"]),
+.inbox-page select {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.inbox-page button:not(.inbox-row):not(.inbox-mailboxes button) {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.inbox-page button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.inbox-page .page-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+}
+.inbox-page .page-heading > button {
+  align-self: flex-start;
+}
+.inbox-list {
+  min-width: 0;
+}
+.inbox-layout {
+  display: grid;
+  grid-template-columns: 210px minmax(0, 1fr);
+  border: 1px solid var(--border, #ddd);
+  border-radius: 12px;
+  overflow: hidden;
+  margin-top: 20px;
+}
+.inbox-mailboxes {
+  padding: 18px;
+  border-right: 1px solid var(--border, #ddd);
+}
+.inbox-mailboxes h2 {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  opacity: 0.65;
+  margin: 0 0 14px;
+}
+.inbox-mailboxes > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  width: 100%;
+  padding: 12px 8px;
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+}
+.inbox-mailboxes button.selected {
+  background: var(--hover, #eef2f0);
+}
+.inbox-mailboxes small {
+  display: block;
+  font-size: 12px;
+  opacity: 0.65;
+  overflow-wrap: anywhere;
+}
+.inbox-toolbar,
+.inbox-caption,
+.inbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.inbox-toolbar {
+  padding: 14px;
+  border-bottom: 1px solid var(--border, #ddd);
+}
+.inbox-toolbar label {
+  flex: 1;
+  min-width: 140px;
+}
+.inbox-toolbar input {
+  width: 100%;
+}
+.inbox-caption {
+  padding: 10px 16px;
+  font-size: 12px;
+  justify-content: space-between;
+  opacity: 0.75;
+}
+.inbox-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 18px 20px;
+  border: 0;
+  border-top: 1px solid var(--border, #ddd);
+  background: transparent;
+  color: inherit;
+}
+.inbox-row:hover {
+  background: var(--hover, #f4f5f4);
+}
+.inbox-row > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.inbox-row p {
+  font-size: 13px;
+  margin: 8px 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.7;
+}
+.inbox-row small {
+  opacity: 0.6;
+  font-size: 12px;
+}
+.inbox-status {
+  font-size: 12px;
+  padding: 3px 8px;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 12px;
+  text-transform: capitalize;
+  flex-shrink: 0;
+}
+.inbox-settings {
+  padding: 20px;
+  border: 1px solid var(--border, #ddd);
+  border-radius: 10px;
+  margin: 18px 0;
+}
+.inbox-settings > p,
+.inbox-notice {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.inbox-notice {
+  padding: 12px 16px;
+  background: var(--hover, #f4f5f4);
+  border-radius: 8px;
+}
+.inbox-settings form,
+.inbox-record form {
+  display: grid;
+  gap: 12px;
+}
+.inbox-settings label,
+.inbox-record label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.inbox-settings input:not([type="checkbox"]),
+.inbox-record input,
+.inbox-record select,
+.inbox-record textarea {
+  width: 100%;
+  min-width: 0;
+}
+.inbox-checkbox {
+  display: flex !important;
+  align-items: center;
+  gap: 8px;
+}
+.inbox-checkbox input {
+  width: auto !important;
+}
+.inbox-connection {
+  border-top: 1px solid var(--border, #ddd);
+  padding: 20px 0;
+  margin-top: 16px;
+}
+.inbox-connection fieldset {
+  border: 1px solid var(--border, #ddd);
+  padding: 12px;
+  display: grid;
+  gap: 8px;
+}
+.inbox-connection legend {
+  font-size: 12px;
+}
+.inbox-connection .inbox-actions {
+  margin-top: 12px;
+}
+.inbox-record {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+.inbox-record h2,
+.inbox-record h3 {
+  overflow-wrap: anywhere;
+}
+.inbox-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.inbox-context {
+  padding: 16px;
+  background: var(--hover, #f6f7f6);
+  border-radius: 8px;
+}
+.inbox-context .inbox-actions {
+  margin-bottom: 12px;
+}
+.inbox-message,
+.inbox-review {
+  border: 1px solid var(--border, #ddd);
+  border-radius: 9px;
+  padding: 16px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.inbox-message header {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.inbox-message time,
+.inbox-message small {
+  font-size: 12px;
+  opacity: 0.65;
+}
+.inbox-message p,
+.inbox-reply-body {
+  white-space: pre-wrap;
+  font-size: 13px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+.inbox-message.outbound {
+  border-left: 3px solid #557b68;
+}
+.inbox-record textarea {
+  min-height: 130px;
+  resize: vertical;
+}
+.inbox-record .inbox-actions {
+  margin-top: 12px;
+}
+.inbox-record h3 {
+  font-size: 16px;
+}
+.inbox-record button {
+  max-width: 100%;
+}
+@media (max-width: 760px) {
+  .inbox-layout {
+    grid-template-columns: 1fr;
+  }
+  .inbox-mailboxes {
+    border-right: 0;
+    border-bottom: 1px solid var(--border, #ddd);
+  }
+  .inbox-mailboxes > button {
+    display: inline-flex;
+    width: auto;
+    margin-right: 8px;
+  }
+  .inbox-fields {
+    grid-template-columns: 1fr;
+  }
+  .inbox-toolbar > select {
+    max-width: 100%;
+  }
+  .inbox-row {
+    padding: 14px;
+  }
+  .inbox-status {
+    align-self: flex-start;
+  }
+}

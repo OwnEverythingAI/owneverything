@@ -1,0 +1,74 @@
+name: Extended acceptance
+
+# Run from Actions > Extended acceptance > Run workflow, or:
+# gh workflow run acceptance.yml --ref main
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: Upgrade, restore, and browser acceptance
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: owneverything
+          POSTGRES_PASSWORD: owneverything
+          POSTGRES_DB: owneverything_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U owneverything -d owneverything_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://owneverything:owneverything@localhost:5432/owneverything_test
+      # The apps/web typecheck exceeds Node's default heap since the workspace grew past 25 modules.
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Type check, check boundaries, and run all tests
+        run: pnpm check
+      - name: Prepare PostgreSQL 17 clients
+        run: |
+          mkdir -p .tmp/pg-clients
+          for command in psql pg_dump pg_restore; do
+            ln -s "$GITHUB_WORKSPACE/scripts/postgres-client.sh" ".tmp/pg-clients/$command"
+          done
+      - name: Prove independent plugin installation and platform upgrade
+        run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" pnpm test:plugin-packages
+      - name: Prove managed agent state and credential recovery through backup and restore
+        run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" pnpm test:agent-management
+      - name: Build the production web app
+        run: pnpm build
+      - name: Prove the operating loop end to end against the production server, then export and restore
+        run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" OPERATING_LOOP_SKIP_BUILD=1 pnpm test:operating-loop
+      - name: Build the customer repository template
+        run: pnpm --filter owneverything-customer-template build
+      - name: Install Chromium for browser tests
+        run: pnpm --filter @owneverything/web exec playwright install --with-deps chromium
+      - name: Test the production web shell
+        run: pnpm test:e2e
+      - name: Test sign-in and persistent CRM workflows
+        run: pnpm test:e2e:auth
+      - name: Test first-owner browser setup
+        run: pnpm test:e2e:setup

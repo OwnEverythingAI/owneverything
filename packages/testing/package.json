@@ -1,0 +1,44 @@
+{
+  "name": "@owneverything/testing",
+  "version": "0.5.0",
+  "description": "Test harness for OwnEverything plugins: a platform on a disposable database, workspace members, principals and action helpers.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OwnEverythingAI/owneverything.git",
+    "directory": "packages/testing"
+  },
+  "homepage": "https://github.com/OwnEverythingAI/owneverything/tree/main/packages/testing#readme",
+  "bugs": {
+    "url": "https://github.com/OwnEverythingAI/owneverything/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "!src/**/*.test.ts",
+    "!src/**/*.test.tsx",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --import tsx --test --test-concurrency=1 'src/**/*.test.ts'"
+  },
+  "dependencies": {
+    "@owneverything/contracts": "workspace:*",
+    "@owneverything/core": "workspace:*",
+    "@owneverything/host": "workspace:*"
+  },
+  "devDependencies": {
+    "tsx": "4.23.15",
+    "typescript": "^5.9.0",
+    "zod": "^4.0.0"
+  }
+}
