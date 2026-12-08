@@ -2006,3 +2006,54 @@ dialog .crm-save-status {
     transition: none;
   }
 }
+
+/*
+ * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
+ * cascade layer (below the design system) until this screen adopts the
+ * system classes; move a rule out of this block when it does, and delete the
+ * block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .company-avatar {
+    width: 26px;
+    height: 26px;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-weight: 500;
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--sidebar);
+  }
+  .tone-1 {
+    color: #8c719c;
+  }
+  .tone-2 {
+    color: #6d8e85;
+  }
+  .tone-3 {
+    color: #8b825e;
+  }
+  .stage-negotiation:before {
+    background: #bb9b55;
+  }
+  .stage-proposal:before {
+    background: #8d82c1;
+  }
+  .stage-qualified:before {
+    background: #7c99c6;
+  }
+  .stage-won:before {
+    background: #6b9e87;
+  }
+  .stage-lost:before {
+    background: #b17c7c;
+  }
+  tbody tr > td .crm-record-link::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+  }
+}

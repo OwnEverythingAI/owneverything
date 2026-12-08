@@ -46,7 +46,7 @@
     "build": "vite build",
     "start": "node .output/server/index.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test --test-concurrency=1 'src/**/*.test.ts'",
+    "test": "node --import tsx --import @owneverything/testing/css --test --test-concurrency=1 'src/**/*.test.ts'",
     "test:e2e": "playwright test",
     "test:e2e:auth": "playwright test --config playwright.auth.config.ts",
     "installation": "tsx scripts/installation.ts",

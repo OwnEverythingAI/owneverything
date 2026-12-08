@@ -145,3 +145,27 @@
     display: none;
   }
 }
+
+/*
+ * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
+ * cascade layer (below the design system) until this screen adopts the
+ * system classes; move a rule out of this block when it does, and delete the
+ * block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .remote-plugins-empty {
+    margin: 0;
+    padding: 28px 16px;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.55;
+    text-align: center;
+  }
+  .remote-plugins-empty {
+    margin: 10px 0;
+    padding: 22px 16px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-lg);
+  }
+}

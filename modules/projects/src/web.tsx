@@ -1,3 +1,4 @@
+import "./projects.css";
 import type {
   WebEmbedPickerProps,
   WebEmbedRenderProps,

@@ -1,3 +1,4 @@
+import "./support.css";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { z } from "zod";
 import { Lifebuoy } from "@phosphor-icons/react/Lifebuoy";

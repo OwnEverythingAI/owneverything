@@ -1,3 +1,4 @@
+import "./messaging.css";
 import { MessageRecordView } from "./message-record.tsx";
 import { messageSearch } from "./search-web.ts";
 import { useEffect, useRef, useState } from "react";

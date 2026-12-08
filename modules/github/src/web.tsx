@@ -1,3 +1,4 @@
+import "./github.css";
 import { GithubLogo } from "@phosphor-icons/react/GithubLogo";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";

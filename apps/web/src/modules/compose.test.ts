@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { test } from "node:test";
 import { webModule as crm } from "@owneverything/mod-crm/web";
 import { webModule as projects } from "@owneverything/mod-projects/web";
@@ -318,41 +316,27 @@ test("Phase 5 records.*.resolve is registered across Projects, CRM, Documents, a
   );
 });
 
-test("Phase 5 and CSS-free web.tsx entrypoints contain zero top-level .css static imports and import cleanly in Node", async () => {
-  const nodeSafeModules = [
+test("the reference composition and its stylesheets import cleanly in Node", async () => {
+  // Module entries import their own stylesheet. The test script preloads
+  // `@owneverything/testing/css`, which loads `.css` files as empty modules.
+  const { enabledModules } = await import("./enabled.ts");
+  const names = enabledModules.map((module) => module.manifest.name);
+  for (const name of [
     "projects",
-    "crm",
     "documents",
     "memory",
+    "agents",
+    "crm",
     "support",
     "messaging",
+    "calendar",
+    "inbox",
     "github",
     "ops",
-  ] as const;
-
-  const repoRoot = path.resolve(import.meta.dirname, "../../../..");
-  for (const modName of nodeSafeModules) {
-    const webTsxPath = path.join(repoRoot, "modules", modName, "src", "web.tsx");
-    const source = readFileSync(webTsxPath, "utf8");
-    const staticCssImportRe = /^\s*import\s+(?:[^'"]+\s+from\s+)?['"][^'"]+\.css['"]\s*;?/m;
-    assert.equal(
-      staticCssImportRe.test(source),
-      false,
-      `modules/${modName}/src/web.tsx must not statically import .css files`,
-    );
-  }
-
-  // Also verify runtime Node composition succeeds for all of them.
-  const composed = composeModules([
-    projects,
-    crm,
-    documents,
-    memory,
-    support,
-    messaging,
-    github,
-    ops,
-    team,
-  ]);
-  assert.equal(composed.length, 9);
+    "reports",
+    "automations",
+    "remote-plugins",
+  ])
+    assert.ok(names.includes(name), `${name} is composed`);
+  assert.equal(new Set(names).size, names.length);
 });

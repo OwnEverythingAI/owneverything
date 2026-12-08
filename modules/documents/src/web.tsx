@@ -1,3 +1,4 @@
+import "./page-editor.css";
 import { lazy, Suspense } from "react";
 import { z } from "zod";
 import { FileText } from "@phosphor-icons/react/FileText";

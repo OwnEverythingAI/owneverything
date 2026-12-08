@@ -1,0 +1,40 @@
+/*
+ * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
+ * cascade layer (below the design system) until this screen adopts the
+ * system classes; move a rule out of this block when it does, and delete the
+ * block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .github-state { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+  .github-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+  .github-state[data-state="open"]::before { background: #2f9e5b; }
+  .github-state[data-state="merged"]::before { background: var(--accent); }
+  .github-state[data-state="closed"]::before { background: #c4553d; }
+  .github-state[data-conclusion="failure"]::before, .github-state[data-conclusion="timed_out"]::before, .github-state[data-conclusion="startup_failure"]::before { background: #c4553d; }
+  .github-state[data-conclusion="success"]::before { background: #2f9e5b; }
+  .github-ref { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .github-external { border-left: 2px solid var(--border); padding: 4px 0 4px 14px; white-space: pre-wrap; color: var(--text); }
+  .github-linked { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+  .github-linked li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--border); }
+  .github-linked li:last-child { border-bottom: 0; }
+  .github-linked button.record-link { text-align: left; }
+  .github-link-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 14px; }
+  .github-link-form label { display: grid; gap: 6px; font-size: 12px; }
+  .github-link-form {
+    margin-top: 0;
+  }
+  .github-link-form label {
+    color: var(--muted);
+  }
+  .github-link-form input,
+  .github-link-form button {
+    height: 32px;
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+  .github-link-form .record-caption {
+    align-self: center;
+    margin: 0;
+  }
+}

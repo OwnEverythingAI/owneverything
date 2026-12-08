@@ -1,3 +1,4 @@
+import "./memory.css";
 import { Brain } from "@phosphor-icons/react/Brain";
 import { lazy, Suspense, useState } from "react";
 import { MemoryEntry } from "@owneverything/contracts";

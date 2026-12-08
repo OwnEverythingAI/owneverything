@@ -1,3 +1,4 @@
+import "./crm.css";
 import type {
   WebEmbedPickerProps,
   WebEmbedRenderProps,

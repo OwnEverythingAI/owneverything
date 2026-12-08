@@ -436,3 +436,19 @@
     grid-template-columns: 1fr;
   }
 }
+
+/*
+ * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
+ * cascade layer (below the design system) until this screen adopts the
+ * system classes; move a rule out of this block when it does, and delete the
+ * block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .empty-state-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+  }
+}

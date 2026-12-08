@@ -1696,3 +1696,43 @@
     display: none;
   }
 }
+
+/*
+ * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
+ * cascade layer (below the design system) until this screen adopts the
+ * system classes; move a rule out of this block when it does, and delete the
+ * block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .document-record-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
+  .document-record-links { display: flex; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border); padding-top: 16px; margin-top: 24px; }
+  .document-record .page-editor-surface { margin-top: 20px; }
+  .document-record-content { border: 0; padding: 0; margin: 0; min-width: 0; }
+  .document-record-backlinks { border-top: 1px solid var(--border); padding-top: 14px; margin-top: 20px; }
+  .document-record-backlinks h4 { margin: 0 0 6px; font-size: 12px; font-weight: 500; color: var(--muted); }
+  .document-backlinks ul { list-style: none; margin: 0; padding: 0; }
+  .document-backlinks li + li { border-top: 1px solid var(--border); }
+  .document-backlinks .record-link { width: 100%; }
+  .document-backlinks .record-link small { margin-top: 3px; }
+  .document-backlinks > button { margin-top: 8px; font-size: 12px; }
+  .document-library-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    width: 100%;
+    max-width: none;
+    margin: 12px 0;
+    padding: 56px 24px;
+    background: none;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--r-lg);
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.55;
+    text-align: center;
+    opacity: 1;
+  }
+}
