@@ -764,7 +764,8 @@ function LiveApprovals({
                 <h2>No pending approvals</h2>
                 <p>
                   When an agent tries an action its autonomy policy marks for
-                  review, it waits here until an owner approves or rejects it.
+                  review, it waits here until someone with approval access
+                  approves or rejects it.
                 </p>
                 <a className="button-link" href="/agents">
                   Review agent policies
@@ -1092,7 +1093,7 @@ export function ApprovalsPage(props: ModulePageProps) {
             <h1 id="approvals-title">Approvals</h1>
             <p>
               Actions an agent's autonomy policy marks for review wait here
-              until an owner approves or rejects them.
+              until someone with approval access approves or rejects them.
             </p>
           </div>
         </div>
@@ -1117,8 +1118,11 @@ export function ApprovalsPage(props: ModulePageProps) {
         <div className="view-body">
           <div className="empty-state page-message">
             <CheckCircle size={20} aria-hidden />
-            <h1 id="approvals-title">Approvals are for workspace owners</h1>
-            <p>Only workspace owners can review and resolve agent approvals.</p>
+            <h1 id="approvals-title">You do not have approval access</h1>
+            <p>
+              Your role in this workspace does not include reviewing and
+              resolving agent approvals.
+            </p>
           </div>
         </div>
       </section>

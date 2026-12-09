@@ -124,7 +124,7 @@ Every significant architectural decision lives in [`docs/adr/`](docs/adr/) (see 
 - **External Connections & Brokers:** [Connections guide](docs/connections.md)
 - **External Apps (`app.json`) & Remote Plugins:** [Remote plugins guide](docs/remote-plugins.md) and [`examples/reference-external-app/`](examples/reference-external-app/)
 - **CRM, Projects & Support:** [CRM guide](docs/crm.md), [Projects & onboarding](docs/projects-and-onboarding.md), [Support guide](docs/support.md)
-- **Team, Docs, Inbox, Ops & Reports:** [Team access](docs/team-access.md), [Documents](docs/documents.md), [Inbox](docs/inbox.md), [Ops](docs/ops.md), [GitHub](docs/github.md), [Calendar](docs/calendar.md), [Reports](docs/reports.md)
+- **Team, Docs, Inbox, Ops & Reports:** [Team access](docs/team-access.md), [Approvals](docs/approvals.md), [Documents](docs/documents.md), [Inbox](docs/inbox.md), [Ops](docs/ops.md), [GitHub](docs/github.md), [Calendar](docs/calendar.md), [Reports](docs/reports.md)
 - **Deployment & Maintenance:** [Deploy guide](deploy/README.md), [Maintenance runbook](docs/maintenance.md), [Authentication](docs/authentication.md)
 
 ## Contributing & License

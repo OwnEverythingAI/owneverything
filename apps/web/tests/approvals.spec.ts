@@ -307,7 +307,7 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
     eventRows.filter({ hasText: "workspace.approval.resolved" }).first(),
   ).toBeVisible();
 
-  // Non-owner (editor) cannot browse approvals.
+  // An editor has no approval access unless the role map grants it (ADR 0063).
   const editorCtx = await browser.newContext();
   const editorPage = await editorCtx.newPage();
   try {
@@ -315,7 +315,7 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
     await editorPage.goto("/approvals");
     await expect(
       editorPage.getByText(
-        "Only workspace owners can review and resolve agent approvals.",
+        "Your role in this workspace does not include reviewing and resolving agent approvals.",
       ),
     ).toBeVisible();
   } finally {

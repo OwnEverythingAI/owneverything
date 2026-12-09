@@ -37,6 +37,33 @@ export {
 export { handleInboundHook, MAX_INBOUND_HOOK_BYTES } from "./hooks.ts";
 export { handleInvitation } from "./invitations.ts";
 export { handleSetup } from "./setup.ts";
+export {
+  DEFAULT_TICK_BUDGET_MS,
+  MAX_TICK_BYTES,
+  handleTick,
+  runTick,
+  type RunTickOptions,
+  type TickHandlerOptions,
+  type TickPlatform,
+  type TickSummary,
+} from "./tick.ts";
+export {
+  SLACK_APPROVAL_ACTIONS,
+  SLACK_APPROVAL_BLOCK_ID,
+  decodeApprovalCardValue,
+  encodeApprovalCardValue,
+  escapeSlackText,
+  slackApprovalCard,
+  slackResolvedApprovalCard,
+  type SlackMessage,
+} from "./slack-approvals.ts";
+export {
+  MAX_SLACK_INTERACTION_BYTES,
+  handleSlackInteraction,
+  type SlackInteractionsOptions,
+  type SlackMessageShortcut,
+  type SlackMessageShortcutHandler,
+} from "./slack-interactions.ts";
 export { healthResponse, type Health } from "./health.ts";
 export {
   LIVE_EVENTS_CHANNEL,
@@ -60,4 +87,6 @@ export {
   invitationHandlers,
   liveEventHandlers,
   setupHandlers,
+  slackInteractionHandlers,
+  tickHandlers,
 } from "./routes.ts";

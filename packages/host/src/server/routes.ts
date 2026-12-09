@@ -6,6 +6,8 @@ import { handleInvitation } from "./invitations.ts";
 import { healthResponse } from "./health.ts";
 import { liveEventHandlers } from "./live-events.ts";
 import { handleSetup } from "./setup.ts";
+import { handleSlackInteraction } from "./slack-interactions.ts";
+import { handleTick } from "./tick.ts";
 
 type Handler = (context: { request: Request }) => Promise<Response>;
 
@@ -55,6 +57,23 @@ export const externalAppHandlers: { POST: Handler } = {
 /** Unauthenticated readiness probe used by containers and Compose. */
 export const healthHandlers: { GET: () => Promise<Response> } = {
   GET: () => healthResponse(getWorkspace),
+};
+
+/**
+ * Signed scale-to-zero heartbeat (ADR 0063). Answers 503 until
+ * `OWNEVERYTHING_TICK_SECRET` is set.
+ */
+export const tickHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleTick(request, getWorkspace()),
+};
+
+/**
+ * Signed Slack interactivity for approval cards (ADR 0063). Answers 503 until
+ * `OWNEVERYTHING_SLACK_SIGNING_SECRET` is set. Mount `handleSlackInteraction`
+ * yourself to register message shortcut handlers.
+ */
+export const slackInteractionHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleSlackInteraction(request, getWorkspace()),
 };
 
 const authHandler: Handler = async ({ request }) => {

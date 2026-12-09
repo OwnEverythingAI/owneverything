@@ -11,7 +11,37 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+### Added
+
+- `POST /api/internal/tick`, the scale-to-zero replacement for a polling
+  worker (ADR 0063). A scheduler signs each request with
+  `OWNEVERYTHING_TICK_SECRET`; one tick runs due scheduled jobs, delivers the
+  outbox and runs each enabled app's worker loop until nothing is left or its
+  time budget is spent. Repeated and concurrent ticks do nothing twice. The
+  endpoint answers 503 until the secret is set. See
+  [hosting](docs/hosting.md#scale-to-zero-post-apiinternaltick).
+- `POST /api/slack/interactions` for Slack approval cards (ADR 0063).
+  **Approve** and **Reject** resolve the approval as the workspace member who
+  linked the clicking Slack account, with that member's current permissions
+  and the approval version the card was posted for, and replace the card with
+  the outcome. `slackApprovalCard` in `@owneverything/host/server` builds the
+  card; nothing in the default composition posts cards yet. Composition roots
+  can register Slack message shortcut handlers on the same endpoint. See
+  [approvals](docs/approvals.md).
+- `resolveLinkedMember`, `signTimestampedHmac` and `verifyTimestampedHmac` in
+  `@owneverything/core`.
+
 ### Changed
+
+- Team approvals (ADR 0063). Editors whose role map grants `approval:read` and
+  `approval:manage` can review, edit and resolve the Approvals Inbox beside
+  owners, in the web app, through a Personal AI Connection and from Slack.
+  They can approve only actions whose own permission their role holds. The
+  reference role map still grants approval access to owners only; set
+  `OWNEVERYTHING_TEAM_APPROVALS=1` to include editors. Viewers are refused
+  whatever a role map grants. The Approvals screen no longer says approvals
+  are for owners; a member without access is told their role does not include
+  it.
 
 - Every built-in app uses the workspace frame (ADR 0073). Support, Messaging,
   Calendar, Inbox, GitHub, Ops, Reports, Automations, Remote Plugins, Agents

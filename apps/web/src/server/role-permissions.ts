@@ -1,7 +1,7 @@
 import type { RolePermissions } from "@owneverything/core/auth";
 
 // Customer hosts extend this map explicitly alongside their installed plugins.
-export const rolePermissions: RolePermissions = {
+const baseRolePermissions: RolePermissions = {
   owner: [
     "automations:read",
     "remote-plugins:read",
@@ -118,3 +118,28 @@ export const rolePermissions: RolePermissions = {
     "support:read",
   ],
 };
+
+/**
+ * Team approvals (ADR 0063). When enabled, editors review and resolve the
+ * Approvals Inbox beside owners. An approver still needs the permission of
+ * the action being approved, so an editor can approve only what the editor
+ * role may already do by hand.
+ */
+export function withTeamApprovals(
+  roles: RolePermissions,
+  enabled: boolean,
+): RolePermissions {
+  if (!enabled) return roles;
+  return {
+    ...roles,
+    editor: [
+      ...new Set([...roles.editor, "approval:read", "approval:manage"]),
+    ],
+  };
+}
+
+/** Owner-only approvals unless the operator sets `OWNEVERYTHING_TEAM_APPROVALS=1`. */
+export const rolePermissions: RolePermissions = withTeamApprovals(
+  baseRolePermissions,
+  process.env["OWNEVERYTHING_TEAM_APPROVALS"] === "1",
+);

@@ -23,6 +23,8 @@ import { Route as ApiSetupRouteImport } from './routes/api.setup'
 import { Route as ModuleRecordTypeRecordIdRouteImport } from './routes/$module_.$recordType.$recordId'
 import { Route as ApiAuthSplatRouteImport } from './routes/api.auth.$'
 import { Route as ApiDocumentFilesIdRouteImport } from './routes/api.document-files.$id'
+import { Route as ApiInternalTickRouteImport } from './routes/api.internal.tick'
+import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -95,6 +97,16 @@ const ApiDocumentFilesIdRoute = ApiDocumentFilesIdRouteImport.update({
   path: '/$id',
   getParentRoute: () => ApiDocumentFilesRoute,
 } as any)
+const ApiInternalTickRoute = ApiInternalTickRouteImport.update({
+  id: '/api/internal/tick',
+  path: '/api/internal/tick',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSlackInteractionsRoute = ApiSlackInteractionsRouteImport.update({
+  id: '/api/slack/interactions',
+  path: '/api/slack/interactions',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -111,6 +123,8 @@ export interface FileRoutesByFullPath {
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -127,6 +141,8 @@ export interface FileRoutesByTo {
   '/$module/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -144,6 +160,8 @@ export interface FileRoutesById {
   '/$module_/$recordType/$recordId': typeof ModuleRecordTypeRecordIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -162,6 +180,8 @@ export interface FileRouteTypes {
     | '/$module/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
+    | '/api/internal/tick'
+    | '/api/slack/interactions'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -178,6 +198,8 @@ export interface FileRouteTypes {
     | '/$module/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
+    | '/api/internal/tick'
+    | '/api/slack/interactions'
   id:
     | '__root__'
     | '/'
@@ -194,6 +216,8 @@ export interface FileRouteTypes {
     | '/$module_/$recordType/$recordId'
     | '/api/auth/$'
     | '/api/document-files/$id'
+    | '/api/internal/tick'
+    | '/api/slack/interactions'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -210,6 +234,8 @@ export interface RootRouteChildren {
   ApiSetupRoute: typeof ApiSetupRoute
   ModuleRecordTypeRecordIdRoute: typeof ModuleRecordTypeRecordIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiInternalTickRoute: typeof ApiInternalTickRoute
+  ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -312,6 +338,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiDocumentFilesIdRouteImport
       parentRoute: typeof ApiDocumentFilesRoute
     }
+    '/api/internal/tick': {
+      id: '/api/internal/tick'
+      path: '/api/internal/tick'
+      fullPath: '/api/internal/tick'
+      preLoaderRoute: typeof ApiInternalTickRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/slack/interactions': {
+      id: '/api/slack/interactions'
+      path: '/api/slack/interactions'
+      fullPath: '/api/slack/interactions'
+      preLoaderRoute: typeof ApiSlackInteractionsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -340,6 +380,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSetupRoute: ApiSetupRoute,
   ModuleRecordTypeRecordIdRoute: ModuleRecordTypeRecordIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiInternalTickRoute: ApiInternalTickRoute,
+  ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
