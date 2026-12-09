@@ -35,10 +35,29 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
   page.on("pageerror", (e) => errors.push(e.message));
   await login(page, fixture.ownerEmail);
   await page.goto("/inbox");
+  const views = page.getByRole("navigation", {
+    name: "Inbox views",
+    exact: true,
+  });
   await expect(
-    page.getByRole("heading", { name: "Inbox", exact: true }),
+    page.getByRole("heading", { name: "All mailboxes", exact: true, level: 1 }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Connections", exact: true }).click();
+  await expect(
+    views.getByRole("button", { name: "All mailboxes", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+  await views.getByRole("button", { name: "Connections", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Connections", exact: true, level: 1 }),
+  ).toBeVisible();
+  await expect(
+    views.getByRole("button", { name: "Connections", exact: true }),
+  ).toHaveAttribute("aria-current", "page");
+  // The test installation has no Google client, and the page says so.
+  await expect(
+    page
+      .getByRole("status")
+      .filter({ hasText: "Google mail is not configured" }),
+  ).toBeVisible();
   const name = `Support ${randomUUID().slice(0, 8)}`;
   await page.getByLabel("Mailbox name", { exact: true }).fill(name);
   await page.getByRole("button", { name: "Add mailbox", exact: true }).click();
@@ -101,11 +120,11 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
   } finally {
     await platform.close();
   }
-  await page
-    .getByRole("button", { name: "Close connections", exact: true })
-    .click();
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await page.getByRole("button", { name: new RegExp(`^${name}`) }).click();
+  await views.getByRole("button", { name, exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name, exact: true, level: 1 }),
+  ).toBeVisible();
   await page
     .getByRole("button", { name: new RegExp(`Onboarding ${name}`) })
     .click();
@@ -121,7 +140,7 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
     .fill("A reply that survives context changes");
   await record.getByLabel("Status", { exact: true }).selectOption("waiting");
   await record
-    .getByRole("button", { name: "Save context", exact: true })
+    .getByRole("button", { name: "Save details", exact: true })
     .click();
   await expect(record.getByLabel("Reply", { exact: true })).toHaveValue(
     "A reply that survives context changes",
@@ -166,11 +185,11 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
     record
       .locator(".inbox-review")
       .filter({ hasText: "A reply that survives" }),
-  ).toContainText("queued");
+  ).toContainText("Queued");
   await record
     .getByRole("button", { name: "Cancel reply", exact: true })
     .click();
-  await expect(record).toContainText("cancelled");
+  await expect(record).toContainText("Cancelled");
   await record
     .getByRole("button", { name: "Prepare support ticket", exact: true })
     .click();
@@ -184,8 +203,14 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
     .getByRole("button", { name: "Create reviewed ticket", exact: true })
     .click();
   await expect(
-    record.getByRole("button", { name: "Open ticket", exact: true }),
+    record
+      .getByRole("region", { name: "Linked records", exact: true })
+      .getByRole("button", { name: new RegExp(`Reviewed ticket ${name}`) }),
   ).toBeVisible();
+  // The ticket chooser names the ticket that is now linked.
+  await expect(
+    record.getByRole("button", { name: "Ticket", exact: true }),
+  ).toContainText(`Reviewed ticket ${name}`);
   const link = page.url();
   await record
     .getByRole("heading", { name: `Onboarding ${name}`, exact: true })
@@ -193,9 +218,13 @@ test("Inbox setup, private conversation, reviewed handoff and reply retries", as
   await page.screenshot({ path: test.info().outputPath("inbox-desktop.png") });
   await page.setViewportSize({ width: 390, height: 844 });
   expect(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
+    await page.evaluate(() => {
+      const list = document.querySelector(".module-page")!;
+      return (
+        document.documentElement.scrollWidth <= innerWidth &&
+        list.scrollWidth <= list.clientWidth
+      );
+    }),
   ).toBe(true);
   await page.screenshot({ path: test.info().outputPath("inbox-mobile.png") });
   const context = await browser.newContext();

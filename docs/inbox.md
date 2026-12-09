@@ -33,14 +33,19 @@ unified worker (embedded in the web process by default, or standalone via
 `pnpm worker`) automatically synchronizes mailboxes and delivers approved
 replies when `inbox` is enabled and configured.
 
-In **Inbox → Connections**, add a mailbox, select **Connect Google**, and consent
-to reading and sending mail. The callback verifies the Google profile and stores
-only an encrypted refresh token. Reconnect must use the same mailbox address;
-create a new mailbox to connect another account. No mail is sent during setup.
-A missing client or encryption key displays an honest unconfigured state.
+The Inbox sidebar lists **All mailboxes** and then each mailbox you can read;
+**Connections** is under **Manage**. **All mailboxes** asks each mailbox for its
+newest conversations and merges them. In **Connections**, add a mailbox, select
+**Connect Google** beside its name, and consent to reading and sending mail. The
+callback verifies the Google profile and stores only an encrypted refresh token.
+Reconnect must use the same mailbox address; create a new mailbox to connect
+another account. No mail is sent during setup. A missing client or encryption
+key displays an honest unconfigured state, and **Connect Google** stays disabled.
 
-Use **Save mailbox access** to explicitly share all retained conversations with
-current members. Pausing blocks new sync/sends but retains readable conversations.
+Use **Save mailbox** on a mailbox to rename it, pause it, or explicitly share
+all retained conversations with current members. Members who cannot manage
+mailboxes see the ones shared with them as a read-only list.
+Pausing blocks new sync/sends but retains readable conversations.
 Disconnect erases the local credential, cancels queued replies and stops new
 operations. Calls already submitted can still finish. Revoke the application in
 Google Account settings to withdraw Google's grant too. Reconnecting does not
@@ -48,7 +53,8 @@ recover a revoked grant without renewed Google consent.
 
 ## Capture and synchronization
 
-The capture date is fixed at 30 days before creation and shown beside the list.
+The capture date is fixed at 30 days before creation and shown in the footer of
+the mailbox's conversation list, beside the time of the last sync.
 The worker processes bounded pages, then checks for changes about every minute;
 **Sync now** queues work. Status and errors are refreshed with **Refresh**.
 A queued sync with no progress usually means the worker is not running.
@@ -71,7 +77,8 @@ activity may move rows between pages.
 ## Triage and connected work
 
 Open a conversation in the record panel to select its company, project, assignee,
-status and an existing ticket. Links retain the destination's permissions and are
+status and an existing ticket, then choose **Save details**. Links retain the
+destination's permissions and are
 never implicit access grants. Only current members with mailbox access can be
 assigned. Directory access is optional; unavailable labels remain neutral.
 
@@ -86,9 +93,12 @@ provide access to their related business records.
 ## Replies and uncertain outcomes
 
 Write one recipient and a plain-text body, then choose **Save reply for review**.
-Inspect the saved recipient/body and select **Approve and queue send**. Approval
+The saved reply appears under **Replies in progress**, above the editor, and the
+conversation's header says that a draft is waiting. Inspect the saved
+recipient/body and select **Approve and queue send**. Approval
 binds that exact version; sending never uses an unsaved editor value. A queued
-reply can be cancelled until the worker claims it. Edit a cancelled draft through
+reply can be cancelled until the worker claims it. Sent and cancelled replies
+move to **Earlier replies**. Edit a cancelled draft through
 the action API or prepare a new reply in the interface. The worker rechecks
 membership, mailbox grants, the current configured role permissions and connection
 version before attempting the provider call.
