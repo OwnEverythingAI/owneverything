@@ -271,9 +271,11 @@ test("signOidcIdToken and verifyOidcIdToken verify valid claims and reject tampe
     /Invalid JWT signature/,
   );
 
-  // Tampered signature fails.
+  // Tampered signature fails. The first character is changed because every
+  // bit of it is part of the signature; the last character ends in padding
+  // bits, so changing it can leave the signature as it was.
   const tamperedSig =
-    signature.slice(0, -1) + (signature.endsWith("A") ? "B" : "A");
+    (signature.startsWith("A") ? "B" : "A") + signature.slice(1);
   assert.throws(
     () =>
       verifyOidcIdToken(`${header}.${payload}.${tamperedSig}`, jwks, {
