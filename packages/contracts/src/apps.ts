@@ -69,7 +69,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Projects",
     category: "work",
     description:
-      "Projects, tasks, issues, workflow statuses, and workspace request intake.",
+      "Projects, tasks, cycles, milestones, and request triage.",
     starter: true,
     defaultEnabled: true,
     pluginNames: ["projects"],
@@ -124,21 +124,21 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "slackTeamId",
-        label: "Slack Team ID",
+        label: "Slack team ID",
         type: "string",
         description: "Workspace Slack team identifier for channel capture.",
         placeholder: "T01234567",
       },
       {
         key: "slackBotToken",
-        label: "Slack Bot Token",
+        label: "Slack bot token",
         type: "secret",
         description: "Bot token used for outbound Slack replies.",
         placeholder: "xoxb-...",
       },
       {
         key: "slackSigningSecret",
-        label: "Slack Signing Secret",
+        label: "Slack signing secret",
         type: "secret",
         description: "Signing secret to verify inbound Slack event payloads.",
       },
@@ -149,7 +149,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Agents",
     category: "agents",
     description:
-      "Managed agent connections, budgets, runs, and workspace-assisted execution.",
+      "Provider connections, budgets, registered agents, and agent runs.",
     starter: true,
     defaultEnabled: true,
     pluginNames: [
@@ -163,21 +163,21 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "defaultModel",
-        label: "Default Model",
+        label: "Default model",
         type: "string",
         description: "Default model identifier for agent runs.",
         placeholder: "claude-sonnet-4-6",
       },
       {
         key: "anthropicApiKey",
-        label: "Anthropic API Key",
+        label: "Anthropic API key",
         type: "secret",
         description: "Optional workspace Anthropic credential.",
         placeholder: "sk-ant-...",
       },
       {
         key: "openaiApiKey",
-        label: "OpenAI API Key",
+        label: "OpenAI API key",
         type: "secret",
         description: "Optional workspace OpenAI credential.",
         placeholder: "sk-...",
@@ -189,7 +189,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "CRM",
     category: "revenue",
     description:
-      "Companies, contacts, deals, pipeline stages, and customer timeline links.",
+      "Companies, contacts, deals, pipeline stages, and record timelines.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["crm"],
@@ -197,14 +197,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "defaultCurrency",
-        label: "Default Currency",
+        label: "Default currency",
         type: "string",
         description: "Three-letter ISO currency code for new deals.",
         placeholder: "USD",
       },
       {
         key: "enforceDealApproval",
-        label: "Require Deal Approval",
+        label: "Require deal approval",
         type: "boolean",
         description: "Require explicit approval attributes on won deals.",
       },
@@ -230,14 +230,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
       },
       {
         key: "inboundWebhookUrl",
-        label: "Escalation Webhook URL",
+        label: "Escalation webhook URL",
         type: "url",
         description: "Optional webhook endpoint notified on SLA breaches.",
         placeholder: "https://hooks.example.com/support",
       },
       {
         key: "webhookSecret",
-        label: "Webhook Signing Secret",
+        label: "Webhook signing secret",
         type: "secret",
         description: "Secret used to sign outbound support webhook payloads.",
       },
@@ -248,7 +248,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Messaging",
     category: "communication",
     description:
-      "Team channels, direct conversations, threads, and reaction activity.",
+      "Team channels, direct messages, threads, and reactions.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["messaging"],
@@ -256,7 +256,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "allowExternalWebhooks",
-        label: "Allow External Webhooks",
+        label: "Allow external webhooks",
         type: "boolean",
         description: "Allow automations to trigger external message relays.",
       },
@@ -281,14 +281,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "defaultTimeZone",
-        label: "Default Time Zone",
+        label: "Default time zone",
         type: "string",
         description: "IANA time zone for workspace-wide calendar events.",
         placeholder: "UTC",
       },
       {
         key: "publicFeedsEnabled",
-        label: "Enable ICS Feeds",
+        label: "Enable ICS feeds",
         type: "boolean",
         description: "Allow members to issue read-only calendar feed tokens.",
       },
@@ -313,19 +313,19 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "googleClientId",
-        label: "Google OAuth Client ID",
+        label: "Google OAuth client ID",
         type: "string",
         description: "OAuth client ID for Gmail mailbox sync.",
       },
       {
         key: "googleClientSecret",
-        label: "Google OAuth Client Secret",
+        label: "Google OAuth client secret",
         type: "secret",
         description: "OAuth client secret for Gmail mailbox sync.",
       },
       {
         key: "syncEnabled",
-        label: "Background Sync Enabled",
+        label: "Background sync enabled",
         type: "boolean",
         description: "Sync connected mailboxes on the worker schedule.",
       },
@@ -349,20 +349,20 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "defaultOwner",
-        label: "Default GitHub Organization",
+        label: "Default GitHub organization",
         type: "string",
         description: "Default owner/organization slug for repository setup.",
         placeholder: "acme",
       },
       {
         key: "webhookSecret",
-        label: "Webhook Secret",
+        label: "Webhook secret",
         type: "secret",
         description: "HMAC-SHA256 secret configured on GitHub webhooks.",
       },
       {
         key: "apiToken",
-        label: "GitHub API Token",
+        label: "GitHub API token",
         type: "secret",
         description: "Optional personal or app token for metadata lookups.",
       },
@@ -373,7 +373,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Ops",
     category: "operations",
     description:
-      "Signed alert intake, incident tracking, and linked support remediation.",
+      "Signed alert intake and alert records linked to Support tickets.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["ops"],
@@ -381,14 +381,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "defaultSourceKey",
-        label: "Default Alert Source Key",
+        label: "Default alert source key",
         type: "string",
         description: "Primary alert source identifier.",
         placeholder: "production",
       },
       {
         key: "webhookSecret",
-        label: "Alert Signing Secret",
+        label: "Alert signing secret",
         type: "secret",
         description: "HMAC secret for verifying inbound alert deliveries.",
       },
@@ -399,7 +399,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Reports",
     category: "operations",
     description:
-      "Cross-workspace operating reports across pipeline, delivery, and support.",
+      "Operating reports on tasks, support, sales, operations, messages, and documents.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["reports"],
@@ -407,7 +407,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "includeForecasts",
-        label: "Include Pipeline Forecasts",
+        label: "Include pipeline forecasts",
         type: "boolean",
         description: "Display weighted pipeline summaries in reports.",
       },
@@ -418,7 +418,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Automations",
     category: "automation",
     description:
-      "Published event-to-action rules reacting to workspace outbox events.",
+      "Rules that run one action when a workspace event happens.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["automations"],
@@ -426,14 +426,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "maxConcurrentRuns",
-        label: "Max Concurrent Runs",
+        label: "Max concurrent runs",
         type: "string",
         description: "Maximum automation rules evaluated concurrently.",
         placeholder: "10",
       },
       {
         key: "webhookSigningSecret",
-        label: "Outbound Signing Secret",
+        label: "Outbound signing secret",
         type: "secret",
         description: "Optional secret used when automations sign deliveries.",
       },
@@ -457,14 +457,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     fields: [
       {
         key: "runnerEndpoint",
-        label: "Runner Endpoint URL",
+        label: "Runner endpoint URL",
         type: "url",
         description: "Base HTTP endpoint for external app runners.",
         placeholder: "https://apps.example.com",
       },
       {
         key: "runnerToken",
-        label: "Runner Bearer Token",
+        label: "Runner bearer token",
         type: "secret",
         description: "Shared token authenticating external runner callbacks.",
       },
