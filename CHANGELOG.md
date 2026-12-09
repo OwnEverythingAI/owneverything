@@ -11,6 +11,8 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.5.1] - 2026-12-09
+
 ### Changed
 
 - Every built-in app uses the workspace frame (ADR 0073). Support, Messaging,
@@ -39,6 +41,51 @@ maintainer procedure in `CONTRIBUTING.md`.
   another app's page the key is that app's, and the command stays in the
   palette. In Messaging, Cmd/Ctrl+K opens the workspace search as it does
   everywhere else, and the conversation switcher moves to Alt+K.
+
+### Fixed
+
+- Agents budget inputs and monthly budget cap auto-pause notifications display
+  dollar amounts instead of raw `microUSD` integers.
+- Saving a deal from the CRM side panel no longer clears its owner. The Owner
+  field fell back to "Unassigned" once the member list loaded.
+- Unlinking a task or ticket from a GitHub item works. The request carried
+  fields the action does not accept and was always refused.
+- Pressing `C` in the CRM opens a new deal only. It also started a new task in
+  Projects.
+- The day shown for a timestamp follows the viewer's time zone in Memory,
+  Inbox and Documents. It was the UTC day.
+- Escape in a picker inside a dialog closes the picker, not the dialog with
+  it.
+- The narrower gutter and sidebar for small screens apply. They were declared
+  inside a cascade layer and lost to the unlayered tokens.
+- Selects, date, time and search fields are as tall as the text fields and
+  buttons beside them in Chromium and WebKit, and a select inside a form keeps
+  its chevron.
+- In Support, Enter on a focused button or tab presses it while a ticket row
+  is marked with `j`/`k`. It opened the marked ticket instead.
+- A report whose app is disabled says which app to enable. It said the
+  member's role could not read that app.
+
+### Added
+
+- `@owneverything/core/web` adds `formatDateTime` for a moment in the viewer's
+  time zone, and `formatDay` accepts a `Date` for the day a moment falls on.
+  `Combobox` in `@owneverything/ui` gains `onQueryChange` for lists the server
+  searches. `@owneverything/testing/css` lets a Node test import a web entry
+  that imports stylesheets (`node --import @owneverything/testing/css`). All
+  are additive.
+- A record view can report that its record cannot be shown with
+  `onUnavailable()`, and the host then leaves out the sections other modules
+  add under it. `ActionClient.execute` rejects with an error whose `status` is
+  the HTTP status of the server's answer; `isUnavailable(cause)` in
+  `@owneverything/core/web` is true for a missing record (404) or a refused
+  read (403), and `errorText(cause)` gives the sentence to show for a failure.
+  All are additive.
+
+## [0.5.0] - 2026-12-08
+
+### Changed
+
 - The workspace has one design system (ADR 0071, `docs/design-system.md`).
   The host stylesheet is split into tokens, element defaults and a `system`
   layer for the shell, the two page frames and shared components, so shared
@@ -65,25 +112,6 @@ maintainer procedure in `CONTRIBUTING.md`.
 
 ### Fixed
 
-- Saving a deal from the CRM side panel no longer clears its owner. The Owner
-  field fell back to "Unassigned" once the member list loaded.
-- Unlinking a task or ticket from a GitHub item works. The request carried
-  fields the action does not accept and was always refused.
-- Pressing `C` in the CRM opens a new deal only. It also started a new task in
-  Projects.
-- The day shown for a timestamp follows the viewer's time zone in Memory,
-  Inbox and Documents. It was the UTC day.
-- Escape in a picker inside a dialog closes the picker, not the dialog with
-  it.
-- The narrower gutter and sidebar for small screens apply. They were declared
-  inside a cascade layer and lost to the unlayered tokens.
-- Selects, date, time and search fields are as tall as the text fields and
-  buttons beside them in Chromium and WebKit, and a select inside a form keeps
-  its chevron.
-- In Support, Enter on a focused button or tab presses it while a ticket row
-  is marked with `j`/`k`. It opened the marked ticket instead.
-- A report whose app is disabled says which app to enable. It said the
-  member's role could not read that app.
 - The sign-in, first-owner setup and invitation forms declare `method="post"`,
   so a submit before the page hydrates can no longer place the password in the
   URL.
@@ -102,20 +130,6 @@ maintainer procedure in `CONTRIBUTING.md`.
   `pnpm crm migrate`.
 
 ### Added
-
-- `@owneverything/core/web` adds `formatDateTime` for a moment in the viewer's
-  time zone, and `formatDay` accepts a `Date` for the day a moment falls on.
-  `Combobox` in `@owneverything/ui` gains `onQueryChange` for lists the server
-  searches. `@owneverything/testing/css` lets a Node test import a web entry
-  that imports stylesheets (`node --import @owneverything/testing/css`). All
-  are additive.
-- A record view can report that its record cannot be shown with
-  `onUnavailable()`, and the host then leaves out the sections other modules
-  add under it. `ActionClient.execute` rejects with an error whose `status` is
-  the HTTP status of the server's answer; `isUnavailable(cause)` in
-  `@owneverything/core/web` is true for a missing record (404) or a refused
-  read (403), and `errorText(cause)` gives the sentence to show for a failure.
-  All are additive.
 
 - Plugin API 0.4.23 adds brief drafting (ADR 0056): a second managed Agents
   workflow drafts an implementation proposal from a published Memory brief
@@ -576,4 +590,6 @@ maintainer procedure in `CONTRIBUTING.md`.
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/commits/main
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.0...v0.5.1
+[0.5.0]: https://github.com/OwnEverythingAI/owneverything/releases/tag/v0.5.0

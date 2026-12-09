@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-agents",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "OwnEverything Agents module: managed provider connections, usage budgets, attempt reconciliation, and registered agent credentials.",
   "license": "Apache-2.0",
   "type": "module",
