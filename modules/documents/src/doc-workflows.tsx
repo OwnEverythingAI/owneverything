@@ -10,7 +10,11 @@ import {
   TaskPriority,
   TaskRecord,
 } from "@owneverything/contracts";
-import type { ActionClient, RecordNavigation } from "@owneverything/core/web";
+import type {
+  ActionClient,
+  ModulePageProps,
+  RecordNavigation,
+} from "@owneverything/core/web";
 import { createIdempotencyKey, useToast } from "@owneverything/ui";
 import type { Doc } from "./web-shared.ts";
 
@@ -217,7 +221,7 @@ function makeDraftRow(title: string): DraftIssueRow {
 function formatErrorMessage(cause: unknown, fallback: string): string {
   const msg = cause instanceof Error ? cause.message : fallback;
   if (/not enabled/i.test(msg)) {
-    return `${msg} Enable the app in Workspace Catalog to use this workflow.`;
+    return `${msg} A workspace owner can enable it in the App Catalog.`;
   }
   return msg;
 }
@@ -230,6 +234,7 @@ export interface DocToIssuesDialogProps {
   readonly initialMarkdown?: string | undefined;
   readonly canWrite: boolean;
   readonly records?: RecordNavigation | undefined;
+  readonly Dialog?: ModulePageProps["Dialog"];
   readonly onLinkBackTasks?:
     | ((
         tasks: readonly { id: string; identifier: string; title: string }[],
@@ -245,6 +250,7 @@ export function DocToIssuesDialog({
   initialMarkdown,
   canWrite,
   records,
+  Dialog = "dialog",
   onLinkBackTasks,
 }: DocToIssuesDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -400,7 +406,7 @@ export function DocToIssuesDialog({
         rowResults.set(row.key, { created: summary });
       } catch (cause) {
         rowResults.set(row.key, {
-          error: formatErrorMessage(cause, "Unable to create issue."),
+          error: formatErrorMessage(cause, "Unable to create task."),
         });
       }
     }
@@ -428,29 +434,29 @@ export function DocToIssuesDialog({
     }
 
     if (failed > 0) {
-      setSubmitSummary(`Created ${succeeded} of ${attempted} issues`);
       setSubmitError(
-        `${failed} issue${failed === 1 ? "" : "s"} failed. Review errors below and retry.`,
+        `${failed} task${failed === 1 ? "" : "s"} failed. Review the errors and retry.`,
       );
       if (succeeded > 0) {
+        setSubmitSummary(`Created ${succeeded} of ${attempted} tasks`);
         toast?.push({
           variant: "warning",
-          title: `Created ${succeeded} of ${attempted} issues`,
+          title: `Created ${succeeded} of ${attempted} tasks`,
           description: "Some items failed and remain ready to retry.",
         });
       }
     } else if (succeeded > 0) {
       setSubmitSummary(
-        `Created ${succeeded} issue${succeeded === 1 ? "" : "s"}.`,
+        `Created ${succeeded} task${succeeded === 1 ? "" : "s"}.`,
       );
       const first = newlyCreated[0]!;
       toast?.push({
         variant: "success",
-        title: `Created ${succeeded} issue${succeeded === 1 ? "" : "s"}`,
+        title: `Created ${succeeded} task${succeeded === 1 ? "" : "s"}`,
         description:
           succeeded === 1
             ? `${first.identifier}: ${first.title}`
-            : `First issue: ${first.identifier}`,
+            : `First task: ${first.identifier}`,
         ...(records
           ? {
               action: {
@@ -470,314 +476,269 @@ export function DocToIssuesDialog({
     setSubmitting(false);
   }
 
+  const projectField = (
+    <label>
+      Target project
+      <select
+        aria-label="Target project"
+        value={projectId}
+        onChange={(e) => setProjectId(e.target.value)}
+      >
+        {projects.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.key} · {p.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+
   return (
-    <dialog
+    <Dialog
       ref={dialogRef}
-      className="record-dialog doc-workflow-dialog"
-      aria-labelledby="doc-to-issues-title"
+      className="record-dialog"
+      aria-label="Turn into tasks"
+      aria-busy={submitting}
       onCancel={(e) => {
-        if (submitting) {
-          e.preventDefault();
-          return;
-        }
-        onClose();
+        if (submitting) e.preventDefault();
       }}
+      onClose={onClose}
     >
-      <div className="doc-workflow-panel">
-        <div className="doc-workflow-header">
-          <div>
-            <h2 id="doc-to-issues-title">Turn into issues</h2>
-            <p className="record-caption">
-              Create linked Projects issues from {initialMarkdown ? "your selection" : "this page"}.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="quiet"
-            disabled={submitting}
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
+      <h2>Turn into tasks</h2>
+      <p>
+        Create linked Projects tasks from{" "}
+        {initialMarkdown ? "your selection" : "this page"}.
+      </p>
 
-        {loading && <p role="status">Loading projects…</p>}
-        {loadError && (
-          <p role="alert" className="doc-workflow-alert">
-            {loadError}
-          </p>
-        )}
+      {loading && (
+        <p className="module-status" role="status">
+          Loading projects…
+        </p>
+      )}
+      {loadError && (
+        <p role="alert" className="notice danger">
+          {loadError}
+        </p>
+      )}
+      {!loading && !loadError && projects.length === 0 && (
+        <p className="notice" role="status">
+          No projects are available in this workspace yet. Create a project in
+          Projects first.
+        </p>
+      )}
 
-        {!loading && !loadError && projects.length === 0 && (
-          <div className="doc-workflow-empty" role="status">
-            <strong>Create a project first</strong>
-            <p>No projects are available in this workspace yet.</p>
-          </div>
-        )}
-
-        {!loading && !loadError && projects.length > 0 && (
-          <>
-            <div className="doc-workflow-controls">
+      {!loading && !loadError && projects.length > 0 && (
+        <fieldset className="record-fields doc-workflow-fields" disabled={submitting}>
+          {cycles.length > 0 ? (
+            <div className="record-field-pair">
+              {projectField}
               <label>
-                Target project
+                Cycle
                 <select
-                  aria-label="Target project"
-                  value={projectId}
-                  disabled={submitting}
-                  onChange={(e) => setProjectId(e.target.value)}
+                  aria-label="Target cycle"
+                  value={cycleId}
+                  onChange={(e) => setCycleId(e.target.value)}
                 >
-                  {projects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.key} · {p.name}
+                  <option value="">No cycle</option>
+                  {cycles.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.status})
                     </option>
                   ))}
                 </select>
               </label>
-              {cycles.length > 0 && (
-                <label>
-                  Cycle (optional)
-                  <select
-                    aria-label="Target cycle"
-                    value={cycleId}
-                    disabled={submitting}
-                    onChange={(e) => setCycleId(e.target.value)}
-                  >
-                    <option value="">No cycle</option>
-                    {cycles.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.status})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
             </div>
+          ) : (
+            projectField
+          )}
 
-            {rows.length === 0 ? (
-              <div className="doc-workflow-empty" role="status">
-                <p>
-                  No unchecked checklist items or actionable lines were found.
-                  Add an issue below to create it manually.
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setRows([makeDraftRow("")])}
+          {rows.length === 0 ? (
+            <p className="record-caption" role="status">
+              No unchecked checklist items or actionable lines were found. Add
+              a task to create it by hand.
+            </p>
+          ) : (
+            <div
+              className="doc-workflow-rows"
+              role="list"
+              aria-label="Extracted task drafts"
+            >
+              {rows.map((row, idx) => (
+                <div
+                  key={row.key}
+                  role="listitem"
+                  className={`doc-workflow-row${row.created ? " is-created" : ""}`}
                 >
-                  Add issue item
-                </button>
-              </div>
-            ) : (
-              <div className="doc-workflow-rows" role="list" aria-label="Extracted issue drafts">
-                {rows.map((row, idx) => (
-                  <div
-                    key={row.key}
-                    role="listitem"
-                    className={`doc-workflow-row${row.created ? " is-created" : ""}`}
-                  >
-                    <div className="doc-workflow-row-head">
-                      <input
-                        type="checkbox"
-                        aria-label={`Include issue ${idx + 1}`}
-                        checked={row.include}
-                        disabled={submitting || Boolean(row.created)}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.key === row.key
-                                ? { ...item, include: e.target.checked }
-                                : item,
-                            ),
-                          )
-                        }
-                      />
-                      <input
-                        type="text"
-                        aria-label={`Issue ${idx + 1} title`}
-                        placeholder="Issue title"
-                        maxLength={MAX_TASK_TITLE_LEN}
-                        value={row.title}
-                        disabled={submitting || Boolean(row.created)}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.key === row.key
-                                ? { ...item, title: e.target.value }
-                                : item,
-                            ),
-                          )
-                        }
-                      />
-                      <select
-                        aria-label={`Issue ${idx + 1} priority`}
-                        value={row.priority}
-                        disabled={submitting || Boolean(row.created)}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.key === row.key
-                                ? {
-                                    ...item,
-                                    priority: e.target.value as z.infer<
-                                      typeof TaskPriority
-                                    >,
-                                  }
-                                : item,
-                            ),
-                          )
-                        }
-                      >
-                        <option value="none">No priority</option>
-                        <option value="low">Low</option>
-                        <option value="medium">Medium</option>
-                        <option value="high">High</option>
-                        <option value="urgent">Urgent</option>
-                      </select>
-                      {row.created && records && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            records.open({
-                              module: "projects",
-                              type: "task",
-                              id: row.created!.id,
-                            })
-                          }
-                        >
-                          Open {row.created.identifier}
-                        </button>
-                      )}
-                    </div>
-                    {!row.created && (
-                      <input
-                        type="text"
-                        className="doc-workflow-row-desc"
-                        aria-label={`Issue ${idx + 1} description`}
-                        placeholder="Optional description…"
-                        maxLength={MAX_TASK_DESC_LEN}
-                        value={row.description}
-                        disabled={submitting}
-                        onChange={(e) =>
-                          setRows((prev) =>
-                            prev.map((item) =>
-                              item.key === row.key
-                                ? { ...item, description: e.target.value }
-                                : item,
-                            ),
-                          )
-                        }
-                      />
-                    )}
-                    {row.error && (
-                      <p role="alert" className="doc-workflow-row-error">
-                        {row.error}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {rows.length > 0 && rows.length < MAX_EXTRACTED_ITEMS && (
-              <div>
-                <button
-                  type="button"
-                  className="quiet"
-                  disabled={submitting}
-                  onClick={() => setRows((prev) => [...prev, makeDraftRow("")])}
-                >
-                  + Add another issue
-                </button>
-              </div>
-            )}
-
-            <label className="doc-workflow-checkbox">
-              <input
-                type="checkbox"
-                checked={linkBack && canWrite}
-                disabled={!canWrite || submitting}
-                onChange={(e) => setLinkBack(e.target.checked)}
-              />
-              <span>Link created issues back into document</span>
-            </label>
-          </>
-        )}
-
-        {submitSummary && (
-          <p role="status" className="doc-workflow-status">
-            {submitSummary}
-          </p>
-        )}
-        {warning && (
-          <p role="status" className="doc-workflow-alert">
-            {warning}
-          </p>
-        )}
-        {submitError && (
-          <p role="alert" className="doc-workflow-alert">
-            {submitError}
-          </p>
-        )}
-
-        {createdRows.length > 0 && pendingRows.length === 0 && !submitError && (
-          <div className="doc-workflow-created-list">
-            {createdRows.map(
-              (r) =>
-                r.created && (
-                  <div key={r.key} className="doc-workflow-created-item">
-                    <span>
-                      {r.created.identifier}: {r.created.title}
-                    </span>
-                    {records && (
+                  <div className="doc-workflow-row-head">
+                    <input
+                      type="checkbox"
+                      aria-label={`Include task ${idx + 1}`}
+                      checked={row.include}
+                      disabled={Boolean(row.created)}
+                      onChange={(e) =>
+                        setRows((prev) =>
+                          prev.map((item) =>
+                            item.key === row.key
+                              ? { ...item, include: e.target.checked }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                    <input
+                      type="text"
+                      aria-label={`Task ${idx + 1} title`}
+                      placeholder="Task title"
+                      maxLength={MAX_TASK_TITLE_LEN}
+                      value={row.title}
+                      disabled={Boolean(row.created)}
+                      onChange={(e) =>
+                        setRows((prev) =>
+                          prev.map((item) =>
+                            item.key === row.key
+                              ? { ...item, title: e.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                    <select
+                      aria-label={`Task ${idx + 1} priority`}
+                      value={row.priority}
+                      disabled={Boolean(row.created)}
+                      onChange={(e) =>
+                        setRows((prev) =>
+                          prev.map((item) =>
+                            item.key === row.key
+                              ? {
+                                  ...item,
+                                  priority: e.target.value as z.infer<
+                                    typeof TaskPriority
+                                  >,
+                                }
+                              : item,
+                          ),
+                        )
+                      }
+                    >
+                      <option value="none">No priority</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="urgent">Urgent</option>
+                    </select>
+                    {row.created && records && (
                       <button
                         type="button"
                         onClick={() =>
                           records.open({
                             module: "projects",
                             type: "task",
-                            id: r.created!.id,
+                            id: row.created!.id,
                           })
                         }
                       >
-                        Open
+                        Open {row.created.identifier}
                       </button>
                     )}
                   </div>
-                ),
-            )}
-          </div>
-        )}
+                  {!row.created && (
+                    <input
+                      type="text"
+                      aria-label={`Task ${idx + 1} description`}
+                      placeholder="Optional description…"
+                      maxLength={MAX_TASK_DESC_LEN}
+                      value={row.description}
+                      onChange={(e) =>
+                        setRows((prev) =>
+                          prev.map((item) =>
+                            item.key === row.key
+                              ? { ...item, description: e.target.value }
+                              : item,
+                          ),
+                        )
+                      }
+                    />
+                  )}
+                  {row.error && (
+                    <p role="alert" className="form-error">
+                      {row.error}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
-        <div className="dialog-actions">
-          <button
-            type="button"
-            className="quiet"
-            disabled={submitting}
-            onClick={onClose}
-          >
-            {createdRows.length > 0 && pendingRows.length === 0 ? "Done" : "Cancel"}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={
-              loading ||
-              Boolean(loadError) ||
-              projects.length === 0 ||
-              !projectId ||
-              pendingRows.length === 0 ||
-              submitting
-            }
-            onClick={() => void handleCreate()}
-          >
-            {submitting
-              ? "Creating…"
-              : submitError && pendingRows.length > 0
-                ? `Retry ${pendingRows.length} failed`
-                : `Create ${pendingRows.length} issue${pendingRows.length === 1 ? "" : "s"}`}
-          </button>
-        </div>
+          {rows.length < MAX_EXTRACTED_ITEMS && (
+            <div>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => setRows((prev) => [...prev, makeDraftRow("")])}
+              >
+                {rows.length ? "Add another task" : "Add a task"}
+              </button>
+            </div>
+          )}
+
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={linkBack && canWrite}
+              disabled={!canWrite}
+              onChange={(e) => setLinkBack(e.target.checked)}
+            />
+            <span>Link the created tasks back into this page</span>
+          </label>
+        </fieldset>
+      )}
+
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={submitting}
+          onClick={onClose}
+        >
+          {createdRows.length > 0 && pendingRows.length === 0 ? "Done" : "Cancel"}
+        </button>
+        <button
+          type="button"
+          className="primary"
+          aria-disabled={submitting}
+          disabled={
+            loading ||
+            Boolean(loadError) ||
+            projects.length === 0 ||
+            !projectId ||
+            pendingRows.length === 0
+          }
+          onClick={() => void handleCreate()}
+        >
+          {submitting
+            ? "Creating…"
+            : submitError && pendingRows.length > 0
+              ? `Retry ${pendingRows.length} failed`
+              : `Create ${pendingRows.length} task${pendingRows.length === 1 ? "" : "s"}`}
+        </button>
+        {submitSummary && (
+          <p role="status" className="notice success doc-workflow-status">
+            {submitSummary}
+          </p>
+        )}
+        {warning && (
+          <p role="status" className="notice warn">
+            {warning}
+          </p>
+        )}
+        {submitError && (
+          <p role="alert" className="notice danger">
+            {submitError}
+          </p>
+        )}
       </div>
-    </dialog>
+    </Dialog>
   );
 }
 
@@ -805,6 +766,7 @@ export interface PromoteToMemoryDialogProps {
   readonly doc: Pick<Doc, "id" | "title" | "body" | "companyId" | "projectId">;
   readonly initialMarkdown?: string | undefined;
   readonly records?: RecordNavigation | undefined;
+  readonly Dialog?: ModulePageProps["Dialog"];
 }
 
 export function PromoteToMemoryDialog({
@@ -814,6 +776,7 @@ export function PromoteToMemoryDialog({
   doc,
   initialMarkdown,
   records,
+  Dialog = "dialog",
 }: PromoteToMemoryDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const toast = useOptionalToast();
@@ -982,7 +945,7 @@ export function PromoteToMemoryDialog({
       attemptRef.current = null;
       toast?.push({
         variant: "success",
-        title: "Promoted to Business Memory",
+        title: "Promoted to Memory",
         description: entry.title,
         ...(records
           ? {
@@ -1007,164 +970,135 @@ export function PromoteToMemoryDialog({
   }
 
   return (
-    <dialog
+    <Dialog
       ref={dialogRef}
-      className="record-dialog doc-workflow-dialog"
-      aria-labelledby="promote-memory-title"
+      className="record-dialog"
+      aria-label="Promote to Memory"
+      aria-busy={saving}
       onCancel={(e) => {
-        if (saving) {
-          e.preventDefault();
-          return;
-        }
-        onClose();
+        if (saving) e.preventDefault();
       }}
+      onClose={onClose}
     >
-      <form className="doc-workflow-panel" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="doc-workflow-header">
-          <div>
-            <h2 id="promote-memory-title">Promote to Business Memory</h2>
-            <p className="record-caption">
-              Save durable knowledge linked back to {doc.title}.
-            </p>
-          </div>
-          <button
-            type="button"
-            className="quiet"
-            disabled={saving}
-            onClick={onClose}
-          >
-            Close
-          </button>
-        </div>
-
-        <div className="doc-workflow-controls">
-          <label>
-            Entry kind
-            <select
-              aria-label="Entry kind"
-              value={kind}
-              disabled={saving}
-              onChange={(e) =>
-                setKind(e.target.value as z.infer<typeof MemoryEntryKind>)
-              }
-            >
-              <option value="fact">Fact</option>
-              <option value="decision">Decision</option>
-              <option value="playbook">Playbook</option>
-              <option value="learning">Learning</option>
-            </select>
-          </label>
-          <label>
-            Scope
-            <select
-              aria-label="Memory scope"
-              value={scopeKind}
-              disabled={saving}
-              onChange={(e) => {
-                const nextScope = e.target.value as z.infer<
-                  typeof MemoryScopeKind
-                >;
-                setScopeKind(nextScope);
-                if (nextScope === "workspace") {
-                  setScopeId("");
-                } else if (nextScope === "customer") {
-                  setScopeId(doc.companyId ?? companyOptions[0]?.id ?? "");
-                } else {
-                  setScopeId(doc.projectId ?? projectOptions[0]?.id ?? "");
-                }
-              }}
-            >
-              <option value="workspace">Workspace</option>
-              <option value="customer">Customer</option>
-              <option value="project">Project</option>
-            </select>
-          </label>
-        </div>
-
-        {scopeKind !== "workspace" && (
-          <label className="doc-workflow-field">
-            {scopeKind === "customer" ? "Customer" : "Project"}
-            {scopeOptions.length > 0 ? (
+      <form className="record-edit-form" onSubmit={(e) => void handleSubmit(e)}>
+        <h2>Promote to Memory</h2>
+        <p>Save durable knowledge linked back to {doc.title}.</p>
+        <fieldset className="record-fields" disabled={saving}>
+          <div className="record-field-pair">
+            <label>
+              Entry kind
               <select
-                aria-label={
-                  scopeKind === "customer" ? "Target customer" : "Target project"
+                aria-label="Entry kind"
+                value={kind}
+                onChange={(e) =>
+                  setKind(e.target.value as z.infer<typeof MemoryEntryKind>)
                 }
-                value={scopeId}
-                disabled={saving}
-                onChange={(e) => setScopeId(e.target.value)}
               >
-                <option value="">Select {scopeKind}…</option>
-                {scopeId &&
-                  !scopeOptions.some((o) => o.id === scopeId) && (
+                <option value="fact">Fact</option>
+                <option value="decision">Decision</option>
+                <option value="playbook">Playbook</option>
+                <option value="learning">Learning</option>
+              </select>
+            </label>
+            <label>
+              Scope
+              <select
+                aria-label="Memory scope"
+                value={scopeKind}
+                onChange={(e) => {
+                  const nextScope = e.target.value as z.infer<
+                    typeof MemoryScopeKind
+                  >;
+                  setScopeKind(nextScope);
+                  if (nextScope === "workspace") {
+                    setScopeId("");
+                  } else if (nextScope === "customer") {
+                    setScopeId(doc.companyId ?? companyOptions[0]?.id ?? "");
+                  } else {
+                    setScopeId(doc.projectId ?? projectOptions[0]?.id ?? "");
+                  }
+                }}
+              >
+                <option value="workspace">Workspace</option>
+                <option value="customer">Customer</option>
+                <option value="project">Project</option>
+              </select>
+            </label>
+          </div>
+
+          {scopeKind !== "workspace" && (
+            <label>
+              {scopeKind === "customer" ? "Customer" : "Project"}
+              {scopeOptions.length > 0 ? (
+                <select
+                  aria-label={
+                    scopeKind === "customer" ? "Target customer" : "Target project"
+                  }
+                  value={scopeId}
+                  onChange={(e) => setScopeId(e.target.value)}
+                >
+                  <option value="">Select {scopeKind}…</option>
+                  {scopeId && !scopeOptions.some((o) => o.id === scopeId) && (
                     <option value={scopeId}>{scopeId}</option>
                   )}
-                {scopeOptions.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                type="text"
-                aria-label={
-                  scopeKind === "customer" ? "Customer ID" : "Project ID"
-                }
-                value={scopeId}
-                disabled={saving}
-                placeholder={`Enter ${scopeKind} ID`}
-                onChange={(e) => setScopeId(e.target.value)}
-              />
-            )}
+                  {scopeOptions.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  aria-label={
+                    scopeKind === "customer" ? "Customer ID" : "Project ID"
+                  }
+                  value={scopeId}
+                  placeholder={`Enter ${scopeKind} ID`}
+                  onChange={(e) => setScopeId(e.target.value)}
+                />
+              )}
+            </label>
+          )}
+
+          <label>
+            Title
+            <input
+              type="text"
+              aria-label="Memory title"
+              required
+              maxLength={MAX_MEMORY_TITLE_LEN}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
           </label>
-        )}
 
-        <label className="doc-workflow-field">
-          Title
-          <input
-            type="text"
-            aria-label="Memory title"
-            required
-            maxLength={MAX_MEMORY_TITLE_LEN}
-            value={title}
-            disabled={saving}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-        </label>
+          <label>
+            Content
+            <textarea
+              aria-label="Memory body"
+              required
+              rows={7}
+              maxLength={MAX_MEMORY_BODY_LEN}
+              value={body}
+              onChange={(e) => setBody(e.target.value)}
+            />
+            <small className="record-caption">
+              {body.length.toLocaleString("en-US")} / 20,000 characters
+            </small>
+          </label>
 
-        <label className="doc-workflow-field">
-          Content
-          <textarea
-            aria-label="Memory body"
-            required
-            rows={7}
-            maxLength={MAX_MEMORY_BODY_LEN}
-            value={body}
-            disabled={saving}
-            onChange={(e) => setBody(e.target.value)}
-          />
-          <small className="record-caption">
-            {body.length.toLocaleString()} / 20,000 characters
-          </small>
-        </label>
-
-        <label className="doc-workflow-field">
-          Tags (comma-separated)
-          <input
-            type="text"
-            aria-label="Memory tags"
-            placeholder="onboarding, architecture, sla"
-            value={tagsText}
-            disabled={saving}
-            onChange={(e) => setTagsText(e.target.value)}
-          />
-        </label>
-
-        {error && (
-          <p role="alert" className="doc-workflow-alert">
-            {error}
-          </p>
-        )}
+          <label>
+            Tags (comma-separated)
+            <input
+              type="text"
+              aria-label="Memory tags"
+              placeholder="onboarding, architecture, sla"
+              value={tagsText}
+              onChange={(e) => setTagsText(e.target.value)}
+            />
+          </label>
+        </fieldset>
 
         <div className="dialog-actions">
           <button
@@ -1178,12 +1112,18 @@ export function PromoteToMemoryDialog({
           <button
             type="submit"
             className="primary"
-            disabled={saving || !trimmedTitle || !trimmedBody || scopeInvalid}
+            aria-disabled={saving}
+            disabled={!trimmedTitle || !trimmedBody || scopeInvalid}
           >
             {saving ? "Saving…" : "Save to Memory"}
           </button>
+          {error && (
+            <p role="alert" className="notice danger">
+              {error}
+            </p>
+          )}
         </div>
       </form>
-    </dialog>
+    </Dialog>
   );
 }

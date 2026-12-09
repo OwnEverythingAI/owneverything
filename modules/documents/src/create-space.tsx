@@ -8,11 +8,13 @@ export function CreateSpace({
   busy,
   run,
   created,
+  cancel,
 }: {
   actions: ActionClient;
   busy: boolean;
   run: Run;
   created(space: Space): Promise<void>;
+  cancel(): void;
 }) {
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   return (
@@ -53,10 +55,15 @@ export function CreateSpace({
         <p className="record-caption">
           Private spaces are visible only to their owner and invited members.
         </p>
-        <button className="primary">
+      </fieldset>
+      <div className="dialog-actions">
+        <button type="button" className="quiet" disabled={busy} onClick={cancel}>
+          Cancel
+        </button>
+        <button className="primary" aria-disabled={busy}>
           {busy ? "Creating…" : "Create space"}
         </button>
-      </fieldset>
+      </div>
     </form>
   );
 }

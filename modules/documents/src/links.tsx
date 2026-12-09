@@ -41,7 +41,7 @@ export function Links({ doc, actions }: { doc?: Doc; actions: ActionClient }) {
           ticket: values[2]!,
         });
     })().catch((e) => {
-      if (active) setError(String(e));
+      if (active) setError(e instanceof Error ? e.message : String(e));
     });
     return () => {
       active = false;
@@ -54,7 +54,11 @@ export function Links({ doc, actions }: { doc?: Doc; actions: ActionClient }) {
         Keep this document connected to the company, project, or support ticket
         it belongs to.
       </p>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
       {kinds.map((kind, index) => {
         const key = `${kind}Id` as const;
         return (

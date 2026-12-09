@@ -209,10 +209,6 @@ test("conflicts and failed saves retain drafts; navigation and limits protect wo
   });
   await expect(confirmation).toBeVisible();
   await confirmation
-    .getByRole("button", { name: "Expand panel", exact: true })
-    .click();
-  await expect(confirmation).toHaveClass(/expanded/);
-  await confirmation
     .getByRole("button", { name: "Keep editing", exact: true })
     .click();
   await expect(editor).toHaveText("My unsaved work");
@@ -237,9 +233,8 @@ test("conflicts and failed saves retain drafts; navigation and limits protect wo
   await confirmation
     .getByRole("button", { name: "Discard changes", exact: true })
     .click();
-  await expect(
-    page.getByText("Library · 1 documents", { exact: true }),
-  ).toBeVisible();
+  // The space header counts the documents in the library.
+  await expect(page.locator(".view-header .count")).toHaveText("1");
   await page.locator(".document-row").click();
   await expect(editor).toHaveText("A teammate’s update");
   await expect(
@@ -448,7 +443,7 @@ test("document creation uses expandable panels and retries lost responses withou
   });
   await page.getByRole("button", { name: "New space", exact: true }).click();
   const spacePanel = page.getByRole("dialog", {
-    name: "Create space",
+    name: "New space",
     exact: true,
   });
   await spacePanel.getByLabel("Space name", { exact: true }).fill(spaceName);

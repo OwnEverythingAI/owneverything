@@ -86,7 +86,8 @@ export function BacklinkList({
                 <strong>{row.title}</strong>
                 <small className="record-caption">
                   {row.spaceName}
-                  {row.folder ? ` / ${row.folder}` : ""} · {row.kind} · revision{" "}
+                  {row.folder ? ` / ${row.folder}` : ""} ·{" "}
+                  {row.kind === "file" ? "File" : "Page"} · revision{" "}
                   {row.version}
                 </small>
               </span>
@@ -158,7 +159,7 @@ export function LinkedDocumentsSection({ reference, actions, records }: RecordPa
       target={{ module: reference.module, type: reference.type, ids }}
       actions={actions}
       records={records}
-      empty="No documents you can open link here. Paste this panel's address as a link in a page to connect it."
+      empty="No documents you can open link here. Paste this record's address as a link in a page to connect it."
     />
   );
 }

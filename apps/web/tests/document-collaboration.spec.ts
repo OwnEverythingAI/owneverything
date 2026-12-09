@@ -92,13 +92,13 @@ test("comments: start, reply, edit, delete, resolve with R and reopen, with a me
   await page.getByRole("button", { name: "Delete comment", exact: true }).click();
   await expect(thread.locator(".document-comment.deleted")).toContainText("Comment deleted");
 
-  // The mentioned owner sees it in the unified Home Inbox until it is done.
+  // The mentioned owner sees it in the Notifications tab on Home until it is done.
   const ownerContext = await browser.newContext();
   const owner = await ownerContext.newPage();
   await login(owner, fixture.ownerEmail);
   await owner.goto("/?home=notifications");
-  const inbox = owner.getByRole("region", { name: "Notification inbox", exact: true });
-  const mention = inbox.locator("li").filter({ hasText: title });
+  const inbox = owner.getByRole("region", { name: "Notifications", exact: true });
+  const mention = inbox.locator("tbody tr").filter({ hasText: title });
   await expect(mention).toContainText("Browser editor mentioned you in a comment");
   await expect(mention).not.toContainText("Tighten the intro, please.");
 
@@ -143,12 +143,12 @@ test("a task panel lists documents that link to it, and pages show what links to
     body: `Tracking [the task](/projects?recordModule=projects&recordType=task&recordId=${task.id}) and the [brief](/documents?documentId=${target.id}).`,
   });
   await page.goto(`/projects?recordModule=projects&recordType=task&recordId=${task.id}`);
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   const section = panel.getByRole("region", { name: "Documents", exact: true });
   await expect(section.getByRole("button", { name: new RegExp(linking) })).toBeVisible();
   await page.screenshot({ path: test.info().outputPath("task-panel-documents.png") });
   await section.getByRole("button", { name: new RegExp(linking) }).click();
-  await expect(page.getByRole("dialog", { name: "Document details", exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Document", exact: true })).toBeVisible();
 
   await openDocument(page, name, "Launch brief");
   const linked = page.getByRole("region", { name: "Linked from", exact: true });

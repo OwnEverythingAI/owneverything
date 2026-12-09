@@ -16,6 +16,7 @@ export function CreateEntry({
   busy,
   run,
   created,
+  cancel,
 }: {
   actions: ActionClient;
   templates: z.infer<typeof DocumentRecord>[];
@@ -24,6 +25,7 @@ export function CreateEntry({
   busy: boolean;
   run: Run;
   created: (id: string) => Promise<void>;
+  cancel: () => void;
 }) {
   const [kind, setKind] = useState("page");
   const [templateId, setTemplateId] = useState(
@@ -145,18 +147,24 @@ export function CreateEntry({
             </label>
           )}
           {kind === "page" && !fromTemplate && body.length > DOCUMENT_BODY_MAX_LENGTH && (
-            <p role="alert">
+            <p role="alert" className="form-error">
               Shorten this page to 500,000 characters before creating it.
             </p>
           )}
           <Links actions={actions} />
+        </fieldset>
+        <div className="dialog-actions">
+          <button type="button" className="quiet" disabled={busy} onClick={cancel}>
+            Cancel
+          </button>
           <button
             className="primary"
-            disabled={busy || (kind === "page" && !fromTemplate && body.length > DOCUMENT_BODY_MAX_LENGTH)}
+            aria-disabled={busy}
+            disabled={kind === "page" && !fromTemplate && body.length > DOCUMENT_BODY_MAX_LENGTH}
           >
             {kind === "file" ? "Upload file" : fromTemplate ? "Create from template" : "Create page"}
           </button>
-        </fieldset>
+        </div>
       </form>
     </div>
   );

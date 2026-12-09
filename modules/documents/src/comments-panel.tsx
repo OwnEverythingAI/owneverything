@@ -5,7 +5,12 @@ import {
   DocumentCommentPage,
   DocumentMentionCandidates,
 } from "@owneverything/contracts";
-import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type ConfirmAction,
+} from "@owneverything/core/web";
 import { Avatar } from "@owneverything/ui";
 import type { SelectionAnchor } from "@owneverything/ui/editor";
 import { X } from "@phosphor-icons/react/X";
@@ -14,20 +19,6 @@ type Thread = z.infer<typeof DocumentCommentPage>["threads"][number];
 type Comment = z.infer<typeof DocumentComment>;
 type Person = { id: string; name: string };
 type Filter = "open" | "resolved";
-
-function errorText(cause: unknown) {
-  return cause instanceof Error
-    ? cause.message
-    : "Unable to complete the comment action";
-}
-function when(value: string) {
-  return new Date(value).toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-}
 
 /** Keeps one retry key per unchanged input so a lost response replays its receipt. */
 function useRetryKey() {
@@ -180,7 +171,7 @@ function CommentView({
       <header>
         <Avatar name={comment.authorName} size={20} />
         <strong>{comment.authorName}</strong>
-        <time dateTime={comment.createdAt}>{when(comment.createdAt)}</time>
+        <time dateTime={comment.createdAt}>{formatDateTime(comment.createdAt)}</time>
         {comment.editedAt && <span className="record-caption">edited</span>}
       </header>
       {editing ? (
@@ -422,11 +413,15 @@ export function CommentsPanel({
         {status}
       </p>
       {status && (
-        <p className="record-caption" aria-hidden="true">
+        <p className="notice" aria-hidden="true">
           {status}
         </p>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
       {canWrite && filter === "open" && pendingAnchor && (
         <div className="document-comment-pending-anchor">
           <div className="document-comment-pending-head">
@@ -481,14 +476,15 @@ export function CommentsPanel({
         />
       )}
       {!threads ? (
-        <p role="status">Loading comments…</p>
+        <p className="module-status" role="status">
+          Loading comments…
+        </p>
       ) : !threads.length ? (
         <p className="record-caption document-comments-empty">
-          {filter === "open"
-            ? canWrite
-              ? "No open threads. Press C to start one."
-              : "No open threads."
-            : "No resolved threads."}
+          {filter === "open" ? "No open threads." : "No resolved threads."}
+          {filter === "open" && canWrite && (
+            <span className="keys-hint"> Press C to start one.</span>
+          )}
         </p>
       ) : (
         <ol className="document-thread-list" ref={listRef}>
@@ -500,7 +496,7 @@ export function CommentsPanel({
               <li key={thread.id}>
                 <article
                   className="document-thread"
-                  aria-label={`Thread started ${when(thread.createdAt)}`}
+                  aria-label={`Thread started ${formatDateTime(thread.createdAt)}`}
                   data-thread-id={thread.id}
                   data-active={active === thread.id ? "true" : undefined}
                   onFocusCapture={() => {
@@ -518,7 +514,7 @@ export function CommentsPanel({
                         {thread.anchorQuote}
                       </blockquote>
                       {isOrphaned && (
-                        <span className="document-comment-orphaned">
+                        <span className="badge warn document-comment-orphaned">
                           Original passage removed
                         </span>
                       )}
@@ -574,7 +570,8 @@ export function CommentsPanel({
                   ))}
                   {thread.status === "resolved" && thread.resolvedAt && (
                     <p className="record-caption">
-                      Resolved {when(thread.resolvedAt)}
+                      Resolved{" "}
+                      <time dateTime={thread.resolvedAt}>{formatDateTime(thread.resolvedAt)}</time>
                     </p>
                   )}
                   {canWrite && (

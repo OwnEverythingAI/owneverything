@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import { DocumentRecord } from "@owneverything/contracts";
-import type { RecordPageProps } from "@owneverything/core/web";
+import { isUnavailable, type RecordPageProps } from "@owneverything/core/web";
 import { BacklinkList } from "./backlinks-list.tsx";
 import { PageEditor } from "./page-editor.tsx";
 import { download, type Doc } from "./web-shared.ts";
@@ -10,6 +10,8 @@ export function DocumentRecordView({
   reference,
   actions,
   records,
+  presentation,
+  onUnavailable,
   embedRenderer,
   recordMentions,
 }: RecordPageProps) {
@@ -25,36 +27,66 @@ export function DocumentRecordView({
     void actions
       .execute("documents.document.get", { id: reference.id })
       .then((value) => {
-        if (!cancelled)
-          setDocument(DocumentRecord.extend({ body: z.string() }).parse(value));
+        if (cancelled) return;
+        setDocument(DocumentRecord.extend({ body: z.string() }).parse(value));
+        onUnavailable?.(false);
       })
       .catch((cause) => {
-        if (!cancelled)
-          setError(
-            cause instanceof Error ? cause.message : "Unable to load document",
-          );
+        if (cancelled) return;
+        setError(
+          cause instanceof Error ? cause.message : "Unable to load document",
+        );
+        // Not found or no access: the host then leaves out the sections other apps add under the message.
+        if (isUnavailable(cause)) onUnavailable?.();
       });
     return () => {
       cancelled = true;
     };
   }, [actions, reference.id, records.revision, reload]);
-  if (!actions) return <p>Document records require a connected workspace.</p>;
-  if (!document)
-    return error ? (
-      <div role="alert">
-        <p>{error}</p>
-        <button onClick={() => setReload((value) => value + 1)}>
-          Retry document load
-        </button>
+  if (!actions)
+    return <p className="module-empty">Document records require a connected workspace.</p>;
+  if (!document) {
+    if (!error)
+      return (
+        <p className="module-status" role="status">
+          Loading document…
+        </p>
+      );
+    const retry = (
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => setReload((value) => value + 1)}
+      >
+        Retry loading document
+      </button>
+    );
+    // On its own page the message is the page's heading; in the panel the host's title is.
+    return presentation === "full" ? (
+      <div className="empty-state page-message" role="alert">
+        <h1>{error}</h1>
+        {retry}
       </div>
     ) : (
-      <p role="status">Loading document…</p>
+      <div className="notice danger" role="alert">
+        <span>{error}</span>
+        {retry}
+      </div>
     );
+  }
+  const related = [
+    document.companyId && actions.permissions.includes("customer:read"),
+    document.projectId && actions.permissions.includes("project:read"),
+    document.ticketId && actions.permissions.includes("support:read"),
+  ].some(Boolean);
+  // On its own page the record supplies the page's heading; in the panel the host does.
+  const [Title, Heading] =
+    presentation === "full" ? (["h1", "h2"] as const) : (["h3", "h4"] as const);
   return (
     <article className="document-record">
       <div className="document-record-meta">
         <span>
-          {document.kind} · Revision {document.version}
+          {document.kind === "page" ? "Page" : "File"} · revision {document.version}
         </span>
         <a
           className="text-link"
@@ -63,19 +95,20 @@ export function DocumentRecordView({
           Open in Documents
         </a>
       </div>
-      <h3>
+      <Title>
         {document.icon && (
           <span aria-hidden="true">{document.icon} </span>
         )}
         {document.title}
-      </h3>
+      </Title>
       {document.folder && <p className="record-caption">{document.folder}</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
       {document.kind === "page" ? (
-        <section
-          className="document-record-content"
-          aria-label="Read-only document content"
-        >
+        <section aria-label="Read-only document content">
           <PageEditor
             key={`${document.id}:${document.version}`}
             value={document.body}
@@ -125,50 +158,52 @@ export function DocumentRecordView({
           Download file
         </button>
       )}
-      <div className="document-record-links">
-        {document.companyId &&
-          actions.permissions.includes("customer:read") && (
+      {related && (
+        <div className="document-record-links">
+          {document.companyId &&
+            actions.permissions.includes("customer:read") && (
+              <button
+                onClick={() =>
+                  records.open({
+                    module: "crm",
+                    type: "company",
+                    id: document.companyId!,
+                  })
+                }
+              >
+                Related company
+              </button>
+            )}
+          {document.projectId && actions.permissions.includes("project:read") && (
             <button
               onClick={() =>
                 records.open({
-                  module: "crm",
-                  type: "company",
-                  id: document.companyId!,
+                  module: "projects",
+                  type: "project",
+                  id: document.projectId!,
                 })
               }
             >
-              Related company
+              Related project
             </button>
           )}
-        {document.projectId && actions.permissions.includes("project:read") && (
-          <button
-            onClick={() =>
-              records.open({
-                module: "projects",
-                type: "project",
-                id: document.projectId!,
-              })
-            }
-          >
-            Related project
-          </button>
-        )}
-        {document.ticketId && actions.permissions.includes("support:read") && (
-          <button
-            onClick={() =>
-              records.open({
-                module: "support",
-                type: "ticket",
-                id: document.ticketId!,
-              })
-            }
-          >
-            Related ticket
-          </button>
-        )}
-      </div>
+          {document.ticketId && actions.permissions.includes("support:read") && (
+            <button
+              onClick={() =>
+                records.open({
+                  module: "support",
+                  type: "ticket",
+                  id: document.ticketId!,
+                })
+              }
+            >
+              Related ticket
+            </button>
+          )}
+        </div>
+      )}
       <section className="document-record-backlinks" aria-labelledby="document-record-linked-from">
-        <h4 id="document-record-linked-from">Linked from</h4>
+        <Heading id="document-record-linked-from">Linked from</Heading>
         <BacklinkList
           target={{ module: "documents", type: "document", ids: [document.id] }}
           actions={actions}

@@ -8,7 +8,8 @@ import { useBlocker } from "@tanstack/react-router";
 import { z } from "zod";
 import { DocumentRecord, DocumentSpace } from "@owneverything/contracts";
 import {
-  formatDay,
+  errorText,
+  formatDateTime,
   type ActionClient,
   type ConfirmAction,
   type ModulePageProps,
@@ -50,6 +51,12 @@ export default function Library({
     [selected, setSelected] = useState<Doc | null>(null),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
+    [spacesState, setSpacesState] = useState<"loading" | "ready" | "failed">(
+      "loading",
+    ),
+    // False until the open space's list has answered, so a failed load is not shown as an empty space.
+    [listed, setListed] = useState(false),
+    [spaceAttempt, setSpaceAttempt] = useState(0),
     [more, setMore] = useState(false),
     [access, setAccess] = useState({ write: false, manage: false });
   const [dirty, setDirty] = useState(false);
@@ -71,6 +78,11 @@ export default function Library({
   const newPageAttempt = useRef<{ spaceId: string; key: string } | null>(null);
   const spaceIdRef = useRef(spaceId);
   spaceIdRef.current = spaceId;
+  // Only the latest list request may fill the rows.
+  const rowsRequest = useRef(0);
+  const filterTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
 
   async function canLeave() {
     return (
@@ -141,29 +153,46 @@ export default function Library({
     [actions],
   );
 
-  async function list(id = spaceId, after?: string) {
+  async function loadRows(filter = { query, folder }, after?: string) {
+    const request = ++rowsRequest.current;
     const batch = z.array(DocumentRecord).parse(
       await actions.execute("documents.document.list", {
-        spaceId: id,
-        query,
-        ...(folder ? { folder } : {}),
+        spaceId,
+        query: filter.query,
+        ...(filter.folder ? { folder: filter.folder } : {}),
         ...(after ? { after } : {}),
         limit: 50,
       }),
     );
+    if (request !== rowsRequest.current) return;
     setRows((old) => (after ? [...old, ...batch] : batch));
     setMore(batch.length === 50);
-    if (!after) {
-      setAppliedFilter({ query, folder });
-      const [, tmpl] = await Promise.all([
-        loadSpaceTree(id),
-        actions.execute("documents.template.list", {
-          spaceId: id,
-          limit: 100,
-        }),
-      ]);
-      setTemplates(z.array(DocumentRecord).parse(tmpl));
-    }
+    setListed(true);
+    if (!after) setAppliedFilter(filter);
+  }
+
+  async function list() {
+    await loadRows();
+    const [, tmpl] = await Promise.all([
+      loadSpaceTree(spaceId),
+      actions.execute("documents.template.list", { spaceId, limit: 100 }),
+    ]);
+    setTemplates(z.array(DocumentRecord).parse(tmpl));
+  }
+
+  /** Applies the search and folder fields to the list shortly after the last keystroke. */
+  function changeFilter(filter: { query: string; folder: string }) {
+    setQuery(filter.query);
+    setFolder(filter.folder);
+    clearTimeout(filterTimer.current);
+    filterTimer.current = setTimeout(() => {
+      setError("");
+      loadRows(filter).catch((cause) =>
+        setError(
+          cause instanceof Error ? cause.message : "Unable to load documents",
+        ),
+      );
+    }, 200);
   }
 
   async function open(id: string) {
@@ -208,15 +237,20 @@ export default function Library({
     try {
       await work();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Unable to complete action");
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
   }
 
-  useEffect(() => {
+  const loadWorkspace = useCallback(() => {
+    let failed = false;
+    setSpacesState("loading");
     void run(async () => {
-      const all = await loadSpaces();
+      const all = await loadSpaces().catch((cause: unknown) => {
+        failed = true;
+        throw cause;
+      });
       const id = new URLSearchParams(window.location.search).get("documentId");
       if (id) {
         const doc = DocumentRecord.parse(
@@ -229,8 +263,23 @@ export default function Library({
         linkedDocument.current = id;
         setSpaceId(doc.spaceId);
       } else if (all[0]) setSpaceId(all[0].id);
-    });
+    }).finally(() => setSpacesState(failed ? "failed" : "ready"));
   }, [actions, loadSpaces]);
+  useEffect(loadWorkspace, [loadWorkspace]);
+  useEffect(() => () => clearTimeout(filterTimer.current), []);
+
+  // "Load more" leaves the page with the last batch; the keyboard then continues at the first new row.
+  const libraryRef = useRef<HTMLDivElement>(null);
+  const firstNewRow = useRef<number | null>(null);
+  useEffect(() => {
+    const index = firstNewRow.current;
+    if (index === null || busy) return;
+    firstNewRow.current = null;
+    if (!more && document.activeElement === document.body)
+      libraryRef.current
+        ?.querySelectorAll<HTMLElement>(".document-row")
+        [index]?.focus();
+  }, [busy, more]);
 
   useEffect(() => {
     setSelected(null);
@@ -239,6 +288,9 @@ export default function Library({
     setTemplates([]);
     setAppliedFilter({ query: "", folder: "" });
     setAccess({ write: false, manage: false });
+    setListed(false);
+    clearTimeout(filterTimer.current);
+    rowsRequest.current += 1;
     if (!spaceId) return;
     void run(async () => {
       const a = z
@@ -254,7 +306,7 @@ export default function Library({
         await open(id);
       }
     });
-  }, [spaceId, actions]);
+  }, [spaceId, actions, spaceAttempt]);
 
   // Listen to live invalidation events for space/tree updates.
   useEffect(() => {
@@ -340,6 +392,7 @@ export default function Library({
   const spaceNavigation = (
     <SpaceNavigation
       spaces={spaces}
+      loaded={spacesState === "ready"}
       selected={spaceId}
       busy={busy}
       canCreate={actions.permissions.includes("documents:write")}
@@ -403,7 +456,13 @@ export default function Library({
         <>
           <header className="view-header document-space-header">
             <div className="view-header-title">
-              <h2>{current.name}</h2>
+              {selected ? <h2>{current.name}</h2> : <h1>{current.name}</h1>}
+              {!selected && listed && (
+                <span className="count">
+                  {rows.length}
+                  {more ? "+" : ""}
+                </span>
+              )}
               <span className="view-header-meta">
                 {current.visibility === "private"
                   ? "Private space · invited members only"
@@ -457,8 +516,16 @@ export default function Library({
             </div>
           </header>
           {error && !panel && (
-            <p role="alert" className="form-error document-error">
-              {error}
+            <p role="alert" className="notice danger document-error">
+              <span>{error}</span>
+              {!listed && (
+                <button
+                  className="quiet"
+                  onClick={() => setSpaceAttempt((attempt) => attempt + 1)}
+                >
+                  Retry
+                </button>
+              )}
             </p>
           )}
           {selected ? (
@@ -470,6 +537,7 @@ export default function Library({
               records={records}
               embedRenderer={embedRenderer}
               recordMentions={recordMentions}
+              Dialog={Dialog}
               confirm={confirm}
               onDirtyChange={setDirty}
               onDocSynced={handleDocSynced}
@@ -486,22 +554,21 @@ export default function Library({
             />
           ) : (
             <>
-              <form
+              <div
                 className="view-toolbar document-library-toolbar"
                 role="search"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void run(() => list());
-                }}
               >
                 <div className="view-toolbar-group">
                   <label className="search document-library-search">
                     <MagnifyingGlass size={14} aria-hidden="true" />
                     <input
+                      type="search"
                       aria-label="Search documents"
                       placeholder="Search this space…"
                       value={query}
-                      onChange={(event) => setQuery(event.target.value)}
+                      onChange={(event) =>
+                        changeFilter({ query: event.target.value, folder })
+                      }
                       maxLength={200}
                     />
                   </label>
@@ -510,41 +577,40 @@ export default function Library({
                     <input
                       aria-label="Folder filter"
                       value={folder}
-                      onChange={(event) => setFolder(event.target.value)}
+                      onChange={(event) =>
+                        changeFilter({ query, folder: event.target.value })
+                      }
                       maxLength={200}
                       placeholder="All folders"
                     />
                   </label>
-                  <button className="quiet" disabled={busy}>
-                    Search
-                  </button>
                 </div>
-                <span className="document-library-count" role="status">
-                  Library · {rows.length}
-                  {more ? "+" : ""} documents
-                </span>
-              </form>
-              <div className="view-body document-library">
-                {!rows.length &&
-                  (busy ? (
-                    <p className="module-status document-library-status">
-                      Loading…
+              </div>
+              <div className="view-body document-library" ref={libraryRef}>
+                {!rows.length && busy && (
+                  <p className="module-status document-library-status" role="status">
+                    Loading documents…
+                  </p>
+                )}
+                {!rows.length && !busy && listed && (
+                  <div className="empty-state">
+                    <FileText size={20} aria-hidden="true" />
+                    <h2>
+                      {appliedFilter.query.trim() || appliedFilter.folder.trim()
+                        ? "No matching documents"
+                        : "No documents yet"}
+                    </h2>
+                    <p>
+                      {appliedFilter.query.trim() || appliedFilter.folder.trim()
+                        ? appliedFilter.folder.trim()
+                          ? "Change the search or the folder filter to see more of this space."
+                          : "Change the search to see more of this space."
+                        : access.write
+                          ? "Pages and files in this space appear here. Create a page or upload a file to start."
+                          : "Pages and files added to this space appear here."}
                     </p>
-                  ) : (
-                    <div className="empty-state">
-                      <FileText size={20} aria-hidden="true" />
-                      <h3>
-                        {appliedFilter.query.trim() ||
-                        appliedFilter.folder.trim()
-                          ? "No matching documents"
-                          : "No documents yet"}
-                      </h3>
-                      <p>
-                        No matching documents. Create a page or change your
-                        filters.
-                      </p>
-                    </div>
-                  ))}
+                  </div>
+                )}
                 {rows.map((doc) => (
                   <button
                     className="document-row"
@@ -566,16 +632,16 @@ export default function Library({
                     <strong>{doc.title}</strong>
                     <span className="document-row-meta">
                       {doc.template && (
-                        <span className="document-row-tag">Template</span>
+                        <span className="badge document-row-tag">Template</span>
                       )}
                       {doc.folder && (
-                        <span className="document-row-tag">{doc.folder}</span>
+                        <span className="label-chip document-row-tag">{doc.folder}</span>
                       )}
                       <span>
-                        {doc.kind} · revision {doc.version}
+                        {doc.kind === "file" ? "File" : "Page"} · revision {doc.version}
                       </span>
                       <time dateTime={doc.updatedAt}>
-                        {formatDay(doc.updatedAt)}
+                        {formatDateTime(doc.updatedAt)}
                       </time>
                     </span>
                   </button>
@@ -584,9 +650,16 @@ export default function Library({
                   <div className="document-library-more">
                     <button
                       className="quiet"
-                      disabled={busy}
-                      onClick={() =>
-                        void run(() => list(spaceId, rows.at(-1)!.id))
+                      aria-disabled={busy}
+                      onClick={
+                        busy
+                          ? undefined
+                          : () => {
+                              firstNewRow.current = rows.length;
+                              void run(() =>
+                                loadRows(appliedFilter, rows.at(-1)!.id),
+                              );
+                            }
                       }
                     >
                       Load more documents
@@ -597,25 +670,35 @@ export default function Library({
             </>
           )}
         </>
+      ) : spacesState === "loading" ? (
+        <p className="module-status document-library-status" role="status">
+          Loading document spaces…
+        </p>
+      ) : spacesState === "failed" ? (
+        // Nothing is known about the spaces, so the message is the page's heading.
+        <div className="empty-state page-message" role="alert">
+          <h1>Document spaces could not be loaded</h1>
+          {error && <p>{error}</p>}
+          <button className="quiet" onClick={loadWorkspace}>
+            Retry
+          </button>
+        </div>
       ) : (
         <>
           {error && !panel && (
-            <p role="alert" className="form-error document-error">
+            <p role="alert" className="notice danger document-error">
               {error}
             </p>
           )}
-          <div className="document-library-empty">
+          <div className="empty-state page-message" aria-busy={busy}>
             <FileText size={20} aria-hidden />
-            <h2>
-              {busy
-                ? "Loading document spaces…"
-                : "A home for your team's knowledge"}
-            </h2>
+            <h1>{spaces.length ? "Choose a space" : "No spaces yet"}</h1>
             <p>
-              Create a workspace space for shared processes, or a private space
-              for a smaller group.
+              {spaces.length
+                ? "Pick a space in the sidebar to see its pages and files."
+                : "A space holds pages and files. Create a workspace space for shared processes, or a private space for a smaller group."}
             </p>
-            {actions.permissions.includes("documents:write") && (
+            {!spaces.length && actions.permissions.includes("documents:write") && (
               <button
                 className="primary"
                 disabled={busy}
@@ -632,7 +715,7 @@ export default function Library({
         className="record-dialog document-action-panel"
         aria-label={
           panel === "space"
-            ? "Create space"
+            ? "New space"
             : panel === "sharing"
               ? "Manage space access"
               : "Create a page or upload a file"
@@ -652,7 +735,7 @@ export default function Library({
         {panel && (
           <h2>
             {panel === "space"
-              ? "Create space"
+              ? "New space"
               : panel === "sharing"
                 ? "Manage space access"
                 : "Create a page or upload a file"}
@@ -677,6 +760,7 @@ export default function Library({
               panelRef.current?.close();
               navigation?.close();
             }}
+            cancel={() => panelRef.current?.close()}
           />
         )}
         {panel === "entry" && current && access.write && (
@@ -695,6 +779,7 @@ export default function Library({
               await open(id);
               panelRef.current?.close();
             }}
+            cancel={() => panelRef.current?.close()}
           />
         )}
         {panel === "sharing" &&

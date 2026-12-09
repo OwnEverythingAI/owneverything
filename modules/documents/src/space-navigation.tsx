@@ -185,10 +185,11 @@ function TreePageRow({
         type="button"
         className="document-tree-link"
         aria-current={isSelected ? "page" : undefined}
-        disabled={busy}
-        {...attributes}
-        {...listeners}
-        onClick={onSelect}
+        // A reader cannot drag: without these the link is a plain button, not a disabled draggable.
+        {...(canWrite ? { ...attributes, ...listeners } : {})}
+        // Busy controls stay focusable, so the keyboard keeps its place while a page loads.
+        aria-disabled={busy}
+        onClick={busy ? undefined : onSelect}
       >
         <span className="document-tree-icon" aria-hidden="true">
           {item.icon ? (
@@ -220,8 +221,8 @@ function TreePageRow({
             className="document-tree-action"
             aria-label={`New sub-page under ${item.title}`}
             title="New sub-page"
-            disabled={busy}
-            onClick={onCreateSubPage}
+            aria-disabled={busy}
+            onClick={busy ? undefined : onCreateSubPage}
           >
             <Plus size={14} aria-hidden="true" />
           </button>
@@ -231,13 +232,14 @@ function TreePageRow({
             role="menu"
             align="end"
             ariaLabel={`Page actions for ${item.title}`}
+            disabled={busy}
             trigger={
               <button
                 type="button"
                 className="document-tree-action"
                 aria-label={`Move ${item.title}`}
                 title="Move page"
-                disabled={busy}
+                aria-disabled={busy}
               >
                 <DotsThree size={16} weight="bold" aria-hidden="true" />
               </button>
@@ -248,9 +250,10 @@ function TreePageRow({
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={!prevSibling || busy}
+                  disabled={!prevSibling}
+                  aria-disabled={busy}
                   onClick={() => {
-                    if (!prevSibling) return;
+                    if (!prevSibling || busy) return;
                     close();
                     void onMove({
                       id: item.id,
@@ -265,9 +268,10 @@ function TreePageRow({
                 <button
                   type="button"
                   role="menuitem"
-                  disabled={!nextSibling || busy}
+                  disabled={!nextSibling}
+                  aria-disabled={busy}
                   onClick={() => {
-                    if (!nextSibling) return;
+                    if (!nextSibling || busy) return;
                     close();
                     void onMove({
                       id: item.id,
@@ -283,8 +287,9 @@ function TreePageRow({
                   <button
                     type="button"
                     role="menuitem"
-                    disabled={busy}
+                    aria-disabled={busy}
                     onClick={() => {
+                      if (busy) return;
                       close();
                       void onMove({
                         id: item.id,
@@ -306,8 +311,9 @@ function TreePageRow({
                         key={target.id}
                         type="button"
                         role="menuitem"
-                        disabled={busy}
+                        aria-disabled={busy}
                         onClick={() => {
+                          if (busy) return;
                           close();
                           void onMove({
                             id: item.id,
@@ -333,6 +339,7 @@ function TreePageRow({
 
 export function SpaceNavigation({
   spaces,
+  loaded = true,
   selected,
   busy,
   canCreate,
@@ -347,6 +354,8 @@ export function SpaceNavigation({
   onMoveDocument,
 }: {
   spaces: Space[];
+  /** False while the spaces are loading or could not be loaded: nothing is claimed about them. */
+  loaded?: boolean;
   selected: string;
   busy: boolean;
   canCreate: boolean;
@@ -605,10 +614,15 @@ export function SpaceNavigation({
   });
 
   return (
-    <nav className="document-space-navigation" aria-label="Document spaces">
+    <nav
+      className="document-space-navigation"
+      aria-label="Document spaces"
+      aria-busy={busy}
+    >
       <label className="search document-space-search">
         <MagnifyingGlass size={14} aria-hidden="true" />
         <input
+          type="search"
           aria-label="Find a document space"
           placeholder="Find a space…"
           value={query}
@@ -617,16 +631,17 @@ export function SpaceNavigation({
       </label>
       <div className="side-nav-label document-space-navigation-heading">
         <span>
-          Spaces <span className="side-nav-count">{spaces.length}</span>
+          Spaces{" "}
+          {loaded && <span className="side-nav-count">{spaces.length}</span>}
         </span>
         {canCreate && (
           <button
             type="button"
-            className="document-new-space"
+            className="side-nav-add"
             aria-label="New space"
             title="New space"
-            disabled={busy}
-            onClick={create}
+            aria-disabled={busy}
+            onClick={busy ? undefined : create}
           >
             <Plus size={14} aria-hidden="true" />
           </button>
@@ -639,8 +654,8 @@ export function SpaceNavigation({
             className={`side-nav-item${space.id === selected ? " selected" : ""}`}
             aria-current={space.id === selected ? "page" : undefined}
             aria-label={`${space.name} · ${space.visibility}`}
-            disabled={busy}
-            onClick={() => void select(space.id)}
+            aria-disabled={busy}
+            onClick={busy ? undefined : () => void select(space.id)}
           >
             {space.visibility === "private" ? (
               <LockSimple size={16} aria-hidden="true" />
@@ -653,7 +668,7 @@ export function SpaceNavigation({
             )}
           </button>
         ))}
-        {!matching.length && (
+        {loaded && !matching.length && (
           <p className="document-space-empty">
             {spaces.length ? "No matching spaces." : "No accessible spaces yet."}
           </p>
@@ -694,8 +709,10 @@ export function SpaceNavigation({
                         aria-current={
                           selectedDocumentId === page.id ? "page" : undefined
                         }
-                        disabled={busy}
-                        onClick={() => void onSelectDocument(page.id)}
+                        aria-disabled={busy}
+                        onClick={
+                          busy ? undefined : () => void onSelectDocument(page.id)
+                        }
                       >
                         <span className="document-tree-icon" aria-hidden="true">
                           {page.icon ? page.icon : <FileText size={16} />}

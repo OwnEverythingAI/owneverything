@@ -1,3 +1,4 @@
+import { X } from "@phosphor-icons/react/X";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import type { ActionClient } from "@owneverything/core/web";
@@ -32,6 +33,7 @@ export function Sharing({
   }
   const [members, setMembers] = useState<{ id: string; name: string }[]>([]),
     [grants, setGrants] = useState<{ userId: string; role: string }[]>([]),
+    [loaded, setLoaded] = useState(false),
     [error, setError] = useState("");
   useEffect(() => {
     let active = true;
@@ -59,18 +61,22 @@ export function Sharing({
       if (active) {
         setMembers(people);
         setGrants(g);
+        setLoaded(true);
       }
     })().catch((e) => {
-      if (active) setError(String(e));
+      if (active) setError(e instanceof Error ? e.message : String(e));
     });
     return () => {
       active = false;
     };
   }, [space.id, space.version, actions]);
   return (
-    <section className="document-sharing">
-      <h3>Manage private space members</h3>
-      {error && <p role="alert">{error}</p>}
+    <section className="document-sharing" aria-label="Space members">
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
       <form
         className="document-form-row"
         onSubmit={(e) => {
@@ -103,19 +109,26 @@ export function Sharing({
             <option value="editor">Can edit</option>
           </select>
         </label>
-        <button disabled={busy || members.length < 2}>Grant access</button>
+        <button className="primary" disabled={busy || members.length < 2}>
+          Grant access
+        </button>
       </form>
       <p className="record-caption">
         Workspace viewers remain read-only even with an editor grant.
       </p>
+      {loaded && grants.length === 0 && (
+        <p className="module-empty">Nobody is invited yet. Only the owner can open this space.</p>
+      )}
       {grants.map((g) => (
         <div className="document-grant-row" key={g.userId}>
           <span className="document-grant-name">
             {members.find((m) => m.id === g.userId)?.name ?? "Former member"} ·{" "}
-            {g.role}
+            {g.role === "editor" ? "Can edit" : "Read only"}
           </span>
           <button
-            className="danger"
+            className="icon-button"
+            aria-label="Remove space access"
+            title="Remove space access"
             disabled={busy}
             onClick={() =>
               void run(async () => {
@@ -123,7 +136,7 @@ export function Sharing({
               })
             }
           >
-            Remove space access
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
       ))}

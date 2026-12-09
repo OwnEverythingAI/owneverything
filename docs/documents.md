@@ -21,7 +21,7 @@ host's expandable side panels. Draft inputs remain mounted when a panel expands,
 and pending writes block dismissal. Creation retries retain the same key for
 unchanged input after a lost response. **New page** remains the quick path into
 the full document editor. Existing document edits still require an explicit
-discard before switching spaces or leaving the application.
+discard before switching spaces or leaving the app.
 
 Documents is an independently installable plugin with a browser library at
 `/documents`. It stores editable Markdown pages and files in shared or private
@@ -32,7 +32,8 @@ spaces, with immutable revision history and restore.
 1. Create a space. **Workspace** spaces are readable by all current members and
    writable by owners/editors. **Private** spaces start with just their creator.
 2. Create a page or upload a file (at most 5 MiB). An optional folder is a flat
-   label, such as `Onboarding`. Search filters titles and page contents on the
+   label, such as `Onboarding`. Type in the search or folder field and the
+   list follows as you type: search filters titles and page contents on the
    server; folder filtering uses the exact label.
 3. Open a document to edit, download, view revisions, or restore older content.
    Restore adds a revision rather than deleting history. Concurrent edits fail
@@ -83,7 +84,8 @@ paused automatically whenever a workspace dialog is open. Use **Save checkpoint*
 The editor reports unsaved changes and warns before leaving a modified page.
 Failed saves retain your draft. Properties and revision history are collapsed to
 keep the writing surface clear. Read-only members see formatted content without
-editing controls.
+editing controls; task checkboxes are disabled for them and in the read-only
+**Document** panel, while links, mentions and embeds stay usable.
 
 **Markdown source** offers exact text editing. Pages containing arbitrary HTML,
 remote images, or heading levels 4–6 open in source mode to avoid losing
@@ -119,7 +121,7 @@ again. Comments are plain text of up to 4,000 characters, 200 per thread.
 anyone else fails. Each mentioned person gets one entry under **Document
 mentions** on Home until they choose **Done**, the thread is resolved, the comment
 is deleted or they lose access to the space. The mention also appears in the
-workspace-wide [Inbox](notifications.md) on Home, with the commenter's name and
+workspace-wide [Notifications](notifications.md) tab on Home, with the commenter's name and
 the document title but never the comment text; choosing Done in either place
 clears both. There are no email or push notifications, and Documents does not
 post into Messages.
@@ -234,5 +236,5 @@ DATABASE_URL=postgres://owneverything:owneverything@localhost:5432/owneverything
 Comment mentions create `comment-mention` notifications through the core
 `workspace.notification.create` action (ADR 0054) in the comment's
 transaction, one per mentioned reader and comment. Deleting the comment resolves
-them in the [unified inbox](notifications.md). Resolving a thread leaves them
-in place until acknowledged. Documents never depends on Messaging.
+them in the [Notifications](notifications.md) tab on Home. Resolving a thread
+leaves them in place until acknowledged. Documents never depends on Messaging.
