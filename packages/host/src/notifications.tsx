@@ -1,6 +1,10 @@
 import "./notifications.css";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Bell } from "@phosphor-icons/react/Bell";
+import { BellSlash } from "@phosphor-icons/react/BellSlash";
+import { Check } from "@phosphor-icons/react/Check";
+import { FunnelSimple } from "@phosphor-icons/react/FunnelSimple";
+import { Tray } from "@phosphor-icons/react/Tray";
 import { z } from "zod";
 import {
   NotificationPage,
@@ -12,6 +16,8 @@ import {
 } from "@owneverything/contracts";
 import {
   BADGE_REFRESH_EVENT,
+  errorText,
+  formatDateTime,
   type ActionClient,
   type ModulePageProps,
   type WebModule,
@@ -23,7 +29,7 @@ import {
 } from "./context.ts";
 
 /**
- * The unified in-app inbox (ADR 0054). Core owns the store and the
+ * The unified in-app notification list (ADR 0054). Core owns the store and the
  * `workspace.notification.*` actions; this browser contribution only lists
  * and acknowledges the signed-in member's own notifications. Opening one
  * goes through the target module's record panel and its own access checks.
@@ -32,7 +38,7 @@ export const notificationsManifest: PluginManifest = {
   name: "notifications",
   version: "0.5.0",
   apiVersion: `^${PLUGIN_API_VERSION}`,
-  description: "Your unified in-app inbox",
+  description: "Your in-app notifications",
   entities: [],
   permissions: ["notification:read"],
   publishes: [],
@@ -41,8 +47,6 @@ export const notificationsManifest: PluginManifest = {
 };
 
 const PAGE = 50;
-const errorText = (e: unknown) =>
-  e instanceof Error ? e.message : "Unable to complete this action";
 const KIND_LABELS: Record<string, string> = {
   mention: "Mention",
   direct: "Direct message",
@@ -65,33 +69,94 @@ function useSourceLabels() {
   );
 }
 
-function Inbox(props: ModulePageProps) {
+async function countUnread(actions: ActionClient) {
+  const value = NotificationUnreadCount.parse(
+    await actions.execute("workspace.notification.count", { limit: 99 }),
+  );
+  return { value: value.unread, more: value.more };
+}
+
+const VIEWS = [
+  ["unread", "Unread", "Unread notifications", Bell],
+  ["all", "All", "All notifications", Tray],
+  ["settings", "Quiet settings", "Quiet settings", BellSlash],
+] as const;
+
+/** The Home tab: the same list without a page frame. */
+function HomeInbox(props: ModulePageProps) {
   return props.actions?.permissions.includes("notification:read") ? (
-    <LiveInbox {...props} actions={props.actions} />
+    <LiveInbox {...props} actions={props.actions} home />
   ) : (
-    <p className="record-caption">
+    <p className="module-empty">
       {props.actions
-        ? "Your inbox is not available for this role."
-        : "Sign in to a configured workspace to see your inbox."}
+        ? "Notifications are not available for this role."
+        : "Sign in to a configured workspace to see your notifications."}
     </p>
   );
 }
 
 function NotificationsPage(props: ModulePageProps) {
-  return (
-    <section className="notifications-page" aria-labelledby="notifications-title">
-      <h1 id="notifications-title">Notifications</h1>
-      <Inbox {...props} />
-    </section>
-  );
+  const { actions } = props;
+  if (!actions)
+    return (
+      <section className="module-page" aria-labelledby="notifications-title">
+        <div className="page-heading">
+          <div>
+            <h1 id="notifications-title">Notifications</h1>
+            <p>
+              Mentions, messages, proposals and alerts from every app, in one
+              place.
+            </p>
+          </div>
+        </div>
+        <div className="empty-state">
+          <Bell size={20} aria-hidden />
+          <h2>This preview has no notifications</h2>
+          <p>Sign in to a configured workspace to see your notifications.</p>
+        </div>
+      </section>
+    );
+  if (!actions.permissions.includes("notification:read"))
+    return (
+      <section className="module-page" aria-labelledby="notifications-title">
+        {props.navigation?.render(
+          <nav className="side-nav-group" aria-label="Notifications views">
+            <a className="side-nav-item" href="/notifications" aria-current="page">
+              <Bell size={16} aria-hidden />
+              <span>Notifications</span>
+            </a>
+          </nav>,
+        )}
+        <div className="view-body">
+          <div className="empty-state page-message">
+            <Bell size={20} aria-hidden />
+            <h1 id="notifications-title">
+              Notifications are not available for this role
+            </h1>
+            <p>Your role in this workspace does not receive notifications.</p>
+          </div>
+        </div>
+      </section>
+    );
+  return <LiveInbox {...props} actions={actions} />;
 }
 
 function LiveInbox({
   actions,
   records,
-}: ModulePageProps & { actions: ActionClient }) {
+  viewState,
+  navigation,
+  Dialog = "dialog",
+  home = false,
+}: ModulePageProps & { actions: ActionClient; home?: boolean }) {
   const labels = useSourceLabels();
-  const [status, setStatus] = useState<"unread" | "all">("unread");
+  // Home has no sidebar and shares its address with other tabs, so it keeps the view locally.
+  const [localView, setLocalView] = useState<unknown>("unread");
+  const requested = viewState && !home ? viewState.value["view"] : localView;
+  const [view, , title] =
+    VIEWS.find(([value]) => value === requested && !(home && value === "settings")) ??
+    VIEWS[0];
+  const status = view === "all" ? "all" : "unread";
   const [source, setSource] = useState("");
   const [kind, setKind] = useState("");
   const [rows, setRows] = useState<Notification[]>([]);
@@ -104,15 +169,36 @@ function LiveInbox({
   const [active, setActive] = useState(0);
   const [refresh, setRefresh] = useState(0);
   const [kinds, setKinds] = useState<string[]>([]);
+  const [unreadCount, setUnreadCount] = useState<{
+    value: number;
+    more: boolean;
+  } | null>(null);
   const epoch = useRef(0);
   const keys = useRef(new Map<string, string>());
-  const list = useRef<HTMLUListElement>(null);
+  const list = useRef<HTMLTableElement>(null);
+  const quietDialog = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     const focus = () => setRefresh((value) => value + 1);
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
   }, []);
+  useEffect(() => {
+    if (home) return;
+    let live = true;
+    const count = () =>
+      void countUnread(actions)
+        .then((value) => {
+          if (live) setUnreadCount(value);
+        })
+        .catch(() => undefined);
+    count();
+    window.addEventListener(BADGE_REFRESH_EVENT, count);
+    return () => {
+      live = false;
+      window.removeEventListener(BADGE_REFRESH_EVENT, count);
+    };
+  }, [actions, home, refresh, records?.revision]);
   const filters = useMemo(
     () => ({
       status,
@@ -148,7 +234,7 @@ function LiveInbox({
   }, [actions, filters, refresh, records?.revision]);
 
   async function loadMore() {
-    if (!cursor || loading) return;
+    if (!cursor || loading || pending) return;
     const token = epoch.current;
     setLoading(true);
     setError("");
@@ -216,6 +302,7 @@ function LiveInbox({
   }
 
   const allKey = useRef<string | null>(null);
+  /** Everything unread up to the newest row shown, in one app or all of them. */
   async function acknowledgeAll() {
     const newest = rows[0];
     if (pending || !newest) return;
@@ -252,10 +339,10 @@ function LiveInbox({
   function focusRow(index: number) {
     setActive(index);
     list.current
-      ?.querySelectorAll<HTMLButtonElement>(".notification-open")
+      ?.querySelectorAll<HTMLButtonElement>(".record-link")
       [index]?.focus();
   }
-  function onKeyDown(event: KeyboardEvent<HTMLUListElement>) {
+  function onKeyDown(event: KeyboardEvent<HTMLTableElement>) {
     const target = event.target as HTMLElement;
     if (
       event.metaKey ||
@@ -279,189 +366,414 @@ function LiveInbox({
       }
     }
   }
+  function show(next: (typeof VIEWS)[number][0]) {
+    setNotice("");
+    if (viewState && !home) viewState.replace(next === "unread" ? {} : { view: next });
+    else setLocalView(next);
+    navigation?.close();
+  }
+  const saved = () => {
+    window.dispatchEvent(new Event(BADGE_REFRESH_EVENT));
+    setRefresh((value) => value + 1);
+  };
 
   const sources = [
     ...new Set([...labels.keys(), ...rows.map((r) => r.source), ...(source ? [source] : [])]),
   ];
   const unread = rows.filter((r) => !r.acknowledgedAt);
-  return (
-    <section className="notification-inbox" aria-label="Notification inbox">
-      <div className="notification-toolbar">
-        <div>
-          <h2>All notifications</h2>
-          <p>
-            Mentions, messages, proposals and alerts from every application, in
-            one place. In-app only: no sound, email or desktop notifications.
-          </p>
-        </div>
-        <button
-          className="quiet"
-          disabled={loading || pending}
-          onClick={() => {
-            setNotice("");
-            setRefresh((value) => value + 1);
-          }}
+  const filtered = Boolean(source || kind);
+
+  const filterControls = (
+    <>
+      <select
+        aria-label="App"
+        className={`quiet${source ? " is-active" : ""}`}
+        value={source}
+        onChange={(e) => setSource(e.target.value)}
+      >
+        <option value="">All apps</option>
+        {sources.map((s) => (
+          <option key={s} value={s}>
+            {labels.get(s) ?? s}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="Kind"
+        className={`quiet${kind ? " is-active" : ""}`}
+        value={kind}
+        onChange={(e) => setKind(e.target.value)}
+      >
+        <option value="">All kinds</option>
+        {[...new Set([...kinds, ...(kind ? [kind] : [])])].map((k) => (
+          <option key={k} value={k}>
+            {kindLabel(k)}
+          </option>
+        ))}
+      </select>
+    </>
+  );
+  const headerActions = (
+    <>
+      {/* Busy, not disabled, so the button keeps focus while the list reloads. */}
+      <button
+        className="quiet"
+        aria-disabled={loading || pending}
+        aria-busy={loading}
+        onClick={() => {
+          if (loading || pending) return;
+          setNotice("");
+          setRefresh((value) => value + 1);
+        }}
+      >
+        Refresh
+      </button>
+      {/* The bulk action cannot filter by kind, so a kind filter marks only the rows shown. */}
+      <button
+        className="quiet"
+        disabled={pending || loading || !unread.length}
+        onClick={() =>
+          void (kind ? acknowledge(unread.map((r) => r.id)) : acknowledgeAll())
+        }
+      >
+        {kind ? "Mark these done" : "Mark all done"}
+      </button>
+    </>
+  );
+  const messages = (
+    <>
+      {selected.size > 0 && (
+        <div
+          className="work-queue-selection"
+          role="group"
+          aria-label="Selected notifications"
         >
-          Refresh
-        </button>
-      </div>
-      <div className="notification-filters">
-        <label>
-          Show
-          <select
-            value={status}
-            onChange={(e) => setStatus(e.target.value as "unread" | "all")}
-          >
-            <option value="unread">Unread</option>
-            <option value="all">All</option>
-          </select>
-        </label>
-        <label>
-          Application
-          <select value={source} onChange={(e) => setSource(e.target.value)}>
-            <option value="">All applications</option>
-            {sources.map((s) => (
-              <option key={s} value={s}>
-                {labels.get(s) ?? s}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Kind
-          <select value={kind} onChange={(e) => setKind(e.target.value)}>
-            <option value="">All kinds</option>
-            {[...new Set([...kinds, ...(kind ? [kind] : [])])].map((k) => (
-              <option key={k} value={k}>
-                {kindLabel(k)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <span className="notification-bulk">
           <button
-            disabled={pending || loading || !selected.size}
+            className="primary"
+            disabled={pending || loading}
             onClick={() => void acknowledge([...selected])}
           >
-            Mark selected done{selected.size ? ` (${selected.size})` : ""}
+            Mark selected done ({selected.size})
           </button>
           <button
-            disabled={pending || loading || !unread.length}
-            onClick={() => void acknowledgeAll()}
+            className="quiet"
+            disabled={pending}
+            onClick={() => setSelected(new Set())}
           >
-            Mark all done
+            Clear selection
           </button>
-        </span>
-      </div>
-      <p className="record-caption notification-keys">
-        Keyboard: j and k move, Enter opens, e marks done.
-      </p>
-      {error && <p role="alert">{error}</p>}
+        </div>
+      )}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
       {notice && (
-        <p role="status" className="record-caption">
+        <p role="status" className="notice success">
           {notice}
         </p>
       )}
-      <ul
-        ref={list}
-        className="notification-list"
-        aria-label="Notifications"
-        aria-busy={loading}
-        onKeyDown={onKeyDown}
-      >
-        {rows.map((row, index) => (
-          <li
-            key={row.id}
-            className={`notification-row${row.acknowledgedAt ? " done" : ""}${index === active ? " active" : ""}`}
-          >
+    </>
+  );
+  const table = rows.length > 0 && (
+    <table
+      ref={list}
+      className="list-table notifications-table"
+      aria-label="Notifications"
+      aria-busy={loading}
+      onKeyDown={onKeyDown}
+    >
+      <thead>
+        <tr>
+          <th className="select-col">
             <input
               type="checkbox"
-              aria-label={`Select ${row.title}`}
-              checked={selected.has(row.id)}
-              disabled={Boolean(row.acknowledgedAt)}
+              aria-label="Select all unread"
+              checked={unread.length > 0 && unread.every((r) => selected.has(r.id))}
+              disabled={!unread.length}
               onChange={(e) =>
-                setSelected((old) => {
-                  const next = new Set(old);
-                  if (e.target.checked) next.add(row.id);
-                  else next.delete(row.id);
-                  return next;
-                })
+                setSelected(
+                  e.target.checked ? new Set(unread.map((r) => r.id)) : new Set(),
+                )
               }
             />
-            <div className="notification-copy">
-              <button
-                className="record-link notification-open"
-                disabled={!records}
-                tabIndex={index === active ? 0 : -1}
-                onFocus={() => setActive(index)}
-                onClick={() => open(row)}
-              >
-                {row.title}
-              </button>
-              {row.summary && <span title={row.summary}>{row.summary}</span>}
-              <small>
-                {labels.get(row.source) ?? row.source} · {kindLabel(row.kind)} ·{" "}
-                <time dateTime={row.createdAt} title={row.createdAt}>
-                  {row.createdAt.slice(0, 16).replace("T", " ")} UTC
-                </time>
-                {row.acknowledgedAt ? " · Done" : ""}
-              </small>
-            </div>
-            {!row.acknowledgedAt && (
-              <button
-                aria-label={`Mark ${row.title} done`}
-                disabled={pending}
-                onClick={() => void acknowledge([row.id])}
-              >
-                Done
-              </button>
-            )}
-          </li>
+          </th>
+          <th>Notification</th>
+          <th className="notifications-source">App</th>
+          <th className="notifications-kind">Kind</th>
+          <th className="notifications-received">Received</th>
+          <th className="actions-col">
+            <span className="sr-only">Mark done</span>
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, index) => (
+          <tr
+            key={row.id}
+            className={selected.has(row.id) ? "selected" : undefined}
+          >
+            <td className="select-col">
+              <label>
+                <input
+                  type="checkbox"
+                  aria-label={`Select ${row.title}`}
+                  checked={selected.has(row.id)}
+                  disabled={Boolean(row.acknowledgedAt)}
+                  onChange={(e) =>
+                    setSelected((old) => {
+                      const next = new Set(old);
+                      if (e.target.checked) next.add(row.id);
+                      else next.delete(row.id);
+                      return next;
+                    })
+                  }
+                />
+              </label>
+            </td>
+            <td className="notifications-subject">
+              <div>
+                <button
+                  className={`record-link${row.acknowledgedAt ? " notifications-done" : ""}`}
+                  disabled={!records}
+                  tabIndex={index === active ? 0 : -1}
+                  onFocus={() => setActive(index)}
+                  onClick={() => open(row)}
+                >
+                  <span>{row.title}</span>
+                </button>
+                {row.summary && <span title={row.summary}>{row.summary}</span>}
+              </div>
+              <time className="notifications-received-line" dateTime={row.createdAt}>
+                {formatDateTime(row.createdAt)}
+              </time>
+            </td>
+            <td className="muted notifications-source">
+              {labels.get(row.source) ?? row.source}
+            </td>
+            <td className="muted notifications-kind">{kindLabel(row.kind)}</td>
+            <td className="notifications-received">
+              <time dateTime={row.createdAt}>
+                {formatDateTime(row.createdAt)}
+              </time>
+            </td>
+            <td className="actions-col">
+              {row.acknowledgedAt ? (
+                <span className="badge">Done</span>
+              ) : (
+                <button
+                  className="icon-button"
+                  aria-label={`Mark ${row.title} done`}
+                  title="Mark done"
+                  disabled={pending}
+                  onClick={() => void acknowledge([row.id])}
+                >
+                  <Check size={16} aria-hidden />
+                </button>
+              )}
+            </td>
+          </tr>
         ))}
-      </ul>
-      {!rows.length && !loading && !error && (
-        <div className="empty-state">
-          <Bell size={20} aria-hidden />
-          <h3>
-            {status === "unread"
-              ? "You're all caught up."
-              : "No notifications yet."}
-          </h3>
-          <p>
-            Mentions, messages, proposals and alerts from every application
-            appear here.
-          </p>
-        </div>
-      )}
-      {loading && (
-        <p role="status" className="record-caption">
-          Loading inbox…
-        </p>
-      )}
-      <div className="message-home-footer">
-        <span>
-          {rows.length} loaded{cursor ? " · more available" : ""}
+      </tbody>
+    </table>
+  );
+  const emptyTitle = filtered
+    ? "No notifications match these filters"
+    : status === "unread"
+      ? "You're all caught up"
+      : "No notifications yet";
+  const emptyText = filtered
+    ? "Choose another app or kind to see more."
+    : "Mentions, messages, proposals and alerts from every app appear here.";
+  const isEmpty = !rows.length && !loading && !error;
+  const loadingStatus = loading && !rows.length && (
+    <p role="status" className="module-status">
+      Loading notifications…
+    </p>
+  );
+  const footer = (
+    <>
+      <span className="numeric">
+        {rows.length}
+        {cursor ? "+" : ""} {rows.length === 1 ? "notification" : "notifications"}
+      </span>
+      <span className="notifications-paging">
+        <span className="notifications-keys keys-hint">
+          <span>
+            <kbd>j</kbd> <kbd>k</kbd> move
+          </span>
+          <span>
+            <kbd>Enter</kbd> open
+          </span>
+          <span>
+            <kbd>e</kbd> mark done
+          </span>
         </span>
         {cursor && (
-          <button disabled={loading || pending} onClick={() => void loadMore()}>
-            Load more notifications
+          <button
+            className="quiet"
+            aria-disabled={loading || pending}
+            onClick={() => void loadMore()}
+          >
+            Load more
           </button>
         )}
+      </span>
+    </>
+  );
+
+  if (home)
+    return (
+      <section className="notifications-home" aria-label="Notifications">
+        <div className="view-toolbar">
+          <div className="view-toolbar-group">
+            <div className="segmented" role="group" aria-label="Show">
+              {VIEWS.slice(0, 2).map(([value, label]) => (
+                <button
+                  key={value}
+                  aria-pressed={view === value}
+                  onClick={() => show(value)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            {filterControls}
+          </div>
+          <div className="view-toolbar-group">
+            {headerActions}
+            <button className="quiet" onClick={() => quietDialog.current?.showModal()}>
+              Quiet settings
+            </button>
+          </div>
+        </div>
+        {messages}
+        {table && <div className="table-scroll">{table}</div>}
+        {loadingStatus}
+        {isEmpty && (
+          <p className="module-empty">
+            {emptyTitle}. {emptyText}
+          </p>
+        )}
+        {rows.length > 0 && <div className="table-footer">{footer}</div>}
+        <Dialog ref={quietDialog} aria-labelledby="notifications-quiet-title">
+          <header>
+            <h2 id="notifications-quiet-title">Quiet settings</h2>
+          </header>
+          <QuietSettings
+            actions={actions}
+            sources={[...labels.keys()]}
+            labels={labels}
+            onSaved={saved}
+          />
+        </Dialog>
+      </section>
+    );
+
+  const nav = (
+    <nav aria-label="Notifications views">
+      <div className="side-nav-group">
+        <p className="side-nav-label">Views</p>
+        {VIEWS.slice(0, 2).map(([value, label, , Icon]) => (
+          <button
+            key={value}
+            type="button"
+            className="side-nav-item"
+            aria-current={view === value ? "page" : undefined}
+            onClick={() => show(value)}
+          >
+            <Icon size={16} aria-hidden />
+            <span>{label}</span>
+            {value === "unread" && unreadCount && unreadCount.value > 0 && (
+              <span className="side-nav-count">
+                {unreadCount.value}
+                {unreadCount.more ? "+" : ""}
+              </span>
+            )}
+          </button>
+        ))}
       </div>
-      <p className="record-caption">
-        Opening a notification shows the record only if you can still read
-        it; otherwise its panel says it is unavailable and only this title
-        remains. Notifications never grant access.
-      </p>
-      <QuietSettings
-        actions={actions}
-        sources={[...labels.keys()]}
-        labels={labels}
-        onSaved={() => {
-          window.dispatchEvent(new Event(BADGE_REFRESH_EVENT));
-          setRefresh((value) => value + 1);
-        }}
-      />
+      <div className="side-nav-group">
+        <p className="side-nav-label">Settings</p>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={view === "settings" ? "page" : undefined}
+          onClick={() => show("settings")}
+        >
+          <BellSlash size={16} aria-hidden />
+          <span>Quiet settings</span>
+        </button>
+      </div>
+    </nav>
+  );
+  return (
+    <section
+      className="module-page notifications-page"
+      aria-label="Notifications"
+    >
+      {navigation?.render(nav)}
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1>{title}</h1>
+          {view !== "settings" && !loading && !error && (
+            <span className="count">
+              {rows.length}
+              {cursor ? "+" : ""}
+            </span>
+          )}
+        </div>
+        {view !== "settings" && (
+          <div className="toolbar-actions">{headerActions}</div>
+        )}
+      </header>
+      {view === "settings" ? (
+        <div className="view-body reading narrow">
+          <section className="module-section">
+            <QuietSettings
+              actions={actions}
+              sources={[...labels.keys()]}
+              labels={labels}
+              onSaved={saved}
+            />
+          </section>
+        </div>
+      ) : (
+        <>
+          <div className="view-toolbar">
+            <div className="view-toolbar-group">{filterControls}</div>
+          </div>
+          {messages}
+          <div className="view-body">
+            {table}
+            {loadingStatus}
+            {isEmpty && (
+              <div className="empty-state">
+                {filtered ? (
+                  <FunnelSimple size={20} aria-hidden />
+                ) : (
+                  <Bell size={20} aria-hidden />
+                )}
+                <h2>{emptyTitle}</h2>
+                <p>{emptyText}</p>
+                {filtered && (
+                  <button
+                    className="quiet"
+                    onClick={() => {
+                      setSource("");
+                      setKind("");
+                    }}
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          {rows.length > 0 && <div className="view-footer">{footer}</div>}
+        </>
+      )}
     </section>
   );
 }
@@ -481,6 +793,7 @@ function QuietSettings({
   const [muted, setMuted] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [failed, setFailed] = useState(false);
   const key = useRef<string | null>(null);
   async function load() {
     const value = NotificationPreferences.parse(
@@ -489,13 +802,18 @@ function QuietSettings({
     setPrefs(value);
     setMuted(new Set(value.mutedSources));
   }
+  const fail = (cause: unknown) => {
+    setFailed(true);
+    setMessage(errorText(cause));
+  };
   useEffect(() => {
-    void load().catch((cause) => setMessage(errorText(cause)));
+    void load().catch(fail);
   }, [actions]);
   async function save() {
     if (!prefs) return;
     setBusy(true);
     setMessage("");
+    setFailed(false);
     key.current ??= crypto.randomUUID();
     try {
       const value = NotificationPreferences.parse(
@@ -511,7 +829,7 @@ function QuietSettings({
       onSaved();
     } catch (cause) {
       key.current = null;
-      setMessage(errorText(cause));
+      fail(cause);
       await load().catch(() => undefined);
     } finally {
       setBusy(false);
@@ -519,16 +837,30 @@ function QuietSettings({
   }
   const all = [...new Set([...sources, ...(prefs?.mutedSources ?? [])])];
   return (
-    <details className="notification-quiet">
-      <summary>Quiet settings</summary>
-      <p className="record-caption">
-        Muted applications are hidden from this inbox and the unread badge.
-        Their notifications are still kept; unmute to see them again.
-      </p>
-      <fieldset disabled={busy || !prefs}>
-        <legend>Mute applications</legend>
+    <form
+      className="notifications-quiet"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2>Mute apps</h2>
+          <p>
+            Muted apps are hidden from your notifications and the unread
+            badge. Their notifications are still kept; unmute to see them
+            again.
+          </p>
+        </div>
+      </div>
+      <fieldset
+        className="record-fields notifications-quiet-list"
+        disabled={busy || !prefs}
+      >
+        <legend className="sr-only">Mute apps</legend>
         {all.map((s) => (
-          <label key={s}>
+          <label key={s} className="checkbox-label">
             <input
               type="checkbox"
               checked={muted.has(s)}
@@ -545,34 +877,38 @@ function QuietSettings({
           </label>
         ))}
       </fieldset>
-      <button disabled={busy || !prefs} onClick={() => void save()}>
-        Save quiet settings
-      </button>
       {message && (
-        <p role="status" className="record-caption">
+        <p
+          role={failed ? "alert" : "status"}
+          className={`notice ${failed ? "danger" : "success"}`}
+        >
           {message}
         </p>
       )}
-    </details>
+      <p className="notifications-quiet-note">
+        Notifications are in-app only: nothing makes a sound, sends email or
+        asks for desktop permission.
+      </p>
+      <div className="dialog-actions">
+        <button className="primary" disabled={busy || !prefs}>
+          Save quiet settings
+        </button>
+      </div>
+    </form>
   );
 }
 
 export const webModule: WebModule = {
   manifest: notificationsManifest,
   title: "Notifications",
-  description: "Your notifications from every application.",
-  viewLabel: "Inbox",
+  description: "Your notifications from every app.",
   icon: Bell,
   component: NotificationsPage,
-  home: { title: "Inbox", component: Inbox },
+  layout: "workspace",
+  home: { title: "Notifications", component: HomeInbox },
   badge: {
     label: "unread notifications",
     permission: "notification:read",
-    async count(actions) {
-      const value = NotificationUnreadCount.parse(
-        await actions.execute("workspace.notification.count", { limit: 99 }),
-      );
-      return { value: value.unread, more: value.more };
-    },
+    count: countUnread,
   },
 };

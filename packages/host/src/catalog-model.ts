@@ -125,12 +125,12 @@ export function formatSsoSupportBadge(
 ): SsoBadgeInfo {
   switch (ssoSupport) {
     case "oidc_free":
-      return { label: "OIDC Included", hue: "green" };
+      return { label: "OIDC included", hue: "green" };
     case "enterprise_paywalled":
-      return { label: "Upstream SSO Paywall", hue: "amber" };
+      return { label: "SSO on paid plan", hue: "amber" };
     case "api_key_only":
     default:
-      return { label: "API Key", hue: "gray" };
+      return { label: "API key", hue: "gray" };
   }
 }
 
@@ -339,58 +339,6 @@ export function buildCustomTrustReview(
   };
 }
 
-export function summarizeManifestDiff(
-  diff: ExternalAppManifestDiffView,
-): string[] {
-  const lines: string[] = [];
-  if (diff.versionChanged) {
-    lines.push(
-      `Version: v${diff.versionChanged.from} -> v${diff.versionChanged.to}`,
-    );
-  }
-  if (diff.baseUrlChanged) {
-    lines.push(
-      `Default base URL: ${diff.baseUrlChanged.from ?? "none"} -> ${diff.baseUrlChanged.to ?? "none"}`,
-    );
-  }
-  if (diff.addedTools.length > 0) {
-    lines.push(
-      `Added tools (${diff.addedTools.length}): ${diff.addedTools.map((t) => `${t.name} [${t.method} · ${t.riskTier}]`).join(", ")}`,
-    );
-  }
-  if (diff.removedTools.length > 0) {
-    lines.push(
-      `Removed tools (${diff.removedTools.length}): ${diff.removedTools.join(", ")}`,
-    );
-  }
-  if (diff.changedTools.length > 0) {
-    lines.push(
-      `Tool risk changes (${diff.changedTools.length}): ${diff.changedTools.map((t) => `${t.name} (${t.fromRisk} -> ${t.toRisk})`).join(", ")}`,
-    );
-  }
-  if (diff.addedWebhooks.length > 0) {
-    lines.push(
-      `Added webhook events (${diff.addedWebhooks.length}): ${diff.addedWebhooks.join(", ")}`,
-    );
-  }
-  if (diff.removedWebhooks.length > 0) {
-    lines.push(
-      `Removed webhook events (${diff.removedWebhooks.length}): ${diff.removedWebhooks.join(", ")}`,
-    );
-  }
-  if (diff.addedActions.length > 0) {
-    lines.push(
-      `Added workspace actions (${diff.addedActions.length}): ${diff.addedActions.join(", ")}`,
-    );
-  }
-  if (diff.removedActions.length > 0) {
-    lines.push(
-      `Removed workspace actions (${diff.removedActions.length}): ${diff.removedActions.join(", ")}`,
-    );
-  }
-  return lines;
-}
-
 export function buildReadOnlyCatalogApps(
   enabledApps: readonly string[],
 ): WorkspaceAppView[] {
@@ -591,7 +539,7 @@ export function buildExternalInstallPayload(
   const normalizedBaseUrl =
     isIntegrationPackV2(manifest) && options?.baseUrl !== undefined
       ? options.baseUrl?.trim()
-        ? validateHttpUrlField(options.baseUrl.trim(), "Instance Base URL")
+        ? validateHttpUrlField(options.baseUrl.trim(), "Instance base URL")
         : null
       : undefined;
   const enabledWebhookEvents =
@@ -635,7 +583,7 @@ export function buildExternalConfigurePayload(
   const normalizedBaseUrl =
     isIntegrationPackV2(app.manifest) && options?.baseUrl !== undefined
       ? options.baseUrl?.trim()
-        ? validateHttpUrlField(options.baseUrl.trim(), "Instance Base URL")
+        ? validateHttpUrlField(options.baseUrl.trim(), "Instance base URL")
         : null
       : undefined;
   const enabledWebhookEvents =

@@ -104,21 +104,32 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
   // Reload to verify rail badge counts pending approvals immediately.
   await page.goto("/approvals");
   await expect(
-    page.getByRole("heading", { name: "Approvals", level: 1 }),
+    page.getByRole("heading", { name: "Pending approvals", level: 1 }),
   ).toBeVisible();
   const nav = page.getByRole("navigation", { name: "Main navigation" });
   await expect(
     nav.getByRole("link", { name: /^Approvals, 3 pending approvals$/ }),
   ).toBeVisible();
 
-  const inbox = page.getByRole("region", { name: "Approvals inbox", exact: true });
-  const rows = inbox.getByRole("list", { name: "Approval requests" }).locator("li");
+  const inbox = page.getByRole("region", { name: "Approvals", exact: true });
+  const views = page.getByRole("navigation", { name: "Approvals views" });
+  const rows = inbox
+    .getByRole("table", { name: "Approval requests" })
+    .locator("tbody tr");
+  await expect(rows).toHaveCount(3);
+  await expect(views.getByRole("button", { name: /^Pending\s*3$/ })).toBeVisible();
+
+  // The agent filter takes any typed ID, not only the ones already listed.
+  await inbox.getByLabel("Agent ID").fill("agent:no-such-agent");
+  await expect(
+    inbox.getByRole("heading", { name: "No approvals match these filters" }),
+  ).toBeVisible();
+  await inbox.getByLabel("Agent ID").fill("");
   await expect(rows).toHaveCount(3);
 
-  // Inspect input payload via <details> and Details modal.
+  // Each row previews its input; the review panel shows all of it.
   const firstRow = rows.filter({ hasText: `First agent ticket ${suffix}` });
-  await firstRow.getByText("Inspect input").click();
-  await expect(firstRow).toContainText(`First agent ticket ${suffix}`);
+  await expect(firstRow).toContainText("support.ticket.create");
 
   let markGetStarted!: () => void;
   const getStarted = new Promise<void>((resolve) => {
@@ -142,11 +153,14 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
   };
   await page.route("**/api/actions", routeHandler);
 
-  await firstRow.getByRole("button", { name: "Details", exact: true }).click();
+  await firstRow
+    .getByRole("button", { name: "support.ticket.create", exact: true })
+    .click();
   await getStarted;
   const detailsDialog = page.getByRole("dialog", { name: "Approval details" });
   await expect(detailsDialog).toBeVisible();
   await expect(detailsDialog).toContainText(agentId);
+  await expect(detailsDialog).toContainText(`First agent ticket ${suffix}`);
   await detailsDialog.getByRole("button", { name: "Close panel" }).click();
   await expect(detailsDialog).not.toBeVisible();
 
@@ -160,7 +174,7 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
   await expect(detailsDialog).not.toBeVisible();
   await page.unroute("**/api/actions", routeHandler);
 
-  // Approve 1st item -> tabs/filters/row actions disable while in flight, then immediate state + badge update without reload.
+  // Approve 1st item from its review panel -> views/filters/rows disable while in flight, then immediate state + badge update without reload.
   let markApproveStarted!: () => void;
   const approveStarted = new Promise<void>((resolve) => {
     markApproveStarted = resolve;
@@ -184,41 +198,48 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
   await page.route("**/api/actions", approveRouteHandler);
 
   const secondRow = rows.filter({ hasText: `Second agent ticket ${suffix}` });
-  await firstRow.getByRole("button", { name: "Approve", exact: true }).click();
+  await firstRow
+    .getByRole("button", { name: "support.ticket.create", exact: true })
+    .click();
+  await detailsDialog.getByRole("button", { name: "Approve", exact: true }).click();
   await approveStarted;
-  await expect(inbox.getByRole("tab", { name: "Approved" })).toBeDisabled();
+  await expect(views.getByRole("button", { name: "Approved" })).toBeDisabled();
   await expect(inbox.getByLabel("Risk tier")).toBeDisabled();
   await expect(inbox.getByLabel("Agent ID")).toBeDisabled();
   await expect(
-    secondRow.getByRole("button", { name: "Approve", exact: true }),
+    detailsDialog.getByRole("button", { name: "Reject", exact: true }),
   ).toBeDisabled();
   await expect(
-    secondRow.getByRole("button", { name: "Reject", exact: true }),
+    detailsDialog.getByRole("button", {
+      name: "Edit input before approving",
+      exact: true,
+    }),
   ).toBeDisabled();
   await expect(
-    secondRow.getByRole("button", { name: "Details", exact: true }),
+    secondRow.getByRole("button", { name: "support.ticket.create", exact: true }),
   ).toBeDisabled();
 
   releaseApprove();
+  await expect(detailsDialog).not.toBeVisible();
   await expect(rows).toHaveCount(2);
   await page.unroute("**/api/actions", approveRouteHandler);
-  await expect(inbox.getByRole("tab", { name: "Approved" })).toBeEnabled();
+  await expect(views.getByRole("button", { name: "Approved" })).toBeEnabled();
   await expect(
     nav.getByRole("link", { name: /^Approvals, 2 pending approvals$/ }),
   ).toBeVisible();
 
   // Reject 2nd item with optional note.
-  await secondRow.getByRole("button", { name: "Reject", exact: true }).click();
-  const rejectDialog = page.getByRole("dialog", {
-    name: "Reject support.ticket.create",
-  });
-  await rejectDialog
-    .getByLabel("Rejection note (optional)")
+  await secondRow
+    .getByRole("button", { name: "support.ticket.create", exact: true })
+    .click();
+  await detailsDialog.getByRole("button", { name: "Reject", exact: true }).click();
+  await detailsDialog
+    .getByLabel("Rejection note", { exact: true })
     .fill("Duplicate request");
-  await rejectDialog
+  await detailsDialog
     .getByRole("button", { name: "Confirm reject", exact: true })
     .click();
-  await expect(rejectDialog).not.toBeVisible();
+  await expect(detailsDialog).not.toBeVisible();
   await expect(rows).toHaveCount(1);
   await expect(
     nav.getByRole("link", { name: /^Approvals, 1 pending approvals$/ }),
@@ -234,8 +255,11 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
     nav.getByRole("link", { name: "Approvals", exact: true }),
   ).toBeVisible();
 
-  // Switch to Approved and Rejected tabs.
-  await inbox.getByRole("tab", { name: "Approved" }).click();
+  // Switch to the Approved and Rejected views.
+  await views.getByRole("button", { name: "Approved" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Approved", level: 1 }),
+  ).toBeVisible();
   await expect(
     rows.filter({ hasText: `First agent ticket ${suffix}` }),
   ).toBeVisible();
@@ -243,24 +267,39 @@ test("agent MCP calls intercept into Approvals Inbox, owners review/approve/reje
     rows.filter({ hasText: `Third agent ticket ${suffix}` }),
   ).toBeVisible();
 
-  await inbox.getByRole("tab", { name: "Rejected" }).click();
-  await expect(
-    rows.filter({ hasText: `Second agent ticket ${suffix}` }),
-  ).toContainText("Duplicate request");
+  await views.getByRole("button", { name: "Rejected" }).click();
+  const rejectedRow = rows.filter({ hasText: `Second agent ticket ${suffix}` });
+  await expect(rejectedRow).toContainText("Rejected");
+  await rejectedRow
+    .getByRole("button", { name: "support.ticket.create", exact: true })
+    .click();
+  await expect(detailsDialog).toContainText("Duplicate request");
+  await detailsDialog.getByRole("button", { name: "Close panel" }).click();
 
   // Verify /audit reflects both owner approval actions and agent executed actions.
   await page.goto("/audit");
   const trail = page.getByRole("region", { name: "Audit trail", exact: true });
-  const auditRows = trail.getByRole("list", { name: "Actions" }).locator("li");
+  const auditRows = trail
+    .getByRole("table", { name: "Actions" })
+    .locator("tbody tr");
+  // The trail opens on what people did; agents are one choice away.
   await expect(
     auditRows.filter({ hasText: "workspace.approval.approve" }).first(),
   ).toContainText("Browser owner");
+  await trail.getByLabel("Actor").selectOption("agent");
   await expect(
     auditRows.filter({ hasText: "support.ticket.create" }).first(),
   ).toContainText(`Agent ${agentId.slice(0, 8)}`);
 
-  await trail.getByRole("tab", { name: "Events" }).click();
-  const eventRows = trail.getByRole("list", { name: "Events" }).locator("li");
+  await page
+    .getByRole("navigation", { name: "Audit views" })
+    .getByRole("button", { name: "Events" })
+    .click();
+  await trail.getByLabel("Actor").selectOption("");
+  await trail.getByLabel("Event type starts with").fill("workspace.approval.");
+  const eventRows = trail
+    .getByRole("table", { name: "Events" })
+    .locator("tbody tr");
   await expect(
     eventRows.filter({ hasText: "workspace.approval.requested" }).first(),
   ).toBeVisible();
@@ -346,8 +385,10 @@ test("batch approve rotates idempotency key when selection changes after error a
   }
 
   await page.goto("/approvals");
-  const inbox = page.getByRole("region", { name: "Approvals inbox", exact: true });
-  const rows = inbox.getByRole("list", { name: "Approval requests" }).locator("li");
+  const inbox = page.getByRole("region", { name: "Approvals", exact: true });
+  const rows = inbox
+    .getByRole("table", { name: "Approval requests" })
+    .locator("tbody tr");
   await expect(rows).toHaveCount(2);
 
   const capturedKeys: string[] = [];
@@ -390,12 +431,13 @@ test("batch approve rotates idempotency key when selection changes after error a
   expect(capturedKeys[1]).not.toBe(capturedKeys[0]);
   await page.unroute("**/api/actions", batchRouteHandler);
 
-  // Reject error must render inside rejectDialog rather than in the inert background, then clear on retry.
-  await rows.first().getByRole("button", { name: "Reject", exact: true }).click();
-  const rejectDialog = page.getByRole("dialog", {
-    name: "Reject support.ticket.create",
-  });
-  await expect(rejectDialog).toBeVisible();
+  // Reject error must render inside the review panel rather than in the inert background, then clear on retry.
+  await rows
+    .first()
+    .getByRole("button", { name: "support.ticket.create", exact: true })
+    .click();
+  const rejectDialog = page.getByRole("dialog", { name: "Approval details" });
+  await rejectDialog.getByRole("button", { name: "Reject", exact: true }).click();
   let rejectFailedOnce = false;
   const rejectRouteHandler = async (route: Route) => {
     if (

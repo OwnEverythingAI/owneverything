@@ -7,7 +7,7 @@ import { authFixture as fixture } from "./auth-fixture.ts";
 import { resetAuthTestState } from "./test-helpers.ts";
 
 const STARTER_NAV_LABELS = [
-  "Overview",
+  "Home",
   "Projects",
   "Documents",
   "Memory",
@@ -79,7 +79,7 @@ test("starter workspace defaults gate disabled catalog routes, nav items, home t
     views.getByRole("button", { name: "Project work", exact: true }),
   ).toBeVisible();
   await expect(
-    views.getByRole("button", { name: "Inbox", exact: true }),
+    views.getByRole("button", { name: "Notifications", exact: true }),
   ).toBeVisible();
   await expect(
     views.getByRole("button", { name: "CRM next steps", exact: true }),
@@ -121,7 +121,7 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
   const navigation = page.getByRole("navigation", { name: "Main navigation" });
   await navigation.getByRole("link", { name: "App Catalog", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "App Catalog", exact: true }),
+    page.getByRole("heading", { name: "All apps", exact: true }),
   ).toBeVisible();
 
   await page.evaluate(() => {
@@ -133,12 +133,15 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
     const card = page.locator(`[data-app-id="${entry.id}"]`);
     await expect(card).toBeVisible();
     await expect(card).toContainText(entry.description);
-    await expect(card).toContainText(entry.starter ? "Starter" : "Catalog");
+    if (entry.starter) await expect(card).toContainText("Starter");
     await expect(card).toContainText(entry.defaultEnabled ? "Enabled" : "Disabled");
   }
 
   // Search by name, description, and ID.
-  const searchBox = page.getByRole("searchbox", { name: "Search applications" });
+  // The field is named for the view: apps, or integrations in the library.
+  const searchBox = page.getByRole("searchbox", {
+    name: /^Search (apps|integrations)$/,
+  });
   await searchBox.fill("canned replies");
   await expect(page.locator('[data-app-id="support"]')).toBeVisible();
   await expect(page.locator('[data-app-id="crm"]')).toHaveCount(0);
@@ -150,19 +153,41 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
   await searchBox.fill("");
   await expect(page.locator("[data-app-id]")).toHaveCount(APP_CATALOG.length);
 
-  // Category filter buttons.
-  const filterGroup = page.getByRole("group", {
-    name: "Filter applications by category",
-  });
-  await filterGroup.getByRole("button", { name: "Revenue", exact: true }).click();
+  // Category views in the sidebar.
+  const views = page.getByRole("navigation", { name: "Catalog views" });
+  await views.getByRole("button", { name: "Revenue", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Revenue", exact: true }),
+  ).toBeVisible();
   await expect(page.locator('[data-app-id="crm"]')).toBeVisible();
   await expect(page.locator('[data-app-id="projects"]')).toHaveCount(0);
 
-  await filterGroup.getByRole("button", { name: "Starter", exact: true }).click();
+  await views.getByRole("button", { name: "Starter", exact: true }).click();
   await expect(page.locator("[data-app-id]")).toHaveCount(4);
   await expect(page.locator('[data-app-id="projects"]')).toBeVisible();
 
-  await filterGroup.getByRole("button", { name: "All", exact: true }).click();
+  // The view is part of the link, so a reload returns to it.
+  await page.reload();
+  await expect(page.locator("[data-app-id]")).toHaveCount(4);
+  await page.evaluate(() => {
+    document.documentElement.dataset.catalogZeroRefresh = "alive";
+  });
+
+  await views.getByRole("button", { name: "All apps", exact: true }).click();
+  await expect(page.locator("[data-app-id]")).toHaveCount(APP_CATALOG.length);
+
+  // A search that matches no app points to the view that has a match.
+  await searchBox.fill("posthog");
+  await expect(page.locator("[data-app-id]")).toHaveCount(0);
+  await expect(
+    views.getByRole("button", { name: "Library 1", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("button", { name: "Open the library", exact: true })
+    .click();
+  await expect(page.locator('[data-catalog-pack-id="posthog"]')).toBeVisible();
+  await searchBox.fill("");
+  await views.getByRole("button", { name: "All apps", exact: true }).click();
   await expect(page.locator("[data-app-id]")).toHaveCount(APP_CATALOG.length);
 
   // 1-click Enable CRM -> immediate zero-refresh update of sidebar, Home tabs, and /crm route.
@@ -177,7 +202,7 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
     "alive",
   );
 
-  await navigation.getByRole("link", { name: "Overview", exact: true }).click();
+  await navigation.getByRole("link", { name: "Home", exact: true }).click();
   await expect(
     page
       .locator('[aria-label="Workspace views"]')
@@ -208,13 +233,21 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
     navigation.getByRole("link", { name: "CRM", exact: true }),
   ).toBeVisible();
 
-  // Navigate back to Catalog and 1-click Disable CRM -> immediate zero-refresh removal.
+  // Navigate back to Catalog and disable CRM from its Configure panel -> immediate zero-refresh removal.
   await navigation.getByRole("link", { name: "App Catalog", exact: true }).click();
   await page.evaluate(() => {
     document.documentElement.dataset.catalogZeroRefresh = "alive";
   });
-  await crmCard.getByRole("button", { name: "Disable", exact: true }).click();
+  await expect(
+    crmCard.getByRole("button", { name: "Disable", exact: true }),
+  ).toHaveCount(0);
+  await crmCard.getByRole("button", { name: "Configure", exact: true }).click();
+  const crmPanel = page.getByRole("dialog", { name: "Configure CRM" });
+  await crmPanel
+    .getByRole("button", { name: "Disable app", exact: true })
+    .click();
   await page.getByRole("button", { name: "Disable CRM", exact: true }).click();
+  await expect(crmPanel).not.toBeVisible();
   await expect(crmCard).toContainText("Disabled");
   await expect(
     navigation.getByRole("link", { name: "CRM", exact: true }),
@@ -261,10 +294,10 @@ test("setup drawer seals secrets without echoing plaintext, enforces owner acces
 
   await drawer.getByLabel("Default SLA (hours)", { exact: true }).fill("12");
   await drawer
-    .getByLabel("Escalation Webhook URL", { exact: true })
+    .getByLabel("Escalation webhook URL", { exact: true })
     .fill("https://hooks.example.test/support");
   await drawer
-    .getByLabel("Webhook Signing Secret", { exact: true })
+    .getByLabel("Webhook signing secret", { exact: true })
     .fill(secretValue);
   await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
 
@@ -280,12 +313,12 @@ test("setup drawer seals secrets without echoing plaintext, enforces owner acces
     drawer.getByLabel("Default SLA (hours)", { exact: true }),
   ).toHaveValue("12");
   await expect(
-    drawer.getByLabel("Escalation Webhook URL", { exact: true }),
+    drawer.getByLabel("Escalation webhook URL", { exact: true }),
   ).toHaveValue("https://hooks.example.test/support");
   await expect(
-    drawer.getByLabel("Webhook Signing Secret", { exact: true }),
+    drawer.getByLabel("Webhook signing secret", { exact: true }),
   ).toHaveValue("");
-  await expect(drawer).toContainText("Saved (encrypted — hidden)");
+  await expect(drawer.getByText("Saved", { exact: true })).toBeVisible();
 
   const leaked = await page.evaluate((needle) => {
     const html = document.documentElement.outerHTML;
@@ -320,19 +353,19 @@ test("setup drawer seals secrets without echoing plaintext, enforces owner acces
     await expect(drawer).not.toBeVisible();
 
     await supportCard.getByRole("button", { name: "Configure", exact: true }).click();
-    await expect(drawer).toContainText("Saved (encrypted — hidden)");
+    await expect(drawer.getByText("Saved", { exact: true })).toBeVisible();
     await expect(
       drawer.getByLabel("Default SLA (hours)", { exact: true }),
     ).toHaveValue("24");
 
     // Clear stored secret explicitly via clearKeys checkbox.
     const clearBox = drawer.getByRole("checkbox", {
-      name: "Clear stored secret for Webhook Signing Secret",
+      name: "Clear stored secret for Webhook signing secret",
       exact: true,
     });
     await clearBox.check();
     await expect(
-      drawer.getByLabel("Webhook Signing Secret", { exact: true }),
+      drawer.getByLabel("Webhook signing secret", { exact: true }),
     ).toBeDisabled();
     await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
     await expect(drawer).not.toBeVisible();
@@ -380,7 +413,7 @@ test("setup drawer seals secrets without echoing plaintext, enforces owner acces
     await editorPage.goto("/catalog");
     await expect(
       editorPage.getByText(
-        "Only workspace owners can enable, disable, or configure applications.",
+        "Only workspace owners can enable, disable or configure apps.",
       ),
     ).toBeVisible();
     await expect(
@@ -423,7 +456,7 @@ test("catalog preserves hydrated config on transient refresh failure and disable
   await expect(drawer).toBeVisible();
   await drawer.getByLabel("Default SLA (hours)", { exact: true }).fill("12");
   await drawer
-    .getByLabel("Webhook Signing Secret", { exact: true })
+    .getByLabel("Webhook signing secret", { exact: true })
     .fill(`whsec-transient-${randomUUID()}`);
   await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
   await expect(drawer).not.toBeVisible();
@@ -451,7 +484,7 @@ test("catalog preserves hydrated config on transient refresh failure and disable
   await expect(
     drawer.getByLabel("Default SLA (hours)", { exact: true }),
   ).toHaveValue("12");
-  await expect(drawer).toContainText("Saved (encrypted — hidden)");
+  await expect(drawer.getByText("Saved", { exact: true })).toBeVisible();
   await drawer.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(drawer).not.toBeVisible();
 

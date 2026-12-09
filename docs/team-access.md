@@ -3,7 +3,10 @@
 Configure [authentication](authentication.md) and create the first owner in the
 browser using the setup code from the app logs (`local` or `both` mode). The
 operator CLI remains available for OIDC provisioning and recovery. Signed-in owners can then open
-`/team` to invite teammates, change roles, and revoke workspace access.
+`/team` to invite teammates, change roles, and revoke workspace access. **Members**
+lists everyone with a role you can change and a button to revoke access;
+**Invitations** lists the links you created with their status. Role changes and
+revocations ask you to confirm first.
 
 - **Owner:** administers memberships and invitations, and edits business records.
 - **Editor:** edits business records but cannot administer workspace access.
@@ -18,9 +21,10 @@ do not give workspace owners implicit access to every document.
 
 ## Invitations
 
-Create an invitation with an email and role. Copy the generated link and deliver
-it to that person through your normal channel; the application does not send email.
-The link expires in seven days and can be revoked from Team. It is shown only when
+Choose **Invite teammate**, enter an email and role, and choose **Create
+invitation**. Copy the generated link and deliver
+it to that person through your normal channel; no email is sent.
+The link expires in seven days and can be revoked from the **Invitations** view. It is shown only when
 created; if lost, revoke it and create another invitation. Treat it as a credential.
 
 New local users enter their invited email, name and a password. Existing users sign

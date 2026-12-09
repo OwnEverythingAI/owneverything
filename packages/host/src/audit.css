@@ -1,55 +1,211 @@
 /*
- * Rules moved unchanged from the host legacy stylesheet. They stay in the
- * `legacy` cascade layer (below the design system) until this screen adopts
- * the system classes; move a rule out of this block when it does, and delete
- * the block when it is empty. See docs/design-system.md.
+ * Audit. The frame, list table, badges, notices, forms and empty states come
+ * from the host design system; this file adds only what is specific to the
+ * trail's filters and columns and to the audit trail section on record panels.
  */
-@layer base, legacy, system;
-@layer legacy {
-  .audit-filters input { font-size: 12px; min-width: 0; }
-  .audit-actor-filter { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 12px; }
-  .audit-actor-filter button { font-size: 12px; }
-  .audit-row { display: block; padding: 9px 12px; border-top: 1px solid var(--border); min-width: 0; }
-  .audit-row:first-child { border-top: 0; }
-  .audit-copy { display: grid; gap: 3px; min-width: 0; }
-  .audit-copy code { font-size: 12px; overflow-wrap: anywhere; }
-  .audit-copy > span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-  .audit-copy > span strong { color: var(--text); font-weight: 550; }
-  .audit-row.failed .audit-copy > span strong { color: var(--accent); }
-  .audit-copy .record-link { padding: 0; font-size: inherit; }
-  .audit-copy small { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: 11px; }
-  .audit-trail .view-tabs { margin-bottom: 10px; }
-  .audit-activity { display: grid; gap: 8px; }
-  .audit-activity > button, .audit-trail > button { justify-self: start; font-size: 12px; margin-top: 8px; }
-  .audit-retention fieldset label { display: grid; gap: 4px; }
-  .audit-copy {
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: baseline;
-    gap: 2px 16px;
+
+/* The footer sentence wraps on a narrow screen. */
+@media (max-width: 700px) {
+  .audit-page .view-footer {
+    padding-block: 6px;
   }
-  .audit-copy code {
-    color: var(--text);
+}
+
+/* ───────────────────────── Filters ───────────────────────── */
+
+/* Five filters do not fit one row beside the sidebar on a small laptop. */
+.audit-page .view-toolbar,
+.audit-page .view-toolbar-group {
+  flex-wrap: wrap;
+}
+.audit-page .view-toolbar {
+  padding-block: 4px;
+  row-gap: 4px;
+}
+/* A date field that reads like the quiet selects beside it. */
+.audit-date input {
+  height: 100%;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 500;
+}
+/* On a phone it takes the shared field size, so the browser does not zoom into it. */
+@media (min-width: 701px) {
+  .audit-date input {
+    font-size: var(--text-sm);
   }
-  .audit-copy > span {
+}
+/* An empty date shows the browser's format hint; it reads as unset, not as a value. */
+.audit-date input.audit-date-unset {
+  color: var(--faint);
+  font-weight: 400;
+}
+/* One actor chosen from a row: a set filter with a way to clear it. */
+.audit-actor-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 320px;
+  height: var(--control-h);
+  padding-left: 8px;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  background: var(--selected);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.audit-actor-filter .icon-button {
+  color: inherit;
+}
+
+/* ───────────────────────── Trail and activity ───────────────────────── */
+
+/*
+ * The name column takes the width the others leave and truncates first. As
+ * the list narrows, the retry key and the records drop out, and then the
+ * actor and the time fold under the name, so who did what, when and with what
+ * outcome stay on screen without scrolling.
+ */
+.audit-page .view-body,
+.audit-activity {
+  container: audit-list / inline-size;
+}
+.audit-table td.audit-name {
+  width: 100%;
+  min-width: 220px;
+  max-width: 0;
+}
+.audit-name small {
+  margin-left: 8px;
+  color: var(--faint);
+}
+.audit-table td.audit-actor {
+  max-width: 260px;
+}
+/* A person's avatar, or an icon for an agent or a service, then the name. */
+.audit-actor-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.audit-actor-line > svg {
+  flex: none;
+  width: 18px;
+  color: var(--faint);
+}
+.audit-actor-line > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.audit-folded {
+  display: none;
+  gap: 4px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.audit-folded > time {
+  flex: none;
+}
+.audit-folded > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: inherit;
+  text-overflow: ellipsis;
+}
+/* Whichever column is last on screen keeps the list's outer gutter. */
+@container audit-list (max-width: 1000px) {
+  .audit-table .audit-wide {
+    display: none;
+  }
+  .audit-page .audit-table .audit-records {
+    padding-right: var(--gutter);
+  }
+}
+/* The records column is `col-optional`, so it leaves at the same width. */
+@container audit-list (max-width: 860px) {
+  .audit-page .audit-table .audit-outcome {
+    padding-right: var(--gutter);
+  }
+  .audit-table td.audit-name {
+    min-width: 160px;
+  }
+  .audit-table td.audit-actor {
+    max-width: 160px;
+  }
+}
+@container audit-list (max-width: 640px) {
+  .audit-table :is(.audit-actor, .audit-time) {
+    display: none;
+  }
+  .audit-table td.audit-name {
+    min-width: 0;
+    padding-block: 6px;
+  }
+  .audit-folded {
     display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: flex-end;
-    gap: 0 5px;
-    white-space: nowrap;
   }
-  .audit-copy > small {
-    grid-column: 1 / -1;
+  .audit-activity .audit-table .audit-outcome {
+    padding-right: 0;
   }
-  .audit-row.failed .audit-copy > span strong {
-    color: var(--danger);
-  }
-  @media (max-width: 700px) {
-    .audit-copy {
-      grid-template-columns: minmax(0, 1fr);
-    }
-    .audit-copy > span {
-      justify-content: flex-start;
-    }
-  }
+}
+.audit-id {
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+/* Names and record references in a row are links, not the row's target. */
+.audit-link {
+  display: inline;
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text);
+  font-weight: 400;
+  line-height: inherit;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+.audit-link:hover {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.audit-records .audit-link {
+  color: var(--accent);
+}
+.audit-records .audit-link + .audit-link {
+  margin-left: 12px;
+}
+
+/* The section sits inside a record panel, which supplies the gutter. */
+.audit-activity > .record-caption {
+  margin-bottom: 4px;
+}
+.audit-activity > .module-empty {
+  padding-inline: 0;
+  border-bottom: 0;
+  text-align: left;
+}
+.audit-activity > button {
+  margin-top: 8px;
+}
+
+/* ───────────────────────── Retention ───────────────────────── */
+
+.audit-retention > .notice {
+  margin: 16px 0 0;
+}
+.audit-retention > .record-caption {
+  margin-top: 16px;
 }

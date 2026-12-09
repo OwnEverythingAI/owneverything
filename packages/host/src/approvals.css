@@ -1,31 +1,118 @@
 /*
- * Rules moved unchanged from the host legacy stylesheet. They stay in the
- * `legacy` cascade layer (below the design system) until this screen adopts
- * the system classes; move a rule out of this block when it does, and delete
- * the block when it is empty. See docs/design-system.md.
+ * Approvals. The frame, list table, badges, notices, forms and empty states
+ * come from the host design system; this file adds only what is specific to
+ * the request list and the review panel.
  */
-@layer base, legacy, system;
-@layer legacy {
-  .approval-inbox { display: grid; gap: 16px; }
-  .approval-inbox .view-tabs { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
-  .approval-filters input { font-size: 12px; min-width: 180px; }
-  .approval-select-all { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
-  .approval-row { align-items: flex-start; }
-  .approval-copy { gap: 5px; }
-  .approval-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
-  .approval-header code { font-size: 12px; font-weight: 600; }
-  .approval-status { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--sidebar); color: var(--muted); }
-  .approval-meta { font-size: 12px; color: var(--muted); }
-  .approval-meta strong { color: var(--text); font-weight: 550; }
-  .approval-reason { font-size: 12px; color: var(--text); }
-  .approval-payload { margin-top: 4px; font-size: 12px; }
-  .approval-payload summary { color: var(--muted); font-size: 12px; }
-  .approval-payload pre { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--sidebar); font-size: 12px; overflow-x: auto; max-height: 220px; }
-  .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
-  .approval-actions button { font-size: 12px; }
-  .approval-actions button.primary, .approval-dialog-actions button.primary { background: var(--primary); color: var(--primary-text); border-color: var(--primary); }
-  .approval-dialog { display: grid; gap: 12px; min-width: 0; }
-  .approval-dialog label { display: grid; gap: 6px; font-size: 12px; }
-  .approval-dialog textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
-  .approval-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/*
+ * The action name keeps its width and the input preview takes what is left.
+ * As the list narrows, columns the review panel also shows drop out, so the
+ * action, its risk tier and its status stay on screen without scrolling.
+ */
+.approvals-page .view-body {
+  container: approvals-list / inline-size;
+}
+.approvals-mono,
+td.approvals-input {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.approvals-table td.approvals-action {
+  max-width: 260px;
+}
+.approvals-table td.approvals-input {
+  width: 100%;
+  max-width: 0;
+  color: var(--muted);
+}
+.approvals-table td.approvals-agent {
+  max-width: 160px;
+}
+.approvals-edited {
+  margin-left: 4px;
+}
+/* Resolved views carry a status column, so they shed each column a step earlier. */
+@container approvals-list (max-width: 1010px) {
+  .approvals-resolved .approvals-input {
+    display: none;
+  }
+  .approvals-resolved td.approvals-action {
+    width: 100%;
+    max-width: 0;
+  }
+}
+@container approvals-list (max-width: 860px) {
+  .approvals-table .approvals-input,
+  .approvals-resolved .approvals-agent {
+    display: none;
+  }
+  .approvals-table td.approvals-action {
+    width: 100%;
+    max-width: 0;
+  }
+}
+@container approvals-list (max-width: 680px) {
+  .approvals-table .approvals-agent,
+  .approvals-resolved .approvals-requested {
+    display: none;
+  }
+}
+@container approvals-list (max-width: 480px) {
+  .approvals-table .approvals-requested,
+  .approvals-resolved .approvals-tier {
+    display: none;
+  }
+  /* The risk tier is the last column left, so it keeps the list's outer gutter. */
+  .approvals-table .approvals-tier {
+    padding-right: var(--gutter);
+  }
+}
+
+/* ───────────────────────── Review panel ───────────────────────── */
+
+/* The title can be a long action name; the state badges stay beside it. */
+.approvals-review-heading {
+  align-items: flex-start;
+}
+.approvals-review-heading h2 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.approvals-review-heading p {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  margin-top: 2px;
+}
+.approvals-avatar {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.approvals-payload {
+  margin-top: 20px;
+}
+.approvals-payload h3 {
+  margin-bottom: 8px;
+}
+.approvals-payload pre {
+  max-height: 320px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.approvals-payload + .notice {
+  margin: 16px 0 0;
+}
+.approvals-resolve {
+  margin-top: 20px;
+}
+textarea.approvals-json {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
 }

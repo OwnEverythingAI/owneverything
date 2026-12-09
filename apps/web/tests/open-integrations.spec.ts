@@ -28,7 +28,7 @@ const EXPECTED_CURATED_PACK_NAMES = [
   "n8n",
 ] as const;
 
-test("App Catalog renders the Curated Integrations Library with all 6 starter packs and SSO badges", async ({
+test("App Catalog renders the integration library with all 6 starter packs and SSO badges", async ({
   page,
 }) => {
   const pageErrors: string[] = [];
@@ -42,7 +42,14 @@ test("App Catalog renders the Curated Integrations Library with all 6 starter pa
   await page.goto("/catalog");
 
   await expect(
-    page.getByRole("heading", { name: "App Catalog", exact: true }),
+    page.getByRole("heading", { name: "All apps", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Catalog views" })
+    .getByRole("button", { name: "Library", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Integration library", exact: true }),
   ).toBeVisible();
 
   expect(BUNDLED_INTEGRATION_CATALOG.entries.map((e) => e.name)).toEqual(
@@ -76,10 +83,7 @@ test("Custom URL / JSON import flow displays the Unverified Trust Review UI", as
   await page.goto("/catalog");
 
   await page
-    .getByRole("button", {
-      name: /Install External App|Import Custom|Custom URL|Install custom/i,
-    })
-    .first()
+    .getByRole("button", { name: "Install external app", exact: true })
     .click();
 
   const dialog = page.getByRole("dialog");

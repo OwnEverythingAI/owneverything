@@ -23,6 +23,16 @@ async function login(page: Page, email: string) {
   ).toBeVisible();
 }
 
+async function openInstalledIntegrations(page: Page) {
+  await page
+    .getByRole("navigation", { name: "Catalog views" })
+    .getByRole("button", { name: "Installed", exact: true })
+    .click();
+  await expect(
+    page.getByRole("heading", { name: "Installed integrations", exact: true }),
+  ).toBeVisible();
+}
+
 async function runUnifiedWorkerOnce() {
   await execFileAsync(process.execPath, ["--import", "tsx", "scripts/worker.ts", "once"], {
     cwd: new URL("..", import.meta.url),
@@ -74,12 +84,12 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
     await login(page, fixture.ownerEmail);
     await page.goto("/catalog");
 
-    // 1. Open Install External App modal & verify SSRF block on metadata URL.
+    // 1. Open the install panel & verify SSRF block on metadata URL.
     await page
-      .getByRole("button", { name: "Install External App", exact: true })
+      .getByRole("button", { name: "Install external app", exact: true })
       .click();
     const installDialog = page.getByRole("dialog", {
-      name: "Install External App",
+      name: "Install external app",
       exact: true,
     });
     await expect(installDialog).toBeVisible();
@@ -107,7 +117,7 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
       installDialog.getByRole("heading", { name: /Reference External App/ }),
     ).toBeVisible();
     await expect(installDialog).toContainText("memory.entry.create");
-    await expect(installDialog.locator(".approval-tier").first()).toBeVisible();
+    await expect(installDialog.locator("table .badge").first()).toBeVisible();
 
     const setupSecret = `ext-setup-secret-${randomUUID()}`;
     await installDialog
@@ -140,11 +150,12 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
     await expect(installDialog).not.toBeVisible();
 
     // 4. Built-in [data-app-id] count stays APP_CATALOG.length (14), remote-plugins is auto-enabled,
-    // external app card appears under External Applications, and secrets never leak after reload.
+    // external app card appears under Installed integrations, and secrets never leak after reload.
     await expect(page.locator("[data-app-id]")).toHaveCount(APP_CATALOG.length);
     await expect(
       page.locator('[data-app-id="remote-plugins"]'),
     ).toContainText("Enabled");
+    await openInstalledIntegrations(page);
     const extCard = page.locator("[data-external-app-id]").first();
     await expect(extCard).toBeVisible();
     await expect(extCard).toContainText("Reference External App");
@@ -182,7 +193,7 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
       .click();
     const drawer = page.getByRole("dialog", { name: /Reference External App/ });
     await expect(drawer).toBeVisible();
-    await expect(drawer).toContainText("Saved (encrypted — hidden)");
+    await expect(drawer.getByText("Saved", { exact: true })).toBeVisible();
     await expect(
       drawer.getByLabel("Upstream API Key", { exact: true }),
     ).toHaveValue("");
@@ -190,10 +201,10 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
     await drawer
       .getByRole("button", { name: "Test health", exact: true })
       .click();
-    await expect(drawer).toContainText("healthy");
+    await expect(drawer.getByText("Healthy", { exact: true })).toBeVisible();
     await drawer.getByRole("button", { name: "Close", exact: true }).click();
     await expect(drawer).not.toBeVisible();
-    await expect(extCard).toContainText("Health: healthy");
+    await expect(extCard).toContainText("Healthy");
 
     // 6. Create a Memory entry to emit `memory.entry.created` -> run unified worker once ->
     // verify signed outbound webhook delivered to refApp -> verify refApp called /api/mcp!
@@ -217,7 +228,8 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
       result?: { tool?: string };
     };
     expect(cbResult.ok).toBe(true);
-    expect(cbResult.result?.tool).toBe("memory.entry.create");
+    // tools/list publishes underscore names (ADR 0064); the app reports the one it called.
+    expect(cbResult.result?.tool).toBe("memory_entry_create");
     expect(refApp.deliveries.length).toBe(1);
     expect(refApp.deliveries[0]!.eventHeader).toBe("memory.entry.created");
 
@@ -229,6 +241,7 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
 
     // 7. Rotate webhook secret & verify mobile (390x844) layout on /catalog + drawer.
     await page.goto("/catalog");
+    await openInstalledIntegrations(page);
     await extCard
       .getByRole("button", { name: "Configure", exact: true })
       .click();
@@ -244,7 +257,7 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
     await drawer
       .getByRole("button", { name: "I have stored it", exact: true })
       .click();
-    await expect(drawer).toContainText("delivered");
+    await expect(drawer.getByText("Delivered", { exact: true })).toBeVisible();
 
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(
@@ -268,28 +281,29 @@ test("1-click app.json URL install, SSRF block, one-time secret, health check, s
     ).toBe(true);
     await page.setViewportSize({ width: 1280, height: 720 });
 
-    // 8. Disable & Remove external app; also test Paste app.json mode.
-    await extCard
-      .getByRole("button", { name: "Disable", exact: true })
-      .click();
-    await expect(extCard).toContainText("Disabled");
-
+    // 8. Disable & Remove external app from its panel; also test Paste app.json mode.
     await extCard
       .getByRole("button", { name: "Configure", exact: true })
       .click();
+    await drawer.getByRole("button", { name: "Disable", exact: true }).click();
+    await expect(drawer.getByText("Disabled", { exact: true })).toBeVisible();
+    await expect(extCard).toContainText("Disabled");
     await drawer.getByRole("button", { name: "Remove", exact: true }).click();
-    await drawer
-      .getByRole("button", { name: "Confirm remove", exact: true })
+    await page
+      .getByRole("button", {
+        name: "Remove Reference External App",
+        exact: true,
+      })
       .click();
     await expect(drawer).not.toBeVisible();
     await expect(page.locator("[data-external-app-id]")).toHaveCount(0);
 
     // Paste app.json install smoke check.
     await page
-      .getByRole("button", { name: "Install External App", exact: true })
+      .getByRole("button", { name: "Install external app", exact: true })
       .click();
     await installDialog
-      .getByRole("button", { name: "Paste / Upload app.json", exact: true })
+      .getByRole("button", { name: "Paste or upload app.json", exact: true })
       .click();
     await installDialog
       .getByLabel("Manifest JSON (app.json)", { exact: true })

@@ -1,28 +1,33 @@
 # Notifications
 
-The workspace has one in-app inbox for everything that needs a person:
+The workspace has one in-app list for everything that needs a person:
 mentions and direct messages, pending agent approvals (in `/approvals`), critical
 alerts, and anything an installed plugin chooses to send. Core owns the store
 and the actions; modules and customer plugins produce notifications without
 depending on each other. See [ADR 0054](adr/0054-unified-notifications.md).
 
-## Use the inbox
+## Read your notifications
 
 1. Sign in to a configured workspace. The **Notifications** icon on the left
    rail shows how many unread notifications you have from sources you have not
    muted. The count refreshes every 30 seconds while the page is visible, when
    the window regains focus and after you mark something done.
-2. On Home, choose the **Inbox** view, or open **Notifications** from the rail.
-   Filter by **Show** (unread or all), **Application** and **Kind**.
+2. On Home, choose the **Notifications** tab, or open **Notifications** from
+   the rail. Choose **Unread** or **All** (in the sidebar on the Notifications
+   page, in the toolbar on Home) and filter by **App** and **Kind**.
 3. Choose a title, or press Enter on it, to open the record in the side panel.
    Opening does not mark it done. Press `j` and `k` to move between items and
    `e` to mark the current item done.
-4. Choose **Done** on an item, select several and choose **Mark selected done**,
-   or choose **Mark all done**. Mark all done stops at the newest item on the
-   screen, so anything that arrives meanwhile stays unread. Marking done never
-   changes the record itself.
-5. Open **Quiet settings** to mute whole applications. Muted applications are
-   hidden from the inbox and the badge; their notifications are still stored, and
+4. Choose the check mark at the end of a row to mark it done, select several
+   (the checkbox in the header selects every unread row shown) and choose
+   **Mark selected done**, or choose **Mark all done**. Mark all done covers
+   the chosen app, or all of them, and stops at the newest item on the
+   screen, so anything that arrives meanwhile stays unread. With a **Kind**
+   filter set the button reads **Mark these done** and marks only the unread
+   rows shown. Marking done never changes the record itself.
+5. Open **Quiet settings** (in the sidebar on the Notifications page, in the
+   toolbar on Home) to mute whole apps. Muted apps are hidden from your
+   notifications and the badge; their notifications are still stored, and
    unmuting shows them again.
 
 Notifications are in-app only. Nothing makes a sound, sends email or push, or
@@ -46,7 +51,7 @@ the module's unavailable state and only the stored title remains.
 | Calendar | `reminder` | An occurrence's reminder falls due (checked once a minute) | The organizer and member attendees who have not declined |
 
 Mark all read in a Messaging conversation and deleting a message or document
-comment also clear the matching inbox items. Calendar reminders come from a
+comment also clear the matching notifications. Calendar reminders come from a
 once-a-minute scheduled job; see [Calendar](calendar.md#reminders-in-the-inbox).
 
 ## Produce notifications from a plugin
@@ -105,8 +110,8 @@ only. Grant `notification:read` to every workspace role in your host's role map.
 
 ## Browser contribution
 
-`@owneverything/host/notifications` exports the Inbox web module; add it to
-`defineWebHost({ modules })`. Its rail count uses the optional
+`@owneverything/host/notifications` exports the Notifications web module; add
+it to `defineWebHost({ modules })`. Its rail count uses the optional
 `WebModule.badge` contribution, which any module can provide: a label, a
 declared permission and a `count(actions)` function. Dispatch
 `BADGE_REFRESH_EVENT` from `@owneverything/core/web` on `window` after a change

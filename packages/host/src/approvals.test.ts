@@ -113,6 +113,11 @@ test("ApprovalsPage SSR enforces permissions and disables controls while loading
   const ownerHtml = renderToStaticMarkup(
     createElement(ApprovalsPage, { actions: ownerClient }),
   );
-  assert.match(ownerHtml, /aria-label="Approvals inbox"/);
-  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Refresh<\/button>/);
+  assert.match(ownerHtml, /aria-label="Approvals"/);
+  // Busy, not disabled, so the button keeps focus while the list loads.
+  assert.match(
+    ownerHtml,
+    /<button[^>]*aria-disabled="true"[^>]*aria-busy="true"[^>]*>Refresh<\/button>/,
+  );
+  assert.doesNotMatch(ownerHtml, /<button[^>]*\sdisabled=""[^>]*>Refresh<\/button>/);
 });
