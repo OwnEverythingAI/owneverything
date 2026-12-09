@@ -465,13 +465,15 @@ async function autoPauseForBudget(
       },
       { tx: c.tx },
     );
+    const formatUsd = (microUsdValue: number) =>
+      `$${(microUsdValue / 1_000_000).toLocaleString("en-US", { maximumFractionDigits: 6 })}`;
     await createNotifications(actions, c, {
       recipientIds: [ownerUserId],
       source: "agents",
       kind: "agent.paused",
       dedupKey: `agent-paused:${profile.agentId}:${nowIso.slice(0, 7)}`,
       title: `Agent ${profile.agentId} auto-paused`,
-      summary: `Monthly budget cap (${capMicroUsd} microUSD) reached (${spentMicroUsd} microUSD used).`,
+      summary: `Monthly budget cap (${formatUsd(capMicroUsd)}) reached (${formatUsd(spentMicroUsd)} used).`,
       record: { module: "agents", type: "profile", id: profile.agentId },
     });
   }
