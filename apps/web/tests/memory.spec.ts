@@ -1,6 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { createHmac, randomUUID } from "node:crypto";
 import { createDb, coreSchema } from "@owneverything/core";
+import { formatDateTime } from "@owneverything/core/web";
 import { authFixture as fixture } from "./auth-fixture.ts";
 import { resetAuthTestState } from "./test-helpers.ts";
 
@@ -47,10 +48,10 @@ test("Slack capture, private review, retry-safe publication, company access and 
   await login(page, fixture.ownerEmail);
   await page.goto("/memory");
   await page
-    .getByRole("tab", { name: "Slack capture", exact: true })
+    .getByRole("button", { name: "Published briefs", exact: true })
     .click();
   await page
-    .getByRole("button", { name: "Connect a Slack channel", exact: true })
+    .getByRole("button", { name: "Connect channel", exact: true })
     .click();
   const dialog = page.getByRole("dialog", {
     name: "Connect a Slack channel",
@@ -65,9 +66,13 @@ test("Slack capture, private review, retry-safe publication, company access and 
     .getByLabel("Slack workspace URL", { exact: true })
     .fill("https://example.slack.com");
   await dialog
-    .getByRole("button", { name: "Enable private capture", exact: true })
+    .getByRole("button", { name: "Connect channel", exact: true })
     .click();
   await expect(dialog).not.toBeVisible();
+  // The new channel's view opens empty. Refresh is inert until that first load ends.
+  await expect(
+    page.getByRole("heading", { name: "No captured threads yet", exact: true }),
+  ).toBeVisible();
   await deliver(page, {
     type: "message",
     channel: channelId,
@@ -75,12 +80,11 @@ test("Slack capture, private review, retry-safe publication, company access and 
     ts: "1800000000.000001",
     text: "Private customer request: export workspace records.",
   });
-  await page
-    .getByRole("button", { name: "Refresh memory", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  // A thread without a brief is named after the date of its first message.
   await page
     .getByRole("button", {
-      name: "Slack thread 1800000000.000001",
+      name: `Slack thread from ${formatDateTime(new Date(1_800_000_000_000))}`,
       exact: true,
     })
     .click();
@@ -118,13 +122,13 @@ test("Slack capture, private review, retry-safe publication, company access and 
     .getByRole("button", { name: "Save private brief", exact: true })
     .click();
   await expect(
-    record.getByLabel("Coding agent ID (optional)", { exact: true }),
+    record.getByLabel("Coding agent ID", { exact: true }),
   ).toBeVisible();
   expect(keys).toHaveLength(2);
   expect(keys[0]).toBe(keys[1]);
   await page.unroute("**/api/actions");
   await record
-    .getByLabel("Coding agent ID (optional)", { exact: true })
+    .getByLabel("Coding agent ID", { exact: true })
     .fill("browser-coding-reader");
   await record
     .getByLabel("Create a linked support ticket", { exact: true })
@@ -139,7 +143,7 @@ test("Slack capture, private review, retry-safe publication, company access and 
   await confirmation
     .getByRole("button", { name: "Publish brief", exact: true })
     .click();
-  await expect(record).toContainText("Published at");
+  await expect(record).toContainText("Source version");
   await expect(
     record.getByRole("button", { name: "Open linked support ticket" }),
   ).toBeVisible();
@@ -181,7 +185,7 @@ test("Slack capture, private review, retry-safe publication, company access and 
       viewer.getByRole("button", { name: `Export ${channelId}`, exact: true }),
     ).toBeVisible();
     await viewer
-      .getByRole("tab", { name: "Slack capture", exact: true })
+      .getByRole("button", { name: "Published briefs", exact: true })
       .click();
     await viewer
       .getByRole("button", { name: `Export ${channelId}`, exact: true })

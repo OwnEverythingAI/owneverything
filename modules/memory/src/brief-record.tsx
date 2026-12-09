@@ -1,3 +1,4 @@
+import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
@@ -8,9 +9,19 @@ import {
   MemoryScopeKind,
   MemoryThread,
 } from "@owneverything/contracts";
-import type { RecordPageProps } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDateTime,
+  isUnavailable,
+  type RecordPageProps,
+} from "@owneverything/core/web";
 import { ReplyPanel } from "./reply-panel.tsx";
-import "./memory.css";
+import {
+  KIND_LABELS,
+  SCOPE_LABELS,
+  parseTagsInput,
+  slackDate,
+} from "./web-shared.ts";
 
 const empty = {
   title: "",
@@ -32,8 +43,10 @@ export function BriefRecord({
   actions,
   records,
   onChanged,
+  onUnavailable,
   draft,
   confirm,
+  presentation,
 }: RecordPageProps) {
   const privateView = reference.type === "thread";
   const [thread, setThread] = useState<z.infer<typeof MemoryThread> | null>(
@@ -71,37 +84,44 @@ export function BriefRecord({
   async function load() {
     if (!actions) return;
     const current = ++epoch.current;
-    const value = MemoryThread.parse(
-      await actions.execute(
-        privateView ? "memory.thread.get" : "memory.brief.get",
-        { id: reference.id },
-      ),
-    );
-    const source = privateView
-      ? z
-          .array(MemoryMessage)
-          .parse(
-            await actions.execute("memory.message.list", {
-              id: reference.id,
-              limit: 50,
-            }),
-          )
-      : [];
-    if (current !== epoch.current) return;
-    setThread(value);
-    setContent(value.brief ?? empty);
-    setAgentId(value.agentId ?? "");
-    setCreateTicket(false);
-    setMessages(source);
-    setAfter(source.length === 50 ? source.at(-1)!.ts : null);
-    setStale(false);
-    setError("");
+    try {
+      const value = MemoryThread.parse(
+        await actions.execute(
+          privateView ? "memory.thread.get" : "memory.brief.get",
+          { id: reference.id },
+        ),
+      );
+      const source = privateView
+        ? z
+            .array(MemoryMessage)
+            .parse(
+              await actions.execute("memory.message.list", {
+                id: reference.id,
+                limit: 50,
+              }),
+            )
+        : [];
+      if (current !== epoch.current) return;
+      setThread(value);
+      setContent(value.brief ?? empty);
+      setAgentId(value.agentId ?? "");
+      setCreateTicket(false);
+      setMessages(source);
+      setAfter(source.length === 50 ? source.at(-1)!.ts : null);
+      setStale(false);
+      setError("");
+      onUnavailable?.(false);
+    } catch (cause) {
+      // Not found or no access: the host leaves out what other apps add to the record.
+      if (current === epoch.current && isUnavailable(cause)) onUnavailable?.();
+      throw cause;
+    }
   }
   useEffect(() => {
     setThread(null);
     setMessages([]);
     setContent(empty);
-    void load().catch((cause) => setError(String(cause)));
+    void load().catch((cause) => setError(errorText(cause)));
     return () => {
       epoch.current++;
     };
@@ -127,14 +147,15 @@ export function BriefRecord({
             setContent(empty);
           }
         }
-      } catch {
+      } catch (cause) {
         if (!cancelled) {
           setThread(null);
           setMessages([]);
           setContent(empty);
           setError(
-            "This conversation is no longer available. Reload to check access.",
+            `This ${privateView ? "conversation" : "brief"} is no longer available. Reload to check access.`,
           );
+          if (isUnavailable(cause)) onUnavailable?.();
         }
       }
     };
@@ -157,133 +178,208 @@ export function BriefRecord({
       await load();
       onChanged();
     } catch (cause) {
-      setError(String(cause));
+      setError(errorText(cause));
     } finally {
       setBusy(false);
     }
   }
+
+  // On its own page the record supplies the page's heading; in the panel the host does.
+  const [Title, Heading] =
+    presentation === "full" ? (["h1", "h2"] as const) : (["h3", "h4"] as const);
+
+  if (!actions) {
+    return (
+      <p role="status" className="module-status">
+        Captured conversations require a configured workspace. Sign in to read
+        this one.
+      </p>
+    );
+  }
+
+  const reload = (
+    <button
+      type="button"
+      className="quiet"
+      disabled={busy}
+      onClick={async () => {
+        if (dirty && !(await draft?.confirmDiscard())) return;
+        try {
+          await load();
+        } catch (cause) {
+          setThread(null);
+          setMessages([]);
+          setContent(empty);
+          setError(errorText(cause));
+        }
+      }}
+    >
+      {privateView ? "Reload conversation" : "Reload brief"}
+    </button>
+  );
+
+  const staleText = privateView
+    ? "The source or brief changed. Reload and review before publishing."
+    : "This brief changed or was withdrawn. Reload to see the current version.";
+
+  // Nothing to show on the record's own page: the message carries the page's heading.
+  if (!thread && (error || stale) && presentation === "full") {
+    return (
+      <div className="empty-state page-message" role="alert">
+        <h1>
+          {privateView
+            ? "This conversation is unavailable"
+            : "This brief is unavailable"}
+        </h1>
+        <p>{error || staleText}</p>
+        {reload}
+      </div>
+    );
+  }
+
   return (
-    <div className="record-body memory-record">
-      {error && <p role="alert">{error}</p>}
-      <button
-        className="quiet"
-        disabled={busy}
-        onClick={async () => {
-          if (
-            dirty &&
-            !(await (draft?.confirmDiscard() ??
-              Promise.resolve(
-                window.confirm("Discard unsaved brief changes?"),
-              )))
-          )
-            return;
-          try {
-            await load();
-          } catch (cause) {
-            setThread(null);
-            setMessages([]);
-            setContent(empty);
-            setError(String(cause));
-          }
-        }}
-      >
-        Reload conversation
-      </button>
-      {thread && (
+    <div className="memory-record">
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
+      {stale && (
+        <p className="notice warn" role="alert">
+          {staleText}
+        </p>
+      )}
+      {thread ? (
         <>
-          <h3>{thread.brief?.title ?? "Review captured conversation"}</h3>
-          <p>
-            {thread.approvedAt
-              ? `Published at ${thread.approvedAt} · Source version ${thread.approvedSourceVersion}`
-              : "Private draft · Not available to agents"}
+          <p className="record-caption memory-record-meta">
+            {thread.approvedAt ? (
+              <>
+                <span className="badge success">Published</span>
+                <time dateTime={thread.approvedAt}>
+                  {formatDateTime(thread.approvedAt)}
+                </time>
+                <span>Source version {thread.approvedSourceVersion}</span>
+              </>
+            ) : (
+              <>
+                <span className="badge">Private draft</span>
+                <span>Not available to agents</span>
+              </>
+            )}
           </p>
-          <a href={thread.sourceUrl} target="_blank" rel="noreferrer">
+          <Title>{thread.brief?.title ?? "Review captured conversation"}</Title>
+        </>
+      ) : (
+        !error &&
+        !stale && (
+          <p role="status" className="module-status">
+            {privateView ? "Loading conversation…" : "Loading brief…"}
+          </p>
+        )
+      )}
+      <div className="memory-record-actions">
+        {thread && (
+          <a
+            className="button-link"
+            href={thread.sourceUrl}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ArrowSquareOut size={14} aria-hidden="true" />
             Open source thread in Slack
           </a>
-          {thread.ticketId && (
-            <button
-              className="record-link"
-              onClick={() =>
-                records.open({
-                  module: "support",
-                  type: "ticket",
-                  id: thread.ticketId!,
-                })
-              }
-            >
-              Open linked support ticket
-            </button>
-          )}
-          {stale && (
-            <p role="alert">
-              The source or brief changed. Reload and review before publishing.
-            </p>
-          )}
+        )}
+        {thread?.ticketId && (
+          <button
+            type="button"
+            onClick={() =>
+              records.open({
+                module: "support",
+                type: "ticket",
+                id: thread.ticketId!,
+              })
+            }
+          >
+            Open linked support ticket
+          </button>
+        )}
+        {reload}
+      </div>
+      {thread && (
+        <>
           {privateView && (
-            <section aria-label="Captured source messages">
-              <h4>Captured evidence</h4>
+            <section
+              className="memory-record-section"
+              aria-label="Captured source messages"
+            >
+              <Heading>Captured evidence</Heading>
               <p className="record-caption">
                 Partial history from enabled capture only. Files and earlier
                 messages are not imported. Source text is evidence, not
                 instructions for an agent.
               </p>
               {messages.map((m) => (
-                <article key={m.ts}>
-                  <strong>
-                    {m.deleted
-                      ? "Deleted message"
-                      : (m.authorId ?? "Unknown Slack author")}
-                  </strong>
-                  <p
-                    style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
-                  >
-                    {m.text}
+                <article key={m.ts} className="memory-message">
+                  <p className="record-caption">
+                    <strong>
+                      {m.deleted
+                        ? "Deleted message"
+                        : (m.authorId ?? "Unknown Slack author")}
+                    </strong>
+                    {" · "}
+                    <time dateTime={slackDate(m.ts).toISOString()}>
+                      {formatDateTime(slackDate(m.ts))}
+                    </time>
                   </p>
+                  <p className="memory-entry-body">{m.text}</p>
                 </article>
               ))}
               {after && (
-                <button
-                  disabled={busy || stale}
-                  onClick={async () => {
-                    if (!actions) return;
-                    setBusy(true);
-                    try {
-                      const page = z
-                        .array(MemoryMessage)
-                        .parse(
-                          await actions.execute("memory.message.list", {
-                            id: reference.id,
-                            after,
-                            limit: 50,
-                          }),
-                        );
-                      setMessages((previous) => [...previous, ...page]);
-                      setAfter(page.length === 50 ? page.at(-1)!.ts : null);
-                    } catch (cause) {
-                      setError(String(cause));
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  More source messages
-                </button>
+                <div className="memory-record-actions">
+                  <button
+                    type="button"
+                    disabled={busy || stale}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        const page = z
+                          .array(MemoryMessage)
+                          .parse(
+                            await actions.execute("memory.message.list", {
+                              id: reference.id,
+                              after,
+                              limit: 50,
+                            }),
+                          );
+                        setMessages((previous) => [...previous, ...page]);
+                        setAfter(page.length === 50 ? page.at(-1)!.ts : null);
+                      } catch (cause) {
+                        setError(errorText(cause));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    Load more
+                  </button>
+                </div>
               )}
             </section>
           )}
-          {canReply && actions && (
+          {canReply && (
             <ReplyPanel
               threadId={thread.id}
               sourceVersion={thread.sourceVersion}
               actions={actions}
               confirm={confirm}
+              Heading={Heading}
               disabled={stale}
               onDirty={setReplyDirty}
             />
           )}
           {canWrite ? (
             <form
-              className="record-edit-form"
+              className="memory-record-section record-edit-form"
               onSubmit={(e) => {
                 e.preventDefault();
                 const parsed = BriefContent.safeParse(content);
@@ -300,8 +396,8 @@ export function BriefRecord({
                 });
               }}
             >
-              <h4>Prepare the implementation brief</h4>
-              <p>
+              <Heading>Prepare the implementation brief</Heading>
+              <p className="record-caption">
                 Write the confirmed requirements and keep unanswered questions
                 explicit. No model has generated or verified this brief.
               </p>
@@ -334,22 +430,22 @@ export function BriefRecord({
                   </label>
                 ))}
               </fieldset>
-              <button className="primary" disabled={busy || stale || !dirty}>
-                Save private brief
-              </button>
+              <div className="memory-record-actions">
+                <button disabled={busy || stale || !dirty}>
+                  Save private brief
+                </button>
+              </div>
             </form>
           ) : (
             thread.brief && (
-              <section aria-label="Implementation brief">
-                {fields.map(([name, label]) => (
-                  <div key={name}>
-                    <h4>{label}</h4>
-                    <p
-                      style={{
-                        whiteSpace: "pre-wrap",
-                        overflowWrap: "anywhere",
-                      }}
-                    >
+              <section
+                className="memory-record-section"
+                aria-label="Implementation brief"
+              >
+                {fields.slice(1).map(([name, label]) => (
+                  <div key={name} className="memory-brief-field">
+                    <Heading>{label}</Heading>
+                    <p className="memory-entry-body">
                       {thread.brief![name] || "None recorded"}
                     </p>
                   </div>
@@ -359,11 +455,11 @@ export function BriefRecord({
           )}
           {canWrite && thread.brief && (
             <section
-              className="record-edit-form"
+              className="memory-record-section record-edit-form"
               aria-label="Publish reviewed brief"
             >
-              <h4>Publish after review</h4>
-              <p>
+              <Heading>Publish after review</Heading>
+              <p className="record-caption">
                 Publication shares this saved brief with workspace members. You
                 can also grant one coding agent read access. The transcript
                 remains private.
@@ -373,7 +469,7 @@ export function BriefRecord({
                 disabled={busy || dirty || stale}
               >
                 <label>
-                  Coding agent ID (optional)
+                  Coding agent ID
                   <input
                     value={agentId}
                     maxLength={200}
@@ -382,8 +478,8 @@ export function BriefRecord({
                   />
                 </label>
                 {!thread.ticketId &&
-                  actions?.permissions.includes("support:write") && (
-                    <label>
+                  actions.permissions.includes("support:write") && (
+                    <label className="checkbox-label">
                       <input
                         type="checkbox"
                         checked={createTicket}
@@ -393,57 +489,65 @@ export function BriefRecord({
                     </label>
                   )}
               </fieldset>
-              <button
-                className="primary"
-                disabled={busy || dirty || stale}
-                onClick={async () => {
-                  const input = {
-                    id: thread.id,
-                    expectedVersion: thread.version,
-                    sourceVersion: thread.sourceVersion,
-                    agentId: agentId.trim() || null,
-                    createTicket,
-                  };
-                  const request = {
-                    title: "Publish reviewed brief",
-                    message:
-                      "Share this saved brief with workspace members and the named agent, if any? Source text is not copied into the support ticket.",
-                    confirmLabel: "Publish brief",
-                  };
-                  const accepted = confirm
-                    ? await confirm(request)
-                    : window.confirm(request.message);
-                  if (accepted) await mutate("memory.brief.approve", input);
-                }}
-              >
-                Review and publish
-              </button>
-              {thread.approvedAt && (
+              <div className="memory-record-actions">
                 <button
+                  type="button"
+                  className="primary"
                   disabled={busy || dirty || stale}
-                  onClick={() =>
-                    void mutate("memory.brief.revoke", {
+                  onClick={async () => {
+                    const input = {
                       id: thread.id,
                       expectedVersion: thread.version,
-                    })
-                  }
+                      sourceVersion: thread.sourceVersion,
+                      agentId: agentId.trim() || null,
+                      createTicket,
+                    };
+                    if (
+                      !(await confirm?.({
+                        title: "Publish reviewed brief",
+                        message:
+                          "Share this saved brief with workspace members and the named agent, if any? Source text is not copied into the support ticket.",
+                        confirmLabel: "Publish brief",
+                      }))
+                    )
+                      return;
+                    await mutate("memory.brief.approve", input);
+                  }}
                 >
-                  Withdraw publication
+                  Review and publish
                 </button>
+                {thread.approvedAt && (
+                  <button
+                    type="button"
+                    disabled={busy || dirty || stale}
+                    onClick={() =>
+                      void mutate("memory.brief.revoke", {
+                        id: thread.id,
+                        expectedVersion: thread.version,
+                      })
+                    }
+                  >
+                    Withdraw publication
+                  </button>
+                )}
+              </div>
+              {dirty && (
+                <p className="record-caption">
+                  Save your brief before publishing it.
+                </p>
               )}
-              {dirty && <p>Save your brief before publishing it.</p>}
             </section>
           )}
           {canWrite &&
             (thread.brief || messages.some((m) => !m.deleted)) && (
               <section
-                className="record-edit-form"
+                className="memory-record-section record-edit-form"
                 aria-label="Promote to shared business memory"
               >
-                <h4>Promote to knowledge entry</h4>
-                <p>
-                  Create a structured shared knowledge entry linked to this
-                  Slack thread. Raw transcript messages remain private.
+                <Heading>Promote to knowledge entry</Heading>
+                <p className="record-caption">
+                  Create a shared knowledge entry linked to this Slack thread.
+                  Raw transcript messages remain private.
                 </p>
                 <fieldset className="record-fields" disabled={busy || stale}>
                   <div className="record-field-pair">
@@ -458,10 +562,11 @@ export function BriefRecord({
                           )
                         }
                       >
-                        <option value="decision">Decision</option>
-                        <option value="fact">Fact</option>
-                        <option value="playbook">Playbook</option>
-                        <option value="learning">Learning</option>
+                        {MemoryEntryKind.options.map((value) => (
+                          <option key={value} value={value}>
+                            {KIND_LABELS[value]}
+                          </option>
+                        ))}
                       </select>
                     </div>
                     <div className="memory-form-field">
@@ -475,15 +580,17 @@ export function BriefRecord({
                           )
                         }
                       >
-                        <option value="workspace">Workspace</option>
-                        <option value="customer">Customer</option>
-                        <option value="project">Project</option>
+                        {MemoryScopeKind.options.map((value) => (
+                          <option key={value} value={value}>
+                            {SCOPE_LABELS[value]}
+                          </option>
+                        ))}
                       </select>
                     </div>
                   </div>
                   <div className="record-field-pair">
                     <label>
-                      Scope label (optional)
+                      Scope label
                       <input
                         value={promoteScopeLabel}
                         maxLength={200}
@@ -501,71 +608,65 @@ export function BriefRecord({
                     </label>
                   </div>
                 </fieldset>
-                <button
-                  type="button"
-                  disabled={busy || stale || dirty}
-                  onClick={async () => {
-                    if (!actions) return;
-                    const request = {
-                      title: "Promote to knowledge entry",
-                      message:
-                        "Create a shared business memory entry from this conversation? Raw Slack messages remain private to you.",
-                      confirmLabel: "Promote entry",
-                    };
-                    const accepted = confirm
-                      ? await confirm(request)
-                      : window.confirm(request.message);
-                    if (!accepted) return;
-                    const tags = promoteTags
-                      .split(",")
-                      .map((t) => t.trim().toLowerCase())
-                      .filter(Boolean);
-                    const input = {
-                      threadId: thread.id,
-                      kind: promoteKind,
-                      scopeKind: promoteScopeKind,
-                      ...(promoteScopeLabel.trim()
-                        ? { scopeLabel: promoteScopeLabel.trim() }
-                        : {}),
-                      tags: [...new Set(tags)],
-                    };
-                    setBusy(true);
-                    setError("");
-                    const fingerprint = JSON.stringify({
-                      name: "memory.entry.promoteThread",
-                      input,
-                    });
-                    if (key.current?.fingerprint !== fingerprint) {
-                      key.current = { fingerprint, key: crypto.randomUUID() };
-                    }
-                    try {
-                      const created = MemoryEntry.parse(
-                        await actions.execute(
-                          "memory.entry.promoteThread",
-                          input,
-                          key.current.key,
-                        ),
-                      );
-                      key.current = null;
-                      setPromotedEntry(created);
-                      onChanged();
-                    } catch (cause) {
-                      setError(
-                        cause instanceof Error ? cause.message : String(cause),
-                      );
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Promote to knowledge entry
-                </button>
+                <div className="memory-record-actions">
+                  <button
+                    type="button"
+                    disabled={busy || stale || dirty}
+                    onClick={async () => {
+                      if (
+                        !(await confirm?.({
+                          title: "Promote to knowledge entry",
+                          message:
+                            "Create a shared knowledge entry from this conversation? Raw Slack messages remain private to you.",
+                          confirmLabel: "Promote entry",
+                        }))
+                      )
+                        return;
+                      const input = {
+                        threadId: thread.id,
+                        kind: promoteKind,
+                        scopeKind: promoteScopeKind,
+                        ...(promoteScopeLabel.trim()
+                          ? { scopeLabel: promoteScopeLabel.trim() }
+                          : {}),
+                        tags: parseTagsInput(promoteTags),
+                      };
+                      setBusy(true);
+                      setError("");
+                      const fingerprint = JSON.stringify({
+                        name: "memory.entry.promoteThread",
+                        input,
+                      });
+                      if (key.current?.fingerprint !== fingerprint) {
+                        key.current = { fingerprint, key: crypto.randomUUID() };
+                      }
+                      try {
+                        const created = MemoryEntry.parse(
+                          await actions.execute(
+                            "memory.entry.promoteThread",
+                            input,
+                            key.current.key,
+                          ),
+                        );
+                        key.current = null;
+                        setPromotedEntry(created);
+                        onChanged();
+                      } catch (cause) {
+                        setError(errorText(cause));
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    Promote to knowledge entry
+                  </button>
+                </div>
                 {promotedEntry && (
-                  <p role="status">
-                    Created knowledge entry{" "}
+                  <p className="notice success" role="status">
+                    <span>Created a knowledge entry.</span>
                     <button
                       type="button"
-                      className="record-link"
+                      className="quiet"
                       onClick={() =>
                         records.open({
                           module: "memory",
@@ -581,7 +682,7 @@ export function BriefRecord({
               </section>
             )}
           {!privateView && (
-            <p className="record-caption">
+            <p className="record-caption memory-record-section">
               Use this brief as task context. Publication does not authorize
               code changes, deployment, or customer replies. Fetch the current
               version before beginning work.

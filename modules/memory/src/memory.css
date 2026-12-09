@@ -1,334 +1,287 @@
-.memory-page .eyebrow {
-  margin: 0 0 6px;
-  font-size: 12px;
-  color: var(--muted);
+/*
+ * Memory: only what is specific to this module. The frame, list tables,
+ * badges, label chips, notices and forms are the shared components described
+ * in docs/design-system.md.
+ */
+
+/* ───────────────────────── Views ───────────────────────── */
+
+/* A message between the header and the list keeps a little air around it. */
+.memory-page > .notice {
+  flex-wrap: wrap;
+  margin-block: 8px 4px;
 }
-.memory-view-tabs {
-  margin-bottom: 18px;
-  border-bottom: 1px solid var(--border);
+/* Its action moves under the text, still at the end, when the two no longer fit side by side. */
+.memory-page > .notice > span {
+  flex: 1 1 200px;
 }
-.memory-view-tabs .view-tab.active:after {
-  bottom: -1px;
+.memory-page > .notice > button {
+  margin-left: auto;
 }
-.memory-knowledge-toolbar {
-  align-items: end;
-}
-.memory-knowledge-toolbar .memory-search-label {
-  flex: 1 1 280px;
-  display: grid;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.memory-knowledge-toolbar input[type="search"] {
-  width: 100%;
-  min-width: 0;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--card);
-  color: var(--text);
-  font-size: 13px;
-}
-.memory-knowledge-toolbar button.primary {
-  background: var(--primary);
-  color: var(--primary-text);
-  border-color: var(--primary);
+
+.memory-toolbar {
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding-block: 6px;
 }
 .memory-filters {
-  margin-bottom: 14px;
+  flex-wrap: wrap;
+  gap: 2px 6px;
 }
+/* A free-text filter: the search field, sized like the selects beside it. */
 .memory-filter-field {
-  display: grid;
-  gap: 4px;
-  font-size: 12px;
-  color: var(--muted);
+  width: 132px;
 }
-.memory-form-field {
-  display: grid;
-  gap: 7px;
-  margin-bottom: 16px;
-  font-size: 12px;
+
+/* ───────────────────────── Lists ───────────────────────── */
+
+/* The title column takes the room that is left and truncates inside it. */
+.memory-title-cell {
+  width: 100%;
+  max-width: 0;
 }
-.record-edit-form .memory-form-field label {
-  margin-bottom: 0;
+/*
+ * One line, clipped: an excerpt that would get less than 120px wraps to a
+ * second line and is cut off, so a row never shows a few stray letters. The
+ * padding leaves room for the focus ring of the title.
+ */
+.memory-title-cell > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 8px;
+  height: 27px;
+  margin: -3px;
+  padding: 3px;
+  overflow: hidden;
+  line-height: 20px;
 }
-.memory-filters input {
-  min-width: 130px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--card);
-  color: var(--text);
-  font-size: 12px;
-}
-.memory-entry-list {
-  list-style: none;
-  padding: 0;
-  margin: 0;
-  display: grid;
-  gap: 12px;
-}
-.memory-entry-card {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--card);
-  padding: 14px 16px;
-  display: grid;
-  gap: 10px;
+.memory-title-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
+  max-width: 100%;
+  height: 20px;
 }
-.memory-entry-card.archived {
-  opacity: 0.78;
-  background: var(--sidebar);
-}
-.memory-entry-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px 12px;
-}
-.memory-entry-title {
-  padding: 0;
-  border: 0;
-  background: none;
-  font-size: 15px;
-  font-weight: 600;
-  text-align: left;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.memory-entry-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-.memory-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border-radius: 4px;
-  border: 1px solid var(--border);
-  background: var(--sidebar);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 550;
-}
-.memory-badge.memory-kind-decision,
-.memory-badge.memory-kind-playbook {
-  color: var(--accent);
-  border-color: var(--accent);
-}
-.memory-badge.memory-badge-active {
-  color: var(--text);
-}
-.memory-badge.memory-badge-archived {
-  color: var(--muted);
+.memory-title-cell .record-link {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 .memory-entry-excerpt {
-  margin: 0;
-  color: var(--text);
-  font-size: 13px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
+  flex: 1 1 120px;
+  min-width: 0;
   overflow: hidden;
-}
-.memory-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.memory-tag {
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--sidebar);
   color: var(--muted);
-  font-size: 12px;
+  text-overflow: ellipsis;
 }
-.memory-tag.active {
-  background: var(--selected);
+/* The other columns keep their width, so they stay put between views and filters. */
+.memory-entries
+  :is(th, td):is(.memory-col-kind, .memory-col-medium, .memory-col-wide, .memory-col-narrow) {
+  width: var(--memory-col);
+  min-width: var(--memory-col);
+  max-width: var(--memory-col);
+}
+.memory-entries .memory-col-kind {
+  --memory-col: 96px;
+}
+.memory-entries .memory-col-medium {
+  --memory-col: 200px;
+}
+.memory-entries .memory-col-wide {
+  --memory-col: 272px;
+}
+.memory-entries .memory-col-narrow {
+  --memory-col: 116px;
+}
+.memory-entries .label-chips {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+/* A tag in a row filters the list by that tag. */
+.memory-tag:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
   color: var(--text);
-  border-color: var(--accent);
 }
-.memory-entry-card-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding-top: 8px;
-  border-top: 1px solid var(--border);
+.memory-tag[aria-pressed="true"] {
+  border-color: transparent;
+  background: var(--selected);
+  color: var(--accent);
 }
-.memory-entry-row-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+
+/* Secondary columns leave as the list narrows, so rows never scroll sideways. */
+.memory-page > .view-body {
+  container-type: inline-size;
 }
-.memory-entry-row-actions button {
-  font-size: 12px;
-  padding: 5px 9px;
+@container (max-width: 960px) {
+  .memory-col-wide {
+    display: none;
+  }
 }
-.memory-toolbar label {
-  min-width: 0;
-  flex: 0 1 380px;
+@container (max-width: 720px) {
+  .memory-col-medium {
+    display: none;
+  }
 }
-.memory-toolbar select {
-  flex: 1;
-  width: 100%;
-  min-width: 0;
-  padding: 8px;
+/* On a phone the title needs the room: archive and restore stay in the record. */
+@container (max-width: 440px) {
+  .memory-col-narrow,
+  .memory-entries .actions-col {
+    display: none;
+  }
+  /* Kind is then the last column, and the gutter comes out of its width. */
+  .memory-entries .memory-col-kind {
+    --memory-col: calc(84px + var(--gutter));
+  }
+  /* The last column still shown ends at the gutter, as the last one did. */
+  .memory-page > .view-body > .list-table
+    :is(th, td):nth-last-child(
+      1 of :not(.memory-col-wide, .memory-col-medium, .memory-col-narrow, .actions-col)
+    ) {
+    padding-right: var(--gutter);
+  }
 }
-.memory-capture-note {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 16px;
-  margin-bottom: 16px;
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
-}
-.memory-capture-note p {
-  margin: 0;
-  max-width: 72ch;
-}
-.memory-capture-note button {
-  font-size: 12px;
-}
-.memory-page .table-scroll {
-  overflow-x: auto;
-}
+
+/* ───────────────────────── Records ───────────────────────── */
+
 .memory-record {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.memory-record section {
-  margin-top: 24px;
-}
-.memory-record article {
-  border-left: 2px solid var(--border);
-  padding: 8px 14px;
-  margin: 12px 0;
-}
-.memory-record article p {
-  margin-bottom: 0;
-}
-.memory-record .record-fields {
-  min-width: 0;
-}
-.memory-record input[type="checkbox"] {
-  width: auto;
-  justify-self: start;
-}
-.memory-record button {
-  margin-right: 6px;
-  margin-bottom: 6px;
+/* The line above a title: state badges and a few plain facts. */
+.memory-record-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0 0 8px;
 }
 .memory-record-actions {
-  justify-content: flex-start;
+  display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  margin-top: 12px;
 }
-.memory-conflict-banner {
-  border: 1px solid var(--accent);
-  background: var(--selected);
-  border-radius: 7px;
-  padding: 12px 14px;
-  margin-bottom: 14px;
-  display: grid;
-  gap: 8px;
+.memory-record-actions:empty {
+  display: none;
 }
-.memory-conflict-banner p {
-  margin: 0;
+.memory-record-actions + .record-caption {
+  margin: 8px 0 0;
 }
-.memory-entry-body {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  line-height: 1.6;
+/* A titled block of a record, ruled like the sections other apps add below it. */
+.memory-record-section {
+  margin-top: 24px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+/* The save bar already rules off the form above; no second line under it. */
+.memory-record > form:has(> .record-form-actions) + .memory-record-section {
+  border-top: 0;
+}
+.memory-record-section > :is(h2, h4) {
+  margin: 0 0 8px;
+  font-size: var(--text-base);
+}
+.memory-record-section > :is(h2, h4) + .record-caption {
+  max-width: 76ch;
   margin: 0 0 12px;
 }
-.memory-provenance-grid {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: 8px 14px;
-  margin: 10px 0 0;
-  font-size: 12px;
-}
-.memory-provenance-grid dt {
-  color: var(--muted);
-  font-weight: 550;
-}
-.memory-provenance-grid dd {
+/* Text a person wrote: keep its line breaks. */
+.memory-entry-body {
   margin: 0;
-  overflow-wrap: anywhere;
+  line-height: 1.6;
+  white-space: pre-wrap;
 }
-.memory-source-link {
-  color: var(--accent);
-  text-decoration: underline;
+.memory-entry-body + .label-chips {
+  display: flex;
+  margin-top: 12px;
 }
-.memory-revision-list {
-  list-style: none;
-  padding: 0;
-  margin: 10px 0 0;
-  display: grid;
-  gap: 10px;
-}
-.memory-revision-item {
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  padding: 10px 12px;
-  background: var(--card);
+/* A field whose label cannot wrap its control: the two sit as close as a label and its field. */
+.memory-form-field {
   display: grid;
   gap: 6px;
+}
+
+/* A captured message or a reply: quoted text under a line of context. */
+.memory-message {
+  margin-top: 12px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border-strong);
+}
+.memory-message > .record-caption {
+  margin: 0 0 2px;
+}
+.memory-message > .record-fields {
+  margin-top: 12px;
+}
+.memory-brief-field + .memory-brief-field {
+  margin-top: 16px;
+}
+.memory-brief-field > :is(h2, h4) {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.memory-revisions {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.memory-revisions > li {
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+.memory-revisions > li:first-child {
+  padding-top: 0;
+  border-top: 0;
 }
 .memory-revision-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 8px;
-  font-size: 12px;
+  gap: 4px 8px;
+  margin: 0;
 }
-.memory-revision-diff summary {
-  font-size: 12px;
-  color: var(--accent);
+.memory-revision-note {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+.memory-revisions summary {
+  width: fit-content;
+  margin-top: 4px;
+  border-radius: var(--r-sm);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.memory-revisions summary:hover {
+  color: var(--text);
 }
 .memory-revision-snapshot {
-  margin-top: 8px;
-  padding: 10px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  background: var(--sidebar);
-  font-size: 12px;
-}
-.memory-diff-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--sidebar);
 }
-.memory-diff-body {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 6px 0;
+.memory-revision-diff {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-.memory-empty-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 12px;
+.memory-revision-snapshot small {
+  display: block;
+  margin-bottom: 4px;
 }
-.memory-interview-dialog {
-  width: min(580px, calc(100vw - 32px));
+.memory-revision-snapshot .record-caption {
+  margin: 2px 0 6px;
 }
+
+/* ───────────────────────── Interview ───────────────────────── */
+
 .memory-interview-head {
   display: flex;
   align-items: flex-start;
@@ -336,119 +289,68 @@
   gap: 12px;
   margin-bottom: 12px;
 }
-.memory-interview-head h2 {
-  margin: 2px 0 0;
-  font-size: 16px;
-}
 .memory-interview-progress {
   height: 4px;
-  border-radius: 999px;
-  background: var(--border);
+  margin-bottom: 20px;
   overflow: hidden;
-  margin-bottom: 18px;
+  border-radius: var(--r-sm);
+  background: var(--press);
 }
 .memory-interview-progress > span {
   display: block;
   height: 100%;
+  border-radius: inherit;
   background: var(--accent);
-  transition: width 180ms ease;
-}
-.memory-interview-step {
-  display: grid;
-  gap: 10px;
+  transition: width var(--fast) var(--ease);
 }
 .memory-interview-prompt {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 550;
+  margin: 0 0 4px;
   color: var(--text);
+  font-size: var(--text-md);
+  font-weight: 600;
   line-height: 1.45;
 }
-.memory-interview-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.memory-interview-review {
-  max-height: 46dvh;
-  overflow-y: auto;
-}
 .memory-interview-list {
-  list-style: none;
+  display: grid;
+  gap: 16px;
   margin: 0;
   padding: 0;
-  display: grid;
-  gap: 10px;
+  list-style: none;
 }
-.memory-interview-item {
-  display: grid;
-  gap: 6px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--sidebar);
-}
-.memory-interview-item-head {
+.memory-interview-list > li > div {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.memory-interview-item-head input {
+.memory-interview-list input {
   flex: 1;
   min-width: 0;
-  font-weight: 550;
+  font-weight: 500;
 }
-.memory-interview-mcp-tip {
+.memory-interview-list p {
+  display: -webkit-box;
+  margin: 6px 0 0;
+  overflow: hidden;
+  color: var(--muted);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+/* The other way to be interviewed, set apart from the questions. */
+.memory-interview-tip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 16px;
+  gap: 4px 12px;
+  margin-top: 20px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
-.memory-interview-tip-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-.memory-interview-link {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--accent);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-@media (max-width: 640px) {
-  .memory-toolbar label {
-    flex: 1 1 100%;
-  }
-  .memory-filters input,
-  .memory-filters select {
-    min-width: 0;
-    width: 100%;
-  }
-  .memory-diff-grid,
-  .memory-record .record-field-pair {
-    grid-template-columns: 1fr;
-  }
+.memory-interview-tip > .record-caption {
+  flex: 1 1 240px;
 }
 
-/*
- * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
- * cascade layer (below the design system) until this screen adopts the
- * system classes; move a rule out of this block when it does, and delete the
- * block when it is empty. See docs/design-system.md.
- */
-@layer base, legacy, system;
-@layer legacy {
-  .empty-state-actions {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 8px;
+@media (max-width: 700px) {
+  .memory-revision-diff {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

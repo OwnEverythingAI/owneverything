@@ -44,15 +44,15 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
   await login(page, fixture.editorEmail);
   await page.goto("/memory");
   await expect(
-    page.getByRole("heading", { name: "Business memory", exact: true }),
+    page.getByRole("heading", { name: "All entries", exact: true }),
   ).toBeVisible();
 
   // Create decision entry
   await page
-    .getByRole("button", { name: "New knowledge entry", exact: true })
+    .getByRole("button", { name: "New entry", exact: true })
     .click();
   const createDialog = page.getByRole("dialog", {
-    name: "New knowledge entry",
+    name: "New entry",
     exact: true,
   });
   await createDialog
@@ -68,13 +68,13 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
     .getByLabel("Content", { exact: true })
     .fill("Require PKCE and short-lived run tokens for all workspace agents.");
   await createDialog
-    .getByRole("button", { name: "Save knowledge entry", exact: true })
+    .getByRole("button", { name: "Create entry", exact: true })
     .click();
   await expect(createDialog).not.toBeVisible();
 
   // Create customer playbook entry
   await page
-    .getByRole("button", { name: "New knowledge entry", exact: true })
+    .getByRole("button", { name: "New entry", exact: true })
     .click();
   await createDialog
     .getByLabel("Title", { exact: true })
@@ -86,7 +86,7 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
     .getByLabel("Scope", { exact: true })
     .selectOption("customer");
   await createDialog
-    .getByLabel("Scope label (optional)", { exact: true })
+    .getByLabel("Scope label", { exact: true })
     .fill("Harbor Logistics");
   await createDialog
     .getByLabel("Tags (comma-separated)", { exact: true })
@@ -95,11 +95,11 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
     .getByLabel("Content", { exact: true })
     .fill("Enable SAML SSO and schedule Tuesday cutover.");
   await createDialog
-    .getByRole("button", { name: "Save knowledge entry", exact: true })
+    .getByRole("button", { name: "Create entry", exact: true })
     .click();
   await expect(createDialog).not.toBeVisible();
 
-  const list = page.getByRole("list", { name: "Knowledge entries", exact: true });
+  const list = page.getByRole("table", { name: "Knowledge entries", exact: true });
   await expect(list).toContainText(`${prefix} OAuth decision`);
   await expect(list).toContainText(`${prefix} Harbor onboarding`);
 
@@ -111,11 +111,15 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
   await expect(list).not.toContainText(`${prefix} OAuth decision`);
   await page.getByRole("button", { name: "Clear filters", exact: true }).click();
 
-  // Filter by Kind and clickable tag pill
-  await page.getByLabel("Kind", { exact: true }).selectOption("playbook");
+  // Each kind is a view in the sidebar
+  const views = page.getByRole("navigation", {
+    name: "Memory views",
+    exact: true,
+  });
+  await views.getByRole("button", { name: "Playbooks", exact: true }).click();
   await expect(list).toContainText(`${prefix} Harbor onboarding`);
   await expect(list).not.toContainText(`${prefix} OAuth decision`);
-  await page.getByRole("button", { name: "Clear filters", exact: true }).click();
+  await views.getByRole("button", { name: "All entries", exact: true }).click();
 
   // Open EntryRecord and edit
   await page
@@ -130,7 +134,7 @@ test("structured business memory CRUD, full-text search, filters, provenance, re
     .getByLabel("Content", { exact: true })
     .fill("Enable SAML 2.0 SSO and confirm Okta group mapping.");
   await record
-    .getByLabel("Change note (optional)", { exact: true })
+    .getByLabel("Change note", { exact: true })
     .fill("Updated SAML requirement");
   await record.getByRole("button", { name: "Save entry", exact: true }).click();
   await expect(record).toContainText("Version 2");
@@ -252,7 +256,7 @@ test("viewer permissions are read-only while owner audit shows memory.entry.* re
     await login(viewerPage, fixture.viewerEmail);
     await viewerPage.goto("/memory");
     await expect(
-      viewerPage.getByRole("button", { name: "New knowledge entry" }),
+      viewerPage.getByRole("button", { name: "New entry" }),
     ).toHaveCount(0);
     await viewerPage
       .getByRole("button", { name: `${prefix} security learning`, exact: true })
@@ -292,7 +296,7 @@ test("viewer permissions are read-only while owner audit shows memory.entry.* re
   await page.goto("/audit");
   const trail = page.getByRole("region", { name: "Audit trail", exact: true });
   await trail.getByLabel("Action starts with").fill("memory.entry.");
-  const rows = trail.getByRole("list", { name: "Actions" }).locator("li");
+  const rows = trail.getByRole("table", { name: "Actions" }).getByRole("row");
   await expect(
     rows
       .filter({ hasText: "memory.entry.create" })
@@ -377,7 +381,7 @@ test("global workspace search discovers entries, MCP agent writes show agent pro
     .getByLabel("Search workspace records", { exact: true })
     .fill(prefix);
   await searchDialog
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("memory.entries");
   await expect(
     searchDialog.getByText(`${prefix} MCP SLA limit`, { exact: true }),
