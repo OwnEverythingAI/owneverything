@@ -88,6 +88,69 @@ The web process runs the unified worker (outbox, scheduled jobs, and enabled-app
 Support uses the same app, database, and worker composition. Apply its module-owned
 migration before deploying; see the [Support deployment guide](support.md#deployment-and-validation).
 
+### Scale to zero: `POST /api/internal/tick`
+
+A polling worker keeps the process and the database awake. A host that sleeps
+both when idle sets `OWNEVERYTHING_EMBEDDED_WORKER=0` and has an external
+scheduler call `POST /api/internal/tick` instead
+([ADR 0063](adr/0063-bridge-first-slack-notifications-and-scale-to-zero-control-plane.md)).
+One tick does what `pnpm worker once` does, repeated until nothing is left or
+its time budget is spent: it runs due scheduled jobs, delivers the outbox, and
+runs each enabled app's worker loop.
+
+The endpoint answers 503 until `OWNEVERYTHING_TICK_SECRET` (at least 16
+characters) is set. Each request carries:
+
+- `X-OwnEverything-Timestamp`: unix seconds, within five minutes of the server's clock;
+- `X-OwnEverything-Signature`: `v1=` followed by the hex HMAC-SHA256, keyed
+  with the tick secret, of `v1:<timestamp>:<raw body>`.
+
+The body is optional JSON of at most 16 KiB. If it names an `organizationId`,
+that must be this installation's `OWNEVERYTHING_ORGANIZATION_ID`; a signed
+tick addressed to another workspace is refused with 403.
+
+```sh
+body='{"organizationId":"your-local-workspace"}'
+ts=$(date +%s)
+sig="v1=$(printf 'v1:%s:%s' "$ts" "$body" \
+  | openssl dgst -sha256 -hmac "$OWNEVERYTHING_TICK_SECRET" -hex | sed 's/^.* //')"
+curl -fsS -X POST "$OWNEVERYTHING_PUBLIC_URL/api/internal/tick" \
+  -H "Content-Type: application/json" \
+  -H "X-OwnEverything-Timestamp: $ts" \
+  -H "X-OwnEverything-Signature: $sig" \
+  --data "$body"
+```
+
+A successful tick answers 200 with counts and statuses only, never record
+content or error text:
+
+```json
+{
+  "ok": true,
+  "outbox": { "processed": 3 },
+  "jobs": ["support.sla.sweep"],
+  "workers": [{ "plugin": "agents", "id": "managed-agent", "status": "idle", "runs": 1 }],
+  "rounds": 3,
+  "more": false,
+  "durationMs": 412
+}
+```
+
+- **Repeats are safe.** Outbox rows are claimed with row locks, each scheduled
+  job runs at most once per interval, and worker loops lease their own work,
+  so a retried tick, two schedulers, or a tick beside an always-on worker do
+  nothing twice. Concurrent ticks in one process share one run.
+- **The budget bounds the response, not the work.** A tick stops starting new
+  rounds after ten seconds (`OWNEVERYTHING_TICK_BUDGET_MS`, 1000 to 600000)
+  and reports `"more": true`. It never interrupts a unit of work that has
+  started, so one long unit, such as a model call, can outlast the budget. Set
+  the scheduler's timeout above the budget, and keep the host awake until the
+  response arrives.
+- **Latency is the tick interval.** With the embedded worker off, events,
+  notifications and agent runs wait for the next tick. Tick more often, or
+  right after a webhook wakes the workspace, when that matters.
+- A tick that cannot complete answers 503; the next one picks up the same work.
+
 ## Installation checks and portable handoff
 
 The [maintenance runbook](maintenance.md) covers the installation manifest,

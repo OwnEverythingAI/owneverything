@@ -31,8 +31,10 @@ import { Route as ApiAuthSplatRouteImport } from './routes/api.auth.$'
 import { Route as ApiDocumentFilesIdRouteImport } from './routes/api.document-files.$id'
 import { Route as ApiGithubEventsRouteImport } from './routes/api.github.events'
 import { Route as ApiHooksHookTokenRouteImport } from './routes/api.hooks.$hookToken'
+import { Route as ApiInternalTickRouteImport } from './routes/api.internal.tick'
 import { Route as ApiOidcUserinfoRouteImport } from './routes/api.oidc.userinfo'
 import { Route as ApiSlackEventsRouteImport } from './routes/api.slack.events'
+import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
 import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth.authorize'
@@ -155,6 +157,11 @@ const ApiHooksHookTokenRoute = ApiHooksHookTokenRouteImport.update({
   path: '/api/hooks/$hookToken',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInternalTickRoute = ApiInternalTickRouteImport.update({
+  id: '/api/internal/tick',
+  path: '/api/internal/tick',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiOidcUserinfoRoute = ApiOidcUserinfoRouteImport.update({
   id: '/api/oidc/userinfo',
   path: '/api/oidc/userinfo',
@@ -163,6 +170,11 @@ const ApiOidcUserinfoRoute = ApiOidcUserinfoRouteImport.update({
 const ApiSlackEventsRoute = ApiSlackEventsRouteImport.update({
   id: '/api/slack/events',
   path: '/api/slack/events',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSlackInteractionsRoute = ApiSlackInteractionsRouteImport.update({
+  id: '/api/slack/interactions',
+  path: '/api/slack/interactions',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiCalendarFeedsTokenRoute = ApiCalendarFeedsTokenRouteImport.update({
@@ -219,8 +231,10 @@ export interface FileRoutesByFullPath {
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
@@ -251,8 +265,10 @@ export interface FileRoutesByTo {
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
@@ -284,8 +300,10 @@ export interface FileRoutesById {
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
+  '/api/internal/tick': typeof ApiInternalTickRoute
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
+  '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
@@ -318,8 +336,10 @@ export interface FileRouteTypes {
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
+    | '/api/internal/tick'
     | '/api/oidc/userinfo'
     | '/api/slack/events'
+    | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
@@ -350,8 +370,10 @@ export interface FileRouteTypes {
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
+    | '/api/internal/tick'
     | '/api/oidc/userinfo'
     | '/api/slack/events'
+    | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
@@ -382,8 +404,10 @@ export interface FileRouteTypes {
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
+    | '/api/internal/tick'
     | '/api/oidc/userinfo'
     | '/api/slack/events'
+    | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
@@ -413,8 +437,10 @@ export interface RootRouteChildren {
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiGithubEventsRoute: typeof ApiGithubEventsRoute
   ApiHooksHookTokenRoute: typeof ApiHooksHookTokenRoute
+  ApiInternalTickRoute: typeof ApiInternalTickRoute
   ApiOidcUserinfoRoute: typeof ApiOidcUserinfoRoute
   ApiSlackEventsRoute: typeof ApiSlackEventsRoute
+  ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
@@ -576,6 +602,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiHooksHookTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/internal/tick': {
+      id: '/api/internal/tick'
+      path: '/api/internal/tick'
+      fullPath: '/api/internal/tick'
+      preLoaderRoute: typeof ApiInternalTickRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/oidc/userinfo': {
       id: '/api/oidc/userinfo'
       path: '/api/oidc/userinfo'
@@ -588,6 +621,13 @@ declare module '@tanstack/react-router' {
       path: '/api/slack/events'
       fullPath: '/api/slack/events'
       preLoaderRoute: typeof ApiSlackEventsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/slack/interactions': {
+      id: '/api/slack/interactions'
+      path: '/api/slack/interactions'
+      fullPath: '/api/slack/interactions'
+      preLoaderRoute: typeof ApiSlackInteractionsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/calendar/feeds/$token': {
@@ -699,8 +739,10 @@ const rootRouteChildren: RootRouteChildren = {
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiGithubEventsRoute: ApiGithubEventsRoute,
   ApiHooksHookTokenRoute: ApiHooksHookTokenRoute,
+  ApiInternalTickRoute: ApiInternalTickRoute,
   ApiOidcUserinfoRoute: ApiOidcUserinfoRoute,
   ApiSlackEventsRoute: ApiSlackEventsRoute,
+  ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,

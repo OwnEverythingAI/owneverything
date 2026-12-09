@@ -177,6 +177,11 @@ export {
 } from "./workspace/external-links.ts";
 export { APPROVAL_READ, APPROVAL_MANAGE } from "./workspace/approvals.ts";
 export {
+  resolveLinkedMember,
+  type ExternalChatIdentity,
+  type LinkedMemberResolution,
+} from "./workspace/linked-members.ts";
+export {
   CONNECTION_READ,
   CONNECTION_MANAGE,
   resolveConnectionEncryptionKey,
@@ -211,6 +216,13 @@ export {
   type OutboundUrlOptions,
   type ValidatedOutboundTarget,
 } from "./security/outbound.ts";
+export {
+  DEFAULT_SIGNATURE_SKEW_SECONDS,
+  signTimestampedHmac,
+  verifyTimestampedHmac,
+  type TimestampedHmacScheme,
+  type VerifyTimestampedHmac,
+} from "./security/signatures.ts";
 export {
   parseEncryptionKey,
   resolveWorkspaceEncryptionKey,

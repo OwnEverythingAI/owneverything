@@ -119,7 +119,7 @@ Because OwnEverything is already built around one installation and one Postgres 
 
 1. **Embedded worker polling vs. scale-to-zero (critical):**
    Running `OWNEVERYTHING_EMBEDDED_WORKER=1` polls Postgres continuously inside the Node process, which prevents both the Fly.io Sprite and Neon compute from ever suspending to zero.
-   - *Design requirement:* Run Managed Cloud Sprites with `OWNEVERYTHING_EMBEDDED_WORKER=0` and expose an internal, HMAC-authenticated drain endpoint (proposed `POST /api/internal/tick`). The Control Plane maintains the global schedule index (`workspace_id`, `next_run_at`); when a scheduled agent heartbeat (`agents_profiles`) is due or an inbound webhook arrives, the Control Plane hits the Sprite over HTTPS, Fly wakes the Sprite, the Sprite wakes Neon, drains due outbox and agent jobs once, and returns so both tiers fall back asleep after idle timeout. Interactive web mutations similarly trigger an inline or short-lived outbox drain without keeping a permanent polling loop alive.
+   - *Design requirement:* Run Managed Cloud Sprites with `OWNEVERYTHING_EMBEDDED_WORKER=0` and call the HMAC-authenticated drain endpoint `POST /api/internal/tick` ([hosting.md](hosting.md#scale-to-zero-post-apiinternaltick)). The Control Plane maintains the global schedule index (`workspace_id`, `next_run_at`); when a scheduled agent heartbeat (`agents_profiles`) is due or an inbound webhook arrives, the Control Plane hits the Sprite over HTTPS, Fly wakes the Sprite, the Sprite wakes Neon, drains due outbox and agent jobs once, and returns so both tiers fall back asleep after idle timeout. Interactive web mutations similarly trigger an inline or short-lived outbox drain without keeping a permanent polling loop alive.
 2. **Neon `-pooler` vs. direct connections (`postgres.js` + Drizzle):**
    Neon's PgBouncer `-pooler` endpoint runs transaction pooling and does not preserve session state or default server-side prepared statements.
    - *Design requirement:* Configure `postgres.js` with `prepare: false` when targeting pooled endpoints (`DATABASE_URL`), while supporting a separate `DATABASE_DIRECT_URL` (falling back to `DATABASE_URL`) for Drizzle boot migrations (`entrypoint.mjs`) and `pg_dump` exports.
@@ -139,7 +139,7 @@ Because OwnEverything is already built around one installation and one Postgres 
 
 ## 8. Phased Implementation Path & Open Validation Items
 
-- **Phase 1 — Vendor-agnostic core preparation:** Add the on-demand `POST /api/internal/tick` drain path and `DATABASE_DIRECT_URL` / pooler (`prepare: false`) support in core OwnEverything so any scale-to-zero host works without vendor lock-in.
+- **Phase 1 — Vendor-agnostic core preparation:** The on-demand `POST /api/internal/tick` drain path exists ([hosting.md](hosting.md#scale-to-zero-post-apiinternaltick)); add `DATABASE_DIRECT_URL` / pooler (`prepare: false`) support in core OwnEverything so any scale-to-zero host works without vendor lock-in.
 - **Phase 2 — Thin Control Plane MVP (separate package/repo):** Implement provisioning via the Neon and Fly Sprites APIs, custom subdomain routing, the central heartbeat ticker, scoped LLM budget proxying, and staged wave rollouts with pre-upgrade checkpoints.
 - **Phase 3 — Ecosystem & BYOS extensions:** Wire 1-click plugin install rollbacks using Sprite checkpoints, and build the lightweight outbound `owneverything-worker` daemon for customers running 24/7 personal subscriptions on their own hardware.
 

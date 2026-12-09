@@ -4,7 +4,7 @@ import type { Workspace } from "./workspace.ts";
 /** Maximum inbound webhook request body size (256 KiB). */
 export const MAX_INBOUND_HOOK_BYTES = 256 * 1024;
 
-class PayloadTooLargeError extends Error {
+export class PayloadTooLargeError extends Error {
   constructor() {
     super("Payload too large");
     this.name = "PayloadTooLargeError";
@@ -12,7 +12,7 @@ class PayloadTooLargeError extends Error {
 }
 
 /** Reads raw bytes from a Request body stream without exceeding `maxBytes`. */
-async function readBoundedBytes(
+export async function readBoundedBytes(
   request: Request,
   maxBytes: number,
 ): Promise<Buffer> {

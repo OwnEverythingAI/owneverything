@@ -8,8 +8,11 @@ lists everyone with a role you can change and a button to revoke access;
 **Invitations** lists the links you created with their status. Role changes and
 revocations ask you to confirm first.
 
-- **Owner:** administers memberships and invitations, and edits business records.
+- **Owner:** administers memberships and invitations, edits business records,
+  and reviews and resolves the Approvals Inbox.
 - **Editor:** edits business records but cannot administer workspace access.
+  Editors resolve approvals only when the role map grants them approval access
+  ([team approvals](approvals.md#who-can-review-and-resolve)).
 - **Viewer:** reads business records. An individual document grant cannot elevate
   a viewer into an editor.
 

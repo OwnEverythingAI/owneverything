@@ -468,11 +468,72 @@ test(
       );
     assert.equal(requestedEvents.length, 1);
 
-    // 5. List, get, count + non-owner refusal.
-    await assert.rejects(
-      runtime.execute("workspace.approval.list", {}, editor),
-      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    // 5. List, get, count. An editor granted approval access reviews beside
+    // owners (ADR 0063); an editor without the grant, a viewer whatever its
+    // grants, and non-human actors are refused.
+    const editorPage = WorkspaceApprovalPage.parse(
+      await runtime.execute("workspace.approval.list", {}, editor),
     );
+    assert.deepEqual(
+      editorPage.rows.map((row) => row.id),
+      [pendingOutcome.approvalId],
+    );
+    const ungrantedEditor = await seedMember(organizationId, "editor", [
+      "customer:read",
+      "customer:write",
+    ]);
+    const grantedViewer = await seedMember(organizationId, "viewer", [
+      "customer:read",
+      APPROVAL_READ,
+      APPROVAL_MANAGE,
+    ]);
+    const refused: Principal[] = [
+      ungrantedEditor,
+      grantedViewer,
+      {
+        organizationId,
+        actor: { kind: "agent", id: agentId },
+        permissions: [APPROVAL_READ, APPROVAL_MANAGE],
+      },
+      {
+        organizationId,
+        actor: { kind: "service", id: "approvals-test" },
+        permissions: [APPROVAL_READ, APPROVAL_MANAGE],
+      },
+    ];
+    for (const principal of refused) {
+      for (const [action, input] of [
+        ["workspace.approval.list", {}],
+        ["workspace.approval.count", {}],
+        ["workspace.approval.get", { id: pendingOutcome.approvalId }],
+      ] as const)
+        await assert.rejects(
+          runtime.execute(action, input, principal),
+          (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+        );
+      for (const action of [
+        "workspace.approval.approve",
+        "workspace.approval.reject",
+      ])
+        await assert.rejects(
+          runtime.execute(
+            action,
+            { id: pendingOutcome.approvalId },
+            principal,
+            randomUUID(),
+          ),
+          (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+        );
+      await assert.rejects(
+        runtime.execute(
+          "workspace.approval.batchApprove",
+          { ids: [pendingOutcome.approvalId] },
+          principal,
+          randomUUID(),
+        ),
+        (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+    }
     const count = WorkspaceApprovalPendingCount.parse(
       await runtime.execute("workspace.approval.count", {}, owner),
     );

@@ -46,14 +46,23 @@ export const APPROVAL_MANAGE = "approval:manage";
 type ApprovalRow = typeof workspaceApprovals.$inferSelect;
 type ApprovalView = z.infer<typeof WorkspaceApproval>;
 
-async function liveOwner(_input: unknown, ctx: ActionContext) {
-  if (
-    ctx.actor.kind !== "user" ||
-    (await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)) !== "owner"
-  ) {
+/**
+ * Approvals are reviewed and resolved by people (ADR 0063). The runtime has
+ * already checked `approval:read` or `approval:manage` against the host's role
+ * map; this rechecks the member's role inside the transaction so a demotion
+ * or removal takes effect at once. Owners always qualify. Editors qualify
+ * when the role map grants them the permission. Viewers, agents and services
+ * never do, whatever a role map says.
+ */
+async function liveApprover(_input: unknown, ctx: ActionContext) {
+  const role =
+    ctx.actor.kind === "user"
+      ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)
+      : null;
+  if (role !== "owner" && role !== "editor") {
     throw new ActionError(
       "FORBIDDEN",
-      "Only workspace owners can review and resolve approvals",
+      "Only workspace owners, and editors granted approval access, can review and resolve approvals",
     );
   }
 }
@@ -305,14 +314,14 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.list",
     description:
-      "Owners only: list pending or resolved agent action approval requests, newest first.",
+      "Owners and editors granted approval access: list pending or resolved agent action approval requests, newest first.",
     permission: APPROVAL_READ,
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
     input: ListWorkspaceApprovals,
     output: WorkspaceApprovalPage,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       const cursor = input.after ? parseCursor(input.after) : null;
       const rows = await ctx.tx
@@ -356,14 +365,15 @@ export function registerApprovalActions(
 
   actions.register("workspace", {
     name: "workspace.approval.get",
-    description: "Owners only: read one agent action approval request by ID.",
+    description:
+      "Owners and editors granted approval access: read one agent action approval request by ID.",
     permission: APPROVAL_READ,
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
     input: GetWorkspaceApproval,
     output: WorkspaceApproval,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       const [row] = await ctx.tx
         .select()
@@ -383,14 +393,14 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.count",
     description:
-      "Owners only: count pending agent action approval requests up to limit.",
+      "Owners and editors granted approval access: count pending agent action approval requests up to limit.",
     permission: APPROVAL_READ,
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
     input: CountWorkspaceApprovals,
     output: WorkspaceApprovalPendingCount,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       const rows = await ctx.tx
         .select({ id: workspaceApprovals.id })
@@ -412,7 +422,7 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.approve",
     description:
-      "Owners only: approve a pending agent action and execute its stored (or edited) input atomically.",
+      "Owners and editors granted approval access: approve a pending agent action and execute its stored (or edited) input atomically.",
     permission: APPROVAL_MANAGE,
     mutation: true,
     riskTier: "admin",
@@ -420,7 +430,7 @@ export function registerApprovalActions(
     personalAiCallable: true,
     input: ApproveWorkspaceApproval,
     output: WorkspaceApproval,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       if (
         ctx.actor.kind === "user" &&
@@ -446,7 +456,7 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.reject",
     description:
-      "Owners only: reject a pending agent action approval request without executing it.",
+      "Owners and editors granted approval access: reject a pending agent action approval request without executing it.",
     permission: APPROVAL_MANAGE,
     mutation: true,
     riskTier: "admin",
@@ -454,7 +464,7 @@ export function registerApprovalActions(
     personalAiCallable: true,
     input: RejectWorkspaceApproval,
     output: WorkspaceApproval,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       if (
         ctx.actor.kind === "user" &&
@@ -535,7 +545,7 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.batchApprove",
     description:
-      "Owners only: approve multiple pending agent actions with per-item transactional isolation.",
+      "Owners and editors granted approval access: approve multiple pending agent actions with per-item transactional isolation.",
     permission: APPROVAL_MANAGE,
     mutation: true,
     riskTier: "admin",
@@ -543,7 +553,7 @@ export function registerApprovalActions(
     personalAiCallable: true,
     input: BatchApproveWorkspaceApprovals,
     output: BatchApproveWorkspaceApprovalsResult,
-    authorize: liveOwner,
+    authorize: liveApprover,
     handler: async (input, ctx) => {
       const results: BatchApproveResultItem[] = [];
       let approvedCount = 0;

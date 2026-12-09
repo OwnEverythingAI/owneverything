@@ -101,7 +101,7 @@ test("ApprovalsPage SSR enforces permissions and disables controls while loading
   );
   assert.match(
     editorHtml,
-    /Only workspace owners can review and resolve agent approvals/,
+    /Your role in this workspace does not include reviewing and\s+resolving agent approvals/,
   );
 
   const ownerClient: ActionClient = {
