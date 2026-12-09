@@ -216,15 +216,17 @@ export function DataTable<TData>({
             onChange={table.getToggleAllRowsSelectedHandler()}
           />
         ),
+        // The label makes the whole cell select the row, not open it.
         cell: ({ row }) => (
-          <input
-            type="checkbox"
-            aria-label={`Select row ${row.id}`}
-            checked={row.getIsSelected()}
-            disabled={!row.getCanSelect()}
-            onClick={(event) => event.stopPropagation()}
-            onChange={row.getToggleSelectedHandler()}
-          />
+          <label onClick={(event) => event.stopPropagation()}>
+            <input
+              type="checkbox"
+              aria-label={`Select row ${row.id}`}
+              checked={row.getIsSelected()}
+              disabled={!row.getCanSelect()}
+              onChange={row.getToggleSelectedHandler()}
+            />
+          </label>
         ),
       });
     }
@@ -391,7 +393,7 @@ export function DataTable<TData>({
           <thead>
             {table.getHeaderGroups().map((headerGroup) => (
               <tr key={headerGroup.id}>
-                {headerGroup.headers.map((header) => {
+                {headerGroup.headers.map((header, index) => {
                   const meta = columnMetaById.get(header.column.id);
                   const sorted = header.column.getIsSorted();
                   const canSort = header.column.getCanSort();
@@ -400,9 +402,16 @@ export function DataTable<TData>({
                   return (
                     <th
                       key={header.id}
-                      style={{
-                        width: isSelect ? 36 : header.getSize(),
-                      }}
+                      // The first data column takes the spare width: its size
+                      // is a floor. The others keep theirs, so the checkbox
+                      // column is the same width in every view.
+                      style={
+                        isSelect
+                          ? { width: 36 }
+                          : index === (selectable ? 1 : 0)
+                            ? { minWidth: header.getSize() }
+                            : { width: header.getSize() }
+                      }
                       className={[
                         isSelect ? "oe-table-select-col" : "",
                         isNumeric ? "is-numeric" : "",
