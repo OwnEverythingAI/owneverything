@@ -37,14 +37,20 @@ Modules and adapters do not read environment variables themselves.
    optional base URL (for `openai_compatible` or `ollama`), API key (optional
    for keyless local `ollama`/`openai_compatible`), and pick models from the
    curated list or enter custom model IDs enabled for that provider account.
-2. Curated models pre-fill default input/output cost estimates in integer
-   microUSD per million tokens (`1 USD = 1,000,000 microUSD`), which you can
-   override per model. Provider invoices remain authoritative.
-3. Save the connection, then choose **Queue validation**. The worker checks
-   credentials and model metadata without making a paid inference request.
-4. Configure a monthly budget and maximum concurrent attempts. A hypothetical
-   $10 budget is `10000000` microUSD. Each managed attempt must fit its full
-   reservation before the worker sends it.
+2. Curated models pre-fill default input/output cost estimates in US dollars
+   per million tokens, which you can override per model. Provider invoices
+   remain authoritative.
+3. Save the connection. Its panel stays open: choose **Queue validation**. The
+   worker checks credentials and model metadata without making a paid inference
+   request. To return to a connection later, open it from the **Provider
+   connections** list.
+4. Configure a monthly budget in US dollars and the maximum concurrent
+   attempts. Each managed attempt must fit its full reservation before the
+   worker sends it.
+
+The browser takes every amount in dollars. The actions and the database store
+whole microUSD (`1 USD = 1,000,000 microUSD`), so a $10 budget is
+`monthlyMicroUsd: 10000000` in `agents.budget.configure`.
 
 A validated connection means the credential could retrieve metadata for the
 selected models. It does not prove inference permission, balance, endpoint
@@ -72,30 +78,34 @@ zero-cost estimate, not a free provider guarantee.
 
 Monthly totals use UTC calendar months. Budget admission uses exact integer
 totals. At extreme amounts, displayed totals stop at the safe integer ceiling
-and the UI indicates that they are capped; admission still uses the full total.
+and the spend and held figures say that they are capped; admission still uses
+the full total.
 Outstanding reservations remain held
 across month boundaries. Reserved and uncertain attempts count against the
 concurrency limit. Unknown usage is never converted to zero. Operations displays
 recent attempts and run states without revealing private content.
 Workspace management permission does not bypass document or channel permissions.
 
-If a provider call fails or the worker stops, inspect the attempt.
+If a provider call fails or the worker stops, inspect the attempt: open it from
+**Usage and attempt history** to see its ID, provider, model, connection
+version, start time and outcome.
 An expired lease becomes uncertain when the worker resumes. Cancellation does
 not stop a request already submitted to a provider. Use **Reconcile attempt**
-after its original two-minute lease expires and only after checking provider
-records: enter confirmed input/output token counts
-and cost, and acknowledge the check. A confirmed request that was never sent
+in the attempt's panel after its original two-minute lease expires and only
+after checking provider records: enter confirmed input/output token counts
+and cost in dollars, and acknowledge the check. A confirmed request that was never sent
 can be reconciled to zero. Reconciliation records the result and releases the
 reservation; it does not issue a new request.
 
 ## Rotation, revocation and worker health
 
-Use **Configure or rotate key** to change connection metadata, allowed models,
-prices or credentials. Leave the key blank to retain it. Every saved change
+Open a connection from the **Provider connections** list and use **Configure
+or rotate key** to change connection metadata, allowed models, prices or
+credentials. Leave the key blank to retain it. Every saved change
 requires validation again; the browser clears entered keys after submission.
 The server returns only metadata.
 
-**Revoke connection** blocks new submissions and erases its current encrypted
+**Revoke connection**, in the same panel, blocks new submissions and erases its current encrypted
 credential. Already-authorized requests can still finish and incur cost. Preserve
 provider billing evidence for any uncertain attempt. A revoked connection's
 historical ledger remains available; create a new connection for future use.

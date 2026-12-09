@@ -1,129 +1,162 @@
+import { ClockCounterClockwise } from "@phosphor-icons/react/ClockCounterClockwise";
+import { Gauge } from "@phosphor-icons/react/Gauge";
+import { Plugs } from "@phosphor-icons/react/Plugs";
 import { Robot } from "@phosphor-icons/react/Robot";
-import { useState } from "react";
-import type { ModulePageProps, WebModule } from "@owneverything/core/web";
+import { useEffect, useState } from "react";
+import type {
+  ActionClient,
+  ModulePageProps,
+  WebModule,
+} from "@owneverything/core/web";
 import { manifest } from "./index.ts";
 import "./web.css";
-import { AgentOperationsPanel } from "./web-operations.tsx";
-import { McpConnectPanel } from "./web-mcp-connect.tsx";
-import { RegisteredAgentsPanel } from "./web-registered.tsx";
-import { AgentRunsPanel } from "./web-runs.tsx";
+import { AgentOperationsView } from "./web-operations.tsx";
+import { McpConnectView } from "./web-mcp-connect.tsx";
+import { RegisteredAgentsView } from "./web-registered.tsx";
+import { AgentRunsView } from "./web-runs.tsx";
 
-type AgentsView = "operations" | "mcp" | "registered" | "runs";
+/** Sidebar order. `id` is the `tab` value kept in the view state and in links. */
+const VIEWS = [
+  { id: "operations", title: "Workspace operations", icon: Gauge },
+  { id: "mcp", title: "Connect your AI", icon: Plugs },
+  { id: "registered", title: "Registered agents", icon: Robot },
+  { id: "runs", title: "Agent runs", icon: ClockCounterClockwise },
+] as const;
 
-function parseAgentsView(raw: unknown): AgentsView | null {
-  return raw === "operations" ||
-    raw === "mcp" ||
-    raw === "registered" ||
-    raw === "runs"
-    ? raw
-    : null;
-}
+type ViewState = Readonly<Record<string, unknown>>;
 
-function readTabFromLocation(): AgentsView | null {
-  if (typeof window === "undefined") return null;
-  const params = new URLSearchParams(window.location.search);
-  return parseAgentsView(params.get("tab"));
-}
-
-function Agents({
-  actions,
-  viewState,
-  confirm = async (request) => window.confirm(request.message),
-}: ModulePageProps) {
-  const canManageAgents = Boolean(actions?.permissions.includes("agent:manage"));
-  const canManageOperations = Boolean(
-    actions?.permissions.includes("agents:manage"),
-  );
-  const canConnectMcp = Boolean(
-    actions?.permissions.includes("personal-token:self") || canManageAgents,
-  );
-  const initialFromUrl =
-    parseAgentsView(viewState?.value?.tab) ?? readTabFromLocation();
-  const defaultView: AgentsView =
-    !canManageOperations && canConnectMcp ? "mcp" : "operations";
-  const isViewAllowed = (candidate: AgentsView) =>
-    candidate === "mcp" ? canConnectMcp : true;
-  const [localView, setLocalView] = useState<AgentsView>(
-    initialFromUrl && isViewAllowed(initialFromUrl)
-      ? initialFromUrl
-      : defaultView,
-  );
-  const urlView = parseAgentsView(viewState?.value?.tab);
-  const view: AgentsView =
-    urlView && isViewAllowed(urlView) ? urlView : localView;
-
-  function selectView(next: AgentsView) {
-    setLocalView(next);
-    viewState?.replace({ ...viewState.value, tab: next });
-  }
-
-  return (
-    <section className="module-page agents-page" aria-labelledby="agents-title">
+function Agents(props: ModulePageProps) {
+  return props.actions ? (
+    <AgentsWorkspace {...props} actions={props.actions} />
+  ) : (
+    <section className="module-page" aria-labelledby="agents-title">
       <div className="page-heading">
         <div>
           <h1 id="agents-title">Agents</h1>
           <p>
-            Connect your AI assistant over MCP, manage model providers and
-            budgets, and run autonomous workspace agents.
+            Connect your own AI assistant, manage model providers and budgets,
+            and run workspace agents.
           </p>
         </div>
       </div>
-      {actions ? (
-        <>
-          <nav className="agents-navigation" aria-label="Agent workspace">
-            <button
-              aria-current={view === "operations" ? "page" : undefined}
-              onClick={() => selectView("operations")}
-            >
-              Workspace operations
-            </button>
-            {canConnectMcp && (
-              <button
-                aria-current={view === "mcp" ? "page" : undefined}
-                onClick={() => selectView("mcp")}
-              >
-                Connect your AI (MCP)
-              </button>
-            )}
-            {canManageAgents && (
-              <button
-                aria-current={view === "registered" ? "page" : undefined}
-                onClick={() => selectView("registered")}
-              >
-                Registered agents
-              </button>
-            )}
-            {canManageOperations && (
-              <button
-                aria-current={view === "runs" ? "page" : undefined}
-                onClick={() => selectView("runs")}
-              >
-                Agent runs
-              </button>
-            )}
-          </nav>
-          {view === "operations" ? (
-            <AgentOperationsPanel
-              actions={actions}
-              confirm={confirm}
-              onOpenMcp={canConnectMcp ? () => selectView("mcp") : undefined}
-            />
-          ) : view === "mcp" ? (
-            <McpConnectPanel actions={actions} confirm={confirm} />
-          ) : view === "registered" ? (
-            <RegisteredAgentsPanel actions={actions} confirm={confirm} />
-          ) : (
-            <AgentRunsPanel actions={actions} />
-          )}
-        </>
-      ) : (
-        <div className="agents-card">
-          <h2>Connect your workspace</h2>
-          <p>
-            Sign in to a configured workspace to manage provider connections,
-            budgets, and registered agents.
-          </p>
+      <div className="empty-state">
+        <Robot size={20} aria-hidden="true" />
+        <h2>Connect your workspace</h2>
+        <p>
+          Sign in to a configured workspace to manage provider connections,
+          budgets and registered agents.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function AgentsWorkspace({
+  actions,
+  viewState,
+  navigation,
+  Dialog = "dialog",
+  // The shell always supplies its confirmation dialog. Without one, nothing destructive goes ahead.
+  confirm = async () => false,
+}: ModulePageProps & { actions: ActionClient }) {
+  const [local, setLocal] = useState<ViewState>({});
+  const state = viewState?.value ?? local;
+  function show(next: ViewState) {
+    setLocal(next);
+    viewState?.replace(next);
+  }
+  // Other apps link to a view as `/agents?tab=mcp`.
+  useEffect(() => {
+    const tab = new URLSearchParams(window.location.search).get("tab");
+    if (state["tab"] === undefined && VIEWS.some((entry) => entry.id === tab))
+      show({ tab });
+  }, []);
+
+  const can = (permission: string) => actions.permissions.includes(permission);
+  const manageOperations = can("agents:manage");
+  const manageAgents = can("agent:manage");
+  const allowed = {
+    operations: manageOperations,
+    mcp: can("personal-token:self") || manageAgents,
+    registered: manageAgents,
+    runs: manageOperations,
+  };
+  const views = VIEWS.filter((entry) => allowed[entry.id]);
+  const view = views.find((entry) => entry.id === state["tab"]) ?? views[0];
+
+  if (!view)
+    return (
+      <section className="module-page agents-page" aria-labelledby="agents-title">
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1 id="agents-title">Agents</h1>
+          </div>
+        </header>
+        <div className="view-body">
+          <div className="empty-state">
+            <Robot size={20} aria-hidden="true" />
+            <h2>Ask a workspace owner for access</h2>
+            <p>
+              Workspace owners manage provider connections, budgets and
+              registered agents.
+            </p>
+          </div>
         </div>
+      </section>
+    );
+
+  return (
+    <section className="module-page agents-page" aria-labelledby="agents-title">
+      {navigation?.render(
+        <nav className="side-nav-group" aria-label="Agents views">
+          <p className="side-nav-label">Views</p>
+          {views.map(({ id, title, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className="side-nav-item"
+              aria-current={id === view.id ? "page" : undefined}
+              onClick={() => {
+                show({ tab: id });
+                navigation?.close();
+              }}
+            >
+              <Icon size={16} aria-hidden="true" />
+              <span>{title}</span>
+            </button>
+          ))}
+        </nav>,
+      )}
+      {view.id === "operations" ? (
+        <AgentOperationsView
+          actions={actions}
+          confirm={confirm}
+          Dialog={Dialog}
+        />
+      ) : view.id === "mcp" ? (
+        <McpConnectView
+          actions={actions}
+          confirm={confirm}
+          openAgent={(agent) => show({ tab: "registered", agent })}
+          ownersManageRest={!manageOperations && !manageAgents}
+        />
+      ) : view.id === "registered" ? (
+        <RegisteredAgentsView
+          actions={actions}
+          confirm={confirm}
+          Dialog={Dialog}
+          agentId={typeof state["agent"] === "string" ? state["agent"] : ""}
+          agentTab={state["agentTab"]}
+          openAgent={(agent, agentTab) =>
+            show({
+              tab: "registered",
+              ...(agent ? { agent } : {}),
+              ...(agent && agentTab ? { agentTab } : {}),
+            })
+          }
+        />
+      ) : (
+        <AgentRunsView actions={actions} Dialog={Dialog} />
       )}
     </section>
   );
@@ -135,6 +168,6 @@ export const webModule = {
   icon: Robot,
   description:
     "Managed provider connections, usage budgets, role templates, runners, and registered agent identities.",
-  viewLabel: "Workspace operations",
+  layout: "workspace",
   component: Agents,
 } satisfies WebModule;

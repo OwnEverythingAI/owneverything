@@ -67,10 +67,11 @@ async function openOperations(page: Page) {
   ).toBeVisible();
 }
 
-async function configureBudget(page: Page, monthly: string) {
+/** Money is typed in dollars and saved as microUSD. */
+async function configureBudget(page: Page, dollars: string) {
   await page
-    .getByLabel("Monthly budget (microUSD)", { exact: true })
-    .fill(monthly);
+    .getByLabel("Monthly budget (USD)", { exact: true })
+    .fill(dollars);
   await page
     .getByLabel("Maximum concurrent attempts", { exact: true })
     .fill("20");
@@ -79,7 +80,7 @@ async function configureBudget(page: Page, monthly: string) {
     .click();
   await expect
     .poll(async () => (await operations(page)).budget?.monthlyMicroUsd)
-    .toBe(Number(monthly));
+    .toBe(Number(dollars) * 1_000_000);
 }
 
 async function addConnection(page: Page, provider: Provider, secret: string) {
@@ -98,11 +99,11 @@ async function addConnection(page: Page, provider: Provider, secret: string) {
   await form.getByLabel("API key", { exact: true }).fill(secret);
   await form.getByLabel("Model 1 ID", { exact: true }).fill(modelId);
   await form
-    .getByLabel("Model 1 input rate (microUSD / million)", { exact: true })
-    .fill("1000000");
+    .getByLabel("Model 1 input rate (USD per 1M tokens)", { exact: true })
+    .fill("1");
   await form
-    .getByLabel("Model 1 output rate (microUSD / million)", { exact: true })
-    .fill("1000000");
+    .getByLabel("Model 1 output rate (USD per 1M tokens)", { exact: true })
+    .fill("1");
   await form
     .getByRole("button", { name: "Save provider connection", exact: true })
     .click();
@@ -114,10 +115,17 @@ async function addConnection(page: Page, provider: Provider, secret: string) {
   return connection;
 }
 
-function connectionCard(page: Page, name: string): Locator {
-  return page
-    .locator("article.agents-connection")
-    .filter({ has: page.getByRole("heading", { name, exact: true }) });
+/** A connection opens in the side panel, which is named after it. */
+async function openConnection(page: Page, name: string): Promise<Locator> {
+  const panel = page.getByRole("dialog", { name, exact: true });
+  if (!(await panel.isVisible()))
+    await page.getByRole("button", { name, exact: true }).click();
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
+async function closePanel(page: Page) {
+  await page.getByRole("button", { name: "Close panel", exact: true }).click();
 }
 
 function fakeWorker(options: { secret: string }) {
@@ -181,12 +189,12 @@ async function validateConnection(
   connection: z.infer<typeof AgentConnection>,
   worker: ReturnType<typeof fakeWorker>,
 ) {
-  const card = connectionCard(page, connection.name);
-  await card
+  const panel = await openConnection(page, connection.name);
+  await panel
     .getByRole("button", { name: "Queue validation", exact: true })
     .click();
   await expect(
-    card.getByText("Validation queued", { exact: true }),
+    panel.getByText("Validation queued", { exact: true }),
   ).toBeVisible();
   await expect
     .poll(async () => {
@@ -196,10 +204,16 @@ async function validateConnection(
       )?.status;
     })
     .toBe("validated");
+  await closePanel(page);
   await page
-    .getByRole("button", { name: "Refresh operations", exact: true })
+    .getByRole("button", { name: "Refresh", exact: true })
     .click();
-  await expect(card.getByText("Validated", { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole("row")
+      .filter({ hasText: connection.name })
+      .getByText("Validated", { exact: true }),
+  ).toBeVisible();
 }
 
 async function assertNoOverflow(page: Page) {
@@ -230,7 +244,7 @@ for (const provider of ["anthropic", "openai"] as const) {
     await login(page);
     await page.goto("/agents");
     await openOperations(page);
-    await configureBudget(page, "10000000");
+    await configureBudget(page, "10");
     const connection = await addConnection(page, provider, secret);
     await validateConnection(page, connection, worker);
     expect(worker.calls).toEqual([{ provider, model: modelId, method: "GET" }]);
@@ -242,7 +256,7 @@ for (const provider of ["anthropic", "openai"] as const) {
       path: test.info().outputPath(`${provider}-operations-desktop.png`),
       fullPage: true,
     });
-    const card = connectionCard(page, connection.name);
+    const card = await openConnection(page, connection.name);
     await card
       .getByRole("button", { name: "Configure or rotate key", exact: true })
       .click();
@@ -251,26 +265,31 @@ for (const provider of ["anthropic", "openai"] as const) {
       exact: true,
     });
     await expect(
-      form.getByLabel("New API key (optional)", { exact: true }),
+      form.getByLabel("New API key", { exact: true }),
     ).toHaveValue("");
     await form
-      .getByLabel("New API key (optional)", { exact: true })
+      .getByLabel("New API key", { exact: true })
       .fill(rotated);
     await form
-      .getByLabel("Model 1 output rate (microUSD / million)", { exact: true })
-      .fill("2000000");
+      .getByLabel("Model 1 output rate (USD per 1M tokens)", { exact: true })
+      .fill("2.5");
     await form
       .getByRole("button", { name: "Save provider connection", exact: true })
       .click();
     await expect(form).toBeHidden();
+    // The panel is still open; the keyboard returns to the button that opened the form.
+    await expect(
+      card.getByRole("button", { name: "Configure or rotate key", exact: true }),
+    ).toBeFocused();
     const updated = (await operations(page)).connections.find(
       (value) => value.id === connection.id,
     )!;
     expect(updated.version).toBe(connection.version + 1);
     expect(updated.status).toBe("unchecked");
-    expect(updated.models[0]?.outputMicroUsdPerMillion).toBe(2000000);
+    expect(updated.models[0]?.outputMicroUsdPerMillion).toBe(2_500_000);
     worker.rotate(rotated);
     await validateConnection(page, updated, worker);
+    await openConnection(page, connection.name);
     await card
       .getByRole("button", { name: "Revoke connection", exact: true })
       .click();
@@ -293,6 +312,7 @@ for (const provider of ["anthropic", "openai"] as const) {
     await expect(
       card.getByRole("button", { name: "Queue validation", exact: true }),
     ).toBeDisabled();
+    await closePanel(page);
     await page.setViewportSize({ width: 390, height: 844 });
     await page
       .getByRole("button", { name: "Collapse sidebar", exact: true })
@@ -353,7 +373,7 @@ test("uncertain usage remains held until explicit owner reconciliation", async (
   await login(page);
   await page.goto("/agents");
   await openOperations(page);
-  await configureBudget(page, "10000000");
+  await configureBudget(page, "10");
   const connection = await addConnection(page, "anthropic", secret);
   await validateConnection(page, connection, worker);
 
@@ -397,9 +417,26 @@ test("uncertain usage remains held until explicit owner reconciliation", async (
   );
 
   await page
-    .getByRole("button", { name: "Refresh operations", exact: true })
+    .getByRole("button", { name: "Refresh", exact: true })
     .click();
-  const form = page.getByRole("form", {
+  // The attempt's row opens its panel, which holds its facts and the form.
+  const row = page.getByRole("button", {
+    name: `Attempt ${attempt.id}`,
+    exact: true,
+  });
+  await expect(
+    page.getByText("1 attempt has an unknown outcome", { exact: false }),
+  ).toBeVisible();
+  await row.click();
+  const panel = page.getByRole("dialog", {
+    name: "Provider attempt",
+    exact: true,
+  });
+  await expect(panel.getByText(attempt.id, { exact: true })).toBeVisible();
+  await expect(
+    panel.getByText(`${connection.name} · version ${connection.version}`),
+  ).toBeVisible();
+  const form = panel.getByRole("form", {
     name: `Reconcile attempt ${attempt.id}`,
     exact: true,
   });
@@ -408,6 +445,7 @@ test("uncertain usage remains held until explicit owner reconciliation", async (
   await expect(
     form.getByRole("button", { name: "Reconcile attempt", exact: true }),
   ).toBeDisabled();
+  await closePanel(page);
 
   const db2 = createDb(process.env["DATABASE_URL"]!);
   try {
@@ -425,16 +463,17 @@ test("uncertain usage remains held until explicit owner reconciliation", async (
   }
 
   await page
-    .getByRole("button", { name: "Refresh operations", exact: true })
+    .getByRole("button", { name: "Refresh", exact: true })
     .click();
+  await row.click();
   await expect(
     form.getByRole("button", { name: "Reconcile attempt", exact: true }),
   ).toBeEnabled();
   await form.getByLabel("Confirmed input tokens", { exact: true }).fill("120");
   await form.getByLabel("Confirmed output tokens", { exact: true }).fill("45");
   await form
-    .getByLabel("Confirmed cost (microUSD)", { exact: true })
-    .fill("165");
+    .getByLabel("Confirmed cost (USD)", { exact: true })
+    .fill("0.000165");
   await form
     .getByLabel("I checked this attempt against the provider’s records", {
       exact: true,
@@ -443,7 +482,9 @@ test("uncertain usage remains held until explicit owner reconciliation", async (
   await form
     .getByRole("button", { name: "Reconcile attempt", exact: true })
     .click();
+  // The panel stays on the attempt and shows its new state.
   await expect(form).toBeHidden();
+  await expect(panel.getByText("Reconciled", { exact: true })).toBeVisible();
   const reconciled = await operations(page);
   expect(
     reconciled.attempts.find((value) => value.id === attempt.id),

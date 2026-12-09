@@ -1,646 +1,319 @@
-.agents-page {
-  max-width: 1100px;
-  margin-inline: auto;
+/*
+ * Agents: only what the shared system does not cover. See docs/design-system.md.
+ */
+
+/* A message directly in a full-bleed body keeps the gutter the table cells have. */
+.agents-page > .view-body:not(.reading) > :is(.notice, .module-status) {
+  margin: 12px var(--gutter) 0;
 }
-.agents-card {
-  border: 1px solid var(--border, #deded9);
-  border-radius: 12px;
-  padding: 24px;
-  margin: 20px 0;
-  background: var(--card, #fff);
-  color: var(--text, #24252a);
+/* An agent's title takes the focus when its page opens, so reading starts there. It is not a control. */
+.agents-page > .view-header h1:focus-visible {
+  outline: none;
 }
-.agents-card h2 {
-  font-size: 16px;
-  margin-top: 0;
+
+/* A caption under a list of facts or a table keeps clear of it, and a table keeps clear of a form. */
+.agents-page :is(.record-properties, .table-scroll) + .record-caption {
+  margin-top: 8px;
 }
-.agents-card p {
-  line-height: 1.6;
-  max-width: 80ch;
+.agents-form + .table-scroll {
+  margin-top: 20px;
 }
-.agents-page label {
-  display: grid;
-  gap: 7px;
-  font-weight: 500;
-  margin-block: 15px;
-}
-.agents-page input:not([type="checkbox"], [type="radio"]),
-.agents-page textarea,
-.agents-page select {
-  width: 100%;
-  box-sizing: border-box;
-  font: inherit;
-  padding: 10px 12px;
-  border: 1px solid var(--border, #d1d1cb);
-  border-radius: 6px;
-  background-color: var(--card, #fff);
-  color: var(--text, inherit);
-}
-.agents-page select {
-  padding-right: 32px;
-}
-.agents-page textarea {
-  resize: vertical;
-  line-height: 1.5;
-}
-.agents-page fieldset {
-  border: 0;
-  padding: 0;
-  margin: 0;
-  min-width: 0;
-}
-.agents-page fieldset:disabled {
-  opacity: 0.8;
-}
-.agents-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  align-items: start;
-  gap: 20px;
-}
-.agents-page .agents-checkbox {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.agents-checkbox input {
-  width: 18px;
-  height: 18px;
-}
-.agents-status {
-  background: color-mix(in srgb, #4a7c59 14%, var(--card, #fff));
-  border: 1px solid color-mix(in srgb, #4a7c59 30%, var(--border, #deded9));
-  padding: 12px;
-  border-radius: 6px;
-}
-.agents-error {
-  background: color-mix(in srgb, #c24b3a 14%, var(--card, #fff));
-  border: 1px solid color-mix(in srgb, #c24b3a 32%, var(--border, #deded9));
-  color: var(--text, #813221);
-  padding: 12px;
-  border-radius: 6px;
+
+/* Identifiers a person copies or compares: agent IDs, model IDs, permissions. */
+.agents-id {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
-.agents-run {
-  padding-block: 24px;
-  border-top: 1px solid var(--border, #deded9);
-}
-.agents-run-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-.agents-run-heading h3 {
-  margin: 0;
-}
-.agents-muted,
-.agents-run-heading span {
-  color: var(--muted, #65665d);
-  font-size: 13px;
-}
-.agents-task {
-  padding: 12px 16px;
-  margin-block: 12px;
-  background: var(--sidebar, #fafafa);
-  border: 1px solid var(--border, #deded9);
-  border-radius: 8px;
-}
-.agents-actions,
-.agents-artifacts {
-  display: flex;
-  gap: 12px;
-  align-items: center;
-  flex-wrap: wrap;
-  margin-block: 16px;
-}
-.agents-page a {
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-.agents-page button:disabled {
-  cursor: not-allowed;
-}
-@media (max-width: 640px) {
-  .agents-grid {
-    grid-template-columns: 1fr;
-    gap: 0;
-  }
-  .agents-card {
-    padding: 16px;
-  }
-  .agents-actions button {
-    width: 100%;
-  }
-}
-.agents-navigation {
-  display: flex;
-  flex-wrap: nowrap;
-  gap: 6px;
-  padding: 5px;
-  margin-block: 22px 28px;
-  border-radius: 10px;
-  background: var(--sidebar, #fafafa);
-  border: 1px solid var(--border, #deded9);
-  width: fit-content;
-  max-width: 100%;
-  overflow-x: auto;
-}
-.agents-navigation button {
-  background: transparent;
-  border-color: transparent;
-  color: var(--muted, #65665d);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.agents-navigation button[aria-current="page"] {
-  background: var(--card, #fff);
-  color: var(--text, #25291f);
-  box-shadow: 0 1px 4px #00000018;
-}
-.agents-page button:focus-visible,
-.agents-page a:focus-visible,
-.agents-page input:focus-visible,
-.agents-page select:focus-visible {
-  outline: 2px solid var(--accent, #456c37);
-  outline-offset: 3px;
-}
-.agents-section-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.agents-section-heading h2,
-.agents-section-heading h3 {
-  margin-block: 0 5px;
-}
-.agents-section-heading p {
-  margin-block: 2px 12px;
+/* An ID that follows the name it belongs to. */
+.agents-id.agents-after-name {
   color: var(--muted);
-  font-size: 13px;
 }
-.agents-operations > .agents-section-heading > div > h2 {
-  font-size: 18px;
-}
-.agents-metrics {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-block: 22px;
-}
-.agents-metric {
-  border: 1px solid var(--border, #deded9);
-  padding: 18px;
-  border-radius: 10px;
-  background: var(--card, #fff);
-  overflow-wrap: anywhere;
-}
-.agents-metric p {
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--muted, #65665d);
-  margin-block: 0 10px;
-}
-.agents-metric strong {
-  font-size: 22px;
-  font-weight: 600;
-  letter-spacing: -0.02em;
-}
-.agents-notice {
-  background: color-mix(in srgb, #c8942a 14%, var(--card, #fff));
-  border: 1px solid color-mix(in srgb, #c8942a 35%, var(--border, #deded9));
-  padding: 12px 16px;
-  border-radius: 8px;
-  line-height: 1.6;
-}
-.agents-connection {
-  border-top: 1px solid var(--border, #deded9);
-  margin-top: 22px;
-  padding-top: 22px;
-}
-.agents-badge {
-  display: inline-flex;
-  align-items: center;
-  border: 1px solid var(--border, #deded9);
-  background: var(--sidebar, #fafafa);
-  color: var(--text, inherit);
-  border-radius: 20px;
-  padding: 5px 10px;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.agents-badge-validated,
-.agents-badge-settled,
-.agents-badge-reconciled {
-  background: color-mix(in srgb, #4a7c59 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, #4a7c59 36%, var(--border, #deded9));
-  color: var(--text, #345128);
-}
-.agents-badge-invalid,
-.agents-badge-uncertain {
-  background: color-mix(in srgb, #c8942a 18%, var(--card, #fff));
-  border-color: color-mix(in srgb, #c8942a 38%, var(--border, #deded9));
-  color: var(--text, #76521e);
-}
-.agents-badge-queued,
-.agents-badge-checking,
-.agents-badge-reserved {
-  background: color-mix(in srgb, var(--accent, #4969be) 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, var(--accent, #4969be) 35%, var(--border, #deded9));
-  color: var(--text, #375477);
-}
-.agents-badge-revoked {
-  background: color-mix(in srgb, #c24b3a 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, #c24b3a 36%, var(--border, #deded9));
-  color: var(--text, #813e2b);
-}
-.agents-model-list {
-  padding: 0;
-  margin-block: 16px;
-  list-style: none;
-}
-.agents-model-list li {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 20px;
-  padding: 8px 0;
-  overflow-wrap: anywhere;
-}
-.agents-model-list span {
-  color: var(--muted, #65665d);
-  font-size: 13px;
-}
-.agents-inset-form {
-  background: var(--sidebar, #fafafa);
-  border: 1px solid var(--border, #deded9);
-  border-radius: 10px;
-  padding: 20px;
-  margin-block: 20px;
-}
-.agents-inset-form h3 {
-  margin-top: 0;
-}
-.agents-model-editor {
-  display: grid;
-  grid-template-columns: minmax(130px, 1.2fr) repeat(2, minmax(100px, 1fr)) auto;
-  align-items: start;
-  gap: 12px;
-  margin-bottom: 18px;
-}
-.agents-model-editor label {
-  font-size: 12px;
-  margin: 0;
-}
-.agents-model-editor button {
-  margin-top: 22px;
-}
-.agents-rate-field {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-.agents-rate-hint {
-  font-size: 12px;
-}
-.agents-presets {
-  margin-block: 10px 18px;
-}
-.agents-preset-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 10px;
-}
-.agents-preset-grid.agents-mcp-presets {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-top: 14px;
-}
-.agents-page .agents-preset-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  margin: 0;
-  padding: 14px;
-  border: 1px solid var(--border, #deded9);
-  border-radius: 8px;
-  background: var(--card, #fff);
-  cursor: pointer;
-  min-width: 0;
-}
-.agents-page .agents-preset-card.is-selected {
-  border-color: var(--accent, #4969be);
-  background: color-mix(in srgb, var(--accent, #4969be) 7%, var(--card, #fff));
-}
-.agents-page .agents-preset-card input[type="checkbox"],
-.agents-page .agents-preset-card input[type="radio"] {
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  margin: 2px 0 0;
-  flex: 0 0 auto;
-  accent-color: var(--accent, #4969be);
-}
-.agents-preset-body {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-  font-weight: 400;
-}
-.agents-preset-body strong {
-  font-weight: 600;
-  font-size: 14px;
-}
-.agents-preset-actions {
-  margin-block: 10px 8px;
-}
-.agents-permission-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 18px;
-}
-.agents-permission-grid .agents-checkbox {
-  margin-block: 6px;
-}
-.agents-mcp-connect {
-  margin-top: 24px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border, #deded9);
-}
-.agents-mcp-connect h4 {
-  margin-top: 0;
-}
-.agents-code-block {
-  margin: 12px 0;
-  padding: 12px 14px;
-  border: 1px solid var(--border, #deded9);
-  border-radius: 8px;
-  background: var(--sidebar, #fafafa);
-  font-family: ui-monospace, monospace;
-  font-size: 12px;
-  line-height: 1.5;
-  overflow-x: auto;
-  max-width: 100%;
-  box-sizing: border-box;
-}
-.agents-danger {
-  color: var(--danger, #813e2b);
-}
-.agents-empty {
-  margin-top: 16px;
-}
-.agents-operations-grid {
-  gap: 20px;
-}
-.agents-operations-grid > .agents-card {
-  margin-block: 0 20px;
-}
-.agents-facts {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: baseline;
-  gap: 10px 18px;
-  margin: 16px 0;
-  font-size: 13px;
-}
-.agents-facts dt {
-  color: var(--muted, #65665d);
-}
-.agents-facts dd {
-  margin: 0;
-  overflow-wrap: anywhere;
+.agents-figure {
   font-variant-numeric: tabular-nums;
 }
-.agents-table-scroll {
-  overflow-x: auto;
-  max-width: 100%;
-}
-.agents-table {
-  width: 100%;
-  border-collapse: collapse;
-  text-align: left;
-  font-size: 13px;
-  line-height: 1.6;
-}
-.agents-table th,
-.agents-table td {
-  border-bottom: 1px solid var(--border, #deded9);
-  padding: 14px 12px;
-  vertical-align: top;
-}
-.agents-table thead th {
-  color: var(--muted, #65665d);
-  font-size: 12px;
-  font-weight: 600;
-  background: var(--sidebar, #fafafa);
-  white-space: nowrap;
-}
-.agents-table tbody th {
-  font-weight: 500;
-}
-.agents-table th:first-child,
-.agents-table td:first-child {
-  padding-left: 0;
-}
-.agents-table th > span {
-  display: block;
-}
-.agents-identifier {
-  font-size: 12px;
-  font-family: ui-monospace, monospace;
-  overflow-wrap: anywhere;
-}
-.agents-sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-@media (max-width: 850px) {
-  .agents-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .agents-model-editor {
-    grid-template-columns: 1fr 1fr;
-  }
-  .agents-model-editor > label:first-child {
-    grid-column: 1 / -1;
-  }
-}
-@media (max-width: 640px) {
-  .agents-navigation {
-    width: 100%;
-    box-sizing: border-box;
-  }
-  .agents-navigation button {
-    flex: 1;
-    padding-inline: 8px;
-    font-size: 13px;
-  }
-  .agents-metric {
-    padding: 14px;
-  }
-  .agents-metric strong {
-    font-size: 18px;
-  }
-  .agents-operations-grid {
-    gap: 0;
-  }
-  .agents-inset-form {
-    padding: 14px;
-  }
-  .agents-model-editor {
-    grid-template-columns: 1fr;
-  }
-  .agents-section-heading > button {
-    width: 100%;
-  }
-}
-
-.agents-template-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px;
-  margin-block: 16px;
-}
-.agents-template-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  border: 1px solid var(--border, #deded9);
-  border-radius: 10px;
-  padding: 18px;
-  background: var(--sidebar, #fafafa);
-}
-.agents-template-card h3 {
-  margin: 0;
-  font-size: 15px;
-}
-.agents-template-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.agents-chip {
+/* A member in a table cell: their avatar, then their name. */
+.agents-member {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
-  border: 1px solid var(--border, #deded9);
-  border-radius: 999px;
-  background: var(--card, #fff);
-  color: var(--muted, #65665d);
-  font-size: 11px;
-}
-.agents-template-foot {
-  margin-top: auto;
-  padding-top: 6px;
-}
-.agents-budget-presets {
-  display: flex;
-  flex-wrap: wrap;
   gap: 6px;
-  margin: 12px 0 4px;
+  vertical-align: middle;
 }
-.agents-budget-presets button {
-  padding: 4px 9px;
-  font-size: 12px;
-  border: 1px solid var(--border, #deded9);
+/* Text a runner or a member wrote: keep its line breaks. */
+.agents-prose {
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
-.agents-mcp-callout {
+
+/* A form in a reading view stops at a comfortable field width. */
+.agents-form {
+  max-width: 640px;
+}
+.agents-form h3:not(:first-child) {
+  margin-top: 8px;
+}
+.agents-form + .agents-form {
+  margin-top: 24px;
+}
+/* A titled group inside a form or a section: its heading, then its rows. */
+.agents-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.agents-group > p {
+  max-width: 76ch;
+}
+/* A hint hugs the field it explains. */
+.agents-page .record-fields label + .record-caption {
+  margin-top: 6px;
+}
+.agents-mono {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+/* The buttons that end a form or follow a code block. */
+.agents-actions {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px 20px;
-  padding: 16px 20px;
-  margin: 16px 0 4px;
-  border: 1px solid color-mix(in srgb, var(--accent, #4969be) 32%, var(--border, #deded9));
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--accent, #4969be) 6%, var(--card, #fff));
+  align-items: center;
+  gap: 8px;
 }
-.agents-mcp-callout p {
-  margin: 4px 0 0;
+/* A group of choices inside a form: a quiet legend, then one choice per line. */
+.agents-fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
-.agents-mcp-ready {
-  margin: 18px 0;
-  padding: 18px;
+.agents-fieldset > legend {
+  margin-bottom: 8px;
+  padding: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
 }
-.agents-mcp-ready h3 {
-  margin-top: 0;
+.agents-options {
+  display: grid;
+  gap: 8px;
 }
-.agents-grant-row {
+.agents-options > label {
   display: flex;
-  flex-wrap: wrap;
-  gap: 12px 24px;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 400;
+}
+.agents-options > label > input {
+  margin-top: 3px;
+}
+.agents-permissions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 24px;
+  margin-top: 12px;
+}
+/* The hints around the choices keep clear of them. */
+.agents-fieldset > .record-caption {
+  margin-bottom: 8px;
+}
+.agents-permissions + .record-caption {
+  margin: 12px 0 0;
+}
+.agents-permissions > label {
+  align-items: flex-start;
+}
+.agents-permissions > label > input {
+  margin-top: 3px;
+}
+.agents-limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 16px 12px;
+}
+
+/* Grants: the resource on the left, its access on the right. */
+.agents-grants {
+  display: grid;
+  gap: 6px;
+  max-width: 640px;
+}
+.agents-grants > label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 280px);
   align-items: center;
+  gap: 12px;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 400;
 }
-.agents-badge-completed {
-  background: color-mix(in srgb, #4a7c59 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, #4a7c59 36%, var(--border, #deded9));
-  color: var(--text, #345128);
+.agents-grants > label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.agents-badge-running {
-  background: color-mix(in srgb, var(--accent, #4969be) 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, var(--accent, #4969be) 35%, var(--border, #deded9));
-  color: var(--text, #375477);
+/* The select that adds a row sits under the rows, as wide as their access column. */
+.agents-add {
+  width: 280px;
+  max-width: 100%;
 }
-.agents-badge-failed,
-.agents-badge-cancelled {
-  background: color-mix(in srgb, #c24b3a 16%, var(--card, #fff));
-  border-color: color-mix(in srgb, #c24b3a 36%, var(--border, #deded9));
-  color: var(--text, #813e2b);
+
+/* Allowed models in the connection form: ID, two rates and a remove button per row. */
+.agents-models {
+  display: grid;
+  gap: 12px;
 }
-.agents-badge-paused {
-  background: color-mix(in srgb, #c8942a 18%, var(--card, #fff));
-  border-color: color-mix(in srgb, #c8942a 38%, var(--border, #deded9));
-  color: var(--text, #76521e);
+.agents-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(0, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
 }
-@media (max-width: 860px) {
-  .agents-preset-grid.agents-mcp-presets {
-    grid-template-columns: 1fr;
+/* The remove button is shorter than the fields; it centres on them. */
+.agents-model-row > .icon-button {
+  margin-bottom: calc((var(--control-h-lg) - var(--control-h)) / 2);
+}
+
+/* In a table whose second column is a sentence, that column takes the room and truncates there. */
+.agents-wide-second td:nth-child(2) {
+  width: 100%;
+  min-width: 240px;
+  max-width: 0;
+}
+/* On a narrow list that column leaves (`col-secondary`) and the sentence folds under the name, where it wraps. */
+.agents-folded {
+  display: none;
+}
+@container (max-width: 560px) {
+  /* The name gives way first, so the facts beside it stay in view. */
+  .agents-page > .view-body .list-table td:first-child {
+    width: 100%;
+    max-width: 0;
   }
-}
-@media (max-width: 720px) {
-  .agents-template-grid,
-  .agents-preset-grid,
-  .agents-permission-grid {
-    grid-template-columns: 1fr;
+  .agents-folded {
+    display: block;
+    white-space: normal;
+  }
+  .agents-wide-second td:first-child {
+    padding-block: 8px;
   }
 }
 
-/*
- * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
- * cascade layer (below the design system) until this screen adopts the
- * system classes; move a rule out of this block when it does, and delete the
- * block when it is empty. See docs/design-system.md.
- */
-@layer base, legacy, system;
-@layer legacy {
-  .agents-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
+/* A connection's rates: in a narrow panel the headings and a long model ID wrap, so all three columns fit. */
+.agents-rates :is(th, td:first-child) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* The side panel: a title with its state, stacked blocks under it, and facts before a form. */
+.agents-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+.agents-stack > :is(.notice, .agents-secret) {
+  margin-bottom: 0;
+}
+.agents-facts {
+  margin-bottom: 20px;
+}
+
+/* Setup as numbered steps. */
+.agents-steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 24px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: agents-step;
+}
+.agents-steps > li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-left: 36px;
+  counter-increment: agents-step;
+}
+.agents-steps > li::before {
+  content: counter(agents-step);
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  border-radius: 50%;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.agents-steps h3 {
+  line-height: var(--control-h-sm);
+}
+.agents-steps p {
+  max-width: 76ch;
+}
+
+/* Text to copy into another tool: a client configuration, a prompt or a secret. */
+.agents-code {
+  display: block;
+  max-width: 76ch;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.agents-code > code {
+  font-size: inherit;
+}
+
+/* A secret the server shows once: it stands out until it is dismissed. */
+.agents-secret {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 24px;
+  padding: 14px 16px;
+  border-radius: var(--r-lg);
+  background: var(--success-soft);
+}
+.agents-secret > .agents-code {
+  background: var(--card);
+}
+
+@media (max-width: 700px) {
+  .agents-permissions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agents-grants {
+    gap: 12px;
+  }
+  .agents-grants > label {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .agents-add {
     width: 100%;
-    max-width: none;
-    margin: 12px 0;
-    padding: 56px 24px;
-    background: none;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--r-lg);
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.55;
-    text-align: center;
-    opacity: 1;
+  }
+  .agents-model-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  }
+  .agents-model-row > label:first-child {
+    grid-column: 1 / -1;
   }
 }

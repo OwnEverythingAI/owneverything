@@ -8,9 +8,9 @@ export interface McpAccessPreset {
 export const MCP_ACCESS_PRESETS: readonly McpAccessPreset[] = [
   {
     id: "crm-memory",
-    label: "CRM + Shared Memory",
+    label: "CRM and shared memory",
     description:
-      "Read and update companies, contacts, deals, and shared business memory.",
+      "Read and update companies, contacts, deals and shared business memory.",
     permissions: [
       "customer:read",
       "customer:write",
@@ -25,9 +25,9 @@ export const MCP_ACCESS_PRESETS: readonly McpAccessPreset[] = [
   },
   {
     id: "workspace-operator",
-    label: "Full Workspace Operator",
+    label: "Full workspace operator",
     description:
-      "CRM, Memory, Projects, Support, Documents, Messaging, and Inbox (external sends still pause in Approvals).",
+      "CRM, Memory, Projects, Support, Documents, Messaging and Inbox. External sends still wait in Approvals.",
     permissions: [
       "customer:read",
       "customer:write",
@@ -53,9 +53,9 @@ export const MCP_ACCESS_PRESETS: readonly McpAccessPreset[] = [
   },
   {
     id: "read-only",
-    label: "Read-Only Analyst",
+    label: "Read-only analyst",
     description:
-      "Read workspace records across enabled apps with zero write permissions.",
+      "Read records across the enabled apps, with no write permissions.",
     permissions: [
       "customer:read",
       "person:read",

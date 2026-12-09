@@ -1,10 +1,7 @@
 import { useRef, useState } from "react";
 import { z } from "zod";
-import type { ActionClient } from "@owneverything/core/web";
-export const errorText = (error: unknown) =>
-  error instanceof Error
-    ? error.message
-    : "Unable to complete this action. Try again.";
+import { AgentIdentity, AgentIdentityPage } from "@owneverything/contracts";
+import { errorText, type ActionClient } from "@owneverything/core/web";
 /** Keep the same receipt key when retrying the same failed request. */
 export function useMutation(actions: ActionClient) {
   const attempt = useRef<{
@@ -37,6 +34,22 @@ export function useMutation(actions: ActionClient) {
     }
   }
   return { busy, error, execute };
+}
+/** Every registered agent. This list pages by cursor, not by the last ID. */
+export async function listAgents(actions: ActionClient) {
+  const rows: z.infer<typeof AgentIdentity>[] = [];
+  let after: string | null | undefined;
+  do {
+    const page = AgentIdentityPage.parse(
+      await actions.execute("workspace.agent.list", {
+        limit: 100,
+        ...(after ? { after } : {}),
+      }),
+    );
+    rows.push(...page.rows);
+    after = page.nextAfter;
+  } while (after);
+  return rows;
 }
 export async function listAll<
   T extends {

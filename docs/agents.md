@@ -34,7 +34,7 @@ pnpm worker
 
 ## Registered agents
 
-An agent that runs outside the workspace, such as a hosted assistant, is registered on the **Registered agents** tab of the Agents page, or with `workspace.agent.register` ([ADR 0058](adr/0058-registered-agent-identities.md)):
+An agent that runs outside the workspace, such as a hosted assistant, is registered with **Register agent** in the **Registered agents** view of Agents, or with `workspace.agent.register` ([ADR 0058](adr/0058-registered-agent-identities.md)):
 
 ```json
 { "action": "workspace.agent.register",
@@ -55,13 +55,21 @@ The ID is `agent:` followed by lowercase letters, digits and dashes, and never c
               "briefs": true } }
 ```
 
-- Channel and document space grants are read-only.
+- A channel or document space listed by ID alone is read-only. List it as `{ "id": "<ID>", "access": "write" }` to let the agent also post replies or write pages there.
 - `briefs` lets Memory publish briefs naming the agent and lets the agent read them. Without it, publishing a brief that names the agent is refused.
 - You must be able to read each resource you add. Direct conversations cannot be granted, and there are no wildcard or administration grants.
 
 Every call rechecks the grant, the enabled flag and the responsible member, who must still be an owner or editor and must themselves have access to any private resource. If the responsible member leaves or becomes a viewer, the agent and its credential stop working until an owner calls `workspace.agent.reassign` with a new owner or editor; the receipt records who made the change and the previous responsible member. Disable and enable with `workspace.agent.disable` and `.enable`. Each change publishes `workspace.agent.changed` with the agent ID and version only.
 
-Issue its credential from the same tab, or with `workspace.agentCredential.issue` as below. The tab shows the secret once and never again; dismissing the panel or reloading removes it. It also shows the credential's last use. Per-call history is in the web process's MCP audit log; there is no browser activity list.
+Open the agent from the list. Its page has three tabs, and the link in the address bar names the open one, so a reload or a shared link returns to it:
+
+- **Settings**: name, description, responsible member, autonomy policy, and the runner, triggers and limits. The monthly cap is entered in US dollars.
+- **Access**: grants and the credential. Only granted resources are listed; add one with **Add a project…**, **Add a channel…** or **Add a document space…**, choose its access, and save. Choosing **No access** removes the grant when you save.
+- **Runs**: queue a run by hand and see the agent's recent runs.
+
+A paused agent shows **Paused** in the list and on its page, with a **Resume agent** button at the top of the page. The built-in runner pauses an agent when it reaches its monthly cap.
+
+Issue the credential from the **Credential** section of the Access tab, or with `workspace.agentCredential.issue` as below. The page shows the secret once and never again; dismissing it or reloading removes it. The ticked permissions are the ones the credential holds; to change them, tick the new set and rotate, then give the agent the new secret. A disabled agent's credential cannot be issued or rotated, but it can still be revoked. The page also shows the credential's last use. Per-call history is in the web process's MCP audit log; there is no browser activity list.
 
 ## Remote agent credentials
 

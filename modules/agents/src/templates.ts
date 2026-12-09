@@ -94,7 +94,7 @@ export const AGENT_ROLE_TEMPLATES: readonly z.infer<typeof AgentRoleTemplate>[] 
     id: "support-triager",
     name: "Support Triager",
     description:
-      "Triages incoming support tickets and email threads, updates internal notes/status, and queues customer replies for human review.",
+      "Triages incoming support tickets and email threads, updates internal notes and status, and queues customer replies for human review.",
     defaultSlug: "support-triager",
     suggestedApps: ["support", "inbox", "memory", "projects", "crm"],
     defaultRunnerKind: "builtin",
