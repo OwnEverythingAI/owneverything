@@ -7,9 +7,9 @@ import {
   type CrmFilterGroup,
   type CrmSortSpec,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { errorText, type ActionClient, type ModulePageProps } from "@owneverything/core/web";
 import { createIdempotencyKey } from "@owneverything/ui";
-import { errorText, type CrmAttributeDef } from "./web-data.ts";
+import type { CrmAttributeDef } from "./web-data.ts";
 
 function splitCsvHeaderLine(csvText: string): string[] {
   const clean = csvText.startsWith("\uFEFF") ? csvText.slice(1) : csvText;
@@ -72,6 +72,20 @@ export async function exportCsvFile(
   }
   return { filename: result.filename, rowCount: result.rowCount };
 }
+
+/** What an import of each kind holds, and a sample whose headers map on their own. */
+const importSample = {
+  company: { noun: "companies", csv: "name,domain,industry\nAcme Corp,acme.example,Software" },
+  contact: {
+    noun: "contacts",
+    csv: "name,email,title,company domain\nAlex Morgan,alex@acme.example,Operations lead,acme.example",
+  },
+  deal: {
+    noun: "deals",
+    csv: "name,company domain,amount,stage\nAnnual renewal,acme.example,4250.00,discovery",
+  },
+  custom_record: { noun: "records", csv: "title\nFirst record" },
+} as const;
 
 export function ImportCsvDialog({
   open,
@@ -225,86 +239,80 @@ export function ImportCsvDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)}>
         <h2 id="crm-import-csv-title">Import CSV</h2>
         <p className="record-caption">
-          Upload or paste an RFC-4180 CSV file (up to 1,000 rows per import).
+          Upload or paste {importSample[targetKind].noun} as CSV with a header row. Each import
+          takes up to 1,000 rows.
         </p>
-        <label>
-          Choose CSV file
-          <input
-            type="file"
-            accept=".csv,text/csv"
-            disabled={importing}
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              if (!file) return;
-              void file.text().then((txt) => setCsvText(txt));
-            }}
-          />
-        </label>
-        <label>
-          CSV data
-          <textarea
-            aria-label="CSV content"
-            rows={5}
-            required
-            disabled={importing}
-            placeholder={"name,domain,industry\nAcme Corp,acme.example,Software"}
-            value={csvText}
-            onChange={(e) => setCsvText(e.target.value)}
-          />
-        </label>
-        <label>
-          Duplicate handling
-          <select
-            aria-label="Duplicate policy"
-            value={duplicatePolicy}
-            disabled={importing}
-            onChange={(e) =>
-              setDuplicatePolicy(
-                e.target.value as "skip" | "update" | "create",
-              )
-            }
-          >
-            <option value="skip">Skip existing duplicates</option>
-            <option value="update">Update matching records</option>
-            <option value="create">Create new records anyway</option>
-          </select>
-        </label>
-        {headers.length > 0 && (
-          <div className="crm-csv-mapping" aria-label="Column mapping">
-            {headers.map((h) => (
-              <div key={h} className="crm-csv-map-row">
-                <span>{h}</span>
-                <select
-                  aria-label={`Map ${h}`}
-                  value={mapping[h] ?? ""}
-                  disabled={importing}
-                  onChange={(e) =>
-                    setMapping((prev) => ({ ...prev, [h]: e.target.value }))
-                  }
-                >
-                  <option value="">Ignore column</option>
-                  {targetFieldOptions.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ))}
-          </div>
-        )}
-        {result && (
-          <div role="status" className="crm-save-status">
-            Imported: {result.created} created, {result.updated} updated,{" "}
-            {result.skipped} skipped.
-            {result.errors.length > 0 &&
-              ` First error (row ${result.errors[0]!.row}): ${result.errors[0]!.message}`}
-          </div>
-        )}
-        {error && <p role="alert">{error}</p>}
+        <fieldset className="record-fields">
+          <label>
+            Choose CSV file
+            <input
+              type="file"
+              accept=".csv,text/csv"
+              disabled={importing}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                void file.text().then((txt) => setCsvText(txt));
+              }}
+            />
+          </label>
+          <label>
+            CSV data
+            <textarea
+              aria-label="CSV content"
+              rows={5}
+              required
+              disabled={importing}
+              placeholder={importSample[targetKind].csv}
+              value={csvText}
+              onChange={(e) => setCsvText(e.target.value)}
+            />
+          </label>
+          <label>
+            Duplicate handling
+            <select
+              aria-label="Duplicate policy"
+              value={duplicatePolicy}
+              disabled={importing}
+              onChange={(e) =>
+                setDuplicatePolicy(
+                  e.target.value as "skip" | "update" | "create",
+                )
+              }
+            >
+              <option value="skip">Skip existing duplicates</option>
+              <option value="update">Update matching records</option>
+              <option value="create">Create new records anyway</option>
+            </select>
+          </label>
+          {headers.length > 0 && (
+            <div className="crm-csv-mapping" aria-label="Column mapping">
+              {headers.map((h) => (
+                <div key={h} className="crm-csv-map-row">
+                  <span>{h}</span>
+                  <select
+                    aria-label={`Map ${h}`}
+                    value={mapping[h] ?? ""}
+                    disabled={importing}
+                    onChange={(e) =>
+                      setMapping((prev) => ({ ...prev, [h]: e.target.value }))
+                    }
+                  >
+                    <option value="">Ignore column</option>
+                    {targetFieldOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ))}
+            </div>
+          )}
+        </fieldset>
         <div className="dialog-actions">
           <button
             type="button"
@@ -321,6 +329,15 @@ export function ImportCsvDialog({
           >
             {importing ? "Importing…" : "Import rows"}
           </button>
+          {result && (
+            <p role="status" className="notice">
+              Imported: {result.created} created, {result.updated} updated,{" "}
+              {result.skipped} skipped.
+              {result.errors.length > 0 &&
+                ` First error (row ${result.errors[0]!.row}): ${result.errors[0]!.message}`}
+            </p>
+          )}
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>

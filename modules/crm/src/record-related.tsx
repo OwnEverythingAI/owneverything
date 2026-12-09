@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { RecordLinkPage } from "@owneverything/contracts";
-import type { ActionClient, RecordPageProps } from "@owneverything/core/web";
-import { errorText } from "./web-data.ts";
+import { errorText, type ActionClient, type RecordPageProps } from "@owneverything/core/web";
+import { sentenceCase } from "./web-data.ts";
 
 type Subject = { type: "company" | "contact" | "deal"; id: string };
 type Link = z.infer<typeof RecordLinkPage>["rows"][number];
@@ -25,6 +25,7 @@ export function RecordRelated({
   records,
   revision,
   onChanged,
+  heading: Heading = "h4",
 }: {
   actions: ActionClient;
   subject: Subject;
@@ -32,6 +33,8 @@ export function RecordRelated({
   records: RecordPageProps["records"];
   revision: number;
   onChanged(): void;
+  /** One level below the section it sits in: `h3` on the record's own page. */
+  heading?: "h3" | "h4";
 }) {
   const [links, setLinks] = useState<Link[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
@@ -64,11 +67,11 @@ export function RecordRelated({
     <div className="crm-related">
       {subject.type === "deal" && <CreateFromDeal actions={actions} dealId={subject.id} companyId={companyId} onCreated={changed} />}
       <section className="crm-related-records" aria-label="Linked records">
-        <h4>
+        <Heading>
           Linked from CRM <span className="count">{links.length}{cursor ? "+" : ""}</span>
-        </h4>
+        </Heading>
         {!canRead && <p className="record-caption">You do not have access to CRM links.</p>}
-        {error && <p role="alert">{error}</p>}
+        {error && <p role="alert" className="form-error">{error}</p>}
         {links.map((link) => (
           <div className="crm-related-row" key={link.id}>
             {link.access === "visible" ? (
@@ -87,7 +90,11 @@ export function RecordRelated({
           </div>
         ))}
         {canRead && !links.length && !error && <p className="record-caption">Nothing linked yet.</p>}
-        {cursor && <button onClick={() => void load(cursor)}>More links</button>}
+        {cursor && (
+          <button aria-label="Load more links" onClick={() => void load(cursor)}>
+            Load more
+          </button>
+        )}
       </section>
       {subject.type === "company" && (
         <>
@@ -100,6 +107,7 @@ export function RecordRelated({
             name={(row) => String(row["subject"])}
             open={(row) => records.open({ module: "support", type: "ticket", id: row.id })}
             revision={revision}
+            heading={Heading}
           />
           <ModuleList
             title="Projects"
@@ -110,6 +118,7 @@ export function RecordRelated({
             name={(row) => String(row["name"])}
             open={(row) => records.open({ module: "projects", type: "project", id: row.id })}
             revision={revision}
+            heading={Heading}
           />
         </>
       )}
@@ -126,6 +135,7 @@ function ModuleList({
   name,
   open,
   revision,
+  heading: Heading,
 }: {
   title: string;
   permission: string;
@@ -135,6 +145,7 @@ function ModuleList({
   name(row: z.infer<typeof Named>[number]): string;
   open(row: z.infer<typeof Named>[number]): void;
   revision: number;
+  heading: "h3" | "h4";
 }) {
   const [rows, setRows] = useState<z.infer<typeof Named>>([]);
   const [error, setError] = useState("");
@@ -154,14 +165,14 @@ function ModuleList({
   if (!allowed) return null;
   return (
     <section className="crm-related-records" aria-label={title}>
-      <h4>
+      <Heading>
         {title} <span className="count">{rows.length}</span>
-      </h4>
+      </Heading>
       {error && <p className="record-caption">{title} are unavailable.</p>}
       {rows.map((row) => (
         <button className="crm-related-row" key={row.id} onClick={() => open(row)}>
           <span>{name(row)}</span>
-          <small>{row.status?.replace(/_/g, " ")}</small>
+          <small>{row.status && sentenceCase(row.status)}</small>
         </button>
       ))}
       {!rows.length && !error && <p className="record-caption">None linked to this company.</p>}
@@ -219,7 +230,7 @@ function CreateFromDeal({
           </button>
         )}
       </div>
-      {status && <p role="status" className="crm-save-status">{status}</p>}
+      {status && <p role="status" className="notice success">{status}</p>}
       {mode && (
         <form
           className="record-fields"
@@ -294,7 +305,6 @@ function CreateFromDeal({
               </label>
             )}
           </fieldset>
-          {error && <p role="alert">{error}</p>}
           <div className="dialog-actions">
             <button className="quiet" type="button" onClick={() => setMode(null)}>
               Cancel
@@ -302,6 +312,7 @@ function CreateFromDeal({
             <button className="primary" disabled={saving}>
               {saving ? "Creating…" : mode === "task" ? "Create linked task" : "Create linked ticket"}
             </button>
+            {error && <p role="alert" className="form-error">{error}</p>}
           </div>
         </form>
       )}

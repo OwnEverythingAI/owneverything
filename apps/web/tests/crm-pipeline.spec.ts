@@ -115,7 +115,7 @@ test("the pipeline board groups totals by currency, moves deals and rolls back s
   // Enter on a focused control activates it; with nothing focused it opens the row.
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await page.keyboard.press("Enter");
-  await expect(page.getByRole("dialog", { name: "Deal details", exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Deal", exact: true })).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -129,7 +129,7 @@ test("the record timeline logs activity, pages and surfaces next steps on Home",
       content: { kind: "note", body: `Earlier note ${String(n).padStart(2, "0")}` },
     });
   await page.goto(`/crm?recordModule=crm&recordType=deal&recordId=${usd.id}`);
-  const panel = page.getByRole("dialog", { name: "Deal details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Deal", exact: true });
   await panel.getByRole("tab", { name: "Activity", exact: true }).click();
   const timeline = panel.getByRole("list", { name: "Timeline" });
   await expect(timeline.getByText("Earlier note 25")).toBeVisible();
@@ -152,6 +152,10 @@ test("the record timeline logs activity, pages and surfaces next steps on Home",
   await composer.getByLabel("Next step", { exact: true }).fill(step);
   await composer.getByRole("button", { name: "Log next step", exact: true }).click();
   await expect(timeline.getByText(step)).toBeVisible();
+  // The due day is written as a day, not as an ISO date.
+  await expect(timeline.locator("li").filter({ hasText: step })).toContainText(
+    / · due [A-Z][a-z]{2} \d{1,2}/,
+  );
   await panel.getByRole("button", { name: "Close record panel", exact: true }).click();
 
   await page.goto("/");
@@ -171,7 +175,7 @@ test("tasks and tickets created from a deal are linked atomically and read-only 
     companyId: company.id,
   });
   await page.goto(`/crm?recordModule=crm&recordType=deal&recordId=${usd.id}`);
-  const panel = page.getByRole("dialog", { name: "Deal details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Deal", exact: true });
   await panel.getByRole("tab", { name: "Related", exact: true }).click();
   await panel.getByRole("button", { name: "Create ticket", exact: true }).click();
   const ticketForm = panel.getByRole("form", { name: "New ticket from deal" });
@@ -195,7 +199,7 @@ test("tasks and tickets created from a deal are linked atomically and read-only 
   await expect(timeline).toContainText(`${prefix} security questionnaire`);
   await expect(timeline).toContainText(`${prefix} order form`);
   await timeline.getByRole("button", { name: `${prefix} order form` }).click();
-  await expect(page.getByRole("dialog", { name: /task/i }).first()).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Task", exact: true })).toBeVisible();
 
   // Viewers can read the linked work but cannot log activity or create work.
   const context = await browser.newContext();
@@ -203,7 +207,7 @@ test("tasks and tickets created from a deal are linked atomically and read-only 
   try {
     await login(viewer, fixture.viewerEmail);
     await viewer.goto(`/crm?recordModule=crm&recordType=deal&recordId=${usd.id}`);
-    const readOnly = viewer.getByRole("dialog", { name: "Deal details", exact: true });
+    const readOnly = viewer.getByRole("dialog", { name: "Deal", exact: true });
     await readOnly.getByRole("tab", { name: "Activity", exact: true }).click();
     await expect(readOnly.getByRole("list", { name: "Timeline" })).toContainText(`${prefix} security questionnaire`);
     await expect(readOnly.getByRole("form", { name: "Log activity" })).toHaveCount(0);

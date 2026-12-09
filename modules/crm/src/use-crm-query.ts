@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActionClient } from "@owneverything/core/web";
+import { errorText, type ActionClient } from "@owneverything/core/web";
 import type { z } from "zod";
 import {
   CrmView,
   dealFilters,
-  errorText,
   readPermission,
   searchSchemas,
   type CrmRow,

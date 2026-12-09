@@ -6,6 +6,7 @@ import {
   type DealListFilters,
 } from "@owneverything/contracts";
 import {
+  errorText,
   formatDay,
   type ActionClient,
   type ModulePageProps,
@@ -18,7 +19,6 @@ import {
   type Pipeline,
   type PipelineStage,
 } from "./use-pipeline.ts";
-import { errorText } from "./web-data.ts";
 
 type Row = z.infer<typeof DealSearchPage>["rows"][number];
 type Column = { rows: Row[]; cursor: string | null; loading: boolean };
@@ -191,16 +191,16 @@ export function DealBoard({
   return (
     <div className="crm-board-wrap">
       {error && (
-        <p role="alert" className="crm-alert">
+        <p role="alert" className="notice danger">
           {error}
         </p>
       )}
       {conflict && (
-        <p role="alert" className="crm-alert">
+        <p role="alert" className="notice warn">
           {conflict}
         </p>
       )}
-      {notice && <p role="status" className="crm-save-status">{notice}</p>}
+      {notice && <p role="status" className="notice success">{notice}</p>}
       <div className="board crm-board" role="list" aria-label="Pipeline stages" aria-describedby="crm-board-help">
         {pipeline.stages.map((stage) => (
           <BoardColumn
@@ -234,8 +234,8 @@ export function DealBoard({
         ))}
       </div>
       <p className="view-footer crm-board-help" id="crm-board-help">
-        Drag a card to another stage, or use its stage menu. Totals cover every
-        matching deal and are grouped by currency.
+        {canWrite && "Drag a card to another stage, or use its stage menu. "}
+        Totals cover every matching deal and are grouped by currency.
       </p>
       <Dialog
         ref={lostDialog}
@@ -324,7 +324,7 @@ function BoardColumn({
       <header className="crm-column-head">
         <div className="crm-column-title">
           <span
-            className={`crm-stage-name stage-${stage.key} tone-${stageTone(pipeline, stage.key)}`}
+            className={`crm-stage-name crm-tone-${stageTone(pipeline, stage.key)}`}
           >
             {stage.label}
           </span>
@@ -369,7 +369,7 @@ function BoardColumn({
             <span className="crm-card-meta">
               <span className="crm-amount">{formatMinor(row.valueMinor, row.currency)}</span>
               {row.expectedCloseDate && (
-                <time dateTime={row.expectedCloseDate} title={row.expectedCloseDate}>
+                <time dateTime={row.expectedCloseDate}>
                   {formatDay(row.expectedCloseDate)}
                 </time>
               )}
@@ -399,8 +399,13 @@ function BoardColumn({
       {column.loading && <p role="status" className="record-caption">Loading…</p>}
       {!column.loading && !column.rows.length && <p className="crm-column-empty">No deals</p>}
       {column.cursor && (
-        <button className="quiet crm-column-more" disabled={column.loading} onClick={onMore}>
-          More {stage.label.toLowerCase()}
+        <button
+          className="quiet crm-column-more"
+          disabled={column.loading}
+          aria-label={`Load more ${stage.label.toLowerCase()}`}
+          onClick={onMore}
+        >
+          Load more
         </button>
       )}
     </section>

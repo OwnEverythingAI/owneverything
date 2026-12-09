@@ -1,10 +1,11 @@
 import "./crm.css";
-import type {
-  WebEmbedPickerProps,
-  WebEmbedRenderProps,
-  WebModule,
-  ModulePageProps,
-  RecordPageProps,
+import {
+  formatDay,
+  type WebEmbedPickerProps,
+  type WebEmbedRenderProps,
+  type WebModule,
+  type ModulePageProps,
+  type RecordPageProps,
 } from "@owneverything/core/web";
 import { z } from "zod";
 import {
@@ -17,14 +18,13 @@ import {
 import { Users } from "@phosphor-icons/react/Users";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { Plus } from "@phosphor-icons/react/Plus";
-import { ArrowUpRight } from "@phosphor-icons/react/ArrowUpRight";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { crmSearch } from "./search-web.ts";
 import { formatMinor } from "./money.ts";
 import { manifest } from "./index.ts";
 import { initialDeals } from "./demo-data.ts";
+import { fallbackPipeline, stageTone } from "./use-pipeline.ts";
 
-// Keep browser stylesheet loading out of native manifest/composition inspection.
 const LazyLiveCrmPage = lazy(() =>
   import("./live-web.tsx").then((m) => ({ default: m.LiveCrmPage })),
 );
@@ -119,7 +119,7 @@ function validateCrmListEmbedConfig(
 
 function CrmRecordPage(props: RecordPageProps) {
   return (
-    <Suspense fallback={<p role="status">Loading record…</p>}>
+    <Suspense fallback={<p className="module-status" role="status">Loading record…</p>}>
       <LazyCrmRecordView {...props} />
     </Suspense>
   );
@@ -127,7 +127,7 @@ function CrmRecordPage(props: RecordPageProps) {
 
 function CrmHomePage(props: ModulePageProps) {
   return (
-    <Suspense fallback={<p role="status">Loading CRM next steps…</p>}>
+    <Suspense fallback={<p className="module-status" role="status">Loading CRM next steps…</p>}>
       <LazyCrmHome {...props} />
     </Suspense>
   );
@@ -136,7 +136,7 @@ function CrmHomePage(props: ModulePageProps) {
 const stages = ["Discovery", "Qualified", "Proposal", "Negotiation", "Won"];
 function CrmPage(props: ModulePageProps) {
   return props.actions ? (
-    <Suspense fallback={<p role="status">Loading CRM…</p>}>
+    <Suspense fallback={<p className="module-status crm-page-status" role="status">Loading CRM…</p>}>
       <LazyLiveCrmPage {...props} actions={props.actions} />
     </Suspense>
   ) : (
@@ -172,53 +172,52 @@ function DemoCrmPage({ Dialog = "dialog" }: ModulePageProps) {
             <h1 id="crm-title">Deals</h1>
             <span className="count">{deals.length}</span>
           </div>
-          <p>Every relationship, moving forward.</p>
+          <p>Deals with their stage, owner, value and expected close.</p>
         </div>
-        <button
-          disabled={!ready}
-          className="primary"
-          onClick={() => open(null)}
-        >
-          <Plus size={16} />
-          New deal
-        </button>
-      </div>
-      <div className="view-toolbar">
-        <span className="view-tab active">All deals</span>
         <div className="toolbar-actions">
-          <label className="search">
-            <MagnifyingGlass size={16} />
-            <input
-              aria-label="Search deals"
-              placeholder="Search deals…"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </label>
-          <select
-            aria-label="Filter stage"
-            value={stage}
-            onChange={(e) => setStage(e.target.value)}
+          <button
+            disabled={!ready}
+            className="primary"
+            onClick={() => open(null)}
           >
-            <option>All stages</option>
-            {stages.map((s) => (
-              <option key={s}>{s}</option>
-            ))}
-          </select>
+            <Plus size={14} weight="bold" aria-hidden="true" />
+            New deal
+          </button>
         </div>
+      </div>
+      <div className="crm-demo-toolbar">
+        <label className="search crm-search">
+          <MagnifyingGlass size={14} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="Search deals"
+            placeholder="Search deals…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+        <select
+          aria-label="Filter stage"
+          className={`quiet${stage === "All stages" ? "" : " is-active"}`}
+          value={stage}
+          onChange={(e) => setStage(e.target.value)}
+        >
+          <option>All stages</option>
+          {stages.map((s) => (
+            <option key={s}>{s}</option>
+          ))}
+        </select>
       </div>
       <div className="table-scroll">
-        <table>
+        <table className="list-table">
           <thead>
             <tr>
-              <th>Deal / Company</th>
+              <th>Deal</th>
+              <th>Company</th>
               <th>Stage</th>
               <th>Owner</th>
               <th className="numeric">Value</th>
               <th>Close date</th>
-              <th>
-                <span className="sr-only">Open</span>
-              </th>
             </tr>
           </thead>
           <tbody>
@@ -230,23 +229,20 @@ function DemoCrmPage({ Dialog = "dialog" }: ModulePageProps) {
                     className="record-link"
                     onClick={() => open(d)}
                   >
-                    <span className={`company-avatar tone-${d.id % 4}`}>
-                      {d.company.slice(0, 1)}
-                    </span>
-                    <span>
-                      <strong>{d.name}</strong>
-                      <small>{d.company}</small>
-                    </span>
+                    {d.name}
                   </button>
                 </td>
+                <td className="muted">{d.company}</td>
                 <td>
-                  <span className={`stage stage-${d.stage.toLowerCase()}`}>
+                  <span
+                    className={`crm-stage crm-tone-${stageTone(fallbackPipeline, d.stage.toLowerCase())}`}
+                  >
                     {d.stage}
                   </span>
                 </td>
                 <td>
-                  <span className="owner">
-                    <span className="avatar">
+                  <span className="crm-owner-cell">
+                    <span className="avatar" aria-hidden="true">
                       {d.owner
                         .split(" ")
                         .map((n) => n[0])
@@ -256,27 +252,21 @@ function DemoCrmPage({ Dialog = "dialog" }: ModulePageProps) {
                   </span>
                 </td>
                 <td className="numeric">${d.amount.toLocaleString("en-US")}</td>
-                <td>{d.date}</td>
                 <td>
-                  <button
-                    disabled={!ready}
-                    className="icon-button"
-                    aria-label={`Open ${d.name}`}
-                    onClick={() => open(d)}
-                  >
-                    <ArrowUpRight size={16} />
-                  </button>
+                  <time dateTime={d.date}>{formatDay(d.date)}</time>
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
         {visible.length === 0 && (
-          <p className="empty-message">No deals match your search.</p>
+          <p className="module-empty">No deals match your search.</p>
         )}
       </div>
       <div className="table-footer">
-        <span>{visible.length} deals</span>
+        <span className="numeric">
+          {visible.length} {visible.length === 1 ? "deal" : "deals"}
+        </span>
         <span>Fictional demo data · Changes reset on refresh</span>
       </div>
       <Dialog ref={dialog} aria-labelledby="deal-dialog-title">
@@ -378,7 +368,7 @@ export const webModule = {
   records: [
     {
       type: "company",
-      title: "Company details",
+      title: "Company",
       component: CrmRecordPage,
       async resolve({ reference, actions }) {
         if (!actions.permissions.includes("customer:read")) return null;
@@ -398,7 +388,7 @@ export const webModule = {
     },
     {
       type: "contact",
-      title: "Contact details",
+      title: "Contact",
       component: CrmRecordPage,
       async resolve({ reference, actions }) {
         if (!actions.permissions.includes("person:read")) return null;
@@ -417,7 +407,7 @@ export const webModule = {
     },
     {
       type: "deal",
-      title: "Deal details",
+      title: "Deal",
       component: CrmRecordPage,
       async resolve({ reference, actions }) {
         if (!actions.permissions.includes("deal:read")) return null;
@@ -434,7 +424,7 @@ export const webModule = {
     },
     {
       type: "custom-record",
-      title: "Record details",
+      title: "Record",
       component: CrmRecordPage,
       async resolve({ reference, actions }) {
         if (!actions.permissions.includes("customer:read")) return null;
@@ -462,7 +452,7 @@ export const webModule = {
     {
       viewKey: "list",
       title: "CRM list",
-      description: "Live view of an Attio-style CRM List.",
+      description: "Live view of a CRM list as a table or board.",
       permission: "customer:read",
       validateConfig: validateCrmListEmbedConfig,
       component: CrmListEmbedPage,

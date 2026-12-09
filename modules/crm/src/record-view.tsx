@@ -15,7 +15,9 @@ import {
   CompanySizeBand,
 } from "@owneverything/contracts";
 import {
+  errorText,
   formatDay,
+  isUnavailable,
   type ActionClient,
   type RecordPageProps,
 } from "@owneverything/core/web";
@@ -37,13 +39,14 @@ import {
   CustomAttributeEditor,
 } from "./custom-object-dialogs.tsx";
 import { EnrichConfirmDialog } from "./enrichment-dialog.tsx";
+import { formatUsdAmount, parseUsdAmount } from "./usd.ts";
 import {
-  errorText,
   formInput,
   LIVE_INVALIDATION_EVENT,
   readPermission,
   recordName,
   schemas,
+  sentenceCase,
   SYSTEM_OBJECT_IDS,
   titles,
   writePermission,
@@ -91,6 +94,10 @@ function enrichmentDomainOrEmail(
   return null;
 }
 
+/** The badge tone for an enrichment job: only finished states carry a colour. */
+const enrichmentTone = (status: EnrichmentJob["status"]) =>
+  status === "completed" ? " success" : status === "failed" ? " danger" : "";
+
 function EnrichmentDetails({ job }: { job: EnrichmentJob | null }) {
   if (!job) return null;
   const result = (job.result ?? {}) as Record<string, unknown>;
@@ -121,7 +128,7 @@ function EnrichmentDetails({ job }: { job: EnrichmentJob | null }) {
       )}
       {description && <p className="record-caption">{description}</p>}
       {job.error && (
-        <p role="alert" className="crm-enrichment-error">
+        <p role="alert" className="form-error">
           {job.error}
         </p>
       )}
@@ -158,6 +165,7 @@ function LiveRecord({
   records,
   presentation = "peek",
   onChanged,
+  onUnavailable,
   draft,
   timelineContributions = [],
 }: RecordPageProps & {
@@ -170,7 +178,7 @@ function LiveRecord({
   const [lists, setLists] = useState<CrmListItem[]>([]);
   const [enrichmentJobs, setEnrichmentJobs] = useState<EnrichmentJob[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [failure, setFailure] = useState<unknown>(null);
   const [reload, setReload] = useState(0);
 
   const loadRecord = useCallback(async () => {
@@ -219,7 +227,7 @@ function LiveRecord({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setError("");
+    setFailure(null);
     setRecord(null);
     void loadRecord()
       .then(({ loaded, defs, objs, listRows, jobs }) => {
@@ -231,7 +239,7 @@ function LiveRecord({
         setEnrichmentJobs(jobs);
       })
       .catch((cause) => {
-        if (!cancelled) setError(errorText(cause));
+        if (!cancelled) setFailure(cause);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -261,16 +269,42 @@ function LiveRecord({
     };
   }, [actions, entity, reference.id]);
 
-  if (loading) return <p role="status">Loading {entity.replace("_", " ")}…</p>;
-  if (!record)
+  const unavailable = !loading && !record && isUnavailable(failure);
+  // The host then leaves out the sections other modules add under the message.
+  useEffect(() => {
+    if (!loading) onUnavailable?.(unavailable);
+  }, [loading, unavailable, onUnavailable]);
+
+  if (loading)
     return (
-      <div role="alert">
-        <p>{error || "Record unavailable"}</p>
+      <p role="status" className="module-status">
+        Loading {entity.replace("_", " ")}…
+      </p>
+    );
+  if (!record) {
+    // On its own page the message is the page's heading; in the panel it sits under the host's title.
+    const Title = presentation === "full" ? "h1" : "h3";
+    return (
+      <div
+        className={`empty-state${presentation === "full" ? " page-message" : ""}`}
+        role="alert"
+      >
+        <Title>
+          {unavailable
+            ? "This record is unavailable"
+            : "This record did not load"}
+        </Title>
+        <p>
+          {unavailable
+            ? "It was removed, or your role cannot open it."
+            : errorText(failure)}
+        </p>
         <button type="button" onClick={() => setReload((n) => n + 1)}>
           Retry
         </button>
       </div>
     );
+  }
 
   if (presentation === "full") {
     return (
@@ -490,7 +524,7 @@ function PeekRecordView({
             {latestJob && (
               <>
                 {" · "}
-                <span className="crm-enrichment-badge" data-status={latestJob.status}>
+                <span className={`badge crm-enrichment-badge${enrichmentTone(latestJob.status)}`}>
                   Enrichment: {latestJob.status}
                 </span>
               </>
@@ -502,6 +536,7 @@ function PeekRecordView({
             <button
               type="button"
               className="quiet"
+              title="Queue a lookup now"
               disabled={enriching}
               onClick={() => void triggerEnrich()}
             >
@@ -510,10 +545,11 @@ function PeekRecordView({
             <button
               type="button"
               className="quiet"
+              title="Set a domain or run agent research"
               disabled={enriching}
               onClick={() => setEnrichDialogOpen(true)}
             >
-              AI Enrich
+              Enrichment options
             </button>
           </div>
         )}
@@ -541,7 +577,7 @@ function PeekRecordView({
       {"stageKey" in record && (
         <p className="crm-record-summary">
           <span
-            className={`stage stage-${record.stageKey} tone-${stageTone(pipeline, record.stageKey)}`}
+            className={`crm-stage crm-tone-${stageTone(pipeline, record.stageKey)}`}
           >
             {stageLabel(record.stageKey)}
           </span>
@@ -549,16 +585,34 @@ function PeekRecordView({
             {formatMinor(record.valueMinor, record.currency)}
           </span>
           {record.expectedCloseDate && (
-            <span title={record.expectedCloseDate}>
-              Closes {formatDay(record.expectedCloseDate)}
-            </span>
+            <span>Closes {formatDay(record.expectedCloseDate)}</span>
           )}
         </p>
       )}
       <div
         className="view-tabs crm-record-tabs"
         role="tablist"
-        aria-label={`${entity} sections`}
+        aria-label={`${sentenceCase(customObjTitle)} sections`}
+        onKeyDown={(event) => {
+          const keys = tabs.map(([key]) => key);
+          const at = keys.indexOf(tab);
+          const next =
+            event.key === "ArrowRight"
+              ? keys[(at + 1) % keys.length]
+              : event.key === "ArrowLeft"
+                ? keys[(at + keys.length - 1) % keys.length]
+                : event.key === "Home"
+                  ? keys[0]
+                  : event.key === "End"
+                    ? keys[keys.length - 1]
+                    : undefined;
+          if (!next) return;
+          event.preventDefault();
+          setTab(next);
+          event.currentTarget
+            .querySelector<HTMLElement>(`#crm-tab-${next}`)
+            ?.focus();
+        }}
       >
         {tabs.map(([key, label]) => (
           <button
@@ -567,6 +621,7 @@ function PeekRecordView({
             id={`crm-tab-${key}`}
             aria-selected={tab === key}
             aria-controls={`crm-tabpanel-${key}`}
+            tabIndex={tab === key ? 0 : -1}
             className={`view-tab ${tab === key ? "active" : ""}`}
             onClick={() => setTab(key)}
           >
@@ -581,15 +636,15 @@ function PeekRecordView({
         hidden={tab !== "overview"}
       >
         <form
-          className="crm-peek-form"
+          className={`crm-peek-form${editable ? "" : " is-read-only"}`}
           onChange={(event) => {
-            const target = event.target as HTMLElement;
-            if (target.getAttribute("name") || target === event.currentTarget)
+            // The lookup's search box narrows its options; it is not part of the record.
+            if (!(event.target as HTMLElement).closest(".crm-lookup details"))
               setDirty(true);
           }}
           onSubmit={(event) => {
             event.preventDefault();
-            if (editable) void save(event.currentTarget);
+            if (editable && dirty && !saving) void save(event.currentTarget);
           }}
         >
           {isCustomRecord(record, entity) ? (
@@ -609,6 +664,7 @@ function PeekRecordView({
               entity={entity as Entity}
               record={record as CrmRecord}
               disabled={saving || !editable}
+              propertyList
               customAttributes={attrDefs}
               objects={objects}
             />
@@ -619,8 +675,6 @@ function PeekRecordView({
               preserved.
             </p>
           )}
-          {error && <p role="alert">{error}</p>}
-          {saved && <p role="status">Record saved.</p>}
           <div className="dialog-actions">
             <button
               className="quiet"
@@ -636,11 +690,24 @@ function PeekRecordView({
               Reload record
             </button>
             {editable && (
-              <button className="primary" disabled={saving}>
+              // Not `disabled`: the button keeps focus when a save clears the draft.
+              <button className="primary" aria-disabled={saving || !dirty}>
                 {saving
                   ? "Saving…"
                   : `Save ${entity === "custom_record" ? "record" : entity}`}
               </button>
+            )}
+            {error ? (
+              <p role="alert" className="form-error">
+                {error}
+              </p>
+            ) : (
+              saved &&
+              !dirty && (
+                <p role="status" className="notice success">
+                  Record saved.
+                </p>
+              )
             )}
           </div>
         </form>
@@ -777,7 +844,10 @@ function CustomRecordPeekFields({
   const [touched, setTouched] = useState(false);
 
   return (
-    <fieldset className="record-fields crm-record-fields" disabled={disabled}>
+    <fieldset
+      className="record-fields crm-record-fields property-list"
+      disabled={disabled}
+    >
       <label>
         Title
         <input
@@ -819,7 +889,7 @@ function CustomRecordPeekFields({
   );
 }
 
-/** Attio-grade two-column full-page Record Canvas with FIFO mutation queue + latest version ref. */
+/** The full-page record: main column and side rail, with a FIFO mutation queue and a latest-version ref. */
 function FullRecordCanvas({
   initialRecord,
   entity,
@@ -884,6 +954,15 @@ function FullRecordCanvas({
     "expectedCloseDate" in initialRecord
       ? (initialRecord.expectedCloseDate ?? "")
       : "",
+  );
+  const [valueDraft, setValueDraft] = useState(() =>
+    "valueMinor" in initialRecord ? formatUsdAmount(initialRecord.valueMinor) : "",
+  );
+  const [probabilityDraft, setProbabilityDraft] = useState(() =>
+    "probability" in initialRecord ? String(initialRecord.probability ?? "") : "",
+  );
+  const [sourceDraft, setSourceDraft] = useState(() =>
+    "source" in initialRecord ? (initialRecord.source ?? "") : "",
   );
   const [customDraft, setCustomDraft] = useState<Record<string, unknown>>(() => ({
     ...getCustomAttrs(initialRecord),
@@ -980,6 +1059,14 @@ function FullRecordCanvas({
           keep("expectedCloseDate") ? cur : nextCloseDate,
         );
       }
+      if ("valueMinor" in saved) {
+        const nextValue = formatUsdAmount(saved.valueMinor);
+        setValueDraft((cur) => (keep("valueMinor") ? cur : nextValue));
+        const nextProbability = String(saved.probability ?? "");
+        setProbabilityDraft((cur) => (keep("probability") ? cur : nextProbability));
+        const nextSource = saved.source ?? "";
+        setSourceDraft((cur) => (keep("source") ? cur : nextSource));
+      }
       setCustomDraft((prev) => {
         const serverAttrs = getCustomAttrs(saved);
         const merged: Record<string, unknown> = { ...serverAttrs };
@@ -1014,6 +1101,9 @@ function FullRecordCanvas({
       stageKey?: string;
       ownerId?: string | null;
       expectedCloseDate?: string | null;
+      valueMinor?: number;
+      probability?: number | null;
+      source?: string | null;
       customAttributes?: Record<string, unknown>;
     }) => {
       if (!canWrite) return;
@@ -1109,6 +1199,13 @@ function FullRecordCanvas({
                 ...(patch.expectedCloseDate !== undefined
                   ? { expectedCloseDate: patch.expectedCloseDate }
                   : {}),
+                ...(patch.valueMinor !== undefined
+                  ? { valueMinor: patch.valueMinor }
+                  : {}),
+                ...(patch.probability !== undefined
+                  ? { probability: patch.probability }
+                  : {}),
+                ...(patch.source !== undefined ? { source: patch.source } : {}),
                 ...(patch.customAttributes !== undefined
                   ? { customAttributes: patch.customAttributes }
                   : {}),
@@ -1191,9 +1288,12 @@ function FullRecordCanvas({
   const faviconUrl =
     "faviconUrl" in committed ? committed.faviconUrl ?? null : null;
   const displayTitle = getRecordTitle(committed);
+  const deal = "valueMinor" in committed ? committed : null;
 
   return (
     <article className="crm-record-canvas">
+      {/* The name is a field, so the page's heading is spoken only. */}
+      <h1 className="sr-only">{displayTitle}</h1>
       <header className="crm-record-header-card">
         <div className="crm-record-identity">
           {faviconUrl ? (
@@ -1254,11 +1354,23 @@ function FullRecordCanvas({
               {"email" in committed && committed.email && (
                 <span>{committed.email}</span>
               )}
+              {"stageKey" in committed && (
+                <>
+                  <span
+                    className={`crm-stage crm-tone-${stageTone(pipeline, committed.stageKey)}`}
+                  >
+                    {stageLabel(committed.stageKey)}
+                  </span>
+                  <span className="crm-amount">
+                    {formatMinor(committed.valueMinor, committed.currency)}
+                  </span>
+                  {committed.expectedCloseDate && (
+                    <span>Closes {formatDay(committed.expectedCloseDate)}</span>
+                  )}
+                </>
+              )}
               {latestJob && (
-                <span
-                  className="crm-enrichment-badge"
-                  data-status={latestJob.status}
-                >
+                <span className={`badge crm-enrichment-badge${enrichmentTone(latestJob.status)}`}>
                   Enrichment: {latestJob.status}
                 </span>
               )}
@@ -1277,29 +1389,33 @@ function FullRecordCanvas({
           </div>
         </div>
         <div className="crm-record-actions-bar">
-          {subject && (
-            <>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => setComposerKind("note")}
-              >
-                <NotePencil size={14} /> Note
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => setComposerKind("call")}
-              >
-                <Phone size={14} /> Call
-              </button>
-            </>
-          )}
+          {/* The composer these open is offered on the same terms. */}
+          {subject &&
+            actions.permissions.includes(permKey) &&
+            actions.permissions.includes("activity:write") && (
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => setComposerKind("note")}
+                >
+                  <NotePencil size={14} /> Note
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => setComposerKind("call")}
+                >
+                  <Phone size={14} /> Call
+                </button>
+              </>
+            )}
           {(entity === "company" || entity === "contact") && canWrite && (
             <>
               <button
                 type="button"
                 className="quiet"
+                title="Queue a lookup now"
                 disabled={enriching}
                 onClick={() => void triggerEnrich()}
               >
@@ -1308,10 +1424,11 @@ function FullRecordCanvas({
               <button
                 type="button"
                 className="quiet"
+                title="Set a domain or run agent research"
                 disabled={enriching}
                 onClick={() => setEnrichDialogOpen(true)}
               >
-                AI Enrich
+                Enrichment options
               </button>
             </>
           )}
@@ -1351,72 +1468,16 @@ function FullRecordCanvas({
         </div>
 
         <aside className="crm-record-rail" aria-label="Record details">
-          <section className="crm-rail-card" aria-label="Highlights">
-            <div className="crm-rail-card-head">
-              <h3>Highlights</h3>
-            </div>
-            <div className="crm-highlights-grid">
-              {"stageKey" in committed && (
-                <>
-                  <div className="crm-highlight-tile">
-                    <span>Stage</span>
-                    <strong>{stageLabel(committed.stageKey)}</strong>
-                  </div>
-                  <div className="crm-highlight-tile">
-                    <span>Value</span>
-                    <strong>
-                      {formatMinor(committed.valueMinor, committed.currency)}
-                    </strong>
-                  </div>
-                </>
-              )}
-              {"domain" in committed && (
-                <>
-                  <div className="crm-highlight-tile">
-                    <span>Domain</span>
-                    <strong>{committed.domain ?? "—"}</strong>
-                  </div>
-                  <div className="crm-highlight-tile">
-                    <span>Industry</span>
-                    <strong>{committed.industry ?? "—"}</strong>
-                  </div>
-                </>
-              )}
-              {"email" in committed && (
-                <>
-                  <div className="crm-highlight-tile">
-                    <span>Email</span>
-                    <strong>{committed.email ?? "—"}</strong>
-                  </div>
-                  <div className="crm-highlight-tile">
-                    <span>Title</span>
-                    <strong>{committed.title ?? "—"}</strong>
-                  </div>
-                </>
-              )}
-              {entity === "custom_record" && (
-                <div className="crm-highlight-tile">
-                  <span>Object</span>
-                  <strong>{objectLabel}</strong>
-                </div>
-              )}
-              <div className="crm-highlight-tile">
-                <span>Attributes</span>
-                <strong>{attrDefs.length} defined</strong>
-              </div>
-            </div>
-          </section>
-
           <section className="crm-rail-card" aria-label="Attributes">
             <div className="crm-rail-card-head">
-              <h3>Attributes</h3>
+              <h2>Attributes</h2>
               {canConfigure && (
                 <button
                   type="button"
                   className="quiet"
                   onClick={() => setAddAttrOpen(true)}
                 >
-                  + Add attribute
+                  <Plus size={14} aria-hidden="true" /> Add attribute
                 </button>
               )}
             </div>
@@ -1590,7 +1651,7 @@ function FullRecordCanvas({
                 </>
               )}
 
-              {entity === "deal" && (
+              {deal && (
                 <>
                   <div className="crm-attr-row">
                     <label htmlFor="rail-stage">Stage</label>
@@ -1610,6 +1671,53 @@ function FullRecordCanvas({
                         </option>
                       ))}
                     </select>
+                  </div>
+                  <div className="crm-attr-row">
+                    <label htmlFor="rail-value">
+                      Value{deal.currency === "USD" ? " (USD)" : ""}
+                    </label>
+                    {deal.currency === "USD" ? (
+                      <input
+                        id="rail-value"
+                        inputMode="decimal"
+                        value={valueDraft}
+                        disabled={!canWrite}
+                        onFocus={() => {
+                          focusedFieldRef.current = "valueMinor";
+                        }}
+                        onChange={(e) => {
+                          dirtyFieldsRef.current.add("valueMinor");
+                          setValueDraft(e.target.value);
+                          setSaveState("dirty");
+                        }}
+                        onBlur={() => {
+                          if (focusedFieldRef.current === "valueMinor") {
+                            focusedFieldRef.current = null;
+                          }
+                          let next: number;
+                          try {
+                            next = parseUsdAmount(valueDraft.trim());
+                          } catch (cause) {
+                            // The draft stays so the amount can be corrected.
+                            setSaveError(errorText(cause));
+                            setSaveState("error");
+                            return;
+                          }
+                          dirtyFieldsRef.current.delete("valueMinor");
+                          setValueDraft(formatUsdAmount(next));
+                          if (next !== deal.valueMinor) {
+                            enqueuePatch({ valueMinor: next });
+                          } else if (dirtyFieldsRef.current.size === 0) {
+                            setSaveError("");
+                            setSaveState("idle");
+                          }
+                        }}
+                      />
+                    ) : (
+                      <span id="rail-value" className="crm-amount">
+                        {formatMinor(deal.valueMinor, deal.currency)}
+                      </span>
+                    )}
                   </div>
                   <div className="crm-attr-row">
                     <label htmlFor="rail-owner">Owner</label>
@@ -1644,6 +1752,73 @@ function FullRecordCanvas({
                         enqueuePatch({
                           expectedCloseDate: e.target.value || null,
                         });
+                      }}
+                    />
+                  </div>
+                  <div className="crm-attr-row">
+                    <label htmlFor="rail-probability">Probability (%)</label>
+                    <input
+                      id="rail-probability"
+                      type="number"
+                      min={0}
+                      max={100}
+                      value={probabilityDraft}
+                      disabled={!canWrite}
+                      placeholder={`Stage default ${
+                        pipeline.stages.find((s) => s.key === stageKeyDraft)?.probability ?? 0
+                      }%`}
+                      onFocus={() => {
+                        focusedFieldRef.current = "probability";
+                      }}
+                      onChange={(e) => {
+                        dirtyFieldsRef.current.add("probability");
+                        setProbabilityDraft(e.target.value);
+                        setSaveState("dirty");
+                      }}
+                      onBlur={() => {
+                        if (focusedFieldRef.current === "probability") {
+                          focusedFieldRef.current = null;
+                        }
+                        dirtyFieldsRef.current.delete("probability");
+                        const next =
+                          probabilityDraft.trim() === ""
+                            ? null
+                            : Math.max(0, Math.min(100, Math.round(Number(probabilityDraft))));
+                        setProbabilityDraft(String(next ?? ""));
+                        if (next !== deal.probability) {
+                          enqueuePatch({ probability: next });
+                        } else if (dirtyFieldsRef.current.size === 0) {
+                          setSaveState("idle");
+                        }
+                      }}
+                    />
+                  </div>
+                  <div className="crm-attr-row">
+                    <label htmlFor="rail-source">Source</label>
+                    <input
+                      id="rail-source"
+                      maxLength={80}
+                      value={sourceDraft}
+                      disabled={!canWrite}
+                      onFocus={() => {
+                        focusedFieldRef.current = "source";
+                      }}
+                      onChange={(e) => {
+                        dirtyFieldsRef.current.add("source");
+                        setSourceDraft(e.target.value);
+                        setSaveState("dirty");
+                      }}
+                      onBlur={() => {
+                        if (focusedFieldRef.current === "source") {
+                          focusedFieldRef.current = null;
+                        }
+                        dirtyFieldsRef.current.delete("source");
+                        const next = sourceDraft.trim() || null;
+                        if (next !== deal.source) {
+                          enqueuePatch({ source: next });
+                        } else if (dirtyFieldsRef.current.size === 0) {
+                          setSaveState("idle");
+                        }
                       }}
                     />
                   </div>
@@ -1721,12 +1896,9 @@ function FullRecordCanvas({
           {(entity === "company" || entity === "contact") && latestJob && (
             <section className="crm-rail-card" aria-label="Enrichment">
               <div className="crm-rail-card-head">
-                <h3>Enrichment</h3>
-                <span
-                  className="crm-enrichment-status"
-                  data-status={latestJob.status}
-                >
-                  {latestJob.status}
+                <h2>Enrichment</h2>
+                <span className={`badge${enrichmentTone(latestJob.status)}`}>
+                  {sentenceCase(latestJob.status)}
                 </span>
               </div>
               <EnrichmentDetails job={latestJob} />
@@ -1736,8 +1908,40 @@ function FullRecordCanvas({
           {subject && (
             <section className="crm-rail-card" aria-label="Related">
               <div className="crm-rail-card-head">
-                <h3>Related</h3>
+                <h2>Related</h2>
               </div>
+              {"companyId" in committed &&
+                committed.companyId &&
+                actions.permissions.includes("customer:read") && (
+                  <button
+                    className="quiet crm-open-related"
+                    onClick={() =>
+                      records.open({
+                        module: "crm",
+                        type: "company",
+                        id: committed.companyId!,
+                      })
+                    }
+                  >
+                    Open company record
+                  </button>
+                )}
+              {"contactId" in committed &&
+                committed.contactId &&
+                actions.permissions.includes("person:read") && (
+                  <button
+                    className="quiet crm-open-related"
+                    onClick={() =>
+                      records.open({
+                        module: "crm",
+                        type: "contact",
+                        id: committed.contactId!,
+                      })
+                    }
+                  >
+                    Open contact record
+                  </button>
+                )}
               {entity === "company" &&
                 (["contact", "deal"] as const)
                   .filter((kind) =>
@@ -1750,6 +1954,7 @@ function FullRecordCanvas({
                       entity={kind}
                       companyId={committed.id}
                       records={records}
+                      heading="h3"
                     />
                   ))}
               <RecordRelated
@@ -1760,6 +1965,7 @@ function FullRecordCanvas({
                 }
                 records={records}
                 revision={records.revision + activityRevision}
+                heading="h3"
                 onChanged={() => {
                   setActivityRevision((n) => n + 1);
                   onChanged();
@@ -1820,15 +2026,22 @@ function RelatedRecords({
   entity,
   companyId,
   records,
+  heading: Heading = "h4",
 }: {
   actions: ActionClient;
   entity: "contact" | "deal";
   companyId: string;
   records: RecordPageProps["records"];
+  /** One level below the section it sits in: `h3` on the record's own page. */
+  heading?: "h3" | "h4";
 }) {
   const page = useCrmQuery(
     actions,
     { entity, companyId, query: "" },
+    records.revision,
+  );
+  const { label: stageLabel } = usePipeline(
+    entity === "deal" ? actions : undefined,
     records.revision,
   );
   return (
@@ -1836,16 +2049,22 @@ function RelatedRecords({
       className="crm-related-records"
       aria-label={`Company ${titles[entity].toLowerCase()}`}
     >
-      <h4>
+      <Heading>
         {titles[entity]}{" "}
         <span className="count">
           {page.rows.length}
           {page.cursor ? "+" : ""}
         </span>
-      </h4>
-      {page.error && <p role="alert">{page.error}</p>}
+      </Heading>
+      {page.error && (
+        <p role="alert" className="form-error">
+          {page.error}
+        </p>
+      )}
       {page.loading && (
-        <p role="status">Loading {titles[entity].toLowerCase()}…</p>
+        <p role="status" className="record-caption">
+          Loading {titles[entity].toLowerCase()}…
+        </p>
       )}
       {page.rows.map((row) => (
         <button
@@ -1858,7 +2077,7 @@ function RelatedRecords({
           <span>{recordName(row as CrmRecord)}</span>
           <small>
             {"stageKey" in row
-              ? row.stageKey
+              ? stageLabel(row.stageKey)
               : "email" in row
                 ? (row.email ?? "")
                 : ""}
@@ -1874,9 +2093,10 @@ function RelatedRecords({
         <button
           className="quiet"
           disabled={page.loading}
+          aria-label={`Load more ${titles[entity].toLowerCase()}`}
           onClick={() => void page.loadMore()}
         >
-          More {titles[entity].toLowerCase()}
+          Load more
         </button>
       )}
     </section>

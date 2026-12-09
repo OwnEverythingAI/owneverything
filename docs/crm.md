@@ -43,28 +43,40 @@ changed elsewhere, the card returns to its column and the board reloads. Moving
 a deal to the lost stage asks for the required reason first.
 
 Keyboard: `j`/`k` move the list selection, `Enter` opens it, `c` creates a
-record and `?` shows the shortcuts. Shortcuts pause while typing.
+record, `/` focuses the search and `?` shows the shortcuts. Shortcuts pause
+while typing and while a panel, dialog or menu is open.
 
 Creating a company with a domain or a contact with an email first checks for
 duplicates and lists any matches; **Create anyway** confirms. Open next steps
 assigned to you appear on Home under **CRM next steps**, where you can mark them
-done. Notes render a small, safe Markdown subset (paragraphs, lists, emphasis,
-inline code and web links).
+done or click a row to open its record. Notes render a small, safe Markdown
+subset (paragraphs, lists, emphasis, inline code and web links).
 
 Creation and the row's Edit action use the host's expandable form panel. A compact
 save confirmation links to the saved record even when a filter or page excludes it. Company
 and contact selectors load bounded options; **Find another company/contact**
-searches across all permitted records, and **More companies/contacts** continues
+searches across all permitted records, and **Load more** continues
 the result page. Existing selections resolve independently, including records
 outside the first page. A missing read grant preserves an existing related ID
 without exposing its name.
 
-Edits preserve registered plugin attributes, require the current record version,
+Tick rows to act on several records at once. A bar appears above the list with
+the actions that apply: bulk edit, add to a list, export, and enrichment for
+companies and contacts.
+
+A record panel's **Save** button is available once a field has changed. Edits
+preserve registered plugin attributes, require the current record version,
 and retain the same retry key when an uncertain submission is retried unchanged.
 A version conflict leaves the draft intact; **Reload record** discards that draft
 and reads the latest saved record. USD is the supported editable deal currency.
 Imported deals in other currencies are readable with their original minor-unit
 value; this editor does not convert or rewrite their amount.
+
+**Open full page** shows a record with its activity beside its attributes. There
+each field saves when you leave it: a deal's stage, value, owner, expected close,
+probability and source, a company's or contact's profile, and custom attributes.
+A deal's company, contact and contact roles are edited in the side panel. A
+read-only member sees the same values without the controls that change them.
 
 ## Pipeline configuration
 

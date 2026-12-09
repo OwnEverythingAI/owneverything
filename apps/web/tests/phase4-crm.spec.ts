@@ -92,7 +92,7 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   // 1. Create a Zero-DDL Custom Object (+ New object)
   await sidebar.getByRole("button", { name: "New object", exact: true }).click();
   const objDialog = page.getByRole("dialog", {
-    name: "New custom object",
+    name: "New object",
     exact: true,
   });
   const objPlural = `Subscriptions ${suffix}`;
@@ -104,8 +104,10 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   await expect(objDialog).toBeHidden();
   await expect(page.getByRole("heading", { name: objPlural, exact: true })).toBeVisible();
 
-  // Add typed custom attributes on the Custom Object
-  await page.getByRole("button", { name: "Add attribute", exact: true }).click();
+  // An empty object with no attributes offers one next step: its first attribute.
+  const emptyState = page.locator(".crm-workspace .empty-state");
+  await expect(emptyState.getByRole("button")).toHaveCount(1);
+  await emptyState.getByRole("button", { name: "Add attribute", exact: true }).click();
   let attrDialog = page.getByRole("dialog", { name: "Add attribute", exact: true });
   await attrDialog.getByLabel("Attribute label", { exact: true }).fill("Plan Tier");
   await attrDialog.getByLabel("Attribute type", { exact: true }).selectOption("select");
@@ -114,6 +116,11 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
     .fill("Enterprise, Growth");
   await attrDialog.getByRole("button", { name: "Save attribute", exact: true }).click();
   await expect(attrDialog).toBeHidden();
+  // With a field defined, the one next step is the first record.
+  await expect(emptyState.getByRole("button")).toHaveCount(1);
+  await expect(
+    emptyState.getByRole("button", { name: `Create your first ${objSingular}`, exact: true }),
+  ).toBeVisible();
 
   // Create a custom record via UI
   await page.getByRole("button", { name: `New ${objSingular}`, exact: true }).click();
@@ -124,7 +131,7 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   const subTitle = `Annual Sub ${suffix}`;
   await recDialog.getByLabel("Title", { exact: true }).fill(subTitle);
   await recDialog.getByLabel("Plan Tier", { exact: true }).selectOption("enterprise");
-  await recDialog.getByRole("button", { name: `Save ${objSingular}`, exact: true }).click();
+  await recDialog.getByRole("button", { name: `Create ${objSingular}`, exact: true }).click();
   await expect(recDialog).toBeHidden();
   await expect(
     page.locator(".crm-workspace tbody tr").filter({ hasText: subTitle }),
@@ -193,16 +200,18 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
 
-  // Verify footer aggregations: Count ("3 loaded") and Sum ("$2,400.00")
+  // The view footer counts the records; the table's summary row totals the column ("$2,400.00")
+  await expect(page.locator(".crm-workspace .view-footer")).toContainText("3 records");
   const tfoot = page.locator(".crm-workspace tfoot");
-  await expect(tfoot).toContainText("3 loaded");
   await expect(tfoot).toContainText("$2,400.00");
 
   // Inline cell edit on Alpha's ARR ($1,200.00 -> $1,500.00)
   const alphaRow = page
     .locator(".crm-workspace tbody tr")
     .filter({ hasText: alphaName });
-  await alphaRow.getByRole("button", { name: "$1,200.00", exact: true }).click();
+  await alphaRow
+    .getByRole("button", { name: `Edit ${arrLabel}: $1,200.00`, exact: true })
+    .click();
   const cellPopover = page.getByRole("dialog", { name: `Edit ${arrLabel}`, exact: true });
   await expect(cellPopover).toBeVisible();
   await cellPopover.getByLabel(arrLabel, { exact: true }).fill("1500");
@@ -263,7 +272,7 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   await addFilterRule(page, "Name", "contains", gammaName);
   const filterBar = page.getByRole("region", { name: "Filters", exact: true });
   await expect(
-    page.getByText("No records match these filters.", { exact: true }),
+    page.getByText("No records match these filters", { exact: true }),
   ).toBeVisible();
   await filterBar.getByRole("button", { name: "AND", exact: true }).click();
   await expect(filterBar.getByRole("button", { name: "OR", exact: true })).toBeVisible();
@@ -273,11 +282,15 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   await filterBar.getByRole("button", { name: "Clear all", exact: true }).click();
   await expect(page.locator(".crm-workspace tbody tr")).toHaveCount(3);
 
-  // Floating bulk bar: Bulk edit, Add to list, Enrich (pending job), Export CSV
+  // Selection bar above the list: Bulk edit, Add to list, Enrich (pending job), Export CSV
   await page.getByLabel(`Select row ${alpha.id}`, { exact: true }).check();
   await page.getByLabel(`Select row ${beta.id}`, { exact: true }).check();
   const bulkBar = page.getByRole("region", { name: "Bulk actions", exact: true });
   await expect(bulkBar).toContainText("2 selected");
+  await expect(bulkBar).toHaveClass(/work-queue-selection/);
+  // A loading line can share the page with a confirmation, so each is found by its text.
+  const status = (text: string) =>
+    page.getByRole("status").filter({ hasText: text });
 
   await bulkBar.getByRole("button", { name: "Bulk edit", exact: true }).click();
   const bulkDialog = page.getByRole("dialog", {
@@ -288,27 +301,25 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   await bulkDialog.getByLabel(arrLabel, { exact: true }).fill("2000");
   await bulkDialog.getByRole("button", { name: "Apply to selected", exact: true }).click();
   await expect(bulkDialog).toBeHidden();
-  await expect(page.getByRole("status")).toContainText("Updated 2 records.");
+  await expect(status("Updated 2 records.")).toBeVisible();
   await expect(tfoot).toContainText("$4,400.00");
 
   // Add to list via bulk bar
   await page.getByLabel(`Select row ${alpha.id}`, { exact: true }).check();
   await bulkBar.getByRole("button", { name: "Add to list", exact: true }).click();
   const addListDialog = page.getByRole("dialog", {
-    name: "Add 1 records to list",
+    name: "Add 1 record to list",
     exact: true,
   });
   await addListDialog.getByLabel("Destination list", { exact: true }).selectOption(list.id);
   await addListDialog.getByRole("button", { name: "Add to list", exact: true }).click();
   await expect(addListDialog).toBeHidden();
-  await expect(page.getByRole("status")).toContainText(`Added 1 records to ${list.name}`);
+  await expect(status(`Added 1 records to ${list.name}`)).toBeVisible();
 
   // Enrich via bulk bar -> verifies pending job via crm.enrichment.list (worker loops disabled in Playwright)
   await page.getByLabel(`Select row ${alpha.id}`, { exact: true }).check();
   await bulkBar.getByRole("button", { name: "Enrich", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText(
-    "Queued enrichment for 1 records.",
-  );
+  await expect(status("Queued enrichment for 1 record.")).toBeVisible();
   const enrichJobs = await action<Array<{ status: string; domain: string }>>(
     page,
     "crm.enrichment.list",
@@ -323,7 +334,7 @@ test("Zero-DDL Custom Objects, Typed Attributes, DataTable inline edit/columns/s
   await bulkBar.getByRole("button", { name: "Export CSV", exact: true }).click();
   const download = await downloading;
   expect(download.suggestedFilename()).toMatch(/\.csv$/);
-  await expect(page.getByRole("status")).toContainText("Exported 1 selected rows.");
+  await expect(status("Exported 1 selected rows.")).toBeVisible();
 
   expect(errors).toEqual([]);
 });
@@ -649,14 +660,14 @@ test("Two-column full-page Company & CustomRecord canvas unifies cross-module re
   await sourceFilters.getByRole("button", { name: "All", exact: true }).click();
   await expect(timeline).toContainText(`CRM note ${suffix}`);
 
-  // Sticky right Highlights + Attributes rail with FIFO multi-field edits (no 409)
+  // The header names the domain; the sticky Attributes rail takes FIFO multi-field edits (no 409)
+  await expect(canvas.locator(".crm-record-subline")).toContainText(
+    `unified-${suffix}.example`,
+  );
   const rail = canvas.getByRole("complementary", {
     name: "Record details",
     exact: true,
   });
-  await expect(
-    rail.getByRole("region", { name: "Highlights", exact: true }),
-  ).toContainText(`unified-${suffix}.example`);
 
   const attrsSection = rail.getByRole("region", {
     name: "Attributes",
@@ -669,9 +680,18 @@ test("Two-column full-page Company & CustomRecord canvas unifies cross-module re
   await descInput.fill("Strategic multi-year customer");
   await descInput.blur();
   await expect(canvas.getByText("Record saved.", { exact: true })).toBeVisible();
-  await expect(
-    rail.getByRole("region", { name: "Highlights", exact: true }),
-  ).toContainText("Enterprise SaaS");
+  await expect(industryInput).toHaveValue("Enterprise SaaS");
+  // Both edits reached the server: the second did not overwrite or lose the first.
+  await expect
+    .poll(async () => {
+      const saved = await action<{ industry: string | null; description: string | null }>(
+        page,
+        "crm.company.get",
+        { id: company.id },
+      );
+      return [saved.industry, saved.description];
+    })
+    .toEqual(["Enterprise SaaS", "Strategic multi-year customer"]);
 
   // Trigger Enrich on full-page header -> pending badge
   await canvas.getByRole("button", { name: "Enrich", exact: true }).click();
@@ -697,15 +717,13 @@ test("Two-column full-page Company & CustomRecord canvas unifies cross-module re
   await expect(
     page.locator(".crm-record-canvas").getByLabel("Title", { exact: true }),
   ).toHaveValue(`MSA ${suffix}`);
-  await expect(
-    page
-      .locator(".crm-record-canvas")
-      .getByRole("region", { name: "Highlights", exact: true }),
-  ).toContainText("Contract");
+  await expect(page.locator(".crm-record-canvas .crm-record-subline")).toContainText(
+    "Contract",
+  );
 
   // 3. Side-Peek Drawer (Overview / Activity / Related)
   await page.goto(`/crm?recordModule=crm&recordType=company&recordId=${company.id}`);
-  const peek = page.getByRole("dialog", { name: "Company details", exact: true });
+  const peek = page.getByRole("dialog", { name: "Company", exact: true });
   await expect(peek).toBeVisible();
   await expect(peek.getByRole("tab", { name: "Overview", exact: true })).toBeVisible();
   await peek.getByRole("tab", { name: "Activity", exact: true }).click();

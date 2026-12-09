@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { z } from "zod";
 import { ReminderPage } from "@owneverything/contracts";
-import { formatDay, type ModulePageProps } from "@owneverything/core/web";
-import { errorText } from "./web-data.ts";
+import { errorText, formatDay, type ModulePageProps } from "@owneverything/core/web";
 import "./crm.css";
 
 type Reminder = z.infer<typeof ReminderPage>["rows"][number];
@@ -40,8 +39,9 @@ export function CrmHome({ actions, records }: ModulePageProps) {
   useEffect(() => {
     void load();
   }, [actions, records?.revision]);
-  if (!actions) return <p>Next steps are available in a signed-in workspace.</p>;
-  if (!canRead) return <p>You do not have access to CRM activity.</p>;
+  if (!actions)
+    return <p className="module-empty">Next steps are available in a signed-in workspace.</p>;
+  if (!canRead) return <p className="module-empty">You do not have access to CRM activity.</p>;
   const today = localToday();
   async function complete(reminder: Reminder) {
     if (!actions) return;
@@ -63,61 +63,110 @@ export function CrmHome({ actions, records }: ModulePageProps) {
       setBusy(null);
     }
   }
+  const overdue = rows.filter(
+    (row) => row.content.kind === "reminder" && row.content.dueDate < today,
+  ).length;
   return (
-    <section className="crm-home" aria-labelledby="crm-home-title">
-      <div className="section-heading">
-        <h2 id="crm-home-title">CRM next steps</h2>
-        <span>
-          {rows.length}
-          {cursor ? "+" : ""} open
-        </span>
+    <section className="crm-home" aria-label="CRM next steps">
+      <div className="tab-summary">
+        <p role="status">
+          {loading && !rows.length
+            ? "Loading next steps…"
+            : `${rows.length}${cursor ? "+" : ""} open${overdue ? ` · ${overdue} overdue` : ""}`}
+        </p>
+        <a className="button-link" href="/crm">
+          Open CRM
+        </a>
       </div>
-      {error && <p role="alert">{error}</p>}
-      {loading && !rows.length && <p role="status">Loading next steps…</p>}
-      {!loading && !rows.length && !error && (
-        <p className="empty-state">No open next steps assigned to you.</p>
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
       )}
-      <ul className="crm-reminders">
-        {rows.map((reminder) => {
-          const due = reminder.content.kind === "reminder" ? reminder.content.dueDate : "";
-          const state = due < today ? "overdue" : due === today ? "today" : "upcoming";
-          return (
-            <li key={reminder.id} className={`crm-reminder ${state}`}>
-              {canWrite && (
-                <input
-                  type="checkbox"
-                  checked={busy === reminder.id}
-                  aria-label={`Mark done: ${reminder.content.kind === "reminder" ? reminder.content.body : ""}`}
-                  disabled={busy === reminder.id}
-                  onChange={() => void complete(reminder)}
-                />
-              )}
-              <span className="crm-reminder-body">
-                <strong>{reminder.content.kind === "reminder" ? reminder.content.body : ""}</strong>
-                {records && reminder.subjectName ? (
-                  <button
-                    className="crm-related-link"
-                    onClick={() =>
-                      records.open({ module: "crm", type: reminder.subject.type, id: reminder.subject.id })
-                    }
-                  >
-                    {reminder.subjectName}
-                  </button>
-                ) : (
-                  <small>{reminder.subjectName ?? `Restricted ${reminder.subject.type}`}</small>
+      {rows.length > 0 && (
+        <div className="table-scroll">
+          <table className="list-table">
+            <thead>
+              <tr>
+                {canWrite && (
+                  <th className="select-col">
+                    <span className="sr-only">Done</span>
+                  </th>
                 )}
-              </span>
-              <time dateTime={due} className="crm-due" title={due}>
-                {state === "overdue" ? "Overdue · " : state === "today" ? "Today · " : ""}
-                {due ? formatDay(due) : ""}
-              </time>
-            </li>
-          );
-        })}
-      </ul>
+                <th>Next step</th>
+                <th>Record</th>
+                <th>Due</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((reminder) => {
+                const body = reminder.content.kind === "reminder" ? reminder.content.body : "";
+                const due = reminder.content.kind === "reminder" ? reminder.content.dueDate : "";
+                const state = due < today ? "overdue" : due === today ? "today" : "upcoming";
+                return (
+                  <tr key={reminder.id}>
+                    {canWrite && (
+                      <td className="select-col">
+                        <label>
+                          <input
+                            type="checkbox"
+                            checked={busy === reminder.id}
+                            aria-label={`Mark done: ${body}`}
+                            disabled={busy === reminder.id}
+                            onChange={() => void complete(reminder)}
+                          />
+                        </label>
+                      </td>
+                    )}
+                    <td className="crm-home-step">{body}</td>
+                    <td className="crm-home-record">
+                      {records && reminder.subjectName ? (
+                        <button
+                          type="button"
+                          className="record-link"
+                          onClick={() =>
+                            records.open({
+                              module: "crm",
+                              type: reminder.subject.type,
+                              id: reminder.subject.id,
+                            })
+                          }
+                        >
+                          {reminder.subjectName}
+                        </button>
+                      ) : (
+                        <span className="record-caption">
+                          {reminder.subjectName ?? `Restricted ${reminder.subject.type}`}
+                        </span>
+                      )}
+                    </td>
+                    <td className="crm-home-due">
+                      <span className="crm-due">
+                        {state === "overdue" ? (
+                          <span className="badge danger">Overdue</span>
+                        ) : state === "today" ? (
+                          <span className="badge accent">Today</span>
+                        ) : null}
+                        {due && <time dateTime={due}>{formatDay(due)}</time>}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!loading && !rows.length && !error && (
+        <p className="module-empty">
+          {canWrite
+            ? "No open next steps are assigned to you. Log one on a company, contact or deal and it appears here."
+            : "No open next steps are assigned to you."}
+        </p>
+      )}
       {cursor && (
         <button className="quiet" disabled={loading} onClick={() => void load(cursor)}>
-          More next steps
+          Load more
         </button>
       )}
     </section>

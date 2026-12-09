@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import {
   AgentProfile,
   AgentRun,
   CrmEnrichmentJob,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { errorText, type ActionClient, type ModulePageProps } from "@owneverything/core/web";
 import { createIdempotencyKey } from "@owneverything/ui";
-import { errorText } from "./web-data.ts";
+import { recordCount } from "./web-data.ts";
 
 export const MAX_ENRICH_BATCH = 50;
 const ENRICH_CONCURRENCY = 5;
@@ -76,6 +76,8 @@ export function EnrichConfirmDialog({
   onEnriched,
 }: EnrichConfirmDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  // A list and an open record each mount this dialog, so the title's ID is per instance.
+  const titleId = useId();
   const cappedTargets = useMemo(
     () => targets.slice(0, MAX_ENRICH_BATCH),
     [targets],
@@ -235,7 +237,7 @@ export function EnrichConfirmDialog({
     const poolSize = Math.min(ENRICH_CONCURRENCY, cappedTargets.length);
     await Promise.all(Array.from({ length: poolSize }, () => worker()));
 
-    const parts = [`Queued enrichment for ${queued} records`];
+    const parts = [`Queued enrichment for ${recordCount(queued)}`];
     if (skipped > 0) parts.push(`${skipped} skipped (missing domain/email)`);
     if (failed > 0) parts.push(`${failed} failed`);
     const summaryText = `${parts.join(", ")}.`;
@@ -292,7 +294,7 @@ export function EnrichConfirmDialog({
   return (
     <Dialog
       ref={dialogRef}
-      aria-labelledby="crm-enrich-dialog-title"
+      aria-labelledby={titleId}
       className="record-dialog crm-enrich-dialog"
       onCancel={(e) => {
         if (submitting || agentTriggering) {
@@ -303,146 +305,142 @@ export function EnrichConfirmDialog({
       }}
       onClose={onClose}
     >
-      <form
-        className="crm-dialog-form"
-        onSubmit={(e) => void handleQueueEnrichment(e)}
-      >
-        <h2 id="crm-enrich-dialog-title">
+      <form onSubmit={(e) => void handleQueueEnrichment(e)}>
+        <h2 id={titleId}>
           {isSingle ? `Enrich ${singleTarget!.title}` : `Enrich ${cappedTargets.length} records`}
         </h2>
         <p className="record-caption">
-          Queues domain enrichment jobs via the workspace worker without blocking edits.
+          Enrichment looks up each record's domain in the background. You can keep editing while it runs.
         </p>
 
         {isBatchCapped && (
-          <p role="status" className="crm-enrich-note">
+          <p role="status" className="notice">
             Batch enrichment is capped at the first {MAX_ENRICH_BATCH} loaded entries.
           </p>
         )}
 
-        {isSingle && singleTarget && (
-          <div className="crm-enrich-single-box">
-            <p className="record-caption">
-              {singleTarget.domainOrEmail === undefined
-                ? "Domain resolved from company/contact record."
-                : singleTarget.domainOrEmail
-                  ? `Resolved target: ${singleTarget.domainOrEmail}`
-                  : "No domain or email on this record yet. Provide a domain below to enrich."}
-            </p>
-            <label>
-              Domain override
-              <input
-                type="text"
-                aria-label="Domain override"
-                placeholder="example.com"
-                value={domainOverride}
-                disabled={submitting}
-                onChange={(e) => setDomainOverride(e.target.value)}
-              />
-            </label>
-          </div>
-        )}
-
-        {!isSingle && cappedTargets.length > 0 && (
-          <div className="crm-enrich-list" role="list" aria-label="Records to enrich">
-            {cappedTargets.map((item) => (
-              <div
-                key={`${item.targetKind}:${item.targetId}`}
-                role="listitem"
-                className="crm-enrich-row"
-              >
-                <strong>{item.title}</strong>
-                <span>
-                  {item.domainOrEmail === undefined
-                    ? "Domain resolved from company/contact record"
-                    : item.domainOrEmail || "Missing domain/email"}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {canManageAgents && (
-          <section
-            className="crm-enrich-agent-box"
-            aria-label="Autonomous agent research"
-          >
-            <h3>Autonomous agent research (optional)</h3>
-            {agentsLoading && <p className="record-caption">Loading agent profiles…</p>}
-            {!agentsLoading && agentsNotice && (
-              <p className="record-caption" role="status">
-                {agentsNotice}
+        <fieldset className="record-fields">
+          {isSingle && singleTarget && (
+            <div className="crm-enrich-single-box">
+              <p className="record-caption">
+                {singleTarget.domainOrEmail === undefined
+                  ? "Domain resolved from company/contact record."
+                  : singleTarget.domainOrEmail
+                    ? `Resolved target: ${singleTarget.domainOrEmail}`
+                    : "No domain or email on this record yet. Provide a domain below to enrich."}
               </p>
-            )}
-            {!agentsLoading && agents.length > 0 && (
-              <>
-                <label>
-                  Agent profile
-                  <select
-                    aria-label="Research agent"
-                    value={selectedAgentId}
-                    disabled={agentTriggering || activeAgents.length === 0}
-                    onChange={(e) => setSelectedAgentId(e.target.value)}
-                  >
-                    {activeAgents.length === 0 && (
-                      <option value="">No active agents</option>
-                    )}
-                    {agents.map((profile) => {
-                      const paused = profile.pausedAt !== null;
-                      return (
-                        <option
-                          key={profile.agentId}
-                          value={profile.agentId}
-                          disabled={paused}
-                        >
-                          {profile.agentId}
-                          {paused ? " (Paused)" : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </label>
-                <label>
-                  Research instructions
-                  <textarea
-                    aria-label="Research prompt"
-                    rows={2}
-                    maxLength={16_000}
-                    value={agentPrompt}
-                    disabled={agentTriggering || activeAgents.length === 0}
-                    onChange={(e) => setAgentPrompt(e.target.value)}
-                  />
-                </label>
-                <div className="crm-enrich-agent-actions">
-                  <button
-                    type="button"
-                    disabled={
-                      agentTriggering ||
-                      !selectedAgentId ||
-                      !agentPrompt.trim()
-                    }
-                    onClick={() => void handleRunAgentResearch()}
-                  >
-                    {agentTriggering ? "Starting agent…" : "Run Agent Research"}
-                  </button>
+              <label>
+                Domain override
+                <input
+                  type="text"
+                  aria-label="Domain override"
+                  placeholder="example.com"
+                  value={domainOverride}
+                  disabled={submitting}
+                  onChange={(e) => setDomainOverride(e.target.value)}
+                />
+              </label>
+            </div>
+          )}
+
+          {!isSingle && cappedTargets.length > 0 && (
+            <div className="crm-enrich-list" role="list" aria-label="Records to enrich">
+              {cappedTargets.map((item) => (
+                <div
+                  key={`${item.targetKind}:${item.targetId}`}
+                  role="listitem"
+                  className="crm-enrich-row"
+                >
+                  <strong>{item.title}</strong>
+                  <span>
+                    {item.domainOrEmail === undefined
+                      ? "Domain resolved from company/contact record"
+                      : item.domainOrEmail || "Missing domain/email"}
+                  </span>
                 </div>
-              </>
-            )}
-            {agentRunResult && (
-              <p role="status" className="crm-save-status">
-                {agentRunResult}
-              </p>
-            )}
-            {agentRunError && <p role="alert">{agentRunError}</p>}
-          </section>
-        )}
+              ))}
+            </div>
+          )}
 
-        {resultMessage && (
-          <p role="status" className="crm-save-status">
-            {resultMessage}
-          </p>
-        )}
-        {error && <p role="alert">{error}</p>}
+          {canManageAgents && (
+            <section
+              className="crm-enrich-agent-box"
+              aria-label="Agent research"
+            >
+              <h3>Agent research</h3>
+              {agentsLoading && <p className="record-caption">Loading agent profiles…</p>}
+              {!agentsLoading && agentsNotice && (
+                <p className="record-caption" role="status">
+                  {agentsNotice}
+                </p>
+              )}
+              {!agentsLoading && agents.length > 0 && (
+                <>
+                  <label>
+                    Agent profile
+                    <select
+                      aria-label="Research agent"
+                      value={selectedAgentId}
+                      disabled={agentTriggering || activeAgents.length === 0}
+                      onChange={(e) => setSelectedAgentId(e.target.value)}
+                    >
+                      {activeAgents.length === 0 && (
+                        <option value="">No active agents</option>
+                      )}
+                      {agents.map((profile) => {
+                        const paused = profile.pausedAt !== null;
+                        return (
+                          <option
+                            key={profile.agentId}
+                            value={profile.agentId}
+                            disabled={paused}
+                          >
+                            {profile.agentId}
+                            {paused ? " (Paused)" : ""}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
+                  <label>
+                    Research instructions
+                    <textarea
+                      aria-label="Research prompt"
+                      rows={2}
+                      maxLength={16_000}
+                      value={agentPrompt}
+                      disabled={agentTriggering || activeAgents.length === 0}
+                      onChange={(e) => setAgentPrompt(e.target.value)}
+                    />
+                  </label>
+                  <div className="crm-enrich-agent-actions">
+                    <button
+                      type="button"
+                      disabled={
+                        agentTriggering ||
+                        !selectedAgentId ||
+                        !agentPrompt.trim()
+                      }
+                      onClick={() => void handleRunAgentResearch()}
+                    >
+                      {agentTriggering ? "Starting agent…" : "Run agent research"}
+                    </button>
+                  </div>
+                </>
+              )}
+              {agentRunResult && (
+                <p role="status" className="notice success">
+                  {agentRunResult}
+                </p>
+              )}
+              {agentRunError && (
+                <p role="alert" className="form-error">
+                  {agentRunError}
+                </p>
+              )}
+            </section>
+          )}
+        </fieldset>
 
         <div className="dialog-actions">
           <button
@@ -464,6 +462,16 @@ export function EnrichConfirmDialog({
                 ? "Queue enrichment"
                 : `Queue ${cappedTargets.length} records`}
           </button>
+          {resultMessage && (
+            <p role="status" className="notice">
+              {resultMessage}
+            </p>
+          )}
+          {error && (
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+          )}
         </div>
       </form>
     </Dialog>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ActionClient } from "@owneverything/core/web";
 import { CompanySizeBand, DealContactRoleName } from "@owneverything/contracts";
+import { formatMinor } from "./money.ts";
 import { formatUsdAmount } from "./usd.ts";
 import {
   formatLabeled,
@@ -23,6 +24,7 @@ export function RecordFields({
   entity,
   record,
   disabled,
+  propertyList = false,
   defaults = {},
   customAttributes = [],
   objects = [],
@@ -31,6 +33,8 @@ export function RecordFields({
   entity: Entity;
   record: CrmRecord | null;
   disabled: boolean;
+  /** Label beside value, as in a record panel, instead of label above field. */
+  propertyList?: boolean;
   defaults?: { stageKey?: string; ownerId?: string };
   customAttributes?: readonly CrmAttributeDef[];
   objects?: readonly CrmObjectItem[];
@@ -63,7 +67,10 @@ export function RecordFields({
   const stage = pipeline.stages.find((s) => s.key === stageKey);
   const activeCustomAttrs = customAttributes.filter((a) => !a.archivedAt);
   return (
-    <fieldset className="record-fields crm-record-fields" disabled={disabled}>
+    <fieldset
+      className={`record-fields crm-record-fields${propertyList ? " property-list" : ""}`}
+      disabled={disabled}
+    >
       <label>
         Name
         <input
@@ -72,7 +79,7 @@ export function RecordFields({
           required
           maxLength={200}
           defaultValue={record ? recordName(record) : ""}
-          autoFocus
+          autoFocus={!record}
         />
       </label>
       {entity === "company" && (
@@ -195,9 +202,8 @@ export function RecordFields({
           />
           <div className="record-field-pair">
             <label>
-              {deal && deal.currency !== "USD"
-                ? `Value (${deal.currency}, minor units)`
-                : "Value (USD)"}
+              {/* Only USD amounts are edited; another currency shows its amount read-only. */}
+              {`Value (${deal?.currency ?? "USD"})`}
               <input
                 name="amount"
                 inputMode="decimal"
@@ -206,7 +212,7 @@ export function RecordFields({
                   deal
                     ? deal.currency === "USD"
                       ? formatUsdAmount(deal.valueMinor)
-                      : String(deal.valueMinor)
+                      : formatMinor(deal.valueMinor, deal.currency).replace(/[^\d.]/g, "")
                     : "0.00"
                 }
               />
@@ -239,7 +245,12 @@ export function RecordFields({
           <div className="record-field-pair">
             <label>
               Owner
-              <select name="ownerId" defaultValue={deal?.ownerId ?? defaults.ownerId ?? ""}>
+              {/* Members load after the first render; the key re-applies the saved owner to the new options. */}
+              <select
+                key={members.length}
+                name="ownerId"
+                defaultValue={deal?.ownerId ?? defaults.ownerId ?? ""}
+              >
                 <option value="">Unassigned</option>
                 {members.map((member) => (
                   <option key={member.id} value={member.id}>

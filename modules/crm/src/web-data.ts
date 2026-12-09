@@ -17,6 +17,7 @@ import {
   CrmSchemaSnapshot,
   CrmSortSpec,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { FilterField } from "@owneverything/ui";
 import { parseUsdAmount } from "./usd.ts";
 
@@ -87,8 +88,11 @@ export const stages = [
 ] as const;
 export const recordName = (record: CrmRecord) =>
   "displayName" in record ? record.displayName : record.name;
-export const errorText = (cause: unknown) =>
-  cause instanceof Error ? cause.message : "Unable to complete this action";
+/** A stored key such as `in_progress` as a label: `In progress`. */
+export const sentenceCase = (key: string) =>
+  key.charAt(0).toUpperCase() + key.slice(1).replaceAll("_", " ");
+/** `1 record`, `3 records`. */
+export const recordCount = (count: number) => `${count} ${count === 1 ? "record" : "records"}`;
 const lines = (value: string) =>
   value
     .split("\n")
@@ -281,6 +285,8 @@ export function formatCustomAttributeValue(
     }
     case "checkbox":
       return value ? "Yes" : "No";
+    case "date":
+      return formatDay(String(value));
     case "select": {
       const opt = def.config.options?.find((o) => o.id === String(value));
       return opt?.label ?? String(value);
