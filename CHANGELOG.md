@@ -13,14 +13,40 @@ maintainer procedure in `CONTRIBUTING.md`.
 
 ### Changed
 
+- Every built-in app uses the workspace frame (ADR 0073). Support, Messaging,
+  Calendar, Inbox, GitHub, Ops, Reports, Automations, Remote Plugins, Agents
+  and Memory, and the host's App Catalog, Approvals, Notifications, Audit and
+  Team, put their views in the context sidebar, with one view header, an
+  optional toolbar and a list, table, board or reading column below, as
+  Projects, Documents and CRM already did. A record's own page shows its title
+  as the page heading and links back to its app from the sidebar. Each module
+  and host screen owns its stylesheet and imports it from its web entry; the
+  host stylesheet holds only tokens, element defaults, the shell, the frames
+  and the shared components, and the `legacy` cascade layer is gone. Shared
+  components replace what apps drew for themselves: notices, badges, stat
+  tiles, list tables, reading views, record properties, linked-record rows
+  and form fields. Visible labels are sentence case, including the
+  configuration field labels of built-in apps (`Escalation webhook URL`,
+  `Slack bot token`), and several controls have new names, so automation
+  that finds controls by their text may need the new wording: the rail's first
+  entry is Home, the Home tab for notifications is Notifications, a record
+  panel is named by its kind of record (`Task`, `Ticket`, `Deal`) and so are
+  its Reload and Save buttons (`Reload ticket`, `Save ticket`), labels no
+  longer say "(optional)", Refresh is a labelled button in every app, and
+  Projects says task and subtask throughout, including its embeds (`Projects
+  tasks`) and its report (`Tasks`; the report ID stays `issues`). A module
+  command's single-key shortcut runs on its own app's pages and on Home; on
+  another app's page the key is that app's, and the command stays in the
+  palette. In Messaging, Cmd/Ctrl+K opens the workspace search as it does
+  everywhere else, and the conversation switcher moves to Alt+K.
 - The workspace has one design system (ADR 0071, `docs/design-system.md`).
-  The host stylesheet is split into tokens, element defaults, a `legacy` cascade
-  layer for older screen rules and a `system` layer for the shell, the two page
-  frames and shared components, so shared rules no longer depend on selector
-  specificity. The shell is fixed to the viewport with one slim top bar
-  (breadcrumb, search, account), search opens as a centred command palette,
-  controls share one height, radius and focus ring, tables use sentence-case
-  headers and 36px rows, and record side panels are wider. Projects, Documents
+  The host stylesheet is split into tokens, element defaults and a `system`
+  layer for the shell, the two page frames and shared components, so shared
+  rules no longer depend on selector specificity. The shell is fixed to the
+  viewport with one slim top bar (breadcrumb, search, account), search opens
+  as a centred command palette, controls share one height, radius and focus
+  ring, tables use sentence-case headers and 36px rows, and record side panels
+  are wider. Projects, Documents
   and CRM use the shared workspace frame: a title row with one primary action,
   a toolbar of layout switch, search and quiet filters, a full-bleed list, table
   or board, and a status bar. Task, deal and company records show properties as
@@ -39,6 +65,25 @@ maintainer procedure in `CONTRIBUTING.md`.
 
 ### Fixed
 
+- Saving a deal from the CRM side panel no longer clears its owner. The Owner
+  field fell back to "Unassigned" once the member list loaded.
+- Unlinking a task or ticket from a GitHub item works. The request carried
+  fields the action does not accept and was always refused.
+- Pressing `C` in the CRM opens a new deal only. It also started a new task in
+  Projects.
+- The day shown for a timestamp follows the viewer's time zone in Memory,
+  Inbox and Documents. It was the UTC day.
+- Escape in a picker inside a dialog closes the picker, not the dialog with
+  it.
+- The narrower gutter and sidebar for small screens apply. They were declared
+  inside a cascade layer and lost to the unlayered tokens.
+- Selects, date, time and search fields are as tall as the text fields and
+  buttons beside them in Chromium and WebKit, and a select inside a form keeps
+  its chevron.
+- In Support, Enter on a focused button or tab presses it while a ticket row
+  is marked with `j`/`k`. It opened the marked ticket instead.
+- A report whose app is disabled says which app to enable. It said the
+  member's role could not read that app.
 - The sign-in, first-owner setup and invitation forms declare `method="post"`,
   so a submit before the page hydrates can no longer place the password in the
   URL.
@@ -57,6 +102,20 @@ maintainer procedure in `CONTRIBUTING.md`.
   `pnpm crm migrate`.
 
 ### Added
+
+- `@owneverything/core/web` adds `formatDateTime` for a moment in the viewer's
+  time zone, and `formatDay` accepts a `Date` for the day a moment falls on.
+  `Combobox` in `@owneverything/ui` gains `onQueryChange` for lists the server
+  searches. `@owneverything/testing/css` lets a Node test import a web entry
+  that imports stylesheets (`node --import @owneverything/testing/css`). All
+  are additive.
+- A record view can report that its record cannot be shown with
+  `onUnavailable()`, and the host then leaves out the sections other modules
+  add under it. `ActionClient.execute` rejects with an error whose `status` is
+  the HTTP status of the server's answer; `isUnavailable(cause)` in
+  `@owneverything/core/web` is true for a missing record (404) or a refused
+  read (403), and `errorText(cause)` gives the sentence to show for a failure.
+  All are additive.
 
 - Plugin API 0.4.23 adds brief drafting (ADR 0056): a second managed Agents
   workflow drafts an implementation proposal from a published Memory brief

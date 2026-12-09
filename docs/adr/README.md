@@ -86,6 +86,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0065 | [Shared UI primitives, command palette, full-page/peek routing, and SSE sync](0065-shared-ui-command-palette-routing-and-sse-sync.md) | `@owneverything/ui`, Cmd+K palette, peek drawer, and scale-to-zero SSE. |
 | 0069 | [Cross-module live embeds, record mention chips, and in-app AI workflows](0069-cross-module-embeds-mentions-ai.md) | Live cross-module embeds, `@` record mentions, and in-app AI helpers. |
 | 0071 | [Design system: tokens, cascade layers, and two page frames](0071-design-system-cascade-layers.md) | Unified visual tokens, CSS cascade layers, and page layouts. |
+| 0073 | [One app frame, and stylesheets owned by their screens](0073-one-app-frame-and-owned-stylesheets.md) | Every built-in app on the workspace frame, module-owned stylesheets, and the `legacy` layer retired. |
 
 ## AI, Agents, MCP & Open Integration Packs
 
