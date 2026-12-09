@@ -29,7 +29,7 @@ function inline(tokens: Token[] | undefined): ReactNode {
       case "link": {
         const link = token as Tokens.Link;
         return safeHref(link.href) ? (
-          <a key={n} href={link.href} target="_blank" rel="noreferrer noopener">
+          <a key={n} className="text-link" href={link.href} target="_blank" rel="noreferrer noopener">
             {inline(link.tokens)}
           </a>
         ) : (

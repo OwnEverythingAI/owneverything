@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { z } from "zod";
 import {
+  CalendarTimeZone,
   EventRecord,
   EventResult,
   WorkspaceMember,
 } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+import { Avatar, Combobox } from "@owneverything/ui";
 import {
   browserTimeZone,
-  errorText,
   localDay,
+  reminderLabel,
   timeZones,
   type Calendar,
 } from "./web-shared.ts";
@@ -20,15 +22,7 @@ type Reference = { id: string; title: string | null };
 type Frequency = "none" | "daily" | "weekly" | "monthly";
 
 const weekdayNames = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-const reminderOptions: [string, string][] = [
-  ["", "No reminder"],
-  ["0", "At start"],
-  ["5", "5 minutes before"],
-  ["15", "15 minutes before"],
-  ["30", "30 minutes before"],
-  ["60", "1 hour before"],
-  ["1440", "1 day before"],
-];
+const reminderOptions = ["0", "5", "15", "30", "60", "1440"];
 const isoWeekday = (date: string) => {
   const [y, m, d] = date.split("-").map(Number) as [number, number, number];
   return ((new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7) + 1;
@@ -98,64 +92,73 @@ function ReferenceSearch({
   onPick(reference: { id: string; title: string }): void;
 }) {
   const source = linkSearch[kind];
+  const noun = source.label.toLowerCase();
   const [query, setQuery] = useState("");
-  const [rows, setRows] = useState<{ id: string; title: string }[]>([]);
+  // The rows found, and the search text they answer.
+  const [found, setFound] = useState<{ query: string; rows: { id: string; title: string }[] }>({
+    query: "",
+    rows: [],
+  });
   const [error, setError] = useState("");
+  const wanted = query.trim();
   useEffect(() => {
-    if (!query.trim()) {
-      setRows([]);
+    setError("");
+    if (!wanted) {
+      setFound((current) => (current.query ? { query: "", rows: [] } : current));
       return;
     }
     let cancelled = false;
     const timer = setTimeout(() => {
       void actions
-        .execute(source.action, source.input(query.trim()))
+        .execute(source.action, source.input(wanted))
         .then((value) => {
           if (cancelled) return;
           const parsed = Rows.parse(value);
           const list = Array.isArray(parsed) ? parsed : parsed.rows;
-          setRows(list.map((row) => ({ id: row.id, title: source.title(row) })));
-          setError("");
+          setFound({
+            query: wanted,
+            rows: list.map((row) => ({ id: row.id, title: source.title(row) })),
+          });
         })
         .catch((cause) => {
-          if (!cancelled) setError(errorText(cause));
+          if (cancelled) return;
+          setFound({ query: wanted, rows: [] });
+          setError(errorText(cause));
         });
     }, 200);
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [actions, query, source]);
+  }, [actions, wanted, source]);
   return (
-    <div className="calendar-reference-search">
-      <input
-        aria-label={`Find a ${source.label.toLowerCase()}`}
-        placeholder={`Find a ${source.label.toLowerCase()}…`}
-        value={query}
-        maxLength={200}
-        onChange={(event) => setQuery(event.target.value)}
-      />
-      {error && <p className="record-caption">Search unavailable: {error}</p>}
-      {rows.filter((row) => !exclude.has(row.id)).length > 0 && (
-        <ul>
-          {rows
-            .filter((row) => !exclude.has(row.id))
-            .map((row) => (
-              <li key={row.id}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPick(row);
-                    setQuery("");
-                  }}
-                >
-                  {row.title}
-                </button>
-              </li>
-            ))}
-        </ul>
-      )}
-    </div>
+    <Combobox
+      ariaLabel={`Find a ${noun}`}
+      placeholder={`Find a ${noun}…`}
+      searchPlaceholder={`Search ${noun}s…`}
+      emptyText={
+        error
+          ? `Search is unavailable: ${error}`
+          : !wanted
+            ? "Results appear as you type."
+            : found.query === wanted
+              ? "No matches."
+              : "Searching…"
+      }
+      options={found.rows
+        .filter((row) => !exclude.has(row.id))
+        .map((row) => ({
+          value: row.id,
+          label: row.title,
+          ...(kind === "contact" ? { icon: <Avatar name={row.title} size={18} /> } : {}),
+        }))}
+      value={null}
+      onChange={(id) => {
+        const row = found.rows.find((r) => r.id === id);
+        if (row) onPick(row);
+      }}
+      onQueryChange={setQuery}
+    />
   );
 }
 
@@ -165,6 +168,8 @@ export interface EventFormProps {
   event: Event | null;
   /** The day a new event starts on. */
   day?: string;
+  /** A title and one sentence above the fields, for a form shown in a dialog. */
+  heading?: ReactNode;
   onSaved(result: z.infer<typeof EventResult>): void;
   onCancel(): void;
   onState?(state: { dirty: boolean; pending: boolean }): void;
@@ -176,6 +181,7 @@ export function EventForm({
   calendars,
   event,
   day,
+  heading,
   onSaved,
   onCancel,
   onState,
@@ -225,6 +231,11 @@ export function EventForm({
   const [error, setError] = useState("");
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   const zones = useMemo(timeZones, []);
+  const id = useId();
+  // An offset set through the API keeps its own option.
+  const reminders = [...new Set([...reminderOptions, form.reminder])]
+    .filter(Boolean)
+    .sort((a, b) => Number(a) - Number(b));
   useEffect(() => onState?.({ dirty, pending: busy }), [dirty, busy, onState]);
   useEffect(() => {
     if (!actions.permissions.includes("member:read")) return;
@@ -294,9 +305,12 @@ export function EventForm({
   }
   if (!writable.length)
     return (
-      <div className="calendar-form">
-        <p>You cannot add events to any calendar you can see.</p>
-        <div className="record-form-actions">
+      <div>
+        {heading}
+        <p className="notice" role="status">
+          You cannot add events to any calendar you can see.
+        </p>
+        <div className="dialog-actions">
           <button className="quiet" type="button" onClick={onCancel}>
             Close
           </button>
@@ -312,6 +326,7 @@ export function EventForm({
         if (!busy) void submit();
       }}
     >
+      {heading}
       <fieldset className="record-fields" disabled={busy}>
         <label>
           Title
@@ -333,7 +348,7 @@ export function EventForm({
             ))}
           </select>
         </label>
-        <label className="calendar-check">
+        <label className="checkbox-label">
           <input
             type="checkbox"
             checked={form.allDay}
@@ -341,7 +356,7 @@ export function EventForm({
           />
           All day
         </label>
-        <div className="calendar-form-pair">
+        <div className="record-field-pair">
           <label>
             Starts
             <input
@@ -377,7 +392,7 @@ export function EventForm({
             </label>
           )}
         </div>
-        <div className="calendar-form-pair">
+        <div className="record-field-pair">
           <label>
             Ends
             <input
@@ -403,18 +418,26 @@ export function EventForm({
         <label>
           Time zone
           <input
-            list="calendar-time-zones"
+            list={`${id}zones`}
             required
             value={form.timeZone}
-            onChange={(e) => set("timeZone", e.target.value)}
+            onChange={(e) => {
+              // The browser reports an unknown zone at the field, as it does a missing value.
+              e.target.setCustomValidity(
+                CalendarTimeZone.safeParse(e.target.value).success
+                  ? ""
+                  : "Choose a time zone from the list, such as America/Denver.",
+              );
+              set("timeZone", e.target.value);
+            }}
           />
-          <datalist id="calendar-time-zones">
+          <datalist id={`${id}zones`}>
             {zones.map((zone) => (
               <option key={zone} value={zone} />
             ))}
           </datalist>
         </label>
-        <div className="calendar-form-pair">
+        <div className="record-field-pair">
           <label>
             Repeats
             <select
@@ -475,16 +498,30 @@ export function EventForm({
             placeholder="Room, address or call link"
           />
         </label>
-        <label>
-          Reminder on Home
-          <select value={form.reminder} onChange={(e) => set("reminder", e.target.value)}>
-            {reminderOptions.map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
+        {form.allDay ? (
+          <p className="record-caption">All-day events have no reminders.</p>
+        ) : (
+          <label>
+            <span id={`${id}reminder`}>Reminder</span>
+            <select
+              aria-labelledby={`${id}reminder`}
+              aria-describedby={`${id}reminder-hint`}
+              value={form.reminder}
+              onChange={(e) => set("reminder", e.target.value)}
+            >
+              <option value="">No reminder</option>
+              {reminders.map((value) => (
+                <option key={value} value={value}>
+                  {reminderLabel(Number(value))}
+                </option>
+              ))}
+            </select>
+            <small id={`${id}reminder-hint`}>
+              A notification for the organizer and for members who have not declined. No email is
+              sent.
+            </small>
+          </label>
+        )}
         <label>
           Description
           <textarea
@@ -495,41 +532,41 @@ export function EventForm({
             placeholder="Markdown supported"
           />
         </label>
-        <fieldset className="calendar-attendee-picker">
-          <legend>Members attending</legend>
-          {members.length === 0 && (
-            <p className="record-caption">
+        <label>
+          Members attending
+          {members.length === 0 ? (
+            <small>
               {actions.permissions.includes("member:read")
                 ? "Loading members…"
                 : "Your role cannot list workspace members."}
-            </p>
+            </small>
+          ) : (
+            <Combobox
+              multiple
+              ariaLabel="Members attending"
+              placeholder="No members invited"
+              searchPlaceholder="Search members…"
+              options={members.map((m) => ({
+                value: m.id,
+                label: m.name,
+                icon: <Avatar name={m.name} size={18} />,
+              }))}
+              value={form.members}
+              onChange={(next) => set("members", Array.isArray(next) ? [...next] : [])}
+            />
           )}
-          {members.map((m) => (
-            <label key={m.id} className="calendar-check">
-              <input
-                type="checkbox"
-                checked={form.members.includes(m.id)}
-                onChange={(e) =>
-                  set(
-                    "members",
-                    e.target.checked
-                      ? [...form.members, m.id]
-                      : form.members.filter((id) => id !== m.id),
-                  )
-                }
-              />
-              {m.name}
-            </label>
-          ))}
-        </fieldset>
+        </label>
         {(canInviteContacts || form.contacts.length > 0) && (
-          <fieldset className="calendar-attendee-picker">
+          <fieldset className="calendar-picker">
             <legend>Contacts attending</legend>
             {form.contacts.map((c) => (
               <p key={c.id} className="calendar-chosen">
-                <span>{c.title ?? "Contact"}</span>
+                <span className="calendar-person">
+                  <Avatar name={c.title} />
+                  <span>{c.title ?? "Contact"}</span>
+                </span>
                 <button
-                  className="danger"
+                  className="quiet danger"
                   type="button"
                   aria-label={`Remove ${c.title ?? "contact"}`}
                   onClick={() => set("contacts", form.contacts.filter((x) => x.id !== c.id))}
@@ -548,7 +585,7 @@ export function EventForm({
             )}
           </fieldset>
         )}
-        <fieldset className="calendar-attendee-picker">
+        <fieldset className="calendar-picker">
           <legend>Linked records</legend>
           {form.links.map((l) => (
             <p key={`${l.kind}:${l.id}`} className="calendar-chosen">
@@ -556,7 +593,7 @@ export function EventForm({
                 <small>{linkSearch[l.kind].label}</small> {l.title ?? "Unavailable record"}
               </span>
               <button
-                className="danger"
+                className="quiet danger"
                 type="button"
                 aria-label={`Remove link ${l.title ?? l.kind}`}
                 onClick={() =>
@@ -598,19 +635,29 @@ export function EventForm({
             </div>
           ) : (
             linkKinds.length === 0 && (
-              <p className="record-caption">No linkable applications are available to your role.</p>
+              <p className="record-caption">Your role cannot link events to other records.</p>
             )
           )}
         </fieldset>
       </fieldset>
-      {error && <p role="alert">{error}</p>}
-      <div className="record-form-actions">
-        <button className="quiet" type="button" disabled={busy} onClick={onCancel}>
+      {/* The buttons are aria-disabled, not disabled, so the pressed one keeps focus. */}
+      <div className="dialog-actions">
+        <button
+          className="quiet"
+          type="button"
+          aria-disabled={busy}
+          onClick={() => busy || onCancel()}
+        >
           Cancel
         </button>
-        <button className="primary" disabled={busy}>
+        <button className="primary" aria-disabled={busy}>
           {busy ? "Saving…" : event ? "Save event" : "Create event"}
         </button>
+        {error && (
+          <p className="notice danger" role="alert">
+            {error}
+          </p>
+        )}
       </div>
     </form>
   );
