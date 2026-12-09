@@ -1,72 +1,142 @@
-.automations-page .table-scroll {
-  overflow-x: auto;
+/*
+ * Automations. The frame, tables, badges, notices and form fields come from
+ * the design system; these rules cover what is specific to this module.
+ */
+
+/* A badge or quiet note that follows other content in the same cell or fact. */
+.automations-page :is(td, dd) > * + :is(.badge, small) {
+  margin-left: 4px;
 }
-.automations-page code {
-  overflow-wrap: anywhere;
+/* The run's time is its link, so it reads as one. */
+.automations-page .record-link time {
+  color: inherit;
 }
-.automation-error {
-  color: var(--danger, inherit);
-  font-size: 0.875em;
-  overflow-wrap: anywhere;
+/* A long name gives way on a narrow screen so the rule beside it stays in reach. */
+.automations-name {
+  max-width: clamp(160px, 30vw, 360px);
 }
-.automation-form {
-  min-width: 0;
+/* "event → action": the two identifiers at full strength, the arrow receding. */
+.automations-rule {
+  color: var(--faint);
 }
-.automation-row {
+.automations-rule code {
+  color: var(--text);
+}
+/*
+ * The column that takes the room the others leave: a rule, a run's error or a
+ * recipe's description. It truncates on one line, and below its minimum the
+ * table scrolls sideways instead. A narrow list leaves it out (`col-optional`
+ * and `col-secondary` in the markup).
+ */
+.automations-fill {
+  width: 100%;
+  min-width: 304px;
+  max-width: 0;
+}
+.automations-fill > div {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   align-items: center;
+  gap: 8px;
+}
+.automations-fill .automations-rule {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.automations-runs {
+  font-variant-numeric: tabular-nums;
+}
+/*
+ * Below 560px of list width the Run log's Automation column leaves
+ * (`col-secondary`), so the automation's name folds under the run's time and
+ * truncates there.
+ */
+.automations-run-name {
+  display: none;
+}
+@container (max-width: 560px) {
+  .automations-run-when {
+    width: 100%;
+    max-width: 0;
+  }
+  .automations-run-name {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--muted);
+    font-size: var(--text-sm);
+  }
+}
+.automations-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+}
+
+/* One condition or input mapping: its controls share a line. */
+.automations-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
-.automation-row select,
-.automation-row input {
-  flex: 1 1 140px;
+.automations-row select {
+  flex: 2 1 140px;
   min-width: 0;
 }
-.automation-check {
-  display: flex;
-  gap: 8px;
-  align-items: center;
+.automations-row input {
+  flex: 3 1 160px;
+  min-width: 0;
 }
-.automation-check input {
-  width: auto;
+/* On a phone the value moves to a second line and the remove button stays on the first. */
+@media (max-width: 700px) {
+  .automations-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+  }
+  .automations-row input {
+    grid-area: 2 / 1 / auto / span 2;
+  }
+  .automations-row .icon-button {
+    grid-area: 1 / 3;
+  }
 }
-.automation-preview ul {
-  padding-left: 20px;
+.automations-hint {
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
-.automation-toolbar {
-  display: flex;
-  flex-shrink: 0;
-  gap: 8px;
+
+/* The hint and the validation result stand apart from the last field. */
+.automations-result {
+  margin-top: 16px;
 }
-.automation-toolbar button {
-  font-size: 12px;
+.automations-issues {
+  margin: 4px 0 0;
+  padding-left: 18px;
 }
-.automations-page td.automation-status {
-  min-width: 96px;
-}
-.automations-page td.automation-status button {
-  display: flex;
-  margin-top: 6px;
-  font-size: 12px;
-}
-.automation-history {
+.automations-checks {
+  display: grid;
+  gap: 4px;
   margin: 0;
   padding: 0;
   list-style: none;
-  border-top: 1px solid var(--border);
+  color: var(--muted);
 }
-.automation-history li {
+.automations-checks li {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
+  align-items: flex-start;
   gap: 8px;
-  padding: 10px 0;
-  border-bottom: 1px solid var(--border);
-  font-size: 12px;
 }
-.automation-history button {
-  font-size: 12px;
+.automations-checks svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--success);
+}
+.automations-checks .automations-unresolved {
+  color: var(--text);
+}
+.automations-checks .automations-unresolved svg {
+  color: var(--danger);
 }

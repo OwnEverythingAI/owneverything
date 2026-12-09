@@ -1,5 +1,14 @@
+import { ArrowCounterClockwise } from "@phosphor-icons/react/ArrowCounterClockwise";
+import { Check } from "@phosphor-icons/react/Check";
+import { ClockCounterClockwise } from "@phosphor-icons/react/ClockCounterClockwise";
 import { Lightning } from "@phosphor-icons/react/Lightning";
-import { useEffect, useRef, useState } from "react";
+import { ListChecks } from "@phosphor-icons/react/ListChecks";
+import { Package } from "@phosphor-icons/react/Package";
+import { Plus } from "@phosphor-icons/react/Plus";
+import { Power } from "@phosphor-icons/react/Power";
+import { Warning } from "@phosphor-icons/react/Warning";
+import { X } from "@phosphor-icons/react/X";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { z } from "zod";
 import {
   AutomationCatalog,
@@ -15,7 +24,14 @@ import {
   type AutomationsConfiguration,
   type IntegrationStarterRecipe,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps, WebModule } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type ModulePageProps,
+  type WebModule,
+} from "@owneverything/core/web";
+import { Avatar, Combobox, type ComboboxOption } from "@owneverything/ui";
 import { manifest } from "./index.ts";
 import {
   automationDraftFromStarterRecipe,
@@ -29,6 +45,8 @@ export { automationDraftFromStarterRecipe, starterRecipeDraftForEditor };
 type State = z.infer<typeof AutomationsState>;
 type Catalog = z.infer<typeof AutomationCatalog>;
 type Run = z.infer<typeof AutomationRun>;
+type Stat = State["stats"][number];
+type Published = AutomationsConfiguration["automations"][number];
 type Operator = AutomationCondition["operator"];
 interface AvailableStarterRecipe {
   readonly appSlug: string;
@@ -36,13 +54,45 @@ interface AvailableStarterRecipe {
   readonly recipe: IntegrationStarterRecipe;
 }
 
+type View = "automations" | "runs" | "history" | "recipes";
+const titles: Record<View, string> = {
+  automations: "Published automations",
+  runs: "Run log",
+  history: "Publication history",
+  recipes: "Starter recipes",
+};
+/** `automations.run.list` returns at most this many runs. */
+const RUN_LIMIT = 50;
+/** What the page says while its lists are being fetched. */
+const LOADING = "Loading automations…";
+
+const plural = (count: number, noun: string) =>
+  `${count} ${noun}${count === 1 ? "" : "s"}`;
 const isExternalIdentifier = (name: string) => name.startsWith("ext.");
-function formatExternalLabel(canonical: string): string {
-  const parts = canonical.split(".");
-  if (parts.length < 3) return canonical;
-  const appSlug = parts[1]!;
-  const detail = parts.slice(2).join(".");
-  return `${appSlug} · ${detail} (${canonical})`;
+/**
+ * Picker options with each app's identifiers together, in the order the apps
+ * first appear. Searching "integration" finds everything an integration adds.
+ */
+function pickerOptions<T>(
+  items: readonly T[],
+  option: (item: T) => ComboboxOption,
+  current: string,
+): ComboboxOption[] {
+  const apps = new Map<string, ComboboxOption[]>();
+  for (const item of items) {
+    const entry = option(item);
+    const [app = "", slug = ""] = entry.value.split(".");
+    const key = app === "ext" ? `ext.${slug}` : app;
+    apps.set(key, [
+      ...(apps.get(key) ?? []),
+      app === "ext" ? { ...entry, keywords: "integration" } : entry,
+    ]);
+  }
+  const options = [...apps.values()].flat();
+  // A published rule can name an event or action the installation no longer has.
+  return current && !options.some((o) => o.value === current)
+    ? [{ value: current, label: `${current} (not available)` }, ...options]
+    : options;
 }
 const operators: { value: Operator; label: string }[] = [
   { value: "equals", label: "equals" },
@@ -67,6 +117,8 @@ function coerce(text: string, types: readonly string[]): string | number | boole
 }
 const show = (value: unknown) =>
   value === null || value === undefined ? "" : String(value);
+/** A fixed value as it is stored, so `"5"`, `5` and `null` read differently. */
+const literal = (value: unknown) => JSON.stringify(value);
 const types = (fields: readonly AutomationFieldInfo[] | undefined, name: string) =>
   fields?.find((f) => f.name === name)?.types ?? [];
 
@@ -83,16 +135,34 @@ function blank(): AutomationDraft {
 }
 const draftOf = (content: AutomationsConfiguration): AutomationDraft[] =>
   content.automations.map(({ responsibleMemberId: _, ...draft }) => draft);
+/** While something is in flight a control keeps its focus and does nothing. */
+const idleOnly = (busy: boolean) => (run: () => void) => ({
+  "aria-disabled": busy ? true : undefined,
+  onClick: () => {
+    if (!busy) run();
+  },
+});
 
-function AutomationsPage({ actions, Dialog = "dialog", confirm }: ModulePageProps) {
+function AutomationsPage({
+  actions,
+  Dialog = "dialog",
+  confirm,
+  navigation,
+  viewState,
+}: ModulePageProps) {
   const [state, setState] = useState<State | null>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [log, setLog] = useState<Run[]>([]);
   const [starterRecipes, setStarterRecipes] = useState<AvailableStarterRecipe[]>([]);
   const [editing, setEditing] = useState<AutomationDraft | null>(null);
+  /** The recipe's description, shown in the editor while its draft is open. */
+  const [recipeNote, setRecipeNote] = useState("");
+  /** A rule or a run open read-only in the dialog. */
+  const [viewing, setViewing] = useState<{ rule: Published } | { run: Run } | null>(null);
   const [preview, setPreview] = useState<z.infer<typeof AutomationPreview> | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  /** What is in flight, as the footer says it; empty when idle. */
+  const [busy, setBusy] = useState("");
   const [revision, setRevision] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
@@ -102,7 +172,8 @@ function AutomationsPage({ actions, Dialog = "dialog", confirm }: ModulePageProp
   useEffect(() => {
     if (!actions) return;
     let cancelled = false;
-    setBusy(true);
+    setBusy(LOADING);
+    setError("");
     const externalAppsPromise = canListExternalApps
       ? actions.execute("workspace.externalApp.list", {}).catch(() => null)
       : Promise.resolve(null);
@@ -137,24 +208,46 @@ function AutomationsPage({ actions, Dialog = "dialog", confirm }: ModulePageProp
         }
         setStarterRecipes(recipes);
       })
-      .catch((cause) => !cancelled && setError(message(cause)))
-      .finally(() => !cancelled && setBusy(false));
+      .catch((cause) => !cancelled && setError(errorText(cause)))
+      .finally(() => !cancelled && setBusy(""));
     return () => {
       cancelled = true;
     };
   }, [actions, canListExternalApps, revision]);
 
-  async function perform(operation: () => Promise<void>) {
-    setBusy(true);
+  if (!actions)
+    return (
+      <section className="module-page" aria-labelledby="automations-title">
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1 id="automations-title">Automations</h1>
+          </div>
+        </header>
+        <div className="view-body">
+          <div className="empty-state">
+            <Lightning size={20} aria-hidden="true" />
+            <h2>Sign in to see automations</h2>
+            <p>
+              An automation runs one action when an event happens. This preview
+              contains no saved rules.
+            </p>
+          </div>
+        </div>
+      </section>
+    );
+
+  async function perform(operation: () => Promise<void>, status = "Publishing…") {
+    setBusy(status);
     setError("");
     try {
       await operation();
     } catch (cause) {
-      setError(message(cause));
+      setError(errorText(cause));
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
+  const whenIdle = idleOnly(!!busy);
   /** One retry key per distinct request, so a repeated click reuses the receipt. */
   async function mutate(client: ActionClient, action: string, input: unknown) {
     const fingerprint = JSON.stringify({ action, input });
@@ -177,325 +270,267 @@ function AutomationsPage({ actions, Dialog = "dialog", confirm }: ModulePageProp
       expectedRevision: state.current?.revision ?? null,
     });
   }
+  function edit(draft: AutomationDraft, note = "") {
+    setEditing(draft);
+    setRecipeNote(note);
+    setPreview(null);
+    setError("");
+    dialog.current?.showModal();
+  }
+  function inspect(target: NonNullable<typeof viewing>) {
+    setViewing(target);
+    dialog.current?.showModal();
+  }
 
-  const memberName = (id: string) =>
-    state?.members.find((m) => m.id === id)?.name ?? "Former member";
+  const memberName = (id: string) => state?.members.find((m) => m.id === id)?.name;
   const stat = (automationId: string) =>
     state?.stats.find(
       (s) => s.automationId === automationId && s.revisionId === state.current?.id,
     );
+  const published = (automationId: string) =>
+    state?.content.automations.find((a) => a.id === automationId);
   const nameOf = (automationId: string) =>
-    state?.content.automations.find((a) => a.id === automationId)?.name ??
-    "Removed automation";
+    published(automationId)?.name ?? "Removed automation";
 
-  return (
-    <section className="module-page automations-page" aria-labelledby="automations-title">
-      <div className="page-heading">
-        <div>
-          <h1 id="automations-title">Automations</h1>
-          <p>
-            When a saved event happens, run one action. Automations react to
-            events only; there are no schedules or time-based triggers.
-          </p>
-        </div>
-      </div>
-      {!actions ? (
-        <p>
-          Sign in to view and publish automations. This preview contains no
-          saved rules.
-        </p>
-      ) : (
-        <>
-          <div className="module-section-heading">
-            <div>
-              <h2>Published automations</h2>
-              <p>
-                Each automation runs with the current permissions of its
-                responsible member. If that person loses access, runs fail and
-                are recorded below.
-              </p>
-            </div>
-            <div className="automation-toolbar">
-              <button className="quiet" disabled={busy} onClick={() => setRevision((v) => v + 1)}>
-                Refresh
-              </button>
-              {canPublish && (
-                <button
-                  className="primary"
-                  disabled={busy || !state || !catalog}
-                  onClick={() => {
-                    setEditing(blank());
-                    setPreview(null);
-                    dialog.current?.showModal();
-                  }}
-                >
-                  New automation
-                </button>
-              )}
-            </div>
-          </div>
-          {error && <p role="alert">{error}</p>}
-          {busy && (
-            <p role="status" className="module-status">
-              Loading automations…
-            </p>
-          )}
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>Automation</th>
-                  <th>When → then</th>
-                  <th>Responsible</th>
-                  <th>Runs (this revision)</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {state?.content.automations.map((a) => {
-                  const s = stat(a.id);
-                  return (
-                    <tr key={a.id}>
-                      <td>
-                        {canPublish ? (
-                          <button
-                            className="record-link"
-                            onClick={() => {
-                              const { responsibleMemberId: _, ...draft } = a;
-                              setEditing(draft);
-                              setPreview(null);
-                              dialog.current?.showModal();
-                            }}
-                          >
-                            {a.name}
-                          </button>
-                        ) : (
-                          a.name
-                        )}
-                      </td>
-                      <td>
-                        <code>{a.event}</code> → <code>{a.action}</code>
-                        {(isExternalIdentifier(a.event) ||
-                          isExternalIdentifier(a.action)) && (
-                          <>
-                            {" "}
-                            <span className="label-chip label-blue">External</span>
-                          </>
-                        )}
-                        {a.conditions.length > 0 &&
-                          ` · ${a.conditions.length} condition${a.conditions.length === 1 ? "" : "s"}`}
-                      </td>
-                      <td>{memberName(a.responsibleMemberId)}</td>
-                      <td>
-                        {s ? `${s.runs} run${s.runs === 1 ? "" : "s"}, ${s.failures} failed` : "No runs"}
-                        {s?.lastError && <div className="automation-error">Last error: {s.lastError}</div>}
-                      </td>
-                      <td className="automation-status">
-                        {a.enabled ? "Enabled" : "Disabled"}{" "}
-                        {canPublish && (
-                          <button
-                            className={a.enabled ? "danger" : undefined}
-                            disabled={busy}
-                            onClick={() =>
-                              void perform(() =>
-                                publish(
-                                  draftOf(state.content).map((d) =>
-                                    d.id === a.id ? { ...d, enabled: !d.enabled } : d,
-                                  ),
-                                ),
-                              )
-                            }
-                          >
-                            {a.enabled ? "Disable" : "Enable"}
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-          {state && !state.content.automations.length && !busy && (
-            <p className="module-empty">No automations are published.</p>
-          )}
+  const requested = viewState?.value["view"];
+  const view: View =
+    requested === "runs" || requested === "history"
+      ? requested
+      : // A link to the recipes holds while they load; without any it opens the list.
+        requested === "recipes" && (!state || starterRecipes.length > 0)
+        ? "recipes"
+        : "automations";
+  const current = state?.current;
+  /** The server returns the newest revisions only; their numbers give the total. */
+  const earlierRevisions = !!current && state.history.length < current.revision;
+  // A list cut off at its limit says so, as "50+".
+  const count = {
+    automations: state?.content.automations.length,
+    runs: log.length < RUN_LIMIT ? log.length : `${RUN_LIMIT}+`,
+    history: earlierRevisions ? `${state.history.length}+` : state?.history.length,
+    recipes: starterRecipes.length,
+  }[view];
+  const navItem = (key: View, Icon: typeof Lightning, total?: number) => (
+    <button
+      type="button"
+      className="side-nav-item"
+      aria-current={view === key ? "page" : undefined}
+      onClick={() => {
+        viewState?.replace(key === "automations" ? {} : { view: key });
+        navigation?.close();
+      }}
+    >
+      <Icon size={16} aria-hidden="true" />
+      <span>{titles[key]}</span>
+      {total !== undefined && <span className="side-nav-count">{total}</span>}
+    </button>
+  );
+  const nav = (
+    <nav className="side-nav-group" aria-label="Automations views">
+      <p className="side-nav-label">Views</p>
+      {navItem("automations", Lightning, state?.content.automations.length)}
+      {navItem("runs", ListChecks)}
+      {navItem("history", ClockCounterClockwise)}
+      {starterRecipes.length > 0 &&
+        navItem("recipes", Package, starterRecipes.length)}
+    </nav>
+  );
 
-          {starterRecipes.length > 0 && (
-            <section
-              className="module-section"
-              aria-labelledby="automation-recipes-title"
-            >
-              <div className="module-section-heading">
-                <div>
-                  <h2 id="automation-recipes-title">
-                    Integration starter recipes
-                  </h2>
-                  <p>
-                    Bundled automation templates from installed integration
-                    packs. Starter recipes install disabled until you review and
-                    enable them.
-                  </p>
-                </div>
-              </div>
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Integration</th>
-                      <th>Recipe</th>
-                      <th>When → then</th>
-                      {canPublish && <th>Action</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {starterRecipes.map(({ appSlug, appName, recipe }) => {
-                      const draftPreview = starterRecipeDraftForEditor(recipe);
-                      let readyDraft: AutomationDraft | null = null;
-                      if (catalog) {
-                        try {
-                          const candidate =
-                            automationDraftFromStarterRecipe(recipe);
-                          if (checkAutomation(candidate, catalog).issues.length === 0) {
-                            readyDraft = candidate;
-                          }
-                        } catch {
-                          readyDraft = null;
-                        }
-                      }
-                      return (
-                        <tr key={`${appSlug}:${recipe.id}`}>
-                          <td>
-                            <span className="label-chip label-blue">
-                              {appName}
-                            </span>
-                          </td>
-                          <td>
-                            <strong>{recipe.name}</strong>
-                            {recipe.description && (
-                              <div>{recipe.description}</div>
-                            )}
-                          </td>
-                          <td>
-                            {draftPreview.event ? (
-                              <code>{draftPreview.event}</code>
-                            ) : (
-                              "Choose event"
-                            )}{" "}
-                            →{" "}
-                            {draftPreview.action ? (
-                              <code>{draftPreview.action}</code>
-                            ) : (
-                              "Choose action"
-                            )}
-                          </td>
-                          {canPublish && (
-                            <td>
-                              <div className="automation-toolbar">
-                                {readyDraft && (
-                                  <button
-                                    disabled={busy || !state}
-                                    onClick={() =>
-                                      void perform(() =>
-                                        publish([
-                                          ...draftOf(state!.content),
-                                          automationDraftFromStarterRecipe(
-                                            recipe,
-                                          ),
-                                        ]),
-                                      )
-                                    }
-                                  >
-                                    Install (disabled)
-                                  </button>
-                                )}
-                                <button
-                                  className="quiet"
-                                  disabled={busy || !state || !catalog}
-                                  onClick={() => {
-                                    setEditing(
-                                      starterRecipeDraftForEditor(recipe),
-                                    );
-                                    setPreview(null);
-                                    dialog.current?.showModal();
-                                  }}
-                                >
-                                  Customize
-                                </button>
-                              </div>
-                            </td>
-                          )}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
-
-          <section className="module-section" aria-labelledby="automation-runs-title">
-          <div className="module-section-heading">
-            <div>
-              <h2 id="automation-runs-title">Run log</h2>
-              <p>Outcomes for events delivered under the current revision.</p>
-            </div>
-          </div>
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>When</th>
-                  <th>Automation</th>
-                  <th>Event</th>
-                  <th>Outcome</th>
-                </tr>
-              </thead>
-              <tbody>
-                {log.map((run) => (
-                  <tr key={run.id}>
-                    <td>{new Date(run.updatedAt).toLocaleString()}</td>
-                    <td>{nameOf(run.automationId)}</td>
-                    <td>
-                      <code>{run.eventType}</code>
-                    </td>
-                    <td>
-                      {run.outcome === "succeeded" ? "Succeeded" : "Failed"}
-                      {run.attempts > 1 && ` after ${run.attempts} attempts`}
-                      {run.error && <div className="automation-error">{run.error}</div>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {!log.length && !busy && (
-            <p className="module-empty">No runs recorded yet.</p>
-          )}
-          </section>
-
-          <section className="module-section" aria-labelledby="automation-history-title">
-          <div className="module-section-heading">
-            <div>
-              <h2 id="automation-history-title">Publication history</h2>
-              <p>
-                {state?.current
-                  ? `Current revision: ${state.current.revision}`
-                  : "No published revision."}
-              </p>
-            </div>
-          </div>
-          <ol className="automation-history">
-            {state?.history.map((r) => (
-              <li key={r.id}>
-                Revision {r.revision} · {new Date(r.createdAt).toLocaleString()}
-                {canPublish && r.id !== state.current?.id && (
+  const automationsView = (loaded: State) =>
+    loaded.content.automations.length ? (
+      <table className="list-table">
+        <thead>
+          <tr>
+            <th>Automation</th>
+            <th className="automations-fill col-secondary">When → then</th>
+            <th className="col-optional">Responsible</th>
+            <th className="col-optional">Runs this revision</th>
+            <th>Status</th>
+            {canPublish && (
+              <th className="actions-col">
+                <span className="sr-only">Enable or disable</span>
+              </th>
+            )}
+          </tr>
+        </thead>
+        <tbody>
+          {loaded.content.automations.map((a) => {
+            const s = stat(a.id);
+            return (
+              <tr key={a.id}>
+                <td className="automations-name">
                   <button
-                    disabled={busy}
-                    onClick={() =>
-                      void perform(async () => {
+                    type="button"
+                    className="record-link"
+                    onClick={() => {
+                      if (!canPublish) return inspect({ rule: a });
+                      const { responsibleMemberId: _, ...draft } = a;
+                      edit(draft);
+                    }}
+                  >
+                    <span>{a.name}</span>
+                  </button>
+                </td>
+                <td className="automations-fill col-secondary">
+                  <div>
+                    <span className="automations-rule">
+                      <code>{a.event}</code> → <code>{a.action}</code>
+                    </span>
+                    {a.conditions.length > 0 && (
+                      <small>{plural(a.conditions.length, "condition")}</small>
+                    )}
+                  </div>
+                </td>
+                <td className="col-optional">
+                  <Member
+                    name={memberName(a.responsibleMemberId)}
+                    former={<span className="badge warn">Former member</span>}
+                  />
+                </td>
+                <td className="automations-runs col-optional">
+                  <span>{s?.runs ?? 0}</span>{" "}
+                  {!!s?.failures && (
+                    <span className="badge danger">{s.failures} failed</span>
+                  )}
+                </td>
+                <td>
+                  <span className={a.enabled ? "badge success" : "badge"}>
+                    {a.enabled ? "Enabled" : "Disabled"}
+                  </span>
+                </td>
+                {canPublish && (
+                  <td className="actions-col">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`${a.enabled ? "Disable" : "Enable"} ${a.name}`}
+                      title={a.enabled ? "Disable" : "Enable"}
+                      {...whenIdle(() =>
+                        void perform(() =>
+                          publish(
+                            draftOf(loaded.content).map((d) =>
+                              d.id === a.id ? { ...d, enabled: !d.enabled } : d,
+                            ),
+                          ),
+                        ),
+                      )}
+                    >
+                      <Power size={16} aria-hidden="true" />
+                    </button>
+                  </td>
+                )}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    ) : (
+      <div className="empty-state">
+        <Lightning size={20} aria-hidden="true" />
+        <h2>No automations yet</h2>
+        <p>
+          An automation runs one action when an event happens.{" "}
+          {canPublish
+            ? "Use New automation to publish the first one."
+            : "Members who can publish configuration can add one."}
+        </p>
+      </div>
+    );
+
+  const runsView = () =>
+    log.length ? (
+      <table className="list-table">
+        <thead>
+          <tr>
+            <th>When</th>
+            <th>Outcome</th>
+            <th className="col-secondary">Automation</th>
+            <th className="col-optional">Event</th>
+            <th className="automations-fill col-optional">Error</th>
+          </tr>
+        </thead>
+        <tbody>
+          {log.map((run) => (
+            <tr key={run.id}>
+              <td className="automations-run-when">
+                <button
+                  type="button"
+                  className="record-link"
+                  aria-label={`Run of ${nameOf(run.automationId)}, ${formatDateTime(run.updatedAt)}`}
+                  onClick={() => inspect({ run })}
+                >
+                  <time dateTime={run.updatedAt}>{formatDateTime(run.updatedAt)}</time>
+                </button>
+                <div className="automations-run-name">{nameOf(run.automationId)}</div>
+              </td>
+              <td>
+                <Outcome run={run} />
+              </td>
+              <td className="col-secondary">{nameOf(run.automationId)}</td>
+              <td className="col-optional">
+                <code>{run.eventType}</code>
+              </td>
+              <td className="automations-fill col-optional muted">{run.error}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    ) : (
+      <div className="empty-state">
+        <ListChecks size={20} aria-hidden="true" />
+        <h2>No runs yet</h2>
+        <p>
+          A run is recorded each time an enabled automation's event happens and
+          its conditions match.
+        </p>
+      </div>
+    );
+
+  const historyView = (loaded: State) =>
+    loaded.history.length ? (
+      <table className="list-table">
+        <thead>
+          <tr>
+            <th>Revision</th>
+            <th className="col-secondary">Published by</th>
+            <th>Published</th>
+            {canPublish && (
+              <th className="actions-col">
+                <span className="sr-only">Revert</span>
+              </th>
+            )}
+          </tr>
+        </thead>
+        <tbody>
+          {loaded.history.map((r) => (
+            <tr key={r.id}>
+              <td>
+                <span>Revision {r.revision}</span>{" "}
+                {r.id === loaded.current?.id && (
+                  <span className="badge accent">Current</span>
+                )}
+              </td>
+              <td className="col-secondary">
+                {r.actor.kind === "user" ? (
+                  <Member name={memberName(r.actor.id)} />
+                ) : (
+                  "The system"
+                )}
+              </td>
+              <td>
+                <time dateTime={r.createdAt}>{formatDateTime(r.createdAt)}</time>
+              </td>
+              {canPublish && (
+                <td className="actions-col">
+                  {r.id !== loaded.current?.id && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Revert to revision ${r.revision}`}
+                      title={`Revert to revision ${r.revision}`}
+                      {...whenIdle(async () => {
                         if (
-                          confirm &&
-                          !(await confirm({
+                          !(await confirm?.({
                             title: `Revert to revision ${r.revision}?`,
                             message:
                               "This publishes the earlier rules as a new revision. Changed rules become your responsibility.",
@@ -503,87 +538,478 @@ function AutomationsPage({ actions, Dialog = "dialog", confirm }: ModulePageProp
                           }))
                         )
                           return;
-                        await mutate(actions, "automations.configuration.revert", {
-                          revisionId: r.id,
-                          expectedRevision: state.current?.revision ?? null,
-                        });
-                      })
-                    }
-                  >
-                    Revert to revision {r.revision}
-                  </button>
-                )}
-              </li>
-            ))}
-          </ol>
-          </section>
+                        void perform(() =>
+                          mutate(actions, "automations.configuration.revert", {
+                            revisionId: r.id,
+                            expectedRevision: loaded.current?.revision ?? null,
+                          }),
+                        );
+                      })}
+                    >
+                      <ArrowCounterClockwise size={16} aria-hidden="true" />
+                    </button>
+                  )}
+                </td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    ) : (
+      <div className="empty-state">
+        <ClockCounterClockwise size={20} aria-hidden="true" />
+        <h2>No revisions yet</h2>
+        <p>Each time automations are published, the revision is listed here.</p>
+      </div>
+    );
 
-          <Dialog
-            ref={dialog}
-            aria-label="Edit automation"
-            aria-busy={busy}
-            onCancel={(e) => {
-              if (busy) e.preventDefault();
-            }}
-          >
-            {editing && catalog && (
-              <AutomationForm
-                draft={editing}
-                catalog={catalog}
-                preview={preview}
-                busy={busy}
-                error={error}
-                onChange={(next) => {
-                  setEditing(next);
-                  setPreview(null);
-                }}
-                onPreview={() =>
-                  void perform(async () => {
-                    const result = AutomationPreview.parse(
-                      await actions.execute("automations.configuration.preview", {
-                        automations: withEdit(editing),
-                      }),
-                    );
-                    setPreview(result);
-                  })
-                }
-                onPublish={() =>
-                  void perform(async () => {
-                    await publish(withEdit(editing));
-                    dialog.current?.close();
-                    setEditing(null);
-                  })
-                }
-                onRemove={
-                  state?.content.automations.some((a) => a.id === editing.id)
-                    ? () =>
+  const recipesView = (loaded: State) => (
+    <table className="list-table">
+      <thead>
+        <tr>
+          <th>Recipe</th>
+          <th className="col-secondary">Integration</th>
+          <th className="col-optional">When → then</th>
+          <th className="automations-fill col-secondary">Description</th>
+          {canPublish && (
+            <th className="actions-col">
+              <span className="sr-only">Add</span>
+            </th>
+          )}
+        </tr>
+      </thead>
+      <tbody>
+        {starterRecipes.map(({ appSlug, appName, recipe }) => {
+          const draftPreview = starterRecipeDraftForEditor(recipe);
+          let ready = false;
+          if (catalog) {
+            try {
+              ready =
+                checkAutomation(automationDraftFromStarterRecipe(recipe), catalog)
+                  .issues.length === 0;
+            } catch {
+              ready = false;
+            }
+          }
+          return (
+            <tr key={`${appSlug}:${recipe.id}`}>
+              <td className="automations-name">
+                {canPublish ? (
+                  <button
+                    type="button"
+                    className="record-link"
+                    onClick={() => edit(draftPreview, recipe.description)}
+                  >
+                    <span>{recipe.name}</span>
+                  </button>
+                ) : (
+                  recipe.name
+                )}
+              </td>
+              <td className="col-secondary">
+                <span className="label-chip label-blue">{appName}</span>
+              </td>
+              <td className="automations-rule col-optional">
+                {draftPreview.event ? <code>{draftPreview.event}</code> : "Choose event"}{" "}
+                →{" "}
+                {draftPreview.action ? (
+                  <code>{draftPreview.action}</code>
+                ) : (
+                  "Choose action"
+                )}
+              </td>
+              <td className="automations-fill col-secondary muted">{recipe.description}</td>
+              {canPublish && (
+                <td className="actions-col">
+                  {ready && (
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Add ${recipe.name} as a disabled automation`}
+                      title="Add as disabled"
+                      {...whenIdle(() =>
                         void perform(async () => {
-                          await publish(
-                            draftOf(state!.content).filter((a) => a.id !== editing.id),
-                          );
-                          dialog.current?.close();
-                          setEditing(null);
-                        })
-                    : undefined
-                }
-                onClose={() => dialog.current?.close()}
-              />
-            )}
-          </Dialog>
-        </>
+                          await publish([
+                            ...draftOf(loaded.content),
+                            automationDraftFromStarterRecipe(recipe),
+                          ]);
+                          // Show the new rule where it now lives.
+                          viewState?.replace({});
+                        }),
+                      )}
+                    >
+                      <Plus size={16} aria-hidden="true" />
+                    </button>
+                  )}
+                </td>
+              )}
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+
+  /** The published rule behind the draft in the editor; none for a new one. */
+  const editingRule = editing && published(editing.id);
+  return (
+    <section className="module-page automations-page" aria-labelledby="automations-title">
+      {navigation?.render(nav)}
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="automations-title">{titles[view]}</h1>
+          {state && <span className="count">{count}</span>}
+        </div>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="quiet"
+            aria-busy={busy === LOADING}
+            {...whenIdle(() => setRevision((v) => v + 1))}
+          >
+            Refresh
+          </button>
+          {canPublish && view === "automations" && (
+            <button
+              type="button"
+              className="primary"
+              disabled={!state || !catalog}
+              {...whenIdle(() => edit(blank()))}
+            >
+              <Plus size={14} weight="bold" aria-hidden="true" />
+              New automation
+            </button>
+          )}
+        </div>
+      </header>
+      {view === "automations" && (
+        <p className="view-description">
+          Automations react to events only and run with the responsible
+          member's permissions.
+        </p>
       )}
+      {view === "recipes" && (
+        <p className="view-description">
+          Templates from enabled integrations. A recipe is added disabled so you
+          can review it before you enable it.
+        </p>
+      )}
+      {error && !editing && (
+        <p className="notice danger" role="alert">
+          <Warning size={16} aria-hidden="true" />
+          <span>{error}</span>
+        </p>
+      )}
+      <div className="view-body">
+        {!state
+          ? busy && (
+              <p role="status" className="module-status">
+                {LOADING}
+              </p>
+            )
+          : view === "runs"
+            ? runsView()
+            : view === "history"
+              ? historyView(state)
+              : view === "recipes"
+                ? recipesView(state)
+                : automationsView(state)}
+      </div>
+      {state && (
+        <div className="view-footer">
+          <span role="status">
+            {busy ? (
+              busy
+            ) : view === "runs" && log.length >= RUN_LIMIT ? (
+              `Showing the ${RUN_LIMIT} most recent runs`
+            ) : view === "history" && earlierRevisions ? (
+              `Showing the ${state.history.length} most recent of ${current.revision} revisions`
+            ) : current ? (
+              <>
+                Revision {current.revision} · published{" "}
+                <time dateTime={current.createdAt}>
+                  {formatDateTime(current.createdAt)}
+                </time>
+              </>
+            ) : (
+              "Nothing is published yet"
+            )}
+          </span>
+        </div>
+      )}
+
+      <Dialog
+        ref={dialog}
+        className="record-dialog"
+        aria-labelledby="automations-dialog-title"
+        aria-busy={!!busy}
+        onCancel={(e) => {
+          if (busy) e.preventDefault();
+        }}
+        onClose={() => {
+          setEditing(null);
+          setViewing(null);
+          setError("");
+        }}
+      >
+        {viewing && "rule" in viewing && (
+          <RuleDetails
+            rule={viewing.rule}
+            responsible={memberName(viewing.rule.responsibleMemberId)}
+            stat={stat(viewing.rule.id)}
+          />
+        )}
+        {viewing && "run" in viewing && (
+          <RunDetails
+            run={viewing.run}
+            automation={nameOf(viewing.run.automationId)}
+            responsible={memberName(viewing.run.responsibleMemberId)}
+          />
+        )}
+        {editing && catalog && (
+          <AutomationForm
+            draft={editing}
+            note={recipeNote}
+            catalog={catalog}
+            preview={preview}
+            stat={stat(editing.id)}
+            orphaned={
+              !!editingRule && !memberName(editingRule.responsibleMemberId)
+            }
+            busy={!!busy}
+            error={error}
+            onChange={(next) => {
+              // An edit made during a check is dropped, so the result matches the draft.
+              if (busy) return;
+              setEditing(next);
+              setPreview(null);
+            }}
+            onPreview={() =>
+              void perform(async () => {
+                const result = AutomationPreview.parse(
+                  await actions.execute("automations.configuration.preview", {
+                    automations: withEdit(editing),
+                  }),
+                );
+                setPreview(result);
+              }, "Checking…")
+            }
+            onPublish={() =>
+              void perform(async () => {
+                await publish(withEdit(editing));
+                dialog.current?.close();
+              })
+            }
+            onRemove={
+              state && editingRule
+                ? async () => {
+                    if (
+                      !(await confirm?.({
+                        title: "Remove this automation?",
+                        message:
+                          "This publishes a new revision without it. You can revert to an earlier revision from Publication history.",
+                        confirmLabel: "Remove and publish",
+                        tone: "danger",
+                      }))
+                    )
+                      return;
+                    void perform(async () => {
+                      await publish(
+                        draftOf(state.content).filter((a) => a.id !== editing.id),
+                      );
+                      dialog.current?.close();
+                    });
+                  }
+                : undefined
+            }
+            onClose={() => dialog.current?.close()}
+          />
+        )}
+      </Dialog>
     </section>
   );
 }
 
-function message(cause: unknown) {
-  return cause instanceof Error ? cause.message : "Unable to load automations";
+/** A member with their avatar; a name that no longer resolves is a former member. */
+function Member({
+  name,
+  former = "Former member",
+}: {
+  name: string | undefined;
+  former?: ReactNode;
+}) {
+  if (!name) return former;
+  return (
+    <span className="automations-member">
+      <Avatar name={name} size={18} />
+      <span>{name}</span>
+    </span>
+  );
+}
+
+function Outcome({ run }: { run: Run }) {
+  return (
+    <>
+      <span className={run.outcome === "succeeded" ? "badge success" : "badge danger"}>
+        {run.outcome === "succeeded" ? "Succeeded" : "Failed"}
+      </span>{" "}
+      {run.attempts > 1 && <small>{run.attempts} attempts</small>}
+    </>
+  );
+}
+
+/** What a member should know about a published rule before reading or changing it. */
+function RuleWarnings({ stat, orphaned }: { stat: Stat | undefined; orphaned: boolean }) {
+  return (
+    <>
+      {orphaned && (
+        <div className="notice warn" role="status">
+          <Warning size={16} aria-hidden="true" />
+          <span>
+            The responsible member has left the workspace. Runs fail until a
+            member with access publishes this automation again.
+          </span>
+        </div>
+      )}
+      {!!stat?.failures && (
+        <div className="notice warn" role="status">
+          <Warning size={16} aria-hidden="true" />
+          <span>
+            {stat.failures} of {plural(stat.runs, "run")} failed in this revision.
+            {stat.lastError && ` Last error: ${stat.lastError}`}
+          </span>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** A published rule, read-only, for members who cannot publish. */
+function RuleDetails({
+  rule,
+  responsible,
+  stat,
+}: {
+  rule: Published;
+  responsible: string | undefined;
+  stat: Stat | undefined;
+}) {
+  return (
+    <>
+      <h2 id="automations-dialog-title">{rule.name}</h2>
+      <RuleWarnings stat={stat} orphaned={!responsible} />
+      <dl className="record-properties">
+        <dt>Status</dt>
+        <dd>
+          <span className={rule.enabled ? "badge success" : "badge"}>
+            {rule.enabled ? "Enabled" : "Disabled"}
+          </span>
+        </dd>
+        <dt>When</dt>
+        <dd>
+          <code>{rule.event}</code>
+        </dd>
+        <dt>Only if</dt>
+        <dd>
+          {rule.conditions.length
+            ? rule.conditions.map((c, index) => (
+                <div key={index}>
+                  <code>{c.field}</code>{" "}
+                  {operators.find((o) => o.value === c.operator)?.label}{" "}
+                  <code>
+                    {c.operator === "in" ? c.values.map(literal).join(", ") : literal(c.value)}
+                  </code>
+                </div>
+              ))
+            : "No conditions"}
+        </dd>
+        <dt>Then</dt>
+        <dd>
+          <code>{rule.action}</code>
+        </dd>
+        <dt>Input</dt>
+        <dd>
+          {rule.input.length
+            ? rule.input.map((m, index) => (
+                <div key={index}>
+                  <code>{m.property}</code>{" "}
+                  {"field" in m ? "from event field" : "set to"}{" "}
+                  <code>{"field" in m ? m.field : literal(m.value)}</code>
+                </div>
+              ))
+            : "No input"}
+        </dd>
+        <dt>Runs as</dt>
+        <dd>
+          <Member name={responsible} />
+        </dd>
+        <dt>Runs</dt>
+        <dd>
+          {stat?.runs ?? 0} in this revision
+          {stat?.lastRunAt && (
+            <>
+              , last{" "}
+              <time dateTime={stat.lastRunAt}>{formatDateTime(stat.lastRunAt)}</time>
+            </>
+          )}
+        </dd>
+      </dl>
+    </>
+  );
+}
+
+/** One run in full: the list shows its error on a single line. */
+function RunDetails({
+  run,
+  automation,
+  responsible,
+}: {
+  run: Run;
+  automation: string;
+  responsible: string | undefined;
+}) {
+  return (
+    <>
+      <h2 id="automations-dialog-title">Run of {automation}</h2>
+      {run.error && (
+        <div className="notice danger">
+          <Warning size={16} aria-hidden="true" />
+          <span>{run.error}</span>
+        </div>
+      )}
+      <dl className="record-properties">
+        <dt>Outcome</dt>
+        <dd>
+          <Outcome run={run} />
+        </dd>
+        <dt>When</dt>
+        <dd>
+          <time dateTime={run.updatedAt}>{formatDateTime(run.updatedAt)}</time>
+        </dd>
+        <dt>Event</dt>
+        <dd>
+          <code>{run.eventType}</code>
+        </dd>
+        <dt>Action</dt>
+        <dd>
+          <code>{run.action}</code>
+        </dd>
+        <dt>Ran as</dt>
+        <dd>
+          <Member name={responsible} />
+        </dd>
+      </dl>
+    </>
+  );
 }
 
 function AutomationForm({
   draft,
+  note,
   catalog,
   preview,
+  stat,
+  orphaned,
   busy,
   error,
   onChange,
@@ -593,8 +1019,14 @@ function AutomationForm({
   onClose,
 }: {
   draft: AutomationDraft;
+  /** The description of the starter recipe the draft came from, if any. */
+  note: string;
   catalog: Catalog;
   preview: z.infer<typeof AutomationPreview> | null;
+  /** Runs of the published automation in the current revision, if any. */
+  stat: Stat | undefined;
+  /** The published automation's responsible member has left the workspace. */
+  orphaned: boolean;
   busy: boolean;
   error: string;
   onChange(next: AutomationDraft): void;
@@ -605,11 +1037,35 @@ function AutomationForm({
 }) {
   const event = catalog.events.find((e) => e.type === draft.event);
   const action = catalog.actions.find((a) => a.name === draft.action);
-  const workspaceEvents = catalog.events.filter((e) => !isExternalIdentifier(e.type));
-  const externalEvents = catalog.events.filter((e) => isExternalIdentifier(e.type));
-  const workspaceActions = catalog.actions.filter((a) => !isExternalIdentifier(a.name));
-  const externalActions = catalog.actions.filter((a) => isExternalIdentifier(a.name));
+  const eventOptions = useMemo(
+    () => pickerOptions(catalog.events, (e) => ({ value: e.type, label: e.type }), draft.event),
+    [catalog, draft.event],
+  );
+  const actionOptions = useMemo(
+    () =>
+      pickerOptions(
+        catalog.actions,
+        (a) => ({
+          value: a.name,
+          label: a.mutation ? a.name : `${a.name} (read only)`,
+          description: a.description,
+        }),
+        draft.action,
+      ),
+    [catalog, draft.action],
+  );
+  const whenIdle = idleOnly(busy);
   const report = preview?.automations.find((a) => a.id === draft.id);
+  /** The pickers have no native "required", so Validate waits for both choices. */
+  const ready = !!draft.event && !!draft.action;
+  // The server validates every automation together, so another one can block this publish.
+  const blockers =
+    preview?.automations.filter((a) => a.id !== draft.id && a.issues.length) ?? [];
+  // The result lands below the fields; bring it into view above the action bar.
+  const result = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error || report) result.current?.scrollIntoView({ block: "nearest" });
+  }, [error, report]);
   const setCondition = (index: number, next: AutomationCondition) =>
     onChange({
       ...draft,
@@ -617,20 +1073,30 @@ function AutomationForm({
     });
   const setInput = (index: number, next: AutomationInputMapping) =>
     onChange({ ...draft, input: draft.input.map((m, i) => (i === index ? next : m)) });
+  const check = (key: string, ok: boolean, text: ReactNode) => (
+    <li key={key} className={ok ? undefined : "automations-unresolved"}>
+      {ok ? <Check size={14} aria-hidden="true" /> : <X size={14} aria-hidden="true" />}
+      <span>{text}</span>
+    </li>
+  );
   return (
     <form
-      className="record-edit-form automation-form"
+      className="record-edit-form"
       onSubmit={(e) => {
         e.preventDefault();
-        onPreview();
+        if (!busy) onPreview();
       }}
     >
-      <h2>{draft.name || "New automation"}</h2>
+      <h2 id="automations-dialog-title">
+        {onRemove ? "Edit automation" : "New automation"}
+      </h2>
+      {note && <p>{note}</p>}
       <p>
         One event, optional conditions that must all match, and one action.
-        Changes take effect for events that happen after publication.
+        Changes apply to events that happen after you publish.
       </p>
-      <fieldset className="record-fields" disabled={busy}>
+      <RuleWarnings stat={stat} orphaned={orphaned} />
+      <fieldset className="record-fields">
         <label>
           Name
           <input
@@ -642,42 +1108,30 @@ function AutomationForm({
         </label>
         <label>
           When this event happens
-          <select
-            required
-            value={draft.event}
-            onChange={(e) => onChange({ ...draft, event: e.target.value, conditions: [] })}
-          >
-            <option value="">Choose an event</option>
-            {externalEvents.length > 0 ? (
-              <>
-                <optgroup label="Workspace events">
-                  {workspaceEvents.map((e) => (
-                    <option key={e.type} value={e.type}>
-                      {e.type}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="External integrations">
-                  {externalEvents.map((e) => (
-                    <option key={e.type} value={e.type}>
-                      {formatExternalLabel(e.type)}
-                    </option>
-                  ))}
-                </optgroup>
-              </>
-            ) : (
-              catalog.events.map((e) => (
-                <option key={e.type} value={e.type}>
-                  {e.type}
-                </option>
-              ))
-            )}
-          </select>
+          <Combobox
+            ariaLabel="When this event happens"
+            placeholder="Choose an event"
+            searchPlaceholder="Search events…"
+            emptyText="No events match."
+            options={eventOptions}
+            value={draft.event || null}
+            onChange={(next) => {
+              if (typeof next === "string")
+                onChange({ ...draft, event: next, conditions: [] });
+            }}
+          />
         </label>
         <fieldset>
           <legend>Only if all of these match</legend>
+          {!event?.fields.length && (
+            <p className="automations-hint">
+              {event
+                ? "This event has no fields to compare."
+                : "Choose an event to compare its fields."}
+            </p>
+          )}
           {draft.conditions.map((condition, index) => (
-            <div className="automation-row" key={index}>
+            <div className="automations-row" key={index}>
               <select
                 aria-label={`Condition ${index + 1} field`}
                 value={condition.field}
@@ -743,8 +1197,10 @@ function AutomationForm({
                 }}
               />
               <button
-                className="danger"
                 type="button"
+                className="icon-button"
+                aria-label={`Remove condition ${index + 1}`}
+                title="Remove condition"
                 onClick={() =>
                   onChange({
                     ...draft,
@@ -752,12 +1208,13 @@ function AutomationForm({
                   })
                 }
               >
-                Remove
+                <X size={16} aria-hidden="true" />
               </button>
             </div>
           ))}
           <button
             type="button"
+            className="quiet"
             disabled={!event?.fields.length || draft.conditions.length >= 10}
             onClick={() =>
               onChange({
@@ -769,67 +1226,46 @@ function AutomationForm({
               })
             }
           >
+            <Plus size={14} aria-hidden="true" />
             Add condition
           </button>
         </fieldset>
         <label>
           Then run this action
-          <select
-            required
-            value={draft.action}
-            onChange={(e) => {
-              const next = catalog.actions.find((a) => a.name === e.target.value);
+          <Combobox
+            ariaLabel="Then run this action"
+            placeholder="Choose an action"
+            searchPlaceholder="Search actions…"
+            emptyText="No actions match."
+            options={actionOptions}
+            value={draft.action || null}
+            onChange={(name) => {
+              if (typeof name !== "string") return;
+              const next = catalog.actions.find((a) => a.name === name);
               onChange({
                 ...draft,
-                action: e.target.value,
+                action: name,
                 // Start with every required input so the mapping is complete.
                 input: (next?.properties ?? [])
                   .filter((p) => p.required)
                   .map((p) => ({ property: p.name, value: "" })),
               });
             }}
-          >
-            <option value="">Choose an action</option>
-            {externalActions.length > 0 ? (
-              <>
-                <optgroup label="Workspace actions">
-                  {workspaceActions.map((a) => (
-                    <option key={a.name} value={a.name}>
-                      {a.name}
-                      {a.mutation ? "" : " (read only)"}
-                    </option>
-                  ))}
-                </optgroup>
-                <optgroup label="External integration tools">
-                  {externalActions.map((a) => (
-                    <option key={a.name} value={a.name}>
-                      {formatExternalLabel(a.name)}
-                    </option>
-                  ))}
-                </optgroup>
-              </>
-            ) : (
-              catalog.actions.map((a) => (
-                <option key={a.name} value={a.name}>
-                  {a.name}
-                  {a.mutation ? "" : " (read only)"}
-                </option>
-              ))
-            )}
-          </select>
+          />
         </label>
-        {action && (
-          <p>
-            {action.description}
-            {isExternalIdentifier(action.name)
-              ? " Queues an asynchronous external integration execution via workspace.externalTool.invoke."
-              : ""}
-          </p>
-        )}
         <fieldset>
           <legend>Action input</legend>
+          <p className="automations-hint">
+            {action
+              ? `${action.description}${
+                  isExternalIdentifier(action.name)
+                    ? " The call is queued for the integration; a run succeeds once it is queued."
+                    : ""
+                }${action.properties.length ? "" : " It takes no input."}`
+              : "Choose an action to fill in its input."}
+          </p>
           {draft.input.map((mapping, index) => (
-            <div className="automation-row" key={index}>
+            <div className="automations-row" key={index}>
               <select
                 aria-label={`Input ${index + 1} property`}
                 value={mapping.property}
@@ -874,18 +1310,21 @@ function AutomationForm({
                 />
               )}
               <button
-                className="danger"
                 type="button"
+                className="icon-button"
+                aria-label={`Remove input ${index + 1}`}
+                title="Remove input"
                 onClick={() =>
                   onChange({ ...draft, input: draft.input.filter((_, i) => i !== index) })
                 }
               >
-                Remove
+                <X size={16} aria-hidden="true" />
               </button>
             </div>
           ))}
           <button
             type="button"
+            className="quiet"
             disabled={!action?.properties.length || draft.input.length >= 30}
             onClick={() =>
               onChange({
@@ -894,10 +1333,11 @@ function AutomationForm({
               })
             }
           >
+            <Plus size={14} aria-hidden="true" />
             Add input
           </button>
         </fieldset>
-        <label className="automation-check">
+        <label className="checkbox-label">
           <input
             type="checkbox"
             checked={draft.enabled}
@@ -906,60 +1346,128 @@ function AutomationForm({
           Enabled
         </label>
       </fieldset>
-      {error && <p role="alert">{error}</p>}
-      {report && (
-        <section aria-label="Preview" className="automation-preview">
-          <h3>{report.issues.length ? "Needs changes" : "Ready to publish"}</h3>
-          <ul>
-            <li>
-              Event {report.event.type || "(none)"}: {report.event.resolved ? "found" : "not found"}
-            </li>
-            <li>
-              Action {report.action.name || "(none)"}:{" "}
-              {report.action.resolved ? "found" : "not found"}
-            </li>
-            {report.conditions.map((c, i) => (
-              <li key={`c${i}`}>
-                Condition on {c.field}: {c.resolved ? "resolves" : "does not resolve"}
-              </li>
-            ))}
-            {report.input.map((m, i) => (
-              <li key={`m${i}`}>
-                {m.property} ← {m.source === "literal" ? "fixed value" : m.source}:{" "}
-                {m.resolved ? "maps" : "does not map"}
-              </li>
-            ))}
-            <li>
-              Runs as {report.responsibleMember.name ?? "an unknown member"}
-              {report.responsibleMember.permitted ? "" : " (currently lacks the action's permission)"}
-            </li>
-          </ul>
-          {report.issues.length > 0 && (
-            <ul role="alert">
-              {report.issues.map((issue) => (
-                <li key={issue}>{issue}</li>
-              ))}
+      <div className="automations-result" ref={result}>
+        {!preview && (
+          <p className="automations-hint" id="automations-publish-help">
+            {ready
+              ? "Validate to check this automation and turn on Publish."
+              : "Choose an event and an action, then validate to turn on Publish."}
+          </p>
+        )}
+        {error && (
+          <div className="notice danger" role="alert">
+            <Warning size={16} aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+        )}
+        {report && (
+          <section aria-label="Preview">
+            {report.issues.length > 0 ? (
+              <div className="notice danger" role="alert">
+                <Warning size={16} aria-hidden="true" />
+                <div>
+                  <strong>Needs changes</strong>
+                  <ul className="automations-issues">
+                    {report.issues.map((issue) => (
+                      <li key={issue}>{issue}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : blockers.length > 0 ? (
+              <div className="notice warn" role="status">
+                <Warning size={16} aria-hidden="true" />
+                <div>
+                  <strong>
+                    This automation is ready, but another one blocks publishing
+                  </strong>
+                  <ul className="automations-issues">
+                    {blockers.map((blocker) => (
+                      <li key={blocker.id}>
+                        {blocker.name}: {blocker.issues.join("; ")}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ) : (
+              <div className="notice success" role="status">
+                <Check size={16} aria-hidden="true" />
+                <strong>Ready to publish</strong>
+              </div>
+            )}
+            <ul className="automations-checks">
+              {check(
+                "event",
+                report.event.resolved,
+                <>
+                  Event <code>{report.event.type || "none"}</code>{" "}
+                  {report.event.resolved ? "found" : "not found"}
+                </>,
+              )}
+              {check(
+                "action",
+                report.action.resolved,
+                <>
+                  Action <code>{report.action.name || "none"}</code>{" "}
+                  {report.action.resolved ? "found" : "not found"}
+                </>,
+              )}
+              {report.conditions.map((c, i) =>
+                check(
+                  `c${i}`,
+                  c.resolved,
+                  <>
+                    Condition on <code>{c.field}</code>{" "}
+                    {c.resolved ? "resolves" : "does not resolve"}
+                  </>,
+                ),
+              )}
+              {report.input.map((m, i) =>
+                check(
+                  `m${i}`,
+                  m.resolved,
+                  <>
+                    Input <code>{m.property}</code> from{" "}
+                    {m.source === "literal" ? "a fixed value" : <code>{m.source}</code>}{" "}
+                    {m.resolved ? "maps" : "does not map"}
+                  </>,
+                ),
+              )}
+              {check(
+                "member",
+                report.responsibleMember.permitted || !report.action.resolved,
+                <>
+                  Runs as {report.responsibleMember.name ?? "an unknown member"}
+                  {!report.responsibleMember.permitted &&
+                    report.action.resolved &&
+                    ", who lacks the action's permission"}
+                </>,
+              )}
             </ul>
-          )}
-        </section>
-      )}
-      <div className="record-form-actions">
-        <button disabled={busy}>Validate and preview</button>
+          </section>
+        )}
+      </div>
+      <div className="dialog-actions">
+        {onRemove && (
+          <button className="danger" type="button" {...whenIdle(onRemove)}>
+            Remove
+          </button>
+        )}
+        <button className="quiet" type="button" {...whenIdle(onClose)}>
+          Cancel
+        </button>
+        <button disabled={!ready} aria-disabled={busy || undefined}>
+          Validate
+        </button>
         <button
           type="button"
           className="primary"
-          disabled={busy || !preview?.valid}
-          onClick={onPublish}
+          aria-describedby={preview ? undefined : "automations-publish-help"}
+          disabled={!preview?.valid}
+          {...whenIdle(onPublish)}
         >
           Publish
-        </button>
-        {onRemove && (
-          <button className="danger" type="button" disabled={busy} onClick={onRemove}>
-            Remove and publish
-          </button>
-        )}
-        <button className="quiet" type="button" disabled={busy} onClick={onClose}>
-          Close
         </button>
       </div>
     </form>
@@ -970,6 +1478,7 @@ export const webModule = {
   manifest,
   title: "Automations",
   icon: Lightning,
-  description: "Typed event-to-action rules.",
+  description: "Rules that run one action when an event happens.",
   component: AutomationsPage,
+  layout: "workspace",
 } satisfies WebModule;
