@@ -103,7 +103,7 @@ test("Cmd+K Command Palette navigates via ArrowDown/Enter, searches records, and
   // First item is active by default; pressing Enter opens the Task side-peek drawer
   await page.keyboard.press("Enter");
   const drawer = page.getByRole("dialog", {
-    name: "Task details",
+    name: "Task",
     exact: true,
   });
   await expect(drawer).toBeVisible();
@@ -142,7 +142,7 @@ test("non-blocking Side-Peek Drawer keeps background interactive, opens full-pag
   // Click first task -> opens non-blocking side-peek drawer
   await page.getByRole("button", { name: task1.title, exact: true }).click();
   const drawer = page.getByRole("dialog", {
-    name: "Task details",
+    name: "Task",
     exact: true,
   });
   await expect(drawer).toBeVisible();
@@ -473,7 +473,7 @@ test("visual QA captures Command Palette, Side-Peek Drawer, and Full-Page Record
   await page.setViewportSize({ width: 1440, height: 900 });
   await palette.getByText(task.title, { exact: true }).click();
   const drawer = page.getByRole("dialog", {
-    name: "Task details",
+    name: "Task",
     exact: true,
   });
   await expect(drawer).toBeVisible();

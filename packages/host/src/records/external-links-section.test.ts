@@ -63,15 +63,15 @@ test("sanitizeExternalDeepLinkUrl rejects dangerous schemes, relative paths, and
   }
 });
 
-test("badgeToneClassName maps all badge tones to design-system label chips", () => {
-  assert.equal(badgeToneClassName("neutral"), "label-chip label-gray");
-  assert.equal(badgeToneClassName("info"), "label-chip label-blue");
-  assert.equal(badgeToneClassName("success"), "label-chip label-green");
-  assert.equal(badgeToneClassName("warning"), "label-chip label-yellow");
-  assert.equal(badgeToneClassName("danger"), "label-chip label-red");
-  assert.equal(badgeToneClassName(undefined), "label-chip label-gray");
-  assert.equal(badgeToneClassName(null), "label-chip label-gray");
-  assert.equal(badgeToneClassName("unknown"), "label-chip label-gray");
+test("badgeToneClassName maps all badge tones to design-system badges", () => {
+  assert.equal(badgeToneClassName("neutral"), "badge");
+  assert.equal(badgeToneClassName("info"), "badge accent");
+  assert.equal(badgeToneClassName("success"), "badge success");
+  assert.equal(badgeToneClassName("warning"), "badge warn");
+  assert.equal(badgeToneClassName("danger"), "badge danger");
+  assert.equal(badgeToneClassName(undefined), "badge");
+  assert.equal(badgeToneClassName(null), "badge");
+  assert.equal(badgeToneClassName("unknown"), "badge");
 });
 
 test("formatExternalLinkMetadata formats up to 4 scalar highlights and skips non-scalars", () => {
@@ -322,7 +322,7 @@ test("ExternalLinksCardList renders cards with sanitized deep links and omits un
   assert.match(html, /class="workspace-record-section"/);
   assert.match(html, /documenso/);
   assert.match(html, /Master Services Agreement/);
-  assert.match(html, /label-chip label-green/);
+  assert.match(html, /class="badge success"/);
   assert.match(html, /Signed/);
   assert.match(html, /Signer email/);
   assert.match(html, /buyer@example\.com/);
@@ -332,7 +332,7 @@ test("ExternalLinksCardList renders cards with sanitized deep links and omits un
   );
   // Falls back to externalType when externalAppSlug is absent
   assert.match(html, /booking/);
-  assert.match(html, /label-chip label-red/);
+  assert.match(html, /class="badge danger"/);
   // Never renders javascript: URLs
   assert.doesNotMatch(html, /javascript:/);
 });

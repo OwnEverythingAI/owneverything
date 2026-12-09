@@ -1,14 +1,15 @@
 import { useEffect, useRef } from "react";
-import { type Ticket, type Options, priorities } from "./web-data.ts";
+import { formatDateTime } from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
+import { type Ticket, type Options } from "./web-data.ts";
 import { statusName, type Desk } from "./desk-model.ts";
-import { SlaBadge } from "./desk-web.tsx";
+import { PriorityIcon, SlaBadge, StatusLabel } from "./desk-web.tsx";
 
 export function TicketInboxTable({
   rows,
   options,
   desk,
   now,
-  selectedId,
   focusedId,
   open,
   focus,
@@ -18,10 +19,10 @@ export function TicketInboxTable({
   options: Options;
   desk: Desk;
   now: Date;
-  selectedId: string | undefined;
   /** Keyboard focus (j/k); distinct from the open ticket. */
   focusedId?: string | undefined;
-  open(ticket: Ticket): void;
+  /** Opens a ticket. Without it the subject is plain text. */
+  open?: ((ticket: Ticket) => void) | undefined;
   focus?(ticket: Ticket): void;
   selection?: {
     rows: ReadonlyMap<string, Ticket>;
@@ -43,17 +44,14 @@ export function TicketInboxTable({
         "Linked company")
       : "—";
   const member = (id: string | null) =>
-    id
-      ? (options.members.find((entry) => entry.id === id)?.name ??
-        "Assigned member")
-      : "Unassigned";
+    options.members.find((entry) => entry.id === id)?.name;
   return (
     <div className="table-scroll support-table">
-      <table aria-label="Support tickets">
+      <table className="list-table" aria-label="Support tickets">
         <thead>
           <tr>
             {selection && (
-              <th className="support-select-column">
+              <th className="select-col support-select-column">
                 <input
                   type="checkbox"
                   aria-label={`Select ${Math.min(50, rows.length)} loaded tickets`}
@@ -70,14 +68,16 @@ export function TicketInboxTable({
                 />
               </th>
             )}
+            <th className="support-priority-column">
+              <span className="sr-only">Priority</span>
+            </th>
             <th>Ticket</th>
-            <th className="support-company-column">Company</th>
+            <th className="support-company-column col-optional">Company</th>
             <th className="support-status-column">Status</th>
-            <th className="support-priority-column">Priority</th>
-            <th className="support-sla-column">SLA</th>
-            <th className="support-queue-column">Queue</th>
-            <th className="support-assignee-column">Assignee</th>
-            <th className="support-updated-column">Updated</th>
+            <th className="support-sla-column col-secondary">SLA</th>
+            <th className="support-queue-column col-optional">Queue</th>
+            <th className="support-assignee-column col-optional">Assignee</th>
+            <th className="support-updated-column col-optional">Updated</th>
           </tr>
         </thead>
         <tbody ref={body}>
@@ -88,75 +88,71 @@ export function TicketInboxTable({
               data-focused={focusedId === ticket.id || undefined}
               onMouseDown={() => focus?.(ticket)}
               className={
-                selectedId === ticket.id || selection?.rows.has(ticket.id)
-                  ? "selected"
-                  : undefined
+                selection?.rows.has(ticket.id) ? "selected" : undefined
               }
             >
               {selection && (
-                <td className="support-select-column">
-                  <input
-                    type="checkbox"
-                    aria-label={`Select ticket: ${ticket.subject}`}
-                    checked={selection.rows.has(ticket.id)}
-                    disabled={
-                      selection.busy ||
-                      (!selection.rows.has(ticket.id) &&
-                        selection.rows.size >= 50)
-                    }
-                    onChange={(event) =>
-                      selection.toggle(ticket, event.target.checked)
-                    }
-                  />
+                <td className="select-col support-select-column">
+                  <label>
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ticket: ${ticket.subject}`}
+                      checked={selection.rows.has(ticket.id)}
+                      disabled={
+                        selection.busy ||
+                        (!selection.rows.has(ticket.id) &&
+                          selection.rows.size >= 50)
+                      }
+                      onChange={(event) =>
+                        selection.toggle(ticket, event.target.checked)
+                      }
+                    />
+                  </label>
                 </td>
               )}
-              <td>
-                <button
-                  className="support-ticket-row record-link"
-                  aria-pressed={selectedId === ticket.id}
-                  onClick={() => open(ticket)}
-                  title={ticket.subject}
-                >
-                  {ticket.mergedIntoId && (
-                    <span className="support-merged-tag">Merged</span>
-                  )}
-                  {ticket.subject}
-                </button>
+              <td className="support-priority-column">
+                <PriorityIcon priority={ticket.priority} />
               </td>
-              <td title={company(ticket.companyId)}>
-                {company(ticket.companyId)}
-              </td>
-              <td>
-                <span
-                  className="support-table-status"
-                  title={statusName(desk, ticket.queue, ticket.status)}
-                >
-                  <span
-                    className={`support-status-mark cat-${ticket.statusCategory}`}
-                    aria-hidden="true"
-                  />
-                  {statusName(desk, ticket.queue, ticket.status)}
-                </span>
+              <td title={ticket.subject}>
+                {open ? (
+                  <button
+                    className="record-link support-ticket-row"
+                    onClick={() => open(ticket)}
+                  >
+                    <span>{ticket.subject}</span>
+                    {ticket.mergedIntoId && (
+                      <span className="badge">Merged</span>
+                    )}
+                  </button>
+                ) : (
+                  ticket.subject
+                )}
               </td>
               <td
-                className={
-                  ticket.priority === "high" || ticket.priority === "urgent"
-                    ? "support-priority"
-                    : ""
-                }
+                className="muted col-optional"
+                title={company(ticket.companyId)}
               >
-                {priorities[ticket.priority]}
+                {company(ticket.companyId)}
               </td>
-              <td>
+              <td title={statusName(desk, ticket.queue, ticket.status)}>
+                <StatusLabel
+                  category={ticket.statusCategory}
+                  name={statusName(desk, ticket.queue, ticket.status)}
+                />
+              </td>
+              <td className="col-secondary">
                 <SlaBadge ticket={ticket} now={now} />
               </td>
-              <td title={ticket.queue}>{ticket.queue}</td>
-              <td title={member(ticket.assigneeId)}>
-                {member(ticket.assigneeId)}
+              <td className="muted col-optional" title={ticket.queue}>
+                {ticket.queue}
               </td>
-              <td>
-                <time dateTime={ticket.updatedAt} title={ticket.updatedAt}>
-                  {ticket.updatedAt.slice(0, 10)}
+              <AssigneeCell
+                name={member(ticket.assigneeId)}
+                assigned={Boolean(ticket.assigneeId)}
+              />
+              <td className="col-optional">
+                <time dateTime={ticket.updatedAt}>
+                  {formatDateTime(ticket.updatedAt)}
                 </time>
               </td>
             </tr>
@@ -164,5 +160,24 @@ export function TicketInboxTable({
         </tbody>
       </table>
     </div>
+  );
+}
+
+/** The assignee's avatar and name. A member the viewer cannot look up has no initials. */
+function AssigneeCell({
+  name,
+  assigned,
+}: {
+  name: string | undefined;
+  assigned: boolean;
+}) {
+  const label = name ?? (assigned ? "Assigned member" : "Unassigned");
+  return (
+    <td className={`col-optional${assigned ? "" : " muted"}`} title={label}>
+      <span className="support-assignee">
+        <Avatar name={name} size={18} />
+        <span>{label}</span>
+      </span>
+    </td>
   );
 }

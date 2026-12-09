@@ -1,6 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { SquaresFour } from "@phosphor-icons/react/SquaresFour";
 import { z } from "zod";
 import {
   AgentIdentityPage,
@@ -9,6 +8,7 @@ import {
   WorkspaceApprovalPendingCount,
 } from "@owneverything/contracts";
 import type { ActionClient, WebModule } from "@owneverything/core/web";
+import { HOST_MODULE_NAMES } from "../context.ts";
 
 export interface PipelineSummary {
   openCount: number;
@@ -39,7 +39,8 @@ export function summarizeOpenPipeline(
   const countLabel = `${open.length}${suffix} open ${open.length === 1 && !capped ? "deal" : "deals"}`;
   if (byCurrency.size === 1) {
     const [currency, totalMinor] = [...byCurrency.entries()][0]!;
-    const formatted = new Intl.NumberFormat(undefined, {
+    // The same fixed locale as CRM, so one amount reads the same on both screens.
+    const formatted = new Intl.NumberFormat("en-US", {
       style: "currency",
       currency,
       maximumFractionDigits: totalMinor % 100 === 0 ? 0 : 2,
@@ -50,10 +51,11 @@ export function summarizeOpenPipeline(
       detail: countLabel,
     };
   }
+  // Amounts in different currencies cannot be added, so the figure is the count.
   return {
     openCount: open.length,
-    headline: countLabel,
-    detail: `${byCurrency.size} currencies active`,
+    headline: `${open.length}${suffix}`,
+    detail: `Open deals in ${byCurrency.size} currencies`,
   };
 }
 
@@ -64,6 +66,10 @@ interface PulseState {
   memory: { count: number; capped: boolean } | null;
 }
 
+/** The detail line of a tile whose count has not arrived. */
+const pendingDetail = (query: { isError: boolean }) =>
+  query.isError ? "Unavailable" : "Loading…";
+
 export function WorkspacePulse({
   modules,
   actions,
@@ -73,8 +79,6 @@ export function WorkspacePulse({
 }) {
   const hasModule = (name: string) =>
     modules.some((mod) => mod.manifest.name === name);
-  const iconOf = (name: string) =>
-    modules.find((mod) => mod.manifest.name === name)?.icon ?? SquaresFour;
 
   const showApprovals = Boolean(
     actions &&
@@ -157,12 +161,10 @@ export function WorkspacePulse({
 
   const cards: {
     id: string;
-    to: string;
     label: string;
     value: string;
     detail: string;
-    tone?: "attention" | "default";
-    Icon: NonNullable<WebModule["icon"]>;
+    attention?: boolean;
   }[] = [];
 
   if (showApprovals) {
@@ -170,28 +172,26 @@ export function WorkspacePulse({
     const more = pulse.approvals?.more ?? false;
     cards.push({
       id: "approvals",
-      to: "approvals",
       label: "Pending approvals",
       value: pending === null ? "—" : `${pending}${more ? "+" : ""}`,
       detail:
         pending === null
-          ? "Checking inbox…"
+          ? pendingDetail(approvalsQuery)
           : pending === 0
             ? "All clear"
             : "Waiting for review",
-      tone: pending && pending > 0 ? "attention" : "default",
-      Icon: iconOf("approvals"),
+      attention: pending !== null && pending > 0,
     });
   }
 
   if (showCrm) {
     cards.push({
       id: "crm",
-      to: "crm",
       label: "Open pipeline",
       value: pulse.pipeline ? pulse.pipeline.headline : "—",
-      detail: pulse.pipeline ? pulse.pipeline.detail : "Loading deals…",
-      Icon: iconOf("crm"),
+      detail: pulse.pipeline
+        ? pulse.pipeline.detail
+        : pendingDetail(crmQuery),
     });
   }
 
@@ -201,17 +201,15 @@ export function WorkspacePulse({
     const capped = pulse.agents?.capped ?? false;
     cards.push({
       id: "agents",
-      to: "agents",
       label: "Active agents",
       value:
         activeCount === null ? "—" : `${activeCount}${capped ? "+" : ""}`,
       detail:
         activeCount === null
-          ? "Loading agents…"
+          ? pendingDetail(agentsQuery)
           : totalCount === 0
-            ? "Register or connect via MCP"
+            ? "None registered yet"
             : `${totalCount}${capped ? "+" : ""} registered`,
-      Icon: iconOf("agents"),
     });
   }
 
@@ -220,56 +218,51 @@ export function WorkspacePulse({
     const capped = pulse.memory?.capped ?? false;
     cards.push({
       id: "memory",
-      to: "memory",
       label: "Shared memory",
       value: count === null ? "—" : `${count}${capped ? "+" : ""}`,
       detail:
         count === null
-          ? "Loading knowledge…"
+          ? pendingDetail(memoryQuery)
           : count === 0
-            ? "Seed with Interview me"
-            : "Active facts & playbooks",
-      Icon: iconOf("memory"),
+            ? "No entries yet"
+            : "Active entries",
     });
   }
 
   if (showCatalog) {
+    // The catalog lists applications, not the host's own screens.
     cards.push({
       id: "catalog",
-      to: "catalog",
       label: "Enabled apps",
-      value: String(modules.length),
-      detail: "Unlock more in Catalog",
-      Icon: iconOf("catalog"),
+      value: String(
+        modules.filter((mod) => !HOST_MODULE_NAMES.has(mod.manifest.name))
+          .length,
+      ),
+      detail: actions?.permissions.includes("app:manage")
+        ? "Manage in the App Catalog"
+        : "Listed in the App Catalog",
     });
   }
 
   if (cards.length === 0) return null;
 
+  // The `workspace-pulse-*` names carry no styles; a browser spec finds the tiles by them.
   return (
-    <section
-      className="workspace-pulse"
-      aria-label="Workspace overview metrics"
-    >
-      <div className="workspace-pulse-grid">
-        {cards.map(({ id, to, label, value, detail, tone, Icon }) => (
-          <Link
-            key={id}
-            to="/$module"
-            params={{ module: to }}
-            className={`workspace-pulse-card${tone === "attention" ? " is-attention" : ""}`}
-          >
-            <div className="workspace-pulse-head">
-              <span className="workspace-pulse-label">{label}</span>
-              <span className="workspace-pulse-icon" aria-hidden="true">
-                <Icon size={15} />
-              </span>
-            </div>
-            <strong className="workspace-pulse-value">{value}</strong>
-            <span className="workspace-pulse-detail">{detail}</span>
-          </Link>
-        ))}
-      </div>
+    <section className="stat-grid" aria-label="Workspace pulse">
+      {cards.map(({ id, label, value, detail, attention }) => (
+        <Link
+          key={id}
+          to="/$module"
+          params={{ module: id }}
+          className="stat-tile workspace-pulse-card"
+        >
+          <span className="stat-label">{label}</span>
+          <strong className="stat-value workspace-pulse-value">{value}</strong>
+          <span className="stat-detail">
+            {attention ? <span className="badge warn">{detail}</span> : detail}
+          </span>
+        </Link>
+      ))}
     </section>
   );
 }

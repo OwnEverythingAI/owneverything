@@ -1,0 +1,66 @@
+/*
+ * Team. The frame, list table, badges, notices, forms and empty states come
+ * from the host design system; this file adds only what is specific to the
+ * member and invitation lists.
+ */
+
+/* The footer sentence wraps on a narrow screen. */
+.team-page .view-footer {
+  padding-block: 6px;
+}
+/*
+ * The email takes the width the other columns leave and truncates. On a
+ * narrow list an invitation's role and expiry move under its address and a
+ * member's email moves under the name, so the status, the role and the
+ * revoke button stay on screen.
+ */
+.team-page .view-body {
+  container: team-list / inline-size;
+}
+.team-table td:is(.team-email, .team-invite-email) {
+  width: 100%;
+  max-width: 0;
+}
+.team-member {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
+}
+.team-member > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-table td small {
+  display: none;
+  overflow: hidden;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+/* The role and expiry columns are `col-secondary`, so they leave at the same width. */
+@container team-list (max-width: 560px) {
+  .team-table td.team-invite-email {
+    padding-block: 6px;
+  }
+  .team-table .team-invite-email small {
+    display: block;
+  }
+}
+@container team-list (max-width: 480px) {
+  .team-table .team-email {
+    display: none;
+  }
+  .team-table td.team-name {
+    width: 100%;
+    max-width: 0;
+    padding-block: 6px;
+  }
+  .team-table .team-member small {
+    display: block;
+  }
+}
+/* The role select lines its text up with the column heading. */
+.team-table select.quiet {
+  margin-left: -8px;
+}

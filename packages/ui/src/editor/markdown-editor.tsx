@@ -829,6 +829,25 @@ export function MarkdownEditor({
     }
   }, [editor, editable]);
 
+  // Task checkboxes are drawn by the editor and stay enabled when it is
+  // read-only. Text that cannot be changed must not offer a box to tick.
+  useEffect(() => {
+    if (!editor || editable) return;
+    const root = editor.view.dom;
+    const boxes = () =>
+      root.querySelectorAll<HTMLInputElement>('li[data-checked] input[type="checkbox"]');
+    const lock = () => {
+      for (const box of boxes()) if (!box.disabled) box.disabled = true;
+    };
+    lock();
+    const observer = new MutationObserver(lock);
+    observer.observe(root, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+      for (const box of boxes()) box.disabled = false;
+    };
+  }, [editor, editable]);
+
   useEffect(() => {
     if (!editor || !enableEmbeds) return;
     const storage = (
@@ -1547,7 +1566,7 @@ export function MarkdownEditor({
       {!editor && <p className="oe-editor-loading">Loading editor…</p>}
       {slash && editable && (
         <div className="oe-editor-command-menu" style={position}>
-          <div className="oe-editor-command-caption">INSERT CONTENT</div>
+          <div className="oe-editor-command-caption">Insert content</div>
           <div role="listbox" aria-label="Slash commands" id={`${id}-commands`}>
             {slash.items.map((command, index) => (
               <button
@@ -1594,7 +1613,7 @@ export function MarkdownEditor({
             className="oe-editor-command-menu oe-mention-menu"
             style={mentionPosition}
           >
-            <div className="oe-editor-command-caption">LINK RECORD</div>
+            <div className="oe-editor-command-caption">Link a record</div>
             <div role="listbox" aria-label="Record mentions" id={`${id}-mentions`}>
               {mentionItems.map((item, index) => (
                 <button

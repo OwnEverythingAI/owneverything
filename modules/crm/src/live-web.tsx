@@ -5,7 +5,6 @@ import { Cube } from "@phosphor-icons/react/Cube";
 import { ListBullets } from "@phosphor-icons/react/ListBullets";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
-import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { SlidersHorizontal } from "@phosphor-icons/react/SlidersHorizontal";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -17,7 +16,7 @@ import {
   CrmSortSpec,
   DealSavedView,
 } from "@owneverything/contracts";
-import { formatDay } from "@owneverything/core/web";
+import { errorText, formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
 import {
   Avatar,
@@ -36,7 +35,6 @@ import {
   attributeToFilterField,
   CrmView,
   dealFilters,
-  errorText,
   formatCustomAttributeValue,
   formInput,
   LIVE_INVALIDATION_EVENT,
@@ -54,6 +52,7 @@ import {
   type CrmViewState,
   type CustomRecord,
   type Entity,
+  recordCount,
 } from "./web-data.ts";
 import { RecordFields } from "./record-fields.tsx";
 import { useCrmQuery, type AnyCrmTableRow } from "./use-crm-query.ts";
@@ -114,6 +113,21 @@ const control = (target: EventTarget | null) =>
   !!target.closest("button, a, summary, [role=button], [role=tab], [role=radio]");
 
 const EMPTY_SCHEMA: CrmSchema = { objects: [], attributes: [], lists: [] };
+
+/**
+ * The filter chips for a stored filter. A deal's value is typed in currency
+ * units (two decimals, as the list's total assumes) and sent in minor units.
+ */
+const chipRules = (filter: CrmViewState["filter"]): FilterRule[] =>
+  (filter?.rules ?? []).map((r) => ({
+    id: r.id,
+    field: r.field,
+    operator: r.operator,
+    value:
+      r.field === "valueMinor" && typeof r.value === "number"
+        ? r.value / 100
+        : (r.value ?? null),
+  }));
 
 export function LiveCrmPage({
   actions,
@@ -223,12 +237,7 @@ export function LiveCrmPage({
   );
 
   const [filterRules, setFilterRules] = useState<FilterRule[]>(() =>
-    (view.filter?.rules ?? []).map((r) => ({
-      id: r.id,
-      field: r.field,
-      operator: r.operator,
-      value: r.value ?? null,
-    })),
+    chipRules(view.filter),
   );
   const [filterConjunction, setFilterConjunction] = useState<"and" | "or">(
     () => view.filter?.conjunction ?? "and",
@@ -241,14 +250,7 @@ export function LiveCrmPage({
 
   // Reset chip/sort state when switching objects.
   useEffect(() => {
-    setFilterRules(
-      (view.filter?.rules ?? []).map((r) => ({
-        id: r.id,
-        field: r.field,
-        operator: r.operator,
-        value: r.value ?? null,
-      })),
-    );
+    setFilterRules(chipRules(view.filter));
     setFilterConjunction(view.filter?.conjunction ?? "and");
     setSorting(
       view.sort
@@ -276,7 +278,9 @@ export function LiveCrmPage({
         operator: rule.operator,
         value: Array.isArray(rule.value)
           ? ([...rule.value] as string[])
-          : ((rule.value ?? null) as string | number | boolean | null),
+          : rule.field === "valueMinor" && typeof rule.value === "number"
+            ? Math.round(rule.value * 100)
+            : ((rule.value ?? null) as string | number | boolean | null),
       })),
     };
   }, [filterRules, filterConjunction]);
@@ -414,7 +418,12 @@ export function LiveCrmPage({
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey)
         return;
-      if (typing(event.target) || document.querySelector("dialog[open]")) return;
+      if (
+        typing(event.target) ||
+        document.querySelector("dialog[open]") ||
+        document.querySelector(".oe-popover")
+      )
+        return;
       const state = keyState.current;
       if (event.key === "?") {
         event.preventDefault();
@@ -458,8 +467,10 @@ export function LiveCrmPage({
         });
       }
     }
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    // Capture: on this page a key means the CRM shortcut, before the shell's
+    // single-key commands (which skip a handled event) can claim it.
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
   }, [entity, records]);
 
   async function checkDuplicates(input: Record<string, unknown>) {
@@ -649,7 +660,7 @@ export function LiveCrmPage({
                     label: s.label,
                   })),
                 },
-                { key: "valueMinor", label: "Value (minor)", type: "number" },
+                { key: "valueMinor", label: "Value", type: "number" },
                 { key: "expectedCloseDate", label: "Close date", type: "date" },
               ]
             : [{ key: "title", label: "Title", type: "text" }];
@@ -659,6 +670,12 @@ export function LiveCrmPage({
     ];
   }, [entity, pipeline.stages, objectAttrDefs, members]);
 
+  // Cells read what changes from one render to the next here, so the column
+  // definitions, and with them every mounted cell, stay the same. The link
+  // that opened a record is then still there for focus to return to.
+  const live = useRef({ records, inlineMutation, stageLabel });
+  live.current = { records, inlineMutation, stageLabel };
+
   const tableColumns = useMemo<DataTableColumn<AnyCrmTableRow>[]>(() => {
     const cols: DataTableColumn<AnyCrmTableRow>[] = [];
     if (isCustomObject) {
@@ -667,14 +684,13 @@ export function LiveCrmPage({
         header: "Title",
         sortable: true,
         enableHiding: false,
-        aggregation: "count",
-        formatAggregation: (val) => `${val ?? 0} records`,
         accessorFn: (row) => (row as CustomRecord).title,
         cell: ({ row }) => {
           const rec = row as CustomRecord;
+          const { records } = live.current;
           return records ? (
             <button
-              className="crm-record-link"
+              className="record-link crm-record-link"
               onClick={() => {
                 setCursorId(rec.id);
                 records.open({
@@ -697,11 +713,10 @@ export function LiveCrmPage({
         header: "Name",
         sortable: true,
         enableHiding: false,
-        aggregation: "count",
-        formatAggregation: (val) => `${val ?? 0} loaded`,
         accessorFn: (row) => recordName(row as CrmRecord),
         cell: ({ row }) => {
           const rec = row as CrmRecord;
+          const { records } = live.current;
           const favicon = "faviconUrl" in rec ? rec.faviconUrl : null;
           return (
             <div className="crm-record-title-cell">
@@ -717,7 +732,7 @@ export function LiveCrmPage({
               <div className="crm-record-title-text">
                 {records ? (
                   <button
-                    className="crm-record-link"
+                    className="record-link crm-record-link"
                     onClick={() => {
                       setCursorId(rec.id);
                       records.open({
@@ -752,6 +767,7 @@ export function LiveCrmPage({
         cell: ({ row }) => {
           const rec = row as CrmRecord & { companyName?: string | null };
           if (!("companyId" in rec)) return "—";
+          const { records } = live.current;
           return rec.companyName && records ? (
             <button
               className="crm-related-link"
@@ -788,6 +804,7 @@ export function LiveCrmPage({
                 <button
                   type="button"
                   className="crm-cell-btn"
+                  aria-label={`Edit domain: ${rec.domain ?? "empty"}`}
                 >
                   <span className={!rec.domain ? "crm-cell-placeholder" : undefined}>
                     {rec.domain ?? "—"}
@@ -807,7 +824,7 @@ export function LiveCrmPage({
                       .replace(/^[a-z][a-z0-9+.-]*:\/\//, "")
                       .replace(/[/?#].*$/, "")
                       .replace(/^www\./, "");
-                    await inlineMutation.mutateAsync({
+                    await live.current.inlineMutation.mutateAsync({
                       action: "crm.company.update",
                       input: {
                         id: rec.id,
@@ -852,6 +869,7 @@ export function LiveCrmPage({
                 <button
                   type="button"
                   className="crm-cell-btn"
+                  aria-label={`Edit email: ${rec.email ?? "empty"}`}
                 >
                   <span className={!rec.email ? "crm-cell-placeholder" : undefined}>
                     {rec.email ?? "—"}
@@ -866,7 +884,7 @@ export function LiveCrmPage({
                   initialValue={rec.email ?? ""}
                   placeholder="name@example.com"
                   onSave={async (next) => {
-                    await inlineMutation.mutateAsync({
+                    await live.current.inlineMutation.mutateAsync({
                       action: "crm.contact.update",
                       input: {
                         id: rec.id,
@@ -893,11 +911,11 @@ export function LiveCrmPage({
         accessorFn: (row) => ("stageKey" in row ? row.stageKey : ""),
         cell: ({ row }) => {
           const rec = row as Extract<CrmRecord, { stageKey: string }>;
-          const labelText = stageLabel(rec.stageKey);
+          const labelText = live.current.stageLabel(rec.stageKey);
           if (!canWrite) {
             return (
               <span
-                className={`stage stage-${rec.stageKey} tone-${stageTone(pipeline, rec.stageKey)}`}
+                className={`crm-stage crm-tone-${stageTone(pipeline, rec.stageKey)}`}
               >
                 {labelText}
               </span>
@@ -910,9 +928,10 @@ export function LiveCrmPage({
                 <button
                   type="button"
                   className="crm-cell-btn"
+                  aria-label={`Change stage: ${labelText}`}
                 >
                   <span
-                    className={`stage stage-${rec.stageKey} tone-${stageTone(pipeline, rec.stageKey)}`}
+                    className={`crm-stage crm-tone-${stageTone(pipeline, rec.stageKey)}`}
                   >
                     {labelText}
                   </span>
@@ -929,7 +948,7 @@ export function LiveCrmPage({
                         type="button"
                         className={`crm-menu-item ${rec.stageKey === s.key ? "active" : ""}`}
                         onClick={() => {
-                          void inlineMutation
+                          void live.current.inlineMutation
                             .mutateAsync({
                               action: "crm.deal.update",
                               input: {
@@ -942,7 +961,7 @@ export function LiveCrmPage({
                         }}
                       >
                         <span
-                          className={`stage tone-${stageTone(pipeline, s.key)}`}
+                          className={`crm-stage crm-tone-${stageTone(pipeline, s.key)}`}
                         >
                           {s.label}
                         </span>
@@ -985,10 +1004,7 @@ export function LiveCrmPage({
             { expectedCloseDate: string | null }
           >;
           return rec.expectedCloseDate ? (
-            <time
-              dateTime={rec.expectedCloseDate}
-              title={rec.expectedCloseDate}
-            >
+            <time dateTime={rec.expectedCloseDate}>
               {formatDay(rec.expectedCloseDate)}
             </time>
           ) : (
@@ -1005,13 +1021,9 @@ export function LiveCrmPage({
         formatAggregation: (val) =>
           val === null ? "—" : formatMinor(Math.round(val), "USD"),
         accessorFn: (row) => ("valueMinor" in row ? row.valueMinor : 0),
-        cell: ({ row }) => {
-          const rec = row as Extract<
-            CrmRecord,
-            { valueMinor: number; currency: string }
-          >;
-          return formatMinor(rec.valueMinor, rec.currency);
-        },
+        // Rows of the previous object can render once with these columns while a switch loads.
+        cell: ({ row }) =>
+          "valueMinor" in row ? formatMinor(row.valueMinor, row.currency) : "",
       });
     }
 
@@ -1046,6 +1058,7 @@ export function LiveCrmPage({
                 <button
                   type="button"
                   className="crm-cell-btn"
+                  aria-label={`Edit ${def.label}: ${value === null || value === undefined ? "empty" : formatted}`}
                 >
                   <span
                     className={
@@ -1069,7 +1082,7 @@ export function LiveCrmPage({
                   onSave={async (next) => {
                     if (isCustomObject) {
                       const rec = row as CustomRecord;
-                      await inlineMutation.mutateAsync({
+                      await live.current.inlineMutation.mutateAsync({
                         action: "crm.record.update",
                         input: {
                           id: rec.id,
@@ -1079,7 +1092,7 @@ export function LiveCrmPage({
                       });
                     } else {
                       const rec = row as CrmRecord;
-                      await inlineMutation.mutateAsync({
+                      await live.current.inlineMutation.mutateAsync({
                         action: `crm.${entity}.update`,
                         input: {
                           id: rec.id,
@@ -1099,17 +1112,18 @@ export function LiveCrmPage({
       });
     }
 
-    cols.push({
-      id: "__actions__",
-      header: "",
-      enableHiding: false,
-      width: 52,
-      cell: ({ row }) =>
-        canWrite ? (
+    // The row's own action is for people who can change the record.
+    if (canWrite)
+      cols.push({
+        id: "__actions__",
+        header: () => <span className="sr-only">Edit</span>,
+        enableHiding: false,
+        width: 52,
+        cell: ({ row }) => (
           <button
             type="button"
             className="icon-button crm-row-edit"
-            aria-label="Edit"
+            aria-label={`Edit ${isCustomObject ? (row as CustomRecord).title : recordName(row as CrmRecord)}`}
             title="Edit"
             disabled={"currency" in row && row.currency !== "USD"}
             onClick={(e) => {
@@ -1124,22 +1138,19 @@ export function LiveCrmPage({
           >
             <PencilSimple size={14} aria-hidden="true" />
           </button>
-        ) : null,
-    });
+        ),
+      });
 
     return cols;
   }, [
     entity,
     isCustomObject,
     canWrite,
-    records,
     objectAttrDefs,
     members,
-    pipeline.stages,
-    stageLabel,
+    pipeline,
     schema.objects,
     actions,
-    inlineMutation,
   ]);
 
   const selectedRowIds = useMemo(
@@ -1173,7 +1184,7 @@ export function LiveCrmPage({
           {canPublish && (
             <button
               type="button"
-              className="crm-sidebar-add"
+              className="side-nav-add"
               aria-label="New object"
               title="New object"
               onClick={() => setNewObjectOpen(true)}
@@ -1247,7 +1258,7 @@ export function LiveCrmPage({
             {actions.permissions.includes("customer:write") && (
               <button
                 type="button"
-                className="crm-sidebar-add"
+                className="side-nav-add"
                 aria-label="New list"
                 title="New list"
                 onClick={() => setNewListOpen(true)}
@@ -1299,6 +1310,7 @@ export function LiveCrmPage({
           listId={view.listId}
           records={records}
           Dialog={Dialog}
+          confirm={confirm}
           members={members}
           objects={schema.objects}
           onSchemaChanged={() => setSchemaRevision((n) => n + 1)}
@@ -1312,23 +1324,31 @@ export function LiveCrmPage({
           <header className="view-header">
             <div className="view-header-title">
               <h1 id="crm-title">{pageTitle}</h1>
-              {layout === "list" && (
-                <span className="count">
-                  {page.rows.length}
-                  {page.cursor ? "+" : ""}
-                </span>
-              )}
+              {layout === "list" &&
+                !page.error &&
+                (!page.loading || page.rows.length > 0) && (
+                  <span className="count">
+                    {page.rows.length}
+                    {page.cursor ? "+" : ""}
+                  </span>
+                )}
             </div>
             <div className="toolbar-actions">
-              <button
-                className="icon-button crm-help-button"
-                aria-label="Keyboard shortcuts"
-                title="Keyboard shortcuts"
-                aria-keyshortcuts="?"
-                onClick={() => help.current?.showModal()}
-              >
-                ?
-              </button>
+              {layout !== "pipeline" && (
+                // The board and the forecast load their own data, so their busy state is theirs.
+                <button
+                  type="button"
+                  className="quiet crm-refresh"
+                  aria-disabled={layout === "list" && page.loading}
+                  aria-busy={layout === "list" && page.loading}
+                  onClick={() => {
+                    if (layout !== "list") setBoardRevision((n) => n + 1);
+                    else if (!page.loading) page.refresh();
+                  }}
+                >
+                  Refresh
+                </button>
+              )}
               {entity === "deal" && canPublish && (
                 <button
                   type="button"
@@ -1351,7 +1371,9 @@ export function LiveCrmPage({
                       className="quiet"
                       onClick={() => setImportCsvOpen(true)}
                     >
-                      Import CSV
+                      <span>
+                        Import<span className="crm-csv-word"> CSV</span>
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -1376,10 +1398,21 @@ export function LiveCrmPage({
                           .catch((cause) => setActionError(errorText(cause)));
                       }}
                     >
-                      Export CSV
+                      <span>
+                        Export<span className="crm-csv-word"> CSV</span>
+                      </span>
                     </button>
                   </>
                 )}
+              <button
+                className="icon-button crm-help-button keys-hint"
+                aria-label="Keyboard shortcuts"
+                title="Keyboard shortcuts"
+                aria-keyshortcuts="?"
+                onClick={() => help.current?.showModal()}
+              >
+                ?
+              </button>
               {canWrite && layout !== "pipeline" && (isBuiltin || activeCustomObject) && (
                 <button
                   className="primary"
@@ -1422,6 +1455,7 @@ export function LiveCrmPage({
                   <MagnifyingGlass size={14} aria-hidden="true" />
                   <input
                     ref={searchInputRef}
+                    type="search"
                     aria-label={`Search ${pageTitle.toLowerCase()}`}
                     placeholder={`Search ${pageTitle.toLowerCase()}…`}
                     value={view.query}
@@ -1431,7 +1465,7 @@ export function LiveCrmPage({
                 </label>
               )}
             </div>
-          {layout !== "forecast" && (
+          {layout !== "forecast" && (entity === "deal" || view.companyId) && (
             <div className="crm-filters">
               {entity === "deal" && (
                 <>
@@ -1631,30 +1665,111 @@ export function LiveCrmPage({
                   Clear company filter
                 </button>
               )}
-              {layout === "list" && (
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="Refresh"
-                  title="Refresh"
-                  disabled={page.loading}
-                  onClick={page.refresh}
-                >
-                  <ArrowsClockwise size={16} aria-hidden="true" />
-                </button>
-              )}
             </div>
           )}
           </div>
           )}
 
+          {layout === "list" && selectedRowIds.length > 0 && canWrite && (
+            <div
+              className="work-queue-selection"
+              role="region"
+              aria-label="Bulk actions"
+            >
+              <strong className="numeric">
+                {selectedRowIds.length} selected
+              </strong>
+              <button type="button" onClick={() => setBulkEditOpen(true)}>
+                Bulk edit
+              </button>
+              <button type="button" onClick={() => setAddToListOpen(true)}>
+                Add to list
+              </button>
+              {(entity === "company" || entity === "contact") && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void Promise.allSettled(
+                        selectedRowIds.map((id) =>
+                          actions.execute(
+                            "crm.enrichment.request",
+                            { targetKind: entity, targetId: id },
+                            createIdempotencyKey(),
+                          ),
+                        ),
+                      ).then(() => {
+                        setSavedRecord(null);
+                        setStatusMessage(
+                          `Queued enrichment for ${recordCount(selectedRowIds.length)}.`,
+                        );
+                        setSelectedIds({});
+                      });
+                    }}
+                  >
+                    Enrich
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const rowMap = new Map(page.rows.map((r) => [r.id, r]));
+                      const targets: EnrichTargetItem[] = selectedRowIds
+                        .map((id) => rowMap.get(id))
+                        .filter((r): r is CrmRecord => Boolean(r))
+                        .map((r) => ({
+                          targetKind: entity,
+                          targetId: r.id,
+                          title: recordName(r),
+                          domainOrEmail:
+                            entity === "company"
+                              ? ("domain" in r ? r.domain : null)
+                              : ("email" in r ? r.email : null),
+                        }));
+                      setEnrichTargets(targets);
+                    }}
+                  >
+                    Enrichment options
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  void exportCsvFile(actions, {
+                    targetKind: entity as "company" | "contact" | "deal" | "custom_record",
+                    ...(isCustomObject && activeCustomObject
+                      ? { objectId: activeCustomObject.id }
+                      : {}),
+                    ids: selectedRowIds,
+                  })
+                    .then((res) => {
+                      setSavedRecord(null);
+                      setStatusMessage(
+                        `Exported ${res.rowCount} selected rows.`,
+                      );
+                    })
+                    .catch((cause) => setActionError(errorText(cause)));
+                }}
+              >
+                Export CSV
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => setSelectedIds({})}
+              >
+                Clear
+              </button>
+            </div>
+          )}
+
           {(viewError || actionError) && (
-            <p role="alert" className="crm-alert">
+            <p role="alert" className="notice danger">
               {viewError || actionError}
             </p>
           )}
           {savedRecord ? (
-            <p role="status" className="crm-save-status">
+            <p role="status" className="notice success">
               <span>
                 Saved {savedRecord.entity.replace("_", " ")}: {savedRecord.label}
               </span>
@@ -1684,7 +1799,7 @@ export function LiveCrmPage({
               </button>
             </p>
           ) : statusMessage ? (
-            <p role="status" className="crm-save-status">
+            <p role="status" className="notice">
               <span>{statusMessage}</span>
               <button
                 type="button"
@@ -1717,7 +1832,7 @@ export function LiveCrmPage({
           {layout === "forecast" && (
             <ForecastSummary
               actions={actions}
-              revision={records?.revision ?? 0}
+              revision={(records?.revision ?? 0) + boardRevision}
             />
           )}
           {layout === "pipeline" && (
@@ -1733,14 +1848,12 @@ export function LiveCrmPage({
           {layout === "list" && (
             <>
               {page.error && (
-                <p role="alert" className="crm-alert">
+                <p role="alert" className="notice danger">
                   {page.error}
                 </p>
               )}
               {!page.canRead && (
-                <p className="crm-alert">
-                  You do not have access to CRM records.
-                </p>
+                <p className="notice">You do not have access to CRM records.</p>
               )}
               <div className="crm-list-grid">
               <FilterChipBar
@@ -1782,6 +1895,11 @@ export function LiveCrmPage({
                   />
                 )}
               </div>
+              {page.loading && !page.rows.length && (
+                <p role="status" className="module-status crm-page-status">
+                  Loading {pageTitle.toLowerCase()}…
+                </p>
+              )}
               {!page.loading &&
                 !page.error &&
                 !page.rows.length &&
@@ -1796,11 +1914,11 @@ export function LiveCrmPage({
                     ) : (
                       <Cube size={20} aria-hidden />
                     )}
-                    <h3>
+                    <h2>
                       {filtered
-                        ? "No records match these filters."
-                        : `No ${pageTitle.toLowerCase()} yet.`}
-                    </h3>
+                        ? "No records match these filters"
+                        : `No ${pageTitle.toLowerCase()} yet`}
+                    </h2>
                     <p>
                       {filtered
                         ? "Change the search or filters to see more records."
@@ -1808,132 +1926,49 @@ export function LiveCrmPage({
                           ? emptyHints[entity as Entity]
                           : "Create your first record or import a CSV."}
                     </p>
-                    {!filtered && canWrite && (isBuiltin || activeCustomObject) && (
-                      <button className="primary" onClick={() => open(null)}>
-                        Create your first {singularLabel}
-                      </button>
-                    )}
-                    {canPublish && activeScopeId && (
-                      <button
-                        type="button"
-                        onClick={() => setAddAttrOpen(true)}
-                      >
-                        Add attribute
-                      </button>
-                    )}
+                    {/* One next step. A custom object with no attributes yet starts with its
+                        fields; the table's own Add attribute needs a row. */}
+                    {!filtered &&
+                      (activeCustomObject &&
+                      canPublish &&
+                      objectAttrDefs.length === 0 ? (
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => setAddAttrOpen(true)}
+                        >
+                          Add attribute
+                        </button>
+                      ) : (
+                        canWrite &&
+                        (isBuiltin || activeCustomObject) && (
+                          <button className="primary" onClick={() => open(null)}>
+                            Create your first {singularLabel}
+                          </button>
+                        )
+                      ))}
                   </div>
                 )}
               </div>
 
-              {selectedRowIds.length > 0 && canWrite && (
-                <div
-                  className="crm-bulk-bar"
-                  role="region"
-                  aria-label="Bulk actions"
-                >
-                  <strong>{selectedRowIds.length} selected</strong>
-                  <button
-                    type="button"
-                    onClick={() => setBulkEditOpen(true)}
-                  >
-                    Bulk edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAddToListOpen(true)}
-                  >
-                    Add to list
-                  </button>
-                  {(entity === "company" || entity === "contact") && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void Promise.allSettled(
-                            selectedRowIds.map((id) =>
-                              actions.execute(
-                                "crm.enrichment.request",
-                                { targetKind: entity, targetId: id },
-                                createIdempotencyKey(),
-                              ),
-                            ),
-                          ).then(() => {
-                            setSavedRecord(null);
-                            setStatusMessage(
-                              `Queued enrichment for ${selectedRowIds.length} records.`,
-                            );
-                            setSelectedIds({});
-                          });
-                        }}
-                      >
-                        Enrich
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const rowMap = new Map(page.rows.map((r) => [r.id, r]));
-                          const targets: EnrichTargetItem[] = selectedRowIds
-                            .map((id) => rowMap.get(id))
-                            .filter((r): r is CrmRecord => Boolean(r))
-                            .map((r) => ({
-                              targetKind: entity,
-                              targetId: r.id,
-                              title: recordName(r),
-                              domainOrEmail:
-                                entity === "company"
-                                  ? ("domain" in r ? r.domain : null)
-                                  : ("email" in r ? r.email : null),
-                            }));
-                          setEnrichTargets(targets);
-                        }}
-                      >
-                        AI Enrich
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void exportCsvFile(actions, {
-                        targetKind: entity as "company" | "contact" | "deal" | "custom_record",
-                        ...(isCustomObject && activeCustomObject
-                          ? { objectId: activeCustomObject.id }
-                          : {}),
-                        ids: selectedRowIds,
-                      })
-                        .then((res) => {
-                          setSavedRecord(null);
-                          setStatusMessage(
-                            `Exported ${res.rowCount} selected rows.`,
-                          );
-                        })
-                        .catch((cause) => setActionError(errorText(cause)));
-                    }}
-                  >
-                    Export CSV
-                  </button>
-                  <button
-                    type="button"
-                    className="quiet"
-                    onClick={() => setSelectedIds({})}
-                  >
-                    Clear
-                  </button>
-                </div>
-              )}
-
               <div className="view-footer crm-footer">
                 <span>
                   {page.loading
-                    ? "Loading records…"
-                    : `${page.rows.length} records loaded`}{" "}
-                  · {canWrite ? "Changes are recorded" : "Read-only access"} ·
-                  Press ? for shortcuts
+                    ? page.rows.length > 0 && "Loading records…"
+                    : page.error
+                      ? "Records could not be loaded"
+                      : `${page.rows.length}${page.cursor ? "+" : ""} ${page.rows.length === 1 ? "record" : "records"}${canWrite ? "" : " · Read-only access"}`}
+                  {!page.loading && !page.error && (
+                    <span className="keys-hint">
+                      {" "}
+                      · Press <kbd>?</kbd> for shortcuts
+                    </span>
+                  )}
                 </span>
                 {page.cursor && (
                   <button
                     className="quiet"
-                    disabled={page.loading}
+                    aria-disabled={page.loading}
                     onClick={() => void page.loadMore()}
                   >
                     Load more
@@ -2018,7 +2053,6 @@ export function LiveCrmPage({
                 </button>
               </div>
             )}
-            {formError && <p role="alert">{formError}</p>}
             <div className="dialog-actions">
               <button
                 className="quiet"
@@ -2029,8 +2063,15 @@ export function LiveCrmPage({
                 Cancel
               </button>
               <button className="primary" disabled={saving}>
-                {saving ? "Saving…" : `Save ${entity}`}
+                {saving
+                  ? "Saving…"
+                  : `${selected ? "Save" : "Create"} ${entity}`}
               </button>
+              {formError && (
+                <p role="alert" className="form-error">
+                  {formError}
+                </p>
+              )}
             </div>
           </form>
         </Dialog>
@@ -2039,7 +2080,7 @@ export function LiveCrmPage({
       <Dialog
         ref={help}
         aria-labelledby="crm-help-title"
-        className="record-dialog crm-help"
+        className="record-dialog"
       >
         <h2 id="crm-help-title">Keyboard shortcuts</h2>
         <dl className="crm-shortcuts">
@@ -2172,7 +2213,7 @@ export function LiveCrmPage({
             Dialog={Dialog}
             onSaved={(count) => {
               setSavedRecord(null);
-              setStatusMessage(`Updated ${count} records.`);
+              setStatusMessage(`Updated ${recordCount(count)}.`);
               setSelectedIds({});
               page.refresh();
             }}
@@ -2204,7 +2245,7 @@ export function LiveCrmPage({
             Dialog={Dialog}
             onEnriched={({ queued, skipped, failed }) => {
               setSavedRecord(null);
-              const parts = [`Queued enrichment for ${queued} records`];
+              const parts = [`Queued enrichment for ${recordCount(queued)}`];
               if (skipped > 0) parts.push(`${skipped} skipped`);
               if (failed > 0) parts.push(`${failed} failed`);
               setStatusMessage(`${parts.join(", ")}.`);

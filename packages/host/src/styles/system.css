@@ -16,6 +16,17 @@
 
 /* ───────────────────────── Shell ───────────────────────── */
 
+.skip-link {
+  position: fixed;
+  top: -60px;
+  left: 10px;
+  z-index: 100;
+  padding: 10px;
+  background: var(--card);
+}
+.skip-link:focus {
+  top: 10px;
+}
 .app-shell {
   display: flex;
   height: 100dvh;
@@ -23,41 +34,82 @@
   overflow: hidden;
   background: var(--bg);
 }
+
+/* App rail */
 .app-rail {
   position: relative;
-  top: auto;
+  z-index: 30;
+  display: flex;
   flex: 0 0 var(--rail-w);
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
   width: var(--rail-w);
   height: 100%;
-  padding: 10px 0 10px;
-  gap: 14px;
+  padding: 10px 0;
   background: var(--sidebar);
   border-right: 1px solid var(--border);
   color: var(--muted);
 }
 .brand-mark {
+  display: grid;
+  place-items: center;
   width: 26px;
   height: 26px;
   margin-top: 1px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   background: var(--text);
   color: var(--bg);
-  font-size: 15px;
+  font-size: var(--text-md);
   font-weight: 700;
+  line-height: 1;
 }
+/*
+ * The scroll box is wider than the rail, so the label beside a link is not
+ * clipped when the rail has to scroll. The extra width lets clicks through.
+ * The block padding leaves room for the focus ring of the first and last link.
+ */
 .app-rail nav {
+  display: flex;
   flex: 1;
-  min-height: 0;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
+  align-self: flex-start;
   gap: 2px;
-  overflow-y: auto;
+  width: calc(var(--rail-w) + 220px);
+  min-height: 0;
+  padding: 4px 0 4px calc((var(--rail-w) - var(--control-h-lg)) / 2);
+  overflow: hidden auto;
   scrollbar-width: none;
+  pointer-events: none;
+  /* When the rail scrolls, its last links fade until the end is reached. */
+  mask-image: linear-gradient(#000 calc(100% - var(--rail-fade)), transparent);
+  animation: rail-fade linear both;
+  animation-timeline: scroll(self);
+}
+@property --rail-fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes rail-fade {
+  from {
+    --rail-fade: 28px;
+  }
+  to {
+    --rail-fade: 0px;
+  }
+}
+.app-rail nav > * {
+  pointer-events: auto;
 }
 .app-rail nav a {
   position: relative;
+  display: grid;
   flex: none;
-  width: 32px;
-  height: 32px;
+  place-items: center;
+  width: var(--control-h-lg);
+  height: var(--control-h-lg);
   border-radius: var(--r-lg);
   color: var(--muted);
   transition:
@@ -80,34 +132,66 @@
   flex: none;
   width: 18px;
   height: 1px;
-  margin: 6px 0;
+  margin: 6px 7px;
   background: var(--border-strong);
 }
+/* A count sits on the corner of its icon; the link's name carries the number. */
 .rail-badge {
   position: absolute;
-  top: -3px;
-  right: -5px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border: 2px solid var(--sidebar);
+  top: -4px;
+  right: -6px;
+  min-width: 8px;
+  height: 14px;
+  padding: 0 3px;
+  border: 1.5px solid var(--sidebar);
   border-radius: 999px;
   background: var(--primary);
   color: var(--primary-text);
-  font-size: 10px;
+  font-size: var(--text-xs);
   font-weight: 600;
-  line-height: 12px;
+  line-height: 14px;
   text-align: center;
   box-sizing: content-box;
 }
+/* Rail labels appear at once on hover and keyboard focus. */
+.app-rail nav a[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  top: 50%;
+  left: calc(100% + 8px);
+  z-index: 50;
+  padding: 3px 7px;
+  border-radius: var(--r-md);
+  background: var(--text);
+  box-shadow: var(--shadow-sm);
+  color: var(--bg);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity var(--fast) var(--ease);
+}
+.app-rail nav a[data-tooltip]:hover::after,
+.app-rail nav a[data-tooltip]:focus-visible::after {
+  opacity: 1;
+}
 .appearance {
-  margin-top: 0;
+  position: relative;
 }
 .appearance summary {
-  width: 32px;
-  height: 32px;
+  display: grid;
+  place-items: center;
+  width: var(--control-h-lg);
+  height: var(--control-h-lg);
+  padding: 0;
   border-radius: var(--r-lg);
   color: var(--muted);
+  list-style: none;
+}
+.appearance summary::-webkit-details-marker {
+  display: none;
 }
 .appearance summary svg {
   width: 18px;
@@ -119,72 +203,102 @@
   color: var(--text);
 }
 .appearance-menu {
-  left: calc(100% + 8px);
+  position: absolute;
   bottom: 0;
+  left: calc(100% + 8px);
   width: 200px;
   padding: 4px;
-  border: 0;
   border-radius: var(--r-lg);
   background: var(--raised);
   box-shadow: var(--shadow-pop);
+  color: var(--text);
 }
 .appearance-menu strong {
+  display: block;
   padding: 6px 8px 4px;
   color: var(--muted);
   font-size: var(--text-xs);
   font-weight: 500;
 }
 .appearance-menu label {
+  display: flex;
+  align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 0 8px;
   border-radius: var(--r-md);
   font-size: var(--text-base);
+  cursor: pointer;
+}
+/*
+ * `--hover` is too close to `--raised` to show, most of all in dark. On a
+ * raised surface a hovered or chosen fill uses `--press` instead.
+ */
+:is(
+  dialog:not(.workspace-dialog, .workspace-record-panel),
+  dialog.workspace-confirmation,
+  dialog.workspace-search-panel,
+  .oe-popover,
+  .oe-editor-command-menu,
+  .oe-editor-bubble,
+  .oe-block-menu,
+  .workspace-composer
+) {
+  --hover: var(--press);
+}
+.appearance-menu label:hover {
+  background: var(--press);
 }
 .appearance-menu label svg {
   width: 15px;
   height: 15px;
   color: var(--muted);
 }
+.appearance-menu input {
+  margin-left: auto;
+  accent-color: var(--accent);
+}
 .appearance-menu small {
+  display: block;
   margin-top: 4px;
   padding: 8px 8px 4px;
+  border-top: 1px solid var(--border);
   font-size: var(--text-xs);
 }
 
 /* Context sidebar */
-.sidebar,
-.workspace-layout .sidebar {
+.sidebar {
   position: relative;
-  top: auto;
+  display: flex;
   flex: 0 0 var(--sidebar-w);
+  flex-direction: column;
   width: var(--sidebar-w);
   height: 100%;
-  padding: 0;
   background: var(--sidebar);
   border-right: 1px solid var(--border);
 }
-.sidebar-title,
-.workspace-layout .sidebar-title {
+.sidebar-collapsed .sidebar {
+  display: none;
+}
+.sidebar-title {
+  display: flex;
   flex: none;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   min-height: var(--topbar-h);
   padding: 0 8px 0 16px;
-  letter-spacing: 0;
+  font-size: var(--text-base);
 }
 .sidebar-heading {
-  padding: 0;
+  min-width: 0;
 }
-.sidebar-heading :is(h1, strong),
-.workspace-layout .sidebar-heading h1 {
+.sidebar-heading :is(h2, strong) {
   display: block;
   font-size: var(--text-md);
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 20px;
-}
-.workspace-caption {
-  display: none;
 }
 .sidebar > nav,
 .module-navigation {
@@ -193,20 +307,32 @@
   overflow-y: auto;
   padding: 4px 8px 12px;
 }
-.nav-label,
 .side-nav-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h);
   margin: 0;
   padding: 8px 8px 2px;
   color: var(--faint);
   font-size: var(--text-xs);
   font-weight: 500;
   letter-spacing: 0.02em;
-  text-transform: none;
+}
+/* The small + at the end of a group's label adds to that group. */
+.side-nav-add {
+  flex: none;
+  width: var(--control-h-sm);
+  height: var(--control-h-sm);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+}
+.side-nav-add:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
 }
 .sidebar nav a,
 .side-nav-item {
@@ -214,7 +340,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 0 8px;
   border: 0;
   border-radius: var(--r-md);
@@ -268,25 +394,34 @@
   font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
+/* `--faint` is too light to read on the current entry's fill. */
+.side-nav-item:is(.selected, [aria-current]) > .side-nav-count {
+  color: var(--muted);
+}
 .side-nav-group {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1px;
 }
 .side-nav-group + .side-nav-group {
   margin-top: 8px;
 }
+/* Links that enabled integrations add under every app's navigation. */
+.sidebar-integrations {
+  flex: none;
+  max-height: 160px;
+  padding: 6px 8px 8px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border);
+}
+/* Shown in the signed-out demo only. */
 .sidebar-footer {
   flex: none;
-  margin: 0;
   padding: 10px 16px;
   border-top: 1px solid var(--border);
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-xs);
   line-height: 16px;
-}
-.footer-caption {
-  font-size: var(--text-xs);
-  opacity: 1;
 }
 .icon-button {
   flex: none;
@@ -306,6 +441,10 @@
   width: 16px;
   height: 16px;
 }
+/* On a phone the open sidebar is a drawer; this covers the page behind it. */
+.sidebar-scrim {
+  display: none;
+}
 
 /* Top bar: where you are, search, account. */
 .workspace {
@@ -315,21 +454,30 @@
   min-width: 0;
   min-height: 0;
 }
-.topbar,
-.workspace-layout .topbar {
+.topbar {
+  display: flex;
   flex: none;
+  align-items: center;
+  gap: 12px;
   height: var(--topbar-h);
   padding: 0 16px 0 var(--gutter);
-  gap: 12px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: var(--text-base);
 }
+.expand-sidebar {
+  display: none;
+}
+.sidebar-collapsed .expand-sidebar {
+  display: inline-flex;
+}
+/* The breadcrumb stays beside the sidebar toggle; what follows it sits on the right. */
 .topbar-breadcrumb {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  margin-right: auto;
 }
 .topbar-breadcrumb > :is(span, a) {
   overflow: hidden;
@@ -346,15 +494,16 @@
 }
 .breadcrumb-separator {
   color: var(--faint);
-  opacity: 1;
 }
+/* The toggle's glyph, not its box, sits on the gutter, over the view title. */
 .sidebar-collapsed .topbar:has(.expand-sidebar) {
-  padding-left: 10px;
+  padding-left: calc(var(--gutter) - (var(--control-h) - 16px) / 2);
 }
 .topbar .workspace-search-trigger {
+  flex: none;
   gap: 8px;
   height: var(--control-h);
-  margin: 0 4px 0 auto;
+  margin: 0 4px 0 0;
   padding: 0 6px 0 9px;
   border: 1px solid var(--border);
   border-radius: var(--r-md);
@@ -362,6 +511,7 @@
   color: var(--faint);
   font-size: var(--text-sm);
   font-weight: 400;
+  white-space: nowrap;
 }
 .topbar .workspace-search-trigger:hover {
   border-color: var(--border-strong);
@@ -377,42 +527,68 @@
   text-align: left;
 }
 .workspace-search-trigger kbd {
+  padding: 2px 5px;
   border: 0;
   background: var(--press);
   color: var(--muted);
+  line-height: 1;
+}
+/* Account menu: sign out lives behind the member's avatar, not in the top bar. */
+.account-menu {
+  position: relative;
+  flex-shrink: 0;
 }
 .account-menu summary {
-  width: 26px;
-  height: 26px;
-  background: var(--selected);
-  color: var(--accent);
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  display: grid;
+  padding: 0;
+  border-radius: 50%;
+  list-style: none;
+  transition: box-shadow var(--fast) var(--ease);
+}
+.account-menu summary::-webkit-details-marker {
+  display: none;
+}
+.account-menu summary:hover,
+.account-menu[open] summary {
+  box-shadow: 0 0 0 3px var(--hover);
 }
 .account-menu-panel {
+  position: absolute;
   top: calc(100% + 6px);
-  gap: 0;
+  right: 0;
+  z-index: 40;
+  display: grid;
   min-width: 200px;
   padding: 4px;
-  border: 0;
   border-radius: var(--r-lg);
   background: var(--raised);
   box-shadow: var(--shadow-pop);
+  color: var(--text);
 }
 .account-menu-panel strong {
-  padding: 6px 8px;
+  max-width: 240px;
+  padding: 6px 11px;
+  overflow: hidden;
   font-size: var(--text-base);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .account-menu-panel button {
-  min-height: 28px;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: var(--control-h);
   padding: 0 8px;
   font-size: var(--text-base);
   font-weight: 400;
 }
+.account-menu-panel button.quiet:hover:not(:disabled) {
+  background: var(--press);
+}
 .preview-label {
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-sm);
+  white-space: nowrap;
 }
 main {
   flex: 1;
@@ -423,20 +599,6 @@ main {
 .workspace-layout main {
   display: flex;
   overflow: hidden;
-}
-.app-rail nav a[data-tooltip]::after {
-  left: calc(100% + 8px);
-  padding: 3px 7px;
-  border-radius: var(--r-md);
-  background: var(--text);
-  color: var(--bg);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  box-shadow: var(--shadow-sm);
-}
-.app-rail nav:has(a[data-tooltip]:hover),
-.app-rail nav:has(a[data-tooltip]:focus-visible) {
-  overflow: visible;
 }
 
 /* ───────────────────── Standard page frame ───────────────────── */
@@ -476,25 +638,7 @@ main > section:not(.module-page) {
   font-size: var(--text-base);
   line-height: 1.5;
 }
-.eyebrow {
-  margin: 0 0 4px;
-  color: var(--faint);
-  font-size: var(--text-sm);
-  font-weight: 500;
-}
-.lede {
-  margin: 8px 0 24px;
-  color: var(--muted);
-  line-height: 1.6;
-}
-.title-line {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
 .count {
-  padding: 0;
   color: var(--faint);
   font-size: var(--text-sm);
   font-weight: 400;
@@ -503,26 +647,38 @@ main > section:not(.module-page) {
 .toolbar-actions {
   display: flex;
   flex: none;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   max-width: 100%;
-  overflow: visible;
 }
 .module-section {
   margin-top: 32px;
 }
+/* A titled block inside a page: a heading row (title, one sentence, one action), then content. */
 .module-section-heading {
+  display: flex;
   align-items: flex-end;
+  justify-content: space-between;
   gap: 16px;
   padding-bottom: 10px;
 }
+.module-section-heading > div:first-child {
+  min-width: 0;
+}
 .module-section-heading h2 {
+  margin: 0;
   font-size: var(--text-md);
 }
 .module-section-heading p {
+  max-width: 76ch;
   margin-top: 3px;
+  color: var(--muted);
   font-size: var(--text-base);
   line-height: 1.5;
+}
+.module-section-heading > :is(button, .button-link, .toolbar-actions) {
+  flex: none;
 }
 .module-status {
   padding: 12px 0;
@@ -530,11 +686,25 @@ main > section:not(.module-page) {
   font-size: var(--text-base);
 }
 .table-footer {
+  display: flex;
+  justify-content: space-between;
   gap: 16px;
   padding: 10px 0;
   color: var(--faint);
   font-size: var(--text-sm);
   line-height: 1.5;
+}
+/* The line that opens a module's Home tab: what is there, in one sentence, and a link to the app. */
+.tab-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
 }
 .form-error,
 p[role="alert"].form-error {
@@ -570,9 +740,10 @@ p[role="alert"].form-error {
   min-height: 52px;
   padding: 10px var(--gutter) 6px;
 }
+/* The title gives way (down to 160px) before the actions wrap under it. */
 .view-header-title {
   display: flex;
-  flex: 1 1 280px;
+  flex: 1 1 160px;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -588,38 +759,39 @@ p[role="alert"].form-error {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A few quiet facts beside the title. They give way before the title does. */
 .view-header-meta {
-  flex: none;
+  flex: 0 9999 auto;
+  min-width: 0;
+  overflow: hidden;
   color: var(--faint);
   font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+/* One muted sentence under the header. Add `truncate` when a member wrote the text. */
 .view-description {
   flex: none;
   max-width: 96ch;
   margin: -4px 0 0;
   padding: 0 var(--gutter) 8px;
-  overflow: hidden;
   color: var(--muted);
   font-size: var(--text-base);
   line-height: 1.5;
+}
+.view-description.truncate {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .view-toolbar {
-  position: static;
   display: flex;
   flex: none;
-  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  width: auto;
-  height: auto;
   min-height: 40px;
-  margin: 0;
   padding: 0 var(--gutter);
-  overflow: visible;
-  clip-path: none;
   border-bottom: 1px solid var(--border);
 }
 .view-toolbar-group {
@@ -648,6 +820,15 @@ p[role="alert"].form-error {
   border-top: 1px solid var(--border);
   color: var(--faint);
   font-size: var(--text-sm);
+}
+
+/* A message between the header and the body sits on the gutter, clear of the header. */
+.workspace-layout .module-page > .notice {
+  margin-block: 12px 0;
+}
+/* A loading line in a full-bleed body starts on the gutter, like the list it stands in for. */
+.view-body:not(.reading, .padded) > .module-status {
+  padding-inline: var(--gutter);
 }
 
 /* ───────────────────────── Tabs ───────────────────────── */
@@ -720,9 +901,11 @@ p[role="alert"].form-error {
   border-radius: var(--r-md);
   background: var(--hover);
 }
-.segmented > button {
+/* The `:is()` keeps this ahead of the button rules under Controls, for a button with no class too. */
+.segmented > :is(button, button:not([class])) {
   gap: 5px;
-  height: 24px;
+  height: var(--control-h-sm);
+  min-height: 0;
   padding: 0 9px;
   border: 0;
   border-radius: 5px;
@@ -739,7 +922,7 @@ p[role="alert"].form-error {
 .segmented > button.active,
 .segmented > button[aria-pressed="true"],
 .segmented > button[aria-selected="true"] {
-  background: var(--card);
+  background: var(--bg);
   color: var(--text);
   box-shadow: var(--shadow-sm);
 }
@@ -802,12 +985,10 @@ button.quiet:hover:not(:disabled) {
 button.quiet:active:not(:disabled) {
   background: var(--press);
 }
-button.danger,
-button.agents-danger {
+button.danger {
   color: var(--danger);
 }
-button.danger:hover:not(:disabled),
-button.agents-danger:hover:not(:disabled) {
+button.danger:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   background: var(--danger-soft);
 }
@@ -835,12 +1016,13 @@ select {
   font-size: var(--text-base);
 }
 :is(dialog, .record-fields, .record-edit-form, .workspace-record-body, .workspace-full-record-body)
-  :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select) {
+  :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select:not(.quiet)) {
   min-height: var(--control-h-lg);
   padding-block: 6px;
   border: 1px solid var(--border-strong);
   border-radius: var(--r-md);
-  background: var(--card);
+  /* Not the shorthand: a select keeps the chevron that `base.css` draws. */
+  background-color: var(--card);
   font-size: var(--text-base);
 }
 :is(dialog, .record-fields, .record-edit-form, .workspace-record-body, .workspace-full-record-body) textarea {
@@ -885,6 +1067,21 @@ select {
   width: 14px;
   height: 14px;
 }
+/* A view's search is the same width in every app. It gives way when the toolbar is short of room. */
+.view-toolbar .search {
+  width: 220px;
+  min-width: 0;
+}
+/* Inside a dialog or a record form it is still one box, at the height of the fields around it. */
+:is(dialog, .record-fields, .record-edit-form, .workspace-record-body, .workspace-full-record-body) .search {
+  height: var(--control-h-lg);
+}
+:is(dialog, .record-fields, .record-edit-form, .workspace-record-body, .workspace-full-record-body) .search > input {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
 
 /* ───────────────────────── Data display ───────────────────────── */
 
@@ -894,23 +1091,6 @@ select {
   height: 8px;
   border-radius: 50%;
   background: var(--hue-gray);
-}
-.avatar,
-.company-avatar {
-  display: inline-grid;
-  flex: none;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border: 0;
-  border-radius: 50%;
-  background: var(--press);
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
-}
-.company-avatar {
-  border-radius: 5px;
 }
 .numeric {
   text-align: right;
@@ -922,6 +1102,7 @@ select {
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
+  white-space: nowrap;
 }
 .record-caption {
   color: var(--muted);
@@ -931,12 +1112,7 @@ select {
 
 /* ───────────────────────── Empty states ───────────────────────── */
 
-.empty-state,
-.document-library-empty,
-.support-empty,
-.inbox-empty,
-.messaging-empty,
-.agents-empty {
+.empty-state {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -947,56 +1123,46 @@ select {
   margin: 0;
   padding: 64px 24px;
   border: 0;
-  border-radius: 0;
-  background: none;
   color: var(--muted);
   font-size: var(--text-base);
   line-height: 1.5;
   text-align: center;
 }
-:is(.empty-state, .document-library-empty, .support-empty, .inbox-empty, .messaging-empty, .agents-empty)
-  > :is(h2, h3, strong) {
+.empty-state > :is(h2, h3, strong) {
   margin: 0;
   color: var(--text);
   font-size: var(--text-md);
   font-weight: 600;
   letter-spacing: -0.005em;
 }
-:is(.empty-state, .document-library-empty, .support-empty, .inbox-empty, .messaging-empty, .agents-empty)
-  > p {
+.empty-state > p {
   max-width: 44ch;
   margin: 0;
   color: var(--muted);
   font-size: var(--text-base);
   line-height: 1.5;
 }
-:is(.empty-state, .document-library-empty, .support-empty, .inbox-empty, .messaging-empty, .agents-empty)
-  > svg {
+.empty-state > svg {
+  box-sizing: border-box;
+  flex: none;
   width: 36px;
   height: 36px;
   margin: 0 0 10px;
   padding: 9px;
-  border: 0;
   border-radius: var(--r-lg);
   background: var(--hover);
-  box-shadow: none;
   color: var(--muted);
 }
-:is(.empty-state, .document-library-empty, .agents-empty) > :is(button, .button-link, .empty-state-actions),
+.empty-state > :is(button, .button-link),
 .empty-state > p:has(> button) {
   margin-top: 12px;
 }
-.empty-state-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 8px;
+/* Not found and error pages: an empty state whose title is the page's h1. */
+.page-message > h1 {
+  color: var(--text);
 }
 .module-empty,
-.empty-message,
-.work-queue-empty,
-.message-home-empty,
-.remote-plugins-empty {
+.empty-message {
   margin: 0;
   padding: 24px 16px;
   border: 0;
@@ -1005,17 +1171,41 @@ select {
   line-height: 1.5;
   text-align: center;
 }
+.module-empty {
+  border-bottom: 1px solid var(--border);
+}
 
 /* ─────────────────── Record panels and dialogs ─────────────────── */
 
+/* A saved record and a transient form open in the same panel on the right. */
 .workspace-record-panel,
 dialog.workspace-dialog {
+  position: fixed;
+  inset: 0 0 0 auto;
   width: min(720px, 100vw);
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
   border: 0;
   border-left: 1px solid var(--border);
   border-radius: 0;
   background: var(--bg);
   box-shadow: var(--shadow-panel);
+}
+.workspace-record-panel {
+  z-index: 40;
+}
+/* The panel takes focus when it opens; it is a place to start from, not a control. */
+.workspace-record-panel:focus,
+dialog.workspace-dialog:focus {
+  outline: none;
+}
+.workspace-record-panel[open],
+dialog.workspace-dialog[open] {
+  display: flex;
+  flex-direction: column;
 }
 .workspace-record-panel.expanded,
 dialog.workspace-dialog.expanded {
@@ -1026,50 +1216,74 @@ dialog.workspace-dialog::backdrop {
 }
 .workspace-record-header,
 .workspace-dialog-controls {
+  display: flex;
   flex: none;
   align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   min-height: var(--topbar-h);
   padding: 0 12px 0 var(--gutter);
   border-bottom: 1px solid var(--border);
 }
+.workspace-dialog-controls {
+  justify-content: flex-end;
+  gap: 2px;
+}
 .workspace-record-header h2 {
+  margin: 0;
   color: var(--muted);
   font-size: var(--text-base);
   font-weight: 500;
 }
 .workspace-record-tools {
+  display: flex;
   gap: 2px;
-}
-.workspace-record-tools button,
-.workspace-dialog-controls button {
-  width: var(--control-h);
-  height: var(--control-h);
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--muted);
-}
-.workspace-record-tools button:hover,
-.workspace-dialog-controls button:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-.workspace-record-tools button svg,
-.workspace-dialog-controls button svg {
-  width: 16px;
-  height: 16px;
 }
 .workspace-record-body,
 .workspace-dialog-body {
+  flex: 1;
+  min-height: 0;
   padding: 20px var(--gutter) 24px;
+  overflow: auto;
+  /* What scrolls into view stops clear of a sticky action bar. */
+  scroll-padding-bottom: 72px;
 }
-.workspace-record-body h3,
-.workspace-full-record-body h3 {
+/*
+ * Panel content keeps a readable measure when the panel is expanded. `:where`
+ * keeps this weaker than any other rule for the same elements.
+ */
+:where(.workspace-record-body, .workspace-dialog-body) > * {
+  max-width: 850px;
+  margin-inline: auto;
+}
+:where(.workspace-record-body, .workspace-full-record-body) h3 {
   margin: 0 0 16px;
   font-size: var(--text-lg);
   font-weight: 600;
   letter-spacing: -0.01em;
+}
+/* On its own page the record's title is the page's h1. */
+:where(.workspace-full-record-body) h1 {
+  margin: 0 0 16px;
+}
+/* Shown above the record while it has unsaved changes and the member tries to leave. */
+.record-draft-notice {
+  flex: none;
+  padding: 12px var(--gutter);
+  border-bottom: 1px solid var(--border);
+  border-left: 0;
+  background: var(--warn-soft);
+}
+.record-draft-notice p {
+  margin: 0 0 8px;
+}
+.record-page > .record-draft-notice {
+  margin-bottom: 16px;
+}
+.record-draft-notice > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 /* Sections other modules add to a record sit under a hairline with a quiet label. */
 .workspace-record-section {
@@ -1078,14 +1292,52 @@ dialog.workspace-dialog::backdrop {
   border-top: 1px solid var(--border);
 }
 .workspace-record-body .workspace-record-section > h3,
-.workspace-full-record-body .workspace-record-section > h3 {
+.workspace-full-record-body .workspace-record-section > h2 {
   margin: 0 0 8px;
   color: var(--text);
   font-size: var(--text-base);
   font-weight: 600;
   letter-spacing: 0;
-  text-transform: none;
 }
+/* Records in other systems that are linked to this one. The host draws them. */
+.external-links {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.external-links > li {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.external-links strong {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.external-link-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.external-link-heading > a {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.external-links .record-properties {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.workspace-dialog-body > h2,
 .workspace-dialog-body > form > h2,
 .workspace-dialog-body > header h2,
 dialog > form > h2 {
@@ -1094,9 +1346,58 @@ dialog > form > h2 {
   font-weight: 600;
   letter-spacing: -0.01em;
 }
-dialog label,
-.record-edit-form label,
-.record-fields label {
+/* A panel title with its state beside it: `header` holding the `h2` and one badge. */
+.workspace-dialog-body > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.workspace-dialog-body > header h2 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* A confirmation is one question: a small centred dialog, not a panel. */
+dialog.workspace-dialog.workspace-confirmation {
+  inset: 0;
+  width: min(420px, calc(100vw - 32px));
+  height: fit-content;
+  max-height: 90dvh;
+  margin: auto;
+  border: 0;
+  border-radius: var(--r-xl);
+  background: var(--raised);
+  box-shadow: var(--shadow-modal);
+}
+.workspace-confirmation .workspace-dialog-controls {
+  display: none;
+}
+.workspace-confirmation .workspace-dialog-body {
+  padding: 20px;
+}
+.workspace-confirmation h2 {
+  margin: 0 0 8px;
+  font-size: var(--text-lg);
+  letter-spacing: -0.01em;
+}
+.workspace-confirmation .workspace-dialog-body > p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A confirmation, or a dialog opened from inside a record, keeps a plain row of buttons. */
+.workspace-confirmation .workspace-dialog-body .dialog-actions,
+.workspace-record-body dialog .dialog-actions {
+  position: static;
+  margin: 20px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+dialog label:not(:where(.search)),
+.record-edit-form label:not(:where(.search)),
+.record-fields label:not(:where(.search)) {
   gap: 6px;
   margin: 0 0 14px;
   color: var(--muted);
@@ -1118,26 +1419,43 @@ dialog > form > p,
   font-size: var(--text-base);
 }
 .record-fields {
+  display: grid;
+  gap: 16px;
   min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
 }
+/* A message placed straight after the fields keeps a row's distance from the last one. */
+.record-fields + :is(.notice, .form-error, [role="alert"]) {
+  margin-top: 16px;
+}
+/* Two fields side by side. On a phone they stack, a row apart like the fields around them. */
 .record-field-pair {
-  gap: 12px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px 12px;
 }
 .dialog-actions,
 .record-form-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 20px;
-  padding-top: 0;
-  border-top: 0;
+}
+/* A destructive action placed first sits apart from Cancel and Save, at the start of the row. */
+.dialog-actions > .danger:first-child:not(:last-child) {
+  margin-right: auto;
+}
+/* A message about the action goes last in the markup and shows as a row above the buttons. */
+:is(.dialog-actions, .record-form-actions) > :is(.notice, .form-error) {
+  flex: 1 1 100%;
+  order: -1;
+  margin: 0;
 }
 .workspace-record-body .record-form-actions,
 .workspace-record-body .dialog-actions,
-.workspace-record-body .support-save,
 .workspace-dialog-body .dialog-actions {
   position: sticky;
   bottom: -24px;
@@ -1146,6 +1464,15 @@ dialog > form > p,
   padding: 12px var(--gutter);
   border-top: 1px solid var(--border);
   background: var(--bg);
+}
+/* In an expanded panel the bar keeps to the content column, like the section rules. */
+:is(.workspace-record-panel, dialog.workspace-dialog).expanded :is(.dialog-actions, .record-form-actions) {
+  margin-inline: 0;
+  padding-inline: 0;
+}
+/* A button in the bar is already in view: focusing it does not scroll the panel. */
+:is(.workspace-record-body, .workspace-dialog-body) :is(.dialog-actions, .record-form-actions) > * {
+  scroll-margin-bottom: -72px;
 }
 .checkbox-label,
 dialog label:has(> input[type="checkbox"]),
@@ -1159,24 +1486,23 @@ dialog label:has(> input[type="checkbox"]),
   font-size: var(--text-base);
   font-weight: 400;
 }
-.workspace-full-record {
-  max-width: none;
+.checkbox-label {
+  margin: 0;
+}
+/* In a field grid the gap spaces the rows, so a label there carries no margin of its own. */
+.record-fields label:not(:where(.search)) {
+  margin: 0;
 }
 
 /* ───────────────────────── Responsive ───────────────────────── */
 
-@media (max-width: 1100px) {
-  :root {
-    --sidebar-w: 220px;
-    --gutter: 20px;
-  }
-}
+/* The gutter and sidebar width tighten with the screen in `tokens.css`. */
 @media (max-width: 700px) {
-  :root {
-    --gutter: 16px;
+  /* A labelled primary action drops its icon, so it can stay beside the title. */
+  .view-header .primary:not(.icon-button) > svg {
+    display: none;
   }
-  .sidebar,
-  .workspace-layout .sidebar {
+  .sidebar {
     position: fixed;
     top: 0;
     left: var(--rail-w);
@@ -1185,12 +1511,37 @@ dialog label:has(> input[type="checkbox"]),
     width: min(280px, calc(100vw - var(--rail-w)));
     box-shadow: var(--shadow-panel);
   }
-  .app-shell:not(.sidebar-collapsed) .sidebar {
+  /* `drawer-open` is set in the browser, so the server never paints an open drawer. */
+  .app-shell.drawer-open .sidebar {
     display: flex;
   }
-  .topbar,
-  .workspace-layout .topbar {
-    padding: 0 10px 0 8px;
+  .sidebar-scrim {
+    position: fixed;
+    inset: 0 0 0 var(--rail-w);
+    z-index: 24;
+    display: block;
+    border: 0;
+    border-radius: 0;
+    background: var(--overlay);
+  }
+  .sidebar-scrim:hover {
+    background: var(--overlay);
+  }
+  .app-rail nav a[data-tooltip]::after {
+    display: none;
+  }
+  .expand-sidebar {
+    display: inline-flex;
+  }
+  .topbar {
+    padding-right: 10px;
+  }
+  .topbar:has(.expand-sidebar) {
+    padding-left: calc(var(--gutter) - (var(--control-h) - 16px) / 2);
+  }
+  .topbar .breadcrumb-separator,
+  .topbar .breadcrumb-separator + span {
+    display: none;
   }
   .topbar .workspace-search-trigger span,
   .topbar .workspace-search-trigger kbd {
@@ -1213,6 +1564,10 @@ dialog label:has(> input[type="checkbox"]),
   .workspace-record-panel.expanded,
   dialog.workspace-dialog.expanded {
     width: 100vw;
+  }
+  /* A panel already fills a phone screen. */
+  [data-panel-expand] {
+    display: none;
   }
 }
 
@@ -1318,8 +1673,8 @@ select.quiet.is-active {
   width: 14px;
   height: 14px;
   border-radius: 3px;
-  background: var(--hue-red);
-  color: #fff;
+  background: var(--danger);
+  color: var(--danger-text);
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
@@ -1356,18 +1711,19 @@ select.quiet.is-active {
 
 /* Kanban boards: fixed-width columns that scroll sideways together. */
 .board {
+  /* Positioned, so text hidden for screen readers in a card scrolls with the
+   * board instead of widening the page. */
+  position: relative;
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(272px, 1fr);
-  grid-template-columns: none;
   align-items: start;
   gap: 12px;
   padding: 4px 0 24px;
   overflow: auto;
 }
 /* Inside a workspace frame the board is full-bleed and keeps the gutter itself. */
-.view-body > .board,
-.workspace-layout .issue-tracker > .board {
+.view-body > .board {
   padding-inline: var(--gutter);
 }
 .board-column {
@@ -1377,7 +1733,6 @@ select.quiet.is-active {
   min-width: 0;
   padding: 0 0 8px;
   border-radius: var(--r-lg);
-  background: transparent;
 }
 .column-heading {
   position: sticky;
@@ -1387,7 +1742,6 @@ select.quiet.is-active {
   align-items: center;
   gap: 8px;
   height: 36px;
-  margin: 0;
   padding: 0 4px;
   background: var(--bg);
 }
@@ -1416,26 +1770,18 @@ select.quiet.is-active {
   background: var(--card);
 }
 .task-card strong {
-  margin: 0;
   font-size: var(--text-base);
   font-weight: 500;
   line-height: 1.4;
 }
 .task-card p {
-  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
   color: var(--muted);
   font-size: var(--text-sm);
   line-height: 1.5;
-}
-.task-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  margin: 0;
-  color: var(--muted);
-  font-size: var(--text-sm);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
 }
 .board .empty-message {
   padding: 16px 8px;
@@ -1445,27 +1791,14 @@ select.quiet.is-active {
 }
 
 /*
- * Workspace pages that keep the standard heading: the heading and every other
- * direct child sit on the gutter; frame parts (`view-*`) span the full width.
+ * In a workspace page the frame parts (`view-*`) and the selection bar span
+ * the full width; any other direct child sits on the gutter.
  */
 .workspace-layout .module-page {
   overflow: auto;
 }
-.workspace-layout .module-page > .page-heading {
-  flex: none;
-  align-items: center;
-  margin: 0;
-  padding: 12px var(--gutter) 10px;
-}
-.workspace-layout .module-page > .page-heading h1 {
-  font-size: var(--text-lg);
-  line-height: 24px;
-}
-.workspace-layout .module-page > .page-heading p {
-  margin-top: 2px;
-}
 .workspace-layout .module-page
-  > :not(.page-heading, [class^="view-"], [class*=" view-"], .issue-tracker, dialog, .sr-only) {
+  > :not([class^="view-"], [class*=" view-"], .work-queue-selection, dialog, .sr-only) {
   flex: none;
   margin-inline: var(--gutter);
 }
@@ -1498,8 +1831,7 @@ select.quiet.is-active {
   font-size: var(--text-sm);
   font-weight: 500;
 }
-.property-list :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select),
-.property-list .oe-combobox-trigger {
+.property-list :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select) {
   width: 100%;
   min-width: 0;
   min-height: var(--control-h);
@@ -1512,8 +1844,7 @@ select.quiet.is-active {
   font-weight: 400;
   box-shadow: none;
 }
-.property-list :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select):hover:not(:disabled, :focus),
-.property-list .oe-combobox-trigger:hover:not(:disabled) {
+.property-list :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select):hover:not(:disabled, :focus) {
   border-color: transparent;
   background-color: var(--hover);
 }
@@ -1522,123 +1853,6 @@ select.quiet.is-active {
 }
 .property-list select:not(:hover, :focus) {
   background-image: none;
-}
-
-/* ───────────────────── Tables on standard pages ───────────────────── */
-
-th {
-  color: var(--muted);
-  font-size: var(--text-sm);
-  font-weight: 500;
-  letter-spacing: 0;
-  text-transform: none;
-}
-
-/* ───────────────────────── Home ───────────────────────── */
-
-.workspace-home {
-  max-width: calc(var(--reading-w) + 2 * var(--gutter));
-}
-.workspace-home-heading {
-  margin-bottom: 16px;
-}
-.workspace-home-heading h1 {
-  margin: 0;
-  font-size: var(--text-xl);
-  letter-spacing: -0.015em;
-}
-.workspace-pulse {
-  margin-bottom: 24px;
-}
-.workspace-pulse-grid {
-  gap: 12px;
-}
-.workspace-pulse-card {
-  gap: 2px;
-  padding: 12px 14px;
-  border-radius: var(--r-lg);
-  box-shadow: none;
-}
-.workspace-pulse-card:hover {
-  border-color: var(--border-strong);
-  background: var(--hover);
-  box-shadow: none;
-}
-.workspace-pulse-label {
-  font-size: var(--text-sm);
-}
-.workspace-pulse-icon {
-  width: 22px;
-  height: 22px;
-  border: 0;
-  background: transparent;
-  color: var(--faint);
-}
-.workspace-pulse-value {
-  margin-top: 4px;
-  font-size: var(--text-xl);
-  letter-spacing: -0.02em;
-}
-.workspace-pulse-detail {
-  font-size: var(--text-sm);
-}
-.workspace-home > .view-tabs {
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--border);
-}
-.work-queue-table {
-  border: 0;
-  border-radius: 0;
-}
-.work-queue-table th {
-  padding: 0 12px;
-}
-.work-queue-table td {
-  height: var(--row-h);
-  padding: 0 12px;
-  font-size: var(--text-base);
-}
-
-/* ─────────── Inbox-style host pages: Notifications, Approvals, Audit, Catalog, Team ─────────── */
-
-.notifications-page > h1,
-.collab-page > h1 {
-  margin: 0 0 20px;
-}
-.team-page > h1 {
-  margin-bottom: 4px;
-}
-.team-lede {
-  margin: 0 0 20px;
-  color: var(--muted);
-  font-size: var(--text-base);
-}
-.notification-toolbar {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  margin: 0 0 12px;
-}
-.notification-toolbar h2 {
-  font-size: var(--text-md);
-}
-.notification-toolbar p {
-  max-width: 80ch;
-  margin: 2px 0 0;
-  color: var(--muted);
-  font-size: var(--text-base);
-  line-height: 1.5;
-}
-.collab-card {
-  padding: 16px 20px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--card);
-}
-.collab-card h2 {
-  margin: 0 0 12px;
-  font-size: var(--text-md);
 }
 
 /* ───────────────────── Command palette (⌘K) ───────────────────── */
@@ -1665,17 +1879,11 @@ dialog.workspace-dialog.workspace-search-panel {
   max-width: none;
   margin-inline: 0;
 }
-.workspace-search-panel h2 {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
 .workspace-search-controls {
   position: sticky;
   top: 0;
   z-index: 2;
+  display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 8px;
@@ -1683,19 +1891,26 @@ dialog.workspace-dialog.workspace-search-panel {
   border-bottom: 1px solid var(--border);
   background: var(--raised);
 }
+.workspace-search-controls :is(input, select) {
+  min-width: 0;
+}
 .workspace-search-panel .workspace-search-controls input {
-  min-height: 32px;
+  min-height: var(--control-h-lg);
   padding: 0;
   border: 0;
   outline: 0;
   background: transparent;
-  font-size: 15px;
+  font-size: var(--text-lg);
+  text-overflow: ellipsis;
+}
+.workspace-search-controls input::-webkit-search-cancel-button {
+  display: none;
 }
 .workspace-search-panel .workspace-search-controls select {
   min-height: var(--control-h);
   padding: 4px 26px 4px 8px;
   border-color: transparent;
-  background-color: var(--hover);
+  background-color: var(--press);
   color: var(--muted);
   font-size: var(--text-sm);
 }
@@ -1705,24 +1920,25 @@ dialog.workspace-dialog.workspace-search-panel {
 .workspace-search-panel p.workspace-search-status {
   margin: 0;
   padding: 10px 14px 4px;
-  color: var(--faint);
+  color: var(--muted);
   font-size: var(--text-sm);
   line-height: 1.5;
 }
 .workspace-search-group {
-  margin: 0;
   padding: 4px 6px 0;
 }
 .workspace-search-group > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
   padding: 8px 8px 4px;
-  border: 0;
 }
 .workspace-search-group h3 {
   color: var(--faint);
   font-size: var(--text-xs);
   font-weight: 500;
   letter-spacing: 0.02em;
-  text-transform: none;
 }
 .workspace-search-group small {
   color: var(--faint);
@@ -1730,73 +1946,101 @@ dialog.workspace-dialog.workspace-search-panel {
 }
 .workspace-search-command,
 .workspace-search-result-row {
-  min-height: 34px;
+  min-height: var(--row-h);
   border: 0;
   border-radius: var(--r-md);
 }
 .workspace-search-command {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
   padding: 0 8px;
+  background: transparent;
   font-size: var(--text-base);
   font-weight: 400;
+  text-align: left;
+}
+.workspace-search-command-title {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-search-result-row {
+  display: flex;
+  align-items: stretch;
+  transition: background-color var(--fast) var(--ease);
 }
 .workspace-search-command.is-active,
 .workspace-search-command:hover,
 .workspace-search-result-row.is-active,
 .workspace-search-result-row:hover {
-  background: var(--hover);
+  background: var(--press);
 }
 .workspace-search-result {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
   gap: 1px;
+  min-width: 0;
   padding: 6px 8px;
   border: 0;
+  border-radius: 0;
+  background: transparent;
   font-weight: 400;
+  text-align: left;
 }
 .workspace-search-result strong {
   font-size: var(--text-base);
   font-weight: 500;
 }
 .workspace-search-result span {
+  max-width: 100%;
+  overflow: hidden;
   color: var(--muted);
   font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .workspace-search-result-fullpage {
+  flex: none;
+  padding: 8px 10px;
+  border: 0;
   border-radius: var(--r-md);
+  background: transparent;
   color: var(--faint);
+}
+/* Its row is already filled while hovered; the glyph alone answers the pointer. */
+.workspace-search-result-fullpage:hover {
+  background: transparent;
+  color: var(--text);
 }
 .workspace-search-more {
   margin: 6px 8px;
-}
-
-/* A short context line above a page title, and the square that marks a project. */
-.project-context {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 4px;
-  color: var(--faint);
   font-size: var(--text-sm);
-  font-weight: 500;
-}
-.project-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 2.5px;
-  background: var(--hue-purple);
 }
 
-/* Linked work on a record (Projects tasks, Support tickets): a ruled section with a plain list. */
-.task-relations,
-.task-activity {
+/*
+ * Linked records on a record (a task's relations, an alert's tickets, a
+ * conversation's company): a ruled section with a heading and a plain list of
+ * rows. Each row is a `button.record-related-link` holding the title in a
+ * `span` and then the state in a `small`, which sits at the end of the row.
+ */
+.task-relations {
   margin-top: 16px;
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
-.task-relations h4,
-.task-activity h4 {
+.task-relations > :is(h2, h3, h4) {
   margin: 0 0 8px;
   font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: 0;
 }
 .task-relations h5 {
   margin: 8px 0 4px;
@@ -1804,27 +2048,697 @@ dialog.workspace-dialog.workspace-search-panel {
   font-size: var(--text-sm);
   font-weight: 500;
 }
-.task-relations ul,
-.task-activity ol {
+.task-relations ul {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
   margin: 0;
   padding: 0;
   list-style: none;
 }
+/* A row may end with one quiet action, such as Unlink, after its link. */
+.task-relations li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
 .task-relations .record-related-link {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-width: 0;
+  min-height: var(--control-h);
+  margin: 0;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  text-align: left;
+}
+.task-relations .record-related-link:hover {
+  background: var(--hover);
+}
+/* The title is the span before the state. It truncates so the state stays in view. */
+.task-relations .record-related-link > span:has(+ small) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-relations .record-related-link small {
+  flex: none;
+  margin-left: auto;
+  color: var(--faint);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+/* ───────────────────────── Composer ───────────────────────── */
+
+/* A module's quick-capture box, docked at the bottom right of every page. */
+.workspace-composer {
+  position: fixed;
+  right: var(--gutter);
+  bottom: 16px;
+  z-index: 20;
+  width: min(420px, calc(100vw - 32px));
+  border-radius: var(--r-xl);
+  background: var(--raised);
+  box-shadow: var(--shadow-pop);
+}
+.workspace-composer.is-expanded {
+  width: min(540px, calc(100vw - 32px));
+  padding: 12px 16px;
+}
+.workspace-composer-trigger {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 8px;
-  margin: 0;
-  padding: 4px 0;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 16px;
   border: 0;
-  background: none;
+  border-radius: var(--r-xl);
+  background: transparent;
+  color: var(--muted);
+  font-size: var(--text-base);
+  font-weight: 400;
   text-align: left;
 }
-.task-relations .record-related-link small,
-.task-activity small {
+.workspace-composer-trigger svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+.workspace-composer-heading,
+.workspace-composer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.workspace-composer textarea {
+  display: block;
+  width: 100%;
+  min-height: 88px;
+  max-height: 40dvh;
+  margin: 4px 0 8px;
+  padding: 8px 0;
+  border: 0;
+  outline-offset: 3px;
+  background: transparent;
+}
+.workspace-composer-footer span {
   color: var(--muted);
   font-size: var(--text-sm);
+}
+.workspace-composer-footer button {
+  flex-shrink: 0;
+}
+body:has(.workspace-record-panel[open], .workspace-dialog[open]) .workspace-composer {
+  visibility: hidden;
+}
+body:has(.workspace-composer) .workspace-layout main {
+  padding-bottom: 76px;
+}
+@media (max-width: 700px) {
+  .workspace-composer,
+  .workspace-composer.is-expanded {
+    bottom: 12px;
+    width: calc(100vw - var(--rail-w) - 2 * var(--gutter));
+  }
+  .workspace-composer-footer {
+    flex-wrap: wrap;
+    align-items: flex-end;
+  }
+  .workspace-composer-footer button {
+    margin-left: auto;
+  }
+}
+
+/* ───────────────────── Reading views and sections ───────────────────── */
+
+/* A reading, dashboard or settings view inside the workspace frame: one centred column. */
+.view-body.reading {
+  container-type: inline-size;
+  padding: 24px var(--gutter) 64px;
+}
+.view-body.reading > * {
+  width: 100%;
+  max-width: var(--reading-w);
+  margin-inline: auto;
+}
+.view-body.reading.narrow > * {
+  max-width: 720px;
+}
+/* A record's own page is the same column in the standard frame. */
+.module-page.record-page {
+  max-width: none;
+  container-type: inline-size;
+}
+.record-page > * {
+  max-width: var(--reading-w);
+  margin-inline: auto;
+}
+/*
+ * Centring needs room to read as centring. With less than 48px to spare on
+ * each side, the column runs from gutter to gutter instead, in line with the
+ * header above it. (The widths are the column plus two gutters plus 96px.)
+ */
+@container (max-width: 1224px) {
+  .view-body.reading:not(.narrow) > *,
+  .record-page > * {
+    max-width: none;
+    margin-inline: 0;
+  }
+}
+@container (max-width: 864px) {
+  .view-body.reading.narrow > * {
+    max-width: none;
+    margin-inline: 0;
+  }
+}
+/* An empty state centres on the view, like one in a list. */
+.view-body.reading > .empty-state {
+  max-width: none;
+}
+/* A table in the column, in a panel, on a record's page or on Home keeps its text on the edges of what is around it. */
+:is(.view-body.reading, .workspace-dialog-body, .workspace-record-body, .workspace-full-record-body, .workspace-home)
+  .list-table :is(th, td):first-child {
+  padding-left: 0;
+}
+:is(.view-body.reading, .workspace-dialog-body, .workspace-record-body, .workspace-full-record-body, .workspace-home)
+  .list-table :is(th, td):last-child {
+  padding-right: 0;
+}
+.module-section:first-child,
+.page-heading + .module-section,
+.notice + .module-section {
+  margin-top: 0;
+}
+
+/* ───────────────────────── Notices ───────────────────────── */
+
+/* An inline message about the state of a page or section. Not a toast. */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  /* A tint, not a surface colour, so it also shows on a raised dialog. */
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+  color: var(--text);
+  font-size: var(--text-base);
+  line-height: 20px;
+}
+.notice > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.notice > :is(p, span, div) {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.notice strong {
+  font-weight: 600;
+}
+.notice > :is(button, .button-link) {
+  flex: none;
+  margin-block: -4px;
+  margin-right: -4px;
+}
+.notice.warn {
+  background: var(--warn-soft);
+}
+.notice.warn > svg {
+  color: var(--warn);
+}
+.notice.success {
+  background: var(--success-soft);
+}
+.notice.success > svg {
+  color: var(--success);
+}
+.notice.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.notice.danger > svg {
+  color: var(--danger);
+}
+/* An alert without its own class still reads as an error. */
+:where([role="alert"]) {
+  padding-left: 12px;
+  border-left: 2px solid var(--danger);
+  color: var(--text);
+}
+:where(.notice, .form-error, .oe-toast)[role="alert"] {
+  border-left: 0;
+}
+
+/* ───────────────────────── Badges ───────────────────────── */
+
+/* A short state word such as Firing, Enabled or Failed. Tone carries the meaning. */
+.badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  /* A tint, not a surface colour, so it still shows on a hovered or selected row. */
+  background: color-mix(in srgb, var(--muted) 10%, transparent);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.badge svg {
+  width: 12px;
+  height: 12px;
+}
+.badge.success {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.badge.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.badge.accent {
+  background: var(--selected);
+  color: var(--accent);
+}
+/* The nine label colours; three are mixed from their neighbours. */
+.label-gray { --label: var(--hue-gray); }
+.label-red { --label: var(--hue-red); }
+.label-orange { --label: color-mix(in srgb, var(--hue-amber), var(--hue-red)); }
+.label-yellow { --label: var(--hue-amber); }
+.label-green { --label: var(--hue-green); }
+.label-teal { --label: color-mix(in srgb, var(--hue-green), var(--hue-blue)); }
+.label-blue { --label: var(--hue-blue); }
+.label-purple { --label: var(--hue-purple); }
+.label-pink { --label: color-mix(in srgb, var(--hue-red), var(--hue-purple)); }
+
+/* ───────────────────────── Stat tiles ───────────────────────── */
+
+/* A row of figures: label, value, one line of context. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+}
+:is(a, button).stat-tile {
+  align-items: stretch;
+  justify-content: flex-start;
+  font-weight: 400;
+  transition:
+    background-color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease);
+}
+:is(a, button).stat-tile:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+.stat-label {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stat-value {
+  margin-top: 4px;
+  font-size: var(--text-xl);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 28px;
+}
+.stat-detail {
+  color: var(--faint);
+  font-size: var(--text-sm);
+  line-height: 16px;
+}
+
+/* ───────────────────── Lists and tables ───────────────────── */
+
+/*
+ * A plain table as a dense list: sticky header, one-line rows that truncate.
+ * As a direct child of `.view-body` (or its `.table-scroll`) it is full-bleed
+ * and keeps the gutter on its first and last cells.
+ */
+.table-scroll {
+  position: relative;
+  overflow-x: auto;
+}
+.list-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.list-table :is(th, td) {
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.list-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 32px;
+  background: var(--bg);
+}
+.list-table td {
+  max-width: 360px;
+  height: var(--row-h);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.list-table td.muted,
+.list-table td time {
+  color: var(--muted);
+}
+.list-table tbody tr[aria-selected="true"] td,
+.list-table tbody tr.selected td {
+  background: var(--selected);
+}
+/* The accent badge is filled with the same colour, so on a selected row it takes the page's. */
+.list-table tbody tr:is(.selected, [aria-selected="true"]) .badge.accent {
+  background: var(--bg);
+}
+.list-table :is(th, td).select-col {
+  width: 36px;
+  padding-right: 0;
+  text-overflow: clip;
+}
+.list-table :is(th, td).actions-col {
+  width: 1%;
+  text-align: right;
+  text-overflow: clip;
+}
+/*
+ * Columns a narrow list can do without. They follow the width of the list,
+ * not the window, because the sidebar opens and closes: `col-optional` leaves
+ * below 860px and `col-secondary` below 560px. The first column, the
+ * record's name, always stays.
+ */
+:is(.view-body, .workspace-home):has(:is(th, td):is(.col-optional, .col-secondary)) {
+  container-type: inline-size;
+}
+@container (max-width: 860px) {
+  :is(th, td).col-optional {
+    display: none;
+  }
+  /* When the columns after it leave, the last cell in view takes the last cell's edge. */
+  :is(.view-body > .list-table, .view-body > .table-scroll > .list-table)
+    :is(th, td):not(.col-optional):not(:has(~ :is(th, td):not(.col-optional))) {
+    padding-right: var(--gutter);
+  }
+  :is(.view-body.reading, .workspace-home) .list-table
+    :is(th, td):not(.col-optional):not(:has(~ :is(th, td):not(.col-optional))) {
+    padding-right: 0;
+  }
+}
+@container (max-width: 560px) {
+  :is(th, td).col-secondary {
+    display: none;
+  }
+  :is(.view-body > .list-table, .view-body > .table-scroll > .list-table)
+    :is(th, td):not(.col-optional, .col-secondary):not(
+      :has(~ :is(th, td):not(.col-optional, .col-secondary))
+    ) {
+    padding-right: var(--gutter);
+  }
+  :is(.view-body.reading, .workspace-home) .list-table
+    :is(th, td):not(.col-optional, .col-secondary):not(
+      :has(~ :is(th, td):not(.col-optional, .col-secondary))
+    ) {
+    padding-right: 0;
+  }
+}
+.view-body > .list-table :is(th, td):first-child,
+.view-body > .table-scroll > .list-table :is(th, td):first-child {
+  padding-left: var(--gutter);
+}
+.view-body > .list-table :is(th, td):last-child,
+.view-body > .table-scroll > .list-table :is(th, td):last-child {
+  padding-right: var(--gutter);
+}
+.view-body > .table-scroll {
+  overflow: visible;
+}
+/* An empty list shows its empty state alone, without orphaned column headers. */
+.table-scroll:has(tbody:empty):has(+ .empty-state),
+.list-table:has(tbody:empty):has(+ .empty-state) {
+  display: none;
+}
+
+/*
+ * A row with a record link opens that record from anywhere on the row. The
+ * link is a real button, so the row stays keyboard and screen-reader friendly;
+ * other controls in the row stay their own targets.
+ */
+.record-link {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text);
+  font-weight: 500;
+  text-align: left;
+}
+.record-link:hover {
+  background: none;
+}
+.record-link > :is(strong, span):first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.record-link strong {
+  display: block;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.record-link small {
+  display: block;
+  margin-top: 2px;
+  font-weight: 400;
+}
+tbody tr:has(> td .record-link) {
+  position: relative;
+  cursor: pointer;
+}
+tbody tr > td .record-link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+tbody tr:has(> td .record-link) :is(input, select, label, a:not(.record-link), button:not(.record-link)) {
+  position: relative;
+  z-index: 1;
+}
+/*
+ * The cell that holds a row's checkbox is not part of the row's link: a tap
+ * beside the box must not open the record. A `label` around the box makes the
+ * whole cell select the row.
+ */
+tbody tr:has(> td .record-link) > td:is(.select-col, .oe-table-select-col) {
+  position: relative;
+  z-index: 1;
+}
+td.select-col > label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  /* The row's height, less its rule. */
+  height: calc(var(--row-h) - 1px);
+  margin: 0;
+  cursor: pointer;
+}
+/* Only the first record link in a row stretches; later links stay their own targets. */
+tbody tr > td:has(.record-link) ~ td .record-link {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.record-link) ~ td .record-link::after {
+  content: none;
+}
+/* The bar that appears while rows are selected for a bulk change. */
+.work-queue-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  font-size: var(--text-sm);
+}
+.work-queue-selection > span {
+  color: var(--muted);
+}
+.view-toolbar + .work-queue-selection,
+.module-page > .work-queue-selection {
+  flex: none;
+  padding-inline: var(--gutter);
+  border-bottom: 1px solid var(--border);
+  background: var(--selected);
+}
+
+/* ───────────────────── Record forms and details ───────────────────── */
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+dialog.record-dialog:not(.workspace-dialog) {
+  max-height: 90dvh;
+  overflow: auto;
+}
+dialog label:not(:where(.search)),
+.record-edit-form label:not(:where(.search)),
+.record-fields label:not(:where(.search)) {
+  display: flex;
+  flex-direction: column;
+}
+dialog :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], .search > *), textarea),
+.record-edit-form :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea) {
+  width: 100%;
+}
+dialog textarea {
+  min-height: 72px;
+}
+.record-edit-form textarea {
+  min-height: 108px;
+}
+/* A group of fields inside the form. The form's grid gap spaces it from its neighbours. */
+.record-edit-form fieldset fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.record-edit-form fieldset fieldset legend {
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+/* Read-only facts about a record: a definition list with the label on the left. */
+.record-properties {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 0;
+  font-size: var(--text-base);
+}
+.record-properties dt {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+}
+.record-properties dd {
+  min-width: 0;
+  margin: 0;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.text-link,
+.empty-state a:not(.button-link),
+.empty-message a {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.text-link:hover,
+.empty-state a:not(.button-link):hover,
+.empty-message a:hover {
+  color: var(--accent-hover);
+}
+
+@media (max-width: 700px) {
+  .view-body.reading {
+    padding: 16px var(--gutter) 48px;
+  }
+  .module-section-heading {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .table-footer {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .record-field-pair {
+    grid-template-columns: 1fr;
+  }
+  /* Two tiles to a row down to a 360px screen. */
+  .stat-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
+  }
+  /* A short title keeps its action beside it: the header wraps only when the two do not fit. */
+  .view-header-title {
+    flex-basis: auto;
+  }
+  /*
+   * Smaller text makes phone browsers zoom into a focused field. This comes
+   * last so it holds over the field sizes set above. A quiet select is a
+   * chip in a row of chips and keeps the row's size.
+   */
+  :root
+    :is(
+      input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]),
+      select:not(.quiet),
+      textarea
+    ) {
+    font-size: var(--text-lg);
+  }
+}
+/* Keyboard shortcuts are no use without a keyboard: a hint about them leaves on touch screens and phones. */
+@media (hover: none), (max-width: 700px) {
+  .keys-hint {
+    display: none;
+  }
 }

@@ -1,10 +1,19 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { z } from "zod";
-import { ArrowLeft } from "@phosphor-icons/react/ArrowLeft";
-import type {
-  ActionClient,
-  RecordDraftGuard,
-  RecordNavigation,
+import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
+import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type RecordDraftGuard,
+  type RecordNavigation,
 } from "@owneverything/core/web";
 import {
   TicketMergeResult,
@@ -12,13 +21,12 @@ import {
   TicketRecord,
   TicketRelations,
 } from "@owneverything/contracts";
+import { Avatar } from "@owneverything/ui";
 import {
   type Ticket,
   type Note,
   type Options,
   priorities,
-  errorText,
-  stamp,
   retryKey,
 } from "./web-data.ts";
 import { LinkFields } from "./link-fields.tsx";
@@ -29,9 +37,10 @@ import {
   workflowFor,
   type Desk,
 } from "./desk-model.ts";
-import { duration, useNow } from "./desk-web.tsx";
+import { duration, StatusLabel, useNow } from "./desk-web.tsx";
 import { MergeDialog, TicketPicker } from "./merge-dialog.tsx";
 import { CannedReplyPicker, missingText } from "./canned-replies-web.tsx";
+import { LinkedTasks } from "./linked-tasks.tsx";
 
 export function TicketDetail({
   ticket,
@@ -40,9 +49,10 @@ export function TicketDetail({
   desk,
   canWrite,
   onSaved,
-  onBack,
+  onReload,
   draft,
   records,
+  full,
 }: {
   ticket: Ticket;
   actions: ActionClient | undefined;
@@ -50,9 +60,11 @@ export function TicketDetail({
   desk: Desk;
   canWrite: boolean;
   onSaved: (t: Ticket) => void;
-  onBack: () => void;
+  onReload: () => void;
   draft?: RecordDraftGuard | undefined;
-  records?: RecordNavigation | undefined;
+  records: RecordNavigation;
+  /** On the ticket's own page, where its subject is the page title. */
+  full: boolean;
 }) {
   const [company, setCompany] = useState(ticket.companyId ?? "");
   const [project, setProject] = useState(ticket.projectId ?? "");
@@ -60,6 +72,14 @@ export function TicketDetail({
   const [status, setStatus] = useState(ticket.status);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [saved, setSaved] = useState(false);
+  // A save replaces the form, so focus returns to the button that was pressed.
+  const save = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (saved) save.current?.focus();
+  }, [saved]);
+  const [noteError, setNoteError] = useState("");
   const [notes, setNotes] = useState<Note[]>([]);
   const [notesLoading, setNotesLoading] = useState(Boolean(actions));
   const [notesRevision, setNotesRevision] = useState(0);
@@ -140,7 +160,8 @@ export function TicketDetail({
       projectId: project || null,
     };
     setSaving(true);
-    setError("");
+    setSaveError("");
+    setSaved(false);
     try {
       onSaved(
         TicketRecord.parse(
@@ -152,8 +173,9 @@ export function TicketDetail({
         ),
       );
       setDirty(false);
+      setSaved(true);
     } catch (e) {
-      setError(errorText(e));
+      setSaveError(errorText(e));
     } finally {
       setSaving(false);
     }
@@ -163,7 +185,7 @@ export function TicketDetail({
     if (!actions || !canWrite) return;
     const input = { ticketId: ticket.id, body };
     setNoting(true);
-    setError("");
+    setNoteError("");
     try {
       const note = TicketNote.parse(
         await actions.execute(
@@ -177,24 +199,49 @@ export function TicketDetail({
       setHint("");
       notePending.current = null;
     } catch (e) {
-      setError(errorText(e));
+      setNoteError(errorText(e));
     } finally {
       setNoting(false);
     }
   }
   const disabled = !canWrite || saving || noting;
+  const linkedProject = options.projects.find((entry) => entry.id === project);
+  // The panel already has a title above the subject; the page does not.
+  const [Title, Heading] = full
+    ? (["h1", "h2"] as const)
+    : (["h3", "h4"] as const);
   return (
-    <article className="support-detail" aria-label="Ticket details">
-      <div className="support-detail-top">
-        <button className="support-back" onClick={onBack}>
-          <ArrowLeft size={14} /> Inbox
-        </button>
-        <span>Opened {stamp(ticket.createdAt)}</span>
-        <span className="support-ticket-id">#{ticket.id.slice(0, 8)}</span>
+    <article
+      className={`support-detail${full ? "" : " support-in-panel"}`}
+      aria-label="Ticket details"
+    >
+      <Title>{ticket.subject}</Title>
+      <div className="support-detail-meta">
+        <p className="record-caption">
+          <span className="task-identifier">#{ticket.id.slice(0, 8)}</span> ·
+          Opened{" "}
+          <time dateTime={ticket.createdAt}>
+            {formatDateTime(ticket.createdAt)}
+          </time>{" "}
+          · Updated{" "}
+          <time dateTime={ticket.updatedAt}>
+            {formatDateTime(ticket.updatedAt)}
+          </time>
+          {canWrite ? "" : " · Read-only"}
+        </p>
+        {!canWrite && (
+          <button
+            className="icon-button"
+            aria-label="Reload ticket"
+            title="Reload ticket"
+            onClick={onReload}
+          >
+            <ArrowsClockwise size={16} aria-hidden="true" />
+          </button>
+        )}
       </div>
-      <h2>{ticket.subject}</h2>
       {error && (
-        <p role="alert" className="action-error">
+        <p role="alert" className="notice danger">
           {error}
         </p>
       )}
@@ -212,11 +259,14 @@ export function TicketDetail({
       )}
       <form
         key={ticket.version}
-        className="support-edit"
-        onChange={() => setDirty(true)}
+        className={`support-edit${canWrite ? "" : " support-read-only"}`}
+        onChange={() => {
+          setDirty(true);
+          setSaved(false);
+        }}
         onSubmit={(e) => void submit(e)}
       >
-        <div className="support-properties">
+        <div className="property-list">
           <label>
             Status
             <select
@@ -294,43 +344,93 @@ export function TicketDetail({
             }}
             disabled={disabled}
           />
-        </div>
-        <label>
-          Subject
-          <input
-            aria-label="Subject"
-            name="subject"
-            required
-            maxLength={200}
-            defaultValue={ticket.subject}
-            disabled={disabled}
-          />
-        </label>
-        <label>
-          Description
-          <textarea
-            aria-label="Description"
-            name="description"
-            maxLength={10000}
-            defaultValue={ticket.description}
-            disabled={disabled}
-          />
-        </label>
-        <div className="support-save">
-          <span>Updated {stamp(ticket.updatedAt)}</span>
-          {canWrite && (
-            <button className="primary" disabled={disabled}>
-              {saving ? "Saving…" : "Save changes"}
-            </button>
+          {linkedProject && (
+            <div className="property-row">
+              <span aria-hidden="true" />
+              <button
+                type="button"
+                className="quiet support-open-project"
+                aria-label={`Open project: ${linkedProject.name}`}
+                onClick={() =>
+                  records.open({
+                    module: "projects",
+                    type: "project",
+                    id: linkedProject.id,
+                  })
+                }
+              >
+                <ArrowSquareOut size={14} aria-hidden="true" />
+                Open project
+              </button>
+            </div>
           )}
         </div>
+        <fieldset className="record-fields">
+          <label>
+            Subject
+            <input
+              aria-label="Subject"
+              name="subject"
+              required
+              maxLength={200}
+              defaultValue={ticket.subject}
+              disabled={disabled}
+            />
+          </label>
+          {canWrite ? (
+            <label>
+              Description
+              <textarea
+                aria-label="Description"
+                name="description"
+                rows={6}
+                maxLength={10000}
+                defaultValue={ticket.description}
+                disabled={disabled}
+              />
+            </label>
+          ) : (
+            ticket.description && (
+              <div>
+                <p className="record-caption">Description</p>
+                <p className="support-description">{ticket.description}</p>
+              </div>
+            )
+          )}
+        </fieldset>
+        {canWrite && (
+          <div className="dialog-actions">
+            <button
+              className="quiet"
+              type="button"
+              disabled={saving}
+              onClick={onReload}
+            >
+              Reload ticket
+            </button>
+            <button ref={save} className="primary" disabled={disabled}>
+              {saving ? "Saving…" : "Save ticket"}
+            </button>
+            {saved && (
+              <p className="notice success" role="status">
+                Ticket saved.
+              </p>
+            )}
+            {/* Beside the button that raised it, not at the top of the ticket. */}
+            {saveError && (
+              <p className="notice danger" role="alert">
+                {saveError}
+              </p>
+            )}
+          </div>
+        )}
       </form>
       <ServiceLevel
         ticket={ticket}
-        desk={desk}
         actions={actions}
         canWrite={canWrite && !dirty}
         onSaved={onSaved}
+        Heading={Heading}
       />
       {actions && (
         <Relations
@@ -340,6 +440,16 @@ export function TicketDetail({
           canWrite={canWrite}
           records={records}
           onMerge={() => setMerging(true)}
+          Heading={Heading}
+        />
+      )}
+      {actions && (
+        <LinkedTasks
+          ticket={ticket}
+          actions={actions}
+          options={options}
+          records={records}
+          Heading={Heading}
         />
       )}
       {merging && actions && (
@@ -355,75 +465,95 @@ export function TicketDetail({
           }}
         />
       )}
-      <section className="support-notes" aria-label="Internal notes">
-        <div className="section-heading">
-          <h3>Internal notes</h3>
-          <span>Only your workspace</span>
+      <section className="support-section" aria-label="Internal notes">
+        <div className="support-section-head">
+          <Heading>Internal notes</Heading>
         </div>
         {notesLoading ? (
-          <p>Loading notes…</p>
+          <p role="status" className="module-status">
+            Loading notes…
+          </p>
         ) : (
           !notes.length && (
-            <p className="support-note-hint">
-              Keep decisions and next steps close to the work.
+            <p className="module-empty">
+              {canWrite
+                ? "No notes yet. Keep decisions and next steps here."
+                : "No notes yet."}
             </p>
           )
         )}
-        {[...notes]
-          .sort(
-            (a, b) =>
-              a.createdAt.localeCompare(b.createdAt) ||
-              a.id.localeCompare(b.id),
-          )
-          .map((note) => (
-            <div className="support-note" key={note.id}>
-              <div className="support-note-meta">
-                <strong>
-                  {options.members.find((m) => m.id === note.author.id)?.name ??
-                    (note.author.kind === "user"
-                      ? "Former member"
-                      : "Automation")}
-                </strong>
-                <time>{stamp(note.createdAt)}</time>
-              </div>
-              <p>{note.body}</p>
-            </div>
-          ))}
+        {notes.length > 0 && (
+          <ol className="support-notes">
+            {[...notes]
+              .sort(
+                (a, b) =>
+                  a.createdAt.localeCompare(b.createdAt) ||
+                  a.id.localeCompare(b.id),
+              )
+              .map((note) => {
+                const author = options.members.find(
+                  (m) => m.id === note.author.id,
+                )?.name;
+                return (
+                  <li key={note.id}>
+                    <div className="support-note-meta">
+                      <strong>
+                        <Avatar name={author} size={18} />
+                        {author ??
+                          (note.author.kind === "user"
+                            ? "Former member"
+                            : "Automation")}
+                      </strong>
+                      <time dateTime={note.createdAt}>
+                        {formatDateTime(note.createdAt)}
+                      </time>
+                    </div>
+                    <p>{note.body}</p>
+                  </li>
+                );
+              })}
+          </ol>
+        )}
         {canWrite && (
           <form onSubmit={(e) => void addNote(e)}>
-            <label className="support-note-label">
-              Add internal note
-              <textarea
-                aria-label="Add internal note"
-                value={body}
-                onChange={(e) => setBody(e.target.value)}
-                required
-                maxLength={10000}
-                disabled={noting || saving}
-                placeholder="Leave a little context for the next person…"
-              />
-            </label>
-            {actions && (
-              <CannedReplyPicker
-                actions={actions}
-                ticketId={ticket.id}
-                disabled={noting || saving}
-                insertLabel="Insert into note"
-                onInsert={(text, missing) => {
-                  setBody((old) => (old ? `${old}\n\n${text}` : text));
-                  setHint(missingText(missing));
-                }}
-              />
-            )}
-            {hint && <p className="support-note-hint">{hint}</p>}
-            {actions?.permissions.includes("inbox:read") && (
-              <p className="support-note-hint">
-                To draft an email, open the linked Inbox conversation; canned
-                replies can be saved there as a reply draft for review.
+            <fieldset className="record-fields">
+              <label>
+                Add internal note
+                <textarea
+                  aria-label="Add internal note"
+                  value={body}
+                  onChange={(e) => setBody(e.target.value)}
+                  required
+                  rows={4}
+                  maxLength={10000}
+                  disabled={noting || saving}
+                  placeholder="Context for the next person"
+                />
+              </label>
+              {actions && (
+                <CannedReplyPicker
+                  actions={actions}
+                  ticketId={ticket.id}
+                  disabled={noting || saving}
+                  insertLabel="Insert into note"
+                  onInsert={(text, missing) => {
+                    setBody((old) => (old ? `${old}\n\n${text}` : text));
+                    setHint(missingText(missing));
+                  }}
+                />
+              )}
+              {hint && <p className="record-caption">{hint}</p>}
+            </fieldset>
+            {/* Beside the button that raised it, not at the top of the panel. */}
+            {noteError && (
+              <p role="alert" className="notice danger">
+                {noteError}
               </p>
             )}
-            <div className="support-note-actions">
-              <span>Internal only · nothing is sent to the customer</span>
+            <div className="support-form-actions">
+              <span className="record-caption">
+                Internal only. Nothing is sent to the customer.
+              </span>
               <button
                 disabled={noting || saving || notesLoading || !body.trim()}
               >
@@ -439,16 +569,16 @@ export function TicketDetail({
 
 function ServiceLevel({
   ticket,
-  desk,
   actions,
   canWrite,
   onSaved,
+  Heading,
 }: {
   ticket: Ticket;
-  desk: Desk;
   actions: ActionClient | undefined;
   canWrite: boolean;
   onSaved(ticket: Ticket): void;
+  Heading: "h2" | "h4";
 }) {
   const now = useNow();
   const [busy, setBusy] = useState(false);
@@ -478,73 +608,96 @@ function ServiceLevel({
   }
   const stopped =
     ticket.statusCategory === "resolved" || ticket.statusCategory === "closed";
+  const moment = (value: string) => (
+    <time dateTime={value}>{formatDateTime(value)}</time>
+  );
+  /** One target: a badge for its state, then the time that explains it. */
   function row(
     label: string,
+    done: string,
     due: string | null,
     met: string | null,
     breached: string | null,
   ) {
-    let state: string;
-    let tone = "on_track";
+    let badge: { text: string; tone: string } | undefined;
+    let detail: ReactNode;
     if (!due) {
-      state = "No target";
-      tone = "none";
+      detail = "No target";
     } else if (met) {
-      state = `Met ${stamp(met)}`;
-      tone = breached ? "missed" : "met";
-      if (breached) state += " · after breach";
+      badge = breached
+        ? { text: "Missed", tone: " danger" }
+        : { text: "Met", tone: "" };
+      detail = (
+        <>
+          {done} {moment(met)}
+          {breached ? ", after it was due" : ""}
+        </>
+      );
     } else if (breached || new Date(due) <= now) {
-      state = `Breached · due ${stamp(due)}`;
-      tone = "breached";
+      badge = { text: "Breached", tone: " danger" };
+      detail = <>Due {moment(due)}</>;
     } else if (sla.pausedAt) {
-      state = `Paused since ${stamp(sla.pausedAt)}`;
-      tone = "paused";
+      badge = { text: "Paused", tone: "" };
+      detail = <>Since {moment(sla.pausedAt)}</>;
     } else if (stopped) {
-      state = "Stopped while resolved";
-      tone = "none";
+      detail = `Stopped while ${categoryLabels[ticket.statusCategory].toLowerCase()}`;
     } else {
       const left = new Date(due).getTime() - now.getTime();
-      state = `Due in ${duration(left)} · ${stamp(due)}`;
-      tone = left <= 3_600_000 ? "due_soon" : "on_track";
+      badge = {
+        text: `Due in ${duration(left)}`,
+        tone: left <= 3_600_000 ? " warn" : "",
+      };
+      detail = moment(due);
     }
     return (
-      <div className="support-sla-row">
+      <>
         <dt>{label}</dt>
-        <dd>
-          <span className={`support-sla ${tone}`}>{state}</span>
+        <dd className="support-sla-state">
+          {badge && (
+            <span className={`badge support-sla${badge.tone}`}>
+              {badge.text}
+            </span>
+          )}
+          <span>{detail}</span>
         </dd>
-      </div>
+      </>
     );
   }
   return (
-    <section className="support-service" aria-label="Service level">
-      <div className="section-heading">
-        <h3>Service level</h3>
-        <span>{categoryLabels[ticket.statusCategory]}</span>
+    <section className="support-section" aria-label="Service level">
+      <div className="support-section-head">
+        <Heading>Service level</Heading>
+        <span className="badge">{categoryLabels[ticket.statusCategory]}</span>
       </div>
       {!sla.policy ? (
-        <p className="support-note-hint">
+        <p className="record-caption">
           No SLA policy applies to this queue and priority.
         </p>
       ) : (
         <>
-          <dl className="support-sla-list">
+          <dl className="record-properties">
             {row(
               "First response",
+              "Responded",
               sla.firstResponseDueAt,
               sla.firstRespondedAt,
               sla.firstResponseBreachedAt,
             )}
             {row(
               "Resolution",
+              "Resolved",
               sla.resolutionDueAt,
               stopped ? sla.resolvedAt : null,
               sla.resolutionBreachedAt,
             )}
           </dl>
-          <p className="support-sla-basis">
-            Business hours: {calendarSummary(sla.policy.calendar)} · no
-            holidays. Pending time{sla.pausedMinutes ? ` (${sla.pausedMinutes} business min so far)` : ""} extends due times.
+          <p className="record-caption">
+            Business hours: {calendarSummary(sla.policy.calendar)}, no
+            holidays. Pending time
+            {sla.pausedMinutes
+              ? ` (${sla.pausedMinutes} business min so far)`
+              : ""}{" "}
+            extends due times.
           </p>
         </>
       )}
@@ -558,13 +711,17 @@ function ServiceLevel({
           <button disabled={busy} onClick={() => void record("customer")}>
             Record customer reply
           </button>
-          <small>
+          <p className="record-caption">
             Records a reply sent or received elsewhere, such as in Inbox.
             Nothing is sent.
-          </small>
+          </p>
         </div>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
     </section>
   );
 }
@@ -579,7 +736,7 @@ function MergedBanner({
   ticket: Ticket;
   actions: ActionClient | undefined;
   canWrite: boolean;
-  records?: RecordNavigation | undefined;
+  records: RecordNavigation;
   onSaved(ticket: Ticket): void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -607,13 +764,14 @@ function MergedBanner({
     }
   }
   return (
-    <div className="support-merged-banner" role="note">
-      <span>
-        Merged into ticket #{ticket.mergedIntoId!.slice(0, 8)}. Its status stays
-        closed until it is unmerged.
-      </span>
-      {records && (
+    <>
+      <div className="notice" role="note">
+        <span>
+          Merged into ticket #{ticket.mergedIntoId!.slice(0, 8)}. Its status
+          stays closed until it is unmerged.
+        </span>
         <button
+          className="quiet"
           onClick={() =>
             records.open({
               module: "support",
@@ -624,14 +782,22 @@ function MergedBanner({
         >
           Open kept ticket
         </button>
+        {canWrite && actions && (
+          <button
+            className="quiet"
+            disabled={busy}
+            onClick={() => void unmerge()}
+          >
+            {busy ? "Unmerging…" : "Unmerge"}
+          </button>
+        )}
+      </div>
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
       )}
-      {canWrite && actions && (
-        <button disabled={busy} onClick={() => void unmerge()}>
-          {busy ? "Unmerging…" : "Unmerge"}
-        </button>
-      )}
-      {error && <span role="alert">{error}</span>}
-    </div>
+    </>
   );
 }
 
@@ -642,13 +808,15 @@ function Relations({
   canWrite,
   records,
   onMerge,
+  Heading,
 }: {
   ticket: Ticket;
   actions: ActionClient;
   desk: Desk;
   canWrite: boolean;
-  records?: RecordNavigation | undefined;
+  records: RecordNavigation;
   onMerge(): void;
+  Heading: "h2" | "h4";
 }) {
   const [data, setData] = useState<z.infer<typeof TicketRelations> | null>(
     null,
@@ -690,38 +858,62 @@ function Relations({
       setBusy(false);
     }
   }
-  const open = (id: string) =>
-    records?.open({ module: "support", type: "ticket", id });
-  const item = (entry: { id: string; subject: string; queue: string; status: string }) => (
-    <span className="support-relation-label">
-      {records ? (
-        <button className="record-link" onClick={() => open(entry.id)}>
-          {entry.subject}
+  const item = (
+    entry: z.infer<typeof TicketRelations>["related"][number],
+    unlink: boolean,
+  ) => (
+    <li key={entry.id}>
+      <button
+        className="record-related-link"
+        onClick={() =>
+          records.open({ module: "support", type: "ticket", id: entry.id })
+        }
+      >
+        <span>{entry.subject}</span>
+        <small>
+          <StatusLabel
+            category={entry.statusCategory}
+            name={statusName(desk, entry.queue, entry.status)}
+          />
+          <span className="task-identifier">#{entry.id.slice(0, 8)}</span>
+        </small>
+      </button>
+      {unlink && (
+        <button
+          className="quiet"
+          disabled={busy}
+          aria-label={`Unlink ${entry.subject}`}
+          onClick={() => void change("support.ticket.unrelate", entry.id)}
+        >
+          Unlink
         </button>
-      ) : (
-        <strong>{entry.subject}</strong>
       )}
-      <small>
-        #{entry.id.slice(0, 8)} · {statusName(desk, entry.queue, entry.status)}
-      </small>
-    </span>
+    </li>
   );
   return (
-    <section className="support-relations" aria-label="Related tickets">
-      <div className="section-heading">
-        <h3>Related tickets</h3>
+    <section className="task-relations" aria-label="Related tickets">
+      <div className="support-section-head">
+        <Heading>Related tickets</Heading>
         {canWrite && !ticket.mergedIntoId && (
-          <span className="support-relation-actions">
-            <button disabled={busy} onClick={() => setAdding((v) => !v)}>
-              {adding ? "Cancel" : "Link related ticket"}
+          <div className="toolbar-actions">
+            <button
+              className="quiet"
+              disabled={busy}
+              onClick={() => setAdding((v) => !v)}
+            >
+              {adding ? "Cancel" : "Link ticket"}
             </button>
-            <button disabled={busy} onClick={onMerge}>
-              Merge into another ticket…
+            <button className="quiet" disabled={busy} onClick={onMerge}>
+              Merge…
             </button>
-          </span>
+          </div>
         )}
       </div>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
       {adding && (
         <TicketPicker
           actions={actions}
@@ -733,35 +925,16 @@ function Relations({
         />
       )}
       {data && !data.related.length && !data.merged.length && !adding && (
-        <p className="support-note-hint">No related or merged tickets.</p>
+        <p className="module-empty">No related or merged tickets.</p>
+      )}
+      {data && data.related.length > 0 && (
+        <ul>{data.related.map((entry) => item(entry, canWrite))}</ul>
       )}
       {data && data.merged.length > 0 && (
         <>
-          <h4>Merged into this ticket</h4>
-          <ul className="support-relation-list">
-            {data.merged.map((entry) => (
-              <li key={entry.id}>{item(entry)}</li>
-            ))}
-          </ul>
+          <p className="record-caption">Merged into this ticket</p>
+          <ul>{data.merged.map((entry) => item(entry, false))}</ul>
         </>
-      )}
-      {data && data.related.length > 0 && (
-        <ul className="support-relation-list">
-          {data.related.map((entry) => (
-            <li key={entry.id}>
-              {item(entry)}
-              {canWrite && (
-                <button
-                  disabled={busy}
-                  aria-label={`Unlink ${entry.subject}`}
-                  onClick={() => void change("support.ticket.unrelate", entry.id)}
-                >
-                  Unlink
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
       )}
     </section>
   );

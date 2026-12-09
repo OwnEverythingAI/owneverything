@@ -55,12 +55,20 @@ a linked record sees that a link exists, not its title.
 
 ## Views and keyboard
 
-The Calendar page has Month, Week and Agenda (next 30 days) views, calendar
-filters and **Calendar settings**. Keyboard shortcuts work outside text fields
-and panels: `t` today, `n` next, `p` previous, `m` month, `w` week, `a` agenda.
+Calendar opens on **Events**, which has Month, Week and Agenda (30 days from
+the chosen day) layouts. In Month, a day shows the events that fit and a
+**+N more** link to the agenda from that day; a day number opens its week. The
+sidebar lists the calendars you can read, each with a checkbox that shows or
+hides it. In **Settings** the same list chooses the calendar to set up: its
+name and color, export, subscription link and sharing. Dates and times read
+the same in every browser language (`Mar 8`, `1:00 PM`), in your own time
+zone. Keyboard shortcuts work outside text fields and panels: `t` today, `n`
+next, `p` previous, `m` month, `w` week, `a` agenda.
 Events open in the shared record panel, which has attendance controls, edit,
 occurrence cancellation and delete. Dragging events is not supported; use
-**Edit event**.
+**Edit event**. In the event form, **Members attending** is a searchable list
+of workspace members, and contacts and linked records are found by typing
+part of a name.
 
 Home gains a **Calendar** view with today's events and the next
 seven days. There are no notifications outside the browser.
@@ -84,7 +92,7 @@ goes through the event's normal access check.
 
 ## Export and subscription links
 
-**Calendar settings → Export → Download .ics** returns a snapshot of one
+**Settings → Export → Download .ics** returns a snapshot of one
 calendar from 60 days ago to a year ahead, with recurring events expanded (at
 most 2,000 occurrences or 2 MiB).
 

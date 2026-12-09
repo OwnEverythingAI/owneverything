@@ -88,7 +88,8 @@ test("queue dashboard counts SLA states, lists show due and breached tickets, an
     await expect(rows.filter({ hasText: `${id} fresh` })).toContainText(
       "Due in",
     );
-    await page.locator(".support-list-caption").click();
+    // Leave the search field so the shortcut reaches the list.
+    await page.getByRole("heading", { name: "All tickets", exact: true }).click();
     await page.keyboard.press("?");
     const help = page.getByRole("dialog", { name: "Keyboard shortcuts" });
     await expect(help).toBeVisible();
@@ -97,7 +98,7 @@ test("queue dashboard counts SLA states, lists show due and breached tickets, an
 
     await page
       .getByRole("navigation", { name: "Support views" })
-      .getByRole("button", { name: "Queues", exact: true })
+      .getByRole("button", { name: "Queue overview", exact: true })
       .click();
     const card = page.getByRole("listitem", { name: `Queue ${queue}` });
     await expect(card).toContainText("3 tickets");
@@ -112,6 +113,10 @@ test("queue dashboard counts SLA states, lists show due and breached tickets, an
     await expect(page.getByLabel("SLA state", { exact: true })).toHaveValue(
       "breached",
     );
+    // The count that was pressed is gone, so the list's title has focus.
+    await expect(
+      page.getByRole("heading", { name: "All tickets", exact: true }),
+    ).toBeFocused();
     await expect(rows).toHaveCount(1);
     await expect(rows.first()).toContainText(`${id} late`);
     await page.screenshot({
@@ -119,7 +124,7 @@ test("queue dashboard counts SLA states, lists show due and breached tickets, an
     });
 
     await page
-      .getByRole("button", { name: "Clear ticket filters", exact: true })
+      .getByRole("button", { name: "Clear filters", exact: true })
       .click();
     await page.getByLabel("Search tickets", { exact: true }).fill(id);
     await expect(rows).toHaveCount(3);
@@ -128,14 +133,14 @@ test("queue dashboard counts SLA states, lists show due and breached tickets, an
       .locator(".support-ticket-row")
       .click();
     const panel = page.getByRole("dialog", {
-      name: "Ticket details",
+      name: "Ticket",
       exact: true,
     });
     await expect(panel.getByLabel("Service level")).toContainText(
       "Business hours",
     );
     await panel
-      .getByRole("button", { name: "Merge into another ticket…", exact: true })
+      .getByRole("button", { name: "Merge…", exact: true })
       .click();
     const merge = page.getByRole("dialog", { name: /Merge “/ });
     await merge.getByLabel("Find the ticket to keep").fill(`${id} keeper`);

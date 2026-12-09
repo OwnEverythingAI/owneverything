@@ -1,25 +1,29 @@
 import { useEffect, useState } from "react";
+import { UserMinus } from "@phosphor-icons/react/UserMinus";
 import { z } from "zod";
 import { MessagingMember } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { Picker, useDismissDetails } from "./controls.tsx";
 import {
-  directory,
   errorText,
-  type Conversation,
-  type Person,
-} from "./web-shared.ts";
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { Avatar, Combobox } from "@owneverything/ui";
+import { Dialog } from "./controls.tsx";
+import { directory, type Conversation, type Person } from "./web-shared.ts";
 export function ChannelSettings({
   actions,
   channel,
   changed,
+  close,
+  Panel,
 }: {
   actions: ActionClient;
   channel: Conversation;
   changed: () => void;
+  close: () => void;
+  Panel?: ModulePageProps["Dialog"];
 }) {
-  const details = useDismissDetails();
-  const [selected, setSelected] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
   const [people, setPeople] = useState<Person[]>([]),
     [members, setMembers] = useState<Person[]>([]),
     [busy, setBusy] = useState(false),
@@ -61,7 +65,7 @@ export function ChannelSettings({
         },
         crypto.randomUUID(),
       );
-      setSelected([]);
+      setSelected(null);
       changed();
     } catch (e) {
       setError(errorText(e));
@@ -71,44 +75,84 @@ export function ChannelSettings({
     }
   }
   return (
-    <details ref={details} name="conversation-tools" className="messaging-settings">
-      <summary>Manage private channel members</summary>
+    <Dialog
+      title="Manage private channel members"
+      busy={busy}
+      close={close}
+      {...(Panel ? { Panel } : {})}
+    >
       <p>
         Invited members can read the full history. Workspace viewers cannot
         post. The channel owner keeps access.
       </p>
-      {error && <p role="alert">{error}</p>}
-      <ul>
-        {members.map((m) => (
-          <li key={m.id}>
-            {m.name}
-            {m.id === channel.ownerId ? (
-              <small>Owner</small>
-            ) : (
-              <button className="danger" disabled={busy} onClick={() => void share(m.id, false)}>
-                Remove {m.name}
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      {members.length > 0 && (
+        <table className="list-table messaging-grants">
+          <thead>
+            <tr>
+              <th>Member</th>
+              <th className="actions-col">
+                <span className="sr-only">Access</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {members.map((m) => (
+              <tr key={m.id}>
+                <td>{m.name}</td>
+                <td className="actions-col">
+                  {m.id === channel.ownerId ? (
+                    <span className="badge">Owner</span>
+                  ) : (
+                    <button
+                      className="icon-button danger"
+                      aria-label={`Remove ${m.name}`}
+                      title={`Remove ${m.name}`}
+                      disabled={busy}
+                      onClick={() => void share(m.id, false)}
+                    >
+                      <UserMinus size={16} aria-hidden="true" />
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <form
+        className="messaging-inline-form"
         onSubmit={(e) => {
           e.preventDefault();
-          const id = selected[0];
-          if (id) void share(id, true);
+          if (selected) void share(selected, true);
         }}
       >
-        <Picker
-          label="Add member"
-          options={people.filter((p) => !members.some((m) => m.id === p.id))}
-          value={selected}
-          onChange={setSelected}
-          disabled={busy}
-          placeholder="Find a teammate"
-        />
-        <button disabled={busy || !selected.length}>Add to channel</button>
+        <fieldset className="record-fields">
+          <label>
+            Add member
+            <Combobox
+              ariaLabel="Add member"
+              placeholder="Find a teammate"
+              searchPlaceholder="Search teammates…"
+              options={people
+                .filter((p) => !members.some((m) => m.id === p.id))
+                .map((p) => ({
+                  value: p.id,
+                  label: p.name,
+                  icon: <Avatar name={p.name} size={18} />,
+                }))}
+              value={selected}
+              onChange={(id) => setSelected(typeof id === "string" ? id : null)}
+              disabled={busy}
+            />
+          </label>
+        </fieldset>
+        <button disabled={busy || !selected}>Add to channel</button>
       </form>
-    </details>
+    </Dialog>
   );
 }

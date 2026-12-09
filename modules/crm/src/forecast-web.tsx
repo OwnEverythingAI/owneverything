@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import type { z } from "zod";
 import { DealForecast } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
+import { errorText, type ActionClient } from "@owneverything/core/web";
 import { formatMinor } from "./money.ts";
-import { errorText } from "./web-data.ts";
 
 const thisMonth = () => {
   const now = new Date();
@@ -37,33 +36,50 @@ export function ForecastSummary({ actions, revision }: { actions: ActionClient; 
     };
   }, [actions, fromMonth, months, revision]);
   return (
-    <section className="crm-forecast" aria-labelledby="crm-forecast-title">
-      <div className="crm-forecast-head">
-        <h2 id="crm-forecast-title">Forecast</h2>
-        <label>
-          From
-          <input
-            type="month"
-            value={fromMonth}
-            onChange={(e) => e.target.value && setFromMonth(e.target.value)}
-          />
-        </label>
-        <label>
-          Months
-          <select value={months} onChange={(e) => setMonths(Number(e.target.value))}>
-            {[1, 3, 6, 12].map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-          </select>
-        </label>
+    <section className="view-body reading crm-forecast" aria-labelledby="crm-forecast-title">
+      <div className="module-section-heading">
+        <div>
+          <h2 id="crm-forecast-title">Weighted forecast</h2>
+          <p>
+            Open deals × the stage probability, or the deal's own probability when it has one. An
+            estimate, not a commitment. Currencies are never combined.
+          </p>
+        </div>
+        <div className="toolbar-actions">
+          <label className="crm-forecast-from">
+            <span>From</span>
+            <input
+              type="month"
+              value={fromMonth}
+              onChange={(e) => e.target.value && setFromMonth(e.target.value)}
+            />
+          </label>
+          <label className="select-prefixed">
+            <span>Months</span>
+            <select
+              className="quiet"
+              value={months}
+              onChange={(e) => setMonths(Number(e.target.value))}
+            >
+              {[1, 3, 6, 12].map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
       </div>
-      <p className="crm-estimate-note">
-        Configured estimate: open deals × the stage probability (or the deal's override).
-        It is not a prediction or a commitment, and currencies are never combined.
-      </p>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
+      {!data && !error && (
+        <p className="module-status" role="status">
+          Loading forecast…
+        </p>
+      )}
       {data && (
         <div className="crm-forecast-grid">
           <ForecastTable
@@ -88,13 +104,14 @@ function ForecastTable({
 }) {
   return (
     <div className="table-scroll">
-      <table>
+      <table className="list-table">
         <caption>{caption}</caption>
         <thead>
           <tr>
             <th>{caption === "By owner" ? "Owner" : "Period"}</th>
+            <th>Currency</th>
             <th className="numeric">Deals</th>
-            <th className="numeric">Value</th>
+            <th className="numeric crm-forecast-value">Value</th>
             <th className="numeric">Weighted</th>
           </tr>
         </thead>
@@ -102,16 +119,15 @@ function ForecastTable({
           {rows.map((row) => (
             <tr key={`${row.key}:${row.currency}`}>
               <td>{row.label}</td>
+              <td className="muted">{row.currency}</td>
               <td className="numeric">{row.count}</td>
-              <td className="numeric">{formatMinor(row.valueMinor, row.currency)}</td>
-              <td className="numeric">
-                <strong>{formatMinor(row.weightedMinor, row.currency)}</strong>
-              </td>
+              <td className="numeric crm-forecast-value">{formatMinor(row.valueMinor, row.currency)}</td>
+              <td className="numeric">{formatMinor(row.weightedMinor, row.currency)}</td>
             </tr>
           ))}
           {!rows.length && (
             <tr>
-              <td colSpan={4} className="record-caption">
+              <td colSpan={5} className="muted">
                 No open deals in this window.
               </td>
             </tr>

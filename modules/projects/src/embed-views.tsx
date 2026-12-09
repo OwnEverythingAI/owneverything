@@ -8,14 +8,18 @@ import {
   WorkflowStatusCategory,
   type TaskSearchRow,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type {
   WebEmbedPickerProps,
   WebEmbedRenderProps,
 } from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
+import { OverdueMark, PriorityIcon } from "./priority-icon.tsx";
 import { localDate } from "./use-task-query.ts";
 import {
   categoryNames,
   defaultWorkflow,
+  isClosed,
   priorityNames,
   useWorkflow,
 } from "./workflow-web.ts";
@@ -141,7 +145,7 @@ export function ProjectsIssuesEmbed({
       .catch((cause) => {
         if (!cancelled) {
           setError(
-            cause instanceof Error ? cause.message : "Unable to load issues.",
+            cause instanceof Error ? cause.message : "Unable to load tasks.",
           );
         }
       })
@@ -154,20 +158,32 @@ export function ProjectsIssuesEmbed({
   }, [actions, canRead, cfg, today, liveRevision, records?.revision]);
 
   if (!parsed.ok || !cfg) {
-    return <p role="alert">Invalid embed configuration.</p>;
+    return (
+      <p className="notice danger" role="alert">
+        This embed's settings are not valid. Configure it again.
+      </p>
+    );
   }
   if (!canRead) {
     return (
-      <p role="status">
-        You do not have permission to view Projects issues.
+      <p className="module-empty" role="status">
+        Your role does not include project access.
       </p>
     );
   }
   if (loading && rows.length === 0) {
-    return <p role="status">Loading issues…</p>;
+    return (
+      <p className="module-status" role="status">
+        Loading tasks…
+      </p>
+    );
   }
   if (error) {
-    return <p role="alert">{error}</p>;
+    return (
+      <p className="notice danger" role="alert">
+        {error}
+      </p>
+    );
   }
 
   const scopedProject = cfg.projectId
@@ -176,13 +192,22 @@ export function ProjectsIssuesEmbed({
 
   if (rows.length === 0) {
     return (
-      <div className="oe-embed-projects-empty">
-        <p role="status">
-          No matching issues{scopedProject ? ` in ${scopedProject.name}` : ""}.
-        </p>
-      </div>
+      <p className="module-empty" role="status">
+        No matching tasks{scopedProject ? ` in ${scopedProject.name}` : ""}.
+      </p>
     );
   }
+  const assignee = (row: Row) =>
+    row.assigneeId ? (row.assigneeName ?? "Assigned member") : null;
+  const due = (row: Row) =>
+    row.dueDate ? (
+      <span>
+        {row.dueDate < today && !isClosed(row.statusCategory) && (
+          <OverdueMark />
+        )}
+        <time dateTime={row.dueDate}>{formatDay(row.dueDate)}</time>
+      </span>
+    ) : null;
 
   const openTask = (id: string) => {
     records?.open({ module: "projects", type: "task", id });
@@ -206,7 +231,7 @@ export function ProjectsIssuesEmbed({
     return (
       <div
         className={`board oe-embed-projects-board${compact ? " is-compact" : ""}`}
-        aria-label="Embedded issues board"
+        aria-label="Embedded tasks board"
       >
         {columns.map((col) => (
           <section
@@ -224,23 +249,27 @@ export function ProjectsIssuesEmbed({
                 key={row.id}
                 type="button"
                 className="task-card issue-card"
+                title={`${row.identifier} · ${row.statusName} · ${priorityNames[row.priority]}`}
                 onClick={() => openTask(row.id)}
               >
                 <span className="issue-card-top">
                   <span className="task-identifier">{row.identifier}</span>
-                  <span className="oe-embed-priority">
-                    {priorityNames[row.priority]}
-                  </span>
+                  <PriorityIcon priority={row.priority} />
                 </span>
                 <strong>{row.title}</strong>
                 <span className="task-footer">
-                  <span>{row.projectName}</span>
-                  <span>{row.dueDate ?? "No due date"}</span>
+                  <span className="issue-due">
+                    {due(row) ?? "No due date"}
+                  </span>
+                  <span className="issue-card-assignee">
+                    {assignee(row) && <Avatar name={assignee(row)} size={18} />}
+                    <span>{assignee(row) ?? "Unassigned"}</span>
+                  </span>
                 </span>
               </button>
             ))}
             {col.items.length === 0 && (
-              <p className="empty-message">No issues</p>
+              <p className="empty-message">No tasks</p>
             )}
           </section>
         ))}
@@ -252,16 +281,18 @@ export function ProjectsIssuesEmbed({
     <div
       className={`oe-embed-projects-list${compact ? " is-compact" : ""}`}
       role="list"
-      aria-label="Embedded issues list"
+      aria-label="Embedded tasks list"
     >
       {rows.map((row) => (
         <button
           key={row.id}
           type="button"
           role="listitem"
-          className="issue-row oe-embed-issue-row"
+          className="oe-embed-issue-row"
+          title={`${row.statusName} · ${assignee(row) ?? "Unassigned"}`}
           onClick={() => openTask(row.id)}
         >
+          <PriorityIcon priority={row.priority} />
           <span
             className={`status-dot status-category-${row.statusCategory}`}
             aria-hidden="true"
@@ -269,8 +300,9 @@ export function ProjectsIssuesEmbed({
           <span className="task-identifier">{row.identifier}</span>
           <span className="issue-row-title">{row.title}</span>
           <span className="oe-embed-meta">
-            {row.statusName} · {priorityNames[row.priority]}
-            {!cfg.projectId ? ` · ${row.projectName}` : ""}
+            {!cfg.projectId && <span>{row.projectName}</span>}
+            {due(row)}
+            <Avatar name={assignee(row)} size={18} />
           </span>
         </button>
       ))}
@@ -327,7 +359,7 @@ export function ProjectsEmbedPicker({
     if (query.trim()) nextConfig["query"] = query.trim().slice(0, 100);
 
     const project = projects.find((p) => p.id === projectId);
-    const label = project ? `${project.name} issues` : "Projects issues";
+    const label = project ? `${project.name} tasks` : "Projects tasks";
     onConfirm(validateIssuesEmbedConfig(nextConfig), label);
   }
 
@@ -340,88 +372,98 @@ export function ProjectsEmbedPicker({
 
   return (
     <div className="oe-embed-picker-form">
-      <label>
-        Project
-        <select
-          aria-label="Project"
-          value={projectId}
-          onChange={(e) => setProjectId(e.target.value)}
-        >
-          <option value="">All projects</option>
-          {projects.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Status category
-        <select
-          aria-label="Status category"
-          value={statusCategory}
-          onChange={(e) => setStatusCategory(e.target.value)}
-        >
-          <option value="">All statuses</option>
-          {CATEGORY_ORDER.map((cat) => (
-            <option key={cat} value={cat}>
-              {categoryNames[cat]}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Priority
-        <select
-          aria-label="Priority"
-          value={priority}
-          onChange={(e) => setPriority(e.target.value)}
-        >
-          <option value="">All priorities</option>
-          {(["urgent", "high", "medium", "low", "none"] as const).map((p) => (
-            <option key={p} value={p}>
-              {priorityNames[p]}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Layout
-        <select
-          aria-label="Layout"
-          value={layout}
-          onChange={(e) =>
-            setLayout(e.target.value === "board" ? "board" : "list")
-          }
-        >
-          <option value="list">List</option>
-          <option value="board">Board</option>
-        </select>
-      </label>
-      <label>
-        Search filter
-        <input
-          type="text"
-          aria-label="Search query"
-          maxLength={100}
-          placeholder="Optional text filter…"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          onKeyDown={handleInputKeyDown}
-        />
-      </label>
-      <label>
-        Max items
-        <input
-          type="number"
-          aria-label="Max items"
-          min={1}
-          max={50}
-          value={limit}
-          onChange={(e) => setLimit(e.target.value)}
-          onKeyDown={handleInputKeyDown}
-        />
-      </label>
+      <fieldset className="record-fields">
+        <div className="record-field-pair">
+          <label>
+            Project
+            <select
+              aria-label="Project"
+              value={projectId}
+              onChange={(e) => setProjectId(e.target.value)}
+            >
+              <option value="">All projects</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Layout
+            <select
+              aria-label="Layout"
+              value={layout}
+              onChange={(e) =>
+                setLayout(e.target.value === "board" ? "board" : "list")
+              }
+            >
+              <option value="list">List</option>
+              <option value="board">Board</option>
+            </select>
+          </label>
+        </div>
+        <div className="record-field-pair">
+          <label>
+            Status category
+            <select
+              aria-label="Status category"
+              value={statusCategory}
+              onChange={(e) => setStatusCategory(e.target.value)}
+            >
+              <option value="">All statuses</option>
+              {CATEGORY_ORDER.map((cat) => (
+                <option key={cat} value={cat}>
+                  {categoryNames[cat]}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Priority
+            <select
+              aria-label="Priority"
+              value={priority}
+              onChange={(e) => setPriority(e.target.value)}
+            >
+              <option value="">All priorities</option>
+              {(["urgent", "high", "medium", "low", "none"] as const).map(
+                (p) => (
+                  <option key={p} value={p}>
+                    {priorityNames[p]}
+                  </option>
+                ),
+              )}
+            </select>
+          </label>
+        </div>
+        <div className="record-field-pair">
+          <label>
+            Search filter
+            <input
+              type="text"
+              aria-label="Search query"
+              maxLength={100}
+              placeholder="Optional text filter…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={handleInputKeyDown}
+            />
+          </label>
+          <label>
+            Max items
+            <input
+              type="number"
+              aria-label="Max items"
+              min={1}
+              max={50}
+              value={limit}
+              onChange={(e) => setLimit(e.target.value)}
+              onKeyDown={handleInputKeyDown}
+            />
+          </label>
+        </div>
+      </fieldset>
       <div className="dialog-actions">
         <button type="button" className="quiet" onClick={onCancel}>
           Cancel

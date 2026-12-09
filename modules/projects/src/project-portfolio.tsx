@@ -1,3 +1,4 @@
+import { ArrowRight } from "@phosphor-icons/react/ArrowRight";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { useEffect, useRef, useState } from "react";
 import type { z } from "zod";
@@ -5,24 +6,34 @@ import {
   ProjectPortfolioFilters,
   ProjectSearchResult,
   type ProjectSearchRow,
+  type WorkspaceMember,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
 import { OnboardingConfigurationEditor } from "./configuration-web.tsx";
+import { Progress } from "./issue-views.tsx";
 import { localDate } from "./use-task-query.ts";
+import { sentenceCase, stateBadge } from "./workflow-web.ts";
 
 type Filters = z.infer<typeof ProjectPortfolioFilters>;
 type Row = z.infer<typeof ProjectSearchRow>;
+const statuses = ["planned", "active", "completed", "archived"] as const;
 const errorText = (cause: unknown) =>
   cause instanceof Error ? cause.message : "Unable to load projects";
 export function ProjectPortfolio({
   actions,
   records,
+  Dialog,
+  members,
   filters,
   change,
   openProject,
 }: {
   actions: ActionClient;
   records: ModulePageProps["records"];
+  Dialog: ModulePageProps["Dialog"];
+  members: readonly z.infer<typeof WorkspaceMember>[];
   filters: Filters;
   change(filters: Filters): void;
   openProject(id: string): void;
@@ -108,203 +119,311 @@ export function ProjectPortfolio({
       if (current === epoch.current) setLoading(false);
     }
   }
-  if (!canRead) return <p>Your role does not include project access.</p>;
+  if (!canRead)
+    return (
+      <p className="module-empty">Your role does not include project access.</p>
+    );
+  const filtered = Boolean(
+    filters.query ||
+      filters.status ||
+      filters.ownership !== "any" ||
+      filters.overdueOnly ||
+      filters.companyId,
+  );
+  // A count means something once a load has answered.
+  const counted = rows.length > 0 || (!loading && !error);
   return (
     <section
       className="module-page project-portfolio"
       aria-labelledby="portfolio-title"
     >
-      <div className="page-heading">
-        <div className="title-line">
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="portfolio-title">Project portfolio</h1>
-          <span className="count">
-            {rows.length}
-            {cursor ? "+" : ""}
-          </span>
+          {counted && (
+            <span className="count">
+              {rows.length}
+              {cursor ? "+" : ""}
+            </span>
+          )}
         </div>
-        <button className="quiet" disabled={loading} onClick={() => setRefresh((n) => n + 1)}>
-          Refresh portfolio
-        </button>
-      </div>
-      <div className="portfolio-filters">
-        <input
-          aria-label="Search all projects"
-          placeholder="Search projects and customers…"
-          value={filters.query}
-          maxLength={200}
-          onChange={(event) =>
-            change({ ...filters, query: event.target.value })
-          }
-        />
-        <select
-          aria-label="Project status filter"
-          value={filters.status ?? ""}
-          onChange={(event) => {
-            const { status: _old, ...rest } = filters;
-            change(
-              ProjectPortfolioFilters.parse({
-                ...rest,
-                ...(event.target.value ? { status: event.target.value } : {}),
-              }),
-            );
-          }}
-        >
-          <option value="">All statuses</option>
-          {["planned", "active", "completed", "archived"].map((status) => (
-            <option key={status}>{status}</option>
-          ))}
-        </select>
-        <select
-          aria-label="Project owner filter"
-          value={filters.ownership}
-          onChange={(event) =>
-            change(
-              ProjectPortfolioFilters.parse({
-                ...filters,
-                ownership: event.target.value,
-              }),
-            )
-          }
-        >
-          <option value="any">All owners</option>
-          <option value="mine">Owned by me</option>
-          <option value="unassigned">Unassigned owner</option>
-        </select>
-        <label>
-          <input
-            type="checkbox"
-            checked={filters.overdueOnly}
-            onChange={(event) =>
-              change({ ...filters, overdueOnly: event.target.checked })
-            }
-          />
-          Has overdue work
-        </label>
-        {filters.companyId && (
+        <div className="toolbar-actions">
           <button
+            type="button"
+            className="quiet"
+            aria-label="Refresh portfolio"
+            aria-disabled={loading}
+            aria-busy={loading}
             onClick={() => {
-              const { companyId: _old, ...rest } = filters;
-              change(rest);
+              if (!loading) setRefresh((n) => n + 1);
             }}
           >
-            Clear company filter
+            Refresh
           </button>
-        )}
-      </div>
-      {error && <p role="alert">{error}</p>}
-      <div className="table-scroll" aria-busy={loading}>
-        <table>
-          <thead>
-            <tr>
-              <th>Project</th>
-              <th>Customer</th>
-              <th>Owner</th>
-              <th>Status</th>
-              <th>Tasks done</th>
-              <th>Overdue</th>
-              <th>Next due</th>
-              <th>
-                <span className="sr-only">Actions</span>
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td>
-                  <button
-                    className="portfolio-record-link"
-                    disabled={!records}
-                    onClick={() =>
-                      records?.open({
-                        module: "projects",
-                        type: "project",
-                        id: row.id,
-                      })
-                    }
-                  >
-                    {row.name}
-                  </button>
-                </td>
-                <td>
-                  {row.companyName && records ? (
-                    <button
-                      className="portfolio-related-link"
-                      onClick={() =>
-                        records.open({
-                          module: "crm",
-                          type: "company",
-                          id: row.companyId!,
-                        })
-                      }
-                    >
-                      {row.companyName}
-                    </button>
-                  ) : (
-                    (row.companyName ?? "—")
-                  )}
-                </td>
-                <td>
-                  {row.ownerName ??
-                    (row.ownerId ? "Assigned member" : "Unassigned")}
-                </td>
-                <td>{row.status}</td>
-                <td>
-                  <span
-                    aria-label={`${row.completedTasks} of ${row.totalTasks} tasks complete`}
-                  >
-                    {row.completedTasks} / {row.totalTasks}
-                  </span>
-                </td>
-                <td className={row.overdueTasks ? "work-overdue" : ""}>
-                  {row.overdueTasks || "—"}
-                </td>
-                <td>{row.nextDueDate ?? "—"}</td>
-                <td>
-                  <button onClick={() => openProject(row.id)}>
-                    Open workspace
-                  </button>
-                </td>
-              </tr>
+          {actions.permissions.includes("configuration:publish") && (
+            <OnboardingConfigurationEditor
+              actions={actions}
+              Dialog={Dialog}
+              members={members}
+            />
+          )}
+        </div>
+      </header>
+      <div className="view-toolbar projects-toolbar">
+        <div className="view-toolbar-group">
+          <label className="search">
+            <MagnifyingGlass size={14} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search all projects"
+              placeholder="Search projects and customers…"
+              value={filters.query}
+              maxLength={200}
+              onChange={(event) =>
+                change({ ...filters, query: event.target.value })
+              }
+            />
+          </label>
+        </div>
+        <div className="view-toolbar-group">
+          <select
+            className={`quiet${filters.status ? " is-active" : ""}`}
+            aria-label="Project status filter"
+            value={filters.status ?? ""}
+            onChange={(event) => {
+              const { status: _old, ...rest } = filters;
+              change(
+                ProjectPortfolioFilters.parse({
+                  ...rest,
+                  ...(event.target.value ? { status: event.target.value } : {}),
+                }),
+              );
+            }}
+          >
+            <option value="">All statuses</option>
+            {statuses.map((status) => (
+              <option key={status} value={status}>
+                {sentenceCase(status)}
+              </option>
             ))}
-          </tbody>
-        </table>
+          </select>
+          <select
+            className={`quiet${filters.ownership !== "any" ? " is-active" : ""}`}
+            aria-label="Project owner filter"
+            value={filters.ownership}
+            onChange={(event) =>
+              change(
+                ProjectPortfolioFilters.parse({
+                  ...filters,
+                  ownership: event.target.value,
+                }),
+              )
+            }
+          >
+            <option value="any">All owners</option>
+            <option value="mine">Owned by me</option>
+            <option value="unassigned">No owner</option>
+          </select>
+          <label className="checkbox-label projects-toolbar-check">
+            <input
+              type="checkbox"
+              checked={filters.overdueOnly}
+              onChange={(event) =>
+                change({ ...filters, overdueOnly: event.target.checked })
+              }
+            />
+            Has overdue work
+          </label>
+          {filters.companyId && (
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                const { companyId: _old, ...rest } = filters;
+                change(rest);
+              }}
+            >
+              Clear company filter
+            </button>
+          )}
+        </div>
       </div>
-      {!rows.length && !loading && !error && (
-        <div className="empty-state">
-          <MagnifyingGlass size={20} aria-hidden />
-          <h3>No projects match these filters.</h3>
-          <p>Change the search or filters to see more projects.</p>
-          {(filters.query ||
-            filters.status ||
-            filters.ownership !== "any" ||
-            filters.overdueOnly ||
-            filters.companyId) && (
+      <div className="view-body projects-fit" aria-busy={loading}>
+        {error && (
+          <p className="notice danger projects-view-notice" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="table-scroll">
+          <table className="list-table projects-table">
+            <thead>
+              <tr>
+                <th>Project</th>
+                <th className="projects-col-customer projects-col-extra">
+                  Customer
+                </th>
+                <th className="projects-col-assignee col-optional">
+                  Owner
+                </th>
+                <th className="projects-col-status col-secondary">
+                  Status
+                </th>
+                <th className="projects-col-progress col-secondary">
+                  Tasks done
+                </th>
+                <th className="numeric projects-col-count col-secondary">
+                  Overdue
+                </th>
+                <th className="projects-col-due">Next due</th>
+                <th className="actions-col projects-col-open">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const owner = row.ownerId
+                  ? (row.ownerName ?? "Assigned member")
+                  : null;
+                return (
+                  <tr key={row.id}>
+                    <td>
+                      <button
+                        type="button"
+                        className="record-link"
+                        disabled={!records}
+                        onClick={() =>
+                          records?.open({
+                            module: "projects",
+                            type: "project",
+                            id: row.id,
+                          })
+                        }
+                      >
+                        <span>{row.name}</span>
+                      </button>
+                    </td>
+                    <td className="muted projects-col-extra">
+                      {row.companyName && records ? (
+                        <button
+                          type="button"
+                          className="record-link projects-quiet-link"
+                          onClick={() =>
+                            records.open({
+                              module: "crm",
+                              type: "company",
+                              id: row.companyId!,
+                            })
+                          }
+                        >
+                          <span>{row.companyName}</span>
+                        </button>
+                      ) : (
+                        (row.companyName ?? "—")
+                      )}
+                    </td>
+                    <td
+                      className={`col-optional${owner ? "" : " muted"}`}
+                    >
+                      <span className="projects-inline">
+                        <Avatar name={owner} size={18} />
+                        <span>{owner ?? "No owner"}</span>
+                      </span>
+                    </td>
+                    <td className="col-secondary">
+                      <span className={stateBadge(row.status)}>
+                        {sentenceCase(row.status)}
+                      </span>
+                    </td>
+                    <td className="col-secondary">
+                      <Progress
+                        name={row.name}
+                        done={row.completedTasks}
+                        total={row.totalTasks}
+                      />
+                    </td>
+                    <td
+                      className={`numeric col-secondary${row.overdueTasks ? "" : " muted"}`}
+                    >
+                      {row.overdueTasks || "—"}
+                    </td>
+                    <td className="muted">
+                      {row.nextDueDate ? (
+                        <time dateTime={row.nextDueDate}>
+                          {formatDay(row.nextDueDate)}
+                        </time>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td className="actions-col">
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label="Open workspace"
+                        title="Open workspace"
+                        onClick={() => openProject(row.id)}
+                      >
+                        <ArrowRight size={16} aria-hidden="true" />
+                      </button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {!rows.length && !error && !loading && (
+          <div className="empty-state">
+            <MagnifyingGlass size={20} aria-hidden="true" />
+            <h2>
+              {filtered ? "No projects match these filters" : "No projects yet"}
+            </h2>
             <p>
+              {filtered
+                ? "Change the search or filters to see more projects."
+                : "Projects appear here when your team creates them."}
+            </p>
+            {filtered && (
               <button
                 type="button"
                 onClick={() => change(ProjectPortfolioFilters.parse({}))}
               >
-                Reset filters
+                Clear filters
               </button>
-            </p>
-          )}
-        </div>
-      )}
-      <div className="table-footer">
+            )}
+          </div>
+        )}
+        {!rows.length && loading && (
+          <p className="module-status projects-view-notice" role="status">
+            Loading projects…
+          </p>
+        )}
+      </div>
+      <div className="view-footer">
         <span>
-          {loading ? "Loading projects…" : `${rows.length} projects loaded`} ·
-          Task counts include all project tasks · {today}
+          {counted &&
+            `${rows.length}${cursor ? "+" : ""} ${rows.length === 1 && !cursor ? "project" : "projects"} · `}
+          Counts cover every task in a project
+          {today && (
+            <>
+              {" "}
+              · Today is <time dateTime={today}>{formatDay(today)}</time>
+            </>
+          )}
         </span>
         {cursor && (
-          <button disabled={loading} onClick={() => void more()}>
-            More portfolio projects
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => void more()}
+          >
+            Load more
           </button>
         )}
       </div>
-      {actions.permissions.includes("configuration:publish") && (
-        <OnboardingConfigurationEditor actions={actions} />
-      )}
     </section>
   );
 }

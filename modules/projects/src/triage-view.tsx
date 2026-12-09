@@ -6,11 +6,19 @@ import {
   type TaskSearchRow,
   type WorkspaceMember,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { Combobox, Popover } from "@owneverything/ui";
-import { PriorityIcon } from "./issue-views.tsx";
+import {
+  Avatar,
+  Combobox,
+  filterComboboxOptions,
+  Popover,
+} from "@owneverything/ui";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { DotsThree } from "@phosphor-icons/react/DotsThree";
+import { Tray } from "@phosphor-icons/react/Tray";
+import { PriorityIcon } from "./priority-icon.tsx";
 import { localDate } from "./use-task-query.ts";
-import { priorityNames } from "./workflow-web.ts";
 
 type Row = z.infer<typeof TaskSearchRow>;
 type Member = z.infer<typeof WorkspaceMember>;
@@ -40,9 +48,6 @@ export function TriageView({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
-  const [duplicateTarget, setDuplicateTarget] = useState<Record<string, string>>({});
-  const [duplicateQuery, setDuplicateQuery] = useState<Record<string, string>>({});
-  const [snoozeDate, setSnoozeDate] = useState<Record<string, string>>({});
   const today = useMemo(() => localDate(), []);
 
   useEffect(() => {
@@ -162,15 +167,7 @@ export function TriageView({
     void load();
   }, [load, revision, records?.revision]);
 
-  async function resolve(
-    row: Row,
-    input: {
-      action: "accept" | "decline" | "duplicate" | "snooze";
-      duplicateOfTaskId?: string;
-      snoozeUntil?: string;
-    },
-    label: string,
-  ) {
+  async function resolve(row: Row, input: Resolution, label: string) {
     if (busyId) return;
     setBusyId(row.id);
     setError("");
@@ -204,28 +201,35 @@ export function TriageView({
       : "Unassigned");
 
   if (!canRead) {
-    return <p>Your role does not include project access.</p>;
+    return (
+      <p className="module-empty">Your role does not include project access.</p>
+    );
   }
 
   return (
     <section className="module-page triage-view" aria-labelledby="triage-title">
-      <div className="page-heading">
-        <div>
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="triage-title">Triage</h1>
-          <p>Review incoming issues before they enter your active backlog.</p>
+          {rows.length > 0 && <span className="count">{rows.length}</span>}
         </div>
-        <button
-          type="button"
-          className="quiet"
-          disabled={loading}
-          onClick={() => setRevision((v) => v + 1)}
-        >
-          Refresh
-        </button>
-      </div>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) setRevision((v) => v + 1);
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+      </header>
 
       <div className="view-toolbar">
-        <div className="view-tabs" role="tablist" aria-label="Triage state">
+        <div className="view-tabs" role="group" aria-label="Triage state">
           {(
             [
               ["pending", "Pending"],
@@ -235,9 +239,8 @@ export function TriageView({
             <button
               key={key}
               type="button"
-              role="tab"
-              aria-selected={tab === key}
-              className={`view-tab ${tab === key ? "active" : ""}`}
+              aria-pressed={tab === key}
+              className={`view-tab${tab === key ? " active" : ""}`}
               onClick={() => setTab(key)}
             >
               {label}
@@ -246,246 +249,317 @@ export function TriageView({
         </div>
       </div>
 
-      {error && (
-        <p role="alert" className="form-error">
-          {error}
-        </p>
-      )}
-      {notice && (
-        <p role="status" className="issue-notice">
-          {notice}
-        </p>
-      )}
-
-      {loading && !rows.length ? (
-        <p role="status" className="module-status">
-          Loading triage queue…
-        </p>
-      ) : !rows.length ? (
-        <div className="empty-state">
-          <h3>
-            {tab === "pending"
-              ? "Triage queue is clear."
-              : "No snoozed issues."}
-          </h3>
-          <p>
-            {tab === "pending"
-              ? "Incoming issues from intake sources will appear here for review."
-              : "Issues snoozed for later follow-up appear here."}
+      <div className="view-body projects-fit">
+        {error && (
+          <p role="alert" className="notice danger projects-view-notice">
+            {error}
           </p>
-        </div>
-      ) : (
-        <ul className="triage-list" aria-label={`${tab} triage issues`}>
-          {rows.map((row) => {
-            const busy = busyId === row.id;
-            const duplicateOptions = allTasks
-              .filter((candidate) => candidate.id !== row.id)
-              .slice()
-              .sort((a, b) => {
-                const aSame = a.projectId === row.projectId ? 0 : 1;
-                const bSame = b.projectId === row.projectId ? 0 : 1;
-                return aSame - bSame;
-              })
-              .map((candidate) => ({
-                value: candidate.id,
-                label: `${candidate.identifier} · ${candidate.title}`,
-                description: candidate.projectName,
-                keywords: `${candidate.identifier} ${candidate.title}`,
-              }));
-            return (
-              <li key={row.id} className="triage-card">
-                <div className="triage-card-main">
-                  <div className="triage-card-meta">
-                    <PriorityIcon priority={row.priority} />
-                    <span className="task-identifier">{row.identifier}</span>
-                    <span className="triage-project-name">
-                      {row.projectName}
-                    </span>
-                    <span className="triage-meta-sep">·</span>
-                    <span>{priorityNames[row.priority]}</span>
-                    <span className="triage-meta-sep">·</span>
-                    <span>{memberName(row)}</span>
-                    {row.dueDate && (
-                      <>
-                        <span className="triage-meta-sep">·</span>
-                        <span>Due {row.dueDate}</span>
-                      </>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="record-link triage-title-btn"
-                    onClick={() =>
-                      records?.open({
-                        module: "projects",
-                        type: "task",
-                        id: row.id,
-                      })
-                    }
-                  >
-                    <strong>{row.title}</strong>
-                  </button>
-                  {row.description && (
-                    <p className="triage-description">{row.description}</p>
-                  )}
-                </div>
+        )}
+        {notice && (
+          <p role="status" className="notice success projects-view-notice">
+            <CheckCircle size={16} aria-hidden="true" />
+            <span>{notice}</span>
+          </p>
+        )}
+        {loading && !rows.length ? (
+          <p role="status" className="module-status projects-view-notice">
+            Loading triage queue…
+          </p>
+        ) : error && !rows.length ? null : !rows.length ? (
+          <div className="empty-state">
+            <Tray size={20} aria-hidden="true" />
+            <h2>
+              {tab === "pending" ? "Nothing to triage" : "No snoozed tasks"}
+            </h2>
+            <p>
+              {tab === "pending"
+                ? "New tasks that need a decision appear here before they join a project's backlog."
+                : "Tasks you snooze wait here until you accept or decline them."}
+            </p>
+          </div>
+        ) : (
+          <table
+            className="list-table projects-table"
+            aria-label={`${tab} triage tasks`}
+          >
+            <thead>
+              <tr>
+                <th>Task</th>
+                <th className="projects-col-project col-optional">Project</th>
+                <th className="projects-col-assignee col-optional">
+                  Assignee
+                </th>
+                <th className="projects-col-due col-secondary">Due date</th>
                 {canWrite && (
-                  <div className="triage-actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      disabled={busy}
-                      onClick={() =>
-                        void resolve(row, { action: "accept" }, "accepted")
-                      }
-                    >
-                      Accept
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() =>
-                        void resolve(row, { action: "decline" }, "declined")
-                      }
-                    >
-                      Decline
-                    </button>
-                    <Popover
-                      role="dialog"
-                      ariaLabel={`Mark ${row.identifier} as duplicate`}
-                      trigger={
-                        <button type="button" disabled={busy}>
-                          Duplicate
-                        </button>
-                      }
-                    >
-                      {({ close }) => (
-                        <div className="triage-popover-form">
-                          <p className="record-caption">
-                            Link {row.identifier} as duplicate of:
-                          </p>
-                          <input
-                            type="search"
-                            aria-label={`Filter workspace tasks for ${row.identifier}`}
-                            placeholder="Filter workspace tasks…"
-                            value={duplicateQuery[row.id] ?? ""}
-                            onChange={(event) => {
-                              const nextQuery = event.target.value;
-                              setDuplicateQuery((prev) => ({
-                                ...prev,
-                                [row.id]: nextQuery,
-                              }));
-                              void searchCatalog(nextQuery);
-                            }}
-                          />
-                          <Combobox
-                            ariaLabel={`Original task for ${row.identifier}`}
-                            placeholder="Choose original task…"
-                            searchPlaceholder="Search tasks…"
-                            options={duplicateOptions}
-                            value={duplicateTarget[row.id] ?? null}
-                            onChange={(next) =>
-                              setDuplicateTarget((prev) => ({
-                                ...prev,
-                                [row.id]: typeof next === "string" ? next : "",
-                              }))
-                            }
-                          />
-                          <div className="triage-popover-actions">
-                            <button
-                              type="button"
-                              className="quiet"
-                              onClick={close}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              className="primary"
-                              disabled={!duplicateTarget[row.id] || busy}
-                              onClick={() => {
-                                const targetId = duplicateTarget[row.id];
-                                if (!targetId) return;
-                                close();
-                                void resolve(
-                                  row,
-                                  {
-                                    action: "duplicate",
-                                    duplicateOfTaskId: targetId,
-                                  },
-                                  "marked as duplicate",
-                                );
-                              }}
-                            >
-                              Confirm duplicate
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </Popover>
-                    <Popover
-                      role="dialog"
-                      ariaLabel={`Snooze ${row.identifier}`}
-                      trigger={
-                        <button type="button" disabled={busy}>
-                          Snooze
-                        </button>
-                      }
-                    >
-                      {({ close }) => (
-                        <div className="triage-popover-form">
-                          <label>
-                            Snooze until (optional)
-                            <input
-                              type="date"
-                              aria-label={`Snooze until for ${row.identifier}`}
-                              value={snoozeDate[row.id] ?? ""}
-                              onChange={(event) =>
-                                setSnoozeDate((prev) => ({
-                                  ...prev,
-                                  [row.id]: event.target.value,
-                                }))
-                              }
-                            />
-                          </label>
-                          <div className="triage-popover-actions">
-                            <button
-                              type="button"
-                              className="quiet"
-                              onClick={close}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="button"
-                              className="primary"
-                              disabled={busy}
-                              onClick={() => {
-                                const until = snoozeDate[row.id];
-                                close();
-                                void resolve(
-                                  row,
-                                  {
-                                    action: "snooze",
-                                    ...(until ? { snoozeUntil: until } : {}),
-                                  },
-                                  "snoozed",
-                                );
-                              }}
-                            >
-                              Snooze issue
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </Popover>
-                  </div>
+                  <th className="actions-col projects-col-open">
+                    <span className="sr-only">Actions</span>
+                  </th>
                 )}
-              </li>
-            );
-          })}
-        </ul>
-      )}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => {
+                const busy = busyId === row.id;
+                return (
+                  <tr key={row.id}>
+                    <td>
+                      <div className="projects-inline">
+                        <PriorityIcon priority={row.priority} />
+                        <span className="task-identifier">{row.identifier}</span>
+                        <button
+                          type="button"
+                          className="record-link"
+                          disabled={!records}
+                          onClick={() =>
+                            records?.open({
+                              module: "projects",
+                              type: "task",
+                              id: row.id,
+                            })
+                          }
+                        >
+                          <span>{row.title}</span>
+                        </button>
+                        {row.description && (
+                          <span className="projects-row-detail">
+                            {row.description}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                    <td className="muted col-optional">{row.projectName}</td>
+                    <td
+                      className={`col-optional${row.assigneeId ? "" : " muted"}`}
+                    >
+                      <span className="projects-inline">
+                        <Avatar
+                          name={row.assigneeId ? memberName(row) : null}
+                          size={18}
+                        />
+                        <span>{memberName(row)}</span>
+                      </span>
+                    </td>
+                    <td className="muted col-secondary">
+                      {row.dueDate ? (
+                        <time dateTime={row.dueDate}>
+                          {formatDay(row.dueDate)}
+                        </time>
+                      ) : (
+                        "No date"
+                      )}
+                    </td>
+                    {canWrite && (
+                      <td className="actions-col">
+                        <TriageMenu
+                          row={row}
+                          busy={busy}
+                          candidates={allTasks}
+                          search={searchCatalog}
+                          resolve={resolve}
+                        />
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
     </section>
+  );
+}
+
+type Resolution = {
+  action: "accept" | "decline" | "duplicate" | "snooze";
+  duplicateOfTaskId?: string;
+  snoozeUntil?: string;
+};
+
+/** The decisions for one task: accept, decline, mark as duplicate, snooze. */
+function TriageMenu({
+  row,
+  busy,
+  candidates,
+  search,
+  resolve,
+}: {
+  row: Row;
+  busy: boolean;
+  candidates: Row[];
+  search(query: string): Promise<void>;
+  resolve(row: Row, input: Resolution, label: string): Promise<void>;
+}) {
+  const [step, setStep] = useState<"menu" | "duplicate" | "snooze">("menu");
+  const [original, setOriginal] = useState("");
+  const [until, setUntil] = useState("");
+  const [query, setQuery] = useState("");
+  // The server searches too, so a task outside the loaded pages can be found.
+  // Its matches join `candidates`; the list shows whichever of them match.
+  const options = useMemo(
+    () =>
+      filterComboboxOptions(
+        candidates
+          .filter((candidate) => candidate.id !== row.id)
+          .sort(
+            (a, b) =>
+              Number(a.projectId !== row.projectId) -
+              Number(b.projectId !== row.projectId),
+          )
+          .map((candidate) => ({
+            value: candidate.id,
+            label: `${candidate.identifier} · ${candidate.title}`,
+            keywords: candidate.projectName,
+          })),
+        query,
+      ),
+    [candidates, query, row.id, row.projectId],
+  );
+  return (
+    <Popover
+      role="dialog"
+      align="end"
+      ariaLabel={
+        step === "duplicate"
+          ? `Mark ${row.identifier} as duplicate`
+          : step === "snooze"
+            ? `Snooze ${row.identifier}`
+            : `Triage ${row.identifier}`
+      }
+      onOpenChange={(open) => {
+        if (!open) setStep("menu");
+      }}
+      trigger={
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={`Triage ${row.identifier}`}
+          title="Accept, decline, mark as duplicate or snooze"
+          disabled={busy}
+        >
+          <DotsThree size={16} weight="bold" aria-hidden="true" />
+        </button>
+      }
+    >
+      {({ close }) =>
+        step === "menu" ? (
+          <div className="issue-popover-list">
+            <button
+              type="button"
+              className="issue-popover-option"
+              onClick={() => {
+                close();
+                void resolve(row, { action: "accept" }, "accepted");
+              }}
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              className="issue-popover-option"
+              onClick={() => {
+                close();
+                void resolve(row, { action: "decline" }, "declined");
+              }}
+            >
+              Decline
+            </button>
+            <button
+              type="button"
+              className="issue-popover-option"
+              onClick={() => setStep("duplicate")}
+            >
+              Mark as duplicate…
+            </button>
+            <button
+              type="button"
+              className="issue-popover-option"
+              onClick={() => setStep("snooze")}
+            >
+              Snooze…
+            </button>
+          </div>
+        ) : step === "duplicate" ? (
+          <div className="projects-popover-form">
+            <p className="record-caption">
+              Decline {row.identifier} and link it to the original task.
+            </p>
+            <Combobox
+              ariaLabel={`Original task for ${row.identifier}`}
+              placeholder="Choose original task…"
+              searchPlaceholder="Search tasks…"
+              options={options}
+              value={original || null}
+              onChange={(next) =>
+                setOriginal(typeof next === "string" ? next : "")
+              }
+              onQueryChange={(next) => {
+                setQuery(next);
+                void search(next);
+              }}
+            />
+            <div className="projects-popover-actions">
+              <button type="button" className="quiet" onClick={close}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={!original || busy}
+                onClick={() => {
+                  close();
+                  void resolve(
+                    row,
+                    { action: "duplicate", duplicateOfTaskId: original },
+                    "marked as duplicate",
+                  );
+                }}
+              >
+                Confirm duplicate
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="projects-popover-form">
+            <label>
+              Snooze until
+              <input
+                type="date"
+                aria-label={`Snooze until for ${row.identifier}`}
+                value={until}
+                onChange={(event) => setUntil(event.target.value)}
+              />
+            </label>
+            <p className="record-caption">
+              The date becomes the due date. Leave it blank to keep the current
+              one.
+            </p>
+            <div className="projects-popover-actions">
+              <button type="button" className="quiet" onClick={close}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={busy}
+                onClick={() => {
+                  close();
+                  void resolve(
+                    row,
+                    {
+                      action: "snooze",
+                      ...(until ? { snoozeUntil: until } : {}),
+                    },
+                    "snoozed",
+                  );
+                }}
+              >
+                Snooze task
+              </button>
+            </div>
+          </div>
+        )
+      }
+    </Popover>
   );
 }

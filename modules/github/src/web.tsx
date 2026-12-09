@@ -1,4 +1,9 @@
+import "./github.css";
+import { BookBookmark } from "@phosphor-icons/react/BookBookmark";
+import { Eye } from "@phosphor-icons/react/Eye";
 import { GithubLogo } from "@phosphor-icons/react/GithubLogo";
+import { Plus } from "@phosphor-icons/react/Plus";
+import { Pulse } from "@phosphor-icons/react/Pulse";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
@@ -7,41 +12,67 @@ import {
   GitHubRepository,
   GitHubResult,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps, WebModule } from "@owneverything/core/web";
+import {
+  errorText,
+  type ActionClient,
+  type ModulePageProps,
+  type WebModule,
+} from "@owneverything/core/web";
 import { manifest } from "./index.ts";
 import { GitHubItemRecord } from "./item-record.tsx";
 import { GitHubHome, LinkedGitHubSection } from "./linked-section.tsx";
 import {
-  errorText,
-  formatTime,
-  itemLabel,
-  kindLabels,
+  ItemTable,
+  kindIcons,
   stateLabels,
-  StateLabel,
+  useLiveRevision,
   type Item,
 } from "./web-shared.tsx";
 
 type Repository = z.infer<typeof GitHubRepository>;
-type Filters = { repositoryId: string; kind: string; state: string };
 const PAGE = 50;
 
+/**
+ * The sidebar's views. An activity view lists one kind of record (or all of
+ * them) and names the states it can be filtered by; a setup view has none.
+ */
+const views = [
+  {
+    key: "all",
+    label: "All activity",
+    icon: Pulse,
+    states: ["open", "closed", "merged", "published", "completed"],
+  },
+  {
+    key: "pull_request",
+    label: "Pull requests",
+    icon: kindIcons.pull_request,
+    states: ["open", "closed", "merged"],
+  },
+  { key: "issue", label: "Issues", icon: kindIcons.issue, states: ["open", "closed"] },
+  { key: "release", label: "Releases", icon: kindIcons.release, states: [] },
+  { key: "workflow_run", label: "Workflow runs", icon: kindIcons.workflow_run, states: [] },
+  { key: "repositories", label: "Repositories", icon: BookBookmark },
+  { key: "reviews", label: "Review requests", icon: Eye },
+];
+
 function GitHubPage(props: ModulePageProps) {
-  return (
-    <section className="module-page github-page" aria-labelledby="github-title">
-      <div className="page-heading">
-        <div>
+  return props.actions ? (
+    <LiveGitHub {...props} actions={props.actions} />
+  ) : (
+    <section className="module-page" aria-labelledby="github-title">
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="github-title">GitHub</h1>
-          <p>
-            Pull requests, issues, releases and workflow runs recorded from signed
-            webhooks, linked to tasks and tickets. Nothing is sent back to GitHub.
-          </p>
+        </div>
+      </header>
+      <div className="view-body">
+        <div className="empty-state">
+          <GithubLogo size={20} aria-hidden="true" />
+          <h2>Sign in to review GitHub activity</h2>
+          <p>This preview contains no GitHub data.</p>
         </div>
       </div>
-      {props.actions ? (
-        <LiveGitHub {...props} actions={props.actions} />
-      ) : (
-        <p>Sign in to review GitHub activity. This preview contains no GitHub data.</p>
-      )}
     </section>
   );
 }
@@ -49,44 +80,91 @@ function GitHubPage(props: ModulePageProps) {
 function LiveGitHub({
   actions,
   records,
+  viewState,
+  navigation,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
-  const [filters, setFilters] = useState<Filters>({ repositoryId: "", kind: "", state: "" });
-  const [repos, setRepos] = useState<Repository[]>([]);
-  const [rows, setRows] = useState<Item[]>([]);
-  const [cursor, setCursor] = useState<string | null>(null);
+  const [local, setLocal] = useState<Readonly<Record<string, unknown>>>({});
+  const link = viewState?.value ?? local;
+  const view = views.find((entry) => entry.key === link["view"]) ?? views[0]!;
+  const kind = view.states && view.key !== "all" ? view.key : undefined;
+  const repositoryId = z.uuid().safeParse(link["repository"]).data ?? "";
+  const state = view.states?.find((entry) => entry === link["state"]) ?? "";
+
+  const [repos, setRepos] = useState<Repository[] | null>(null);
+  const [reposError, setReposError] = useState("");
+  // The loaded list remembers which view and filters it answers, so a changed
+  // list never shows the previous one's rows; a refresh keeps them until it lands.
+  const listKey = `${view.key}:${repositoryId}:${state}`;
+  const [list, setList] = useState<{
+    key: string;
+    rows: Item[];
+    cursor: string | null;
+  } | null>(null);
+  const rows = list?.key === listKey ? list.rows : null;
+  const cursor = list?.key === listKey ? list.cursor : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [editing, setEditing] = useState<Repository | null>(null);
+  const [formRevision, setFormRevision] = useState(0);
+  const [saving, setSaving] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+  const title = useRef<HTMLHeadingElement>(null);
   const epoch = useRef(0);
+  const paged = useRef(false);
+  const live = useLiveRevision();
   const canConfigure = actions.permissions.includes("github:configure");
+  // Where GitHub sends deliveries. The origin is only known in the browser.
+  const [origin, setOrigin] = useState("");
+  useEffect(() => setOrigin(window.location.origin), []);
+  const address = `${origin}/api/github/events`;
+
+  /** Keeps the view and its filters in the link, so a reload or a shared link returns here. */
+  function show(next: { view?: string; repository?: string; state?: string }) {
+    const value = Object.fromEntries(
+      Object.entries({ view: view.key, repository: repositoryId, state, ...next }).filter(
+        ([key, entry]) => entry && !(key === "view" && entry === "all"),
+      ),
+    );
+    setLocal(value);
+    viewState?.replace(value);
+  }
+  function open(repository: Repository | null) {
+    setEditing(repository);
+    setFormRevision((value) => value + 1);
+    dialog.current?.showModal();
+  }
   const query = (after?: string) => ({
     limit: PAGE,
-    ...(filters.repositoryId ? { repositoryId: filters.repositoryId } : {}),
-    ...(filters.kind ? { kind: filters.kind } : {}),
-    ...(filters.state ? { state: filters.state } : {}),
+    ...(repositoryId ? { repositoryId } : {}),
+    ...(kind ? { kind } : {}),
+    ...(state ? { state } : {}),
     ...(after ? { cursor: after } : {}),
   });
+
   useEffect(() => {
     let cancelled = false;
     void actions
       .execute("github.repository.list", {})
       .then((value) => {
-        if (!cancelled) setRepos(z.array(GitHubRepository).parse(value));
+        if (cancelled) return;
+        setRepos(z.array(GitHubRepository).parse(value));
+        setReposError("");
       })
       .catch((cause) => {
-        if (!cancelled) setError(errorText(cause));
+        if (!cancelled) setReposError(errorText(cause));
       });
     return () => {
       cancelled = true;
     };
   }, [actions, revision]);
   useEffect(() => {
+    if (!view.states) {
+      setBusy(false);
+      return;
+    }
     const current = ++epoch.current;
-    setRows([]);
-    setCursor(null);
     setError("");
     setBusy(true);
     void actions
@@ -94,8 +172,8 @@ function LiveGitHub({
       .then((value) => {
         if (current !== epoch.current) return;
         const page = GitHubItemPage.parse(value);
-        setRows(page.rows);
-        setCursor(page.nextCursor);
+        setList({ key: listKey, rows: page.rows, cursor: page.nextCursor });
+        paged.current = false;
       })
       .catch((cause) => {
         if (current === epoch.current) setError(errorText(cause));
@@ -106,316 +184,455 @@ function LiveGitHub({
     return () => {
       epoch.current++;
     };
-  }, [actions, filters, revision, records?.revision]);
+  }, [actions, listKey, revision, records?.revision]);
+  // Changes show up on their own. A list read past its first page waits for Refresh.
+  useEffect(() => {
+    if (live && (!view.states || !paged.current)) setRevision((value) => value + 1);
+  }, [live]);
+
   async function more() {
-    if (!cursor || busy) return;
+    if (!rows || !cursor || busy) return;
     const current = epoch.current;
     setBusy(true);
     try {
       const page = GitHubItemPage.parse(await actions.execute("github.item.list", query(cursor)));
       if (current !== epoch.current) return;
-      setRows((previous) => [
-        ...previous,
-        ...page.rows.filter((row) => !previous.some((old) => old.id === row.id)),
-      ]);
-      setCursor(page.nextCursor);
+      setList({
+        key: listKey,
+        rows: [...rows, ...page.rows.filter((row) => !rows.some((old) => old.id === row.id))],
+        cursor: page.nextCursor,
+      });
+      paged.current = true;
     } catch (cause) {
       if (current === epoch.current) setError(errorText(cause));
     } finally {
       if (current === epoch.current) setBusy(false);
     }
   }
-  const select = (field: keyof Filters) => (e: { target: { value: string } }) =>
-    setFilters((previous) => ({ ...previous, [field]: e.target.value }));
+
+  const navItem = (entry: (typeof views)[number]) => (
+    <button
+      key={entry.key}
+      type="button"
+      className="side-nav-item"
+      aria-current={entry === view ? "page" : undefined}
+      onClick={() => {
+        show({
+          view: entry.key,
+          repository: entry.states ? repositoryId : "",
+          state: entry.states?.find((value) => value === state) ?? "",
+        });
+        navigation?.close();
+      }}
+    >
+      <entry.icon size={16} aria-hidden="true" />
+      <span>{entry.label}</span>
+    </button>
+  );
+  const nav = (
+    <nav aria-label="GitHub views">
+      <div className="side-nav-group">
+        <p className="side-nav-label">Activity</p>
+        {views.filter((entry) => entry.states).map(navItem)}
+      </div>
+      <div className="side-nav-group">
+        <p className="side-nav-label">Setup</p>
+        {views.filter((entry) => !entry.states).map(navItem)}
+      </div>
+    </nav>
+  );
+
+  const count = view.states
+    ? rows?.length
+      ? `${rows.length}${cursor ? "+" : ""}`
+      : ""
+    : view.key === "repositories" && repos?.length
+      ? String(repos.length)
+      : "";
+  const filtered = Boolean(repositoryId || state);
+  const noun = kind ? view.label.toLowerCase() : "GitHub activity";
+  // An empty list waits for the repositories, which decide what its empty state says.
+  const loading = rows ? !rows.length && !repos && !reposError : !error;
+
   return (
-    <>
-      <div className="module-toolbar">
-        <label>
-          Repository{" "}
-          <select value={filters.repositoryId} onChange={select("repositoryId")}>
-            <option value="">All repositories</option>
-            {repos.map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.owner}/{r.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Type{" "}
-          <select value={filters.kind} onChange={select("kind")}>
-            <option value="">Any type</option>
-            {Object.entries(kindLabels).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          State{" "}
-          <select value={filters.state} onChange={select("state")}>
-            <option value="">Any state</option>
-            {Object.entries(stateLabels).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button className="quiet" disabled={busy} onClick={() => setRevision((v) => v + 1)}>
-          Refresh GitHub
-        </button>
-      </div>
-      {error && (
-        <p role="alert" className="form-error">
-          {error}
-        </p>
-      )}
-      {busy && (
-        <p role="status" className="module-status">
-          Loading GitHub activity…
-        </p>
-      )}
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>Record</th>
-              <th>Type</th>
-              <th>State</th>
-              <th>Repository</th>
-              <th>Author</th>
-              <th>Updated</th>
-              <th>Linked</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.id}>
-                <td>
-                  <button
-                    className="record-link"
-                    disabled={!records}
-                    onClick={() => records?.open({ module: "github", type: "item", id: row.id })}
-                  >
-                    {itemLabel(row)}
-                  </button>
-                </td>
-                <td>{kindLabels[row.kind]}</td>
-                <td>
-                  <StateLabel item={row} />
-                </td>
-                <td className="github-ref">{row.repository}</td>
-                <td>{row.authorLogin ?? "Unknown"}</td>
-                <td>{formatTime(row.occurredAt)}</td>
-                <td>
-                  {row.kind === "pull_request" || row.kind === "issue"
-                    ? row.links.length
-                      ? `${row.links.length} linked`
-                      : "None"
-                    : "—"}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {!rows.length && !busy && !error && (
-        <div className="empty-state">
-          <GithubLogo size={20} aria-hidden />
-          <h3>
-            {filters.repositoryId || filters.kind || filters.state
-              ? "No recorded GitHub activity matches these filters."
-              : "No GitHub activity recorded yet"}
-          </h3>
-          <p>
-            {repos.length
-              ? "Pull requests, issues, releases and workflow runs appear here as signed webhook deliveries arrive."
-              : "Connect a repository below. Its pull requests, issues, releases and workflow runs appear here as signed webhook deliveries arrive."}
-          </p>
+    <section className="module-page github-page" aria-labelledby="github-title">
+      {navigation?.render(nav)}
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="github-title" ref={title} tabIndex={-1}>
+            {view.label}
+          </h1>
+          {count && <span className="count">{count}</span>}
         </div>
-      )}
-      {cursor && (
-        <div className="module-section-footer">
-          <button disabled={busy} onClick={() => void more()}>
-            More GitHub activity
-          </button>
-        </div>
-      )}
-      <section className="module-section" aria-labelledby="github-repositories-title">
-      <div className="module-section-heading">
-        <div>
-          <h2 id="github-repositories-title">Repositories</h2>
-          <p>
-            A connected repository accepts deliveries signed with the webhook secret
-            the operator set in server configuration. Connecting a repository here
-            does not create the webhook on GitHub.
-          </p>
-        </div>
-        {canConfigure && (
-          <button
-            onClick={() => {
-              setEditing(null);
-              dialog.current?.showModal();
-            }}
-          >
-            Connect a repository
-          </button>
+        {view.key !== "reviews" && (
+          <div className="toolbar-actions">
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Refresh GitHub"
+              aria-disabled={busy}
+              aria-busy={busy}
+              onClick={() => {
+                if (!busy) setRevision((value) => value + 1);
+              }}
+            >
+              Refresh
+            </button>
+            {!view.states && canConfigure && (
+              <button type="button" className="primary" onClick={() => open(null)}>
+                <Plus size={14} weight="bold" aria-hidden="true" />
+                Connect a repository
+              </button>
+            )}
+          </div>
         )}
-      </div>
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>Repository</th>
-              <th>Accepting</th>
-              <th>Automatic links</th>
-              <th>Hook ID</th>
-              {canConfigure && <th>Settings</th>}
-            </tr>
-          </thead>
-          <tbody>
-            {repos.map((r) => (
-              <tr key={r.id}>
-                <td className="github-ref">
-                  {r.owner}/{r.name}
-                </td>
-                <td>{r.enabled ? "Yes" : "Disabled"}</td>
-                <td>{r.autoLink ? "On" : "Off"}</td>
-                <td>{r.hookId ?? "Any"}</td>
-                {canConfigure && (
-                  <td>
-                    <button
-                      onClick={() => {
-                        setEditing(r);
-                        dialog.current?.showModal();
-                      }}
-                    >
-                      Edit {r.owner}/{r.name}
-                    </button>
-                  </td>
+      </header>
+      {view.states ? (
+        <>
+          <div className="view-toolbar">
+            <div className="view-toolbar-group">
+              <select
+                className={`quiet${repositoryId ? " is-active" : ""}`}
+                aria-label="Repository"
+                value={repositoryId}
+                onChange={(event) => show({ repository: event.target.value })}
+              >
+                <option value="">All repositories</option>
+                {repos?.map((repository) => (
+                  <option key={repository.id} value={repository.id}>
+                    {repository.owner}/{repository.name}
+                  </option>
+                ))}
+                {repositoryId && repos && !repos.some((entry) => entry.id === repositoryId) && (
+                  <option value={repositoryId}>Unknown repository</option>
                 )}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {!repos.length && <p className="module-empty">No repositories connected yet.</p>}
-      </section>
-      <LoginSetting actions={actions} onSaved={() => setRevision((v) => v + 1)} />
+              </select>
+              {view.states.length > 0 && (
+                <select
+                  className={`quiet${state ? " is-active" : ""}`}
+                  aria-label="State"
+                  value={state}
+                  onChange={(event) => show({ state: event.target.value })}
+                >
+                  <option value="">Any state</option>
+                  {view.states.map((value) => (
+                    <option key={value} value={value}>
+                      {stateLabels[value]}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+          {(error || reposError) && (
+            <p className="notice danger" role="alert">
+              {error || reposError}
+            </p>
+          )}
+          {loading && (
+            <p className="module-status" role="status">
+              Loading GitHub activity…
+            </p>
+          )}
+          <div className="view-body" aria-busy={busy}>
+            {rows?.length ? (
+              <ItemTable rows={rows} kind={kind} records={records} />
+            ) : (
+              rows &&
+              !loading &&
+              !error && (
+                <div className="empty-state">
+                  <view.icon size={20} aria-hidden="true" />
+                  {filtered ? (
+                    <>
+                      <h2>No {noun} for these filters</h2>
+                      <p>Nothing recorded matches the repository and state you chose.</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          show({ repository: "", state: "" });
+                          title.current?.focus();
+                        }}
+                      >
+                        Clear filters
+                      </button>
+                    </>
+                  ) : repos?.length === 0 ? (
+                    <>
+                      <h2>No repositories connected</h2>
+                      <p>
+                        {canConfigure
+                          ? "Connect a repository to record its pull requests, issues, releases and workflow runs."
+                          : "Pull requests, issues, releases and workflow runs appear here once a workspace owner connects a repository."}
+                      </p>
+                      {canConfigure && (
+                        <button type="button" className="primary" onClick={() => open(null)}>
+                          Connect a repository
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <h2>No {noun} recorded yet</h2>
+                      <p>
+                        {kind ? view.label : "Pull requests, issues, releases and workflow runs"}{" "}
+                        appear here as signed webhook deliveries arrive.
+                        {canConfigure &&
+                          " Nothing arrives until the repository's webhook is added on GitHub."}
+                      </p>
+                      {canConfigure && (
+                        <button
+                          type="button"
+                          className="quiet"
+                          onClick={() => {
+                            show({ view: "repositories", repository: "", state: "" });
+                            title.current?.focus();
+                          }}
+                        >
+                          Open repositories
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )
+            )}
+          </div>
+          {cursor && rows && (
+            <div className="view-footer">
+              <span>
+                {rows.length}+ {kind ? view.label.toLowerCase() : "records"}
+              </span>
+              <button
+                type="button"
+                className="quiet"
+                disabled={busy}
+                onClick={() => void more()}
+              >
+                Load more
+              </button>
+            </div>
+          )}
+        </>
+      ) : view.key === "repositories" ? (
+        <>
+          <p className="view-description">
+            Webhooks post to <code>{address}</code> and are verified with the secret
+            the operator set on the server.
+          </p>
+          {reposError && (
+            <p className="notice danger" role="alert">
+              {reposError}
+            </p>
+          )}
+          {!repos && !reposError && (
+            <p className="module-status" role="status">
+              Loading repositories…
+            </p>
+          )}
+          <div className="view-body">
+            {repos?.length ? (
+              <table className="list-table github-repositories">
+                <thead>
+                  <tr>
+                    <th>Repository</th>
+                    <th className="col-secondary">Status</th>
+                    <th className="col-secondary">Automatic links</th>
+                    <th>Webhook ID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {repos.map((repository) => (
+                    <tr key={repository.id}>
+                      <td>
+                        {canConfigure ? (
+                          <button
+                            type="button"
+                            className="record-link"
+                            onClick={() => open(repository)}
+                          >
+                            <span>
+                              {repository.owner}/{repository.name}
+                            </span>
+                          </button>
+                        ) : (
+                          <span>
+                            {repository.owner}/{repository.name}
+                          </span>
+                        )}
+                      </td>
+                      <td className="col-secondary">
+                        <span className={`badge${repository.enabled ? " success" : ""}`}>
+                          {repository.enabled ? "Accepting" : "Disabled"}
+                        </span>
+                      </td>
+                      <td className="muted col-secondary">
+                        {repository.autoLink ? "On" : "Off"}
+                      </td>
+                      <td className="muted">
+                        {repository.hookId ? <code>{repository.hookId}</code> : "Any"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              repos && (
+                <div className="empty-state">
+                  <BookBookmark size={20} aria-hidden="true" />
+                  <h2>No repositories connected</h2>
+                  <p>
+                    {canConfigure
+                      ? "Connect a repository, then add its webhook on GitHub. Activity is recorded as signed deliveries arrive."
+                      : "A workspace owner can connect repositories. Their activity is then recorded as signed deliveries arrive."}
+                  </p>
+                </div>
+              )
+            )}
+          </div>
+        </>
+      ) : (
+        <ReviewRequests actions={actions} />
+      )}
       <Dialog
         ref={dialog}
         aria-label={editing ? "Edit repository" : "Connect a repository"}
-        onCancel={(e) => {
-          if (busy) e.preventDefault();
+        aria-busy={saving}
+        onCancel={(event) => {
+          if (saving) event.preventDefault();
         }}
       >
         <RepositoryForm
-          key={editing ? `${editing.id}:${editing.version}` : "new"}
+          key={formRevision}
           actions={actions}
           repository={editing}
+          address={address}
+          busy={saving}
+          onBusy={setSaving}
           onDone={(saved) => {
             dialog.current?.close();
-            if (saved) setRevision((v) => v + 1);
+            if (!saved) return;
+            setRevision((value) => value + 1);
+            // Connected from an empty list: show the repository where it now lives.
+            // The button that opened the form is gone, so focus moves to the title.
+            if (!editing && view.states) {
+              show({ view: "repositories", repository: "", state: "" });
+              title.current?.focus();
+            }
           }}
         />
       </Dialog>
-    </>
+    </section>
   );
 }
 
-/** The member's own login; it only filters their Home review count. */
-function LoginSetting({ actions, onSaved }: { actions: ActionClient; onSaved(): void }) {
-  const [login, setLogin] = useState<string | null | undefined>(undefined);
-  const [value, setValue] = useState("");
+/** The member's own login. It only selects which pull requests Home counts as awaiting their review. */
+function ReviewRequests({ actions }: { actions: ActionClient }) {
+  const [value, setValue] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [saved, setSaved] = useState("");
+  const [error, setError] = useState("");
   useEffect(() => {
     let cancelled = false;
     void actions
       .execute("github.login.get", {})
       .then((result) => {
-        if (cancelled) return;
-        const parsed = GitHubMemberLogin.parse(result);
-        setLogin(parsed.login);
-        setValue(parsed.login ?? "");
+        if (!cancelled) setValue(GitHubMemberLogin.parse(result).login ?? "");
       })
       .catch(() => {
-        if (!cancelled) setLogin(null);
+        if (!cancelled) setValue("");
       });
     return () => {
       cancelled = true;
     };
   }, [actions]);
-  if (login === undefined) return null;
   return (
-    <section className="module-section" aria-labelledby="github-login-title">
-      <div className="module-section-heading">
-        <div>
-          <h2 id="github-login-title">Review requests</h2>
-          <p>
-            Used only to count pull requests that request your review. It is not
-            verified with GitHub and grants nothing.
-          </p>
-        </div>
-      </div>
-    <form
-      className="github-link-form"
-      onSubmit={async (e) => {
-        e.preventDefault();
-        setBusy(true);
-        setMessage("");
-        try {
-          const next = value.trim() || null;
-          const saved = GitHubMemberLogin.parse(
-            await actions.execute("github.login.set", { login: next }, `github-login:${next ?? ""}:${crypto.randomUUID()}`),
-          );
-          setLogin(saved.login);
-          setMessage(saved.login ? "Saved." : "Cleared.");
-          onSaved();
-        } catch (cause) {
-          setMessage(errorText(cause));
-        } finally {
-          setBusy(false);
-        }
-      }}
-    >
-      <label>
-        Your GitHub login
-        <input
-          value={value}
-          maxLength={39}
-          placeholder="octocat"
-          onChange={(e) => setValue(e.target.value)}
-        />
-      </label>
-      <button disabled={busy}>Save login</button>
-      {message && (
-        <p role="status" className="record-caption">
-          {message}
+    <div className="view-body reading narrow">
+      {value === null ? (
+        <p className="module-status" role="status">
+          Loading your GitHub login…
         </p>
+      ) : (
+        <form
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (busy) return;
+            setBusy(true);
+            setSaved("");
+            setError("");
+            try {
+              const next = value.trim() || null;
+              const result = GitHubMemberLogin.parse(
+                await actions.execute(
+                  "github.login.set",
+                  { login: next },
+                  `github-login:${next ?? ""}:${crypto.randomUUID()}`,
+                ),
+              );
+              setValue(result.login ?? "");
+              setSaved(result.login ? "Saved." : "Cleared.");
+            } catch (cause) {
+              setError(errorText(cause));
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          <fieldset className="record-fields github-inline-form">
+            <label>
+              Your GitHub login
+              <input
+                value={value}
+                maxLength={39}
+                placeholder="octocat"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                aria-describedby="github-login-hint"
+                onChange={(event) => setValue(event.target.value)}
+              />
+            </label>
+            <button className="primary" disabled={busy}>
+              Save login
+            </button>
+            <p className="record-caption github-inline-status" role="status">
+              {saved}
+            </p>
+          </fieldset>
+          <p id="github-login-hint" className="record-caption">
+            Home counts the open pull requests that request a review from this login.
+            It is not verified with GitHub and grants nothing.
+          </p>
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
+        </form>
       )}
-    </form>
-    </section>
+    </div>
   );
 }
 
 function RepositoryForm({
   actions,
   repository,
+  address,
+  busy,
+  onBusy,
   onDone,
 }: {
   actions: ActionClient;
   repository: Repository | null;
+  address: string;
+  busy: boolean;
+  onBusy(busy: boolean): void;
   onDone(saved: boolean): void;
 }) {
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [retryKey, setRetryKey] = useState(() => crypto.randomUUID());
   return (
     <form
-      className="record-edit-form"
       onChange={() => setRetryKey(crypto.randomUUID())}
       onSubmit={async (e) => {
         e.preventDefault();
@@ -423,7 +640,7 @@ function RepositoryForm({
         const data = new FormData(e.currentTarget);
         const hookId = String(data.get("hookId") ?? "").trim() || null;
         const autoLink = data.get("autoLink") === "on";
-        setBusy(true);
+        onBusy(true);
         setError("");
         try {
           GitHubResult.parse(
@@ -454,7 +671,7 @@ function RepositoryForm({
         } catch (cause) {
           setError(errorText(cause));
         } finally {
-          setBusy(false);
+          onBusy(false);
         }
       }}
     >
@@ -462,56 +679,93 @@ function RepositoryForm({
         {repository ? `Edit ${repository.owner}/${repository.name}` : "Connect a repository"}
       </h2>
       <fieldset className="record-fields" disabled={busy}>
-        {!repository && (
-          <>
+        {repository ? (
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              name="enabled"
+              defaultChecked={repository.enabled}
+              autoFocus
+            />
+            Accept deliveries
+          </label>
+        ) : (
+          <div className="record-field-pair">
             <label>
               Owner
-              <input name="owner" required maxLength={39} placeholder="example-org" />
+              <input
+                name="owner"
+                required
+                maxLength={39}
+                pattern="[A-Za-z0-9][A-Za-z0-9\-]*"
+                title="Letters, digits and dashes, starting with a letter or digit"
+                placeholder="example-org"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+                autoFocus
+              />
             </label>
             <label>
               Repository
-              <input name="name" required maxLength={100} placeholder="example-app" />
+              <input
+                name="name"
+                required
+                maxLength={100}
+                pattern="(?!\.\.?$)[A-Za-z0-9._\-]+"
+                title="Letters, digits, dots, dashes and underscores"
+                placeholder="example-app"
+                autoCapitalize="none"
+                autoComplete="off"
+                spellCheck={false}
+              />
             </label>
-          </>
+          </div>
         )}
-        {repository && (
-          <label>
-            <input type="checkbox" name="enabled" defaultChecked={repository.enabled} /> Accept
-            deliveries
-          </label>
-        )}
-        <label>
+        <label className="checkbox-label">
           <input
             type="checkbox"
             name="autoLink"
             defaultChecked={repository?.autoLink ?? true}
-          />{" "}
+          />
           Link tasks and tickets referenced in branches, titles and descriptions
         </label>
-        <label>
-          Webhook ID (optional)
-          <input
-            name="hookId"
-            inputMode="numeric"
-            pattern="\d{1,20}"
-            defaultValue={repository?.hookId ?? ""}
-            placeholder="Any hook"
-          />
-        </label>
+        <div className="github-hinted-field">
+          <label>
+            Webhook ID
+            <input
+              name="hookId"
+              inputMode="numeric"
+              pattern="\d{1,20}"
+              defaultValue={repository?.hookId ?? ""}
+              placeholder="Any webhook"
+              aria-describedby="github-hook-hint"
+            />
+          </label>
+          <small id="github-hook-hint" className="record-caption">
+            Optional. The number at the end of the webhook's address on GitHub. When
+            set, deliveries from any other webhook are rejected.
+          </small>
+        </div>
       </fieldset>
       <p>
-        Create the webhook on GitHub yourself, with content type{" "}
-        <code>application/json</code>, the operator's secret and the URL{" "}
-        <code>/api/github/events</code>. No GitHub account is connected and nothing
-        is posted to GitHub.
+        Add the webhook on GitHub yourself. Its payload URL is
+        <code className="github-address">{address}</code>
+        Use content type <code>application/json</code> and the secret the operator
+        set on the server. No GitHub account is connected and nothing is posted to
+        GitHub.
       </p>
-      {error && <p role="alert">{error}</p>}
-      <div className="record-form-actions">
-        <button className="primary" disabled={busy}>
-          {repository ? "Save repository" : "Connect repository"}
-        </button>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="dialog-actions">
         <button className="quiet" type="button" disabled={busy} onClick={() => onDone(false)}>
           Cancel
+        </button>
+        <button className="primary" disabled={busy}>
+          {repository ? "Save repository" : "Connect repository"}
         </button>
       </div>
     </form>
@@ -524,6 +778,7 @@ export const webModule = {
   icon: GithubLogo,
   description: "Pull requests, issues, releases and workflow runs linked to work.",
   component: GitHubPage,
+  layout: "workspace",
   records: [{ type: "item", title: "GitHub record", component: GitHubItemRecord }],
   recordSections: [
     {

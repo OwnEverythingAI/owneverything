@@ -20,6 +20,7 @@ import {
 } from "@owneverything/contracts";
 import {
   ActionError,
+  isAppEnabled,
   requireWorkspaceMember,
   type ActionContext,
   type ActionRegistry,
@@ -76,7 +77,7 @@ async function both<T>(
 /** Order is the page order. Each report reads only its owning modules' public actions. */
 export const definitions: Record<Id, Definition> = {
   issues: {
-    title: "Issues",
+    title: "Tasks",
     area: "work",
     sources: [{ module: "projects", action: "projects.task.stats" }],
     headline: "completed",
@@ -161,14 +162,14 @@ export const omitted = [
   },
 ];
 
-function availability(
+async function availability(
   actions: ActionRegistry,
   id: Id,
   ctx: ActionContext,
-): z.infer<typeof ReportAvailability> {
+): Promise<z.infer<typeof ReportAvailability>> {
   const definition = definitions[id];
   const modules = [...new Set(definition.sources.map((s) => s.module))];
-  const installed = definition.sources.every((s) => {
+  let installed = definition.sources.every((s) => {
     if (!actions.plugins.get(s.module)) return false;
     try {
       actions.get(s.action);
@@ -177,6 +178,10 @@ function availability(
       return false;
     }
   });
+  // An app that is not enabled in this workspace refuses every call, so its
+  // report is reported like one whose module is absent, not as a missing permission.
+  for (const module of modules)
+    installed &&= await isAppEnabled(ctx.tx, ctx.organizationId, module);
   const requires = installed
     ? [...new Set(definition.sources.map((s) => actions.get(s.action).permission))].sort()
     : [];
@@ -209,11 +214,11 @@ async function runReport(
   input: z.infer<typeof ReportWindowInput>,
   ctx: ActionContext,
 ): Promise<Result> {
-  const available = availability(actions, id, ctx);
+  const available = await availability(actions, id, ctx);
   if (available.status === "not_installed")
     throw new ActionError(
       "NOT_FOUND",
-      `The ${available.title} report needs ${available.modules.join(", ")}, which is not installed`,
+      `The ${available.title} report needs ${available.modules.join(", ")}, which is not installed or not enabled`,
     );
   if (available.status === "not_permitted")
     throw new ActionError(
@@ -247,7 +252,7 @@ export const serverPlugin: ServerPlugin = {
     actions.register("reports", {
       name: "reports.catalog",
       description:
-        "List the operating reports, whether each is available to the caller, not permitted or depends on a module that is not installed, and the permissions each needs. Also lists reports this version omits and why.",
+        "List the operating reports, whether each is available to the caller, not permitted or depends on a module that is not installed or not enabled in this workspace, and the permissions each needs. Also lists reports this version omits and why.",
       permission: "reports:read",
       mutation: false,
       riskTier: "read",
@@ -255,10 +260,11 @@ export const serverPlugin: ServerPlugin = {
       input: z.strictObject({}),
       output: ReportCatalog,
       authorize: member,
-      handler: async (_input, ctx) => ({
-        reports: ReportId.options.map((id) => availability(actions, id, ctx)),
-        omitted,
-      }),
+      handler: async (_input, ctx) => {
+        const reports: z.infer<typeof ReportAvailability>[] = [];
+        for (const id of ReportId.options) reports.push(await availability(actions, id, ctx));
+        return { reports, omitted };
+      },
     });
     actions.register("reports", {
       name: "reports.report.get",
@@ -302,7 +308,7 @@ export const serverPlugin: ServerPlugin = {
         const tiles: z.infer<typeof ReportHeadlines>["tiles"] = [];
         for (const id of ["issues", "support", "operations", "sales", "messages", "documents"] as const) {
           if (tiles.length === 3) break;
-          if (availability(actions, id, ctx).status !== "available") continue;
+          if ((await availability(actions, id, ctx)).status !== "available") continue;
           const result = await runReport(actions, id, { weeks: 4 }, ctx);
           const tile = result.tiles.find((t) => t.key === definitions[id].headline);
           if (tile) tiles.push({ report: id, tile });

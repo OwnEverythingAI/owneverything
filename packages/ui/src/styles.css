@@ -8,7 +8,7 @@
   place-items: center;
   border-radius: 50%;
   background: color-mix(in srgb, var(--oe-avatar-hue, var(--hue-gray)) 22%, var(--card));
-  color: color-mix(in srgb, var(--oe-avatar-hue, var(--hue-gray)) 62%, var(--text));
+  color: color-mix(in srgb, var(--oe-avatar-hue, var(--hue-gray)) 55%, var(--text));
   font-weight: 600;
   line-height: 1;
   letter-spacing: 0;
@@ -72,6 +72,16 @@
 
 .oe-combobox-trigger:hover:not(:disabled) {
   background: var(--hover);
+}
+
+/* In a form the trigger is a field: as wide and as tall as the fields around it. */
+:is(.record-fields, .record-edit-form) .oe-popover-anchor:has(> .oe-combobox-trigger) {
+  display: flex;
+}
+:is(.record-fields, .record-edit-form) .oe-combobox-trigger {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-h-lg, 32px);
 }
 
 /* Inside a property list the trigger reads as plain text until hovered. */
@@ -150,11 +160,13 @@
 
 .oe-combobox-option {
   display: flex;
+  /* The list scrolls; an option keeps its height instead of shrinking into its neighbours. */
+  flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  min-height: 28px;
+  min-height: var(--control-h, 28px);
   padding: 4px 8px;
   border: 0;
   border-radius: var(--r-md);
@@ -167,14 +179,14 @@
   transition: background-color var(--fast) var(--ease);
 }
 
+/* `--hover` is too close to a popover's surface to show, most of all in dark. */
 .oe-combobox-option:hover:not(:disabled),
 .oe-combobox-option.is-active {
-  background: var(--hover);
+  background: var(--press);
 }
 
+/* The chosen option carries a check mark. */
 .oe-combobox-option.is-selected {
-  background: var(--hover);
-  color: var(--text);
   font-weight: 500;
 }
 
@@ -478,6 +490,16 @@ select.oe-filter-chip-value {
   text-align: center;
   text-overflow: clip;
 }
+/* The label around a row's checkbox makes the cell select the row. Its height is the row's, less its rule. */
+.oe-table td.oe-table-select-col > label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  height: calc(var(--row-h, 36px) - 1px);
+  margin: 0;
+  cursor: pointer;
+}
 
 .oe-table-empty {
   padding: 28px 16px;
@@ -498,13 +520,13 @@ select.oe-filter-chip-value {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h, 28px);
   padding: 0 4px 0 8px;
   border-radius: var(--r-md);
 }
 
 .oe-table-column-row:hover {
-  background: var(--hover);
+  background: var(--press);
 }
 
 .oe-table-column-row label {
@@ -648,7 +670,7 @@ select.oe-filter-chip-value {
 }
 
 .oe-toast-dismiss:hover {
-  background: var(--hover);
+  background: var(--press);
   color: var(--text);
 }
 
@@ -687,4 +709,13 @@ select.oe-filter-chip-value {
 
 .oe-autosave-btn:hover {
   background: var(--hover);
+}
+
+/* Smaller text makes phone browsers zoom into a focused field. */
+@media (max-width: 700px) {
+  .oe-combobox-search,
+  /* A picker that stands as a field reads at the size of the fields around it. */
+  :is(.record-fields, .record-edit-form, .property-list) .oe-combobox-trigger {
+    font-size: var(--text-lg, 16px);
+  }
 }

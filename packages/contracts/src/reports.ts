@@ -139,7 +139,8 @@ export const ReportAvailability = z.strictObject({
   area: ReportArea,
   title: z.string(),
   /**
-   * `not_installed`: a module it depends on is not in this installation.
+   * `not_installed`: a module it depends on is not in this installation, or
+   * its app is not enabled in this workspace.
    * `not_permitted`: the caller lacks a permission in `requires`.
    */
   status: z.enum(["available", "not_installed", "not_permitted"]),

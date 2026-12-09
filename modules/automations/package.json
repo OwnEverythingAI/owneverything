@@ -39,6 +39,7 @@
     "@phosphor-icons/react": "2.1.10",
     "@owneverything/contracts": "workspace:*",
     "@owneverything/core": "workspace:*",
+    "@owneverything/ui": "workspace:*",
     "drizzle-orm": "0.45.4",
     "zod": "^4.0.0"
   },

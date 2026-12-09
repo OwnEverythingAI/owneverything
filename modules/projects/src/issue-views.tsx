@@ -13,21 +13,26 @@ import {
   type WorkspaceMember,
 } from "@owneverything/contracts";
 import {
+  errorText,
   formatDay,
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
 import { Avatar, Combobox, Popover } from "@owneverything/ui";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { Kanban } from "@phosphor-icons/react/Kanban";
 import { List } from "@phosphor-icons/react/List";
+import { ListChecks } from "@phosphor-icons/react/ListChecks";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { BulkTaskEditor } from "./bulk-task-editor.tsx";
+import { OverdueMark, PriorityIcon } from "./priority-icon.tsx";
 import { localDate } from "./use-task-query.ts";
 import {
   categoryNames,
   defaultWorkflow,
   isClosed,
   priorityNames,
+  sentenceCase,
   statusName,
   type Workflow,
 } from "./workflow-web.ts";
@@ -41,6 +46,13 @@ type Filters = z.infer<typeof TaskQueryFilters>;
 export type Priority = keyof typeof priorityNames;
 export const priorities = ["urgent", "high", "medium", "low", "none"] as const;
 const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
+// Stable defaults: a new array on every render would re-run the effects below.
+const noCycles: Cycle[] = [];
+const noMilestones: Milestone[] = [];
+// What a tracker shows before anyone searches or filters.
+const noFilters = JSON.stringify(
+  TaskQueryFilters.parse({ includeCompleted: true }),
+);
 
 export const IssueViewState = z.object({
   layout: z.enum(["list", "board"]).default("list"),
@@ -54,31 +66,38 @@ export const IssueViewState = z.object({
   ),
 });
 export type IssueView = z.infer<typeof IssueViewState>;
-const message = (cause: unknown) =>
-  cause instanceof Error ? cause.message : "Unable to complete the action";
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement &&
   (target.isContentEditable ||
     target.closest('[contenteditable="true"]') !== null ||
     ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
 
-/** A compact priority glyph: four bars for levels, a mark for urgent. */
-export function PriorityIcon({ priority }: { priority: Priority }) {
-  const level = { none: 0, low: 1, medium: 2, high: 3, urgent: 4 }[priority];
+/** Work done out of the total, as a short bar and a figure. */
+export function Progress({
+  name,
+  done,
+  total,
+}: {
+  name: string;
+  done: number;
+  total: number;
+}) {
+  const percent = total ? Math.round((done / total) * 100) : 0;
   return (
-    <span
-      className={`priority-icon priority-${priority}`}
-      role="img"
-      aria-label={priorityNames[priority]}
-      title={priorityNames[priority]}
-    >
-      {priority === "urgent" ? (
-        "!"
-      ) : (
-        [1, 2, 3].map((bar) => (
-          <i key={bar} className={bar <= level ? "on" : ""} />
-        ))
-      )}
+    <span className="projects-progress">
+      <span
+        className="projects-progress-bar"
+        role="progressbar"
+        aria-valuenow={percent}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={`${name} progress`}
+      >
+        <span style={{ width: `${percent}%` }} />
+      </span>
+      <span aria-label={`${done} of ${total} tasks complete`}>
+        {done} / {total}
+      </span>
     </span>
   );
 }
@@ -130,15 +149,16 @@ export function IssueTracker({
   workflow,
   members,
   labels,
-  cycles = [],
-  milestones = [],
+  cycles = noCycles,
+  milestones = noMilestones,
   view,
   change,
   onCreate,
   revision,
   lockedFilters,
   clientFilter,
-  emptyMessage,
+  emptyTitle = "No tasks yet",
+  savedViewPicker = true,
 }: {
   actions: ActionClient;
   openTask(row: Row): void;
@@ -155,7 +175,10 @@ export function IssueTracker({
   revision: number;
   lockedFilters?: Partial<Filters>;
   clientFilter?: (row: Row) => boolean;
-  emptyMessage?: string;
+  /** The heading shown when the view holds no tasks and no filter is set. */
+  emptyTitle?: string;
+  /** False where the surrounding view already lists the saved views. */
+  savedViewPicker?: boolean;
 }) {
   const canWrite = actions.permissions.includes("project:write");
   const [rows, setRows] = useState<Row[]>([]);
@@ -254,7 +277,7 @@ export function IssueTracker({
         );
         setCursor(page.nextCursor);
       } catch (cause) {
-        if (id === request.current) setError(message(cause));
+        if (id === request.current) setError(errorText(cause));
       } finally {
         if (id === request.current) setLoading(false);
       }
@@ -269,11 +292,13 @@ export function IssueTracker({
   }, [query, revision, liveRevision]);
 
   const filtersKey = JSON.stringify(filters);
+  const filtered = filtersKey !== noFilters;
   useEffect(() => {
     setSelectedIds(new Set());
   }, [projectId, lockedKey, filtersKey]);
 
   useEffect(() => {
+    if (!savedViewPicker) return;
     let cancelled = false;
     void actions
       .execute("projects.taskView.list", { limit: 100 })
@@ -286,7 +311,7 @@ export function IssueTracker({
     return () => {
       cancelled = true;
     };
-  }, [actions]);
+  }, [actions, savedViewPicker]);
 
   const memberName = (row: Row) =>
     row.assigneeName ??
@@ -449,6 +474,7 @@ export function IssueTracker({
       ),
     );
     setNotice("");
+    setError("");
     try {
       const {
         cycleName: _cn,
@@ -488,8 +514,8 @@ export function IssueTracker({
       setRows((current) =>
         current.map((entry) => (entry.id === previous.id ? previous : entry)),
       );
-      setNotice(
-        `${previous.identifier} was not changed: ${message(cause)}${/changed|refresh/i.test(message(cause)) ? " Refresh to load the latest version." : ""}`,
+      setError(
+        `${previous.identifier} was not changed: ${errorText(cause)}${/changed|refresh/i.test(errorText(cause)) ? " Refresh to load the latest version." : ""}`,
       );
     }
   }
@@ -537,9 +563,11 @@ export function IssueTracker({
           };
         }),
       );
-      setNotice(`${updated.length} tasks ${describe}.`);
+      setNotice(
+        `${updated.length} ${updated.length === 1 ? "task" : "tasks"} ${describe}.`,
+      );
     } catch (cause) {
-      setError(message(cause));
+      setError(errorText(cause));
     } finally {
       setBulkBusy(false);
     }
@@ -607,6 +635,9 @@ export function IssueTracker({
     return () => document.removeEventListener("keydown", onKey);
   });
 
+  const overdue = (row: Row) =>
+    row.dueDate !== null && row.dueDate < today && !isClosed(row.statusCategory);
+
   const renderBoardCard = (row: Row) => (
     <button
       key={row.id}
@@ -646,9 +677,8 @@ export function IssueTracker({
         <span className="issue-cycle-badge">{row.cycleName}</span>
       )}
       <span className="task-footer">
-        <span
-          className={`issue-due${row.dueDate && row.dueDate < today && !isClosed(row.statusCategory) ? " work-overdue" : ""}`}
-        >
+        <span className="issue-due">
+          {overdue(row) && <OverdueMark />}
           {row.dueDate ? formatDay(row.dueDate) : "No due date"}
         </span>
         <span className="issue-card-assignee">
@@ -671,20 +701,21 @@ export function IssueTracker({
         data-task={row.identifier}
       >
         {canWrite ? (
-          <input
-            type="checkbox"
-            className="issue-row-checkbox"
-            aria-label={`Select task: ${row.title}`}
-            checked={isSelected}
-            disabled={!isSelected && selectedIds.size >= 50}
-            onChange={() => toggleSelect(row)}
-          />
+          <label className="issue-row-select">
+            <input
+              type="checkbox"
+              className="issue-row-checkbox"
+              aria-label={`Select task: ${row.title}`}
+              checked={isSelected}
+              disabled={!isSelected && selectedIds.size >= 50}
+              onChange={() => toggleSelect(row)}
+            />
+          </label>
         ) : (
           <span className="issue-row-checkbox-spacer" aria-hidden="true" />
         )}
         {canWrite ? (
           <Popover
-            role="listbox"
             ariaLabel={`Priority for ${row.title}`}
             trigger={
               <button
@@ -703,8 +734,7 @@ export function IssueTracker({
                   <button
                     key={priority}
                     type="button"
-                    role="option"
-                    aria-selected={row.priority === priority}
+                    aria-current={row.priority === priority ? "true" : undefined}
                     className={`issue-popover-option${row.priority === priority ? " is-selected" : ""}`}
                     onClick={() => {
                       close();
@@ -727,7 +757,6 @@ export function IssueTracker({
         )}
         {canWrite ? (
           <Popover
-            role="listbox"
             ariaLabel={`Status for ${row.title}`}
             trigger={
               <button
@@ -748,8 +777,7 @@ export function IssueTracker({
                   <button
                     key={status.key}
                     type="button"
-                    role="option"
-                    aria-selected={row.status === status.key}
+                    aria-current={row.status === status.key ? "true" : undefined}
                     className={`issue-popover-option${row.status === status.key ? " is-selected" : ""}`}
                     onClick={() => {
                       close();
@@ -859,7 +887,6 @@ export function IssueTracker({
         <span className="issue-cycle-cell">
           {canWrite && workspaceCycles.length > 0 ? (
             <Popover
-              role="listbox"
               ariaLabel={`Cycle for ${row.title}`}
               trigger={
                 <button
@@ -879,8 +906,7 @@ export function IssueTracker({
                 <div className="issue-popover-list">
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={!row.cycleId}
+                    aria-current={!row.cycleId ? "true" : undefined}
                     className={`issue-popover-option${!row.cycleId ? " is-selected" : ""}`}
                     onClick={() => {
                       close();
@@ -893,8 +919,7 @@ export function IssueTracker({
                     <button
                       key={cycle.id}
                       type="button"
-                      role="option"
-                      aria-selected={row.cycleId === cycle.id}
+                      aria-current={row.cycleId === cycle.id ? "true" : undefined}
                       className={`issue-popover-option${row.cycleId === cycle.id ? " is-selected" : ""}`}
                       onClick={() => {
                         close();
@@ -906,7 +931,7 @@ export function IssueTracker({
                       }}
                     >
                       <span>{cycle.name}</span>
-                      <small>{cycle.status}</small>
+                      <small>{sentenceCase(cycle.status)}</small>
                     </button>
                   ))}
                 </div>
@@ -919,9 +944,8 @@ export function IssueTracker({
         <span className="issue-estimate" title="Estimate">
           {row.estimate !== null ? `${row.estimate} pt` : ""}
         </span>
-        <span
-          className={`issue-due${row.dueDate && row.dueDate < today && !isClosed(row.statusCategory) ? " work-overdue" : ""}`}
-        >
+        <span className="issue-due">
+          {overdue(row) && <OverdueMark />}
           {row.dueDate ? formatDay(row.dueDate) : ""}
         </span>
         <span className="issue-assignee">
@@ -968,6 +992,14 @@ export function IssueTracker({
     );
   };
 
+  // A load that failed with nothing on screen has nothing to count or offer.
+  const failed = Boolean(error) && !rows.length;
+  const counted = loading
+    ? "Loading…"
+    : failed
+      ? ""
+      : `${rows.length}${cursor ? "+" : ""} ${rows.length === 1 && !cursor ? "task" : "tasks"}`;
+
   const setFilters = (next: Partial<Filters>) =>
     change({
       ...view,
@@ -1000,8 +1032,9 @@ export function IssueTracker({
           <label className="search issue-search">
             <MagnifyingGlass size={14} aria-hidden="true" />
             <input
+              type="search"
               aria-label="Search tasks"
-              placeholder="Search or KEY-12…"
+              placeholder="Search tasks…"
               maxLength={200}
               value={filters.query}
               onChange={(event) => setFilters({ query: event.target.value })}
@@ -1135,159 +1168,63 @@ export function IssueTracker({
               <option value="number">Newest</option>
             </select>
           </label>
-          <select
-            aria-label="Saved view"
-            className={`quiet${view.viewId ? " is-active" : ""}`}
-            value={view.viewId ?? ""}
-            onChange={(event) => {
-              const saved = savedViews.find(
-                (entry) => entry.id === event.target.value,
-              );
-              change(
-                saved
-                  ? {
-                      ...view,
-                      viewId: saved.id,
-                      filters: TaskQueryFilters.parse({
-                        ...saved.filters,
-                        projectId: undefined,
-                      }),
-                    }
-                  : { ...view, viewId: undefined },
-              );
-            }}
-          >
-            <option value="">
-              {savedViews.length ? "Saved views" : "No saved views"}
-            </option>
-            {savedViews.map((saved) => (
-              <option key={saved.id} value={saved.id}>
-                {saved.name}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="icon-button kbd-help"
-            aria-label="Keyboard shortcuts"
-            title="Keyboard shortcuts"
-            onClick={() => helpDialog.current?.showModal()}
-          >
-            ?
-          </button>
-        </div>
-      </div>
-      {error && <p role="alert">{error}</p>}
-      {notice && (
-        <p className="issue-notice" role="status">
-          {notice}
-        </p>
-      )}
-      {view.layout === "board" ? (
-        <div
-          className="board issue-board"
-          style={{ ["--columns" as string]: groups.length }}
-          aria-busy={loading}
-        >
-          {groups.map((group) => (
-            <section
-              className={`board-column${dropTarget === group.key ? " drop-target" : ""}`}
-              key={group.key}
-              aria-label={group.title}
-              onDragOver={(event) => {
-                if (!dragging || !statusOrder.includes(group.key)) return;
-                event.preventDefault();
-                event.dataTransfer.dropEffect = "move";
-                setDropTarget(group.key);
-              }}
-              onDragLeave={() =>
-                setDropTarget((current) =>
-                  current === group.key ? null : current,
-                )
-              }
-              onDrop={(event) => {
-                event.preventDefault();
-                // Only cards dragged from this board can be dropped here.
-                const id = dragged.current;
-                dragged.current = null;
-                setDragging(null);
-                setDropTarget(null);
-                const row = rows.find((entry) => entry.id === id);
-                // Let the browser finish the drag (dragend on the source card)
-                // before the optimistic move re-parents that card.
-                if (row && row.status !== group.key)
-                  setTimeout(
-                    () =>
-                      void save(
-                        row,
-                        { status: group.key },
-                        `moved to ${group.title}`,
-                      ),
-                    0,
-                  );
+          {savedViewPicker && (
+            <select
+              aria-label="Saved view"
+              className={`quiet${view.viewId ? " is-active" : ""}`}
+              value={view.viewId ?? ""}
+              onChange={(event) => {
+                const saved = savedViews.find(
+                  (entry) => entry.id === event.target.value,
+                );
+                change(
+                  saved
+                    ? {
+                        ...view,
+                        viewId: saved.id,
+                        filters: TaskQueryFilters.parse({
+                          ...saved.filters,
+                          projectId: undefined,
+                        }),
+                      }
+                    : { ...view, viewId: undefined },
+                );
               }}
             >
-              <div className="column-heading">
-                <span
-                  className={`status-dot status-category-${group.category}`}
-                />
-                <h2>{group.title}</h2>
-                <span className="count">{group.rows.length}</span>
-              </div>
-              {group.rows.map((row) => renderBoardCard(row))}
-              {!group.rows.length && (
-                <p className="empty-message">
-                  {loading
-                    ? "Loading…"
-                    : canWrite
-                      ? "Drop tasks here"
-                      : "No tasks"}
-                </p>
-              )}
-            </section>
-          ))}
-        </div>
-      ) : (
-        <div className="issue-list" aria-busy={loading}>
-          {groups.map((group) =>
-            group.rows.length || view.group === "status" ? (
-              <section
-                key={group.key}
-                className="issue-group"
-                aria-label={`${group.title} tasks`}
-              >
-                <h2 className="issue-group-heading">
-                  {group.category && (
-                    <span
-                      className={`status-dot status-category-${group.category}`}
-                    />
-                  )}
-                  {view.group === "priority" && group.key !== "none" && (
-                    <PriorityIcon priority={group.key as Priority} />
-                  )}
-                  {group.title}
-                  <span className="count">{group.rows.length}</span>
-                </h2>
-                {group.rows.map((row) => renderListRow(row))}
-              </section>
-            ) : null,
-          )}
-          {!loading && !rows.length && (
-            <p className="empty-message">
-              {emptyMessage ?? "No tasks match these filters."}
-            </p>
+              <option value="">
+                {savedViews.length ? "Saved views" : "No saved views"}
+              </option>
+              {savedViews.map((saved) => (
+                <option key={saved.id} value={saved.id}>
+                  {saved.name}
+                </option>
+              ))}
+            </select>
           )}
         </div>
-      )}
-      {canWrite && selectedRows.length > 0 && (
-        <div
-          className="issue-bulk-bar"
-          role="region"
-          aria-label="Bulk task actions"
+        <button
+          type="button"
+          className="icon-button keys-hint"
+          aria-label="Keyboard shortcuts"
+          title="Keyboard shortcuts"
+          onClick={() => helpDialog.current?.showModal()}
         >
-          <strong>{selectedRows.length} selected</strong>
+          ?
+        </button>
+      </div>
+      {canWrite && (
+        <BulkTaskEditor
+          actions={actions}
+          Dialog={Dialog}
+          selected={selectedRows}
+          clear={() => setSelectedIds(new Set())}
+          saved={(count) => {
+            setSelectedIds(new Set());
+            setNotice(`${count} ${count === 1 ? "task" : "tasks"} updated.`);
+            void query();
+          }}
+        >
           <Popover
-            role="listbox"
             ariaLabel="Bulk status"
             trigger={
               <button type="button" disabled={bulkBusy}>
@@ -1301,8 +1238,6 @@ export function IssueTracker({
                   <button
                     key={s.key}
                     type="button"
-                    role="option"
-                    aria-selected={false}
                     className="issue-popover-option"
                     onClick={() => {
                       close();
@@ -1319,7 +1254,6 @@ export function IssueTracker({
             )}
           </Popover>
           <Popover
-            role="listbox"
             ariaLabel="Bulk priority"
             trigger={
               <button type="button" disabled={bulkBusy}>
@@ -1333,8 +1267,6 @@ export function IssueTracker({
                   <button
                     key={p}
                     type="button"
-                    role="option"
-                    aria-selected={false}
                     className="issue-popover-option"
                     onClick={() => {
                       close();
@@ -1375,7 +1307,6 @@ export function IssueTracker({
           />
           {workspaceCycles.length > 0 && (
             <Popover
-              role="listbox"
               ariaLabel="Bulk cycle"
               trigger={
                 <button type="button" disabled={bulkBusy}>
@@ -1387,8 +1318,6 @@ export function IssueTracker({
                 <div className="issue-popover-list">
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={false}
                     className="issue-popover-option"
                     onClick={() => {
                       close();
@@ -1401,8 +1330,6 @@ export function IssueTracker({
                     <button
                       key={cycle.id}
                       type="button"
-                      role="option"
-                      aria-selected={false}
                       className="issue-popover-option"
                       onClick={() => {
                         close();
@@ -1413,7 +1340,7 @@ export function IssueTracker({
                       }}
                     >
                       <span>{cycle.name}</span>
-                      <small>{cycle.status}</small>
+                      <small>{sentenceCase(cycle.status)}</small>
                     </button>
                   ))}
                 </div>
@@ -1422,7 +1349,6 @@ export function IssueTracker({
           )}
           {selectedProjectIds.length === 1 && milestones.length > 0 && (
             <Popover
-              role="listbox"
               ariaLabel="Bulk milestone"
               trigger={
                 <button type="button" disabled={bulkBusy}>
@@ -1434,8 +1360,6 @@ export function IssueTracker({
                 <div className="issue-popover-list">
                   <button
                     type="button"
-                    role="option"
-                    aria-selected={false}
                     className="issue-popover-option"
                     onClick={() => {
                       close();
@@ -1451,8 +1375,6 @@ export function IssueTracker({
                     <button
                       key={m.id}
                       type="button"
-                      role="option"
-                      aria-selected={false}
                       className="issue-popover-option"
                       onClick={() => {
                         close();
@@ -1516,41 +1438,163 @@ export function IssueTracker({
               </div>
             )}
           </Popover>
-          <BulkTaskEditor
-            actions={actions}
-            Dialog={Dialog}
-            selected={selectedRows}
-            clear={() => setSelectedIds(new Set())}
-            saved={(count) => {
-              setSelectedIds(new Set());
-              setNotice(`${count} tasks updated.`);
-              void query();
-            }}
-          />
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => setSelectedIds(new Set())}
-          >
-            Clear
-          </button>
+        </BulkTaskEditor>
+      )}
+      {error && (
+        <p role="alert" className="notice danger projects-view-notice">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="notice success projects-view-notice">
+          <CheckCircle size={16} aria-hidden="true" />
+          <span>{notice}</span>
+        </p>
+      )}
+      {view.layout === "board" ? (
+        <div
+          className="board issue-board"
+          style={{ ["--columns" as string]: groups.length }}
+          aria-busy={loading}
+        >
+          {groups.map((group) => (
+            <section
+              className={`board-column${dropTarget === group.key ? " drop-target" : ""}`}
+              key={group.key}
+              aria-label={group.title}
+              onDragOver={(event) => {
+                if (!dragging || !statusOrder.includes(group.key)) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+                setDropTarget(group.key);
+              }}
+              onDragLeave={() =>
+                setDropTarget((current) =>
+                  current === group.key ? null : current,
+                )
+              }
+              onDrop={(event) => {
+                event.preventDefault();
+                // Only cards dragged from this board can be dropped here.
+                const id = dragged.current;
+                dragged.current = null;
+                setDragging(null);
+                setDropTarget(null);
+                const row = rows.find((entry) => entry.id === id);
+                // Let the browser finish the drag (dragend on the source card)
+                // before the optimistic move re-parents that card.
+                if (row && row.status !== group.key)
+                  setTimeout(
+                    () =>
+                      void save(
+                        row,
+                        { status: group.key },
+                        `moved to ${group.title}`,
+                      ),
+                    0,
+                  );
+              }}
+            >
+              <div className="column-heading">
+                <span
+                  className={`status-dot status-category-${group.category}`}
+                />
+                <h2>{group.title}</h2>
+                <span className="count">{group.rows.length}</span>
+              </div>
+              {group.rows.map((row) => renderBoardCard(row))}
+              {!group.rows.length && !failed && (
+                <p className="empty-message">
+                  {loading
+                    ? "Loading…"
+                    : canWrite
+                      ? "Drop tasks here"
+                      : "No tasks"}
+                </p>
+              )}
+            </section>
+          ))}
+        </div>
+      ) : (
+        <div className="issue-list" aria-busy={loading}>
+          {rows.length ? (
+            groups.map((group) =>
+              group.rows.length || view.group === "status" ? (
+                <section
+                  key={group.key}
+                  className="issue-group"
+                  aria-label={`${group.title} tasks`}
+                >
+                  <h2 className="issue-group-heading">
+                    {group.category && (
+                      <span
+                        className={`status-dot status-category-${group.category}`}
+                      />
+                    )}
+                    {view.group === "priority" && group.key !== "none" && (
+                      <PriorityIcon priority={group.key as Priority} />
+                    )}
+                    {group.title}
+                    <span className="count">{group.rows.length}</span>
+                  </h2>
+                  {group.rows.map((row) => renderListRow(row))}
+                </section>
+              ) : null,
+            )
+          ) : loading ? (
+            <p role="status" className="module-status projects-view-notice">
+              Loading tasks…
+            </p>
+          ) : (
+            !failed && (
+              <div className="empty-state">
+                <ListChecks size={20} aria-hidden="true" />
+                <h2>{filtered ? "No tasks match these filters" : emptyTitle}</h2>
+                <p>
+                  {filtered
+                    ? "Change the search or filters to see more tasks."
+                    : "Tasks show up here as they are added."}
+                </p>
+                {filtered && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      change({
+                        ...view,
+                        viewId: undefined,
+                        filters: TaskQueryFilters.parse({ includeCompleted: true }),
+                      })
+                    }
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
+            )
+          )}
         </div>
       )}
       <div className="view-footer issue-footer">
         <span>
-          {loading ? "Loading…" : `${rows.length}${cursor ? "+" : ""} tasks`} ·
-          Press ? for keyboard shortcuts
+          {counted}
+          <span className="keys-hint">
+            {counted && " · "}Press <kbd>?</kbd> for keyboard shortcuts
+          </span>
           {view.layout === "board" && canWrite
             ? " · Drag a card to change its status"
             : ""}
         </span>
         {cursor && (
           <button
+            type="button"
             className="quiet"
-            disabled={loading}
-            onClick={() => void query(cursor)}
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) void query(cursor);
+            }}
           >
-            Load more tasks
+            Load more
           </button>
         )}
       </div>

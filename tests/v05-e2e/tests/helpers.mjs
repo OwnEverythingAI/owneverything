@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { resolveContractAction } from "../lib/http.mjs";
 
 export const STARTER_NAV_LABELS = [
-  "Overview",
+  "Home",
   "Projects",
   "Documents",
   "Memory",

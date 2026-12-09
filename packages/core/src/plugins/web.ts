@@ -46,8 +46,16 @@ export interface RecordPageProps {
   presentation?: "peek" | "full";
   /** Call after a successful mutation so underlying lists can refresh. */
   onChanged(): void;
+  /**
+   * Call when the record cannot be shown (it does not exist, or the member
+   * cannot read it: `isUnavailable(cause)` on the failed load). The host then
+   * leaves out the sections other modules add to the record. Pass `false` if
+   * it loads after all.
+   */
+  onUnavailable?(unavailable?: boolean): void;
   /** Optional host presentation for unsaved edits and in-flight writes. */
   draft?: RecordDraftGuard;
+  /** Absent outside the shell. Without it a destructive action does not run. */
   confirm?: ConfirmAction;
   /** Cross-module timeline contributions matching this record and caller permissions. */
   timelineContributions?: readonly WebRecordTimelineContribution[];
@@ -65,7 +73,11 @@ export interface ConfirmationRequest {
   /** Presentation hint: `danger` marks a destructive confirmation. */
   tone?: "danger";
 }
-/** Host-owned presentation; a choice never replaces server authorization. */
+/**
+ * Host-owned presentation; a choice never replaces server authorization. A
+ * page that is given no `confirm` does not run the destructive action:
+ * `if (!(await confirm?.(request))) return;`.
+ */
 export type ConfirmAction = (request: ConfirmationRequest) => Promise<boolean>;
 
 export interface RecordDraftGuard {
@@ -222,6 +234,11 @@ export interface WebBadgeContribution {
 /** Host-supplied transport. The server resolves identity and enforces permissions. */
 export interface ActionClient {
   readonly permissions: readonly string[];
+  /**
+   * Runs an action. A refusal rejects with an `Error` whose message can be
+   * shown as it is and whose `status` is the HTTP status of the server's
+   * answer: test it with `isUnavailable`, not by reading the message.
+   */
   execute(
     name: string,
     input: unknown,
@@ -262,6 +279,11 @@ export interface WebCommandContribution {
   readonly title: string;
   readonly section?: "create" | "navigation" | "action";
   readonly keywords?: string;
+  /**
+   * One key that runs the command without opening the palette. It works on
+   * this module's pages and on pages outside any app, such as Home. On another
+   * module's page the key is that module's to use.
+   */
   readonly shortcut?: string;
   readonly permission?: string;
   run(context: WebCommandContext): void | Promise<void>;
@@ -308,12 +330,46 @@ const MONTHS = [
   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ] as const;
 /**
- * A calendar day (`YYYY-MM-DD`, or the date part of an ISO timestamp) as short
- * text: `Nov 7`, or `Nov 7, 2027` outside the current year. Fixed English month
- * names keep server and browser renders identical. Unparseable input is
- * returned unchanged.
+ * What to show when an action or a load fails: the error's own message, or
+ * one sentence when it carries none.
  */
-export function formatDay(value: string, now: Date = new Date()): string {
+export function errorText(cause: unknown): string {
+  return cause instanceof Error && cause.message
+    ? cause.message
+    : "Something went wrong. Try again.";
+}
+
+/**
+ * Whether an action failed because what it asked for is not there for this
+ * member: the record does not exist (404) or the member may not read it (403).
+ * A record view that gets this answer calls `onUnavailable()`. Any other
+ * failure, such as a lost connection, says nothing about the record.
+ */
+export function isUnavailable(cause: unknown): boolean {
+  const status =
+    typeof cause === "object" && cause !== null && "status" in cause
+      ? cause.status
+      : undefined;
+  return status === 404 || status === 403;
+}
+
+/**
+ * A calendar day as short text: `Nov 7`, or `Nov 7, 2027` outside the current
+ * year. Pass a day (`YYYY-MM-DD`) to show that day as written, or a `Date` to
+ * show the day a moment falls on in the viewer's time zone. The date part of
+ * an ISO timestamp is its UTC day, so for a moment pass `new Date(timestamp)`.
+ * Fixed English month names keep server and browser renders identical.
+ * Unparseable input is returned unchanged.
+ */
+export function formatDay(value: string | Date, now: Date = new Date()): string {
+  if (value instanceof Date) {
+    const localMonth = MONTHS[value.getMonth()];
+    if (!localMonth) return String(value);
+    const text = `${localMonth} ${value.getDate()}`;
+    return value.getFullYear() === now.getFullYear()
+      ? text
+      : `${text}, ${value.getFullYear()}`;
+  }
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(value);
   const month = match ? MONTHS[Number(match[2]) - 1] : undefined;
   if (!match || !month) return value;
@@ -322,4 +378,25 @@ export function formatDay(value: string, now: Date = new Date()): string {
   return year === now.getUTCFullYear()
     ? `${month} ${day}`
     : `${month} ${day}, ${year}`;
+}
+
+/**
+ * A timestamp as short text in the viewer's time zone: `Nov 7, 4:28 PM`, or
+ * `Nov 7, 2027, 4:28 PM` outside the current year. Use it for values rendered
+ * in the browser after load; a server render would use the server's zone.
+ * Unparseable input is returned unchanged.
+ */
+export function formatDateTime(
+  value: string | number | Date,
+  now: Date = new Date(),
+): string {
+  const date = value instanceof Date ? value : new Date(value);
+  const month = MONTHS[date.getMonth()];
+  if (Number.isNaN(date.getTime()) || !month) return String(value);
+  const hours = date.getHours();
+  const time = `${hours % 12 || 12}:${String(date.getMinutes()).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+  const day = `${month} ${date.getDate()}`;
+  return date.getFullYear() === now.getFullYear()
+    ? `${day}, ${time}`
+    : `${day}, ${date.getFullYear()}, ${time}`;
 }

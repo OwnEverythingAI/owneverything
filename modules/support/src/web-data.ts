@@ -61,10 +61,6 @@ export const priorities = {
   high: "High",
   urgent: "Urgent",
 } as const;
-export const errorText = (e: unknown) =>
-  e instanceof Error ? e.message : "Unable to complete the action";
-export const stamp = (value: string) =>
-  value.slice(0, 16).replace("T", " ") + " UTC";
 export const initialOptions: Options = {
   companies: [],
   projects: [],

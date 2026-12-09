@@ -1,0 +1,137 @@
+/*
+ * Notifications. The frame, list table, badges, notices, forms and empty
+ * states come from the host design system; this file adds only what is
+ * specific to the notification list, its Home tab and the quiet settings.
+ */
+
+/* The shared rule places a page's notices; on Home a notice keeps the same gap above it. */
+.notifications-home > .notice {
+  margin-block: 12px 0;
+}
+
+/* ───────────────────────── List ───────────────────────── */
+
+/*
+ * The title and its one line of context share the row; the context truncates
+ * first. As the list narrows, the columns the filters already express drop
+ * out, then the time moves under the title, so the title and the mark-done
+ * button stay on screen.
+ */
+.notifications-page .view-body,
+.notifications-home > .table-scroll {
+  container: notifications-list / inline-size;
+}
+.notifications-table td.notifications-subject {
+  width: 100%;
+  max-width: 0;
+}
+@container notifications-list (max-width: 760px) {
+  .notifications-table .notifications-kind {
+    display: none;
+  }
+}
+@container notifications-list (max-width: 600px) {
+  .notifications-table .notifications-source {
+    display: none;
+  }
+}
+.notifications-received-line {
+  display: none;
+  font-size: var(--text-sm);
+}
+@container notifications-list (max-width: 420px) {
+  .notifications-table .notifications-received {
+    display: none;
+  }
+  .notifications-table td.notifications-subject {
+    padding-block: 6px;
+  }
+  .notifications-received-line {
+    display: block;
+  }
+}
+.notifications-subject > div {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.notifications-subject .record-link {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.notifications-subject > div > span {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+}
+.record-link.notifications-done {
+  color: var(--muted);
+  font-weight: 400;
+}
+/* The row the keyboard will act on. */
+.notifications-table tbody tr:focus-within td {
+  background: var(--hover);
+}
+.notifications-table tbody tr.selected:focus-within td {
+  background: var(--selected);
+}
+
+/* The count on the left; keyboard hints and paging on the right. */
+.notifications-page .view-footer,
+.notifications-home .table-footer {
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding-block: 4px;
+}
+/* With its paging button, the page footer stays the height of the frame's. */
+.notifications-page .view-footer {
+  padding-block: 2px;
+}
+/* The key groups. No `display` here: the shared `keys-hint` takes the hint away on a phone. */
+.notifications-keys > span {
+  white-space: nowrap;
+}
+.notifications-keys > span + span {
+  margin-left: 12px;
+}
+.notifications-paging {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: auto;
+}
+
+/* ───────────────────────── Home tab ───────────────────────── */
+
+/* Home supplies the gutter; the toolbar starts on the column edge, like the table. */
+.notifications-home > .view-toolbar {
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+.notifications-home > .view-toolbar .view-toolbar-group {
+  flex-wrap: wrap;
+}
+/* The selection bar's buttons start on the column edge too. */
+.notifications-home > .work-queue-selection {
+  padding-inline: 0;
+}
+
+/* ───────────────────────── Quiet settings ───────────────────────── */
+
+.notifications-quiet-list {
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px 16px;
+}
+.notifications-quiet > .notice {
+  margin: 16px 0 0;
+}
+/* The closing sentence reads the same on the page and in the Home dialog. */
+.notifications-quiet-note {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: var(--text-base);
+  line-height: 1.5;
+}

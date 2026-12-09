@@ -1,4 +1,9 @@
+import { Archive } from "@phosphor-icons/react/Archive";
+import { ArrowCounterClockwise } from "@phosphor-icons/react/ArrowCounterClockwise";
 import { Brain } from "@phosphor-icons/react/Brain";
+import { Hash } from "@phosphor-icons/react/Hash";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { Plus } from "@phosphor-icons/react/Plus";
 import { useEffect, useRef, useState } from "react";
 import {
   ListMemoryEntriesResult,
@@ -8,60 +13,40 @@ import {
   SearchMemoryEntriesResult,
   type MemoryEntrySearchHit,
 } from "@owneverything/contracts";
-import type {
-  ActionClient,
-  ConfirmAction,
-  ModulePageProps,
-  RecordNavigation,
+import {
+  errorText,
+  formatDateTime,
+  formatDay,
+  type ActionClient,
+  type ConfirmAction,
+  type ModulePageProps,
+  type RecordNavigation,
 } from "@owneverything/core/web";
 import { MemoryInterviewDialog } from "./memory-interview.tsx";
+import {
+  KIND_LABELS,
+  KIND_TITLES,
+  SCOPE_LABELS,
+  parseTagsInput,
+  scopeText,
+} from "./web-shared.ts";
 
-const KIND_LABELS: Record<MemoryEntry["kind"], string> = {
-  fact: "Fact",
-  decision: "Decision",
-  playbook: "Playbook",
-  learning: "Learning",
-};
-
-const SCOPE_LABELS: Record<MemoryEntry["scopeKind"], string> = {
-  workspace: "Workspace",
-  customer: "Customer",
-  project: "Project",
-};
-
-const SOURCE_LABELS: Record<MemoryEntry["sourceKind"], string> = {
-  manual: "Manual",
-  agent: "Agent",
-  slack_thread: "Slack thread",
-  external: "External",
-};
-
-function parseTagsInput(raw: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of raw.split(",")) {
-    const clean = part.trim().toLowerCase();
-    if (!clean || seen.has(clean)) continue;
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
-}
-
+/** One knowledge view: every entry, or the entries of the kind chosen in the sidebar. */
 export function KnowledgePanel({
   actions,
+  kind,
   records,
   confirm,
   Dialog = "dialog",
 }: {
   actions: ActionClient;
+  kind: MemoryEntry["kind"] | null;
   records?: RecordNavigation | undefined;
   confirm?: ConfirmAction | undefined;
   Dialog?: ModulePageProps["Dialog"];
 }) {
   const [searchInput, setSearchInput] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [kindFilter, setKindFilter] = useState<"" | MemoryEntry["kind"]>("");
   const [scopeFilter, setScopeFilter] = useState<
     "" | MemoryEntry["scopeKind"]
   >("");
@@ -75,7 +60,7 @@ export function KnowledgePanel({
     Array<MemoryEntry | MemoryEntrySearchHit>
   >([]);
   const [after, setAfter] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
@@ -104,28 +89,59 @@ export function KnowledgePanel({
 
   const epoch = useRef(0);
   const canWrite = actions.permissions.includes("memory:write");
+  const activeTag = tagFilter.trim().toLowerCase();
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchInput), 180);
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  // The dialog stays mounted so closing it returns focus to the button that opened it.
   useEffect(() => {
+    const node = dialogRef.current;
+    if (!node) return;
     if (createOpen) {
-      dialogRef.current?.showModal();
-    } else {
-      dialogRef.current?.close();
+      if (!node.open) node.showModal();
+    } else if (node.open) {
+      node.close();
     }
   }, [createOpen]);
 
   const hasFilters = Boolean(
     searchInput.trim() ||
-      kindFilter ||
       scopeFilter ||
       scopeIdFilter.trim() ||
-      tagFilter.trim() ||
+      activeTag ||
       statusFilter !== "active",
   );
+
+  function clearFilters() {
+    setSearchInput("");
+    setDebouncedQuery("");
+    setScopeFilter("");
+    setScopeIdFilter("");
+    setTagFilter("");
+    setStatusFilter("active");
+  }
+
+  // A cancelled entry is discarded, so the dialog opens empty the next time.
+  function closeCreate() {
+    setCreateTitle("");
+    setCreateKind("fact");
+    setCreateScopeKind("workspace");
+    setCreateScopeId("");
+    setCreateScopeLabel("");
+    setCreateTags("");
+    setCreateSourceRef("");
+    setCreateBody("");
+    setCreateError("");
+    setCreateOpen(false);
+  }
+
+  function openInterview() {
+    setInterviewNotice("");
+    setInterviewOpen(true);
+  }
 
   function buildQueryPayload(cursor?: string) {
     const query = debouncedQuery.trim();
@@ -134,13 +150,19 @@ export function KnowledgePanel({
       limit: 20,
     };
     if (query) payload.query = query;
-    if (kindFilter) payload.kind = kindFilter;
+    if (kind) payload.kind = kind;
     if (scopeFilter) payload.scopeKind = scopeFilter;
     if (scopeIdFilter.trim()) payload.scopeId = scopeIdFilter.trim();
-    if (tagFilter.trim()) payload.tag = tagFilter.trim().toLowerCase();
+    if (activeTag) payload.tag = activeTag;
     if (cursor) payload.after = cursor;
     return { isSearch: Boolean(query), payload };
   }
+
+  // Another kind is another list: do not show the previous view's rows under its title.
+  useEffect(() => {
+    setEntries([]);
+    setAfter(null);
+  }, [kind]);
 
   useEffect(() => {
     const current = ++epoch.current;
@@ -158,9 +180,7 @@ export function KnowledgePanel({
         setAfter(page.nextAfter);
       })
       .catch((cause) => {
-        if (current === epoch.current) {
-          setError(cause instanceof Error ? cause.message : String(cause));
-        }
+        if (current === epoch.current) setError(errorText(cause));
       })
       .finally(() => {
         if (current === epoch.current) setLoading(false);
@@ -170,8 +190,8 @@ export function KnowledgePanel({
     };
   }, [
     actions,
+    kind,
     debouncedQuery,
-    kindFilter,
     scopeFilter,
     scopeIdFilter,
     tagFilter,
@@ -200,9 +220,7 @@ export function KnowledgePanel({
       ]);
       setAfter(page.nextAfter);
     } catch (cause) {
-      if (current === epoch.current) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      }
+      if (current === epoch.current) setError(errorText(cause));
     } finally {
       if (current === epoch.current) setLoading(false);
     }
@@ -210,15 +228,15 @@ export function KnowledgePanel({
 
   async function toggleArchive(entry: MemoryEntry, archived: boolean) {
     if (busy) return;
-    if (archived) {
-      const req = {
+    if (
+      archived &&
+      !(await confirm?.({
         title: "Archive knowledge entry",
-        message: `Archive "${entry.title}"?`,
+        message: `Archive "${entry.title}"? It stays available under the Archived status and can be restored.`,
         confirmLabel: "Archive",
-      };
-      const ok = confirm ? await confirm(req) : window.confirm(req.message);
-      if (!ok) return;
-    }
+      }))
+    )
+      return;
     const input = {
       id: entry.id,
       expectedVersion: entry.version,
@@ -235,344 +253,328 @@ export function KnowledgePanel({
       rowMutationKey.current = null;
       setRevision((v) => v + 1);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(errorText(cause));
     } finally {
       setBusy(false);
     }
   }
 
-  return (
-    <div className="memory-knowledge">
-      <div className="module-toolbar memory-knowledge-toolbar">
-        <label className="memory-search-label">
-          Search memory
-          <input
-            type="search"
-            aria-label="Search memory"
-            placeholder="Search facts, decisions, playbooks, learnings…"
-            maxLength={300}
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                setDebouncedQuery(searchInput);
-              }
-            }}
-          />
-        </label>
-        <button
-          className="quiet"
-          type="button"
-          disabled={loading}
-          onClick={() => setRevision((v) => v + 1)}
-        >
-          Refresh
-        </button>
-        {canWrite && (
-          <>
-            <button
-              type="button"
-              onClick={() => {
-                setInterviewNotice("");
-                setInterviewOpen(true);
-              }}
-            >
-              Interview me
-            </button>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setCreateError("");
-                setCreateOpen(true);
-              }}
-            >
-              New knowledge entry
-            </button>
-          </>
-        )}
-      </div>
+  const kindOptions = MemoryEntryKind.options.map((value) => (
+    <option key={value} value={value}>
+      {KIND_LABELS[value]}
+    </option>
+  ));
+  const scopeOptions = MemoryScopeKind.options.map((value) => (
+    <option key={value} value={value}>
+      {SCOPE_LABELS[value]}
+    </option>
+  ));
 
-      <div className="notification-filters memory-filters">
-        <div className="memory-filter-field">
-          <label htmlFor="memory-filter-kind">Kind</label>
-          <select
-            id="memory-filter-kind"
-            value={kindFilter}
-            onChange={(e) =>
-              setKindFilter(
-                e.target.value ? MemoryEntryKind.parse(e.target.value) : "",
-              )
-            }
-          >
-            <option value="">All kinds</option>
-            <option value="fact">Fact</option>
-            <option value="decision">Decision</option>
-            <option value="playbook">Playbook</option>
-            <option value="learning">Learning</option>
-          </select>
+  return (
+    <>
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="memory-title">{kind ? KIND_TITLES[kind] : "All entries"}</h1>
+          {(entries.length > 0 || (!loading && !error)) && (
+            <span className="count">
+              {entries.length}
+              {after ? "+" : ""}
+            </span>
+          )}
         </div>
-        <div className="memory-filter-field">
-          <label htmlFor="memory-filter-scope">Scope</label>
-          <select
-            id="memory-filter-scope"
-            value={scopeFilter}
-            onChange={(e) =>
-              setScopeFilter(
-                e.target.value ? MemoryScopeKind.parse(e.target.value) : "",
-              )
-            }
-          >
-            <option value="">All scopes</option>
-            <option value="workspace">Workspace</option>
-            <option value="customer">Customer</option>
-            <option value="project">Project</option>
-          </select>
-        </div>
-        <label>
-          Scope ID
-          <input
-            aria-label="Scope ID"
-            placeholder="Filter by scope ID"
-            value={scopeIdFilter}
-            onChange={(e) => setScopeIdFilter(e.target.value)}
-          />
-        </label>
-        <label>
-          Tag
-          <input
-            aria-label="Tag"
-            placeholder="Filter by tag"
-            value={tagFilter}
-            onChange={(e) => setTagFilter(e.target.value)}
-          />
-        </label>
-        <div className="memory-filter-field">
-          <label htmlFor="memory-filter-status">Status</label>
-          <select
-            id="memory-filter-status"
-            value={statusFilter}
-            onChange={(e) =>
-              setStatusFilter(
-                e.target.value as "active" | "archived" | "all",
-              )
-            }
-          >
-            <option value="active">Active</option>
-            <option value="archived">Archived</option>
-            <option value="all">All</option>
-          </select>
-        </div>
-        {hasFilters && (
+        <div className="toolbar-actions">
           <button
             type="button"
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
             onClick={() => {
-              setSearchInput("");
-              setDebouncedQuery("");
-              setKindFilter("");
-              setScopeFilter("");
-              setScopeIdFilter("");
-              setTagFilter("");
-              setStatusFilter("active");
+              if (!loading) setRevision((v) => v + 1);
             }}
           >
-            Clear filters
+            Refresh
           </button>
-        )}
+          {canWrite && (
+            <>
+              <button type="button" className="quiet" onClick={openInterview}>
+                Interview me
+              </button>
+              <button
+                type="button"
+                className="primary"
+                onClick={() => {
+                  // An entry created from a kind's view starts as that kind.
+                  if (kind) setCreateKind(kind);
+                  setCreateOpen(true);
+                }}
+              >
+                <Plus size={14} weight="bold" aria-hidden="true" />
+                New entry
+              </button>
+            </>
+          )}
+        </div>
+      </header>
+
+      <div className="view-toolbar memory-toolbar">
+        <div className="view-toolbar-group">
+          <label className="search memory-search">
+            <MagnifyingGlass size={14} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search memory"
+              placeholder="Search entries…"
+              maxLength={300}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  setDebouncedQuery(searchInput);
+                }
+              }}
+            />
+          </label>
+        </div>
+        <div className="view-toolbar-group memory-filters">
+          <select
+            aria-label="Scope"
+            className={`quiet${scopeFilter ? " is-active" : ""}`}
+            value={scopeFilter}
+            onChange={(e) => {
+              const next = e.target.value
+                ? MemoryScopeKind.parse(e.target.value)
+                : "";
+              setScopeFilter(next);
+              // Only a customer or a project scope carries an ID.
+              if (next === "" || next === "workspace") setScopeIdFilter("");
+            }}
+          >
+            <option value="">All scopes</option>
+            {scopeOptions}
+          </select>
+          {(scopeFilter === "customer" || scopeFilter === "project") && (
+            <label className="search memory-filter-field">
+              <input
+                aria-label="Scope ID"
+                placeholder={`${SCOPE_LABELS[scopeFilter]} ID`}
+                maxLength={200}
+                value={scopeIdFilter}
+                onChange={(e) => setScopeIdFilter(e.target.value)}
+              />
+            </label>
+          )}
+          <label className="search memory-filter-field">
+            <Hash size={14} aria-hidden="true" />
+            <input
+              aria-label="Tag"
+              placeholder="Any tag"
+              maxLength={60}
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+            />
+          </label>
+          <label className="select-prefixed">
+            <span>Status</span>
+            <select
+              className="quiet"
+              aria-label="Status"
+              value={statusFilter}
+              onChange={(e) =>
+                setStatusFilter(
+                  e.target.value as "active" | "archived" | "all",
+                )
+              }
+            >
+              <option value="active">Active</option>
+              <option value="archived">Archived</option>
+              <option value="all">All</option>
+            </select>
+          </label>
+          {hasFilters && (
+            <button type="button" className="quiet" onClick={clearFilters}>
+              Clear filters
+            </button>
+          )}
+        </div>
       </div>
 
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
       {interviewNotice && (
-        <p role="status" className="record-caption">
+        <p className="notice success" role="status">
           {interviewNotice}
         </p>
       )}
-      {loading && (
+      {loading && entries.length === 0 && (
         <p role="status" className="module-status">
-          Loading business memory…
+          Loading entries…
         </p>
       )}
 
-      {entries.length > 0 ? (
-        <ul className="memory-entry-list" aria-label="Knowledge entries">
-          {entries.map((entry) => (
-            <li
-              key={entry.id}
-              className={`memory-entry-card${
-                entry.status === "archived" ? " archived" : ""
-              }`}
-            >
-              <div className="memory-entry-card-head">
-                <button
-                  type="button"
-                  className="record-link memory-entry-title"
-                  disabled={!records}
-                  onClick={() =>
-                    records?.open({
-                      module: "memory",
-                      type: "entry",
-                      id: entry.id,
-                    })
-                  }
-                >
-                  {entry.title}
-                </button>
-                <div className="memory-entry-badges">
-                  <span className={`memory-badge memory-kind-${entry.kind}`}>
-                    {KIND_LABELS[entry.kind]}
-                  </span>
-                  <span
-                    className={`memory-badge memory-scope-${entry.scopeKind}`}
-                  >
-                    {SCOPE_LABELS[entry.scopeKind]}
-                    {entry.scopeLabel || entry.scopeId
-                      ? `: ${entry.scopeLabel ?? entry.scopeId}`
-                      : ""}
-                  </span>
-                  <span
-                    className={`memory-badge ${
-                      entry.status === "archived"
-                        ? "memory-badge-archived"
-                        : "memory-badge-active"
-                    }`}
-                  >
-                    {entry.status === "archived" ? "Archived" : "Active"}
-                  </span>
-                </div>
-              </div>
-
-              <p className="memory-entry-excerpt">{entry.body}</p>
-
-              {entry.tags.length > 0 && (
-                <div className="memory-tags">
-                  {entry.tags.map((tag) => (
-                    <button
-                      key={tag}
-                      type="button"
-                      className={`memory-tag${
-                        tagFilter.trim().toLowerCase() === tag ? " active" : ""
-                      }`}
-                      onClick={() =>
-                        setTagFilter((prev) =>
-                          prev.trim().toLowerCase() === tag ? "" : tag,
-                        )
-                      }
+      <div className="view-body" aria-busy={loading}>
+        {entries.length > 0 ? (
+          <table className="list-table memory-entries" aria-label="Knowledge entries">
+            <thead>
+              <tr>
+                <th>Entry</th>
+                {!kind && <th className="memory-col-kind">Kind</th>}
+                <th className="memory-col-medium">Scope</th>
+                <th className="memory-col-wide">Tags</th>
+                <th className="memory-col-narrow">Updated</th>
+                {canWrite && (
+                  <th className="actions-col">
+                    <span className="sr-only">Actions</span>
+                  </th>
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {entries.map((entry) => (
+                <tr key={entry.id}>
+                  <td className="memory-title-cell">
+                    <div>
+                      <span className="memory-title-main">
+                        <button
+                          type="button"
+                          className="record-link"
+                          disabled={!records}
+                          onClick={() =>
+                            records?.open({
+                              module: "memory",
+                              type: "entry",
+                              id: entry.id,
+                            })
+                          }
+                        >
+                          <span>{entry.title}</span>
+                        </button>
+                        {entry.status === "archived" && (
+                          <span className="badge">Archived</span>
+                        )}
+                      </span>
+                      <span className="memory-entry-excerpt">
+                        {entry.body.slice(0, 200)}
+                      </span>
+                    </div>
+                  </td>
+                  {!kind && (
+                    <td className="memory-col-kind">
+                      <span className="badge">{KIND_LABELS[entry.kind]}</span>
+                    </td>
+                  )}
+                  <td className="muted memory-col-medium">{scopeText(entry)}</td>
+                  <td className="memory-col-wide">
+                    {entry.tags.length > 0 && (
+                      <span className="label-chips">
+                        {entry.tags.slice(0, 3).map((tag) => (
+                          <button
+                            key={tag}
+                            type="button"
+                            className="label-chip memory-tag"
+                            title={`Filter by tag: ${tag}`}
+                            aria-pressed={activeTag === tag}
+                            onClick={() =>
+                              setTagFilter(activeTag === tag ? "" : tag)
+                            }
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                        {entry.tags.length > 3 && (
+                          <span className="count">
+                            +{entry.tags.length - 3}
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </td>
+                  <td className="memory-col-narrow">
+                    <time
+                      dateTime={entry.updatedAt}
+                      title={formatDateTime(entry.updatedAt)}
                     >
-                      #{tag}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="memory-entry-card-foot">
-                <span className="record-caption">
-                  {SOURCE_LABELS[entry.sourceKind]} ·{" "}
-                  {entry.updatedByName ?? entry.updatedById} ({entry.updatedByKind}) ·
-                  v{entry.version} · Updated{" "}
-                  {new Date(entry.updatedAt).toLocaleDateString()}
-                </span>
-                <div className="memory-entry-row-actions">
-                  <button
-                    type="button"
-                    disabled={!records}
-                    onClick={() =>
-                      records?.open({
-                        module: "memory",
-                        type: "entry",
-                        id: entry.id,
-                      })
-                    }
-                  >
-                    Inspect & history
-                  </button>
-                  {canWrite &&
-                    (entry.status === "active" ? (
-                      <button
-                        className="danger"
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void toggleArchive(entry, true)}
-                      >
-                        Archive
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void toggleArchive(entry, false)}
-                      >
-                        Restore
-                      </button>
-                    ))}
-                </div>
-              </div>
-            </li>
-          ))}
-        </ul>
-      ) : (
-        !loading && (
-          <div className="empty-state">
-            <Brain size={20} aria-hidden />
-            <h3>
-              {hasFilters
-                ? "No knowledge entries match your current search or filters."
-                : "No knowledge entries yet."}
-            </h3>
-            <p>
-              {hasFilters
-                ? "Reset the filters to see every active entry."
-                : "Capture a fact, decision, playbook, or learning so people and agents share the same context."}
-            </p>
-            {hasFilters ? (
+                      {formatDay(new Date(entry.updatedAt))}
+                    </time>
+                  </td>
+                  {canWrite && (
+                    <td className="actions-col">
+                      {entry.status === "active" ? (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`Archive ${entry.title}`}
+                          title="Archive"
+                          disabled={busy}
+                          onClick={() => void toggleArchive(entry, true)}
+                        >
+                          <Archive size={16} aria-hidden="true" />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={`Restore ${entry.title}`}
+                          title="Restore"
+                          disabled={busy}
+                          onClick={() => void toggleArchive(entry, false)}
+                        >
+                          <ArrowCounterClockwise size={16} aria-hidden="true" />
+                        </button>
+                      )}
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          !loading &&
+          !error && (
+            <div className="empty-state">
+              <Brain size={20} aria-hidden="true" />
+              <h2>
+                {hasFilters
+                  ? "No entries match"
+                  : kind
+                    ? `No ${KIND_TITLES[kind].toLowerCase()} yet`
+                    : "No knowledge entries yet"}
+              </h2>
               <p>
+                {hasFilters
+                  ? "Change the search or clear the filters to see more."
+                  : kind
+                    ? `Entries saved as ${KIND_TITLES[kind].toLowerCase()} appear here.`
+                    : canWrite
+                      ? "Facts, decisions, playbooks and learnings appear here for people and agents to use. A short interview adds the first ones."
+                      : "Facts, decisions, playbooks and learnings appear here when an owner or editor adds them."}
+              </p>
+              {!hasFilters && !kind && canWrite && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setSearchInput("");
-                    setDebouncedQuery("");
-                    setKindFilter("");
-                    setScopeFilter("");
-                    setScopeIdFilter("");
-                    setTagFilter("");
-                    setStatusFilter("active");
-                  }}
+                  className="primary"
+                  onClick={openInterview}
                 >
-                  Reset search &amp; filters
+                  Interview me
                 </button>
-              </p>
-            ) : (
-              canWrite && (
-                <div className="empty-state-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    onClick={() => {
-                      setInterviewNotice("");
-                      setInterviewOpen(true);
-                    }}
-                  >
-                    Interview me
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCreateError("");
-                      setCreateOpen(true);
-                    }}
-                  >
-                    Create first entry
-                  </button>
-                </div>
-              )
-            )}
-          </div>
-        )
-      )}
+              )}
+            </div>
+          )
+        )}
+      </div>
 
       {after && (
-        <div className="module-section-footer">
-          <button type="button" disabled={loading} onClick={() => void loadMore()}>
-            Load more entries
+        <div className="view-footer">
+          <span>{entries.length}+ entries</span>
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={loading}
+            onClick={() => void loadMore()}
+          >
+            Load more
           </button>
         </div>
       )}
@@ -585,210 +587,197 @@ export function KnowledgePanel({
         onSaved={(createdCount) => {
           setInterviewOpen(false);
           setInterviewNotice(
-            `Saved ${createdCount} business memory ${createdCount === 1 ? "entry" : "entries"} from your interview.`,
+            `Saved ${createdCount} ${createdCount === 1 ? "entry" : "entries"} from your interview.`,
           );
           setRevision((v) => v + 1);
         }}
       />
 
-      {createOpen && (
-        <Dialog
-          ref={dialogRef}
-          aria-label="New knowledge entry"
-          aria-busy={busy}
-          onCancel={(e) => {
+      <Dialog
+        ref={dialogRef}
+        aria-label="New entry"
+        aria-busy={busy}
+        onCancel={(e) => {
+          e.preventDefault();
+          if (!busy) closeCreate();
+        }}
+      >
+        <form
+          className="record-edit-form"
+          onSubmit={async (e) => {
             e.preventDefault();
-            if (!busy) setCreateOpen(false);
+            if (busy) return;
+            const input = {
+              kind: createKind,
+              title: createTitle.trim(),
+              body: createBody.trim(),
+              scopeKind: createScopeKind,
+              ...(createScopeKind !== "workspace" && createScopeId.trim()
+                ? { scopeId: createScopeId.trim() }
+                : {}),
+              ...(createScopeLabel.trim()
+                ? { scopeLabel: createScopeLabel.trim() }
+                : {}),
+              tags: parseTagsInput(createTags),
+              sourceKind: "manual" as const,
+              ...(createSourceRef.trim()
+                ? { sourceRef: createSourceRef.trim() }
+                : {}),
+            };
+            const fingerprint = JSON.stringify(input);
+            if (createKeyRef.current?.fingerprint !== fingerprint) {
+              createKeyRef.current = {
+                fingerprint,
+                key: crypto.randomUUID(),
+              };
+            }
+            setBusy(true);
+            setCreateError("");
+            try {
+              await actions.execute(
+                "memory.entry.create",
+                input,
+                createKeyRef.current.key,
+              );
+              createKeyRef.current = null;
+              closeCreate();
+              setRevision((v) => v + 1);
+            } catch (cause) {
+              setCreateError(errorText(cause));
+            } finally {
+              setBusy(false);
+            }
           }}
         >
-          <form
-            className="record-edit-form"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (busy) return;
-              const input = {
-                kind: createKind,
-                title: createTitle.trim(),
-                body: createBody.trim(),
-                scopeKind: createScopeKind,
-                ...(createScopeKind !== "workspace" && createScopeId.trim()
-                  ? { scopeId: createScopeId.trim() }
-                  : {}),
-                ...(createScopeLabel.trim()
-                  ? { scopeLabel: createScopeLabel.trim() }
-                  : {}),
-                tags: parseTagsInput(createTags),
-                sourceKind: "manual" as const,
-                ...(createSourceRef.trim()
-                  ? { sourceRef: createSourceRef.trim() }
-                  : {}),
-              };
-              const fingerprint = JSON.stringify(input);
-              if (createKeyRef.current?.fingerprint !== fingerprint) {
-                createKeyRef.current = {
-                  fingerprint,
-                  key: crypto.randomUUID(),
-                };
-              }
-              setBusy(true);
-              setCreateError("");
-              try {
-                await actions.execute(
-                  "memory.entry.create",
-                  input,
-                  createKeyRef.current.key,
-                );
-                createKeyRef.current = null;
-                setCreateTitle("");
-                setCreateKind("fact");
-                setCreateScopeKind("workspace");
-                setCreateScopeId("");
-                setCreateScopeLabel("");
-                setCreateTags("");
-                setCreateSourceRef("");
-                setCreateBody("");
-                setCreateOpen(false);
-                setRevision((v) => v + 1);
-              } catch (cause) {
-                setCreateError(
-                  cause instanceof Error ? cause.message : String(cause),
-                );
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            <h2>New knowledge entry</h2>
-            <p className="record-caption">
-              Record structured company knowledge readable and updatable by
-              workspace members and authorized agents.
-            </p>
-            <fieldset className="record-fields" disabled={busy}>
-              <label>
-                Title
-                <input
-                  required
-                  maxLength={200}
-                  value={createTitle}
-                  onChange={(e) => setCreateTitle(e.target.value)}
-                  placeholder="e.g. Harbor Logistics SSO requirement"
-                />
-              </label>
-              <div className="record-field-pair">
-                <div className="memory-form-field">
-                  <label htmlFor="memory-create-kind">Kind</label>
-                  <select
-                    id="memory-create-kind"
-                    value={createKind}
-                    onChange={(e) =>
-                      setCreateKind(MemoryEntryKind.parse(e.target.value))
-                    }
-                  >
-                    <option value="fact">Fact</option>
-                    <option value="decision">Decision</option>
-                    <option value="playbook">Playbook</option>
-                    <option value="learning">Learning</option>
-                  </select>
-                </div>
-                <div className="memory-form-field">
-                  <label htmlFor="memory-create-scope">Scope</label>
-                  <select
-                    id="memory-create-scope"
-                    value={createScopeKind}
-                    onChange={(e) => {
-                      const next = MemoryScopeKind.parse(e.target.value);
-                      setCreateScopeKind(next);
-                      if (next === "workspace") setCreateScopeId("");
-                    }}
-                  >
-                    <option value="workspace">Workspace</option>
-                    <option value="customer">Customer</option>
-                    <option value="project">Project</option>
-                  </select>
-                </div>
+          <h2>New entry</h2>
+          <p>
+            Workspace members and authorized agents can read and update this
+            entry.
+          </p>
+          <fieldset className="record-fields" disabled={busy}>
+            <label>
+              Title
+              <input
+                required
+                maxLength={200}
+                value={createTitle}
+                onChange={(e) => setCreateTitle(e.target.value)}
+                placeholder="e.g. Harbor Logistics SSO requirement"
+              />
+            </label>
+            <div className="record-field-pair">
+              <div className="memory-form-field">
+                <label htmlFor="memory-create-kind">Kind</label>
+                <select
+                  id="memory-create-kind"
+                  value={createKind}
+                  onChange={(e) =>
+                    setCreateKind(MemoryEntryKind.parse(e.target.value))
+                  }
+                >
+                  {kindOptions}
+                </select>
               </div>
-              {createScopeKind !== "workspace" && (
-                <div className="record-field-pair">
-                  <label>
-                    Scope ID (optional)
-                    <input
-                      maxLength={200}
-                      value={createScopeId}
-                      onChange={(e) => setCreateScopeId(e.target.value)}
-                      placeholder="Customer or project ID"
-                    />
-                  </label>
-                  <label>
-                    Scope label (optional)
-                    <input
-                      maxLength={200}
-                      value={createScopeLabel}
-                      onChange={(e) => setCreateScopeLabel(e.target.value)}
-                      placeholder="e.g. Harbor Logistics"
-                    />
-                  </label>
-                </div>
-              )}
-              {createScopeKind === "workspace" && (
+              <div className="memory-form-field">
+                <label htmlFor="memory-create-scope">Scope</label>
+                <select
+                  id="memory-create-scope"
+                  value={createScopeKind}
+                  onChange={(e) => {
+                    const next = MemoryScopeKind.parse(e.target.value);
+                    setCreateScopeKind(next);
+                    if (next === "workspace") setCreateScopeId("");
+                  }}
+                >
+                  {scopeOptions}
+                </select>
+              </div>
+            </div>
+            {createScopeKind !== "workspace" && (
+              <div className="record-field-pair">
                 <label>
-                  Scope label (optional)
+                  Scope ID
+                  <input
+                    maxLength={200}
+                    value={createScopeId}
+                    onChange={(e) => setCreateScopeId(e.target.value)}
+                    placeholder="Customer or project ID"
+                  />
+                </label>
+                <label>
+                  Scope label
                   <input
                     maxLength={200}
                     value={createScopeLabel}
                     onChange={(e) => setCreateScopeLabel(e.target.value)}
-                    placeholder="e.g. Security, Onboarding"
-                  />
-                </label>
-              )}
-              <div className="record-field-pair">
-                <label>
-                  Tags (comma-separated)
-                  <input
-                    value={createTags}
-                    onChange={(e) => setCreateTags(e.target.value)}
-                    placeholder="onboarding, auth, billing"
-                  />
-                </label>
-                <label>
-                  Source reference (optional)
-                  <input
-                    maxLength={500}
-                    value={createSourceRef}
-                    onChange={(e) => setCreateSourceRef(e.target.value)}
-                    placeholder="https://... or ticket reference"
+                    placeholder="e.g. Harbor Logistics"
                   />
                 </label>
               </div>
-              <div className="memory-form-field">
-                <label htmlFor="memory-create-body">Content</label>
-                <textarea
-                  id="memory-create-body"
-                  required
-                  rows={6}
-                  maxLength={20000}
-                  value={createBody}
-                  onChange={(e) => setCreateBody(e.target.value)}
-                  placeholder="Write the verified fact, decision rationale, playbook steps, or learning..."
+            )}
+            {createScopeKind === "workspace" && (
+              <label>
+                Scope label
+                <input
+                  maxLength={200}
+                  value={createScopeLabel}
+                  onChange={(e) => setCreateScopeLabel(e.target.value)}
+                  placeholder="e.g. Security, Onboarding"
                 />
-              </div>
-            </fieldset>
-            {createError && <p role="alert">{createError}</p>}
-            <div className="record-form-actions">
-              <button
-                className="quiet"
-                type="button"
-                disabled={busy}
-                onClick={() => setCreateOpen(false)}
-              >
-                Cancel
-              </button>
-              <button type="submit" className="primary" disabled={busy}>
-                Save knowledge entry
-              </button>
+              </label>
+            )}
+            <div className="record-field-pair">
+              <label>
+                Tags (comma-separated)
+                <input
+                  value={createTags}
+                  onChange={(e) => setCreateTags(e.target.value)}
+                  placeholder="onboarding, auth, billing"
+                />
+              </label>
+              <label>
+                Source reference
+                <input
+                  maxLength={500}
+                  value={createSourceRef}
+                  onChange={(e) => setCreateSourceRef(e.target.value)}
+                  placeholder="A link or a ticket reference"
+                />
+              </label>
             </div>
-          </form>
-        </Dialog>
-      )}
-    </div>
+            <div className="memory-form-field">
+              <label htmlFor="memory-create-body">Content</label>
+              <textarea
+                id="memory-create-body"
+                required
+                rows={6}
+                maxLength={20000}
+                value={createBody}
+                onChange={(e) => setCreateBody(e.target.value)}
+                placeholder="The fact, the decision and its reasons, the steps of the playbook, or what you learned."
+              />
+            </div>
+          </fieldset>
+          {createError && (
+            <p className="notice danger" role="alert">
+              {createError}
+            </p>
+          )}
+          <div className="dialog-actions">
+            <button
+              className="quiet"
+              type="button"
+              disabled={busy}
+              onClick={closeCreate}
+            >
+              Cancel
+            </button>
+            <button type="submit" className="primary" disabled={busy}>
+              Create entry
+            </button>
+          </div>
+        </form>
+      </Dialog>
+    </>
   );
 }

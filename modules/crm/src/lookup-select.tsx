@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { ActionClient } from "@owneverything/core/web";
+import { errorText, type ActionClient } from "@owneverything/core/web";
 import {
-  errorText,
   readPermission,
   recordName,
   schemas,
@@ -161,16 +160,23 @@ export function LookupSelect({
             <button
               type="button"
               disabled={loading}
+              aria-label={`Load more ${entity === "company" ? "companies" : "contacts"}`}
               onClick={() => void more()}
             >
-              More {entity === "company" ? "companies" : "contacts"}
+              Load more
             </button>
           )}
         </details>
       ) : (
-        <small>Related names require {readPermission[entity]}.</small>
+        <small>
+          Your role cannot list {entity === "company" ? "companies" : "contacts"}.
+        </small>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
     </div>
   );
 }

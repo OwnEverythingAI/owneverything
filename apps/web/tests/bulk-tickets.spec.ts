@@ -49,7 +49,7 @@ test("bulk ticket triage reviews exact selections, survives lost responses and r
     .boundingBox();
   expect(selectionBox!.width).toBeLessThan(45);
   await page
-    .getByRole("button", { name: "Edit selected tickets", exact: true })
+    .getByRole("button", { name: "Edit", exact: true })
     .click();
   const panel = page.getByRole("dialog", {
     name: "Edit 3 selected tickets",
@@ -134,7 +134,7 @@ test("bulk ticket triage reviews exact selections, survives lost responses and r
     .getByRole("checkbox", { name: "Select 3 loaded tickets", exact: true })
     .check();
   await page
-    .getByRole("button", { name: "Edit selected tickets", exact: true })
+    .getByRole("button", { name: "Edit", exact: true })
     .click();
   await panel
     .getByLabel("Bulk ticket status", { exact: true })
@@ -168,7 +168,7 @@ test("bulk ticket triage reviews exact selections, survives lost responses and r
     .getByLabel("Search tickets", { exact: true })
     .fill(`${prefix} no match`);
   await expect(
-    page.getByRole("button", { name: "Edit selected tickets", exact: true }),
+    page.getByRole("button", { name: "Edit", exact: true }),
   ).toHaveCount(0);
 
   const context = await browser.newContext();

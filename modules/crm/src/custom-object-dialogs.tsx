@@ -8,14 +8,14 @@ import {
   CrmObject,
   CrmTargetKind,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { errorText, type ActionClient, type ModulePageProps } from "@owneverything/core/web";
 import { createIdempotencyKey } from "@owneverything/ui";
 import {
-  errorText,
   type CrmAttributeDef,
   type CrmListItem,
   type CrmObjectItem,
   type CustomRecord,
+  recordCount,
 } from "./web-data.ts";
 
 function slugifyLocal(raw: string): string {
@@ -352,46 +352,47 @@ export function NewObjectDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
-        <h2 id="crm-new-object-title">New custom object</h2>
+      <form onSubmit={(e) => void submit(e)}>
+        <h2 id="crm-new-object-title">New object</h2>
         <p className="record-caption">
-          Define a zero-DDL custom object to track accounts, subscriptions, or domain entities.
+          A custom object holds records that are not companies, contacts or deals, such as
+          subscriptions or accounts.
         </p>
-        <label>
-          Name
-          <input
-            aria-label="Object name"
-            required
-            maxLength={80}
-            value={name}
-            placeholder="e.g. Subscriptions"
-            onChange={(e) => setName(e.target.value)}
-            autoFocus
-          />
-        </label>
-        <div className="record-field-pair">
+        <fieldset className="record-fields">
           <label>
-            Singular label
+            Name
             <input
-              aria-label="Singular name"
-              maxLength={60}
-              value={singularName}
-              placeholder="Subscription"
-              onChange={(e) => setSingularName(e.target.value)}
+              aria-label="Object name"
+              required
+              maxLength={80}
+              value={name}
+              placeholder="e.g. Subscriptions"
+              onChange={(e) => setName(e.target.value)}
             />
           </label>
-          <label>
-            Plural label
-            <input
-              aria-label="Plural name"
-              maxLength={60}
-              value={pluralName}
-              placeholder="Subscriptions"
-              onChange={(e) => setPluralName(e.target.value)}
-            />
-          </label>
-        </div>
-        {error && <p role="alert">{error}</p>}
+          <div className="record-field-pair">
+            <label>
+              Singular label
+              <input
+                aria-label="Singular name"
+                maxLength={60}
+                value={singularName}
+                placeholder="Subscription"
+                onChange={(e) => setSingularName(e.target.value)}
+              />
+            </label>
+            <label>
+              Plural label
+              <input
+                aria-label="Plural name"
+                maxLength={60}
+                value={pluralName}
+                placeholder="Subscriptions"
+                onChange={(e) => setPluralName(e.target.value)}
+              />
+            </label>
+          </div>
+        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
@@ -399,6 +400,7 @@ export function NewObjectDialog({
           <button type="submit" className="primary" disabled={saving || !name.trim()}>
             {saving ? "Creating…" : "Create object"}
           </button>
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>
@@ -485,68 +487,68 @@ export function NewListDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)}>
         <h2 id="crm-new-list-title">New list</h2>
         <p className="record-caption">
           Track a workflow or segment across CRM records with list-specific stages and columns.
         </p>
-        <label>
-          List name
-          <input
-            aria-label="List name"
-            required
-            maxLength={80}
-            value={name}
-            placeholder="e.g. Q1 Outbound Targets"
-            onChange={(e) => setName(e.target.value)}
-            autoFocus
-          />
-        </label>
-        <label>
-          Record type
-          <select
-            aria-label="List record type"
-            value={targetKind}
-            onChange={(e) =>
-              setTargetKind(e.target.value as z.infer<typeof CrmTargetKind>)
-            }
-          >
-            <option value="company">Companies</option>
-            <option value="contact">Contacts</option>
-            <option value="deal">Deals</option>
-            {customObjects.length > 0 && (
-              <option value="custom_record">Custom object</option>
-            )}
-          </select>
-        </label>
-        {targetKind === "custom_record" && (
+        <fieldset className="record-fields">
           <label>
-            Custom object
-            <select
-              aria-label="Custom object"
+            List name
+            <input
+              aria-label="List name"
               required
-              value={targetObjectId}
-              onChange={(e) => setTargetObjectId(e.target.value)}
+              maxLength={80}
+              value={name}
+              placeholder="e.g. Q1 outbound targets"
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <label>
+            Record type
+            <select
+              aria-label="List record type"
+              value={targetKind}
+              onChange={(e) =>
+                setTargetKind(e.target.value as z.infer<typeof CrmTargetKind>)
+              }
             >
-              {customObjects.map((o) => (
-                <option key={o.id} value={o.id}>
-                  {o.pluralName}
-                </option>
-              ))}
+              <option value="company">Companies</option>
+              <option value="contact">Contacts</option>
+              <option value="deal">Deals</option>
+              {customObjects.length > 0 && (
+                <option value="custom_record">Custom object</option>
+              )}
             </select>
           </label>
-        )}
-        <label>
-          Description
-          <textarea
-            aria-label="List description"
-            rows={2}
-            maxLength={400}
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </label>
-        {error && <p role="alert">{error}</p>}
+          {targetKind === "custom_record" && (
+            <label>
+              Custom object
+              <select
+                aria-label="Custom object"
+                required
+                value={targetObjectId}
+                onChange={(e) => setTargetObjectId(e.target.value)}
+              >
+                {customObjects.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.pluralName}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <label>
+            Description
+            <textarea
+              aria-label="List description"
+              rows={2}
+              maxLength={400}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </label>
+        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
@@ -554,6 +556,7 @@ export function NewListDialog({
           <button type="submit" className="primary" disabled={saving || !name.trim()}>
             {saving ? "Creating…" : "Create list"}
           </button>
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>
@@ -672,125 +675,125 @@ export function AddAttributeDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)}>
         <h2 id="crm-add-attr-title">Add attribute</h2>
-        <div className="record-field-pair">
-          <label>
-            Label
-            <input
-              aria-label="Attribute label"
-              required
-              maxLength={80}
-              value={label}
-              placeholder="e.g. Renewal ARR"
-              onChange={(e) => setLabel(e.target.value)}
-              autoFocus
-            />
-          </label>
-          <label>
-            Key (optional)
-            <input
-              aria-label="Attribute key"
-              maxLength={64}
-              value={key}
-              placeholder={label ? slugifyLocal(label) : "renewal_arr"}
-              onChange={(e) => setKey(e.target.value)}
-            />
-          </label>
-        </div>
-        <div className="record-field-pair">
-          <label>
-            Type
-            <select
-              aria-label="Attribute type"
-              value={type}
-              onChange={(e) =>
-                setType(e.target.value as z.infer<typeof CrmAttributeType>)
-              }
-            >
-              <option value="text">Text</option>
-              <option value="number">Number</option>
-              <option value="currency">Currency</option>
-              <option value="select">Select</option>
-              <option value="multi_select">Multi-select</option>
-              <option value="date">Date</option>
-              <option value="checkbox">Checkbox</option>
-              <option value="url">URL</option>
-              <option value="email">Email</option>
-              <option value="member">Workspace member</option>
-              <option value="record_ref">Record reference</option>
-            </select>
-          </label>
-          <label className="crm-checkbox-inline">
-            <input
-              type="checkbox"
-              checked={required}
-              onChange={(e) => setRequired(e.target.checked)}
-            />
-            <span>Required</span>
-          </label>
-        </div>
-        {(type === "select" || type === "multi_select") && (
-          <label>
-            Options (comma or newline separated)
-            <textarea
-              aria-label="Attribute options"
-              rows={2}
-              value={optionsText}
-              onChange={(e) => setOptionsText(e.target.value)}
-            />
-          </label>
-        )}
-        {type === "currency" && (
-          <label>
-            Currency code
-            <input
-              aria-label="Currency code"
-              maxLength={3}
-              value={currencyCode}
-              onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
-            />
-          </label>
-        )}
-        {type === "record_ref" && (
+        <fieldset className="record-fields">
           <div className="record-field-pair">
             <label>
-              Target record type
+              Label
+              <input
+                aria-label="Attribute label"
+                required
+                maxLength={80}
+                value={label}
+                placeholder="e.g. Renewal ARR"
+                onChange={(e) => setLabel(e.target.value)}
+              />
+            </label>
+            <label>
+              Key
+              <input
+                aria-label="Attribute key"
+                maxLength={64}
+                value={key}
+                placeholder={label ? slugifyLocal(label) : "renewal_arr"}
+                onChange={(e) => setKey(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="record-field-pair">
+            <label>
+              Type
               <select
-                aria-label="Target record type"
-                value={targetKind}
+                aria-label="Attribute type"
+                value={type}
                 onChange={(e) =>
-                  setTargetKind(e.target.value as z.infer<typeof CrmTargetKind>)
+                  setType(e.target.value as z.infer<typeof CrmAttributeType>)
                 }
               >
-                <option value="company">Company</option>
-                <option value="contact">Contact</option>
-                <option value="deal">Deal</option>
-                <option value="custom_record">Custom object</option>
+                <option value="text">Text</option>
+                <option value="number">Number</option>
+                <option value="currency">Currency</option>
+                <option value="select">Select</option>
+                <option value="multi_select">Multi-select</option>
+                <option value="date">Date</option>
+                <option value="checkbox">Checkbox</option>
+                <option value="url">URL</option>
+                <option value="email">Email</option>
+                <option value="member">Workspace member</option>
+                <option value="record_ref">Record reference</option>
               </select>
             </label>
-            {targetKind === "custom_record" && (
+            <label className="crm-checkbox-inline">
+              <input
+                type="checkbox"
+                checked={required}
+                onChange={(e) => setRequired(e.target.checked)}
+              />
+              <span>Required</span>
+            </label>
+          </div>
+          {(type === "select" || type === "multi_select") && (
+            <label>
+              Options (comma or newline separated)
+              <textarea
+                aria-label="Attribute options"
+                rows={2}
+                value={optionsText}
+                onChange={(e) => setOptionsText(e.target.value)}
+              />
+            </label>
+          )}
+          {type === "currency" && (
+            <label>
+              Currency code
+              <input
+                aria-label="Currency code"
+                maxLength={3}
+                value={currencyCode}
+                onChange={(e) => setCurrencyCode(e.target.value.toUpperCase())}
+              />
+            </label>
+          )}
+          {type === "record_ref" && (
+            <div className="record-field-pair">
               <label>
-                Custom object
+                Target record type
                 <select
-                  aria-label="Target custom object"
-                  value={targetObjectSlug}
-                  onChange={(e) => setTargetObjectSlug(e.target.value)}
+                  aria-label="Target record type"
+                  value={targetKind}
+                  onChange={(e) =>
+                    setTargetKind(e.target.value as z.infer<typeof CrmTargetKind>)
+                  }
                 >
-                  <option value="">Any custom object</option>
-                  {objects
-                    .filter((o) => !o.isSystem && !o.archivedAt)
-                    .map((o) => (
-                      <option key={o.id} value={o.slug}>
-                        {o.pluralName}
-                      </option>
-                    ))}
+                  <option value="company">Company</option>
+                  <option value="contact">Contact</option>
+                  <option value="deal">Deal</option>
+                  <option value="custom_record">Custom object</option>
                 </select>
               </label>
-            )}
-          </div>
-        )}
-        {error && <p role="alert">{error}</p>}
+              {targetKind === "custom_record" && (
+                <label>
+                  Custom object
+                  <select
+                    aria-label="Target custom object"
+                    value={targetObjectSlug}
+                    onChange={(e) => setTargetObjectSlug(e.target.value)}
+                  >
+                    <option value="">Any custom object</option>
+                    {objects
+                      .filter((o) => !o.isSystem && !o.archivedAt)
+                      .map((o) => (
+                        <option key={o.id} value={o.slug}>
+                          {o.pluralName}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+              )}
+            </div>
+          )}
+        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
@@ -798,6 +801,7 @@ export function AddAttributeDialog({
           <button type="submit" className="primary" disabled={saving || !label.trim()}>
             {saving ? "Saving…" : "Save attribute"}
           </button>
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>
@@ -886,14 +890,16 @@ export function BulkEditDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
-        <h2 id="crm-bulk-edit-title">Bulk edit {ids.length} records</h2>
+      <form onSubmit={(e) => void submit(e)}>
+        <h2 id="crm-bulk-edit-title">
+          Bulk edit {recordCount(ids.length)}
+        </h2>
         {attributes.length === 0 ? (
           <p className="record-caption">
             Add a custom attribute first to bulk-edit values across records.
           </p>
         ) : (
-          <>
+          <fieldset className="record-fields">
             <label>
               Attribute
               <select
@@ -926,9 +932,8 @@ export function BulkEditDialog({
                 />
               </label>
             )}
-          </>
+          </fieldset>
         )}
-        {error && <p role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
@@ -938,6 +943,7 @@ export function BulkEditDialog({
               {saving ? "Updating…" : "Apply to selected"}
             </button>
           )}
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>
@@ -1031,29 +1037,32 @@ export function AddToListDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
-        <h2 id="crm-add-to-list-title">Add {ids.length} records to list</h2>
+      <form onSubmit={(e) => void submit(e)}>
+        <h2 id="crm-add-to-list-title">
+          Add {recordCount(ids.length)} to list
+        </h2>
         {eligible.length === 0 ? (
           <p className="record-caption">
             No {targetKind.replace("_", " ")} lists yet. Create a list from the sidebar first.
           </p>
         ) : (
-          <label>
-            Destination list
-            <select
-              aria-label="Destination list"
-              value={listId}
-              onChange={(e) => setListId(e.target.value)}
-            >
-              {eligible.map((l) => (
-                <option key={l.id} value={l.id}>
-                  {l.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <fieldset className="record-fields">
+            <label>
+              Destination list
+              <select
+                aria-label="Destination list"
+                value={listId}
+                onChange={(e) => setListId(e.target.value)}
+              >
+                {eligible.map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </fieldset>
         )}
-        {error && <p role="alert">{error}</p>}
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
@@ -1063,6 +1072,7 @@ export function AddToListDialog({
               {saving ? "Adding…" : "Add to list"}
             </button>
           )}
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>
@@ -1158,48 +1168,51 @@ export function CustomRecordDialog({
       }}
       onClose={onClose}
     >
-      <form className="crm-dialog-form" onSubmit={(e) => void submit(e)}>
+      <form onSubmit={(e) => void submit(e)}>
         <h2 id="crm-custom-rec-title">
           {record ? `Edit ${object.singularName}` : `New ${object.singularName}`}
         </h2>
-        <label>
-          Title
-          <input
-            aria-label="Title"
-            required
-            maxLength={160}
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            autoFocus
-          />
-        </label>
-        {attributes.map((def) => (
-          <div key={def.key} className="crm-attr-row">
-            {def.type !== "checkbox" && (
-              <label htmlFor={`cust-${def.key}`}>{def.label}</label>
-            )}
-            <CustomAttributeEditor
-              def={def}
-              value={attrs[def.key]}
-              onChange={(next) =>
-                setAttrs((prev) => ({ ...prev, [def.key]: next }))
-              }
-              members={members}
-              objects={objects}
-              actions={actions}
-              disabled={saving}
-              idPrefix="cust"
+        <fieldset className="record-fields">
+          <label>
+            Title
+            <input
+              aria-label="Title"
+              required
+              maxLength={160}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
             />
-          </div>
-        ))}
-        {error && <p role="alert">{error}</p>}
+          </label>
+          {attributes.map((def) => (
+            <div key={def.key} className="crm-attr-row">
+              {def.type !== "checkbox" && (
+                <label htmlFor={`cust-${def.key}`}>{def.label}</label>
+              )}
+              <CustomAttributeEditor
+                def={def}
+                value={attrs[def.key]}
+                onChange={(next) =>
+                  setAttrs((prev) => ({ ...prev, [def.key]: next }))
+                }
+                members={members}
+                objects={objects}
+                actions={actions}
+                disabled={saving}
+                idPrefix="cust"
+              />
+            </div>
+          ))}
+        </fieldset>
         <div className="dialog-actions">
           <button type="button" className="quiet" disabled={saving} onClick={onClose}>
             Cancel
           </button>
           <button type="submit" className="primary" disabled={saving || !title.trim()}>
-            {saving ? "Saving…" : `Save ${object.singularName}`}
+            {saving
+              ? "Saving…"
+              : `${record ? "Save" : "Create"} ${object.singularName}`}
           </button>
+          {error && <p role="alert" className="form-error">{error}</p>}
         </div>
       </form>
     </Dialog>

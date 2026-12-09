@@ -1,14 +1,29 @@
+import "./catalog.css";
 import {
+  Fragment,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type Dispatch,
+  type RefObject,
   type SetStateAction,
 } from "react";
 import { useRouter } from "@tanstack/react-router";
+import { ArrowCircleUp } from "@phosphor-icons/react/ArrowCircleUp";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { Info } from "@phosphor-icons/react/Info";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { Plugs } from "@phosphor-icons/react/Plugs";
+import { PlugsConnected } from "@phosphor-icons/react/PlugsConnected";
+import { Plus } from "@phosphor-icons/react/Plus";
 import { SquaresFour } from "@phosphor-icons/react/SquaresFour";
+import { Star } from "@phosphor-icons/react/Star";
+import { Tag } from "@phosphor-icons/react/Tag";
+import { Warning } from "@phosphor-icons/react/Warning";
+import { WarningCircle } from "@phosphor-icons/react/WarningCircle";
+import { X } from "@phosphor-icons/react/X";
 import { z } from "zod";
 import {
   ExternalAppCatalogState,
@@ -25,15 +40,21 @@ import {
   resolveExternalAppFields,
   resolveExternalAppHealthPath,
   resolveExternalAppWebhookPath,
+  type ActionRiskTier,
+  type AppCategory,
   type AppConfigField,
   type ExternalAppCapability,
   type ExternalAppManifest,
   type ExternalToolApprovalMode,
   type IntegrationCatalogEntry,
+  type IntegrationPackSsoSupport,
+  type IntegrationPackTrustTier,
   type PluginManifest,
 } from "@owneverything/contracts";
 import {
   BADGE_REFRESH_EVENT,
+  errorText,
+  formatDateTime,
   type ActionClient,
   type ModulePageProps,
   type WebModule,
@@ -60,7 +81,6 @@ import {
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
-  summarizeManifestDiff,
   type CatalogConfigDraft,
   type CatalogFilter,
   type ExternalAppManifestDiffView,
@@ -91,7 +111,6 @@ export {
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
-  summarizeManifestDiff,
   type CatalogConfigDraft,
   type CatalogFilter,
   type CuratedPackToolSummary,
@@ -109,7 +128,7 @@ export const catalogManifest: PluginManifest = {
   name: "catalog",
   version: "0.5.0",
   apiVersion: `^${PLUGIN_API_VERSION}`,
-  description: "Enable, disable, and configure workspace applications",
+  description: "Enable, disable and configure workspace apps",
   entities: [],
   permissions: ["app:manage"],
   publishes: [],
@@ -117,15 +136,182 @@ export const catalogManifest: PluginManifest = {
   actions: [],
 };
 
-const errorText = (cause: unknown): string =>
-  cause instanceof Error ? cause.message : "Unable to complete this action.";
-
 const isForbiddenError = (cause: unknown): boolean =>
   cause instanceof Error &&
   (cause.message === "Forbidden" || /\b403\b|forbidden/i.test(cause.message));
 
-function chipStyle(hue: "blue" | "green" | "amber" | "gray" | "red"): CSSProperties {
-  return { "--label": `var(--hue-${hue})` } as CSSProperties;
+/** The sidebar views: the built-in apps by category, then the integrations. */
+type CatalogView = CatalogFilter | "library" | "installed";
+
+function readCatalogView(value: unknown): CatalogView {
+  return value === "starter" ||
+    value === "library" ||
+    value === "installed" ||
+    CATALOG_CATEGORIES.some((category) => category.id === value)
+    ? (value as CatalogView)
+    : "all";
+}
+
+const TRUST_TIER_LABELS: Readonly<Record<IntegrationPackTrustTier, string>> = {
+  curated: "Curated",
+  community: "Community",
+  custom: "Custom",
+};
+
+/** Label chip classes for the hues `formatSsoSupportBadge` returns. */
+const SSO_CHIP: Readonly<Record<"green" | "amber" | "gray", string>> = {
+  green: "label-green",
+  amber: "label-yellow",
+  gray: "label-gray",
+};
+
+function SsoChip({ support }: { support: IntegrationPackSsoSupport | undefined }) {
+  const { label, hue } = formatSsoSupportBadge(support);
+  return <span className={`label-chip ${SSO_CHIP[hue]}`}>{label}</span>;
+}
+
+/** How an inbound webhook proves where it came from. */
+const VERIFIER_LABELS: Readonly<Record<string, string>> = {
+  hmac_sha256_hex: "HMAC-SHA256 signature",
+  hmac_timestamp_v1: "Timestamped HMAC signature",
+  standard_webhooks_svix: "Standard Webhooks signature",
+  header_secret: "Secret header",
+  bearer_token: "Bearer token",
+};
+
+const RISK_TIERS: Readonly<
+  Record<ActionRiskTier, { label: string; tone: string }>
+> = {
+  read: { label: "Read", tone: "" },
+  internal_write: { label: "Internal write", tone: " accent" },
+  external_effect: { label: "External effect", tone: " warn" },
+  admin: { label: "Admin", tone: " danger" },
+};
+
+function ErrorNotice({ message }: { message: string }) {
+  if (!message) return null;
+  return (
+    <p role="alert" className="notice danger">
+      <WarningCircle aria-hidden="true" />
+      <span>{message}</span>
+    </p>
+  );
+}
+
+/** A tool's name, cut short when long, with its HTTP method beside it. */
+function ToolName({ name, method }: { name: string; method: string }) {
+  return (
+    <>
+      <code className="catalog-tool-name" title={name}>
+        {name}
+      </code>{" "}
+      <small>{method}</small>
+    </>
+  );
+}
+
+/** A real value in monospace; words that stand in for a missing one as plain text. */
+function CodeOr({
+  value,
+  otherwise,
+}: {
+  value: string | null | undefined;
+  otherwise: string;
+}) {
+  return value ? <code>{value}</code> : <>{otherwise}</>;
+}
+
+/** What a newer manifest changes besides the tools its tables list. */
+function OtherManifestChanges({ diff }: { diff: ExternalAppManifestDiffView }) {
+  const names = (
+    [
+      ["Removed tools", diff.removedTools],
+      ["Added webhook events", diff.addedWebhooks],
+      ["Removed webhook events", diff.removedWebhooks],
+      ["Added workspace actions", diff.addedActions],
+      ["Removed workspace actions", diff.removedActions],
+    ] as const
+  ).filter(([, list]) => list.length > 0);
+  if (!diff.baseUrlChanged && names.length === 0) {
+    return diff.addedTools.length + diff.changedTools.length > 0 ? null : (
+      <p className="module-empty">Only the version number differs.</p>
+    );
+  }
+  return (
+    <section className="catalog-section">
+      <h3>Other changes</h3>
+      <dl className="record-properties catalog-changes">
+        {diff.baseUrlChanged && (
+          <>
+            <dt>Default base URL</dt>
+            <dd>
+              <CodeOr value={diff.baseUrlChanged.from} otherwise="None" /> to{" "}
+              <CodeOr value={diff.baseUrlChanged.to} otherwise="none" />
+            </dd>
+          </>
+        )}
+        {names.map(([label, list]) => (
+          <Fragment key={label}>
+            <dt>{label}</dt>
+            <dd>
+              {list.map((name, index) => (
+                <Fragment key={name}>
+                  {index > 0 && ", "}
+                  <code>{name}</code>
+                </Fragment>
+              ))}
+            </dd>
+          </Fragment>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
+function RiskBadge({ tier }: { tier: ActionRiskTier }) {
+  const { label, tone } = RISK_TIERS[tier];
+  return <span className={`badge${tone}`}>{label}</span>;
+}
+
+const HEALTH: Readonly<
+  Record<ExternalAppView["healthStatus"], { label: string; tone: string }>
+> = {
+  unknown: { label: "Not checked", tone: "" },
+  healthy: { label: "Healthy", tone: " success" },
+  unhealthy: { label: "Unhealthy", tone: " danger" },
+};
+
+const DELIVERY_STATUS: Readonly<
+  Record<ExternalAppDeliveryView["status"], { label: string; tone: string }>
+> = {
+  queued: { label: "Queued", tone: "" },
+  delivering: { label: "Delivering", tone: "" },
+  delivered: { label: "Delivered", tone: " success" },
+  failed: { label: "Failed", tone: " danger" },
+  dead_lettered: { label: "Retries exhausted", tone: " danger" },
+  cancelled: { label: "Cancelled", tone: "" },
+};
+
+/** A delivery's HTTP status and its error, whichever it has. */
+const deliveryResponse = (delivery: ExternalAppDeliveryView): string =>
+  [
+    delivery.httpStatus !== null && `HTTP ${delivery.httpStatus}`,
+    delivery.lastError,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+/**
+ * Closes the native dialog first, so the browser returns focus to the control
+ * that opened it; the panel's `onClose` then clears its state.
+ */
+function closeDialog(
+  ref: RefObject<HTMLDialogElement | null>,
+  reset: () => void,
+) {
+  const node = ref.current;
+  if (node?.open) node.close();
+  else reset();
 }
 
 async function postExternalAppEndpoint<T>(
@@ -158,14 +344,21 @@ function SetupFieldsEditor({
   disabled,
 }: {
   fields: readonly AppConfigField[];
-  secretKeys: readonly string[];
+  /** Keys with a stored secret. Leave out for a new connection, where none can exist yet. */
+  secretKeys?: readonly string[] | undefined;
   draft: CatalogConfigDraft;
   setDraft: Dispatch<SetStateAction<CatalogConfigDraft | null>>;
   disabled: boolean;
 }) {
+  const id = useId();
   return (
     <>
       {fields.map((field) => {
+        const helpId = field.description ? `${id}-${field.key}` : undefined;
+        const help = field.description && (
+          <small id={helpId}>{field.description}</small>
+        );
+
         if (field.type === "boolean") {
           return (
             <div
@@ -176,6 +369,7 @@ function SetupFieldsEditor({
               <label className="checkbox-label">
                 <input
                   type="checkbox"
+                  aria-describedby={helpId}
                   checked={Boolean(draft.configValues[field.key])}
                   disabled={disabled}
                   onChange={(event) => {
@@ -197,38 +391,35 @@ function SetupFieldsEditor({
                 />
                 <span>{field.label}</span>
               </label>
-              {field.description && (
-                <small className="catalog-field-help">
-                  {field.description}
-                </small>
-              )}
+              {help}
             </div>
           );
         }
 
         if (field.type === "secret") {
-          const hasStoredSecret = secretKeys.includes(field.key);
+          const hasStoredSecret = Boolean(secretKeys?.includes(field.key));
+          const storedId = hasStoredSecret
+            ? `${id}-${field.key}-stored`
+            : undefined;
           const clearing = draft.clearSecrets.has(field.key);
           return (
             <div
               key={field.key}
-              className="catalog-secret-row"
+              className="catalog-field"
               data-field-key={field.key}
             >
-              <div className="catalog-secret-head">
-                <span className="catalog-secret-status">
-                  {hasStoredSecret ? "Saved (encrypted — hidden)" : "Not set"}
-                </span>
-              </div>
               <label>
                 {field.label}
                 <input
                   type="password"
                   autoComplete="new-password"
+                  aria-describedby={
+                    [helpId, storedId].filter(Boolean).join(" ") || undefined
+                  }
                   value={draft.secretDrafts[field.key] ?? ""}
                   placeholder={
                     hasStoredSecret
-                      ? "Enter new value to rotate…"
+                      ? "Hidden. Enter a new value to replace it"
                       : field.placeholder
                   }
                   disabled={disabled || clearing}
@@ -248,40 +439,48 @@ function SetupFieldsEditor({
                   }}
                 />
               </label>
-              {field.description && (
-                <small className="catalog-field-help">
-                  {field.description}
-                </small>
-              )}
-              {hasStoredSecret && (
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    aria-label={`Clear stored secret for ${field.label}`}
-                    checked={clearing}
-                    disabled={disabled}
-                    onChange={(event) => {
-                      const checked = event.target.checked;
-                      setDraft((prev) => {
-                        if (!prev) return prev;
-                        const clearSecrets = new Set(prev.clearSecrets);
-                        const secretDrafts = { ...prev.secretDrafts };
-                        if (checked) {
-                          clearSecrets.add(field.key);
-                          delete secretDrafts[field.key];
-                        } else {
-                          clearSecrets.delete(field.key);
-                        }
-                        return {
-                          ...prev,
-                          clearSecrets,
-                          secretDrafts,
-                        };
-                      });
-                    }}
-                  />
-                  <span>Clear stored secret</span>
-                </label>
+              {help}
+              {secretKeys && (
+                <div className="catalog-secret-state">
+                  <span className={`badge${hasStoredSecret ? " success" : ""}`}>
+                    {hasStoredSecret ? "Saved" : "Not set"}
+                  </span>
+                  {hasStoredSecret && (
+                    <small id={storedId}>
+                      Stored encrypted and never shown again.
+                    </small>
+                  )}
+                  {hasStoredSecret && (
+                    <label className="checkbox-label">
+                      <input
+                        type="checkbox"
+                        aria-label={`Clear stored secret for ${field.label}`}
+                        checked={clearing}
+                        disabled={disabled}
+                        onChange={(event) => {
+                          const checked = event.target.checked;
+                          setDraft((prev) => {
+                            if (!prev) return prev;
+                            const clearSecrets = new Set(prev.clearSecrets);
+                            const secretDrafts = { ...prev.secretDrafts };
+                            if (checked) {
+                              clearSecrets.add(field.key);
+                              delete secretDrafts[field.key];
+                            } else {
+                              clearSecrets.delete(field.key);
+                            }
+                            return {
+                              ...prev,
+                              clearSecrets,
+                              secretDrafts,
+                            };
+                          });
+                        }}
+                      />
+                      <span>Clear stored secret</span>
+                    </label>
+                  )}
+                </div>
               )}
             </div>
           );
@@ -298,6 +497,7 @@ function SetupFieldsEditor({
               {field.label}
               <input
                 type={field.type === "url" ? "url" : "text"}
+                aria-describedby={helpId}
                 value={typeof fieldValue === "string" ? fieldValue : ""}
                 placeholder={field.placeholder}
                 disabled={disabled}
@@ -317,9 +517,7 @@ function SetupFieldsEditor({
                 }}
               />
             </label>
-            {field.description && (
-              <small className="catalog-field-help">{field.description}</small>
-            )}
+            {help}
           </div>
         );
       })}
@@ -338,40 +536,50 @@ function InboundWebhookEventsEditor({
   onToggle: (eventSlug: string, enabled: boolean) => void;
   disabled: boolean;
 }) {
+  const id = useId();
   const options = extractInboundWebhookEventOptions(manifest);
   if (options.length === 0) return null;
   return (
-    <div className="catalog-field">
-      <h4>Inbound webhook events (opt-in)</h4>
-      <p className="catalog-field-help">
-        Inbound webhooks start disabled by default. Enable only the event types
-        this workspace should accept and emit to Automations.
+    <section className="catalog-section">
+      <h3 id={id}>Inbound webhook events</h3>
+      <p>
+        Inbound webhooks start turned off. Turn on only the event types this
+        workspace should accept and pass to Automations.
       </p>
-      {options.map((opt) => (
-        <div
-          key={`${opt.webhookId}:${opt.eventSlug}`}
-          className="catalog-field"
-        >
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={enabledEvents.has(opt.eventSlug)}
-              disabled={disabled}
-              onChange={(event) =>
-                onToggle(opt.eventSlug, event.target.checked)
-              }
-            />
-            <span>
-              <code>{opt.eventSlug}</code> ({opt.externalEvent} ·{" "}
-              {opt.verifierKind})
-            </span>
-          </label>
-          {opt.description && (
-            <small className="catalog-field-help">{opt.description}</small>
-          )}
-        </div>
-      ))}
-    </div>
+      <fieldset className="record-fields" aria-labelledby={id}>
+        {options.map((opt) => {
+          const helpId = opt.description
+            ? `${id}-${opt.webhookId}-${opt.eventSlug}`
+            : undefined;
+          return (
+            <div
+              key={`${opt.webhookId}:${opt.eventSlug}`}
+              className="catalog-field"
+            >
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  aria-describedby={helpId}
+                  checked={enabledEvents.has(opt.eventSlug)}
+                  disabled={disabled}
+                  onChange={(event) =>
+                    onToggle(opt.eventSlug, event.target.checked)
+                  }
+                />
+                <span>
+                  <code>{opt.eventSlug}</code>{" "}
+                  <small>
+                    {opt.externalEvent} ·{" "}
+                    {VERIFIER_LABELS[opt.verifierKind] ?? opt.verifierKind}
+                  </small>
+                </span>
+              </label>
+              {opt.description && <small id={helpId}>{opt.description}</small>}
+            </div>
+          );
+        })}
+      </fieldset>
+    </section>
   );
 }
 
@@ -398,138 +606,134 @@ function ToolApprovalOverridesEditor({
   if (httpTools.length === 0 && !mcpServer) return null;
 
   return (
-    <div className="catalog-field">
-      <h4>Outbound tools &amp; approval policy</h4>
+    <section className="catalog-section">
+      <h3>Outbound tools</h3>
       {httpTools.length > 0 && (
-        <div className="catalog-capabilities-wrap">
-          <table className="catalog-capabilities-table">
-            <thead>
-              <tr>
-                <th>Tool</th>
-                <th>Method</th>
-                <th>Effective risk</th>
-                <th>Approval policy</th>
-              </tr>
-            </thead>
-            <tbody>
-              {httpTools.map((tool) => {
-                const canonical = `ext.${manifest.id}.${tool.name}`;
-                const isNonGetHead =
-                  tool.request.method !== "GET" &&
-                  tool.request.method !== "HEAD";
-                const verifiedReadRequested =
-                  tool.verifiedRead === true && isNonGetHead;
-                const ownerConfirmed =
-                  verifiedReadRequested &&
-                  Boolean(confirmedVerifiedReads?.has(tool.name));
-                const riskTier = effectiveHttpToolRiskTier(
-                  tool,
-                  trustTier,
-                  ownerConfirmed,
-                );
-                const mode =
-                  toolApprovals[canonical] ?? tool.defaultApproval ?? "auto";
-                const packDefault = tool.defaultApproval ?? "auto";
-                return (
-                  <tr key={tool.name}>
-                    <td>
-                      <code>{tool.name}</code>
-                      {tool.verifiedRead && trustTier === "curated" && (
-                        <>
-                          {" "}
-                          <span className="catalog-badge">verified read</span>
-                        </>
-                      )}
-                    </td>
-                    <td>
-                      <code>{tool.request.method}</code>
-                    </td>
-                    <td>
-                      <span className={`approval-tier tier-${riskTier}`}>
-                        {riskTier}
-                      </span>
-                    </td>
-                    <td>
-                      <label className="checkbox-label">
-                        <input
-                          type="checkbox"
-                          checked={mode === "always_approve"}
-                          disabled={disabled}
-                          onChange={(event) =>
-                            onToggleApproval(canonical, event.target.checked)
-                          }
-                        />
-                        <span>
-                          always_approve{" "}
-                          <small className="catalog-field-help">
-                            (default: {packDefault})
-                          </small>
-                        </span>
-                      </label>
-                      {trustTier !== "curated" &&
-                        verifiedReadRequested &&
-                        onToggleVerifiedRead && (
-                          <label className="checkbox-label">
-                            <input
-                              type="checkbox"
-                              checked={ownerConfirmed}
-                              disabled={disabled}
-                              onChange={(event) =>
-                                onToggleVerifiedRead(
-                                  tool.name,
-                                  event.target.checked,
-                                )
-                              }
-                            />
-                            <span>
-                              Allow verified read override ({tool.request.method}{" "}
-                              → read)
-                            </span>
-                          </label>
+        <>
+          <p>
+            Each tool follows the autonomy policy for its risk tier. Tick a tool
+            to ask for approval every time it runs.
+          </p>
+          <div className="table-scroll">
+            <table className="list-table catalog-tools">
+              <thead>
+                <tr>
+                  <th>Tool</th>
+                  <th>Risk</th>
+                  <th>Approval</th>
+                </tr>
+              </thead>
+              <tbody>
+                {httpTools.map((tool) => {
+                  const canonical = `ext.${manifest.id}.${tool.name}`;
+                  const isNonGetHead =
+                    tool.request.method !== "GET" &&
+                    tool.request.method !== "HEAD";
+                  const verifiedReadRequested =
+                    tool.verifiedRead === true && isNonGetHead;
+                  const ownerConfirmed =
+                    verifiedReadRequested &&
+                    Boolean(confirmedVerifiedReads?.has(tool.name));
+                  const riskTier = effectiveHttpToolRiskTier(
+                    tool,
+                    trustTier,
+                    ownerConfirmed,
+                  );
+                  const mode =
+                    toolApprovals[canonical] ?? tool.defaultApproval ?? "auto";
+                  return (
+                    <tr key={tool.name}>
+                      <td>
+                        <ToolName name={tool.name} method={tool.request.method} />
+                        {tool.verifiedRead && trustTier === "curated" && (
+                          <>
+                            {" "}
+                            <span className="badge">Verified read</span>
+                          </>
                         )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      </td>
+                      <td>
+                        <RiskBadge tier={riskTier} />
+                      </td>
+                      <td>
+                        <label className="checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={mode === "always_approve"}
+                            disabled={disabled}
+                            onChange={(event) =>
+                              onToggleApproval(canonical, event.target.checked)
+                            }
+                          />
+                          <span>
+                            Always ask
+                            {tool.defaultApproval === "always_approve" && (
+                              <small> · pack default</small>
+                            )}
+                          </span>
+                        </label>
+                        {trustTier !== "curated" &&
+                          verifiedReadRequested &&
+                          onToggleVerifiedRead && (
+                            <label className="checkbox-label">
+                              <input
+                                type="checkbox"
+                                checked={ownerConfirmed}
+                                disabled={disabled}
+                                onChange={(event) =>
+                                  onToggleVerifiedRead(
+                                    tool.name,
+                                    event.target.checked,
+                                  )
+                                }
+                              />
+                              <span>
+                                Treat this {tool.request.method} request as a
+                                read
+                              </span>
+                            </label>
+                          )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
       {mcpServer && (
-        <p className="catalog-field-help">
-          Includes remote Streamable HTTP MCP endpoint{" "}
-          <code>{mcpServer.path ?? mcpServer.urlField ?? "/mcp"}</code>.
-          Discovered MCP tools are pinned by SHA-256 and require re-confirmation
-          if upstream schemas change.
+        <p>
+          Includes a remote MCP endpoint at{" "}
+          <code>{mcpServer.path ?? mcpServer.urlField ?? "/mcp"}</code>. The
+          tools it lists are pinned by checksum and need confirming again when
+          their schemas change.
         </p>
       )}
-    </div>
+    </section>
   );
 }
 
-function InboundHookUrlBox({
-  inboundHookPath,
-  testId = "external-app-inbound-hook-url",
-}: {
-  inboundHookPath: string;
-  testId?: string;
-}) {
+function InboundHookUrlBox({ inboundHookPath }: { inboundHookPath: string }) {
   const [copied, setCopied] = useState(false);
   const fullUrl =
     typeof window !== "undefined"
       ? `${window.location.origin}${inboundHookPath}`
       : inboundHookPath;
   return (
-    <div className="catalog-secret-banner">
+    <section className="catalog-section">
       <h3>Inbound webhook URL</h3>
       <p>
-        Configure your external service to POST webhooks to this workspace
-        endpoint. Only explicitly enabled event types are accepted.
+        Point the external service’s webhooks at this address. Only the event
+        types you turn on are accepted.
       </p>
-      <code className="catalog-secret-code" data-testid={testId}>
+      <code
+        className="catalog-code"
+        data-testid="external-app-inbound-hook-url"
+      >
         {fullUrl}
       </code>
-      <div className="catalog-card-actions">
+      <div className="catalog-actions">
         <button
           type="button"
           onClick={() => {
@@ -540,7 +744,7 @@ function InboundHookUrlBox({
           {copied ? "Copied" : "Copy webhook URL"}
         </button>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -551,21 +755,21 @@ function CapabilitiesTable({
 }) {
   if (capabilities.length === 0) {
     return (
-      <p className="catalog-field-help">
-        No MCP actions requested; this app only receives signed webhooks.
+      <p className="module-empty">
+        This app asks for no workspace actions.
       </p>
     );
   }
   return (
-    <div className="catalog-capabilities-wrap">
-      <table className="catalog-capabilities-table">
+    <div className="table-scroll">
+      <table className="list-table">
         <thead>
           <tr>
             <th>Action</th>
             <th>Kind</th>
-            <th>Risk tier</th>
+            <th>Risk</th>
             <th>Permission</th>
-            <th>Available</th>
+            <th>Availability</th>
           </tr>
         </thead>
         <tbody>
@@ -575,24 +779,20 @@ function CapabilitiesTable({
                 <code>{cap.action}</code>
               </td>
               <td>
-                {cap.mutation === null ? "—" : cap.mutation ? "change" : "read"}
+                {cap.mutation === null ? "—" : cap.mutation ? "Change" : "Read"}
               </td>
+              <td>{cap.riskTier ? <RiskBadge tier={cap.riskTier} /> : "—"}</td>
+              <td>{cap.permission ? <code>{cap.permission}</code> : "—"}</td>
               <td>
-                {cap.riskTier ? (
-                  <span className={`approval-tier tier-${cap.riskTier}`}>
-                    {cap.riskTier}
-                  </span>
+                {cap.available ? (
+                  cap.ownerHasPermission ? (
+                    <span className="badge success">Available</span>
+                  ) : (
+                    <span className="badge warn">Owner lacks permission</span>
+                  )
                 ) : (
-                  "—"
+                  <span className="badge">Unavailable</span>
                 )}
-              </td>
-              <td>{cap.permission ?? "—"}</td>
-              <td>
-                {cap.available
-                  ? cap.ownerHasPermission
-                    ? "yes"
-                    : "missing owner permission"
-                  : "unavailable"}
               </td>
             </tr>
           ))}
@@ -609,31 +809,31 @@ function OneTimeWebhookSecretBanner({
 }: {
   secret: string;
   mcpUrl: string;
-  onDismiss: () => void;
+  /** Hides the secret again. Leave out where the panel's own action does that. */
+  onDismiss?: (() => void) | undefined;
 }) {
   const [copied, setCopied] = useState(false);
   return (
     <section
-      className="catalog-secret-banner"
+      className="catalog-section"
       aria-labelledby="external-app-secret-title"
     >
       <h3 id="external-app-secret-title">Copy this webhook secret now</h3>
-      <p>
-        It is shown once and never stored in browser storage or returned again.
-        Use it to verify <code>X-OwnEverything-Signature</code> on webhook
-        deliveries.
+      <p className="notice warn">
+        <Warning aria-hidden="true" />
+        <span>
+          It is shown once and cannot be retrieved later. Use it to verify the{" "}
+          <code>X-OwnEverything-Signature</code> header on webhook deliveries.
+        </span>
       </p>
-      <code
-        className="catalog-secret-code"
-        data-testid="external-app-webhook-secret"
-      >
+      <code className="catalog-code" data-testid="external-app-webhook-secret">
         {secret}
       </code>
-      <p className="catalog-field-help">
+      <p>
         MCP callback endpoint:{" "}
         <code data-testid="external-app-mcp-url">{mcpUrl}</code>
       </p>
-      <div className="catalog-card-actions">
+      <div className="catalog-actions">
         <button
           type="button"
           onClick={() => {
@@ -643,9 +843,11 @@ function OneTimeWebhookSecretBanner({
         >
           {copied ? "Copied" : "Copy webhook secret"}
         </button>
-        <button type="button" className="primary" onClick={onDismiss}>
-          I have stored it
-        </button>
+        {onDismiss && (
+          <button type="button" onClick={onDismiss}>
+            I have stored it
+          </button>
+        )}
       </div>
     </section>
   );
@@ -656,8 +858,12 @@ export interface CatalogContentProps {
   modules?: readonly WebModule[] | undefined;
   actions?: ActionClient | undefined;
   Dialog?: ModulePageProps["Dialog"] | undefined;
-  /** Host confirmation; when absent, disabling proceeds without a prompt. */
+  /** Host confirmation; without it an app is not disabled and an integration cannot be removed. */
   confirm?: ModulePageProps["confirm"] | undefined;
+  /** Host sidebar slot; when absent the views sit in a row under the page heading. */
+  navigation?: ModulePageProps["navigation"] | undefined;
+  /** Keeps the current view in the link; when absent the view is local state. */
+  viewState?: ModulePageProps["viewState"] | undefined;
   onInvalidate?: (() => Promise<void> | void) | undefined;
 }
 
@@ -667,6 +873,8 @@ export function CatalogContent({
   actions,
   Dialog = WorkspaceDialog,
   confirm,
+  navigation,
+  viewState,
   onInvalidate,
 }: CatalogContentProps) {
   const iconByAppId = useMemo(
@@ -681,7 +889,10 @@ export function CatalogContent({
   const [apps, setApps] = useState<WorkspaceAppView[]>(() =>
     buildReadOnlyCatalogApps(workspace.enabledApps),
   );
-  const [externalAppsSupported, setExternalAppsSupported] = useState(false);
+  // Null until the first list answers; a refresh keeps the last answer.
+  const [externalAppsSupported, setExternalAppsSupported] = useState<
+    boolean | null
+  >(null);
   const [externalApps, setExternalApps] = useState<ExternalAppView[]>([]);
   const [catalogEntries, setCatalogEntries] = useState<
     IntegrationCatalogEntry[]
@@ -692,7 +903,8 @@ export function CatalogContent({
   const [loading, setLoading] = useState(initialManage);
   const [refreshTick, setRefreshTick] = useState(0);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<CatalogFilter>("all");
+  const [localView, setLocalView] = useState<CatalogView>("all");
+  const [packCategory, setPackCategory] = useState<AppCategory | "all">("all");
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -768,9 +980,9 @@ export function CatalogContent({
     Record<string, ExternalToolApprovalMode>
   >({});
   const [extDrawerBusy, setExtDrawerBusy] = useState(false);
+  const [savingExternal, setSavingExternal] = useState(false);
   const [extDrawerError, setExtDrawerError] = useState("");
   const [rotatedSecret, setRotatedSecret] = useState<string | null>(null);
-  const [confirmRemove, setConfirmRemove] = useState(false);
   const [deliveries, setDeliveries] = useState<ExternalAppDeliveryView[]>([]);
   const [loadingDeliveries, setLoadingDeliveries] = useState(false);
 
@@ -793,6 +1005,7 @@ export function CatalogContent({
   const installDialogRef = useRef<HTMLDialogElement>(null);
   const extDialogRef = useRef<HTMLDialogElement>(null);
   const diffDialogRef = useRef<HTMLDialogElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     setListForbidden(false);
@@ -800,6 +1013,9 @@ export function CatalogContent({
     hydratedRef.current = false;
   }, [actions]);
 
+  // The route context hands over a new array on every navigation, including a
+  // change of view, so the list reloads only when the enabled set changes.
+  const enabledAppsKey = workspace.enabledApps.join(" ");
   useEffect(() => {
     if (!canManage || !actions) {
       hydratedRef.current = false;
@@ -868,7 +1084,7 @@ export function CatalogContent({
         }
         setLoading(false);
       });
-  }, [actions, canManage, refreshTick, workspace.enabledApps]);
+  }, [actions, canManage, refreshTick, enabledAppsKey]);
 
   const configuringApp = useMemo(
     () =>
@@ -946,20 +1162,89 @@ export function CatalogContent({
     };
   }, [diffOpen]);
 
+  // A panel that closes after its opener went away (a removed card, a button
+  // that is disabled while its request settles) hands focus to the view title.
+  const panelOpen =
+    configuringAppId !== null ||
+    connectOpen ||
+    installOpen ||
+    activeExternalId !== null ||
+    diffOpen;
+  const hadPanel = useRef(false);
+  useEffect(() => {
+    if (panelOpen) {
+      hadPanel.current = true;
+    } else if (hadPanel.current) {
+      hadPanel.current = false;
+      if (document.activeElement === document.body) titleRef.current?.focus();
+    }
+  }, [panelOpen]);
+
+  // Signed out there is no sidebar slot, and the shell's own Catalog link is
+  // current only on the bare address, so the view stays in local state there.
+  const linkedView = navigation ? viewState : undefined;
+  // Installed integrations are an owner view, offered until the list says they are not supported.
+  const showInstalled = canManage && externalAppsSupported !== false;
+  const requestedView = linkedView
+    ? readCatalogView(linkedView.value["view"])
+    : localView;
+  const view: CatalogView =
+    requestedView === "installed" && !showInstalled ? "all" : requestedView;
+  const filter: CatalogFilter =
+    view === "library" || view === "installed" ? "all" : view;
+
+  function showView(next: CatalogView) {
+    if (linkedView) linkedView.replace(next === "all" ? {} : { view: next });
+    else setLocalView(next);
+    setPackCategory("all");
+    // A message about the last action does not follow into another view.
+    setNotice("");
+    if (!listFailed) setError("");
+    navigation?.close();
+  }
+
   const filteredApps = useMemo(
     () => filterCatalogApps(apps, query, filter),
     [apps, query, filter],
   );
 
-  const filteredCuratedEntries = useMemo(
-    () => filterCuratedCatalogEntries(catalogEntries, query, filter),
-    [catalogEntries, query, filter],
+  // The search runs over every list, so a view with no match can point to one that has some.
+  const matchingEntries = useMemo(
+    () => filterCuratedCatalogEntries(catalogEntries, query, "all"),
+    [catalogEntries, query],
   );
+  const matchingExternalApps = useMemo(
+    () => filterExternalApps(externalApps, query, "all"),
+    [externalApps, query],
+  );
+  const matchCount = (key: CatalogView): number =>
+    key === "library"
+      ? matchingEntries.length
+      : key === "installed"
+        ? matchingExternalApps.length
+        : filterCatalogApps(apps, query, key).length;
 
-  const filteredExternalApps = useMemo(
-    () => filterExternalApps(externalApps, query, filter),
-    [externalApps, query, filter],
+  // The integration views narrow by the categories their own list holds.
+  const viewCategories = new Set<AppCategory>(
+    (view === "library"
+      ? catalogEntries
+      : view === "installed"
+        ? externalApps
+        : []
+    ).map((item) => item.category),
   );
+  const category =
+    packCategory !== "all" && viewCategories.has(packCategory)
+      ? packCategory
+      : "all";
+  const filteredCuratedEntries =
+    category === "all"
+      ? matchingEntries
+      : matchingEntries.filter((entry) => entry.category === category);
+  const filteredExternalApps =
+    category === "all"
+      ? matchingExternalApps
+      : matchingExternalApps.filter((app) => app.category === category);
 
   const customTrustReview = useMemo(
     () =>
@@ -987,7 +1272,7 @@ export function CatalogContent({
     setApps(latest);
   }
 
-  async function toggleApp(app: WorkspaceAppView) {
+  async function toggleApp(app: WorkspaceAppView): Promise<boolean> {
     if (
       !actions ||
       !canManage ||
@@ -996,11 +1281,10 @@ export function CatalogContent({
       busyAppId ||
       savingConfig
     )
-      return;
+      return false;
     if (
       app.enabled &&
-      confirm &&
-      !(await confirm({
+      !(await confirm?.({
         title: `Disable ${app.name}?`,
         message: `${app.name} pages, scheduled jobs and agent tools stop for everyone in this workspace. Its data is kept and returns when you enable it again.`,
         confirmLabel: `Disable ${app.name}`,
@@ -1008,9 +1292,10 @@ export function CatalogContent({
         tone: "danger",
       }))
     )
-      return;
+      return false;
     setBusyAppId(app.id);
     setError("");
+    setDrawerError("");
     setNotice("");
     const actionName = app.enabled
       ? "workspace.app.disable"
@@ -1031,8 +1316,12 @@ export function CatalogContent({
       }
       await onInvalidate?.();
       setNotice(`${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`);
+      return true;
     } catch (cause) {
-      setError(errorText(cause));
+      const message = errorText(cause);
+      setError(message);
+      if (configuringAppId === app.id) setDrawerError(message);
+      return false;
     } finally {
       setBusyAppId(null);
     }
@@ -1045,11 +1334,21 @@ export function CatalogContent({
     setConfiguringAppId(app.id);
   }
 
-  function closeConfigure() {
-    if (savingConfig) return;
+  function resetConfigure() {
     setConfiguringAppId(null);
     setDraft(null);
     setDrawerError("");
+  }
+
+  function closeConfigure() {
+    if (savingConfig || busyAppId !== null) return;
+    closeDialog(dialogRef, resetConfigure);
+  }
+
+  async function disableConfiguringApp() {
+    if (!configuringApp || !(await toggleApp(configuringApp))) return;
+    dialogRef.current?.close();
+    resetConfigure();
   }
 
   async function saveConfiguration() {
@@ -1078,9 +1377,8 @@ export function CatalogContent({
       setApps((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item)),
       );
-      setConfiguringAppId(null);
-      setDraft(null);
-      setDrawerError("");
+      dialogRef.current?.close();
+      resetConfigure();
       setNotice(`${updated.name} configuration saved.`);
     } catch (cause) {
       setDrawerError(errorText(cause));
@@ -1122,8 +1420,7 @@ export function CatalogContent({
     }
   }
 
-  function closeCuratedConnect() {
-    if (loadingCuratedEntry || connectingCurated) return;
+  function resetCuratedConnect() {
     setConnectOpen(false);
     setCuratedInspect(null);
     setCuratedDraft(null);
@@ -1132,6 +1429,11 @@ export function CatalogContent({
     setCuratedToolApprovals({});
     setConnectError("");
     setConnectedPackResult(null);
+  }
+
+  function closeCuratedConnect() {
+    if (loadingCuratedEntry || connectingCurated) return;
+    closeDialog(connectDialogRef, resetCuratedConnect);
   }
 
   async function handleConnectCuratedPack() {
@@ -1187,7 +1489,8 @@ export function CatalogContent({
           inboundHookPath: result.app.inboundHookPath,
         });
       } else {
-        setConnectOpen(false);
+        connectDialogRef.current?.close();
+        resetCuratedConnect();
       }
     } catch (cause) {
       setConnectError(errorText(cause));
@@ -1229,8 +1532,7 @@ export function CatalogContent({
     setInstallOpen(true);
   }
 
-  function closeInstallModal() {
-    if (inspectingManifest || installingExternal) return;
+  function resetInstall() {
     setInstallOpen(false);
     setInspectedManifest(null);
     setInspectedUrl(null);
@@ -1241,6 +1543,11 @@ export function CatalogContent({
     setCustomToolApprovals({});
     setInstallError("");
     setInstalledSecret(null);
+  }
+
+  function closeInstallModal() {
+    if (inspectingManifest || installingExternal) return;
+    closeDialog(installDialogRef, resetInstall);
   }
 
   async function fetchManifestFromUrl() {
@@ -1344,7 +1651,8 @@ export function CatalogContent({
           inboundHookPath: result.app.inboundHookPath ?? null,
         });
       } else {
-        setInstallOpen(false);
+        installDialogRef.current?.close();
+        resetInstall();
       }
     } catch (cause) {
       setInstallError(errorText(cause));
@@ -1375,7 +1683,6 @@ export function CatalogContent({
     if (loading || listFailed || busyAppId !== null || savingConfig) return;
     setExtDrawerError("");
     setRotatedSecret(null);
-    setConfirmRemove(false);
     setExtDraft(createConfigDraftFromFields(app.setupSchema, app.config));
     setExtBaseUrl(resolveExternalAppBaseUrl(app.manifest, app.baseUrl) ?? "");
     setExtEnabledWebhooks(new Set(app.enabledWebhookEvents ?? []));
@@ -1389,8 +1696,7 @@ export function CatalogContent({
     void loadExternalDeliveries(app.id);
   }
 
-  function closeExternalDetails() {
-    if (extDrawerBusy) return;
+  function resetExternalDetails() {
     setActiveExternalId(null);
     setExtDraft(null);
     setExtBaseUrl("");
@@ -1398,8 +1704,12 @@ export function CatalogContent({
     setExtToolApprovals({});
     setExtDrawerError("");
     setRotatedSecret(null);
-    setConfirmRemove(false);
     setDeliveries([]);
+  }
+
+  function closeExternalDetails() {
+    if (extDrawerBusy || busyAppId !== null) return;
+    closeDialog(extDialogRef, resetExternalDetails);
   }
 
   async function toggleExternalApp(app: ExternalAppView) {
@@ -1459,6 +1769,7 @@ export function CatalogContent({
     }
 
     setExtDrawerBusy(true);
+    setSavingExternal(true);
     try {
       const updated = ExternalAppView.parse(
         await actions.execute(
@@ -1488,6 +1799,7 @@ export function CatalogContent({
       setExtDrawerError(errorText(cause));
     } finally {
       setExtDrawerBusy(false);
+      setSavingExternal(false);
     }
   }
 
@@ -1530,7 +1842,13 @@ export function CatalogContent({
       setExternalApps((prev) =>
         prev.map((item) => (item.id === updated.id ? updated : item)),
       );
-      setNotice(`${updated.name} health check: ${updated.healthStatus}.`);
+      // The panel's Health row shows the result; a failed check also reports in its action bar.
+      if (updated.healthStatus === "healthy") {
+        setNotice(`${updated.name} passed its health check.`);
+      } else {
+        setNotice("");
+        setExtDrawerError(`${updated.name} did not pass its health check.`);
+      }
     } catch (cause) {
       setExtDrawerError(errorText(cause));
     } finally {
@@ -1540,6 +1858,16 @@ export function CatalogContent({
 
   async function removeExternalApp() {
     if (!actions || !activeExternalApp || extDrawerBusy) return;
+    if (
+      !(await confirm?.({
+        title: `Remove ${activeExternalApp.name}?`,
+        message: `${activeExternalApp.name} stops receiving webhooks and its queued deliveries are cancelled. Install it again to bring it back.`,
+        confirmLabel: `Remove ${activeExternalApp.name}`,
+        cancelLabel: "Keep installed",
+        tone: "danger",
+      }))
+    )
+      return;
     setExtDrawerError("");
     setExtDrawerBusy(true);
     try {
@@ -1554,7 +1882,8 @@ export function CatalogContent({
         ),
       );
       setExternalApps((prev) => prev.filter((item) => item.id !== removed.id));
-      closeExternalDetails();
+      extDialogRef.current?.close();
+      resetExternalDetails();
       setNotice(`${removed.name} removed.`);
     } catch (cause) {
       setExtDrawerError(errorText(cause));
@@ -1563,7 +1892,7 @@ export function CatalogContent({
     }
   }
 
-  async function openDiffReview(app: ExternalAppView, catalogId?: string) {
+  async function openDiffReview(app: ExternalAppView) {
     setDiffTargetApp(app);
     setDiffResult(null);
     setDiffError("");
@@ -1571,11 +1900,7 @@ export function CatalogContent({
     setDiffLoading(true);
     try {
       const res = await postExternalAppEndpoint(
-        {
-          op: "diffCatalogUpdate",
-          appId: app.id,
-          ...(catalogId ? { catalogId } : {}),
-        },
+        { op: "diffCatalogUpdate", appId: app.id },
         CatalogDiffUpdateResponse,
       );
       setDiffResult({ entry: res.entry, diff: res.diff });
@@ -1586,156 +1911,313 @@ export function CatalogContent({
     }
   }
 
-  function closeDiffReview() {
-    if (diffLoading) return;
+  function resetDiffReview() {
     setDiffOpen(false);
     setDiffTargetApp(null);
     setDiffResult(null);
     setDiffError("");
   }
 
-  const subtitle = actions
+  function closeDiffReview() {
+    if (diffLoading) return;
+    closeDialog(diffDialogRef, resetDiffReview);
+  }
+
+  const readOnlyReason = actions
     ? canManage
-      ? "Manage starter and catalog applications enabled in this workspace."
-      : "Only workspace owners can enable, disable, or configure applications."
-    : "Starter applications are enabled by default; catalog applications can be enabled in a configured workspace.";
+      ? ""
+      : "Only workspace owners can enable, disable or configure apps."
+    : "Starter apps are enabled by default; catalog apps can be enabled in a configured workspace.";
 
   const activeUpdateVersion = activeExternalApp
     ? resolveCatalogVersionAvailable(activeExternalApp, catalogEntries)
     : null;
+  const activeHealth = activeExternalApp
+    ? HEALTH[activeExternalApp.healthStatus]
+    : null;
+  const extPanelBusy = extDrawerBusy || busyAppId !== null;
 
-  return (
-    <section
-      className="module-page notifications-page catalog-page"
-      aria-labelledby="catalog-title"
-    >
-      <div className="page-heading">
-        <div>
-          <h1 id="catalog-title">App Catalog</h1>
-          <p>{subtitle}</p>
-        </div>
-        {canManage && (
-          <div className="toolbar-actions catalog-toolbar-actions">
-            {externalAppsSupported && (
-              <button
-                type="button"
-                className="primary"
-                disabled={
-                  loading || listFailed || busyAppId !== null || savingConfig
-                }
-                onClick={openInstallModal}
-              >
-                Install External App
-              </button>
-            )}
-            <button
-              className="quiet"
-              type="button"
-              disabled={loading || busyAppId !== null || savingConfig}
-              onClick={() => {
-                setNotice("");
-                setRefreshTick((tick) => tick + 1);
-              }}
-            >
-              Refresh
-            </button>
-          </div>
+  const viewTitle =
+    view === "all"
+      ? "All apps"
+      : view === "starter"
+        ? "Starter apps"
+        : view === "library"
+          ? "Integration library"
+          : view === "installed"
+            ? "Installed integrations"
+            : APP_CATEGORY_LABELS[view];
+  const viewCount =
+    view === "library"
+      ? filteredCuratedEntries.length
+      : view === "installed"
+        ? filteredExternalApps.length
+        : filteredApps.length;
+  const viewDescription =
+    view === "starter"
+      ? "Apps that are enabled in every new workspace."
+      : view === "library"
+        ? "Reviewed packs: checksums are verified on connect and inbound webhooks start off."
+        : "";
+  // Saving happens behind an open panel, which already keeps the page out of reach.
+  const controlsDisabled = loading || listFailed || busyAppId !== null;
+  // Refresh keeps focus while the list loads, so it is not `disabled`.
+  const refreshBlocked = loading || busyAppId !== null || savingConfig;
+  const searched = query.trim();
+
+  const navItem = (key: CatalogView, label: string, Icon: typeof Tag) => {
+    // While a search is active each view shows how many of its items match.
+    const matches = searched ? matchCount(key) : 0;
+    return (
+      <button
+        key={key}
+        type="button"
+        className="side-nav-item"
+        aria-current={view === key ? "page" : undefined}
+        onClick={() => showView(key)}
+      >
+        <Icon size={16} aria-hidden="true" />
+        <span>{label}</span>
+        {matches > 0 && <span className="side-nav-count">{matches}</span>}
+      </button>
+    );
+  };
+  const nav = (
+    <nav className="catalog-nav" aria-label="Catalog views">
+      <div className="side-nav-group">
+        <p className="side-nav-label">Apps</p>
+        {navItem("all", "All apps", SquaresFour)}
+        {navItem("starter", "Starter", Star)}
+        {CATALOG_CATEGORIES.map((category) =>
+          navItem(category.id, category.label, Tag),
         )}
       </div>
-
-      <div className="catalog-controls">
-        <label className="catalog-search">
-          <span className="sr-only">Search applications</span>
-          <input
-            type="search"
-            aria-label="Search applications"
-            placeholder="Search apps by name, category, or description…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
-        <div
-          className="catalog-filters"
-          role="group"
-          aria-label="Filter applications by category"
-        >
-          <button
-            type="button"
-            className={`catalog-filter-button${filter === "all" ? " active" : ""}`}
-            aria-pressed={filter === "all"}
-            onClick={() => setFilter("all")}
-          >
-            All
-          </button>
-          <button
-            type="button"
-            className={`catalog-filter-button${filter === "starter" ? " active" : ""}`}
-            aria-pressed={filter === "starter"}
-            onClick={() => setFilter("starter")}
-          >
-            Starter
-          </button>
-          {CATALOG_CATEGORIES.map((category) => (
-            <button
-              key={category.id}
-              type="button"
-              className={`catalog-filter-button${filter === category.id ? " active" : ""}`}
-              aria-pressed={filter === category.id}
-              onClick={() => setFilter(category.id)}
-            >
-              {category.label}
-            </button>
-          ))}
-        </div>
+      <div className="side-nav-group">
+        <p className="side-nav-label">Integrations</p>
+        {navItem("library", "Library", Plugs)}
+        {showInstalled && navItem("installed", "Installed", PlugsConnected)}
       </div>
+    </nav>
+  );
 
-      {error && (
-        <p role="alert" className="catalog-alert">
-          {error}
-        </p>
-      )}
-      {notice && (
-        <p role="status" className="record-caption catalog-notice">
-          {notice}
-        </p>
-      )}
-      {loading && (
-        <p role="status" className="record-caption">
-          Loading applications…
-        </p>
-      )}
-
-      {filter !== "starter" && (
-        <section
-          className="catalog-external-section"
-          aria-labelledby="curated-integrations-heading"
-          style={{ marginTop: 0, marginBottom: "24px" }}
+  const searchLabel =
+    view === "library" || view === "installed"
+      ? "Search integrations"
+      : "Search apps";
+  const search = (
+    <label className="search catalog-search">
+      <MagnifyingGlass aria-hidden="true" />
+      <input
+        type="search"
+        aria-label={searchLabel}
+        placeholder={`${searchLabel}…`}
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+      />
+    </label>
+  );
+  const manageActions = canManage && (
+    <>
+      <button
+        className="quiet"
+        type="button"
+        aria-disabled={refreshBlocked}
+        aria-busy={loading}
+        onClick={() => {
+          if (refreshBlocked) return;
+          setNotice("");
+          setRefreshTick((tick) => tick + 1);
+        }}
+      >
+        Refresh
+      </button>
+      {externalAppsSupported && (
+        <button
+          type="button"
+          className="primary"
+          disabled={controlsDisabled}
+          onClick={openInstallModal}
         >
-          <div className="notification-toolbar">
-            <div>
-              <h2 id="curated-integrations-heading">
-                Curated Integrations Library
-              </h2>
-              <p>
-                Connect audited Open Integration Packs with SHA-256 manifest
-                verification, opt-in inbound webhooks, and human-reviewed
-                outbound tools.{" "}
-                <span className="catalog-field-help">
-                  (Index: {catalogSource})
+          <Plus size={14} weight="bold" aria-hidden="true" />
+          Install external app
+        </button>
+      )}
+    </>
+  );
+  const categoryFilter = viewCategories.size > 1 && (
+    <select
+      className={`quiet${category === "all" ? "" : " is-active"}`}
+      aria-label="Category"
+      value={category}
+      onChange={(event) =>
+        setPackCategory(event.target.value as AppCategory | "all")
+      }
+    >
+      <option value="all">All categories</option>
+      {[...viewCategories].map((id) => (
+        <option key={id} value={id}>
+          {APP_CATEGORY_LABELS[id]}
+        </option>
+      ))}
+    </select>
+  );
+  const noMatches = (things: string) => {
+    // The same search may match somewhere else; offer the first place that has it.
+    const plural = (count: number, one: string, many: string) =>
+      `${count} ${count === 1 ? one : many}`;
+    const hidden = category === "all" ? 0 : matchCount(view);
+    const elsewhere =
+      hidden > 0
+        ? {
+            text: `${plural(hidden, "match", "matches")} in other categories.`,
+            label: "Show all categories",
+            open: () => setPackCategory("all"),
+          }
+        : (
+            [
+              ["all", "app matches", "apps match", "Show all apps"],
+              [
+                "library",
+                "integration in the library matches",
+                "integrations in the library match",
+                "Open the library",
+              ],
+              [
+                "installed",
+                "installed integration matches",
+                "installed integrations match",
+                "Show installed integrations",
+              ],
+            ] as const
+          )
+            .filter(
+              ([key]) =>
+                key !== view &&
+                matchCount(key) > 0 &&
+                (key !== "installed" || showInstalled),
+            )
+            .map(([key, one, many, label]) => ({
+              text: `${plural(matchCount(key), one, many)}.`,
+              label,
+              open: () => showView(key),
+            }))[0];
+    return (
+      <div className="empty-state">
+        <MagnifyingGlass aria-hidden="true" />
+        <h2>
+          No {things} match “{searched}”
+        </h2>
+        {elsewhere ? (
+          <>
+            <p>{elsewhere.text}</p>
+            <button type="button" onClick={elsewhere.open}>
+              {elsewhere.label}
+            </button>
+          </>
+        ) : (
+          <>
+            <p>Try another word, or clear the search to see everything here.</p>
+            <button type="button" onClick={() => setQuery("")}>
+              Clear search
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <section className="module-page catalog-page" aria-labelledby="catalog-title">
+      {navigation ? (
+        <>
+          {navigation.render(nav)}
+          <header className="view-header">
+            <div className="view-header-title">
+              <h1 id="catalog-title" ref={titleRef} tabIndex={-1}>
+                {viewTitle}
+              </h1>
+              {!(loading && view === "installed") && (
+                <span className="count">{viewCount}</span>
+              )}
+              {loading && (
+                <span role="status" className="view-header-meta">
+                  Loading…
                 </span>
-              </p>
+              )}
+            </div>
+            <div className="toolbar-actions">{manageActions}</div>
+          </header>
+          {viewDescription && (
+            <p className="view-description">{viewDescription}</p>
+          )}
+          <div className="view-toolbar">
+            <div className="view-toolbar-group">{search}</div>
+            {categoryFilter && (
+              <div className="view-toolbar-group">{categoryFilter}</div>
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="page-heading">
+            <div>
+              <h1 id="catalog-title" ref={titleRef} tabIndex={-1}>
+                App Catalog
+              </h1>
+              {loading && <p role="status">Loading…</p>}
+            </div>
+            <div className="toolbar-actions">
+              {search}
+              {categoryFilter}
+              {manageActions}
             </div>
           </div>
-          {filteredCuratedEntries.length === 0 ? (
-            <p className="empty-message">
-              No curated integrations match your filters.
-            </p>
+          {nav}
+        </>
+      )}
+
+      <div className={navigation ? "view-body reading" : undefined}>
+        <ErrorNotice message={error} />
+        {notice && (
+          <p role="status" className="notice success">
+            <CheckCircle aria-hidden="true" />
+            <span>{notice}</span>
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Dismiss"
+              title="Dismiss"
+              onClick={() => setNotice("")}
+            >
+              <X aria-hidden="true" />
+            </button>
+          </p>
+        )}
+        {readOnlyReason && (
+          <p className="notice">
+            <Info aria-hidden="true" />
+            <span>{readOnlyReason}</span>
+          </p>
+        )}
+
+        {view === "library" ? (
+          filteredCuratedEntries.length === 0 ? (
+            searched ? (
+              noMatches("integrations")
+            ) : (
+              <div className="empty-state">
+                <Plugs aria-hidden="true" />
+                <h2>No integrations listed</h2>
+                <p>
+                  Integration packs from the catalog index appear here when it
+                  lists any.
+                </p>
+              </div>
+            )
           ) : (
             <ul className="catalog-grid" aria-label="Curated integrations">
               {filteredCuratedEntries.map((entry) => {
                 const installed = externalAppBySlug.get(entry.id) ?? null;
-                const ssoBadge = formatSsoSupportBadge(entry.ssoSupport);
-                const toolSummary = curatedPackToolSummary(entry.id);
                 const updateVersion = installed
                   ? resolveCatalogVersionAvailable(installed, catalogEntries)
                   : null;
@@ -1743,113 +2225,65 @@ export function CatalogContent({
                 return (
                   <li key={entry.id}>
                     <article
-                      className={`catalog-card${installed?.enabled ? " enabled" : ""}`}
+                      className="catalog-card"
                       aria-labelledby={titleId}
                       data-catalog-pack-id={entry.id}
                     >
-                      <div className="catalog-card-head">
-                        <div>
-                          <h3 id={titleId}>
-                            {entry.name}{" "}
-                            <small className="catalog-ext-version">
-                              v{entry.version}
-                            </small>
-                          </h3>
-                          <div className="catalog-badges">
-                            <span className="catalog-badge">
-                              {APP_CATEGORY_LABELS[entry.category]}
-                            </span>
-                            <span
-                              className="label-chip"
-                              style={chipStyle(
-                                entry.trustTier === "curated" ? "blue" : "gray",
-                              )}
-                            >
-                              {entry.trustTier === "curated"
-                                ? "Curated"
-                                : entry.trustTier === "community"
-                                  ? "Community"
-                                  : "Custom"}
-                            </span>
-                            <span
-                              className="label-chip"
-                              style={chipStyle(ssoBadge.hue)}
-                            >
-                              {ssoBadge.label}
-                            </span>
-                            <span className="catalog-badge">
-                              {toolSummary.label}
-                            </span>
-                            {installed && (
-                              <span
-                                className={`catalog-badge ${installed.enabled ? "catalog-badge-enabled" : "catalog-badge-disabled"}`}
-                              >
-                                {installed.enabled ? "Connected" : "Disabled"}
-                              </span>
+                      <header className="catalog-card-head">
+                        <span className="catalog-card-icon" aria-hidden="true">
+                          {entry.name.charAt(0).toUpperCase()}
+                        </span>
+                        <div className="catalog-card-title">
+                          <h2 id={titleId}>
+                            {entry.name} <small>v{entry.version}</small>
+                          </h2>
+                          <p className="catalog-meta">
+                            {entry.trustTier !== "curated" && (
+                              <span>{TRUST_TIER_LABELS[entry.trustTier]}</span>
                             )}
+                            {category === "all" && (
+                              <span>{APP_CATEGORY_LABELS[entry.category]}</span>
+                            )}
+                            <span>{curatedPackToolSummary(entry.id).label}</span>
+                            <span>
+                              {formatSsoSupportBadge(entry.ssoSupport).label}
+                            </span>
+                          </p>
+                        </div>
+                        {installed && (
+                          <div className="catalog-card-badges">
+                            <span
+                              className={`badge${installed.enabled ? " success" : ""}`}
+                            >
+                              {installed.enabled ? "Connected" : "Disabled"}
+                            </span>
                             {updateVersion && (
-                              <span
-                                className="label-chip"
-                                style={chipStyle("amber")}
-                              >
-                                Update v{updateVersion}
+                              <span className="badge accent">
+                                v{updateVersion} available
                               </span>
                             )}
                           </div>
-                        </div>
-                      </div>
+                        )}
+                      </header>
                       <p className="catalog-card-description">
                         {entry.description}
                       </p>
                       {canManage && externalAppsSupported && (
-                        <div className="catalog-card-actions">
-                          {installed ? (
-                            <>
-                              <button
-                                type="button"
-                                aria-describedby={titleId}
-                                disabled={
-                                  loading ||
-                                  listFailed ||
-                                  busyAppId !== null ||
-                                  savingConfig
-                                }
-                                onClick={() => openExternalDetails(installed)}
-                              >
-                                Configure
-                              </button>
-                              {updateVersion && (
-                                <button
-                                  type="button"
-                                  className="quiet"
-                                  aria-describedby={titleId}
-                                  disabled={
-                                    loading || listFailed || busyAppId !== null
-                                  }
-                                  onClick={() =>
-                                    void openDiffReview(installed, entry.id)
-                                  }
-                                >
-                                  Inspect update diff
-                                </button>
-                              )}
-                            </>
-                          ) : (
-                            <button
-                              type="button"
-                              className="primary"
-                              aria-describedby={titleId}
-                              disabled={
-                                loading ||
-                                listFailed ||
-                                busyAppId !== null ||
-                                savingConfig
-                              }
-                              onClick={() => void openCuratedConnect(entry)}
-                            >
-                              Connect
-                            </button>
-                          )}
+                        <div className="catalog-card-actions catalog-actions">
+                          {/* One button, so focus has somewhere to return once the pack is connected. */}
+                          <button
+                            type="button"
+                            className={installed ? "quiet" : undefined}
+                            aria-describedby={titleId}
+                            disabled={controlsDisabled}
+                            onClick={() =>
+                              installed
+                                ? openExternalDetails(installed)
+                                : void openCuratedConnect(entry)
+                            }
+                          >
+                            {installed ? "Configure" : "Connect"}
+                          </button>
                         </div>
                       )}
                     </article>
@@ -1857,131 +2291,30 @@ export function CatalogContent({
                 );
               })}
             </ul>
-          )}
-        </section>
-      )}
-
-      <div className="notification-toolbar">
-        <div>
-          <h2>Applications</h2>
-          <p>Built-in OwnEverything modules enabled in this workspace.</p>
-        </div>
-      </div>
-
-      <ul className="catalog-grid" aria-label="Workspace applications">
-        {filteredApps.map((app) => {
-          const isBusy = busyAppId === app.id;
-          const titleId = `catalog-app-${app.id}`;
-          const AppIcon = iconByAppId.get(app.id) ?? SquaresFour;
-          return (
-            <li key={app.id}>
-              <article
-                className={`catalog-card${app.enabled ? " enabled" : ""}`}
-                aria-labelledby={titleId}
-                data-app-id={app.id}
-              >
-                <div className="catalog-card-head">
-                  <span className="catalog-card-icon" aria-hidden="true">
-                    <AppIcon size={18} />
-                  </span>
-                  <div>
-                    <h3 id={titleId}>{app.name}</h3>
-                    <div className="catalog-badges">
-                      <span className="catalog-badge">
-                        {APP_CATEGORY_LABELS[app.category]}
-                      </span>
-                      <span className="catalog-badge">
-                        {app.starter ? "Starter" : "Catalog"}
-                      </span>
-                      <span
-                        className={`catalog-badge ${app.enabled ? "catalog-badge-enabled" : "catalog-badge-disabled"}`}
-                      >
-                        {app.enabled ? "Enabled" : "Disabled"}
-                      </span>
-                      {canManage && app.configured && (
-                        <span className="catalog-badge catalog-badge-configured">
-                          Configured
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <p className="catalog-card-description">{app.description}</p>
-                {canManage && (
-                  <div className="catalog-card-actions">
-                    <button
-                      type="button"
-                      className={app.enabled ? "quiet danger" : "primary"}
-                      aria-describedby={titleId}
-                      disabled={
-                        loading ||
-                        listFailed ||
-                        busyAppId !== null ||
-                        savingConfig
-                      }
-                      onClick={() => void toggleApp(app)}
-                    >
-                      {isBusy
-                        ? app.enabled
-                          ? "Disabling…"
-                          : "Enabling…"
-                        : app.enabled
-                          ? "Disable"
-                          : "Enable"}
-                    </button>
-                    {app.fields.length > 0 && (
-                      <button
-                        type="button"
-                        aria-describedby={titleId}
-                        disabled={
-                          loading ||
-                          listFailed ||
-                          busyAppId !== null ||
-                          savingConfig
-                        }
-                        onClick={() => openConfigure(app)}
-                      >
-                        Configure
-                      </button>
-                    )}
-                  </div>
-                )}
-              </article>
-            </li>
-          );
-        })}
-      </ul>
-
-      {filteredApps.length === 0 && !loading && (
-        <p className="empty-message">No applications match your filters.</p>
-      )}
-
-      {canManage && externalAppsSupported && (
-        <section
-          className="catalog-external-section"
-          aria-labelledby="external-apps-heading"
-        >
-          <div className="notification-toolbar">
-            <div>
-              <h2 id="external-apps-heading">External Applications</h2>
-              <p>
-                Connected integration packs and custom extensions with signed
-                webhooks, external tools, and role-scoped workspace actions.
-              </p>
-            </div>
-          </div>
-          {filteredExternalApps.length === 0 ? (
-            <p className="empty-message">
-              {externalApps.length === 0
-                ? "No external applications installed yet."
-                : "No external applications match your filters."}
-            </p>
+          )
+        ) : view === "installed" ? (
+          filteredExternalApps.length === 0 ? (
+            loading ? null : searched ? (
+              noMatches("installed integrations")
+            ) : (
+              <div className="empty-state">
+                <PlugsConnected aria-hidden="true" />
+                <h2>No integrations installed</h2>
+                <p>
+                  Packs you connect from the library and external apps you
+                  install from a manifest appear here.
+                </p>
+                <button type="button" onClick={() => showView("library")}>
+                  Open the library
+                </button>
+              </div>
+            )
           ) : (
-            <ul className="catalog-grid" aria-label="External applications">
+            <ul className="catalog-grid" aria-label="Installed integrations">
               {filteredExternalApps.map((extApp) => {
                 const isBusy = busyAppId === extApp.id;
                 const titleId = `catalog-external-app-${extApp.id}`;
-                const extBaseUrl = resolveExternalAppBaseUrl(
+                const baseUrl = resolveExternalAppBaseUrl(
                   extApp.manifest,
                   extApp.baseUrl,
                 );
@@ -1989,169 +2322,237 @@ export function CatalogContent({
                   extApp,
                   catalogEntries,
                 );
-                const ssoBadge = extApp.ssoSupport
-                  ? formatSsoSupportBadge(extApp.ssoSupport)
-                  : null;
                 return (
                   <li key={extApp.id}>
                     <article
-                      className={`catalog-card${extApp.enabled ? " enabled" : ""}`}
+                      className="catalog-card"
                       aria-labelledby={titleId}
                       data-external-app-id={extApp.id}
                     >
-                      <div className="catalog-card-head">
-                        <div>
-                          <h3 id={titleId}>
-                            {extApp.name}{" "}
-                            <small className="catalog-ext-version">
-                              v{extApp.version}
-                            </small>
-                          </h3>
-                          <div className="catalog-badges">
-                            <span className="catalog-badge">
-                              {APP_CATEGORY_LABELS[extApp.category]}
+                      <header className="catalog-card-head">
+                        <span className="catalog-card-icon" aria-hidden="true">
+                          {extApp.name.charAt(0).toUpperCase()}
+                        </span>
+                        <div className="catalog-card-title">
+                          <h2 id={titleId}>
+                            {extApp.name} <small>v{extApp.version}</small>
+                          </h2>
+                          <p className="catalog-meta">
+                            <span>
+                              {TRUST_TIER_LABELS[extApp.trustTier ?? "custom"]}
                             </span>
-                            {extApp.trustTier === "curated" ? (
-                              <span
-                                className="label-chip"
-                                style={chipStyle("blue")}
-                              >
-                                Curated
-                              </span>
-                            ) : (
-                              <span className="catalog-badge">External</span>
+                            {category === "all" && (
+                              <span>{APP_CATEGORY_LABELS[extApp.category]}</span>
                             )}
-                            {ssoBadge && (
-                              <span
-                                className="label-chip"
-                                style={chipStyle(ssoBadge.hue)}
-                              >
-                                {ssoBadge.label}
+                            {extApp.configured && <span>Configured</span>}
+                            {extApp.ssoSupport && (
+                              <span>
+                                {formatSsoSupportBadge(extApp.ssoSupport).label}
                               </span>
                             )}
-                            <span
-                              className={`catalog-badge ${extApp.enabled ? "catalog-badge-enabled" : "catalog-badge-disabled"}`}
-                            >
-                              {extApp.enabled ? "Enabled" : "Disabled"}
-                            </span>
-                            {extApp.configured && (
-                              <span className="catalog-badge catalog-badge-configured">
-                                Configured
-                              </span>
-                            )}
-                            <span className="catalog-badge">
-                              Health: {extApp.healthStatus}
-                            </span>
-                            {updateVersion && (
-                              <span
-                                className="label-chip"
-                                style={chipStyle("amber")}
-                              >
-                                Update v{updateVersion}
-                              </span>
-                            )}
-                          </div>
+                          </p>
                         </div>
-                      </div>
+                        <div className="catalog-card-badges">
+                          <span
+                            className={`badge${extApp.enabled ? " success" : ""}`}
+                          >
+                            {extApp.enabled ? "Enabled" : "Disabled"}
+                          </span>
+                          {/* One more fact at most: a failing check first, then a newer version. */}
+                          {extApp.healthStatus === "unhealthy" ||
+                          !updateVersion ? (
+                            extApp.healthStatus !== "unknown" && (
+                              <span
+                                className={`badge${HEALTH[extApp.healthStatus].tone}`}
+                              >
+                                {HEALTH[extApp.healthStatus].label}
+                              </span>
+                            )
+                          ) : (
+                            <span className="badge accent">
+                              v{updateVersion} available
+                            </span>
+                          )}
+                        </div>
+                      </header>
                       <p className="catalog-card-description">
-                        {extApp.description || extBaseUrl || extApp.slug}
+                        {extApp.description || baseUrl || extApp.slug}
                       </p>
-                      {extBaseUrl && (
-                        <p className="catalog-field-help">
-                          <code>{extBaseUrl}</code>
+                      {baseUrl && (
+                        <p className="catalog-card-url">
+                          <code>{baseUrl}</code>
                         </p>
                       )}
-                      <div className="catalog-card-actions">
+                      {/* Disable, health and removal are in the panel that Configure opens. */}
+                      <div className="catalog-card-actions catalog-actions">
+                        {!extApp.enabled && (
+                          <button
+                            type="button"
+                            aria-describedby={titleId}
+                            disabled={controlsDisabled}
+                            onClick={() => void toggleExternalApp(extApp)}
+                          >
+                            {isBusy ? "Enabling…" : "Enable"}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          className={extApp.enabled ? "quiet danger" : "primary"}
+                          className="quiet"
                           aria-describedby={titleId}
-                          disabled={loading || listFailed || busyAppId !== null}
-                          onClick={() => void toggleExternalApp(extApp)}
-                        >
-                          {isBusy
-                            ? extApp.enabled
-                              ? "Disabling…"
-                              : "Enabling…"
-                            : extApp.enabled
-                              ? "Disable"
-                              : "Enable"}
-                        </button>
-                        <button
-                          type="button"
-                          aria-describedby={titleId}
-                          disabled={loading || listFailed || busyAppId !== null}
+                          disabled={controlsDisabled}
                           onClick={() => openExternalDetails(extApp)}
                         >
                           Configure
                         </button>
-                        {updateVersion && (
-                          <button
-                            type="button"
-                            className="quiet"
-                            aria-describedby={titleId}
-                            disabled={
-                              loading || listFailed || busyAppId !== null
-                            }
-                            onClick={() => void openDiffReview(extApp)}
-                          >
-                            Inspect update diff
-                          </button>
-                        )}
                       </div>
                     </article>
                   </li>
                 );
               })}
             </ul>
-          )}
-        </section>
+          )
+        ) : filteredApps.length === 0 ? (
+          loading ? null : (
+            noMatches("apps")
+          )
+        ) : (
+          <ul className="catalog-grid" aria-label="Workspace apps">
+            {filteredApps.map((app) => {
+              const isBusy = busyAppId === app.id;
+              const titleId = `catalog-app-${app.id}`;
+              const AppIcon = iconByAppId.get(app.id) ?? SquaresFour;
+              return (
+                <li key={app.id}>
+                  <article
+                    className="catalog-card"
+                    aria-labelledby={titleId}
+                    data-app-id={app.id}
+                  >
+                    <header className="catalog-card-head">
+                      <span className="catalog-card-icon" aria-hidden="true">
+                        <AppIcon size={18} />
+                      </span>
+                      <div className="catalog-card-title">
+                        <h2 id={titleId}>{app.name}</h2>
+                        {/* A view that is one category, or the starter set, does not repeat it on every card. */}
+                        <p className="catalog-meta">
+                          {filter !== app.category && (
+                            <span>{APP_CATEGORY_LABELS[app.category]}</span>
+                          )}
+                          {filter !== "starter" && app.starter && (
+                            <span>Starter</span>
+                          )}
+                          {canManage && app.configured && (
+                            <span>Configured</span>
+                          )}
+                        </p>
+                      </div>
+                      <span className={`badge${app.enabled ? " success" : ""}`}>
+                        {app.enabled ? "Enabled" : "Disabled"}
+                      </span>
+                    </header>
+                    <p className="catalog-card-description">{app.description}</p>
+                    {/* An enabled app is disabled from its Configure panel; one without settings keeps Disable here. */}
+                    {canManage && (
+                      <div className="catalog-card-actions catalog-actions">
+                        {!app.enabled && (
+                          <button
+                            type="button"
+                            aria-describedby={titleId}
+                            disabled={controlsDisabled}
+                            onClick={() => void toggleApp(app)}
+                          >
+                            {isBusy ? "Enabling…" : "Enable"}
+                          </button>
+                        )}
+                        {app.fields.length > 0 ? (
+                          <button
+                            type="button"
+                            className="quiet"
+                            aria-describedby={titleId}
+                            disabled={controlsDisabled}
+                            onClick={() => openConfigure(app)}
+                          >
+                            Configure
+                          </button>
+                        ) : (
+                          app.enabled && (
+                            <button
+                              type="button"
+                              className="quiet danger"
+                              aria-describedby={titleId}
+                              disabled={controlsDisabled}
+                              onClick={() => void toggleApp(app)}
+                            >
+                              {isBusy ? "Disabling…" : "Disable"}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </article>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      {navigation && view === "library" && (
+        <div className="view-footer">
+          <span>
+            {catalogSource === "remote"
+              ? "Listed from the remote catalog index."
+              : "Listed from the index bundled with this release."}
+          </span>
+        </div>
       )}
 
       {configuringApp && draft && (
         <Dialog
           ref={dialogRef}
-          className="catalog-drawer"
           aria-labelledby="catalog-drawer-title"
-          aria-busy={savingConfig}
+          aria-busy={savingConfig || busyAppId !== null}
           onCancel={(event) => {
             event.preventDefault();
             closeConfigure();
           }}
           onClose={() => {
-            if (!savingConfig) {
-              setConfiguringAppId(null);
-              setDraft(null);
-              setDrawerError("");
-            }
+            if (!savingConfig && busyAppId === null) resetConfigure();
           }}
         >
           <h2 id="catalog-drawer-title">Configure {configuringApp.name}</h2>
-          <p>{configuringApp.description}</p>
-          {drawerError && (
-            <p role="alert" className="catalog-alert">
-              {drawerError}
-            </p>
-          )}
           <form
-            className="catalog-drawer-form"
             onSubmit={(event) => {
               event.preventDefault();
               void saveConfiguration();
             }}
           >
-            <SetupFieldsEditor
-              fields={configuringApp.fields}
-              secretKeys={configuringApp.secretKeys}
-              draft={draft}
-              setDraft={setDraft}
-              disabled={savingConfig}
-            />
+            <p>{configuringApp.description}</p>
+            <fieldset className="record-fields">
+              <SetupFieldsEditor
+                fields={configuringApp.fields}
+                secretKeys={configuringApp.secretKeys}
+                draft={draft}
+                setDraft={setDraft}
+                disabled={savingConfig}
+              />
+            </fieldset>
             <div className="dialog-actions">
+              {configuringApp.enabled && (
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={savingConfig || busyAppId !== null}
+                  onClick={() => void disableConfiguringApp()}
+                >
+                  {busyAppId === configuringApp.id ? "Disabling…" : "Disable app"}
+                </button>
+              )}
               <button
                 className="quiet"
                 type="button"
-                disabled={savingConfig}
+                disabled={savingConfig || busyAppId !== null}
                 onClick={closeConfigure}
               >
                 Cancel
@@ -2159,10 +2560,11 @@ export function CatalogContent({
               <button
                 type="submit"
                 className="primary"
-                disabled={savingConfig}
+                disabled={savingConfig || busyAppId !== null}
               >
                 {savingConfig ? "Saving…" : "Save configuration"}
               </button>
+              <ErrorNotice message={drawerError} />
             </div>
           </form>
         </Dialog>
@@ -2171,7 +2573,6 @@ export function CatalogContent({
       {connectOpen && (
         <Dialog
           ref={connectDialogRef}
-          className="catalog-drawer"
           aria-labelledby="curated-connect-title"
           aria-busy={loadingCuratedEntry || connectingCurated}
           onCancel={(event) => {
@@ -2179,13 +2580,8 @@ export function CatalogContent({
             closeCuratedConnect();
           }}
           onClose={() => {
-            if (!loadingCuratedEntry && !connectingCurated) {
-              setConnectOpen(false);
-              setCuratedInspect(null);
-              setCuratedDraft(null);
-              setConnectError("");
-              setConnectedPackResult(null);
-            }
+            if (!loadingCuratedEntry && !connectingCurated)
+              resetCuratedConnect();
           }}
         >
           <h2 id="curated-connect-title">
@@ -2194,23 +2590,22 @@ export function CatalogContent({
               : "Connect integration"}
           </h2>
 
-          {connectError && (
-            <p role="alert" className="catalog-alert">
-              {connectError}
-            </p>
-          )}
+          {!curatedInspect && <ErrorNotice message={connectError} />}
 
           {loadingCuratedEntry && (
-            <p role="status" className="catalog-field-help">
-              Verifying SHA-256 digest and loading manifest…
+            <p role="status" className="module-status">
+              Checking the manifest against its published checksum…
             </p>
           )}
 
           {connectedPackResult ? (
-            <div className="catalog-drawer-form">
-              <p>
-                <strong>{connectedPackResult.appName}</strong> is connected and
-                enabled.
+            <>
+              <p role="status" className="notice success">
+                <CheckCircle aria-hidden="true" />
+                <span>
+                  <strong>{connectedPackResult.appName}</strong> is connected
+                  and enabled.
+                </span>
               </p>
               {connectedPackResult.inboundHookPath && (
                 <InboundHookUrlBox
@@ -2226,81 +2621,80 @@ export function CatalogContent({
                   Done
                 </button>
               </div>
-            </div>
+            </>
           ) : (
             curatedInspect &&
             curatedDraft && (
               <form
-                className="catalog-drawer-form"
                 onSubmit={(event) => {
                   event.preventDefault();
                   void handleConnectCuratedPack();
                 }}
               >
-                <div className="catalog-badges">
-                  <span className="label-chip" style={chipStyle("blue")}>
-                    Curated
-                  </span>
-                  <span
-                    className="label-chip"
-                    style={chipStyle(
-                      formatSsoSupportBadge(curatedInspect.entry.ssoSupport).hue,
-                    )}
-                  >
-                    {
-                      formatSsoSupportBadge(curatedInspect.entry.ssoSupport)
-                        .label
-                    }
-                  </span>
-                  <span className="catalog-badge">
-                    v{curatedInspect.entry.version}
-                  </span>
-                  <span className="catalog-badge">
-                    SHA-256 verified ({curatedInspect.entry.sha256.slice(0, 12)}
-                    …)
-                  </span>
-                </div>
-                <p className="catalog-card-description">
-                  {curatedInspect.manifest.description}
-                </p>
+                <p>{curatedInspect.manifest.description}</p>
+                <dl className="record-properties">
+                  <dt>Source</dt>
+                  <dd>{TRUST_TIER_LABELS[curatedInspect.entry.trustTier]}</dd>
+                  <dt>Version</dt>
+                  <dd>v{curatedInspect.entry.version}</dd>
+                  <dt>Single sign-on</dt>
+                  <dd>
+                    <SsoChip support={curatedInspect.entry.ssoSupport} />
+                  </dd>
+                  <dt>Checksum</dt>
+                  <dd>
+                    <span className="badge success">Verified</span>{" "}
+                    <code>
+                      SHA-256 {curatedInspect.entry.sha256.slice(0, 12)}…
+                    </code>
+                  </dd>
+                </dl>
 
-                {isIntegrationPackV2(curatedInspect.manifest) && (
-                  <div className="catalog-field">
-                    <label>
-                      Instance Base URL
-                      <input
-                        type="url"
-                        value={curatedBaseUrl}
-                        disabled={
-                          connectingCurated ||
-                          !curatedInspect.manifest.instance.baseUrlEditable
-                        }
-                        placeholder={
-                          curatedInspect.manifest.instance.defaultBaseUrl ??
-                          "https://example.com"
-                        }
-                        onChange={(event) =>
-                          setCuratedBaseUrl(event.target.value)
-                        }
+                {(isIntegrationPackV2(curatedInspect.manifest) ||
+                  resolveExternalAppFields(curatedInspect.manifest).length >
+                    0) && (
+                  <section className="catalog-section">
+                    <h3>Connection</h3>
+                    <fieldset className="record-fields">
+                      {isIntegrationPackV2(curatedInspect.manifest) && (
+                        <div className="catalog-field">
+                          <label>
+                            Instance base URL
+                            <input
+                              type="url"
+                              aria-describedby="curated-base-url-help"
+                              value={curatedBaseUrl}
+                              disabled={
+                                connectingCurated ||
+                                !curatedInspect.manifest.instance
+                                  .baseUrlEditable
+                              }
+                              placeholder={
+                                curatedInspect.manifest.instance
+                                  .defaultBaseUrl ?? "https://example.com"
+                              }
+                              onChange={(event) =>
+                                setCuratedBaseUrl(event.target.value)
+                              }
+                            />
+                          </label>
+                          <small id="curated-base-url-help">
+                            {curatedInspect.manifest.instance.baseUrlEditable
+                              ? "The address of your cloud or self-hosted instance."
+                              : "Fixed by the integration pack."}
+                          </small>
+                        </div>
+                      )}
+                      <SetupFieldsEditor
+                        fields={resolveExternalAppFields(
+                          curatedInspect.manifest,
+                        )}
+                        draft={curatedDraft}
+                        setDraft={setCuratedDraft}
+                        disabled={connectingCurated}
                       />
-                    </label>
-                    <small className="catalog-field-help">
-                      {curatedInspect.manifest.instance.baseUrlEditable
-                        ? "Point this at your cloud or self-hosted instance URL."
-                        : "Fixed endpoint defined by the integration pack."}
-                    </small>
-                  </div>
-                )}
-
-                {resolveExternalAppFields(curatedInspect.manifest).length >
-                  0 && (
-                  <SetupFieldsEditor
-                    fields={resolveExternalAppFields(curatedInspect.manifest)}
-                    secretKeys={[]}
-                    draft={curatedDraft}
-                    setDraft={setCuratedDraft}
-                    disabled={connectingCurated}
-                  />
+                    </fieldset>
+                  </section>
                 )}
 
                 <InboundWebhookEventsEditor
@@ -2348,6 +2742,7 @@ export function CatalogContent({
                       ? "Connecting…"
                       : `Connect ${curatedInspect.entry.name}`}
                   </button>
+                  <ErrorNotice message={connectError} />
                 </div>
               </form>
             )
@@ -2370,7 +2765,6 @@ export function CatalogContent({
       {installOpen && (
         <Dialog
           ref={installDialogRef}
-          className="catalog-drawer"
           aria-labelledby="catalog-install-title"
           aria-busy={inspectingManifest || installingExternal}
           onCancel={(event) => {
@@ -2378,49 +2772,52 @@ export function CatalogContent({
             closeInstallModal();
           }}
           onClose={() => {
-            if (!inspectingManifest && !installingExternal) {
-              setInstallOpen(false);
-              setInspectedManifest(null);
-              setInspectedUrl(null);
-              setInstallDraft(null);
-              setInstallError("");
-              setInstalledSecret(null);
-            }
+            if (!inspectingManifest && !installingExternal) resetInstall();
           }}
         >
-          <h2 id="catalog-install-title">Install External App</h2>
+          <h2 id="catalog-install-title">Install external app</h2>
           {installedSecret ? (
-            <div className="catalog-drawer-form">
-              <p>
-                <strong>{installedSecret.appName}</strong> is installed and
-                enabled.
+            <>
+              <p role="status" className="notice success">
+                <CheckCircle aria-hidden="true" />
+                <span>
+                  <strong>{installedSecret.appName}</strong> is installed and
+                  enabled.
+                </span>
               </p>
+              <OneTimeWebhookSecretBanner
+                secret={installedSecret.secret}
+                mcpUrl={installedSecret.mcpUrl}
+              />
               {installedSecret.inboundHookPath && (
                 <InboundHookUrlBox
                   inboundHookPath={installedSecret.inboundHookPath}
                 />
               )}
-              <OneTimeWebhookSecretBanner
-                secret={installedSecret.secret}
-                mcpUrl={installedSecret.mcpUrl}
-                onDismiss={closeInstallModal}
-              />
-            </div>
+              <div className="dialog-actions">
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={closeInstallModal}
+                >
+                  I have stored it
+                </button>
+              </div>
+            </>
           ) : (
-            <div className="catalog-drawer-form">
+            <>
               <p>
-                Import a custom <code>app.json</code> manifest from an HTTP URL
-                or paste/upload JSON. Every custom pack goes through an
-                unverified trust review before installation.
+                Load an <code>app.json</code> manifest from a URL, or paste or
+                upload it. You review what the app can reach before anything is
+                installed.
               </p>
               <div
-                className="catalog-mode-tabs"
+                className="segmented"
                 role="group"
                 aria-label="Manifest import mode"
               >
                 <button
                   type="button"
-                  className={`catalog-filter-button${installMode === "url" ? " active" : ""}`}
                   aria-pressed={installMode === "url"}
                   onClick={() => {
                     setInstallMode("url");
@@ -2431,80 +2828,93 @@ export function CatalogContent({
                 </button>
                 <button
                   type="button"
-                  className={`catalog-filter-button${installMode === "json" ? " active" : ""}`}
                   aria-pressed={installMode === "json"}
                   onClick={() => {
                     setInstallMode("json");
                     setInstallError("");
                   }}
                 >
-                  Paste / Upload app.json
+                  Paste or upload app.json
                 </button>
               </div>
 
-              {installError && (
-                <p role="alert" className="catalog-alert">
-                  {installError}
-                </p>
-              )}
+              {!inspectedManifest && <ErrorNotice message={installError} />}
 
               {installMode === "url" ? (
-                <div className="catalog-field">
-                  <label>
-                    Manifest URL
-                    <input
-                      type="url"
-                      placeholder="http://127.0.0.1:4100/app.json"
-                      value={manifestUrlInput}
-                      disabled={inspectingManifest || installingExternal}
-                      onChange={(event) =>
-                        setManifestUrlInput(event.target.value)
-                      }
-                    />
-                  </label>
-                  <div className="catalog-card-actions">
+                <form
+                  className="catalog-section"
+                  noValidate
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void fetchManifestFromUrl();
+                  }}
+                >
+                  <fieldset className="record-fields">
+                    <div className="catalog-field">
+                      <label>
+                        Manifest URL
+                        <input
+                          type="url"
+                          placeholder="http://127.0.0.1:4100/app.json"
+                          value={manifestUrlInput}
+                          disabled={inspectingManifest || installingExternal}
+                          onChange={(event) =>
+                            setManifestUrlInput(event.target.value)
+                          }
+                        />
+                      </label>
+                    </div>
+                  </fieldset>
+                  <div className="catalog-actions">
                     <button
-                      type="button"
+                      type="submit"
+                      className={inspectedManifest ? undefined : "primary"}
                       disabled={inspectingManifest || installingExternal}
-                      onClick={() => void fetchManifestFromUrl()}
                     >
                       {inspectingManifest ? "Fetching…" : "Fetch manifest"}
                     </button>
                   </div>
-                </div>
+                </form>
               ) : (
-                <div className="catalog-field">
-                  <label>
-                    Manifest JSON (app.json)
-                    <textarea
-                      rows={8}
-                      spellCheck={false}
-                      value={manifestJsonInput}
-                      disabled={inspectingManifest || installingExternal}
-                      onChange={(event) =>
-                        setManifestJsonInput(event.target.value)
-                      }
-                    />
-                  </label>
-                  <label>
-                    Upload app.json
-                    <input
-                      type="file"
-                      accept=".json,application/json"
-                      disabled={inspectingManifest || installingExternal}
-                      onChange={(event) => {
-                        const file = event.target.files?.[0];
-                        if (!file) return;
-                        void file.text().then((content) => {
-                          setManifestJsonInput(content);
-                          void inspectManifestJson(content);
-                        });
-                      }}
-                    />
-                  </label>
-                  <div className="catalog-card-actions">
+                <div className="catalog-section">
+                  <fieldset className="record-fields">
+                    <div className="catalog-field">
+                      <label>
+                        Manifest JSON (app.json)
+                        <textarea
+                          rows={8}
+                          spellCheck={false}
+                          value={manifestJsonInput}
+                          disabled={inspectingManifest || installingExternal}
+                          onChange={(event) =>
+                            setManifestJsonInput(event.target.value)
+                          }
+                        />
+                      </label>
+                    </div>
+                    <div className="catalog-field">
+                      <label>
+                        Upload app.json
+                        <input
+                          type="file"
+                          accept=".json,application/json"
+                          disabled={inspectingManifest || installingExternal}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            if (!file) return;
+                            void file.text().then((content) => {
+                              setManifestJsonInput(content);
+                              void inspectManifestJson(content);
+                            });
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </fieldset>
+                  <div className="catalog-actions">
                     <button
                       type="button"
+                      className={inspectedManifest ? undefined : "primary"}
                       disabled={inspectingManifest || installingExternal}
                       onClick={() => void inspectManifestJson()}
                     >
@@ -2515,98 +2925,111 @@ export function CatalogContent({
               )}
 
               {inspectedManifest && installDraft && customTrustReview && (
-                <div className="catalog-manifest-preview">
-                  <div
-                    className="catalog-alert"
-                    data-testid="unverified-trust-review"
+                <>
+                  <section
+                    className="catalog-section"
+                    aria-labelledby="catalog-review-title"
                   >
-                    <strong>{customTrustReview.warningTitle}</strong> — This
-                    manifest is not from the audited Curated Integrations
-                    Library. Verify the target host, HTTP tools and effective
-                    risk floors, inbound webhooks, and requested workspace
-                    actions before installing.
-                  </div>
-
-                  <h3>
-                    {inspectedManifest.manifest.name}{" "}
-                    <small>v{inspectedManifest.manifest.version}</small>
-                  </h3>
-                  {inspectedManifest.manifest.description && (
-                    <p className="catalog-card-description">
-                      {inspectedManifest.manifest.description}
-                    </p>
-                  )}
-
-                  <dl className="approval-details-grid">
-                    <dt>ID</dt>
-                    <dd>
-                      <code>{inspectedManifest.manifest.id}</code>
-                    </dd>
-                    <dt>Target host</dt>
-                    <dd>
-                      <code>
-                        {customTrustReview.targetHost ?? "Configured on install"}
-                      </code>
-                    </dd>
-                    <dt>Base URL</dt>
-                    <dd>
-                      <code>
-                        {customTrustReview.targetBaseUrl ??
-                          "Configured on install"}
-                      </code>
-                    </dd>
-                    <dt>Webhook</dt>
-                    <dd>
-                      <code>
-                        {resolveExternalAppWebhookPath(
-                          inspectedManifest.manifest,
-                        ) ??
-                          (customTrustReview.inboundWebhooks.length > 0
-                            ? `${customTrustReview.inboundWebhooks.length} inbound hook(s)`
-                            : "None")}
-                      </code>
-                    </dd>
-                    <dt>Health</dt>
-                    <dd>
-                      <code>
-                        {resolveExternalAppHealthPath(
-                          inspectedManifest.manifest,
-                        ) ?? "None"}
-                      </code>
-                    </dd>
-                    <dt>Subscribes</dt>
-                    <dd>
-                      {inspectedManifest.manifest.subscribes.length
-                        ? inspectedManifest.manifest.subscribes.join(", ")
-                        : "None"}
-                    </dd>
-                  </dl>
-
-                  {isIntegrationPackV2(inspectedManifest.manifest) && (
-                    <div className="catalog-field">
-                      <label>
-                        Instance Base URL
-                        <input
-                          type="url"
-                          value={customBaseUrl}
-                          disabled={
-                            installingExternal ||
-                            !inspectedManifest.manifest.instance.baseUrlEditable
-                          }
-                          placeholder={
-                            inspectedManifest.manifest.instance.defaultBaseUrl ??
-                            "https://example.com"
-                          }
-                          onChange={(event) =>
-                            setCustomBaseUrl(event.target.value)
+                    <h3 id="catalog-review-title">
+                      {inspectedManifest.manifest.name}{" "}
+                      <small>v{inspectedManifest.manifest.version}</small>
+                    </h3>
+                    {inspectedManifest.manifest.description && (
+                      <p>{inspectedManifest.manifest.description}</p>
+                    )}
+                    <div
+                      className="notice warn"
+                      role="status"
+                      data-testid="unverified-trust-review"
+                    >
+                      <Warning aria-hidden="true" />
+                      <span>
+                        <strong>{customTrustReview.warningTitle}.</strong> This
+                        manifest is not from the curated library. Check the
+                        target host, the tools and their risk tiers, the inbound
+                        webhooks and the workspace actions it asks for before
+                        you install it.
+                      </span>
+                    </div>
+                    <dl className="record-properties">
+                      <dt>ID</dt>
+                      <dd>
+                        <code>{inspectedManifest.manifest.id}</code>
+                      </dd>
+                      <dt>Target host</dt>
+                      <dd>
+                        <CodeOr
+                          value={customTrustReview.targetHost}
+                          otherwise="Set when you install"
+                        />
+                      </dd>
+                      <dt>Base URL</dt>
+                      <dd>
+                        <CodeOr
+                          value={customTrustReview.targetBaseUrl}
+                          otherwise="Set when you install"
+                        />
+                      </dd>
+                      <dt>Webhook</dt>
+                      <dd>
+                        <CodeOr
+                          value={resolveExternalAppWebhookPath(
+                            inspectedManifest.manifest,
+                          )}
+                          otherwise={
+                            customTrustReview.inboundWebhooks.length > 0
+                              ? `${customTrustReview.inboundWebhooks.length} inbound ${customTrustReview.inboundWebhooks.length === 1 ? "hook" : "hooks"}`
+                              : "None"
                           }
                         />
-                      </label>
-                    </div>
-                  )}
+                      </dd>
+                      <dt>Health check</dt>
+                      <dd>
+                        <CodeOr
+                          value={resolveExternalAppHealthPath(
+                            inspectedManifest.manifest,
+                          )}
+                          otherwise="None"
+                        />
+                      </dd>
+                      <dt>Subscribes to</dt>
+                      <dd>
+                        {inspectedManifest.manifest.subscribes.length
+                          ? inspectedManifest.manifest.subscribes.join(", ")
+                          : "None"}
+                      </dd>
+                    </dl>
+                  </section>
 
                   {isIntegrationPackV2(inspectedManifest.manifest) && (
                     <>
+                      <section className="catalog-section">
+                        <h3>Connection</h3>
+                        <fieldset className="record-fields">
+                          <div className="catalog-field">
+                            <label>
+                              Instance base URL
+                              <input
+                                type="url"
+                                value={customBaseUrl}
+                                disabled={
+                                  installingExternal ||
+                                  !inspectedManifest.manifest.instance
+                                    .baseUrlEditable
+                                }
+                                placeholder={
+                                  inspectedManifest.manifest.instance
+                                    .defaultBaseUrl ?? "https://example.com"
+                                }
+                                onChange={(event) =>
+                                  setCustomBaseUrl(event.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                        </fieldset>
+                      </section>
+
                       <ToolApprovalOverridesEditor
                         manifest={inspectedManifest.manifest}
                         trustTier="custom"
@@ -2647,25 +3070,28 @@ export function CatalogContent({
                     </>
                   )}
 
-                  <h4>Requested MCP Capabilities</h4>
-                  <CapabilitiesTable
-                    capabilities={inspectedManifest.capabilities}
-                  />
+                  <section className="catalog-section">
+                    <h3>Requested workspace actions</h3>
+                    <CapabilitiesTable
+                      capabilities={inspectedManifest.capabilities}
+                    />
+                  </section>
 
                   {resolveExternalAppFields(inspectedManifest.manifest).length >
                     0 && (
-                    <div className="catalog-drawer-form">
-                      <h4>Initial Setup</h4>
-                      <SetupFieldsEditor
-                        fields={resolveExternalAppFields(
-                          inspectedManifest.manifest,
-                        )}
-                        secretKeys={[]}
-                        draft={installDraft}
-                        setDraft={setInstallDraft}
-                        disabled={installingExternal}
-                      />
-                    </div>
+                    <section className="catalog-section">
+                      <h3>Setup</h3>
+                      <fieldset className="record-fields">
+                        <SetupFieldsEditor
+                          fields={resolveExternalAppFields(
+                            inspectedManifest.manifest,
+                          )}
+                          draft={installDraft}
+                          setDraft={setInstallDraft}
+                          disabled={installingExternal}
+                        />
+                      </fieldset>
+                    </section>
                   )}
 
                   <div className="dialog-actions">
@@ -2685,8 +3111,9 @@ export function CatalogContent({
                     >
                       {installingExternal ? "Installing…" : "Install"}
                     </button>
+                    <ErrorNotice message={installError} />
                   </div>
-                </div>
+                </>
               )}
 
               {!inspectedManifest && (
@@ -2701,34 +3128,26 @@ export function CatalogContent({
                   </button>
                 </div>
               )}
-            </div>
+            </>
           )}
         </Dialog>
       )}
 
-      {activeExternalApp && extDraft && (
+      {activeExternalApp && extDraft && activeHealth && (
         <Dialog
           ref={extDialogRef}
-          className="catalog-drawer"
           aria-labelledby="catalog-ext-drawer-title"
-          aria-busy={extDrawerBusy}
+          aria-busy={extPanelBusy}
           onCancel={(event) => {
             event.preventDefault();
             closeExternalDetails();
           }}
           onClose={() => {
-            if (!extDrawerBusy) {
-              setActiveExternalId(null);
-              setExtDraft(null);
-              setExtDrawerError("");
-              setRotatedSecret(null);
-              setConfirmRemove(false);
-              setDeliveries([]);
-            }
+            if (!extDrawerBusy && busyAppId === null) resetExternalDetails();
           }}
         >
           <h2 id="catalog-ext-drawer-title">
-            {activeExternalApp.name} v{activeExternalApp.version}
+            {activeExternalApp.name} <small>v{activeExternalApp.version}</small>
           </h2>
           <p>
             {activeExternalApp.description ||
@@ -2738,11 +3157,6 @@ export function CatalogContent({
               ) ||
               activeExternalApp.slug}
           </p>
-          {extDrawerError && (
-            <p role="alert" className="catalog-alert">
-              {extDrawerError}
-            </p>
-          )}
           {rotatedSecret && (
             <OneTimeWebhookSecretBanner
               secret={rotatedSecret}
@@ -2751,142 +3165,148 @@ export function CatalogContent({
             />
           )}
           {activeUpdateVersion && (
-            <div className="catalog-secret-banner">
-              <h3>Catalog update available (v{activeUpdateVersion})</h3>
-              <p>
-                Installed packs stay pinned to your snapshot until you inspect
-                and approve changes.
-              </p>
-              <div className="catalog-card-actions">
-                <button
-                  type="button"
-                  onClick={() => void openDiffReview(activeExternalApp)}
-                >
-                  Inspect update diff
-                </button>
-              </div>
-            </div>
+            <p role="status" className="notice">
+              <ArrowCircleUp aria-hidden="true" />
+              <span>
+                <strong>Version {activeUpdateVersion} is in the catalog.</strong>{" "}
+                This installation stays on v{activeExternalApp.version}.
+              </span>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => void openDiffReview(activeExternalApp)}
+              >
+                Compare versions
+              </button>
+            </p>
           )}
 
-          <div className="catalog-drawer-form">
-            {activeExternalApp.inboundHookPath && (
-              <InboundHookUrlBox
-                inboundHookPath={activeExternalApp.inboundHookPath}
-              />
-            )}
-
-            <dl className="approval-details-grid">
-              <dt>Slug</dt>
-              <dd>
-                <code>{activeExternalApp.slug}</code>
-              </dd>
-              <dt>Agent ID</dt>
-              <dd>
-                <code>{activeExternalApp.agentId}</code>
-              </dd>
-              <dt>Base URL</dt>
-              <dd>
-                <code>
-                  {resolveExternalAppBaseUrl(
-                    activeExternalApp.manifest,
-                    activeExternalApp.baseUrl,
-                  ) ?? "Not set"}
-                </code>
-              </dd>
-              <dt>MCP URL</dt>
-              <dd>
-                <code>{mcpUrl}</code>
-              </dd>
-              <dt>Webhook secret</dt>
-              <dd>
-                {activeExternalApp.hasWebhookSecret
-                  ? `Configured (v${activeExternalApp.webhookSecretVersion} — hidden)`
-                  : "Not set"}
-              </dd>
-              <dt>Health</dt>
-              <dd>
-                {activeExternalApp.healthStatus}
-                {activeExternalApp.lastHealthError
-                  ? ` — ${activeExternalApp.lastHealthError}`
-                  : ""}
-              </dd>
-              <dt>Subscribes</dt>
-              <dd>
-                {activeExternalApp.subscribes.length
-                  ? activeExternalApp.subscribes.join(", ")
-                  : "None"}
-              </dd>
-            </dl>
-
-            <div className="catalog-card-actions">
-              <button
-                type="button"
-                className={activeExternalApp.enabled ? "danger" : "primary"}
-                disabled={extDrawerBusy}
-                onClick={() => void toggleExternalApp(activeExternalApp)}
+          <dl className="record-properties">
+            <dt>Status</dt>
+            <dd>
+              <span
+                className={`badge${activeExternalApp.enabled ? " success" : ""}`}
               >
-                {activeExternalApp.enabled ? "Disable" : "Enable"}
-              </button>
-              <button
-                type="button"
-                disabled={extDrawerBusy}
-                onClick={() => void testExternalHealth()}
-              >
-                Test health
-              </button>
-              <button
-                type="button"
-                disabled={extDrawerBusy}
-                onClick={() => void rotateExternalSecret()}
-              >
-                Rotate webhook secret
-              </button>
-              {!confirmRemove ? (
-                <button
-                  className="danger"
-                  type="button"
-                  disabled={extDrawerBusy}
-                  onClick={() => setConfirmRemove(true)}
-                >
-                  Remove
-                </button>
-              ) : (
+                {activeExternalApp.enabled ? "Enabled" : "Disabled"}
+              </span>
+            </dd>
+            <dt>Health</dt>
+            <dd>
+              <span className={`badge${activeHealth.tone}`}>
+                {activeHealth.label}
+              </span>
+              {activeExternalApp.lastHealthCheckAt && (
                 <>
-                  <button
-                    type="button"
-                    className="danger primary"
-                    disabled={extDrawerBusy}
-                    onClick={() => void removeExternalApp()}
-                  >
-                    Confirm remove
-                  </button>
-                  <button
-                    className="quiet"
-                    type="button"
-                    disabled={extDrawerBusy}
-                    onClick={() => setConfirmRemove(false)}
-                  >
-                    Cancel remove
-                  </button>
+                  {" "}
+                  checked{" "}
+                  <time dateTime={activeExternalApp.lastHealthCheckAt}>
+                    {formatDateTime(activeExternalApp.lastHealthCheckAt)}
+                  </time>
                 </>
               )}
-            </div>
+              {activeExternalApp.lastHealthError
+                ? ` · ${activeExternalApp.lastHealthError}`
+                : ""}
+            </dd>
+            <dt>Slug</dt>
+            <dd>
+              <code>{activeExternalApp.slug}</code>
+            </dd>
+            <dt>Agent ID</dt>
+            <dd>
+              <code>{activeExternalApp.agentId}</code>
+            </dd>
+            <dt>Base URL</dt>
+            <dd>
+              <CodeOr
+                value={resolveExternalAppBaseUrl(
+                  activeExternalApp.manifest,
+                  activeExternalApp.baseUrl,
+                )}
+                otherwise="Not set"
+              />
+            </dd>
+            <dt>MCP URL</dt>
+            <dd>
+              <code>{mcpUrl}</code>
+            </dd>
+            <dt>Webhook secret</dt>
+            <dd>
+              {activeExternalApp.hasWebhookSecret
+                ? `Set, version ${activeExternalApp.webhookSecretVersion}. The value is hidden.`
+                : "Not set"}
+            </dd>
+            <dt>Subscribes to</dt>
+            <dd>
+              {activeExternalApp.subscribes.length
+                ? activeExternalApp.subscribes.join(", ")
+                : "None"}
+            </dd>
+          </dl>
 
-            {(activeExternalApp.setupSchema.length > 0 ||
-              isIntegrationPackV2(activeExternalApp.manifest)) && (
-              <form
-                className="catalog-drawer-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void saveExternalConfiguration();
-                }}
+          <div className="catalog-section catalog-actions">
+            <button
+              type="button"
+              disabled={extPanelBusy}
+              onClick={() => void toggleExternalApp(activeExternalApp)}
+            >
+              {busyAppId === activeExternalApp.id
+                ? activeExternalApp.enabled
+                  ? "Disabling…"
+                  : "Enabling…"
+                : activeExternalApp.enabled
+                  ? "Disable"
+                  : "Enable"}
+            </button>
+            <button
+              type="button"
+              disabled={extPanelBusy}
+              onClick={() => void testExternalHealth()}
+            >
+              Test health
+            </button>
+            <button
+              type="button"
+              disabled={extPanelBusy}
+              onClick={() => void rotateExternalSecret()}
+            >
+              Rotate webhook secret
+            </button>
+            {confirm && (
+              <button
+                className="danger"
+                type="button"
+                disabled={extPanelBusy}
+                onClick={() => void removeExternalApp()}
               >
-                <h3>Setup &amp; Secrets</h3>
+                Remove
+              </button>
+            )}
+          </div>
+
+          {activeExternalApp.inboundHookPath && (
+            <InboundHookUrlBox
+              inboundHookPath={activeExternalApp.inboundHookPath}
+            />
+          )}
+
+          {(activeExternalApp.setupSchema.length > 0 ||
+            isIntegrationPackV2(activeExternalApp.manifest)) && (
+            <form
+              id="catalog-ext-setup"
+              className="catalog-section"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveExternalConfiguration();
+              }}
+            >
+              <h3>Setup and secrets</h3>
+              <fieldset className="record-fields">
                 {isIntegrationPackV2(activeExternalApp.manifest) &&
                   activeExternalApp.manifest.instance.baseUrlEditable && (
                     <div className="catalog-field">
                       <label>
-                        Instance Base URL
+                        Instance base URL
                         <input
                           type="url"
                           value={extBaseUrl}
@@ -2898,87 +3318,125 @@ export function CatalogContent({
                       </label>
                     </div>
                   )}
-                {activeExternalApp.setupSchema.length > 0 && (
-                  <SetupFieldsEditor
-                    fields={activeExternalApp.setupSchema}
-                    secretKeys={activeExternalApp.secretKeys}
-                    draft={extDraft}
-                    setDraft={setExtDraft}
-                    disabled={extDrawerBusy}
-                  />
-                )}
-                <InboundWebhookEventsEditor
-                  manifest={activeExternalApp.manifest}
-                  enabledEvents={extEnabledWebhooks}
+                <SetupFieldsEditor
+                  fields={activeExternalApp.setupSchema}
+                  secretKeys={activeExternalApp.secretKeys}
+                  draft={extDraft}
+                  setDraft={setExtDraft}
                   disabled={extDrawerBusy}
-                  onToggle={(slug, enabled) => {
-                    setExtEnabledWebhooks((prev) => {
-                      const next = new Set(prev);
-                      if (enabled) next.add(slug);
-                      else next.delete(slug);
-                      return next;
-                    });
-                  }}
                 />
-                <ToolApprovalOverridesEditor
-                  manifest={activeExternalApp.manifest}
-                  trustTier={activeExternalApp.trustTier ?? "custom"}
-                  toolApprovals={extToolApprovals}
-                  disabled={extDrawerBusy}
-                  onToggleApproval={(canonical, alwaysApprove) => {
-                    setExtToolApprovals((prev) => ({
-                      ...prev,
-                      [canonical]: alwaysApprove ? "always_approve" : "auto",
-                    }));
-                  }}
-                />
-                <div className="dialog-actions">
-                  <button
-                    type="submit"
-                    className="primary"
-                    disabled={extDrawerBusy}
-                  >
-                    {extDrawerBusy ? "Saving…" : "Save configuration"}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            <div>
-              <h3>Capabilities &amp; Risk Tiers</h3>
-              <CapabilitiesTable capabilities={activeExternalApp.capabilities} />
-            </div>
-
-            <div>
-              <h3>Recent Webhook Deliveries</h3>
-              {loadingDeliveries ? (
-                <p className="catalog-field-help">Loading deliveries…</p>
-              ) : deliveries.length === 0 ? (
-                <p className="catalog-field-help">No webhook deliveries yet.</p>
-              ) : (
-                <ul className="catalog-deliveries-list">
-                  {deliveries.map((d) => (
-                    <li key={d.id}>
-                      <code>{d.eventType}</code> · <strong>{d.status}</strong> (
-                      {d.attempts} attempt{d.attempts === 1 ? "" : "s"}
-                      {d.httpStatus !== null ? `, HTTP ${d.httpStatus}` : ""})
-                      {d.lastError ? ` — ${d.lastError}` : ""}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-
-            <div className="dialog-actions">
-              <button
-                className="quiet"
-                type="button"
+              </fieldset>
+              <InboundWebhookEventsEditor
+                manifest={activeExternalApp.manifest}
+                enabledEvents={extEnabledWebhooks}
                 disabled={extDrawerBusy}
-                onClick={closeExternalDetails}
+                onToggle={(slug, enabled) => {
+                  setExtEnabledWebhooks((prev) => {
+                    const next = new Set(prev);
+                    if (enabled) next.add(slug);
+                    else next.delete(slug);
+                    return next;
+                  });
+                }}
+              />
+              <ToolApprovalOverridesEditor
+                manifest={activeExternalApp.manifest}
+                trustTier={activeExternalApp.trustTier ?? "custom"}
+                toolApprovals={extToolApprovals}
+                disabled={extDrawerBusy}
+                onToggleApproval={(canonical, alwaysApprove) => {
+                  setExtToolApprovals((prev) => ({
+                    ...prev,
+                    [canonical]: alwaysApprove ? "always_approve" : "auto",
+                  }));
+                }}
+              />
+            </form>
+          )}
+
+          <section className="catalog-section">
+            <h3>Workspace actions</h3>
+            <CapabilitiesTable capabilities={activeExternalApp.capabilities} />
+          </section>
+
+          <section className="catalog-section">
+            <h3>Recent webhook deliveries</h3>
+            {loadingDeliveries ? (
+              <p role="status" className="module-status">
+                Loading deliveries…
+              </p>
+            ) : deliveries.length === 0 ? (
+              <p className="module-empty">
+                No deliveries yet. The latest ten appear here once this app
+                receives an event.
+              </p>
+            ) : (
+              <div className="table-scroll">
+                <table className="list-table">
+                  <thead>
+                    <tr>
+                      <th>Event</th>
+                      <th>Status</th>
+                      <th className="numeric">Attempts</th>
+                      <th>Updated</th>
+                      <th>Response</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {deliveries.map((delivery) => (
+                      <tr key={delivery.id}>
+                        <td>
+                          <code>{delivery.eventType}</code>
+                        </td>
+                        <td>
+                          <span
+                            className={`badge${DELIVERY_STATUS[delivery.status].tone}`}
+                          >
+                            {DELIVERY_STATUS[delivery.status].label}
+                          </span>
+                        </td>
+                        <td className="numeric">{delivery.attempts}</td>
+                        <td>
+                          <time dateTime={delivery.updatedAt}>
+                            {formatDateTime(delivery.updatedAt)}
+                          </time>
+                        </td>
+                        <td
+                          className="catalog-response"
+                          title={deliveryResponse(delivery) || undefined}
+                        >
+                          {deliveryResponse(delivery) || "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
+          <div className="dialog-actions">
+            <button
+              className="quiet"
+              type="button"
+              disabled={extPanelBusy}
+              onClick={closeExternalDetails}
+            >
+              Close
+            </button>
+            {/* The setup form is long, so its save button stays in view down here. */}
+            {(activeExternalApp.setupSchema.length > 0 ||
+              isIntegrationPackV2(activeExternalApp.manifest)) && (
+              <button
+                type="submit"
+                form="catalog-ext-setup"
+                className="primary"
+                disabled={extPanelBusy}
               >
-                Close
+                {savingExternal ? "Saving…" : "Save configuration"}
               </button>
-            </div>
+            )}
+            <ErrorNotice message={extDrawerError} />
           </div>
         </Dialog>
       )}
@@ -2986,7 +3444,6 @@ export function CatalogContent({
       {diffOpen && diffTargetApp && (
         <Dialog
           ref={diffDialogRef}
-          className="catalog-drawer"
           aria-labelledby="catalog-diff-title"
           aria-busy={diffLoading}
           onCancel={(event) => {
@@ -2994,124 +3451,135 @@ export function CatalogContent({
             closeDiffReview();
           }}
           onClose={() => {
-            if (!diffLoading) {
-              setDiffOpen(false);
-              setDiffTargetApp(null);
-              setDiffResult(null);
-              setDiffError("");
-            }
+            if (!diffLoading) resetDiffReview();
           }}
         >
           <h2 id="catalog-diff-title">
-            Upstream update diff: {diffTargetApp.name}
+            Catalog changes for {diffTargetApp.name}
           </h2>
-          <p className="catalog-field-help">
-            Installed manifests are snapshotted and never mutated silently.
-            Review every upstream change below before deciding whether to update.
+          <p>
+            Your installed copy is a snapshot and never changes on its own.
+            This is what the current catalog version would change.
           </p>
 
-          {diffError && (
-            <p role="alert" className="catalog-alert">
-              {diffError}
-            </p>
-          )}
+          <ErrorNotice message={diffError} />
           {diffLoading && (
-            <p role="status" className="catalog-field-help">
-              Verifying SHA-256 and computing manifest diff…
+            <p role="status" className="module-status">
+              Checking the checksum and comparing manifests…
             </p>
           )}
 
           {diffResult && (
-            <div className="catalog-drawer-form">
-              <div className="catalog-badges">
-                <span className="catalog-badge">
-                  Installed: v{diffTargetApp.version}
-                </span>
-                <span className="catalog-badge">
-                  Upstream: v{diffResult.entry.version}
-                </span>
-                <span className="catalog-badge">
-                  SHA-256: {diffResult.entry.sha256.slice(0, 12)}…
-                </span>
-              </div>
+            <>
+              <dl className="record-properties">
+                <dt>Installed</dt>
+                <dd>v{diffTargetApp.version}</dd>
+                <dt>Catalog</dt>
+                <dd>v{diffResult.entry.version}</dd>
+                <dt>Checksum</dt>
+                <dd>
+                  <code>SHA-256 {diffResult.entry.sha256.slice(0, 12)}…</code>
+                </dd>
+              </dl>
 
               {!diffResult.diff.hasChanges ? (
-                <p className="catalog-field-help">
-                  Installed snapshot matches the upstream catalog manifest with
-                  no structural differences.
+                <p className="module-empty">
+                  The installed copy matches the catalog version. There is
+                  nothing to review.
                 </p>
               ) : (
                 <>
-                  <ul className="catalog-deliveries-list">
-                    {summarizeManifestDiff(diffResult.diff).map((line) => (
-                      <li key={line}>{line}</li>
-                    ))}
-                  </ul>
-
                   {diffResult.diff.addedTools.length > 0 && (
-                    <div>
-                      <h4>Added tools</h4>
-                      <div className="catalog-capabilities-wrap">
-                        <table className="catalog-capabilities-table">
+                    <section className="catalog-section">
+                      <h3>Added tools</h3>
+                      <div className="table-scroll">
+                        <table className="list-table catalog-tools">
                           <thead>
                             <tr>
                               <th>Tool</th>
-                              <th>Method</th>
-                              <th>Risk tier</th>
-                              <th>Default approval</th>
+                              <th>Risk</th>
+                              <th>Approval</th>
                             </tr>
                           </thead>
                           <tbody>
                             {diffResult.diff.addedTools.map((tool) => (
                               <tr key={tool.name}>
                                 <td>
-                                  <code>{tool.name}</code>
+                                  <ToolName
+                                    name={tool.name}
+                                    method={tool.method}
+                                  />
                                 </td>
                                 <td>
-                                  <code>{tool.method}</code>
+                                  <RiskBadge tier={tool.riskTier} />
                                 </td>
                                 <td>
-                                  <span
-                                    className={`approval-tier tier-${tool.riskTier}`}
-                                  >
-                                    {tool.riskTier}
-                                  </span>
+                                  {tool.defaultApproval === "always_approve"
+                                    ? "Always ask"
+                                    : "By policy"}
                                 </td>
-                                <td>{tool.defaultApproval}</td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       </div>
-                    </div>
+                    </section>
                   )}
 
                   {diffResult.diff.changedTools.length > 0 && (
-                    <div>
-                      <h4>Changed tool risk tiers</h4>
-                      <ul className="catalog-deliveries-list">
-                        {diffResult.diff.changedTools.map((tool) => (
-                          <li key={tool.name}>
-                            <code>{tool.name}</code>:{" "}
-                            <span
-                              className={`approval-tier tier-${tool.fromRisk}`}
-                            >
-                              {tool.fromRisk}
-                            </span>{" "}
-                            →{" "}
-                            <span
-                              className={`approval-tier tier-${tool.toRisk}`}
-                            >
-                              {tool.toRisk}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
+                    <section className="catalog-section">
+                      <h3>Changed risk tiers</h3>
+                      <div className="table-scroll">
+                        <table className="list-table catalog-tools">
+                          <thead>
+                            <tr>
+                              <th>Tool</th>
+                              <th>Installed</th>
+                              <th>Catalog</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {diffResult.diff.changedTools.map((tool) => (
+                              <tr key={tool.name}>
+                                <td>
+                                  <code
+                                    className="catalog-tool-name"
+                                    title={tool.name}
+                                  >
+                                    {tool.name}
+                                  </code>
+                                </td>
+                                <td>
+                                  <RiskBadge tier={tool.fromRisk} />
+                                </td>
+                                <td>
+                                  <RiskBadge tier={tool.toRisk} />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </section>
                   )}
+
+                  <OtherManifestChanges diff={diffResult.diff} />
                 </>
               )}
-            </div>
+
+              {diffResult.entry.version !== diffTargetApp.version && (
+                <p className="notice catalog-section">
+                  <Info aria-hidden="true" />
+                  <span>
+                    Updating in place is not available. To move to v
+                    {diffResult.entry.version}, remove {diffTargetApp.name} and
+                    connect it again from the library. It gets a new webhook
+                    secret and inbound webhook URL, and you enter its settings
+                    again.
+                  </span>
+                </p>
+              )}
+            </>
           )}
 
           <div className="dialog-actions">
@@ -3140,6 +3608,8 @@ function CatalogPage(props: ModulePageProps) {
       actions={props.actions}
       Dialog={props.Dialog}
       confirm={props.confirm}
+      navigation={props.navigation}
+      viewState={props.viewState}
       onInvalidate={() => router.invalidate()}
     />
   );
@@ -3148,8 +3618,9 @@ function CatalogPage(props: ModulePageProps) {
 export const webModule: WebModule = {
   manifest: catalogManifest,
   title: "App Catalog",
-  description: "Enable, disable, and configure workspace applications.",
+  description: "Enable, disable and configure workspace apps.",
   viewLabel: "Catalog",
   icon: SquaresFour,
+  layout: "workspace",
   component: CatalogPage,
 };

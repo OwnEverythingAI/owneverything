@@ -20,8 +20,13 @@ async function login(page: Page, email: string) {
     page.getByRole("heading", { name: "Messages", exact: true }),
   ).toBeVisible();
 }
+/** The sidebar's button: an empty workspace offers New channel on the page too. */
+const newChannel = (page: Page) =>
+  page
+    .getByRole("navigation", { name: "Conversations", exact: true })
+    .getByRole("button", { name: "New channel", exact: true });
 async function createChannel(page: Page, name: string, visibility = "private") {
-  await page.getByRole("button", { name: "New channel", exact: true }).click();
+  await newChannel(page).click();
   await page.getByLabel("Channel name", { exact: true }).fill(name);
   await page
     .getByLabel("Channel visibility", { exact: true })
@@ -35,18 +40,16 @@ async function createChannel(page: Page, name: string, visibility = "private") {
     .getByRole("button", { name: "Create channel", exact: true })
     .click();
   await expect(
-    page.getByRole("heading", { name: `# ${name}`, exact: true }),
+    page.getByRole("heading", { name, exact: true }),
   ).toBeVisible();
   await expect(page.getByLabel("Message", { exact: true })).toBeVisible();
   const response = await created;
   expect(response.ok()).toBe(true);
   return (await response.json()).result as { id: string; name: string };
 }
-async function pick(page: Page, label: string, option: string) {
-  await page.getByRole("button", { name: new RegExp(`^${label} `) }).click();
-  await page
-    .getByRole("combobox", { name: `Search ${label.toLowerCase()}` })
-    .fill(option);
+async function pick(page: Page, label: string, search: string, option: string) {
+  await page.getByRole("button", { name: label, exact: true }).click();
+  await page.getByRole("searchbox", { name: search, exact: true }).fill(option);
   await page.getByRole("option", { name: option, exact: true }).click();
 }
 async function api(page: Page, action: string, input: unknown) {
@@ -85,9 +88,12 @@ test("two teammates share a private channel, thread, unread work and a permissio
       teammate.getByRole("button", { name: new RegExp(name) }),
     ).toHaveCount(0);
     await page
-      .getByText("Manage private channel members", { exact: true })
+      .getByRole("button", {
+        name: "Manage private channel members",
+        exact: true,
+      })
       .click();
-    await pick(page, "Add member", "Browser editor");
+    await pick(page, "Add member", "Search teammates…", "Browser editor");
     await page
       .getByRole("button", { name: "Add to channel", exact: true })
       .click();
@@ -95,7 +101,8 @@ test("two teammates share a private channel, thread, unread work and a permissio
       page.getByRole("button", { name: "Remove Browser editor", exact: true }),
     ).toBeVisible();
     await page
-      .getByText("Manage private channel members", { exact: true })
+      .getByRole("dialog", { name: "Manage private channel members" })
+      .getByRole("button", { name: "Close panel", exact: true })
       .click();
     await expect(
       teammate.getByRole("button", { name: new RegExp(name) }),
@@ -118,8 +125,8 @@ test("two teammates share a private channel, thread, unread work and a permissio
     await page
       .getByRole("button", { name: "Link a document", exact: true })
       .click();
-    await pick(page, "Document space", `Private ${name}`);
-    await pick(page, "Linked document", `Brief ${name}`);
+    await pick(page, "Document space", "Search spaces…", `Private ${name}`);
+    await pick(page, "Linked document", "Search documents…", `Brief ${name}`);
     await page
       .getByRole("button", { name: "Link a document", exact: true })
       .click();
@@ -127,16 +134,22 @@ test("two teammates share a private channel, thread, unread work and a permissio
       .getByRole("button", { name: "Link a document", exact: true })
       .click();
     await expect(
-      page.getByRole("button", {
-        name: `Linked document Brief ${name}`,
-        exact: true,
-      }),
-    ).toBeVisible();
+      page.getByRole("button", { name: "Linked document", exact: true }),
+    ).toHaveText(`Brief ${name}`);
     await page
       .getByRole("button", { name: "Mention teammates", exact: true })
       .click();
-    await pick(page, "Notify teammates", "Browser editor");
-    await page.getByRole("button", { name: "Done · 1/20 selected" }).click();
+    await pick(
+      page,
+      "Notify teammates",
+      "Search participants…",
+      "Browser editor",
+    );
+    // The list stays open for more people; Escape closes it and keeps the choice.
+    await page.keyboard.press("Escape");
+    await expect(
+      page.getByRole("button", { name: "Notify teammates", exact: true }),
+    ).toHaveText("Browser editor");
     await page
       .getByRole("button", { name: "Send message", exact: true })
       .click();
@@ -205,7 +218,7 @@ test("two teammates share a private channel, thread, unread work and a permissio
     ).toBeVisible();
     await channelButton.click();
     await teammate
-      .getByText("Search this conversation", { exact: true })
+      .getByRole("button", { name: "Search this conversation", exact: true })
       .click();
     await teammate.getByLabel("Search messages", { exact: true }).fill("50%");
     await teammate.getByRole("button", { name: "Search", exact: true }).click();
@@ -216,10 +229,9 @@ test("two teammates share a private channel, thread, unread work and a permissio
       .locator(".messaging-search")
       .getByRole("button", { name: "1 reply", exact: true })
       .click();
-    await expect(teammate.locator(".messaging-search")).not.toHaveAttribute(
-      "open",
-      "",
-    );
+    await expect(
+      teammate.getByRole("dialog", { name: "Search this conversation" }),
+    ).toHaveCount(0);
     await expect(
       teammate.getByRole("complementary", { name: "Thread", exact: true }),
     ).toBeVisible();
@@ -232,11 +244,10 @@ test("two teammates share a private channel, thread, unread work and a permissio
       fullPage: true,
     });
     await page.setViewportSize({ width: 390, height: 844 });
-    const collapse = page.getByRole("button", {
-      name: "Collapse sidebar",
-      exact: true,
-    });
-    if (await collapse.isVisible()) await collapse.click();
+    // Narrowing with the sidebar open leaves it open as a drawer over the page.
+    await page
+      .getByRole("button", { name: "Collapse sidebar", exact: true })
+      .click();
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -247,7 +258,10 @@ test("two teammates share a private channel, thread, unread work and a permissio
       fullPage: true,
     });
     await page
-      .getByText("Manage private channel members", { exact: true })
+      .getByRole("button", {
+        name: "Manage private channel members",
+        exact: true,
+      })
       .click();
     await page
       .getByRole("button", { name: "Remove Browser editor", exact: true })
@@ -273,7 +287,7 @@ test("direct messages stay private and a lost send response can be retried witho
   await page
     .getByRole("button", { name: "New direct message", exact: true })
     .click();
-  await pick(page, "Teammate", "Browser editor");
+  await pick(page, "Teammate", "Search teammates…", "Browser editor");
   await page
     .getByRole("button", { name: "Open conversation", exact: true })
     .click();
@@ -319,7 +333,7 @@ test("direct messages stay private and a lost send response can be retried witho
     );
     const heading = await page
       .getByRole("region", { name: "Conversation", exact: true })
-      .getByRole("heading", { level: 2 })
+      .getByRole("heading", { level: 1 })
       .innerText();
     await expect(
       viewer.getByRole("button", { name: heading, exact: true }),
@@ -419,9 +433,9 @@ test("keyboard composition, per-conversation drafts, accessible pickers and mobi
   const input = page.getByRole("textbox", { name: "Message", exact: true });
   const sidebar = page.locator("#context-sidebar");
   await expect(
-    sidebar.getByRole("button", { name: `# ${name}`, exact: true }),
+    sidebar.getByRole("button", { name, exact: true }),
   ).toBeVisible();
-  await expect(page.locator("main .messaging-sidebar")).toHaveCount(0);
+  await expect(page.locator("main .messaging-inline-nav")).toHaveCount(0);
   await input.fill("First line");
   await input.press("Shift+Enter");
   await input.pressSequentially("Second line");
@@ -446,8 +460,11 @@ test("keyboard composition, per-conversation drafts, accessible pickers and mobi
     .getByRole("button", { name: "New direct message", exact: true })
     .click();
   const dialog = page.getByRole("dialog", { name: "New direct message" });
-  await dialog.getByRole("button", { name: /^Teammate / }).click();
-  const search = page.getByRole("combobox", { name: "Search teammate" });
+  await dialog.getByRole("button", { name: "Teammate", exact: true }).click();
+  const search = page.getByRole("searchbox", {
+    name: "Search teammates…",
+    exact: true,
+  });
   await search.fill("Browser editor");
   await search.press("ArrowDown");
   await search.press("Enter");
@@ -456,15 +473,27 @@ test("keyboard composition, per-conversation drafts, accessible pickers and mobi
     .click();
   await expect(input).toHaveValue("");
   await input.fill("A separate direct draft");
-  await sidebar.getByRole("button", { name: `# ${name}`, exact: true }).click();
+  await sidebar.getByRole("button", { name, exact: true }).click();
   await expect(input).toHaveValue("Remember this draft");
-  await input.press("ControlOrMeta+k");
-  const switcher = page.getByRole("combobox", { name: "Search conversation" });
+  await input.press("Alt+k");
+  const switcher = page.getByRole("searchbox", {
+    name: "Search conversations",
+    exact: true,
+  });
   await expect(switcher).toBeFocused();
   await switcher.fill(name);
   await switcher.press("Enter");
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(input).toHaveValue("Remember this draft");
+  // The workspace search keeps its shortcut on Messages, as on every page.
+  await input.press("ControlOrMeta+k");
+  const palette = page.getByRole("dialog", {
+    name: "Search workspace",
+    exact: true,
+  });
+  await expect(palette).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
 
   await page
     .getByRole("button", { name: "Reply in thread", exact: true })
@@ -484,12 +513,13 @@ test("keyboard composition, per-conversation drafts, accessible pickers and mobi
       .getByText("A thread draft", { exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Close thread", exact: true }).click();
-  await page.getByRole("button", { name: "New channel", exact: true }).click();
+  await newChannel(page).click();
+  await expect(
+    page.getByRole("dialog", { name: "New channel", exact: true }),
+  ).toBeVisible();
   await page.getByLabel("Channel name", { exact: true }).press("Escape");
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: "New channel", exact: true }),
-  ).toBeFocused();
+  await expect(newChannel(page)).toBeFocused();
   await page.setViewportSize({ width: 390, height: 844 });
   await page
     .getByRole("button", { name: "Collapse sidebar", exact: true })
@@ -515,7 +545,7 @@ test("keyboard composition, per-conversation drafts, accessible pickers and mobi
   await page
     .getByRole("button", { name: "Toggle sidebar", exact: true })
     .click();
-  await sidebar.getByRole("button", { name: `# ${name}`, exact: true }).click();
+  await sidebar.getByRole("button", { name, exact: true }).click();
   await expect(sidebar).not.toBeVisible();
   await expect(input).toHaveValue("Remember this draft");
   await page.emulateMedia({ colorScheme: "dark" });
@@ -575,7 +605,11 @@ test("authors edit, delete and react; grouping, the unread divider and shortcuts
   const context = await browser.newContext();
   const teammate = await context.newPage();
   await login(teammate, fixture.editorEmail);
-  await teammate.getByRole("button", { name: new RegExp(name) }).click();
+  // The Unread view lists the conversation too; open it from the sidebar.
+  await teammate
+    .locator("#context-sidebar")
+    .getByRole("button", { name: new RegExp(name) })
+    .click();
   const theirs = teammate.getByRole("region", { name: "Channel messages" });
   await expect(
     theirs.getByRole("separator", {
@@ -621,10 +655,7 @@ test("authors edit, delete and react; grouping, the unread divider and shortcuts
   await expect(help).toContainText("Edit your last message");
   await page.keyboard.press("Escape");
   await expect(help).toHaveCount(0);
-  const heading = page.getByRole("heading", {
-    name: `# ${name}`,
-    exact: true,
-  });
+  const heading = page.getByRole("heading", { name, exact: true });
   await page.keyboard.press("Alt+ArrowDown");
   await expect(heading).toHaveCount(0);
   await page.keyboard.press("Alt+ArrowUp");

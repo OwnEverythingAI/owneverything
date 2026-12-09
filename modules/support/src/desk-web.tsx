@@ -1,9 +1,18 @@
 import { useEffect, useState } from "react";
-import type { ActionClient } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+} from "@owneverything/core/web";
 import { SupportDeskState } from "@owneverything/contracts";
-import { defaultDesk, type Desk } from "./desk-model.ts";
+import {
+  categoryLabels,
+  defaultDesk,
+  statusName,
+  type Desk,
+} from "./desk-model.ts";
 import { slaState } from "./sla.ts";
-import { demoDesk, errorText, type Ticket } from "./web-data.ts";
+import { demoDesk, priorities, type Ticket } from "./web-data.ts";
 
 /** The effective desk configuration; the fictional demo desk without a workspace. */
 export function useDesk(actions: ActionClient | undefined, revision = 0) {
@@ -28,6 +37,24 @@ export function useDesk(actions: ActionClient | undefined, revision = 0) {
     };
   }, [actions, revision]);
   return { desk, ready, error };
+}
+
+/** The desk configuration for one lookup outside the page; null when it cannot be read. */
+export async function loadDesk(actions: ActionClient) {
+  try {
+    return SupportDeskState.parse(await actions.execute("support.desk.get", {}))
+      .configuration;
+  } catch {
+    return null;
+  }
+}
+
+/** One line for a ticket shown outside Support: its status name, then its priority. */
+export function ticketSummary(desk: Desk | null, ticket: Ticket) {
+  const status = desk
+    ? statusName(desk, ticket.queue, ticket.status)
+    : categoryLabels[ticket.statusCategory];
+  return `${status} · ${priorities[ticket.priority]} priority`;
 }
 
 /** A clock that re-renders SLA countdowns once a minute. */
@@ -60,7 +87,11 @@ export function nextTarget(ticket: Ticket) {
   return targets.sort((a, b) => a.due.localeCompare(b.due))[0] ?? null;
 }
 
-/** Wall-clock countdown to a business-hour due time. */
+/**
+ * SLA state as a badge. Tone carries the risk: breached and missed are
+ * danger, due within the hour is a warning, everything else is neutral. The
+ * countdown is wall-clock time to a business-hour due time.
+ */
 export function SlaBadge({ ticket, now }: { ticket: Ticket; now: Date }) {
   const state = slaState(ticket, now);
   const target = nextTarget(ticket);
@@ -73,40 +104,91 @@ export function SlaBadge({ ticket, now }: { ticket: Ticket; now: Date }) {
     )
       return (
         <span
-          className={`support-sla ${breachedRecord ? "missed" : "met"}`}
-          title="Stored SLA outcome; clocks stop when a ticket is resolved or closed"
+          className={`badge support-sla${breachedRecord ? " danger" : ""}`}
+          title="Stored SLA outcome. Clocks stop when a ticket is resolved or closed."
         >
           {breachedRecord ? "Missed" : "Met"}
         </span>
       );
-    return (
-      <span className="support-sla none" title="No SLA policy applies">
-        —
-      </span>
-    );
+    return <span title="No SLA policy applies">—</span>;
   }
   if (state === "paused")
     return (
       <span
-        className="support-sla paused"
-        title="Pending statuses pause SLA clocks; the paused business time extends due times"
+        className="badge support-sla"
+        title="Pending statuses pause SLA clocks. The paused business time extends due times."
       >
         Paused
       </span>
     );
   const dueMs = target ? new Date(target.due).getTime() - now.getTime() : 0;
   const title = target
-    ? `${target.label} due ${target.due.slice(0, 16).replace("T", " ")} UTC · business hours, no holidays`
+    ? `${target.label} due ${formatDateTime(target.due)}. Business hours, no holidays.`
     : "A target was breached";
   if (state === "breached")
     return (
-      <span className="support-sla breached" title={title}>
+      <span className="badge danger support-sla" title={title}>
         {target && dueMs < 0 ? `Breached ${duration(dueMs)} ago` : "Breached"}
       </span>
     );
   return (
-    <span className={`support-sla ${state}`} title={title}>
+    <span
+      className={`badge support-sla${state === "due_soon" ? " warn" : ""}`}
+      title={title}
+    >
       Due in {duration(dueMs)}
+    </span>
+  );
+}
+
+/**
+ * The shared status dot for each ticket category: hollow while new, half
+ * filled while open, dashed while pending, solid once resolved or closed.
+ */
+const categoryDot = {
+  new: "unstarted",
+  open: "started",
+  pending: "backlog",
+  resolved: "completed",
+  closed: "cancelled",
+} as const;
+
+/** A workflow status: the dot for its category, then its name. */
+export function StatusLabel({
+  category,
+  name,
+}: {
+  category: Ticket["statusCategory"] | undefined;
+  name: string;
+}) {
+  return (
+    <span className="support-status">
+      <span
+        className={`status-dot${category ? ` status-category-${categoryDot[category]}` : ""}`}
+        aria-hidden="true"
+      />
+      {name}
+    </span>
+  );
+}
+
+const priorityBars = { low: 1, normal: 2, high: 3, urgent: 3 } as const;
+
+/** The shared priority glyph: bars for low to high, a mark for urgent. */
+export function PriorityIcon({ priority }: { priority: Ticket["priority"] }) {
+  const label = `${priorities[priority]} priority`;
+  return (
+    <span
+      className={`priority-icon priority-${priority}`}
+      role="img"
+      aria-label={label}
+      title={label}
+    >
+      {priority === "urgent"
+        ? "!"
+        : [1, 2, 3].map((bar) => (
+            <i key={bar} className={bar <= priorityBars[priority] ? "on" : ""} />
+          ))}
     </span>
   );
 }

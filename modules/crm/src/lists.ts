@@ -75,7 +75,7 @@ type ViewRow = typeof crmListViews.$inferSelect;
 
 export const DEFAULT_LIST_STAGES = [
   { id: "lead", label: "Lead", color: "gray", position: 0 },
-  { id: "in_review", label: "In Review", color: "blue", position: 1 },
+  { id: "in_review", label: "In review", color: "blue", position: 1 },
   { id: "qualified", label: "Qualified", color: "amber", position: 2 },
   { id: "done", label: "Done", color: "green", position: 3 },
 ] as const;
@@ -369,7 +369,7 @@ export function installLists({
   actions.register("crm", {
     name: "crm.list.create",
     description:
-      "Create an Attio-style CRM list for companies, contacts, deals, or a custom object, seeding a default stage select attribute.",
+      "Create a CRM list of companies, contacts, deals, or a custom object, seeding a default stage select attribute.",
     permission: "customer:write",
     mutation: true,
     riskTier: "internal_write",

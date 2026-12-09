@@ -19,6 +19,13 @@ export interface BuildPaletteCommandsOptions {
   modules: readonly WebModule[];
   permissions: readonly string[];
   openRecordReference?: RecordReference | undefined;
+  /**
+   * The application whose page is showing, if any. A command keeps its
+   * single-key shortcut on its own application's pages and on pages that
+   * belong to no application (Home). On another application's page the key is
+   * that application's to use, so the command is reached through the palette.
+   */
+  activeModule?: string | undefined;
 }
 
 export function supportsFullPageRecord(
@@ -35,6 +42,7 @@ export function buildPaletteCommands({
   modules,
   permissions,
   openRecordReference,
+  activeModule,
 }: BuildPaletteCommandsOptions): PaletteCommand[] {
   const commands: PaletteCommand[] = [];
 
@@ -67,7 +75,8 @@ export function buildPaletteCommands({
         ...(command.keywords !== undefined
           ? { keywords: command.keywords }
           : {}),
-        ...(command.shortcut !== undefined
+        ...(command.shortcut !== undefined &&
+        (!activeModule || activeModule === module.manifest.name)
           ? { shortcut: command.shortcut }
           : {}),
         run: (context) => command.run(context),
@@ -77,7 +86,7 @@ export function buildPaletteCommands({
 
   commands.push({
     id: "nav:overview",
-    title: "Go to Overview",
+    title: "Go to Home",
     section: "navigation",
     keywords: "home overview workspace",
     run(context) {

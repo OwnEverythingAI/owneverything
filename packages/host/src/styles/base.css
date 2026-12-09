@@ -116,6 +116,14 @@ textarea {
   font: inherit;
   color: inherit;
 }
+/* `font: inherit` also inherits the line height. A field keeps its own, so controls share one height. */
+input,
+select {
+  line-height: 16px;
+}
+textarea {
+  line-height: 1.5;
+}
 button,
 a,
 input,
@@ -133,6 +141,10 @@ button,
 summary,
 select {
   cursor: pointer;
+}
+/* A disclosure row is tall enough to tap. */
+:where(summary) {
+  padding-block: 4px;
 }
 button {
   display: inline-flex;
@@ -175,13 +187,11 @@ button[aria-busy="true"] {
   background: var(--card);
   color: var(--text);
   font-size: var(--text-base);
-  line-height: 16px;
   transition:
     border-color var(--fast) var(--ease),
     box-shadow var(--fast) var(--ease);
 }
 :where(textarea) {
-  line-height: 1.5;
   resize: vertical;
 }
 input::placeholder,
@@ -197,6 +207,7 @@ select {
   appearance: none;
   -webkit-appearance: none;
   padding-right: 26px;
+  /* A data URI cannot read a token. This mid-grey reads on both themes. */
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%238b8d98' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 8px center;
@@ -214,8 +225,62 @@ input[type="radio"] {
 }
 input[type="date"],
 input[type="time"],
-input[type="datetime-local"] {
+input[type="datetime-local"],
+input[type="month"] {
   font-variant-numeric: tabular-nums;
+}
+/*
+ * Chrome and Safari pad the parts inside a date, time or search field, which
+ * makes it taller than a text field. Without that padding every field has the
+ * same height.
+ */
+input::-webkit-datetime-edit,
+input::-webkit-datetime-edit-fields-wrapper {
+  padding: 0;
+}
+input::-webkit-datetime-edit-text,
+input::-webkit-datetime-edit-day-field,
+input::-webkit-datetime-edit-month-field,
+input::-webkit-datetime-edit-year-field,
+input::-webkit-datetime-edit-hour-field,
+input::-webkit-datetime-edit-minute-field,
+input::-webkit-datetime-edit-second-field,
+input::-webkit-datetime-edit-ampm-field,
+input::-webkit-datetime-edit-meridiem-field {
+  padding-block: 0;
+}
+input::-webkit-calendar-picker-indicator {
+  margin-block: 0;
+  padding-block: 0;
+}
+input::-webkit-search-cancel-button {
+  max-height: 16px;
+}
+/* An empty field has nothing to clear, so its button gives the placeholder its room back. */
+input[type="search"]:placeholder-shown::-webkit-search-cancel-button {
+  display: none;
+}
+/* A file field: the browser's button takes the default button look. */
+input[type="file"] {
+  max-width: 100%;
+  color: var(--muted);
+  font-size: var(--text-base);
+}
+input[type="file"]::file-selector-button {
+  height: var(--control-h);
+  margin-right: 10px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-base);
+  font-weight: 500;
+  cursor: pointer;
+}
+input[type="file"]::file-selector-button:hover {
+  background: var(--hover);
 }
 
 /* Focus: one ring everywhere, drawn inside fields and just outside buttons. */
@@ -253,10 +318,6 @@ th {
 }
 td {
   height: 40px;
-}
-th:first-child,
-td:first-child {
-  padding-left: 12px;
 }
 tbody tr:hover td {
   background: var(--hover);

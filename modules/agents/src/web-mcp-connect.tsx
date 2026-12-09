@@ -1,4 +1,4 @@
-import { Plugs } from "@phosphor-icons/react/Plugs";
+import { Prohibit } from "@phosphor-icons/react/Prohibit";
 import { useEffect, useState } from "react";
 import { z } from "zod";
 import {
@@ -10,9 +10,14 @@ import {
   PersonalToken,
   WorkspaceMember,
 } from "@owneverything/contracts";
-import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
-import { errorText, listAll, useMutation } from "./web-actions.ts";
-import { dateText } from "./web-format.ts";
+import {
+  errorText,
+  type ActionClient,
+  type ConfirmAction,
+} from "@owneverything/core/web";
+import { listAll, useMutation } from "./web-actions.ts";
+import { plural } from "./web-format.ts";
+import { CopyButton, IssuedSecret, Moment, useMcpUrl } from "./web-parts.tsx";
 import {
   MCP_ACCESS_PRESETS,
   MCP_MEMORY_INTERVIEW_PROMPT,
@@ -35,19 +40,27 @@ function computeExpiryIso(days: ExpiryDays): string | null {
   return new Date(Date.now() + ms).toISOString();
 }
 
-export function McpConnectPanel({
+export function McpConnectView({
   actions,
   confirm,
+  openAgent,
+  ownersManageRest,
 }: {
   actions: ActionClient;
   confirm: ConfirmAction;
+  /** Opens an agent in Registered agents, where its credential is managed. */
+  openAgent: (agentId: string) => void;
+  /** The member manages nothing else in this app, so say who does. */
+  ownersManageRest: boolean;
 }) {
   const canPersonal = actions.permissions.includes("personal-token:self");
   const canManage = actions.permissions.includes("agent:manage");
+  const canSeedMemory = actions.permissions.includes("memory:write");
   const mutation = useMutation(actions);
+  const mcpUrl = useMcpUrl();
 
   const [personalTokens, setPersonalTokens] = useState<Personal[]>([]);
-  const [personalName, setPersonalName] = useState("My AI Assistant");
+  const [personalName, setPersonalName] = useState("My AI assistant");
   const [personalExpiry, setPersonalExpiry] = useState<ExpiryDays>("");
   const [creatingPersonal, setCreatingPersonal] = useState(false);
   const [personalError, setPersonalError] = useState("");
@@ -60,7 +73,7 @@ export function McpConnectPanel({
   const [loadError, setLoadError] = useState("");
   const [refresh, setRefresh] = useState(0);
 
-  const [clientName, setClientName] = useState("Scoped Autonomous Agent");
+  const [clientName, setClientName] = useState("Autonomous agent");
   const [presetId, setPresetId] = useState<McpAccessPreset["id"]>("crm-memory");
   const [responsibleUserId, setResponsibleUserId] = useState("");
   const [creating, setCreating] = useState(false);
@@ -69,21 +82,11 @@ export function McpConnectPanel({
   const [issued, setIssued] = useState<{
     kind: "personal" | "agent";
     name: string;
-    subtitle: string;
+    agentId?: string;
     secret: string;
   } | null>(null);
-  const [copiedNotice, setCopiedNotice] = useState("");
-
-  const mcpUrl =
-    typeof window !== "undefined"
-      ? `${window.location.origin}/api/mcp`
-      : "/api/mcp";
 
   useEffect(() => {
-    if (!canPersonal && !canManage) {
-      setLoading(false);
-      return;
-    }
     let active = true;
     setLoading(true);
     async function load() {
@@ -122,10 +125,9 @@ export function McpConnectPanel({
       if (agentData) {
         const [memberRows, agentPage, credRows] = agentData;
         setMembers(memberRows);
+        // No default: the first member listed may be a viewer, whom the server refuses.
         setResponsibleUserId((prev) =>
-          prev && memberRows.some((m) => m.id === prev)
-            ? prev
-            : (memberRows[0]?.id ?? ""),
+          memberRows.some((m) => m.id === prev) ? prev : "",
         );
         setIdentities(agentPage.rows);
         setCredentials(credRows);
@@ -140,31 +142,16 @@ export function McpConnectPanel({
     };
   }, [actions, canPersonal, canManage, refresh]);
 
-  if (!canPersonal && !canManage) {
-    return (
-      <section className="agents-card">
-        <h2>Connect your AI (MCP)</h2>
-        <p>Sign in to a configured workspace to manage MCP connections.</p>
-      </section>
-    );
-  }
-
-  function copy(text: string, message: string) {
-    void navigator.clipboard?.writeText(text);
-    setCopiedNotice(message);
-  }
-
   async function handleIssuePersonal(event: React.FormEvent) {
     event.preventDefault();
     if (creatingPersonal) return;
     const trimmed = personalName.trim();
     if (!trimmed) {
-      setPersonalError("Enter a label for this Personal AI Connection.");
+      setPersonalError("Enter a label for this connection.");
       return;
     }
     setCreatingPersonal(true);
     setPersonalError("");
-    setCopiedNotice("");
     try {
       const result = IssuedPersonalToken.parse(
         await actions.execute(
@@ -179,12 +166,7 @@ export function McpConnectPanel({
       if (!result.secret) {
         throw new Error("Personal token was issued without a secret.");
       }
-      setIssued({
-        kind: "personal",
-        name: result.name,
-        subtitle: "Personal AI Connection (live role)",
-        secret: result.secret,
-      });
+      setIssued({ kind: "personal", name: result.name, secret: result.secret });
       setRefresh((v) => v + 1);
     } catch (cause) {
       setPersonalError(errorText(cause));
@@ -203,37 +185,32 @@ export function McpConnectPanel({
       activeCredentialsByAgent.set(cred.agentId, cred);
     }
   }
-  const connectedAssistants = identities
-    .map((identity) => ({
-      identity,
-      credential: activeCredentialsByAgent.get(identity.agentId) ?? null,
-    }))
-    .filter((entry) => entry.credential !== null);
+  const connectedAgents = identities.flatMap((identity) => {
+    const credential = activeCredentialsByAgent.get(identity.agentId);
+    return credential ? [{ identity, credential }] : [];
+  });
 
   async function handleCreateAgentConnection(event: React.FormEvent) {
     event.preventDefault();
     if (creating) return;
     const trimmedName = clientName.trim();
     if (!trimmedName) {
-      setCreateError("Enter a name for this agent connection.");
+      setCreateError("Enter a name for this agent.");
       return;
     }
     if (!responsibleUserId) {
-      setCreateError(
-        "No owner or editor member is available to own this connection.",
-      );
+      setCreateError("Choose an owner or editor to answer for this agent.");
       return;
     }
     if (presetPermissions.length === 0) {
       setCreateError(
-        "No grantable permissions are available for the selected preset.",
+        "You hold none of the permissions in the selected access preset.",
       );
       return;
     }
 
     setCreating(true);
     setCreateError("");
-    setCopiedNotice("");
     try {
       const existingIds = new Set(identities.map((item) => item.agentId));
       const agentId = allocateUniqueAgentId(trimmedName, existingIds);
@@ -262,13 +239,13 @@ export function McpConnectPanel({
       );
       if (!result.secret) {
         throw new Error(
-          "Credential was created but secret was unavailable. Rotate it below.",
+          "The credential was created but its secret was unavailable. Open the agent and rotate it.",
         );
       }
       setIssued({
         kind: "agent",
         name: registered.name,
-        subtitle: registered.agentId,
+        agentId: registered.agentId,
         secret: result.secret,
       });
       setRefresh((v) => v + 1);
@@ -282,302 +259,330 @@ export function McpConnectPanel({
   const templateSnippet = buildMcpClientConfig(mcpUrl, "<YOUR_MCP_TOKEN>");
 
   return (
-    <div className="agents-mcp-page">
-      {issued && (
-        <section
-          className="agents-status agents-mcp-ready"
-          aria-labelledby="mcp-ready-title"
-        >
-          <h3 id="mcp-ready-title">
-            Ready to paste into your AI client ({issued.name})
-          </h3>
-          <p className="agents-muted">{issued.subtitle}</p>
-          <p>
-            This token is shown once. Click <strong>Copy MCP config</strong>{" "}
-            and paste it into your client’s MCP settings file.
-          </p>
-          <pre className="agents-code-block">
-            <code>{buildMcpClientConfig(mcpUrl, "<copied-with-button>")}</code>
-          </pre>
-          <div className="agents-actions">
-            <button
-              type="button"
-              className="primary"
-              onClick={() =>
-                copy(
-                  buildMcpClientConfig(mcpUrl, issued.secret),
-                  "Copied full MCP config with your live token.",
-                )
-              }
-            >
-              Copy MCP config
-            </button>
-            <button
-              type="button"
-              onClick={() => copy(issued.secret, "Copied bearer token only.")}
-            >
-              Copy token only
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                copy(
-                  MCP_MEMORY_INTERVIEW_PROMPT,
-                  "Copied business memory interview prompt — paste it into your AI client once connected.",
-                )
-              }
-            >
-              Copy interview prompt
-            </button>
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => setIssued(null)}
-            >
-              Done — I’ve pasted it
-            </button>
-          </div>
-          {copiedNotice && (
-            <p role="status" className="agents-muted">
-              {copiedNotice}
-            </p>
-          )}
-        </section>
-      )}
-
-      {canPersonal && (
-        <section className="agents-card" aria-labelledby="mcp-personal-title">
-          <div className="agents-section-heading">
-            <div>
-              <h2 id="mcp-personal-title">
-                Personal AI Connections (your live role)
+    <>
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="agents-title">Connect your AI</h1>
+        </div>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) setRefresh((v) => v + 1);
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+      </header>
+      <div className="view-body reading">
+        {issued && (
+          <IssuedSecret
+            key={issued.secret}
+            labelledBy="mcp-ready-title"
+            heading={
+              <h2 id="mcp-ready-title">
+                {issued.kind === "personal" ? "Personal token" : "Credential"}{" "}
+                for {issued.name}
               </h2>
-              <p>
-                Connect your own Claude, ChatGPT, Codex, or Antigravity using a
-                personal token (<code>oe_user_</code>) or OAuth 2.1 discovery at{" "}
-                <code className="agents-identifier">{mcpUrl}</code>. Actions run
-                with your live workspace role and private resources—including
-                Approvals Inbox resolution and configured agent triggers—while
-                security administration (team roles, secrets, credentials,
-                budgets, and app installs) remains browser- or CLI-only.
-              </p>
-            </div>
-            <span className="agents-badge">Endpoint: /api/mcp</span>
-          </div>
-
-          <form
-            className="agents-inset-form"
-            aria-label="Issue Personal AI Connection token"
-            onSubmit={(event) => void handleIssuePersonal(event)}
+            }
+            secret={issued.secret}
+            secretLabel={
+              issued.kind === "personal" ? "Copy token" : "Copy credential"
+            }
+            config={buildMcpClientConfig(mcpUrl, issued.secret)}
+            configLabel={
+              issued.kind === "personal"
+                ? "Copy MCP config with token"
+                : "Copy MCP config with credential"
+            }
+            done={() => setIssued(null)}
           >
-            <h3>Generate a personal MCP token</h3>
-            <fieldset disabled={creatingPersonal || loading}>
-              <div className="agents-grid">
-                <label>
-                  Client label
-                  <input
-                    required
-                    maxLength={120}
-                    placeholder="e.g. Antigravity on MacBook"
-                    value={personalName}
-                    onChange={(event) => setPersonalName(event.target.value)}
-                  />
-                </label>
-                <label>
-                  Expiration
-                  <select
-                    value={personalExpiry}
-                    onChange={(event) =>
-                      setPersonalExpiry(event.target.value as ExpiryDays)
-                    }
+            <p>
+              Copy it now: it is shown once and never again.{" "}
+              {issued.kind === "personal"
+                ? "If it is lost, revoke it and issue another."
+                : `It belongs to ${issued.agentId}. If it is lost, open the agent and rotate its credential.`}
+            </p>
+          </IssuedSecret>
+        )}
+        {canPersonal && (
+          <>
+            <section
+              className="module-section"
+              aria-labelledby="mcp-setup-title"
+            >
+              <div className="module-section-heading">
+                <div>
+                  <h2 id="mcp-setup-title">Personal connection</h2>
+                  <p>
+                    Let your own AI assistant work in this workspace over MCP.
+                    It acts with your current role and reaches only what you
+                    can.
+                  </p>
+                </div>
+              </div>
+              <ol className="agents-steps">
+                <li>
+                  <h3 id="mcp-token-title">Issue a personal token</h3>
+                  <form
+                    className="agents-form"
+                    aria-labelledby="mcp-token-title"
+                    onSubmit={(event) => void handleIssuePersonal(event)}
                   >
-                    <option value="">No expiration</option>
-                    <option value="30">30 days</option>
-                    <option value="90">90 days</option>
-                  </select>
-                </label>
-              </div>
-              {personalError && (
-                <p role="alert" className="agents-error">
-                  {personalError}
-                </p>
-              )}
-              <div className="agents-actions">
-                <button
-                  type="submit"
-                  className="primary"
-                  disabled={creatingPersonal}
-                >
-                  {creatingPersonal
-                    ? "Issuing personal token…"
-                    : "Issue personal token"}
-                </button>
-              </div>
-            </fieldset>
-          </form>
-
-          {personalLoadError && (
-            <p role="alert" className="agents-error">
-              {personalLoadError}
-            </p>
-          )}
-          {personalTokens.length === 0 ? (
-            <div className="empty-state">
-              <Plugs size={20} aria-hidden />
-              <h3>No active Personal AI Connections yet</h3>
-              <p>
-                Issue a personal token above or connect with an OAuth 2.1
-                capable MCP client.
-              </p>
-            </div>
-          ) : (
-            <div className="agents-table-scroll">
-              <table className="agents-table">
-                <thead>
-                  <tr>
-                    <th scope="col">Connection</th>
-                    <th scope="col">Auth method</th>
-                    <th scope="col">Last used</th>
-                    <th scope="col">Expires</th>
-                    <th scope="col">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {personalTokens.map((tok) => (
-                    <tr key={tok.id}>
-                      <td>
-                        <strong>{tok.name}</strong>
-                        <div className="agents-identifier">
-                          {tok.status}
-                          {tok.clientId ? ` · ${tok.clientId}` : ""}
-                        </div>
-                      </td>
-                      <td>
-                        {tok.authMethod === "oauth"
-                          ? "OAuth 2.1"
-                          : "Personal token"}
-                      </td>
-                      <td>
-                        {tok.lastUsedAt ? dateText(tok.lastUsedAt) : "Never"}
-                      </td>
-                      <td>
-                        {tok.expiresAt ? dateText(tok.expiresAt) : "Never"}
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="agents-danger danger"
-                          disabled={mutation.busy || tok.status === "revoked"}
-                          onClick={async () => {
-                            if (
-                              await confirm({
-                                title: "Revoke personal AI connection",
-                                message: `${tok.name} will immediately lose MCP access to your account.`,
-                                confirmLabel: "Revoke connection",
-                                tone: "danger",
-                                cancelLabel: "Keep access",
-                              })
-                            ) {
-                              void mutation.execute(
-                                "workspace.personalToken.revoke",
-                                { id: tok.id },
-                                () => setRefresh((v) => v + 1),
-                              );
+                    <fieldset
+                      className="record-fields"
+                      disabled={creatingPersonal || loading}
+                    >
+                      <div className="record-field-pair">
+                        <label>
+                          Client label
+                          <input
+                            required
+                            maxLength={120}
+                            placeholder="e.g. Assistant on my laptop"
+                            value={personalName}
+                            onChange={(event) =>
+                              setPersonalName(event.target.value)
                             }
-                          }}
+                          />
+                        </label>
+                        <label>
+                          Expiration
+                          <select
+                            value={personalExpiry}
+                            onChange={(event) =>
+                              setPersonalExpiry(
+                                event.target.value as ExpiryDays,
+                              )
+                            }
+                          >
+                            <option value="">No expiration</option>
+                            <option value="30">30 days</option>
+                            <option value="90">90 days</option>
+                          </select>
+                        </label>
+                      </div>
+                      {personalError && (
+                        <p role="alert" className="notice danger">
+                          <span>{personalError}</span>
+                        </p>
+                      )}
+                      <div className="agents-actions">
+                        <button
+                          type="submit"
+                          className={issued ? undefined : "primary"}
                         >
-                          Revoke
+                          {creatingPersonal
+                            ? "Issuing personal token…"
+                            : "Issue personal token"}
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <div className="agents-mcp-connect">
-            <h4>MCP endpoint &amp; starter interview prompt</h4>
-            <p className="agents-muted">
-              Endpoint URL: <code className="agents-identifier">{mcpUrl}</code>.
-              Once connected, paste the interview prompt below into your AI
-              assistant to populate shared memory conversationally.
-            </p>
-            <pre className="agents-code-block">
-              <code>{templateSnippet}</code>
-            </pre>
-            <div className="agents-actions">
-              <button
-                type="button"
-                className="quiet"
-                onClick={() =>
-                  copy(templateSnippet, "Copied MCP config template.")
-                }
-              >
-                Copy template JSON
-              </button>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() =>
-                  copy(
-                    MCP_MEMORY_INTERVIEW_PROMPT,
-                    "Copied business memory interview prompt.",
-                  )
-                }
-              >
-                Copy memory interview prompt
-              </button>
-              {!issued && copiedNotice && (
-                <span role="status" className="agents-muted">
-                  {copiedNotice}
-                </span>
+                      </div>
+                    </fieldset>
+                  </form>
+                  <p className="record-caption">
+                    A client that supports OAuth 2.1 can skip the token and
+                    sign in at the endpoint in the next step. Team roles,
+                    secrets, credentials, budgets and app installs stay in the
+                    browser and the CLI.
+                  </p>
+                </li>
+                <li>
+                  <h3>Add the server to your AI client</h3>
+                  <p>
+                    Paste this into the client’s MCP settings and replace the
+                    placeholder with your token. The endpoint is{" "}
+                    <code>{mcpUrl}</code>.
+                  </p>
+                  <pre className="agents-code">
+                    <code>{templateSnippet}</code>
+                  </pre>
+                  <div className="agents-actions">
+                    <CopyButton text={templateSnippet}>
+                      Copy MCP config
+                    </CopyButton>
+                  </div>
+                </li>
+                {canSeedMemory && (
+                  <li>
+                    <h3>Seed shared memory</h3>
+                    <p>
+                      Optional. Once connected, paste this prompt and the
+                      assistant interviews you and saves what it learns.
+                    </p>
+                    <pre className="agents-code">
+                      <code>{MCP_MEMORY_INTERVIEW_PROMPT}</code>
+                    </pre>
+                    <div className="agents-actions">
+                      <CopyButton text={MCP_MEMORY_INTERVIEW_PROMPT}>
+                        Copy interview prompt
+                      </CopyButton>
+                    </div>
+                  </li>
+                )}
+              </ol>
+            </section>
+            <section
+              className="module-section"
+              aria-labelledby="mcp-personal-title"
+            >
+              <div className="module-section-heading">
+                <div>
+                  <h2 id="mcp-personal-title">Your connections</h2>
+                  <p>Tokens and OAuth sign-ins that act as you.</p>
+                </div>
+              </div>
+              {(personalLoadError || mutation.error) && (
+                <p role="alert" className="notice danger">
+                  <span>{personalLoadError || mutation.error}</span>
+                </p>
               )}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {canManage && (
-        <>
-          <section
-            className="agents-card"
-            aria-labelledby="mcp-connect-title"
-          >
-            <div className="agents-section-heading">
+              {personalTokens.length > 0 ? (
+                <div className="table-scroll">
+                  <table className="list-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Connection</th>
+                        <th scope="col" className="col-optional">
+                          Method
+                        </th>
+                        <th scope="col">Status</th>
+                        <th scope="col" className="col-optional">
+                          Created
+                        </th>
+                        <th scope="col" className="col-secondary">
+                          Last used
+                        </th>
+                        <th scope="col" className="col-optional">
+                          Expires
+                        </th>
+                        <th scope="col" className="actions-col">
+                          <span className="sr-only">Actions</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {personalTokens.map((tok) => (
+                        <tr key={tok.id}>
+                          <td>{tok.name}</td>
+                          <td className="col-optional">
+                            {tok.authMethod === "oauth"
+                              ? "OAuth 2.1"
+                              : "Personal token"}
+                            {tok.clientId && (
+                              <>
+                                {" "}
+                                <span className="agents-id">{tok.clientId}</span>
+                              </>
+                            )}
+                          </td>
+                          <td>
+                            {tok.status === "active" ? (
+                              <span className="badge success">Active</span>
+                            ) : tok.status === "expired" ? (
+                              <span className="badge warn">Expired</span>
+                            ) : (
+                              <span className="badge">Revoked</span>
+                            )}
+                          </td>
+                          <td className="muted col-optional">
+                            <Moment value={tok.createdAt} />
+                          </td>
+                          <td className="muted col-secondary">
+                            {tok.lastUsedAt ? (
+                              <Moment value={tok.lastUsedAt} />
+                            ) : (
+                              "Never"
+                            )}
+                          </td>
+                          <td className="muted col-optional">
+                            {tok.expiresAt ? (
+                              <Moment value={tok.expiresAt} />
+                            ) : (
+                              "Never"
+                            )}
+                          </td>
+                          <td className="actions-col">
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label={`Revoke ${tok.name}`}
+                              title="Revoke"
+                              disabled={
+                                mutation.busy || tok.status === "revoked"
+                              }
+                              onClick={async () => {
+                                if (
+                                  await confirm({
+                                    title: "Revoke personal AI connection",
+                                    message: `${tok.name} will immediately lose MCP access to your account.`,
+                                    confirmLabel: "Revoke connection",
+                                    tone: "danger",
+                                    cancelLabel: "Keep access",
+                                  })
+                                ) {
+                                  void mutation.execute(
+                                    "workspace.personalToken.revoke",
+                                    { id: tok.id },
+                                    () => setRefresh((v) => v + 1),
+                                  );
+                                }
+                              }}
+                            >
+                              <Prohibit size={16} aria-hidden="true" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : loading ? (
+                <p className="module-status" role="status">
+                  Loading connections…
+                </p>
+              ) : (
+                <p className="module-empty">
+                  No connections yet. Issue a token above, or sign in from a
+                  client that supports OAuth 2.1.
+                </p>
+              )}
+            </section>
+          </>
+        )}
+        {canManage && (
+          <section className="module-section" aria-labelledby="mcp-agents-title">
+            <div className="module-section-heading">
               <div>
-                <h2 id="mcp-connect-title">
-                  Scoped Autonomous Agent MCP credentials (<code>oe_agent_</code>)
-                </h2>
+                <h2 id="mcp-agents-title">Agent credentials</h2>
                 <p>
-                  Owners can also register bounded autonomous agent credentials
-                  scoped to explicit permissions and grants, with external
-                  effects paused in the Approvals Inbox by default.
+                  Give a headless agent its own identity and a fixed set of
+                  permissions; external effects wait in Approvals by default.
                 </p>
               </div>
-              <span className="agents-badge">Owner administration</span>
             </div>
-
             <form
-              className="agents-inset-form"
-              aria-label="Create scoped agent MCP connection"
+              className="agents-form"
+              aria-label="Create an agent credential"
               onSubmit={(event) => void handleCreateAgentConnection(event)}
             >
-              <h3>Create a new autonomous agent credential</h3>
-              <fieldset disabled={creating || loading}>
-                <div className="agents-grid">
+              <fieldset className="record-fields" disabled={creating || loading}>
+                <div className="record-field-pair">
                   <label>
                     Agent name
                     <input
                       required
                       maxLength={100}
-                      placeholder="e.g. Support Triage Worker"
+                      placeholder="e.g. Support triage worker"
                       value={clientName}
                       onChange={(event) => setClientName(event.target.value)}
                     />
                   </label>
                   <label>
-                    Accountable member
+                    Responsible member
                     <select
                       required
                       value={responsibleUserId}
@@ -594,49 +599,45 @@ export function McpConnectPanel({
                     </select>
                   </label>
                 </div>
-
-                <div
-                  className="agents-preset-grid agents-mcp-presets"
+                <fieldset
+                  className="agents-fieldset agents-options"
                   role="radiogroup"
-                  aria-label="MCP access preset"
+                  aria-label="Access preset"
                 >
-                  {MCP_ACCESS_PRESETS.map((preset) => {
-                    const selected = presetId === preset.id;
-                    const count = resolvePresetPermissions(
-                      preset.id,
-                      actions.permissions,
-                    ).length;
-                    return (
-                      <label
-                        key={preset.id}
-                        className={`agents-preset-card${selected ? " is-selected" : ""}`}
-                      >
-                        <input
-                          type="radio"
-                          name="mcp-access-preset"
-                          checked={selected}
-                          onChange={() => setPresetId(preset.id)}
-                        />
-                        <span className="agents-preset-body">
-                          <strong>{preset.label}</strong>
-                          <span className="agents-muted">
-                            {preset.description} ({count} permissions)
-                          </span>
+                  <legend>Access</legend>
+                  {MCP_ACCESS_PRESETS.map((preset) => (
+                    <label key={preset.id}>
+                      <input
+                        type="radio"
+                        name="mcp-access-preset"
+                        checked={presetId === preset.id}
+                        onChange={() => setPresetId(preset.id)}
+                      />
+                      <span>
+                        {preset.label}{" "}
+                        <span className="record-caption">
+                          {preset.description}{" "}
+                          {plural(
+                            resolvePresetPermissions(
+                              preset.id,
+                              actions.permissions,
+                            ).length,
+                            "permission",
+                          )}
+                          .
                         </span>
-                      </label>
-                    );
-                  })}
-                </div>
-
+                      </span>
+                    </label>
+                  ))}
+                </fieldset>
                 {createError && (
-                  <p role="alert" className="agents-error">
-                    {createError}
+                  <p role="alert" className="notice danger">
+                    <span>{createError}</span>
                   </p>
                 )}
                 <div className="agents-actions">
                   <button
                     type="submit"
-                    className="primary"
                     disabled={
                       creating ||
                       !responsibleUserId ||
@@ -650,151 +651,82 @@ export function McpConnectPanel({
                 </div>
               </fieldset>
             </form>
-          </section>
-
-          <section
-            className="agents-card"
-            aria-labelledby="mcp-active-title"
-          >
-            <div className="agents-section-heading">
-              <div>
-                <h2 id="mcp-active-title">
-                  Active autonomous agent MCP credentials
-                </h2>
-                <p className="agents-muted">
-                  Rotate or revoke access for any registered agent credential at
-                  any time.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="quiet"
-                onClick={() => setRefresh((v) => v + 1)}
-              >
-                Refresh
-              </button>
-            </div>
             {loadError && (
-              <p role="alert" className="agents-error">
-                {loadError}
+              <p role="alert" className="notice danger">
+                <span>{loadError}</span>
               </p>
             )}
-            {mutation.error && (
-              <p role="alert" className="agents-error">
-                {mutation.error}
-              </p>
-            )}
-            {connectedAssistants.length === 0 ? (
-              <div className="empty-state">
-                <Plugs size={20} aria-hidden />
-                <h3>No active autonomous agent credentials yet</h3>
-                <p>
-                  Generate an agent credential above when granting bounded access
-                  to a headless worker.
-                </p>
-              </div>
-            ) : (
-              <div className="agents-table-scroll">
-                <table className="agents-table">
+            {connectedAgents.length > 0 ? (
+              <div className="table-scroll">
+                <table className="list-table">
+                  <caption className="sr-only">
+                    Agents with an active credential
+                  </caption>
                   <thead>
                     <tr>
                       <th scope="col">Agent</th>
-                      <th scope="col">Permissions</th>
+                      <th scope="col" className="col-optional">
+                        ID
+                      </th>
+                      <th scope="col" className="col-secondary">
+                        Permissions
+                      </th>
                       <th scope="col">Last used</th>
-                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {connectedAssistants.map(({ identity, credential }) => {
-                      const cred = credential!;
-                      return (
-                        <tr key={identity.agentId}>
-                          <td>
-                            <strong>{identity.name}</strong>
-                            <div className="agents-identifier">
-                              {identity.agentId} · v{cred.version}
-                            </div>
-                          </td>
-                          <td>
-                            <span className="agents-muted">
-                              {cred.permissions.join(", ")}
-                            </span>
-                          </td>
-                          <td>
-                            {cred.lastUsedAt
-                              ? dateText(cred.lastUsedAt)
-                              : "Never"}
-                          </td>
-                          <td>
-                            <div className="agents-actions">
-                              <button
-                                type="button"
-                                disabled={mutation.busy || !identity.active}
-                                onClick={() =>
-                                  void mutation.execute(
-                                    "workspace.agentCredential.rotate",
-                                    {
-                                      agentId: identity.agentId,
-                                      expectedVersion: cred.version,
-                                      expiresAt: null,
-                                    },
-                                    (out) => {
-                                      const rotated =
-                                        IssuedAgentCredential.parse(out);
-                                      if (rotated.secret) {
-                                        setIssued({
-                                          kind: "agent",
-                                          name: identity.name,
-                                          subtitle: identity.agentId,
-                                          secret: rotated.secret,
-                                        });
-                                      }
-                                      setRefresh((v) => v + 1);
-                                    },
-                                  )
-                                }
-                              >
-                                Rotate token
-                              </button>
-                              <button
-                                type="button"
-                                className="agents-danger danger"
-                                disabled={mutation.busy}
-                                onClick={async () => {
-                                  if (
-                                    await confirm({
-                                      title: "Revoke MCP credential",
-                                      message: `${identity.name} will immediately lose MCP access to this workspace.`,
-                                      confirmLabel: "Revoke credential",
-                                      tone: "danger",
-                                      cancelLabel: "Keep access",
-                                    })
-                                  ) {
-                                    void mutation.execute(
-                                      "workspace.agentCredential.revoke",
-                                      {
-                                        agentId: identity.agentId,
-                                        expectedVersion: cred.version,
-                                      },
-                                      () => setRefresh((v) => v + 1),
-                                    );
-                                  }
-                                }}
-                              >
-                                Revoke
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {connectedAgents.map(({ identity, credential }) => (
+                      <tr key={identity.agentId}>
+                        <td>
+                          <button
+                            type="button"
+                            className="record-link"
+                            onClick={() => openAgent(identity.agentId)}
+                          >
+                            <span>{identity.name}</span>
+                          </button>
+                        </td>
+                        <td className="col-optional">
+                          <span className="agents-id">{identity.agentId}</span>
+                        </td>
+                        <td className="col-secondary">
+                          {plural(credential.permissions.length, "permission")}
+                        </td>
+                        <td className="muted">
+                          {credential.lastUsedAt ? (
+                            <Moment value={credential.lastUsedAt} />
+                          ) : (
+                            "Never"
+                          )}
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
+            ) : (
+              !loading &&
+              !loadError && (
+                <p className="module-empty">
+                  No agent has an active credential yet.
+                </p>
+              )
+            )}
+            {connectedAgents.length > 0 && (
+              <p className="record-caption">
+                Open an agent to change its permissions, or to rotate or revoke
+                its credential.
+              </p>
             )}
           </section>
-        </>
+        )}
+      </div>
+      {ownersManageRest && (
+        <div className="view-footer">
+          Workspace owners manage provider connections, budgets and registered
+          agents.
+        </div>
       )}
-    </div>
+    </>
   );
 }

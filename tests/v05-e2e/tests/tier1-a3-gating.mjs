@@ -28,7 +28,7 @@ export function registerTier1A3(registry) {
 
           const nav = obs.page.getByRole("navigation", { name: "Main navigation" });
           await nav.getByRole("link", { name: "CRM", exact: true }).waitFor({ state: "visible" });
-          await nav.getByRole("link", { name: "Overview", exact: true }).click();
+          await nav.getByRole("link", { name: "Home", exact: true }).click();
           await obs.page
             .locator('[aria-label="Workspace views"]')
             .getByRole("button", { name: "CRM next steps", exact: true })

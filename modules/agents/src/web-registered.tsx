@@ -1,10 +1,12 @@
+import { ArrowLeft } from "@phosphor-icons/react/ArrowLeft";
+import { Plus } from "@phosphor-icons/react/Plus";
 import { Robot } from "@phosphor-icons/react/Robot";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   AgentCredential,
   AgentIdentity,
-  AgentIdentityPage,
+  AgentProfile,
   ChannelSummary,
   DocumentSpace,
   IssuedAgentCredential,
@@ -12,17 +14,34 @@ import {
   WorkspaceAppView,
   WorkspaceMember,
 } from "@owneverything/contracts";
-import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
-import { errorText, listAll, useMutation } from "./web-actions.ts";
-import { dateText } from "./web-format.ts";
+import {
+  errorText,
+  type ActionClient,
+  type ConfirmAction,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
+import { listAgents, listAll, useMutation } from "./web-actions.ts";
+import {
+  MCP_MEMORY_INTERVIEW_PROMPT,
+  buildMcpClientConfig,
+} from "./mcp-connect-model.ts";
+import { CopyButton, IssuedSecret, Moment, useMcpUrl } from "./web-parts.tsx";
 import { AgentProfileEditor, AutonomyPolicyEditor } from "./web-profile.tsx";
-import { AgentRunsPanel, ManualRunComposer } from "./web-runs.tsx";
-import { RoleTemplatesSection } from "./web-templates.tsx";
+import { AgentRunHistory, ManualRunComposer } from "./web-runs.tsx";
+import {
+  RoleTemplatesSection,
+  TemplateForm,
+  type Template,
+} from "./web-templates.tsx";
 
+type Dialog = NonNullable<ModulePageProps["Dialog"]>;
 type Identity = z.infer<typeof AgentIdentity>;
 type Credential = z.infer<typeof AgentCredential>;
 type Option = { id: string; name: string };
 interface Directory {
+  /** False until the first load ends, so a name that has not arrived is not called unavailable. */
+  loaded: boolean;
   members: Option[];
   projects: Option[];
   channels: Option[];
@@ -69,68 +88,52 @@ const CRM_MEMORY_PRESET = new Set([
   "memory:write",
 ]);
 
-const MEMORY_INTERVIEW_PROMPT =
-  "Interview me one question at a time about our business, offerings, pricing, target customers, and operating playbooks. As we go, save each confirmed fact, decision, and playbook into OwnEverything shared memory.";
-
-function mcpConfigSnippet(mcpUrl: string, tokenPlaceholder: string): string {
-  return JSON.stringify(
-    {
-      mcpServers: {
-        owneverything: {
-          url: mcpUrl,
-          headers: {
-            Authorization: `Bearer ${tokenPlaceholder}`,
-          },
-        },
-      },
-    },
-    null,
-    2,
-  );
-}
-
 async function settled<T>(promise: Promise<T[]>): Promise<T[]> {
   // A module that is not installed simply contributes no choices.
   return promise.catch(() => []);
 }
 
 /** Workspace-registered agent identities (ADR 0058). Owners only. */
-export function RegisteredAgentsPanel({
+export function RegisteredAgentsView({
   actions,
   confirm,
+  Dialog,
+  agentId,
+  agentTab,
+  openAgent,
 }: {
   actions: ActionClient;
   confirm: ConfirmAction;
+  Dialog: Dialog;
+  /** The agent whose page is open, or an empty string for the list. */
+  agentId: string;
+  /** The tab of that page named in the link; anything unknown means Settings. */
+  agentTab: unknown;
+  openAgent: (agentId: string, agentTab?: string) => void;
 }) {
   const [identities, setIdentities] = useState<Identity[] | null>(null);
   const [directory, setDirectory] = useState<Directory>({
+    loaded: false,
     members: [],
     projects: [],
     channels: [],
     spaces: [],
   });
-  const [selected, setSelected] = useState("");
+  /** Why each paused agent is paused, by agent ID. */
+  const [paused, setPaused] = useState<ReadonlyMap<string, string>>(new Map());
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [loading, setLoading] = useState(true);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [form, setForm] = useState<"register" | Template | null>(null);
+  /** The agent whose page was just left; its row takes the focus back. */
+  const returnTo = useRef("");
   const changed = () => setRefresh((value) => value + 1);
+  const manageRuns = actions.permissions.includes("agents:manage");
   useEffect(() => {
     let active = true;
-    async function load() {
-      const rows: Identity[] = [];
-      let after: string | null | undefined;
-      do {
-        const page = AgentIdentityPage.parse(
-          await actions.execute("workspace.agent.list", {
-            limit: 100,
-            ...(after ? { after } : {}),
-          }),
-        );
-        rows.push(...page.rows);
-        after = page.nextAfter;
-      } while (after);
-      return rows;
-    }
-    void load()
+    setLoading(true);
+    void listAgents(actions)
       .then((rows) => {
         if (active) {
           setIdentities(rows);
@@ -139,11 +142,34 @@ export function RegisteredAgentsPanel({
       })
       .catch((e) => {
         if (active) setError(errorText(e));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
+    // A paused agent does not run, whatever its identity says.
+    if (manageRuns)
+      void actions
+        .execute("agents.profile.list", {})
+        .then((rows) => {
+          if (active)
+            setPaused(
+              new Map(
+                z
+                  .array(AgentProfile)
+                  .parse(rows)
+                  .filter((profile) => profile.pausedAt)
+                  .map((profile) => [
+                    profile.agentId,
+                    profile.pausedReason ?? "",
+                  ]),
+              ),
+            );
+        })
+        .catch(() => {});
     return () => {
       active = false;
     };
-  }, [actions, refresh]);
+  }, [actions, manageRuns, refresh]);
   useEffect(() => {
     let active = true;
     async function loadDirectory() {
@@ -180,6 +206,7 @@ export function RegisteredAgentsPanel({
     void loadDirectory().then(([members, projects, channels, spaces]) => {
       if (active)
         setDirectory({
+          loaded: true,
           members,
           projects: projects.map((p) => ({ id: p.id, name: p.name })),
           channels: channels
@@ -192,131 +219,248 @@ export function RegisteredAgentsPanel({
       active = false;
     };
   }, [actions, refresh]);
-  const identity = identities?.find((value) => value.agentId === selected);
+
+  const identity = agentId
+    ? identities?.find((value) => value.agentId === agentId)
+    : undefined;
+  if (identity)
+    return (
+      <AgentPage
+        identity={identity}
+        paused={paused.get(identity.agentId)}
+        tab={agentTab}
+        showTab={(tab) => openAgent(identity.agentId, tab)}
+        directory={directory}
+        actions={actions}
+        confirm={confirm}
+        Dialog={Dialog}
+        changed={changed}
+        back={() => {
+          returnTo.current = identity.agentId;
+          openAgent("");
+        }}
+      />
+    );
+
+  // A link or reload that names an agent waits for it instead of flashing the list.
+  if (agentId && identities === null && !error)
+    return (
+      <>
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1 id="agents-title">Registered agents</h1>
+          </div>
+        </header>
+        <div className="view-body reading">
+          <p className="module-status" role="status">
+            Loading agent…
+          </p>
+        </div>
+      </>
+    );
+
+  function show(next: "register" | Template) {
+    setForm(next);
+    dialog.current?.showModal();
+  }
+  /** Open the new agent at once; the list catches up on the next load. */
+  function created(value: Identity) {
+    dialog.current?.close();
+    // The dialog leaves the page with the list, before its close event arrives.
+    setForm(null);
+    setIdentities((rows) =>
+      rows && !rows.some((row) => row.agentId === value.agentId)
+        ? [...rows, value]
+        : rows,
+    );
+    openAgent(value.agentId);
+    changed();
+  }
   return (
     <>
-      <section className="agents-card" aria-labelledby="registered-title">
-        <h2 id="registered-title">Registered agents</h2>
-        <p>
-          Registered agents can run internally via the built-in workspace
-          runner, externally over signed webhooks and scoped MCP, or locally
-          through CLI adapters — each bound to explicit resource grants,
-          budgets, and risk-tier autonomy policies. A responsible owner or
-          editor answers for every agent; if they leave or become a viewer, the
-          agent stops working until reassigned.
-        </p>
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="agents-title">Registered agents</h1>
+          {identities && identities.length > 0 && (
+            <span className="count">{identities.length}</span>
+          )}
+        </div>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) changed();
+            }}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => show("register")}
+          >
+            <Plus size={14} weight="bold" aria-hidden="true" />
+            Register agent
+          </button>
+        </div>
+      </header>
+      <div className="view-body reading">
         {error && (
-          <p role="alert" className="agents-error">
-            {error} <button className="quiet" onClick={changed}>Refresh</button>
+          <p role="alert" className="notice danger">
+            <span>{error}</span>
           </p>
         )}
-        {identities === null && !error && <p role="status">Loading agents…</p>}
+        {identities === null && !error && (
+          <p className="module-status" role="status">
+            Loading agents…
+          </p>
+        )}
         {identities?.length === 0 && (
-          <div className="agents-empty">
-            <Robot size={20} aria-hidden />
-            <h3>No agents are registered yet.</h3>
+          <div className="empty-state">
+            <Robot size={20} aria-hidden="true" />
+            <h2>No agents registered yet</h2>
             <p>
-              Start from a Role Template below or register a custom agent
-              identity.
+              Register an agent to give it grants, a policy and a credential,
+              or start from a role template.
             </p>
           </div>
         )}
         {identities && identities.length > 0 && (
-          <div className="agents-table-scroll">
-            <table className="agents-table">
-              <thead>
-                <tr>
-                  <th scope="col">Agent</th>
-                  <th scope="col">Responsible</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">
-                    <span className="agents-sr-only">Open</span>
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {identities.map((value) => (
-                  <tr key={value.agentId}>
-                    <td>
-                      <strong>{value.name}</strong>
-                      <div className="agents-identifier">{value.agentId}</div>
-                    </td>
-                    <td>
-                      {nameOf(directory.members, value.responsibleUserId)}
-                    </td>
-                    <td>
-                      <StatusBadge identity={value} />
-                    </td>
-                    <td>
-                      <button
-                        aria-pressed={selected === value.agentId}
-                        onClick={() => setSelected(value.agentId)}
-                      >
-                        Manage {value.name}
-                      </button>
-                    </td>
+          <div className="module-section">
+            <div className="table-scroll">
+              <table className="list-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Agent</th>
+                    <th scope="col" className="col-optional">
+                      ID
+                    </th>
+                    <th scope="col" className="col-secondary">
+                      Responsible
+                    </th>
+                    <th scope="col">Status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {identities.map((value) => (
+                    <tr key={value.agentId}>
+                      <td>
+                        <button
+                          type="button"
+                          className="record-link"
+                          ref={(node) => {
+                            if (node && returnTo.current === value.agentId) {
+                              returnTo.current = "";
+                              node.focus();
+                            }
+                          }}
+                          onClick={() => openAgent(value.agentId)}
+                        >
+                          <span>{value.name}</span>
+                        </button>
+                      </td>
+                      <td className="col-optional">
+                        <span className="agents-id">{value.agentId}</span>
+                      </td>
+                      <td className="col-secondary">
+                        <Responsible
+                          directory={directory}
+                          id={value.responsibleUserId}
+                        />
+                      </td>
+                      <td>
+                        <StatusBadge
+                          identity={value}
+                          paused={paused.has(value.agentId)}
+                        />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
-      </section>
-      {identity ? (
-        <IdentityDetail
-          key={`${identity.agentId}:${identity.version}`}
-          identity={identity}
-          directory={directory}
-          actions={actions}
-          confirm={confirm}
-          changed={changed}
-        />
-      ) : (
-        <>
+        {manageRuns && <RoleTemplatesSection actions={actions} use={show} />}
+      </div>
+      <Dialog
+        ref={dialog}
+        aria-labelledby="agent-form-title"
+        onClose={() => setForm(null)}
+      >
+        {form === "register" ? (
           <RegisterForm
+            titleId="agent-form-title"
             members={directory.members}
             actions={actions}
-            registered={(value) => {
-              setSelected(value.agentId);
-              changed();
-            }}
+            registered={created}
+            cancel={() => dialog.current?.close()}
           />
-          {actions.permissions.includes("agents:manage") && (
-            <RoleTemplatesSection
-              actions={actions}
-              members={directory.members}
-              onInstantiated={(agentId) => {
-                setSelected(agentId);
-                changed();
-              }}
-            />
-          )}
-        </>
-      )}
+        ) : form ? (
+          <TemplateForm
+            key={form.id}
+            titleId="agent-form-title"
+            template={form}
+            members={directory.members}
+            actions={actions}
+            created={created}
+            cancel={() => dialog.current?.close()}
+          />
+        ) : null}
+      </Dialog>
     </>
   );
 }
 
-const nameOf = (options: Option[], id: string) =>
-  options.find((option) => option.id === id)?.name ?? "Unavailable member";
+const memberName = (directory: Directory, id: string) =>
+  directory.members.find((member) => member.id === id)?.name ??
+  (directory.loaded ? "Unavailable member" : "");
 
-function StatusBadge({ identity }: { identity: Identity }) {
-  const [label, tone] = !identity.enabled
-    ? ["Disabled", "revoked"]
-    : identity.active
-      ? ["Active", "validated"]
-      : ["Needs a responsible member", "invalid"];
-  return <span className={`agents-badge agents-badge-${tone}`}>{label}</span>;
+/** The member who answers for an agent, as a table cell shows them. */
+function Responsible({ directory, id }: { directory: Directory; id: string }) {
+  const name = directory.members.find((member) => member.id === id)?.name;
+  if (!name) return memberName(directory, id);
+  return (
+    <span className="agents-member">
+      <Avatar name={name} size={18} />
+      <span>{name}</span>
+    </span>
+  );
+}
+
+function StatusBadge({
+  identity,
+  paused,
+}: {
+  identity: Identity;
+  paused: boolean;
+}) {
+  return !identity.enabled ? (
+    <span className="badge">Disabled</span>
+  ) : !identity.active ? (
+    <span className="badge warn">Needs a responsible member</span>
+  ) : paused ? (
+    <span className="badge warn">Paused</span>
+  ) : (
+    <span className="badge success">Active</span>
+  );
 }
 
 function RegisterForm({
+  titleId,
   members,
   actions,
   registered,
+  cancel,
 }: {
+  titleId: string;
   members: Option[];
   actions: ActionClient;
   registered: (identity: Identity) => void;
+  cancel: () => void;
 }) {
   const mutation = useMutation(actions);
   const [slug, setSlug] = useState(""),
@@ -324,69 +468,63 @@ function RegisterForm({
     [description, setDescription] = useState(""),
     [responsibleUserId, setResponsible] = useState("");
   return (
-    <section className="agents-card" aria-labelledby="register-agent-title">
-      <h2 id="register-agent-title">Register an agent</h2>
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void mutation.execute(
-            "workspace.agent.register",
-            {
-              agentId: `agent:${slug}`,
-              name,
-              description,
-              responsibleUserId,
-            },
-            (output) => {
-              setSlug("");
-              setName("");
-              setDescription("");
-              registered(AgentIdentity.parse(output));
-            },
-          );
-        }}
-      >
-        <fieldset disabled={mutation.busy}>
-          <div className="agents-grid">
-            <label>
-              Name
-              <input
-                required
-                maxLength={100}
-                placeholder="e.g. Sales Assistant"
-                value={name}
-                onChange={(event) => setName(event.target.value)}
-              />
-            </label>
-            <div>
-              <label>
-                Agent ID
-                <input
-                  required
-                  pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?"
-                  aria-describedby="agent-id-help"
-                  placeholder="sales-assistant"
-                  value={slug}
-                  onChange={(event) =>
-                    setSlug(event.target.value.toLowerCase())
-                  }
-                />
-              </label>
-              <p id="agent-id-help" className="agents-muted">
-                Saved as agent:{slug || "<id>"}. Lowercase letters, digits and
-                dashes. It cannot be changed later.
-              </p>
-            </div>
-          </div>
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        void mutation.execute(
+          "workspace.agent.register",
+          {
+            agentId: `agent:${slug}`,
+            name,
+            description,
+            responsibleUserId,
+          },
+          (output) => registered(AgentIdentity.parse(output)),
+        );
+      }}
+    >
+      <h2 id={titleId}>Register an agent</h2>
+      <fieldset className="record-fields" disabled={mutation.busy}>
+        <div className="record-field-pair">
           <label>
-            Description
-            <textarea
-              rows={2}
-              maxLength={1000}
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
+            Name
+            <input
+              required
+              autoFocus
+              maxLength={100}
+              placeholder="e.g. Sales assistant"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
             />
           </label>
+          <div>
+            <label>
+              Agent ID
+              <input
+                required
+                pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?"
+                aria-describedby="agent-id-help"
+                placeholder="sales-assistant"
+                value={slug}
+                onChange={(event) => setSlug(event.target.value.toLowerCase())}
+              />
+            </label>
+            <p id="agent-id-help" className="record-caption">
+              Saved as agent:{slug || "<id>"}. Lowercase letters, digits and
+              dashes. It cannot be changed later.
+            </p>
+          </div>
+        </div>
+        <label>
+          Description
+          <textarea
+            rows={2}
+            maxLength={1000}
+            value={description}
+            onChange={(event) => setDescription(event.target.value)}
+          />
+        </label>
+        <div>
           <label>
             Responsible member
             <select
@@ -402,221 +540,506 @@ function RegisterForm({
               ))}
             </select>
           </label>
-          <p className="agents-muted">
-            The agent starts enabled with no grants and no credential.
+          <p className="record-caption">
+            They answer for the agent. If they leave or become a viewer, the
+            agent stops working until you choose someone else.
           </p>
-          {mutation.error && (
-            <p role="alert" className="agents-error">
-              {mutation.error}
-            </p>
-          )}
-          <div className="agents-actions">
-            <button className="primary" type="submit">
-              Register agent
-            </button>
-          </div>
-        </fieldset>
-      </form>
-    </section>
+        </div>
+        <p className="record-caption">
+          The agent starts enabled with no grants and no credential.
+        </p>
+      </fieldset>
+      {mutation.error && (
+        <p role="alert" className="notice danger">
+          <span>{mutation.error}</span>
+        </p>
+      )}
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={mutation.busy}
+          onClick={cancel}
+        >
+          Cancel
+        </button>
+        <button className="primary" type="submit" disabled={mutation.busy}>
+          Register agent
+        </button>
+      </div>
+    </form>
   );
 }
 
-function IdentityDetail({
+const AGENT_TABS = [
+  ["settings", "Settings"],
+  ["access", "Access"],
+  ["runs", "Runs"],
+] as const;
+type AgentTab = (typeof AGENT_TABS)[number][0];
+
+/** One agent's page: its identity in the header, its settings under three tabs. */
+function AgentPage({
   identity,
+  paused,
+  tab: named,
+  showTab,
   directory,
   actions,
   confirm,
+  Dialog,
   changed,
+  back,
 }: {
   identity: Identity;
+  /** Why the agent is paused; undefined while it is not. */
+  paused: string | undefined;
+  /** The tab named in the link. It lives in the view state, so a reload or a shared link returns to it. */
+  tab: unknown;
+  showTab: (tab: AgentTab) => void;
   directory: Directory;
   actions: ActionClient;
   confirm: ConfirmAction;
+  Dialog: Dialog;
+  changed: () => void;
+  back: () => void;
+}) {
+  const status = useMutation(actions);
+  const [resumed, setResumed] = useState(0);
+  const title = useRef<HTMLHeadingElement>(null);
+  // The row or form that opened this page is gone; start reading at its title.
+  useEffect(() => title.current?.focus(), []);
+  // Runs and the runtime profile belong to members who manage operations.
+  const tabs = AGENT_TABS.filter(
+    ([key]) => key !== "runs" || actions.permissions.includes("agents:manage"),
+  );
+  const tab = tabs.find(([key]) => key === named)?.[0] ?? "settings";
+  return (
+    <>
+      <header className="view-header">
+        <div className="view-header-title">
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Back to registered agents"
+            title="Back to registered agents"
+            onClick={back}
+          >
+            <ArrowLeft size={16} aria-hidden="true" />
+          </button>
+          <h1 id="agents-title" ref={title} tabIndex={-1}>
+            {identity.name}
+          </h1>
+        </div>
+        <div className="toolbar-actions">
+          <button
+            type="button"
+            className={identity.enabled ? "danger" : undefined}
+            disabled={status.busy}
+            onClick={async () => {
+              if (
+                identity.enabled &&
+                !(await confirm({
+                  title: "Disable agent",
+                  message:
+                    "Its credential and grants stop working until you enable it again. Calls already in progress may finish.",
+                  confirmLabel: "Disable agent",
+                  tone: "danger",
+                  cancelLabel: "Keep enabled",
+                }))
+              )
+                return;
+              void status.execute(
+                identity.enabled
+                  ? "workspace.agent.disable"
+                  : "workspace.agent.enable",
+                { agentId: identity.agentId, expectedVersion: identity.version },
+                changed,
+              );
+            }}
+          >
+            {identity.enabled ? "Disable agent" : "Enable agent"}
+          </button>
+        </div>
+      </header>
+      {/* The state sits here, not beside the title, so the name keeps the header's width on a phone. */}
+      <p className="view-description">
+        <StatusBadge identity={identity} paused={paused !== undefined} />{" "}
+        <span className="agents-id">{identity.agentId}</span> · Version{" "}
+        {identity.version}
+      </p>
+      <div
+        className="view-tabs"
+        role="tablist"
+        aria-label="Agent sections"
+        onKeyDown={(event) => {
+          if (event.altKey || event.ctrlKey || event.metaKey) return;
+          const at = tabs.findIndex(([key]) => key === tab);
+          const last = tabs.length - 1;
+          const to = {
+            ArrowRight: at === last ? 0 : at + 1,
+            ArrowLeft: at === 0 ? last : at - 1,
+            Home: 0,
+            End: last,
+          }[event.key];
+          if (to === undefined) return;
+          event.preventDefault();
+          // The tab under the focus is the one on show, so the choice follows the arrow.
+          const next = tabs[to]![0];
+          showTab(next);
+          document.getElementById(`agent-tab-${next}`)?.focus();
+        }}
+      >
+        {tabs.map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            role="tab"
+            id={`agent-tab-${key}`}
+            aria-selected={tab === key}
+            aria-controls={`agent-tabpanel-${key}`}
+            tabIndex={tab === key ? 0 : -1}
+            className="view-tab"
+            onClick={() => showTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      <div className="view-body reading">
+        {status.error ? (
+          <p role="alert" className="notice danger">
+            <span>{status.error}</span>
+          </p>
+        ) : !identity.enabled ? null : !identity.active ? (
+          <p className="notice warn" role="status">
+            <span>
+              The responsible member is no longer an owner or editor, so this
+              agent cannot act. Choose a new responsible member in Settings.
+            </span>
+          </p>
+        ) : (
+          paused !== undefined && (
+            <p className="notice warn" role="status">
+              <span>
+                {paused === "monthly_budget_exceeded"
+                  ? "This agent reached its monthly cap and paused itself."
+                  : paused && paused !== "Paused by owner"
+                    ? `This agent is paused (${paused}).`
+                    : "This agent is paused."}{" "}
+                No runs start until you resume it.
+              </span>
+              <button
+                type="button"
+                className="quiet"
+                disabled={status.busy}
+                onClick={() =>
+                  void status.execute(
+                    "agents.agent.resume",
+                    { agentId: identity.agentId },
+                    () => {
+                      setResumed((value) => value + 1);
+                      changed();
+                    },
+                  )
+                }
+              >
+                Resume agent
+              </button>
+            </p>
+          )
+        )}
+        {/* A saved change bumps the version; every form then starts from the saved state. */}
+        <AgentSections
+          key={`${identity.agentId}:${identity.version}`}
+          identity={identity}
+          tab={tab}
+          resumed={resumed}
+          directory={directory}
+          actions={actions}
+          confirm={confirm}
+          Dialog={Dialog}
+          changed={changed}
+        />
+      </div>
+    </>
+  );
+}
+
+function AgentSections({
+  identity,
+  tab,
+  resumed,
+  directory,
+  actions,
+  confirm,
+  Dialog,
+  changed,
+}: {
+  identity: Identity;
+  /** The tab on show. The others stay mounted so an unsaved entry survives a look elsewhere. */
+  tab: AgentTab;
+  /** Changes when the agent is resumed from the page's notice. */
+  resumed: number;
+  directory: Directory;
+  actions: ActionClient;
+  confirm: ConfirmAction;
+  Dialog: Dialog;
   changed: () => void;
 }) {
   const details = useMutation(actions);
-  const status = useMutation(actions);
   const owner = useMutation(actions);
   const [runRefresh, setRunRefresh] = useState(0);
   const [name, setName] = useState(identity.name),
     [description, setDescription] = useState(identity.description),
     [responsibleUserId, setResponsible] = useState(identity.responsibleUserId);
   const base = { agentId: identity.agentId, expectedVersion: identity.version };
+  const panel = (key: AgentTab) => ({
+    role: "tabpanel",
+    id: `agent-tabpanel-${key}`,
+    "aria-labelledby": `agent-tab-${key}`,
+    hidden: tab !== key,
+  });
   return (
-    <section className="agents-card" aria-labelledby="agent-detail-title">
-      <div className="agents-section-heading">
-        <div>
-          <h2 id="agent-detail-title">{identity.name}</h2>
-          <p className="agents-muted">
-            {identity.agentId} · Version {identity.version}
-          </p>
-        </div>
-        <StatusBadge identity={identity} />
-      </div>
-      {!identity.active && identity.enabled && (
-        <p className="agents-notice">
-          The responsible member is no longer an owner or editor, so this
-          agent cannot act. Choose a new responsible member below.
-        </p>
-      )}
-      <form
-        aria-label="Agent details"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void details.execute(
-            "workspace.agent.update",
-            { ...base, name, description },
-            changed,
-          );
-        }}
-      >
-        <fieldset disabled={details.busy}>
-          <label>
-            Name
-            <input
-              required
-              maxLength={100}
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </label>
-          <label>
-            Description
-            <textarea
-              rows={2}
-              maxLength={1000}
-              value={description}
-              onChange={(event) => setDescription(event.target.value)}
-            />
-          </label>
-          {details.error && (
-            <p role="alert" className="agents-error">
-              {details.error}
-            </p>
-          )}
-          <div className="agents-actions">
-            <button type="submit">Save details</button>
-            <button
-              type="button"
-              className={identity.enabled ? "agents-danger" : undefined}
-              disabled={status.busy}
-              onClick={async () => {
-                if (
-                  identity.enabled &&
-                  !(await confirm({
-                    title: "Disable agent",
-                    message:
-                      "Its credential and grants stop working until you enable it again. Calls already in progress may finish.",
-                    confirmLabel: "Disable agent",
-                    tone: "danger",
-                    cancelLabel: "Keep enabled",
-                  }))
-                )
-                  return;
-                void status.execute(
-                  identity.enabled
-                    ? "workspace.agent.disable"
-                    : "workspace.agent.enable",
-                  base,
+    <>
+      <div {...panel("settings")}>
+        <section className="module-section" aria-labelledby="agent-details-title">
+          <div className="module-section-heading">
+            <div>
+              <h2 id="agent-details-title">Details</h2>
+            </div>
+          </div>
+          <form
+            className="agents-form"
+            aria-label="Agent details"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void details.execute(
+                "workspace.agent.update",
+                { ...base, name, description },
+                changed,
+              );
+            }}
+          >
+            <fieldset className="record-fields" disabled={details.busy}>
+              <label>
+                Name
+                <input
+                  required
+                  maxLength={100}
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </label>
+              <label>
+                Description
+                <textarea
+                  rows={2}
+                  maxLength={1000}
+                  value={description}
+                  onChange={(event) => setDescription(event.target.value)}
+                />
+              </label>
+              {details.error && (
+                <p role="alert" className="notice danger">
+                  <span>{details.error}</span>
+                </p>
+              )}
+              <div className="agents-actions">
+                <button type="submit">Save details</button>
+              </div>
+            </fieldset>
+          </form>
+          <form
+            className="agents-form"
+            aria-label="Responsible member"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (
+                await confirm({
+                  title: "Change responsible member",
+                  message: `${memberName(directory, responsibleUserId)} becomes responsible for this agent. The change is recorded with your name. Consider rotating its credential.`,
+                  confirmLabel: "Change responsible member",
+                  cancelLabel: "Cancel",
+                })
+              )
+                void owner.execute(
+                  "workspace.agent.reassign",
+                  { ...base, responsibleUserId },
                   changed,
                 );
-              }}
-            >
-              {identity.enabled ? "Disable agent" : "Enable agent"}
-            </button>
-          </div>
-          {status.error && (
-            <p role="alert" className="agents-error">
-              {status.error}
-            </p>
-          )}
-        </fieldset>
-      </form>
-      <form
-        aria-label="Responsible member"
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (
-            await confirm({
-              title: "Change responsible member",
-              message: `${nameOf(directory.members, responsibleUserId)} becomes responsible for this agent. The change is recorded with your name. Consider rotating its credential.`,
-              confirmLabel: "Change responsible member",
-              cancelLabel: "Cancel",
-            })
-          )
-            void owner.execute(
-              "workspace.agent.reassign",
-              { ...base, responsibleUserId },
-              changed,
-            );
-        }}
-      >
-        <fieldset disabled={owner.busy}>
-          <label>
-            Responsible member
-            <select
-              value={responsibleUserId}
-              onChange={(event) => setResponsible(event.target.value)}
-            >
-              {!directory.members.some(
-                (m) => m.id === identity.responsibleUserId,
-              ) && (
-                <option value={identity.responsibleUserId}>
-                  Former member
-                </option>
+            }}
+          >
+            <fieldset className="record-fields" disabled={owner.busy}>
+              <div>
+                <label>
+                  Responsible member
+                  <select
+                    value={responsibleUserId}
+                    onChange={(event) => setResponsible(event.target.value)}
+                  >
+                    {!directory.members.some(
+                      (m) => m.id === identity.responsibleUserId,
+                    ) && (
+                      <option value={identity.responsibleUserId}>
+                        {directory.loaded ? "Former member" : "Loading members…"}
+                      </option>
+                    )}
+                    {directory.members.map((member) => (
+                      <option key={member.id} value={member.id}>
+                        {member.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="record-caption">
+                  An owner or editor who answers for this agent. If they leave or
+                  become a viewer, the agent stops working until you choose
+                  someone else.
+                </p>
+              </div>
+              {owner.error && (
+                <p role="alert" className="notice danger">
+                  <span>{owner.error}</span>
+                </p>
               )}
-              {directory.members.map((member) => (
-                <option key={member.id} value={member.id}>
-                  {member.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {owner.error && (
-            <p role="alert" className="agents-error">
-              {owner.error}
-            </p>
-          )}
-          <div className="agents-actions">
-            <button
-              type="submit"
-              disabled={responsibleUserId === identity.responsibleUserId}
-            >
-              Change responsible member
-            </button>
-          </div>
-        </fieldset>
-      </form>
-      <GrantsEditor
-        identity={identity}
-        directory={directory}
-        actions={actions}
-        changed={changed}
-      />
-      <AutonomyPolicyEditor
-        agentId={identity.agentId}
-        expectedVersion={identity.version}
-        initialPolicy={identity.autonomyPolicy}
-        actions={actions}
-        changed={changed}
-      />
-      <AgentProfileEditor
-        agentId={identity.agentId}
-        actions={actions}
-        changed={changed}
-      />
-      <ManualRunComposer
-        agentId={identity.agentId}
-        actions={actions}
-        triggered={() => setRunRefresh((v) => v + 1)}
-      />
-      <AgentRunsPanel
-        actions={actions}
-        agentId={identity.agentId}
-        refreshToken={runRefresh}
-      />
-      <Credentials identity={identity} actions={actions} confirm={confirm} />
-    </section>
+              <div className="agents-actions">
+                <button
+                  type="submit"
+                  disabled={responsibleUserId === identity.responsibleUserId}
+                >
+                  Change responsible member
+                </button>
+              </div>
+            </fieldset>
+          </form>
+        </section>
+        <AutonomyPolicyEditor
+          agentId={identity.agentId}
+          expectedVersion={identity.version}
+          initialPolicy={identity.autonomyPolicy}
+          actions={actions}
+          changed={changed}
+        />
+        <AgentProfileEditor
+          agentId={identity.agentId}
+          resumed={resumed}
+          actions={actions}
+          changed={changed}
+        />
+      </div>
+      <div {...panel("access")}>
+        <GrantsEditor
+          identity={identity}
+          directory={directory}
+          actions={actions}
+          changed={changed}
+        />
+        <Credentials identity={identity} actions={actions} confirm={confirm} />
+      </div>
+      <div {...panel("runs")}>
+        <ManualRunComposer
+          agentId={identity.agentId}
+          actions={actions}
+          triggered={() => setRunRefresh((v) => v + 1)}
+        />
+        <AgentRunHistory
+          actions={actions}
+          Dialog={Dialog}
+          agentId={identity.agentId}
+          refreshToken={runRefresh}
+        />
+      </div>
+    </>
+  );
+}
+
+/** Each granted ID with its level: `write` when it is also in the writable list. */
+const readOrWrite = (ids: string[], writable: string[] = []) =>
+  Object.fromEntries(
+    ids.map((id) => [id, writable.includes(id) ? "write" : "read"]),
+  );
+
+/**
+ * One kind of resource the agent may reach. Only granted resources get a row,
+ * so a workspace with many projects stays short; the select under the rows
+ * adds another, and "No access" on a row takes its grant away when saved.
+ */
+function GrantRows({
+  title,
+  noun,
+  options,
+  loaded,
+  levels,
+  access,
+  change,
+}: {
+  title: string;
+  noun: string;
+  /** Every resource of this kind the owner can list. */
+  options: Option[];
+  /** Whether that list has arrived. */
+  loaded: boolean;
+  levels: readonly (readonly [value: string, label: string])[];
+  /** The level of each resource that has a row, by ID. */
+  access: Record<string, string>;
+  change: (next: Record<string, string>) => void;
+}) {
+  const rows = Object.keys(access);
+  const rest = options.filter((option) => !(option.id in access));
+  return (
+    <div className="agents-group">
+      <h3>{title}</h3>
+      {rows.length > 0 && (
+        <div className="agents-grants">
+          {rows.map((id) => {
+            // A granted resource the owner can no longer list stays visible by ID.
+            const name =
+              options.find((option) => option.id === id)?.name ??
+              (loaded ? `Unavailable (${id.slice(0, 8)})` : "Loading…");
+            return (
+              <label key={id}>
+                <span title={name}>{name}</span>
+                <select
+                  value={access[id]}
+                  onChange={(event) =>
+                    change({ ...access, [id]: event.target.value })
+                  }
+                >
+                  <option value="none">No access</option>
+                  {levels.map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            );
+          })}
+        </div>
+      )}
+      {rest.length > 0 ? (
+        <select
+          className="agents-add"
+          aria-label={`Add a ${noun}`}
+          value=""
+          onChange={(event) =>
+            change({ ...access, [event.target.value]: levels[0]![0] })
+          }
+        >
+          <option value="">Add a {noun}…</option>
+          {rest.map((option) => (
+            <option key={option.id} value={option.id}>
+              {option.name}
+            </option>
+          ))}
+        </select>
+      ) : (
+        rows.length === 0 && (
+          <p className="record-caption">No {noun}s are available.</p>
+        )
+      )}
+    </div>
   );
 }
 
@@ -635,34 +1058,24 @@ function GrantsEditor({
   const [projects, setProjects] = useState<Record<string, string>>(() =>
     Object.fromEntries(identity.grants.projects.map((g) => [g.id, g.access])),
   );
-  const [channels, setChannels] = useState(
-    () => new Set(identity.grants.channels),
+  const [channels, setChannels] = useState(() =>
+    readOrWrite(identity.grants.channels, identity.grants.writableChannels),
   );
-  const [writableChannels, setWritableChannels] = useState(
-    () => new Set(identity.grants.writableChannels ?? []),
-  );
-  const [spaces, setSpaces] = useState(
-    () => new Set(identity.grants.documentSpaces),
-  );
-  const [writableSpaces, setWritableSpaces] = useState(
-    () => new Set(identity.grants.writableDocumentSpaces ?? []),
+  const [spaces, setSpaces] = useState(() =>
+    readOrWrite(
+      identity.grants.documentSpaces,
+      identity.grants.writableDocumentSpaces,
+    ),
   );
   const [briefs, setBriefs] = useState(identity.grants.briefs);
-  const toggle = (set: Set<string>, id: string) => {
-    const next = new Set(set);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    return next;
-  };
-  // Granted resources the owner can no longer list stay visible by ID.
-  const withUnlisted = (options: Option[], ids: Iterable<string>) => [
-    ...options,
-    ...[...ids]
-      .filter((id) => !options.some((o) => o.id === id))
-      .map((id) => ({ id, name: `Unavailable (${id.slice(0, 8)})` })),
-  ];
+  /** Read-only grants travel as a bare ID. */
+  const granted = (access: Record<string, string>) =>
+    Object.entries(access)
+      .filter(([, level]) => level !== "none")
+      .map(([id, level]) => (level === "write" ? { id, access: "write" } : id));
   return (
     <form
+      className="module-section"
       aria-labelledby="agent-grants-title"
       onSubmit={(event) => {
         event.preventDefault();
@@ -675,12 +1088,8 @@ function GrantsEditor({
               projects: Object.entries(projects)
                 .filter(([, access]) => access !== "none")
                 .map(([id, access]) => ({ id, access })),
-              channels: [...channels].map((id) =>
-                writableChannels.has(id) ? { id, access: "write" } : id,
-              ),
-              documentSpaces: [...spaces].map((id) =>
-                writableSpaces.has(id) ? { id, access: "write" } : id,
-              ),
+              channels: granted(channels),
+              documentSpaces: granted(spaces),
               briefs,
             },
           },
@@ -688,117 +1097,68 @@ function GrantsEditor({
         );
       }}
     >
-      <h3 id="agent-grants-title">Grants</h3>
-      <p className="agents-muted">
-        Each call is checked again against these grants and the responsible
-        member’s current access. Agents never get administration permissions.
-      </p>
-      <fieldset disabled={mutation.busy}>
-        <legend className="agents-sr-only">Projects</legend>
-        <h4>Projects</h4>
-        {directory.projects.length === 0 &&
-          Object.keys(projects).length === 0 && (
-            <p className="agents-muted">No projects are available.</p>
-          )}
-        {withUnlisted(directory.projects, Object.keys(projects)).map(
-          (project) => (
-            <label key={project.id}>
-              {project.name}
-              <select
-                value={projects[project.id] ?? "none"}
-                onChange={(event) =>
-                  setProjects({
-                    ...projects,
-                    [project.id]: event.target.value,
-                  })
-                }
-              >
-                <option value="none">No access</option>
-                <option value="read">Read</option>
-                <option value="propose">Read and propose tasks for review</option>
-                <option value="write">Read, create, and update tasks</option>
-              </select>
-            </label>
-          ),
-        )}
-        <h4>Channels</h4>
-        {withUnlisted(directory.channels, channels).map((channel) => (
-          <div className="agents-grant-row" key={channel.id}>
-            <label className="agents-checkbox">
-              <input
-                type="checkbox"
-                checked={channels.has(channel.id)}
-                onChange={() => {
-                  const next = toggle(channels, channel.id);
-                  setChannels(next);
-                  if (!next.has(channel.id)) {
-                    const nextW = new Set(writableChannels);
-                    nextW.delete(channel.id);
-                    setWritableChannels(nextW);
-                  }
-                }}
-              />
-              Read {channel.name}
-            </label>
-            {channels.has(channel.id) && (
-              <label className="agents-checkbox">
-                <input
-                  type="checkbox"
-                  checked={writableChannels.has(channel.id)}
-                  onChange={() =>
-                    setWritableChannels(toggle(writableChannels, channel.id))
-                  }
-                />
-                Allow posting in {channel.name}
-              </label>
-            )}
-          </div>
-        ))}
-        <h4>Document spaces</h4>
-        {withUnlisted(directory.spaces, spaces).map((space) => (
-          <div className="agents-grant-row" key={space.id}>
-            <label className="agents-checkbox">
-              <input
-                type="checkbox"
-                checked={spaces.has(space.id)}
-                onChange={() => {
-                  const next = toggle(spaces, space.id);
-                  setSpaces(next);
-                  if (!next.has(space.id)) {
-                    const nextW = new Set(writableSpaces);
-                    nextW.delete(space.id);
-                    setWritableSpaces(nextW);
-                  }
-                }}
-              />
-              Read {space.name}
-            </label>
-            {spaces.has(space.id) && (
-              <label className="agents-checkbox">
-                <input
-                  type="checkbox"
-                  checked={writableSpaces.has(space.id)}
-                  onChange={() =>
-                    setWritableSpaces(toggle(writableSpaces, space.id))
-                  }
-                />
-                Allow writing docs in {space.name}
-              </label>
-            )}
-          </div>
-        ))}
-        <h4>Briefs</h4>
-        <label className="agents-checkbox">
-          <input
-            type="checkbox"
-            checked={briefs}
-            onChange={(event) => setBriefs(event.target.checked)}
-          />
-          May be named on published briefs and read them
-        </label>
+      <div className="module-section-heading">
+        <div>
+          <h2 id="agent-grants-title">Grants</h2>
+          <p>
+            Each call is checked again against these grants and the responsible
+            member’s current access. Agents never get administration
+            permissions.
+          </p>
+        </div>
+      </div>
+      <fieldset className="record-fields agents-form" disabled={mutation.busy}>
+        <GrantRows
+          title="Projects"
+          noun="project"
+          options={directory.projects}
+          loaded={directory.loaded}
+          levels={[
+            ["read", "Read"],
+            ["propose", "Read and propose tasks for review"],
+            ["write", "Read, create, and update tasks"],
+          ]}
+          access={projects}
+          change={setProjects}
+        />
+        <GrantRows
+          title="Channels"
+          noun="channel"
+          options={directory.channels}
+          loaded={directory.loaded}
+          levels={[
+            ["read", "Read"],
+            ["write", "Read and post replies"],
+          ]}
+          access={channels}
+          change={setChannels}
+        />
+        <GrantRows
+          title="Document spaces"
+          noun="document space"
+          options={directory.spaces}
+          loaded={directory.loaded}
+          levels={[
+            ["read", "Read"],
+            ["write", "Read and write pages"],
+          ]}
+          access={spaces}
+          change={setSpaces}
+        />
+        <div className="agents-group">
+          <h3>Briefs</h3>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={briefs}
+              onChange={(event) => setBriefs(event.target.checked)}
+            />
+            May be named on published briefs and read them
+          </label>
+        </div>
         {mutation.error && (
-          <p role="alert" className="agents-error">
-            {mutation.error}
+          <p role="alert" className="notice danger">
+            <span>{mutation.error}</span>
           </p>
         )}
         <div className="agents-actions">
@@ -825,19 +1185,11 @@ function Credentials({
   const [secret, setSecret] = useState("");
   const [lost, setLost] = useState(false);
   const [permissions, setPermissions] = useState<string[]>([]);
-  const [copiedNotice, setCopiedNotice] = useState("");
   const held = CREDENTIAL_PERMISSIONS.filter(([p]) =>
     actions.permissions.includes(p),
   );
-  const mcpUrl =
-    typeof window !== "undefined"
-      ? `${window.location.origin}/api/mcp`
-      : "/api/mcp";
-  const displaySnippet = mcpConfigSnippet(mcpUrl, "<YOUR_AGENT_CREDENTIAL>");
-  const copyText = (text: string, label: string) => {
-    void navigator.clipboard?.writeText(text);
-    setCopiedNotice(label);
-  };
+  const mcpUrl = useMcpUrl();
+  const template = buildMcpClientConfig(mcpUrl, "<YOUR_AGENT_CREDENTIAL>");
   useEffect(() => {
     let active = true;
     void actions
@@ -846,10 +1198,14 @@ function Credentials({
         limit: 20,
       })
       .then((rows) => {
-        if (active) {
-          setCredentials(z.array(AgentCredential).parse(rows));
-          setError("");
-        }
+        if (!active) return;
+        const loaded = z.array(AgentCredential).parse(rows);
+        setCredentials(loaded);
+        // The ticks start as what the credential holds, so rotating sends what is on screen.
+        setPermissions(
+          loaded.find((c) => c.status !== "revoked")?.permissions ?? [],
+        );
+        setError("");
       })
       .catch((e) => {
         if (active) setError(errorText(e));
@@ -859,6 +1215,15 @@ function Credentials({
     };
   }, [actions, identity.agentId, refresh]);
   const current = credentials?.find((c) => c.status !== "revoked");
+  // A permission the credential holds stays on the list even if the owner no longer holds it.
+  const choices: (readonly [permission: string, label: string])[] = [
+    ...held,
+    ...(current?.permissions ?? [])
+      .filter((p) => !held.some(([h]) => h === p))
+      .map((p) => [p, ""] as const),
+  ];
+  // Issuing and rotating wait for the saved credential and need a usable agent.
+  const locked = mutation.busy || !identity.active || !credentials;
   const lastUsed = credentials
     ?.map((c) => c.lastUsedAt)
     .filter((v): v is string => !!v)
@@ -872,145 +1237,164 @@ function Credentials({
     setRefresh((value) => value + 1);
   };
   return (
-    <section aria-labelledby="agent-credential-title">
-      <h3 id="agent-credential-title">Credential</h3>
-      {secret && (
-        <section
-          className="agents-status"
-          aria-labelledby="agent-secret-title"
-        >
-          <h4 id="agent-secret-title">Copy this credential now</h4>
+    <section className="module-section" aria-labelledby="agent-credential-title">
+      <div className="module-section-heading">
+        <div>
+          <h2 id="agent-credential-title">Credential</h2>
           <p>
-            It is shown once and never again. Store it in the agent’s secret
-            settings. If it is lost, rotate the credential.
+            One credential lets the agent connect over MCP with the permissions
+            you choose. Its grants still decide which records it reaches.
           </p>
-          <code className="agents-identifier" data-testid="agent-secret">
-            {secret}
-          </code>
+        </div>
+      </div>
+      <div className="agents-stack">
+        {secret && (
+          <IssuedSecret
+            key={secret}
+            labelledBy="agent-secret-title"
+            heading={<h3 id="agent-secret-title">Copy this credential now</h3>}
+            secret={secret}
+            secretLabel="Copy credential"
+            config={buildMcpClientConfig(mcpUrl, secret)}
+            configLabel="Copy MCP config with credential"
+            done={() => setSecret("")}
+          >
+            <p>
+              It is shown once and never again. Store it in the agent’s secret
+              settings. If it is lost, rotate the credential.
+            </p>
+          </IssuedSecret>
+        )}
+        {lost && (
+          <p className="notice warn" role="status">
+            <span>
+              The credential was issued, but its secret is no longer available.
+              Rotate it to get a new one.
+            </span>
+          </p>
+        )}
+        {error && (
+          <p role="alert" className="notice danger">
+            <span>{error}</span>
+          </p>
+        )}
+        {current ? (
+          <dl className="record-properties">
+            <dt>Status</dt>
+            <dd>
+              {current.status === "active" ? (
+                <span className="badge success">Active</span>
+              ) : (
+                <span className="badge warn">Expired</span>
+              )}
+            </dd>
+            <dt>Version</dt>
+            <dd>{current.version}</dd>
+            <dt>Issued</dt>
+            <dd>
+              <Moment value={current.createdAt} />
+            </dd>
+          </dl>
+        ) : (
+          credentials && (
+            <p className="record-caption">
+              {credentials.length > 0
+                ? "No active credential: the last one was revoked."
+                : "No active credential."}
+            </p>
+          )
+        )}
+        {credentials && credentials.length > 0 && (
+          <p className="record-caption">
+            {lastUsed ? (
+              <>
+                Credential last used <Moment value={lastUsed} />; use is recorded
+                at most once a minute.{" "}
+              </>
+            ) : (
+              current && "The credential has not been used yet. "
+            )}
+            Individual calls are recorded in the server’s audit log; there is no
+            per-call activity list in the browser yet.
+          </p>
+        )}
+        <fieldset
+          className="agents-fieldset"
+          disabled={locked}
+        >
+          <legend>Credential permissions</legend>
+          {current && (
+            <p className="record-caption">
+              The ticks show what the credential holds. To change them, rotate
+              it and give the agent the new secret.
+            </p>
+          )}
           <div className="agents-actions">
             <button
               type="button"
-              onClick={() => copyText(secret, "Credential copied.")}
-            >
-              Copy credential
-            </button>
-            <button
-              type="button"
+              className="quiet"
               onClick={() =>
-                copyText(
-                  mcpConfigSnippet(mcpUrl, secret),
-                  "MCP config with credential copied.",
+                setPermissions(
+                  held
+                    .map(([p]) => p)
+                    .filter((p) => CRM_MEMORY_PRESET.has(p)),
                 )
               }
             >
-              Copy MCP config with credential
+              Select CRM + Memory
             </button>
-            <button type="button" onClick={() => setSecret("")}>
-              I have stored it
+            <button
+              type="button"
+              className="quiet"
+              onClick={() =>
+                setPermissions(
+                  held
+                    .map(([p]) => p)
+                    .filter((p) => p.endsWith(":read")),
+                )
+              }
+            >
+              Select read-only
+            </button>
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => setPermissions([])}
+            >
+              Clear
             </button>
           </div>
-        </section>
-      )}
-      {lost && (
-        <p className="agents-notice" role="status">
-          The credential was issued, but its secret is no longer available.
-          Rotate it to get a new one.
-        </p>
-      )}
-      {error && (
-        <p role="alert" className="agents-error">
-          {error}
-        </p>
-      )}
-      {current ? (
-        <dl className="agents-facts">
-          <dt>Version</dt>
-          <dd>{current.version}</dd>
-          <dt>Status</dt>
-          <dd>{current.status === "active" ? "Active" : "Expired"}</dd>
-          <dt>Permissions</dt>
-          <dd>{current.permissions.join(", ")}</dd>
-          <dt>Issued</dt>
-          <dd>{dateText(current.createdAt)}</dd>
-        </dl>
-      ) : (
-        credentials && <p className="agents-muted">No active credential.</p>
-      )}
-      <h4>Activity</h4>
-      <p className="agents-muted">
-        {lastUsed
-          ? `Credential last used ${dateText(lastUsed)} (recorded at most once a minute).`
-          : "The credential has not been used yet."}{" "}
-        Individual calls are recorded in the server’s audit log; there is no
-        per-call activity list in the browser yet.
-      </p>
-      <fieldset disabled={mutation.busy || !identity.active}>
-        <legend>Credential permissions</legend>
-        <div className="agents-actions agents-preset-actions">
-          <button
-            type="button"
-            className="quiet"
-            onClick={() =>
-              setPermissions(
-                held
-                  .map(([p]) => p)
-                  .filter((p) => CRM_MEMORY_PRESET.has(p)),
-              )
-            }
-          >
-            Select CRM + Memory
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() =>
-              setPermissions(
-                held
-                  .map(([p]) => p)
-                  .filter((p) => p.endsWith(":read")),
-              )
-            }
-          >
-            Select read-only
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => setPermissions([])}
-          >
-            Clear
-          </button>
-        </div>
-        <div className="agents-permission-grid">
-          {held.map(([permission, label]) => (
-            <label className="agents-checkbox" key={permission}>
-              <input
-                type="checkbox"
-                checked={permissions.includes(permission)}
-                onChange={(event) =>
-                  setPermissions(
-                    event.target.checked
-                      ? [...permissions, permission]
-                      : permissions.filter((p) => p !== permission),
-                  )
-                }
-              />
-              <span>
-                {label}{" "}
-                <span className="agents-muted">({permission})</span>
-              </span>
-            </label>
-          ))}
-        </div>
-        {!identity.active && (
-          <p className="agents-muted">
-            Enable the agent with a current responsible member to issue or
-            rotate a credential.
-          </p>
-        )}
+          <div className="agents-permissions">
+            {choices.map(([permission, label]) => (
+              <label className="checkbox-label" key={permission}>
+                <input
+                  type="checkbox"
+                  checked={permissions.includes(permission)}
+                  onChange={(event) =>
+                    setPermissions(
+                      event.target.checked
+                        ? [...permissions, permission]
+                        : permissions.filter((p) => p !== permission),
+                    )
+                  }
+                />
+                <span>
+                  {label} <span className="agents-id">{permission}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          {!identity.active && (
+            <p className="record-caption">
+              Issuing and rotating need an enabled agent with a current
+              responsible member.
+              {current && " You can still revoke this credential."}
+            </p>
+          )}
+        </fieldset>
         {mutation.error && (
-          <p role="alert" className="agents-error">
-            {mutation.error}
+          <p role="alert" className="notice danger">
+            <span>{mutation.error}</span>
           </p>
         )}
         <div className="agents-actions">
@@ -1018,13 +1402,14 @@ function Credentials({
             <>
               <button
                 type="button"
+                disabled={locked || !permissions.length}
                 onClick={() =>
                   void mutation.execute(
                     "workspace.agentCredential.rotate",
                     {
                       agentId: identity.agentId,
                       expectedVersion: current.version,
-                      ...(permissions.length ? { permissions } : {}),
+                      permissions,
                       expiresAt: null,
                     },
                     shown,
@@ -1033,9 +1418,11 @@ function Credentials({
               >
                 Rotate credential
               </button>
+              {/* Revoking works for a disabled agent too: the server never asks for a usable identity. */}
               <button
                 type="button"
-                className="agents-danger danger"
+                className="danger"
+                disabled={mutation.busy}
                 onClick={async () => {
                   if (
                     await confirm({
@@ -1063,7 +1450,7 @@ function Credentials({
           ) : (
             <button
               type="button"
-              disabled={!permissions.length}
+              disabled={locked || !permissions.length}
               onClick={() =>
                 void mutation.execute(
                   "workspace.agentCredential.issue",
@@ -1080,43 +1467,22 @@ function Credentials({
             </button>
           )}
         </div>
-      </fieldset>
-      <div className="agents-mcp-connect">
-        <h4>Connect an external assistant via MCP</h4>
-        <p className="agents-muted">
-          Point any HTTP MCP client (IDE assistant, coding CLI, or desktop chat
-          app) at <code className="agents-identifier">{mcpUrl}</code> with this
-          agent’s bearer credential. Tools are automatically filtered to the
-          permissions above and enabled workspace apps.
-        </p>
-        <pre className="agents-code-block">
-          <code>{displaySnippet}</code>
-        </pre>
-        <div className="agents-actions">
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => copyText(displaySnippet, "MCP config template copied.")}
-          >
-            Copy MCP config
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() =>
-              copyText(
-                MEMORY_INTERVIEW_PROMPT,
-                "Memory onboarding interview prompt copied.",
-              )
-            }
-          >
-            Copy memory interview prompt
-          </button>
-          {copiedNotice && (
-            <span role="status" className="agents-muted">
-              {copiedNotice}
-            </span>
-          )}
+        <div className="agents-group">
+          <h3>Connect over MCP</h3>
+          <p>
+            Point any HTTP MCP client at <code>{mcpUrl}</code> with this agent’s
+            credential as the bearer token. Its tools are limited to the
+            permissions above and the enabled apps.
+          </p>
+          <pre className="agents-code">
+            <code>{template}</code>
+          </pre>
+          <div className="agents-actions">
+            <CopyButton text={template}>Copy MCP config</CopyButton>
+            <CopyButton text={MCP_MEMORY_INTERVIEW_PROMPT}>
+              Copy memory interview prompt
+            </CopyButton>
+          </div>
         </div>
       </div>
     </section>

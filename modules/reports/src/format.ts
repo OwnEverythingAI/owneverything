@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { ReportTile, ReportUnit } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 
 type Unit = z.infer<typeof ReportUnit>;
 
@@ -56,6 +57,29 @@ export function formatValue(
     : value.toLocaleString("en-US");
 }
 
+/**
+ * A stat tile's figure. Money drops its cents from 10,000 and is shortened from
+ * a million, so it fits a narrow tile; the tile's definition gives the exact amount.
+ */
+export function tileValue(tile: z.infer<typeof ReportTile>) {
+  const { value, unit, currency } = tile;
+  if (value === null || unit !== "money" || !currency) return formatValue(value, unit, currency);
+  const major = value / 10 ** fractionDigits(currency);
+  const size = Math.abs(major);
+  if (size < 10_000) return money(value, currency);
+  try {
+    return new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      minimumFractionDigits: 0,
+      // 999,999.50 would round up to seven figures.
+      ...(size >= 999_999.5 ? { notation: "compact", maximumFractionDigits: 2 } : { maximumFractionDigits: 0 }),
+    }).format(major);
+  } catch {
+    return money(value, currency);
+  }
+}
+
 /** Axis ticks: clean round steps from zero, compact from 1,000. */
 export function ticks(max: number, count = 4) {
   if (!(max > 0)) return [0, 1];
@@ -75,23 +99,18 @@ export function tickLabel(value: number, unit: Unit, currency: string | null) {
   return new Intl.NumberFormat("en-US", { notation: "compact" }).format(value);
 }
 
-const day = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
-const full = new Intl.DateTimeFormat("en-US", {
-  month: "short",
-  day: "numeric",
-  year: "numeric",
-  timeZone: "UTC",
-});
-export const weekLabel = (week: string) => day.format(new Date(`${week}T00:00:00Z`));
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** An axis tick for a week's Monday: month and day, never the year. */
+export const weekLabel = (week: string) => formatDay(week, new Date(week));
+/** A week's Monday to its Sunday; the Sunday names its year only when it differs. */
 export function weekRange(week: string) {
-  const start = new Date(`${week}T00:00:00Z`);
-  const end = new Date(start.getTime() + 6 * 86_400_000);
-  return `Week of ${full.format(start)} to ${day.format(end)}`;
+  const sunday = utcDay(Date.parse(week) + 6 * 86_400_000);
+  return `${formatDay(week)} to ${formatDay(sunday, new Date(week))}`;
 }
-export function periodLabel(period: { from: string; to: string }) {
-  // `to` is exclusive; show the last instant's date.
-  const last = new Date(Date.parse(period.to) - 1);
-  return `${full.format(new Date(period.from))} to ${full.format(last)}`;
+/** The first and last UTC days of a period. `to` is exclusive, so the last day is the one before it. */
+export function periodDays(period: { from: string; to: string }) {
+  return { first: utcDay(Date.parse(period.from)), last: utcDay(Date.parse(period.to) - 1) };
 }
 
 /** The change against the previous window, or null when either side has no data. */

@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 
 const STARTER_NAV_LABELS = [
-  "Overview",
+  "Home",
   "Projects",
   "Documents",
   "Memory",
@@ -83,15 +83,15 @@ test("starter sidebar omits disabled catalog apps and /catalog renders read-only
     page.getByRole("heading", { name: "App Catalog", exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText(/Starter applications are enabled by default/),
+    page.getByText(/Starter apps are enabled by default/),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Enable", exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Disable", exact: true })).toHaveCount(0);
 
-  await page.getByRole("searchbox", { name: "Search applications" }).fill("CRM");
+  await page.getByRole("searchbox", { name: "Search apps" }).fill("CRM");
   await expect(page.locator('[data-app-id="crm"]')).toBeVisible();
   await expect(page.locator('[data-app-id="projects"]')).toHaveCount(0);
-  await page.getByRole("searchbox", { name: "Search applications" }).fill("");
+  await page.getByRole("searchbox", { name: "Search apps" }).fill("");
   await page.getByRole("button", { name: "Starter", exact: true }).click();
   await expect(page.locator('[data-app-id="projects"]')).toBeVisible();
   await expect(page.locator('[data-app-id="crm"]')).toHaveCount(0);
@@ -168,6 +168,25 @@ test("mobile navigation fits the viewport and keyboard users can skip it", async
       () => document.documentElement.scrollWidth <= window.innerWidth,
     ),
   ).toBe(true);
+  // Focus follows the drawer in, and a choice there hands it to the page.
+  await expect(
+    page.getByRole("button", { name: "Collapse sidebar" }),
+  ).toBeFocused();
+  await page
+    .locator("#context-sidebar")
+    .getByRole("link", { name: "Projects & tasks", exact: true })
+    .click();
+  await expect(page.locator("#context-sidebar")).toBeHidden();
+  await expect(page.getByRole("main")).toBeFocused();
+  // The drawer is transient: it starts closed again, and Escape closes it.
+  await page.reload();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("#context-sidebar")).toBeHidden();
+  await toggle.click();
+  await expect(page.locator("#context-sidebar")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator("#context-sidebar")).toBeHidden();
+  await expect(toggle).toBeFocused();
 });
 
 test("system theme responds live and explicit overrides survive reload", async ({

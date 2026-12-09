@@ -25,7 +25,6 @@ import {
   APP_CATEGORY_LABELS,
   CATALOG_CATEGORIES,
   CatalogContent,
-  ExternalAppManifestDiffSchema,
   buildConfigurePayload,
   buildCustomTrustReview,
   buildExternalConfigurePayload,
@@ -42,7 +41,6 @@ import {
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
-  summarizeManifestDiff,
 } from "./catalog.tsx";
 import { filterEnabledModules } from "./context.ts";
 import { WorkspaceShell } from "./shell/workspace-shell.tsx";
@@ -187,12 +185,16 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
       Dialog: "dialog",
     }),
   );
-  assert.match(demoHtml, /App Catalog/);
-  assert.match(demoHtml, /aria-label="Search applications"/);
-  assert.match(demoHtml, />All</);
+  // Without the host sidebar the page keeps its own heading and lists its views inline.
+  assert.match(demoHtml, /<h1 id="catalog-title"[^>]*>App Catalog<\/h1>/);
+  assert.match(demoHtml, /aria-label="Search apps"/);
+  assert.match(demoHtml, /aria-label="Catalog views"/);
+  assert.match(demoHtml, />All apps</);
   assert.match(demoHtml, />Starter</);
   assert.match(demoHtml, />Revenue</);
-  assert.match(demoHtml, /Starter applications are enabled by default/);
+  assert.match(demoHtml, />Library</);
+  assert.doesNotMatch(demoHtml, />Installed</);
+  assert.match(demoHtml, /Starter apps are enabled by default/);
   assert.doesNotMatch(demoHtml, />Enable</);
   assert.doesNotMatch(demoHtml, />Disable</);
   assert.doesNotMatch(demoHtml, />Configure</);
@@ -218,7 +220,7 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
   );
   assert.match(
     editorHtml,
-    /Only workspace owners can enable, disable, or configure applications/,
+    /Only workspace owners can enable, disable or configure apps\./,
   );
   assert.doesNotMatch(editorHtml, />Enable</);
   assert.doesNotMatch(editorHtml, />Configure</);
@@ -242,16 +244,15 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
       Dialog: "dialog",
     }),
   );
-  assert.match(
-    ownerHtml,
-    /Manage starter and catalog applications enabled in this workspace/,
-  );
+  assert.doesNotMatch(ownerHtml, /Only workspace owners/);
+  assert.match(ownerHtml, />Refresh</);
+  assert.match(ownerHtml, />Installed</);
   assert.match(ownerHtml, />Enable</);
-  assert.match(ownerHtml, />Disable</);
   assert.match(ownerHtml, />Configure</);
-  assert.match(ownerHtml, /Loading applications…/);
+  // An enabled app is disabled from its Configure panel, not from its card.
+  assert.doesNotMatch(ownerHtml, />Disable</);
+  assert.match(ownerHtml, /Loading…/);
   assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Enable<\/button>/);
-  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Disable<\/button>/);
   assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Configure<\/button>/);
 });
 
@@ -333,7 +334,7 @@ test("WorkspaceShell partitions app modules before host modules with a rail divi
   ];
 
   const starterHtml = await renderShellHtml(modules, [...STARTER_APP_IDS]);
-  assert.match(starterHtml, /aria-label="Overview"/);
+  assert.match(starterHtml, /aria-label="Home"/);
   assert.match(starterHtml, /aria-label="Projects"/);
   assert.match(starterHtml, /aria-label="Documents"/);
   assert.match(starterHtml, /aria-label="Memory"/);
@@ -441,15 +442,15 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
   );
 
   assert.deepEqual(formatSsoSupportBadge("oidc_free"), {
-    label: "OIDC Included",
+    label: "OIDC included",
     hue: "green",
   });
   assert.deepEqual(formatSsoSupportBadge("enterprise_paywalled"), {
-    label: "Upstream SSO Paywall",
+    label: "SSO on paid plan",
     hue: "amber",
   });
   assert.deepEqual(formatSsoSupportBadge("api_key_only"), {
-    label: "API Key",
+    label: "API key",
     hue: "gray",
   });
 
@@ -464,10 +465,14 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
     ["documenso", "calcom"],
   );
   assert.deepEqual(
-    filterCuratedCatalogEntries(entries, "OIDC Included", "all").map(
+    filterCuratedCatalogEntries(entries, "oidc included", "all").map(
       (e) => e.id,
     ),
     ["documenso", "listmonk", "formbricks"],
+  );
+  assert.deepEqual(
+    filterCuratedCatalogEntries(entries, "paid plan", "all").map((e) => e.id),
+    ["calcom", "posthog", "n8n"],
   );
 
   const availableFromCatalog = resolveCatalogVersionAvailable(
@@ -489,7 +494,66 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
   assert.equal(explicitUpdate, "1.2.0");
 });
 
-test("CatalogContent SSR renders the Curated Integrations Library with all 6 packs and badges", () => {
+test("CatalogContent SSR keeps the view in view state and names it in the workspace frame", () => {
+  const workspace = {
+    mode: "demo" as const,
+    setupRequired: false,
+    user: null,
+    access: false,
+    permissions: [],
+    enabledApps: [...STARTER_APP_IDS],
+  };
+  const render = (view: unknown) =>
+    renderToStaticMarkup(
+      createElement(CatalogContent, {
+        workspace,
+        Dialog: "dialog",
+        navigation: { render: () => null, close() {} },
+        viewState: { value: { view }, replace() {} },
+      }),
+    );
+
+  const all = render(undefined);
+  assert.match(all, /<h1 id="catalog-title"[^>]*>All apps<\/h1>/);
+  assert.match(all, new RegExp(`<span class="count">${APP_CATALOG.length}</span>`));
+  assert.equal(all.match(/data-app-id=/g)?.length, APP_CATALOG.length);
+
+  const starter = render("starter");
+  assert.match(starter, /<h1 id="catalog-title"[^>]*>Starter apps<\/h1>/);
+  assert.match(starter, /class="view-description"/);
+  assert.equal(starter.match(/data-app-id=/g)?.length, STARTER_APP_IDS.length);
+  // A view that is the starter set, or one category, does not repeat that on every card.
+  assert.match(all, /<span>Starter<\/span>/);
+  assert.doesNotMatch(starter, /<span>Starter<\/span>/);
+
+  const revenue = render("revenue");
+  assert.match(revenue, /<h1 id="catalog-title"[^>]*>Revenue<\/h1>/);
+  assert.doesNotMatch(revenue, /<span>Revenue<\/span>/);
+  assert.match(revenue, /data-app-id="crm"/);
+  assert.doesNotMatch(revenue, /data-app-id="projects"/);
+
+  const library = render("library");
+  assert.match(library, /<h1 id="catalog-title"[^>]*>Integration library<\/h1>/);
+  assert.match(library, /data-catalog-pack-id="documenso"/);
+  assert.doesNotMatch(library, /data-app-id=/);
+
+  // An unknown view, and the owner-only view for anyone else, fall back to all apps.
+  for (const view of ["nope", "installed", 7]) {
+    assert.match(render(view), /<h1 id="catalog-title"[^>]*>All apps<\/h1>/);
+  }
+
+  // Without the sidebar slot (the signed-out demo) the view is local state, not the link.
+  const unlinked = renderToStaticMarkup(
+    createElement(CatalogContent, {
+      workspace,
+      Dialog: "dialog",
+      viewState: { value: { view: "library" }, replace() {} },
+    }),
+  );
+  assert.equal(unlinked.match(/data-app-id=/g)?.length, APP_CATALOG.length);
+});
+
+test("CatalogContent SSR renders the integration library with every pack and its facts", () => {
   const html = renderToStaticMarkup(
     createElement(CatalogContent, {
       workspace: {
@@ -501,9 +565,11 @@ test("CatalogContent SSR renders the Curated Integrations Library with all 6 pac
         enabledApps: [...STARTER_APP_IDS],
       },
       Dialog: "dialog",
+      navigation: { render: () => null, close() {} },
+      viewState: { value: { view: "library" }, replace() {} },
     }),
   );
-  assert.match(html, /Curated Integrations Library/);
+  assert.match(html, /aria-label="Curated integrations"/);
   for (const name of [
     "Documenso",
     "Cal.com",
@@ -511,12 +577,15 @@ test("CatalogContent SSR renders the Curated Integrations Library with all 6 pac
     "PostHog",
     "Formbricks",
     "n8n",
+    "Umami",
   ]) {
     assert.match(html, new RegExp(name.replace(".", "\\.")));
   }
-  assert.match(html, />Curated</);
-  assert.match(html, />OIDC Included</);
-  assert.match(html, />Upstream SSO Paywall</);
+  // The library is the reviewed set, so a card names its tier only when it is another one.
+  assert.doesNotMatch(html, /<span>Curated<\/span>/);
+  assert.match(html, />OIDC included</);
+  assert.match(html, />SSO on paid plan</);
+  assert.match(html, />API key</);
   assert.match(html, /2 tools \+ MCP/);
   // Demo mode remains strictly read-only without Connect/Configure buttons
   assert.doesNotMatch(html, />Connect</);
@@ -589,40 +658,4 @@ test("buildCustomTrustReview enforces structural external_effect floor until ver
   )!;
   assert.equal(runQueryConfirmed.verifiedReadConfirmed, true);
   assert.equal(runQueryConfirmed.effectiveRiskTier, "read");
-});
-
-test("summarizeManifestDiff parses diff responses and formats human-readable review lines", () => {
-  const diff = ExternalAppManifestDiffSchema.parse({
-    versionChanged: { from: "1.0.0", to: "1.1.0" },
-    baseUrlChanged: {
-      from: "https://app.documenso.com",
-      to: "https://eu.documenso.com",
-    },
-    addedTools: [
-      {
-        name: "delete_document",
-        method: "DELETE",
-        riskTier: "external_effect",
-        defaultApproval: "always_approve",
-      },
-    ],
-    removedTools: ["send_envelope"],
-    changedTools: [
-      { name: "list_documents", fromRisk: "read", toRisk: "admin" },
-    ],
-    addedWebhooks: ["document_opened"],
-    removedWebhooks: ["document_rejected"],
-    addedActions: ["crm.deal.update"],
-    removedActions: [],
-    hasChanges: true,
-  });
-
-  const lines = summarizeManifestDiff(diff);
-  assert.ok(lines.some((line) => line.includes("v1.0.0 -> v1.1.0")));
-  assert.ok(lines.some((line) => line.includes("eu.documenso.com")));
-  assert.ok(lines.some((line) => line.includes("delete_document")));
-  assert.ok(lines.some((line) => line.includes("send_envelope")));
-  assert.ok(lines.some((line) => line.includes("read -> admin")));
-  assert.ok(lines.some((line) => line.includes("document_opened")));
-  assert.ok(lines.some((line) => line.includes("crm.deal.update")));
 });

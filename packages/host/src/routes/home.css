@@ -1,0 +1,54 @@
+/*
+ * Home: the Workspace Pulse, the tabs that modules contribute, and the
+ * application list shown when no module contributes a tab. The page frame,
+ * stat tiles and tabs are the shared ones; each tab's content belongs to its
+ * module.
+ */
+.workspace-home > .stat-grid {
+  margin-bottom: 20px;
+}
+.workspace-home > .view-tabs {
+  margin-bottom: 12px;
+}
+.home-apps {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+.home-app {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 8px;
+  border-bottom: 1px solid var(--border);
+  transition: background-color var(--fast) var(--ease);
+}
+.home-app:hover {
+  background: var(--hover);
+}
+.home-app > svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+.home-app > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.home-app strong {
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.home-app small {
+  line-height: 1.5;
+}
+/* Two tiles to a row on a phone: an odd last tile takes the whole row. */
+@media (max-width: 700px) {
+  .workspace-home > .stat-grid > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+}

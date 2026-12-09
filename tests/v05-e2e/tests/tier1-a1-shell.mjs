@@ -57,7 +57,7 @@ export function registerTier1A1(registry) {
           await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
           const views = obs.page.locator('[aria-label="Workspace views"]');
           await views.getByRole("button", { name: "Project work", exact: true }).waitFor({ state: "visible" });
-          await views.getByRole("button", { name: "Inbox", exact: true }).waitFor({ state: "visible" });
+          await views.getByRole("button", { name: "Notifications", exact: true }).waitFor({ state: "visible" });
           assert.equal(
             await views.getByRole("button", { name: "CRM next steps", exact: true }).count(),
             0,
@@ -92,20 +92,24 @@ export function registerTier1A1(registry) {
             document.documentElement.dataset.e2eNavMarker = "intact";
           });
           const nav = obs.page.getByRole("navigation", { name: "Main navigation" });
+          // The context sidebar's title is the app's name and the page h1 names
+          // the view the app opens on. The h1 of Projects and Documents follows
+          // the open project or space instead, so those two hops check the
+          // sidebar title.
           const hops = [
-            ["Projects", "Projects"],
-            ["Documents", "Documents"],
-            ["Memory", "Memory"],
-            ["Agents", "Agents"],
-            ["Approvals", "Approvals"],
-            ["App Catalog", "App Catalog"],
-            ["Audit", "Audit"],
-            ["Team", "Team"],
+            ["Projects", { name: "Projects" }],
+            ["Documents", { name: "Documents" }],
+            ["Memory", { name: "All entries", level: 1 }],
+            ["Agents", { name: "Workspace operations", level: 1 }],
+            ["Approvals", { name: "Pending approvals", level: 1 }],
+            ["App Catalog", { name: "All apps", level: 1 }],
+            ["Audit", { name: "Actions", level: 1 }],
+            ["Team", { name: "Members", level: 1 }],
           ];
           for (const [linkLabel, expectedHeading] of hops) {
             await nav.getByRole("link", { name: linkLabel, exact: true }).click();
             await obs.page
-              .getByRole("heading", { name: expectedHeading })
+              .getByRole("heading", expectedHeading)
               .first()
               .waitFor({ state: "visible" });
           }
@@ -150,6 +154,12 @@ export function registerTier1A1(registry) {
           );
           assert.equal(
             await obs.page.getByRole("button", { name: "Disable", exact: true }).count(),
+            0,
+          );
+          // An enabled app is disabled from its Configure panel, so a read-only
+          // catalog must not offer that either.
+          assert.equal(
+            await obs.page.getByRole("button", { name: "Configure", exact: true }).count(),
             0,
           );
           obs.assertClean();

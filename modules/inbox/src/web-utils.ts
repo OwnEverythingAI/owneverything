@@ -1,8 +1,12 @@
 import { useRef, useState } from "react";
 import { z } from "zod";
-import type { ActionClient } from "@owneverything/core/web";
-export const errorText = (e: unknown) =>
-  e instanceof Error ? e.message : "Unable to complete the operation";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+/** A conversation's triage status: its label and the badge tone that carries it. */
+export const threadStatus = {
+  open: { label: "Open", tone: "accent" },
+  waiting: { label: "Waiting", tone: "warn" },
+  resolved: { label: "Resolved", tone: "success" },
+} as const;
 export function useMutation(actions: ActionClient | undefined) {
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");

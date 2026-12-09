@@ -126,7 +126,7 @@ export function useRecordDraftGuard(
           </>
         ) : (
           <>
-            <p>You have unsaved changes in this panel.</p>
+            <p>You have unsaved changes.</p>
             <div>
               <button type="button" autoFocus onClick={() => choose(false)}>
                 Keep editing

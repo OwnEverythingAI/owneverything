@@ -87,7 +87,7 @@ test("memoryEntrySearch maps search results to memory entry record references", 
     {
       reference: { module: "memory", type: "entry", id: entryId },
       title: "Harbor onboarding",
-      description: "playbook · Harbor Logistics · onboarding, sso · v2",
+      description: "Playbook · Harbor Logistics · onboarding, sso",
     },
   ]);
 });

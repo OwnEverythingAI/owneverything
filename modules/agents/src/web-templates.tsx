@@ -1,28 +1,27 @@
 import { useEffect, useState } from "react";
 import { z } from "zod";
-import { AgentIdentity, AgentProfile, AgentRoleTemplate } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { errorText, useMutation } from "./web-actions.ts";
+import {
+  AgentIdentity,
+  AgentProfile,
+  AgentRoleTemplate,
+} from "@owneverything/contracts";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+import { useMutation } from "./web-actions.ts";
+import { RUNNER_LABEL, type RunnerKind } from "./web-format.ts";
 
-type Template = z.infer<typeof AgentRoleTemplate>;
+export type Template = z.infer<typeof AgentRoleTemplate>;
+type Identity = z.infer<typeof AgentIdentity>;
 
+/** The ready-made roles an owner can start an agent from. */
 export function RoleTemplatesSection({
   actions,
-  members,
-  onInstantiated,
+  use,
 }: {
   actions: ActionClient;
-  members: readonly { id: string; name: string }[];
-  onInstantiated: (agentId: string) => void;
+  use: (template: Template) => void;
 }) {
-  const [templates, setTemplates] = useState<Template[]>([]);
+  const [templates, setTemplates] = useState<Template[] | null>(null);
   const [loadError, setLoadError] = useState("");
-  const [selectedId, setSelectedId] = useState<Template["id"] | "">("");
-  const [slug, setSlug] = useState("");
-  const [name, setName] = useState("");
-  const [responsibleUserId, setResponsibleUserId] = useState("");
-  const [runnerKind, setRunnerKind] = useState<"builtin" | "webhook" | "cli">("builtin");
-  const mutation = useMutation(actions);
 
   useEffect(() => {
     let active = true;
@@ -42,149 +41,218 @@ export function RoleTemplatesSection({
     };
   }, [actions]);
 
-  const activeTemplate = templates.find((t) => t.id === selectedId) ?? null;
-
   return (
-    <section className="agents-card" aria-labelledby="role-templates-title">
-      <h2 id="role-templates-title">Role templates</h2>
-      <p>
-        Instantiate a ready-made agent role with scoped actions, memory scopes,
-        budgets, triggers, and Approvals Inbox policy.
-      </p>
+    <section className="module-section" aria-labelledby="role-templates-title">
+      <div className="module-section-heading">
+        <div>
+          <h2 id="role-templates-title">Role templates</h2>
+          <p>
+            Start an agent from a ready-made role with its permissions,
+            triggers, limits and approval policy.
+          </p>
+        </div>
+      </div>
       {loadError && (
-        <p role="alert" className="agents-error">
-          {loadError}
+        <p role="alert" className="notice danger">
+          <span>{loadError}</span>
         </p>
       )}
-      <div className="agents-template-grid">
-        {templates.map((tpl) => (
-          <article className="agents-template-card" key={tpl.id}>
-            <div className="agents-section-heading">
-              <h3>{tpl.name}</h3>
-              <span className="agents-badge">{tpl.defaultRunnerKind}</span>
-            </div>
-            <p className="agents-muted">{tpl.description}</p>
-            <div className="agents-template-chips">
-              {tpl.suggestedApps.map((app) => (
-                <span key={`app:${app}`} className="agents-chip">
-                  {app}
-                </span>
+      {templates === null && !loadError && (
+        <p className="module-status" role="status">
+          Loading role templates…
+        </p>
+      )}
+      {templates?.length === 0 && (
+        <p className="module-empty">No role templates are available.</p>
+      )}
+      {templates && templates.length > 0 && (
+        <div className="table-scroll">
+          <table className="list-table agents-wide-second">
+            <thead>
+              <tr>
+                <th scope="col">Template</th>
+                <th scope="col" className="col-secondary">
+                  What it does
+                </th>
+                <th scope="col">Runner</th>
+              </tr>
+            </thead>
+            <tbody>
+              {templates.map((template) => (
+                <tr key={template.id}>
+                  <td>
+                    <button
+                      type="button"
+                      className="record-link"
+                      aria-label={`Use ${template.name}`}
+                      onClick={() => use(template)}
+                    >
+                      <span>
+                        {template.name}
+                        {/* On a narrow list the description's column leaves and it reads here instead. */}
+                        <small className="agents-folded">
+                          {template.description}
+                        </small>
+                      </span>
+                    </button>
+                  </td>
+                  <td
+                    className="muted col-secondary"
+                    title={template.description}
+                  >
+                    {template.description}
+                  </td>
+                  <td>{RUNNER_LABEL[template.defaultRunnerKind]}</td>
+                </tr>
               ))}
-              {tpl.memoryScopes.map((scope) => (
-                <span key={`scope:${scope}`} className="agents-chip">
-                  memory: {scope}
-                </span>
-              ))}
-            </div>
-            <div className="agents-template-foot">
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedId(tpl.id);
-                  setSlug(tpl.defaultSlug);
-                  setName(tpl.name);
-                  setRunnerKind(tpl.defaultRunnerKind);
-                }}
-              >
-                Use {tpl.name}
-              </button>
-            </div>
-          </article>
-        ))}
-      </div>
-      {activeTemplate && (
-        <form
-          className="agents-inset-form"
-          aria-label={`Instantiate ${activeTemplate.name}`}
-          onSubmit={(event) => {
-            event.preventDefault();
-            void mutation.execute(
-              "agents.template.instantiate",
-              {
-                templateId: activeTemplate.id,
-                agentId: `agent:${slug}`,
-                name,
-                responsibleUserId,
-                runnerKind,
-              },
-              (out) => {
-                const parsed = z
-                  .object({ identity: AgentIdentity, profile: AgentProfile })
-                  .parse(out);
-                setSelectedId("");
-                setSlug("");
-                setName("");
-                onInstantiated(parsed.identity.agentId);
-              },
-            );
-          }}
-        >
-          <h3>Create from template: {activeTemplate.name}</h3>
-          <fieldset disabled={mutation.busy}>
-            <div className="agents-grid">
-              <label>
-                Template agent name
-                <input
-                  required
-                  maxLength={100}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </label>
-              <label>
-                Template agent ID
-                <input
-                  required
-                  pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?"
-                  value={slug}
-                  onChange={(e) => setSlug(e.target.value.toLowerCase())}
-                />
-              </label>
-              <label>
-                Template responsible member
-                <select
-                  required
-                  value={responsibleUserId}
-                  onChange={(e) => setResponsibleUserId(e.target.value)}
-                >
-                  <option value="">Choose an owner or editor</option>
-                  {members.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Template runner
-                <select
-                  value={runnerKind}
-                  onChange={(e) =>
-                    setRunnerKind(e.target.value as "builtin" | "webhook" | "cli")
-                  }
-                >
-                  <option value="builtin">Builtin Workspace Runner</option>
-                  <option value="webhook">Webhook / MCP Runner</option>
-                  <option value="cli">CLI Subprocess Runner</option>
-                </select>
-              </label>
-            </div>
-            {mutation.error && (
-              <p role="alert" className="agents-error">
-                {mutation.error}
-              </p>
-            )}
-            <div className="agents-actions">
-              <button className="primary" type="submit">
-                Create from template
-              </button>
-              <button className="quiet" type="button" onClick={() => setSelectedId("")}>
-                Cancel
-              </button>
-            </div>
-          </fieldset>
-        </form>
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
+  );
+}
+
+/** Names the new agent and creates it from the template, in the side panel. */
+export function TemplateForm({
+  titleId,
+  template,
+  members,
+  actions,
+  created,
+  cancel,
+}: {
+  titleId: string;
+  template: Template;
+  members: readonly { id: string; name: string }[];
+  actions: ActionClient;
+  created: (identity: Identity) => void;
+  cancel: () => void;
+}) {
+  const [slug, setSlug] = useState(template.defaultSlug);
+  const [name, setName] = useState(template.name);
+  const [responsibleUserId, setResponsibleUserId] = useState("");
+  const [runnerKind, setRunnerKind] = useState<RunnerKind>(
+    template.defaultRunnerKind,
+  );
+  const mutation = useMutation(actions);
+  return (
+    <form
+      onSubmit={(event) => {
+        event.preventDefault();
+        void mutation.execute(
+          "agents.template.instantiate",
+          {
+            templateId: template.id,
+            agentId: `agent:${slug}`,
+            name,
+            responsibleUserId,
+            runnerKind,
+          },
+          (out) =>
+            created(
+              z
+                .object({ identity: AgentIdentity, profile: AgentProfile })
+                .parse(out).identity,
+            ),
+        );
+      }}
+    >
+      <h2 id={titleId}>New agent from {template.name}</h2>
+      <p>{template.description}</p>
+      <dl className="record-properties agents-facts">
+        <dt>Apps</dt>
+        <dd className={template.suggestedApps.length ? "agents-id" : undefined}>
+          {template.suggestedApps.join(", ") || "None"}
+        </dd>
+        <dt>Memory</dt>
+        <dd className={template.memoryScopes.length ? "agents-id" : undefined}>
+          {template.memoryScopes.join(", ") || "None"}
+        </dd>
+      </dl>
+      <fieldset className="record-fields" disabled={mutation.busy}>
+        <div className="record-field-pair">
+          <label>
+            Name
+            <input
+              required
+              autoFocus
+              maxLength={100}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+          <div>
+            <label>
+              Agent ID
+              <input
+                required
+                pattern="[a-z0-9](?:[a-z0-9\-]{0,62}[a-z0-9])?"
+                aria-describedby="template-agent-id-help"
+                value={slug}
+                onChange={(e) => setSlug(e.target.value.toLowerCase())}
+              />
+            </label>
+            <p id="template-agent-id-help" className="record-caption">
+              Saved as agent:{slug || "<id>"}. It cannot be changed later.
+            </p>
+          </div>
+        </div>
+        <div className="record-field-pair">
+          <label>
+            Responsible member
+            <select
+              required
+              value={responsibleUserId}
+              onChange={(e) => setResponsibleUserId(e.target.value)}
+            >
+              <option value="">Choose an owner or editor</option>
+              {members.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Runner
+            <select
+              value={runnerKind}
+              onChange={(e) => setRunnerKind(e.target.value as RunnerKind)}
+            >
+              <RunnerOptions />
+            </select>
+          </label>
+        </div>
+      </fieldset>
+      {mutation.error && (
+        <p role="alert" className="notice danger">
+          <span>{mutation.error}</span>
+        </p>
+      )}
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={mutation.busy}
+          onClick={cancel}
+        >
+          Cancel
+        </button>
+        <button className="primary" type="submit" disabled={mutation.busy}>
+          {mutation.busy ? "Creating agent…" : "Create agent"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function RunnerOptions() {
+  return (
+    <>
+      <option value="builtin">Built-in workspace runner</option>
+      <option value="webhook">Webhook or MCP runner</option>
+      <option value="cli">CLI subprocess runner</option>
+    </>
   );
 }

@@ -9,13 +9,13 @@ import {
 test("buildInterviewEntries filters blank answers and produces valid CreateMemoryEntry payloads", () => {
   const drafts = buildInterviewEntries(
     {
-      overview: "  We run local discovery guides across regional towns.  ",
+      overview: "  We build scheduling software for repair shops.  ",
       customers: "   ",
-      offers: "Three town sponsorship slots per month.",
+      offers: "Two plans, billed monthly per location.",
       voice: "Clear, grounded, never salesy.",
     },
     {
-      offers: "Sponsorship offers & pricing",
+      offers: "Plans & pricing",
     },
   );
 
@@ -23,7 +23,7 @@ test("buildInterviewEntries filters blank answers and produces valid CreateMemor
   assert.equal(drafts.length, 3);
   assert.equal(drafts[0]!.title, "Business overview");
   assert.equal(drafts[0]!.kind, "fact");
-  assert.equal(drafts[1]!.title, "Sponsorship offers & pricing");
+  assert.equal(drafts[1]!.title, "Plans & pricing");
   assert.equal(drafts[2]!.kind, "playbook");
 
   for (const draft of drafts) {

@@ -74,15 +74,17 @@ test("owners configure Ollama connection, instantiate a role template, edit poli
     .fill("http://127.0.0.1:11434/v1");
   await connForm.getByLabel("Model 1 ID", { exact: true }).fill("llama3.2");
   await connForm
-    .getByLabel("Model 1 input rate (microUSD / million)", { exact: true })
+    .getByLabel("Model 1 input rate (USD per 1M tokens)", { exact: true })
     .fill("0");
   await connForm
-    .getByLabel("Model 1 output rate (microUSD / million)", { exact: true })
+    .getByLabel("Model 1 output rate (USD per 1M tokens)", { exact: true })
     .fill("0");
   await connForm
     .getByRole("button", { name: "Save provider connection", exact: true })
     .click();
   await expect(connForm).toBeHidden();
+  // The panel stays on the saved connection, where validation is queued.
+  await page.getByRole("button", { name: "Close panel", exact: true }).click();
 
   const ops = AgentOperations.parse(
     await action(page, "agents.operations.get", {}),
@@ -106,22 +108,49 @@ test("owners configure Ollama connection, instantiate a role template, edit poli
   await page
     .getByRole("button", { name: "Use Support Triager", exact: true })
     .click();
-  const tplForm = page.getByRole("form", {
-    name: "Instantiate Support Triager",
+  const tplForm = page.getByRole("dialog", {
+    name: "New agent from Support Triager",
     exact: true,
   });
   const slug = `triager-${randomUUID().slice(0, 6)}`;
-  await tplForm.getByLabel("Template agent ID", { exact: true }).fill(slug);
+  // Earlier runs leave agents behind, so the name is unique too.
+  const agentName = `Support Triager ${slug}`;
+  await tplForm.getByLabel("Name", { exact: true }).fill(agentName);
+  await tplForm.getByLabel("Agent ID", { exact: true }).fill(slug);
   await tplForm
-    .getByRole("combobox", { name: "Template responsible member", exact: true })
+    .getByRole("combobox", { name: "Responsible member", exact: true })
     .selectOption({ label: "Browser editor" });
   await tplForm
-    .getByRole("button", { name: "Create from template", exact: true })
+    .getByRole("button", { name: "Create agent", exact: true })
     .click();
 
-  const detail = page.getByRole("region", { name: "Support Triager" });
+  const detail = page.getByRole("region", { name: agentName, exact: true });
   await expect(detail).toBeVisible();
   await expect(detail.getByText(`agent:${slug}`)).toBeVisible();
+
+  // Back returns the keyboard to the agent's row, and another template starts
+  // from its own defaults, not from the form that was just submitted.
+  await page
+    .getByRole("button", { name: "Back to registered agents", exact: true })
+    .click();
+  const agentRow = page.getByRole("button", { name: agentName, exact: true });
+  await expect(agentRow).toBeFocused();
+  await page
+    .getByRole("button", { name: "Use Engineering PM", exact: true })
+    .click();
+  const otherForm = page.getByRole("dialog", {
+    name: "New agent from Engineering PM",
+    exact: true,
+  });
+  await expect(otherForm.getByLabel("Name", { exact: true })).toHaveValue(
+    "Engineering PM",
+  );
+  await expect(
+    otherForm.getByLabel("Agent ID", { exact: true }),
+  ).not.toHaveValue(slug);
+  await otherForm.getByRole("button", { name: "Cancel", exact: true }).click();
+  await agentRow.click();
+  await expect(detail).toBeVisible();
 
   // 3. Configure runner profile (CLI preset + budgets) & Autonomy policy
   await detail
@@ -134,7 +163,7 @@ test("owners configure Ollama connection, instantiate a role template, edit poli
     .getByLabel("Max actions per run", { exact: true })
     .fill("15");
   await detail
-    .getByRole("button", { name: "Save runtime profile", exact: true })
+    .getByRole("button", { name: "Save runner, triggers and limits", exact: true })
     .click();
 
   await detail
@@ -146,15 +175,16 @@ test("owners configure Ollama connection, instantiate a role template, edit poli
   await expect(detail.getByText("Version 2", { exact: false })).toBeVisible();
 
   // 4. Trigger a manual run and verify it appears in Run History and Agent runs tab
+  await detail.getByRole("tab", { name: "Runs", exact: true }).click();
   await detail
-    .getByLabel("Prompt context", { exact: true })
+    .getByLabel("Prompt", { exact: true })
     .fill("Triage incoming customer queue");
   await detail.getByRole("button", { name: "Run agent", exact: true }).click();
-  await expect(detail.getByText("queued", { exact: true })).toBeVisible();
+  await expect(detail.getByText("Queued", { exact: true })).toBeVisible();
 
   await page.getByRole("button", { name: "Agent runs", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Agent run history", exact: true }),
+    page.getByRole("heading", { name: "Agent runs", exact: true }),
   ).toBeVisible();
   await expect(page.getByText(`agent:${slug}`)).toBeVisible();
 

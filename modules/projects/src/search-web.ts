@@ -3,8 +3,10 @@ import {
   TaskQueryCursor,
   TaskSearchResult,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { WebSearchContribution } from "@owneverything/core/web";
 import { localDate } from "./use-task-query.ts";
+import { sentenceCase } from "./workflow-web.ts";
 
 export const taskSearch: WebSearchContribution = {
   key: "tasks",
@@ -27,7 +29,7 @@ export const taskSearch: WebSearchContribution = {
         reference: { module: "projects", type: "task", id: task.id },
         title: task.title,
         description:
-          `${task.identifier} · ${task.projectName} · ${task.statusName}${task.dueDate ? ` · Due ${task.dueDate}` : ""}`.slice(
+          `${task.identifier} · ${task.projectName} · ${task.statusName}${task.dueDate ? ` · Due ${formatDay(task.dueDate)}` : ""}`.slice(
             0,
             500,
           ),
@@ -56,7 +58,7 @@ export const projectSearch: WebSearchContribution = {
         title: project.name,
         description: [
           project.companyName,
-          project.status,
+          sentenceCase(project.status),
           `${project.completedTasks}/${project.totalTasks} tasks complete`,
           project.overdueTasks ? `${project.overdueTasks} overdue` : null,
         ]

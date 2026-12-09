@@ -65,6 +65,13 @@ export function statusName(desk: Desk, queue: string, key: string) {
   );
 }
 
+/** A stored 24-hour "HH:MM" (00:00 to 24:00) as the app shows times: "9:00 AM". */
+function clock(value: string) {
+  const [hours = "0", minutes = "00"] = value.split(":");
+  const hour = Number(hours) % 24;
+  return `${hour % 12 || 12}:${minutes} ${hour < 12 ? "AM" : "PM"}`;
+}
+
 /** One-line description of the business calendar, for honest SLA labels. */
 export function calendarSummary(calendar: Desk["calendar"]) {
   const days = [
@@ -93,7 +100,7 @@ export function calendarSummary(calendar: Desk["calendar"]) {
     )
       end++;
     groups.push(
-      `${short[index]}${end > index ? `–${short[end]}` : ""} ${hours.start}–${hours.end}`,
+      `${short[index]}${end > index ? `–${short[end]}` : ""} ${clock(hours.start)}–${clock(hours.end)}`,
     );
     index = end + 1;
   }

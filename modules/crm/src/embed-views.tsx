@@ -11,7 +11,7 @@ import type {
   WebEmbedRenderProps,
 } from "@owneverything/core/web";
 import { formatMinor } from "./money.ts";
-import { usePipeline } from "./use-pipeline.ts";
+import { stageTone, usePipeline } from "./use-pipeline.ts";
 import {
   LIVE_INVALIDATION_EVENT,
   readPermission,
@@ -87,7 +87,7 @@ export function CrmRecordsEmbed({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [liveRevision, setLiveRevision] = useState(0);
-  const { label: stageLabel } = usePipeline(actions, liveRevision);
+  const { pipeline, label: stageLabel } = usePipeline(actions, liveRevision);
 
   useEffect(() => {
     const onInvalidation = (event: Event) => {
@@ -199,6 +199,7 @@ export function CrmRecordsEmbed({
                 ? (row["displayName"] ?? "")
                 : (row["name"] ?? ""),
             );
+            const stageKey = String(row["stageKey"] ?? row["stage"] ?? "");
             return (
               <tr key={id}>
                 <td>
@@ -226,8 +227,8 @@ export function CrmRecordsEmbed({
                   <>
                     <td>{String(row["companyName"] ?? "—")}</td>
                     <td>
-                      <span className="stage">
-                        {stageLabel(String(row["stageKey"] ?? row["stage"] ?? ""))}
+                      <span className={`crm-stage crm-tone-${stageTone(pipeline, stageKey)}`}>
+                        {stageLabel(stageKey)}
                       </span>
                     </td>
                     <td className="numeric">
@@ -453,7 +454,7 @@ export function CrmListEmbed({
     return (
       stageAttr?.config.options ?? [
         { id: "lead", label: "Lead" },
-        { id: "in_review", label: "In Review" },
+        { id: "in_review", label: "In review" },
         { id: "qualified", label: "Qualified" },
         { id: "done", label: "Done" },
       ]

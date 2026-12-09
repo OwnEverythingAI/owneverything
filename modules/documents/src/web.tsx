@@ -1,3 +1,4 @@
+import "./page-editor.css";
 import { lazy, Suspense } from "react";
 import { z } from "zod";
 import { FileText } from "@phosphor-icons/react/FileText";
@@ -8,31 +9,37 @@ import { documentSearch } from "./search-web.ts";
 import { DocumentRecordView } from "./document-record.tsx";
 import { LinkedDocumentsSection } from "./backlinks-list.tsx";
 
-// Keep browser stylesheet loading out of native manifest/composition inspection.
 const Library = lazy(() => import("./library.tsx"));
 function Documents({
   actions,
-  confirm = async (request) => window.confirm(request.message),
+  // The host draws confirmations. Without one there is nothing to ask with, so the action does not run.
+  confirm = async () => false,
   ...props
 }: ModulePageProps) {
   return actions ? (
-    <Suspense fallback={<p role="status">Loading document library…</p>}>
+    <Suspense
+      fallback={
+        <p className="module-status document-library-status" role="status">
+          Loading document library…
+        </p>
+      }
+    >
       <Library {...props} actions={actions} confirm={confirm} />
     </Suspense>
   ) : (
     <section className="module-page" aria-labelledby="documents-title">
       <div className="page-heading">
         <div>
-          <p className="eyebrow">Shared knowledge</p>
           <h1 id="documents-title">Documents</h1>
           <p>Pages, files, and shared knowledge with revision history.</p>
         </div>
       </div>
       <div className="empty-state">
         <FileText size={20} aria-hidden />
+        <h2>Documents need a signed-in workspace</h2>
         <p>
-          Sign in to a configured workspace to create pages, upload files, and
-          share private spaces. This preview contains no customer data.
+          Sign in to create pages, upload files and share private spaces. This
+          preview holds no documents.
         </p>
       </div>
     </section>
@@ -44,7 +51,7 @@ export const webModule: WebModule = {
   records: [
     {
       type: "document",
-      title: "Document details",
+      title: "Document",
       component: DocumentRecordView,
       async resolve({ reference, actions }) {
         if (!actions.permissions.includes("documents:read")) return null;

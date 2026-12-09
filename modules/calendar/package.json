@@ -39,6 +39,7 @@
   "dependencies": {
     "@owneverything/contracts": "workspace:*",
     "@owneverything/core": "workspace:*",
+    "@owneverything/ui": "workspace:*",
     "@phosphor-icons/react": "2.1.10",
     "drizzle-orm": "0.45.4",
     "marked": "17.0.6",

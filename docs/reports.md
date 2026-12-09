@@ -1,28 +1,37 @@
 # Reports
 
 The optional Reports module (`@owneverything/mod-reports`, [ADR 0055](adr/0055-operating-reports.md))
-shows read-only operating reports on issues, support, sales, operations and the
+shows read-only operating reports on tasks, support, sales, operations and the
 workspace. Every report is computed when you open it, from the records you can
 read. Nothing is cached, stored or forecast.
 
 ## Reading a report
 
-Open **Reports** and choose a window of 4, 12 or 26 weeks. Weeks are UTC,
-Monday to Sunday. The current window ends now, so its last week is to date; it
-is compared with the same span immediately before it. The window is kept in the
-link, so you can share or reload the same view.
+Open **Reports**. **All reports** shows every report you can read, one after
+the other; choose a report in the sidebar to see it alone. Choose a window of
+4, 12 or 26 weeks in the header. Weeks are UTC, Monday to Sunday. The current
+window ends now, so its last week is to date; it is compared with the same span
+immediately before it. The window and the report on show are kept in the link,
+so you can share or reload the same view. Sales is a snapshot of current
+totals, so its own view has no window to choose.
 
 Each report has:
 
-- **Stat tiles.** A number with its comparison to the previous window. Hover or
-  focus a tile to read exactly what it counts. "Now" marks a current snapshot
-  rather than a windowed number.
+- **Stat tiles.** A number with its change against the previous window, or
+  "No earlier data" when there is nothing to compare it with. Hover or focus a
+  tile to read exactly what it counts. "Now", in the label or under the number,
+  marks a current snapshot rather than a windowed number. A tile drops the
+  cents from amounts of 10,000 or more and shortens amounts from a million
+  (`$1.02M`); its definition then gives the exact amount.
 - **Charts.** Weekly lines, small multiples on a shared scale, and horizontal
   bars. Move the pointer over a chart, or focus it and use the left and right
   arrow keys, to read each week. Every weekly chart has a **Show as table** view.
 - **Notes.** Bounds, omissions and estimates in plain language.
 - **Export CSV.** The rows behind the report, through the same authorized read
-  action.
+  action. The button is beside each report's heading in All reports and in the
+  header of a report's own view.
+
+If a report cannot be computed, its section says why and offers **Retry**.
 
 **No data is not zero.** Shaded weeks, "No data" tiles and empty CSV values
 mean nothing was recorded yet (the week ended before the first record you can
@@ -33,7 +42,7 @@ none matched.
 
 | Report | Shows | Source action |
 | --- | --- | --- |
-| Issues | Tasks created and completed per week, median cycle time, open by status category and priority, the ten oldest open tasks | `projects.task.stats` |
+| Tasks | Tasks created and completed per week, median cycle time, open by status category and priority, the ten oldest open tasks | `projects.task.stats` |
 | Support | Tickets opened and resolved per week, first-response and resolution SLA attainment, unresolved by queue and status category and by priority | `support.ticket.stats` |
 | Sales | Open deals, open and weighted pipeline per currency and by stage, weighted forecast by expected close month (estimate), won and lost to date per currency | `crm.pipeline.get`, `crm.deal.summary`, `crm.deal.forecast` |
 | Operations | New alerts per week by severity, mean time to resolve, top five services, alerts firing now | `ops.alert.stats` |
@@ -84,7 +93,9 @@ Reports need `reports:read`, which the reference application grants to every
 role. Each report also needs the permission of its source action
 (`project:read`, `support:read`, `deal:read`, `ops:read`, `messaging:read`,
 `documents:read`); `reports.catalog` lists them. A report you cannot read, or
-whose module is not installed, is hidden and named under **Hidden reports**.
+whose app is not enabled in the App Catalog or not part of the installation, is
+left out of the sidebar and named under **Hidden reports** with the app it
+needs.
 Stats and reports are for current human members; agents and services cannot read
 workspace-wide statistics.
 
@@ -100,7 +111,7 @@ It has no migrations, events or configuration.
 
 | Action | Returns |
 | --- | --- |
-| `reports.catalog` | Each report's status, source modules, required and missing permissions, and the omitted reports with reasons |
+| `reports.catalog` | Each report's status (`available`, `not_permitted`, or `not_installed` when a source module is absent or its app is not enabled), source modules, required and missing permissions, and the omitted reports with reasons |
 | `reports.report.get` | One report (`report`, `weeks` 1 to 26, optional `through` date) with tiles, series, bars, tables, lists and notes |
 | `reports.report.export` | The same report as CSV with the columns `report, section, kind, series, period_start, label, value, previous_value, unit, currency, estimate, window_from, window_to, definition` |
 | `reports.headlines` | Up to three Home tiles over the last four weeks |

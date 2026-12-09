@@ -1,31 +1,44 @@
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import { Envelope } from "@phosphor-icons/react/Envelope";
-import type { ModulePageProps, WebModule } from "@owneverything/core/web";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { Plugs } from "@phosphor-icons/react/Plugs";
+import { Tray } from "@phosphor-icons/react/Tray";
+import { Warning } from "@phosphor-icons/react/Warning";
 import {
-  InboxResult,
-  InboxSetup,
-  InboxThread,
-  MailboxRecord,
-} from "@owneverything/contracts";
+  errorText,
+  formatDateTime,
+  formatDay,
+  type ModulePageProps,
+  type WebModule,
+} from "@owneverything/core/web";
+import { InboxSetup, InboxThread } from "@owneverything/contracts";
+import { Avatar } from "@owneverything/ui";
 import { manifest } from "./index.ts";
 import { InboxRecord } from "./web-record.tsx";
 import { MailboxSettings } from "./web-settings.tsx";
-import { errorText, useMutation } from "./web-utils.ts";
+import { options, Option, threadStatus, useMutation } from "./web-utils.ts";
 import "./web.css";
+const PAGE = 50;
 const View = z.object({
+  view: z.enum(["conversations", "connections"]).default("conversations"),
+  // One mailbox, or all of them when absent.
   mailboxId: z.uuid().optional(),
   status: z.enum(["", "open", "waiting", "resolved"]).default(""),
   assignment: z.enum(["any", "mine", "unassigned"]).default("any"),
   query: z.string().max(200).default(""),
 });
-function InboxPage({ actions, records, viewState }: ModulePageProps) {
-  const [setup, setSetup] = useState<z.infer<typeof InboxSetup>>({
-      configured: false,
-      mailboxes: [],
-    }),
+function InboxPage({
+  actions,
+  confirm,
+  navigation,
+  records,
+  viewState,
+}: ModulePageProps) {
+  const [setup, setSetup] = useState<z.infer<typeof InboxSetup> | null>(null),
+    // The workspace directory, or null until it answers.
+    [members, setMembers] = useState<z.infer<typeof Option>[] | null>(null),
     [revision, setRevision] = useState(0),
-    [settings, setSettings] = useState(false),
     [rows, setRows] = useState<z.infer<typeof InboxThread>[]>([]),
     [loading, setLoading] = useState(false),
     [more, setMore] = useState(false),
@@ -37,8 +50,11 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
   );
   const mutation = useMutation(actions);
   const epoch = useRef(0);
-  const mailbox =
-    setup.mailboxes.find((m) => m.id === view.mailboxId) ?? setup.mailboxes[0];
+  const title = useRef<HTMLHeadingElement>(null);
+  const connections = view.view === "connections";
+  const mailbox = setup?.mailboxes.find((m) => m.id === view.mailboxId);
+  const boxes = mailbox ? [mailbox] : (setup?.mailboxes ?? []);
+  const boxIds = boxes.map((m) => m.id).join();
   function change(next: typeof view) {
     setView(next);
     viewState?.replace(next);
@@ -50,6 +66,7 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
   useEffect(() => {
     if (!actions) return;
     let cancelled = false;
+    setError("");
     actions
       .execute("inbox.setup.get", {})
       .then((v) => {
@@ -63,8 +80,58 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
     };
   }, [actions, revision, records?.revision]);
   useEffect(() => {
-    if (!actions || !mailbox) {
+    if (!actions) return;
+    let cancelled = false;
+    // Names for assignees and mailbox sharing. Without directory access they stay neutral.
+    void options(actions, "workspace.member.list", "member:read")
+      .catch(() => [])
+      .then((v) => {
+        if (!cancelled) setMembers(v);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, revision]);
+  // "All mailboxes" asks each mailbox for its next page and keeps the newest of them.
+  async function listPage(after?: z.infer<typeof InboxThread>) {
+    const pages = await Promise.all(
+      boxes.map(async (m) =>
+        z.array(InboxThread).parse(
+          await actions!.execute("inbox.thread.list", {
+            mailboxId: m.id,
+            query: view.query,
+            assignment: view.assignment,
+            ...(view.status ? { status: view.status } : {}),
+            limit: PAGE,
+            ...(after
+              ? { after: { id: after.id, updatedAt: after.updatedAt } }
+              : {}),
+          }),
+        ),
+      ),
+    );
+    const merged =
+      pages.length === 1
+        ? pages[0]!
+        : pages
+            .flat()
+            .sort((a, b) =>
+              (a.updatedAt === b.updatedAt
+                ? a.id < b.id
+                : a.updatedAt < b.updatedAt)
+                ? 1
+                : -1,
+            );
+    return {
+      page: merged.slice(0, PAGE),
+      more: merged.length > PAGE || pages.some((p) => p.length === PAGE),
+    };
+  }
+  useEffect(() => {
+    if (!actions || !boxIds || connections) {
       setRows([]);
+      setMore(false);
+      setLoading(false);
       return;
     }
     let cancelled = false;
@@ -74,19 +141,11 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
     setRows([]);
     setMore(false);
     const timer = setTimeout(() => {
-      actions
-        .execute("inbox.thread.list", {
-          mailboxId: mailbox.id,
-          query: view.query,
-          assignment: view.assignment,
-          ...(view.status ? { status: view.status } : {}),
-          limit: 50,
-        })
+      listPage()
         .then((v) => {
           if (!cancelled) {
-            const page = z.array(InboxThread).parse(v);
-            setRows(page);
-            setMore(page.length === 50);
+            setRows(v.page);
+            setMore(v.more);
           }
         })
         .catch((e) => {
@@ -101,116 +160,253 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
       ++epoch.current;
       clearTimeout(timer);
     };
-  }, [actions, mailbox?.id, JSON.stringify(view), revision, records?.revision]);
+  }, [
+    actions,
+    boxIds,
+    connections,
+    view.query,
+    view.status,
+    view.assignment,
+    revision,
+    records?.revision,
+  ]);
   async function loadMore() {
-    if (!actions || !mailbox || loading) return;
+    if (!actions || loading) return;
     setLoading(true);
     const request = epoch.current;
     try {
-      const last = rows.at(-1);
-      const page = z.array(InboxThread).parse(
-        await actions.execute("inbox.thread.list", {
-          mailboxId: mailbox.id,
-          query: view.query,
-          assignment: view.assignment,
-          ...(view.status ? { status: view.status } : {}),
-          limit: 50,
-          ...(last
-            ? { after: { id: last.id, updatedAt: last.updatedAt } }
-            : {}),
-        }),
-      );
+      const next = await listPage(rows.at(-1));
       if (request !== epoch.current) return;
       setRows((old) => [
         ...old,
-        ...page.filter((t) => !old.some((o) => o.id === t.id)),
+        ...next.page.filter((t) => !old.some((o) => o.id === t.id)),
       ]);
-      setMore(page.length === 50);
+      setMore(next.more);
     } catch (e) {
       if (request === epoch.current) setError(errorText(e));
     } finally {
       if (request === epoch.current) setLoading(false);
     }
   }
-  return (
-    <section className="module-page inbox-page">
-      <div className="page-heading">
-        <div>
-          <div className="project-context">Customer conversations</div>
-          <h1>Inbox</h1>
-          <p>Email, customer context, and the next step.</p>
+  if (!actions)
+    return (
+      <section className="module-page" aria-labelledby="inbox-title">
+        <div className="page-heading">
+          <div>
+            <h1 id="inbox-title">Inbox</h1>
+            <p>Shared customer email with reviewed replies.</p>
+          </div>
         </div>
-        {actions && (
-          <button onClick={() => setSettings((v) => !v)}>
-            {settings ? "Close connections" : "Connections"}
-          </button>
-        )}
-      </div>
-      {!actions ? (
-        <div className="inbox-empty">
-          <Envelope size={32} />
-          <h2>Connect a customer mailbox</h2>
+        <div className="empty-state">
+          <Envelope size={20} aria-hidden="true" />
+          <h2>Sign in to connect a mailbox</h2>
           <p>
-            Sign in to a configured workspace to connect Gmail, share mailbox
-            access, and review replies. This preview does not read or send mail.
+            This demo does not read or send mail. In a signed-in workspace you
+            connect Gmail, share a mailbox and review each reply before it
+            sends.
           </p>
         </div>
-      ) : (
-        <>
-          {(error || mutation.error) && (
-            <p role="alert">{error || mutation.error}</p>
+      </section>
+    );
+  const canManage = actions.permissions.includes("inbox:manage");
+  const filtered = !!view.query || !!view.status || view.assignment !== "any";
+  const names = new Map(members?.map((m) => [m.id, m.name]));
+  // Opened from the page body, so the control that had focus is about to go.
+  function openConnections() {
+    change({ ...view, view: "connections" });
+    requestAnimationFrame(() => title.current?.focus());
+  }
+  function openMailbox(id?: string) {
+    const { mailboxId: _, ...rest } = view;
+    change({
+      ...rest,
+      view: "conversations",
+      ...(id ? { mailboxId: id } : {}),
+    });
+    navigation?.close();
+  }
+  const nav = (
+    <nav aria-label="Inbox views">
+      <div className="side-nav-group">
+        <p className="side-nav-label">Mailboxes</p>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={!connections && !mailbox ? "page" : undefined}
+          onClick={() => openMailbox()}
+        >
+          <Tray size={16} aria-hidden="true" />
+          <span>All mailboxes</span>
+        </button>
+        {setup?.mailboxes.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            className="side-nav-item"
+            aria-current={
+              !connections && mailbox?.id === m.id ? "page" : undefined
+            }
+            onClick={() => openMailbox(m.id)}
+          >
+            <Envelope size={16} aria-hidden="true" />
+            <span>{m.name}</span>
+          </button>
+        ))}
+      </div>
+      <div className="side-nav-group">
+        <p className="side-nav-label">Manage</p>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={connections ? "page" : undefined}
+          onClick={() => {
+            change({ ...view, view: "connections" });
+            navigation?.close();
+          }}
+        >
+          <Plugs size={16} aria-hidden="true" />
+          <span>Connections</span>
+        </button>
+      </div>
+    </nav>
+  );
+  const notices = (
+    <>
+      {(error || mutation.error) && (
+        <p role="alert" className="notice danger">
+          <Warning size={16} aria-hidden="true" />
+          <span>{error || mutation.error}</span>
+        </p>
+      )}
+      {/* With no mailbox yet, the list's empty state says this instead. */}
+      {setup &&
+        !setup.configured &&
+        (setup.mailboxes.length > 0 || (connections && canManage)) && (
+          <p role="status" className="notice warn">
+            <Warning size={16} aria-hidden="true" />
+            <span>
+              Google mail is not configured on this server. Mailboxes cannot
+              connect or sync until an operator sets the Google OAuth client
+              and the Inbox encryption key.
+            </span>
+          </p>
+        )}
+      {!connections &&
+        boxes.map(
+          (m) =>
+            m.error && (
+              <p role="status" className="notice warn" key={m.id}>
+                <Warning size={16} aria-hidden="true" />
+                <span>{mailbox ? m.error : `${m.name}: ${m.error}`}</span>
+              </p>
+            ),
+        )}
+    </>
+  );
+  const loadingMailboxes = !setup && !error && (
+    <p className="module-status" role="status">
+      Loading mailboxes…
+    </p>
+  );
+  return (
+    <section className="module-page inbox-page" aria-labelledby="inbox-title">
+      {navigation?.render(nav)}
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="inbox-title" ref={title} tabIndex={-1}>
+            {connections ? "Connections" : (mailbox?.name ?? "All mailboxes")}
+          </h1>
+          {connections
+            ? setup && <span className="count">{setup.mailboxes.length}</span>
+            : boxes.length > 0 &&
+              !loading && (
+                <span className="count">
+                  {rows.length}
+                  {more ? "+" : ""}
+                </span>
+              )}
+          {!connections && mailbox && (
+            <>
+              {!mailbox.connected ? (
+                <span className="badge">Not connected</span>
+              ) : (
+                !mailbox.enabled && <span className="badge warn">Paused</span>
+              )}
+              {mailbox.email && (
+                <span className="view-header-meta">{mailbox.email}</span>
+              )}
+            </>
           )}
-          {settings && (
+        </div>
+        <div className="toolbar-actions">
+          <button
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) setRevision((v) => v + 1);
+            }}
+          >
+            Refresh
+          </button>
+          {!connections &&
+            mailbox &&
+            actions.permissions.includes("inbox:write") && (
+              <button
+                className="quiet"
+                disabled={
+                  mutation.busy ||
+                  !mailbox.connected ||
+                  !mailbox.enabled ||
+                  mailbox.syncRequested
+                }
+                onClick={() =>
+                  void mutation.run(
+                    "inbox.mailbox.sync",
+                    { id: mailbox.id, expectedVersion: mailbox.version },
+                    () => setRevision((v) => v + 1),
+                  )
+                }
+              >
+                {mailbox.syncRequested ? "Sync queued" : "Sync now"}
+              </button>
+            )}
+        </div>
+      </header>
+      {connections ? (
+        <div className="view-body reading narrow">
+          {notices}
+          {loadingMailboxes}
+          {setup && (
             <MailboxSettings
               actions={actions}
               setup={setup}
+              members={members}
               changed={() => setRevision((v) => v + 1)}
+              {...(confirm ? { confirm } : {})}
             />
           )}
-          {!setup.configured && (
-            <p className="inbox-notice">
-              Google mail is not configured. An operator must configure OAuth
-              and encryption before a mailbox can connect.
-            </p>
-          )}
-          <div className="inbox-layout">
-            <aside className="inbox-mailboxes" aria-label="Mailboxes">
-              <h2>Mailboxes</h2>
-              {setup.mailboxes.map((m) => (
-                <button
-                  key={m.id}
-                  className={mailbox?.id === m.id ? "selected" : ""}
-                  aria-pressed={mailbox?.id === m.id}
-                  onClick={() => change({ ...view, mailboxId: m.id })}
-                >
-                  <Envelope size={17} />
-                  <span>
-                    {m.name}
-                    <small>{m.email ?? "Not connected"}</small>
-                  </span>
-                </button>
-              ))}
-              {!setup.mailboxes.length && (
-                <p>
-                  No mailboxes have been shared with you. Owners can add one in
-                  Connections.
-                </p>
-              )}
-            </aside>
-            <div className="inbox-list">
-              <div className="inbox-toolbar">
-                <label>
-                  <span className="sr-only">Search conversations</span>
-                  <input
-                    aria-label="Search conversations"
-                    placeholder="Search conversations…"
-                    value={view.query}
-                    maxLength={200}
-                    onChange={(e) => change({ ...view, query: e.target.value })}
-                  />
-                </label>
+        </div>
+      ) : (
+        <>
+          {notices}
+          {boxes.length > 0 && (
+            <div className="view-toolbar">
+              <label className="search">
+                <MagnifyingGlass size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  aria-label="Search conversations"
+                  placeholder="Search subjects and previews…"
+                  value={view.query}
+                  maxLength={200}
+                  onChange={(e) => change({ ...view, query: e.target.value })}
+                />
+              </label>
+              <div className="view-toolbar-group">
                 <select
                   aria-label="Conversation status"
+                  className={`quiet${view.status ? " is-active" : ""}`}
                   value={view.status}
                   onChange={(e) =>
                     change({
@@ -220,12 +416,15 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
                   }
                 >
                   <option value="">All statuses</option>
-                  {["open", "waiting", "resolved"].map((s) => (
-                    <option key={s}>{s}</option>
+                  {Object.entries(threadStatus).map(([value, s]) => (
+                    <option key={value} value={value}>
+                      {s.label}
+                    </option>
                   ))}
                 </select>
                 <select
                   aria-label="Conversation assignment"
+                  className={`quiet${view.assignment !== "any" ? " is-active" : ""}`}
                   value={view.assignment}
                   onChange={(e) =>
                     change({
@@ -238,95 +437,201 @@ function InboxPage({ actions, records, viewState }: ModulePageProps) {
                   <option value="mine">Assigned to me</option>
                   <option value="unassigned">Unassigned</option>
                 </select>
+              </div>
+            </div>
+          )}
+          <div className="view-body" aria-busy={loading}>
+            {loadingMailboxes}
+            {rows.length > 0 && (
+              <table className="list-table inbox-table">
+                <thead>
+                  <tr>
+                    <th>Conversation</th>
+                    {!mailbox && <th className="inbox-wide">Mailbox</th>}
+                    <th className="inbox-status">Status</th>
+                    <th className="inbox-wide">Assignee</th>
+                    <th className="col-optional">Linked work</th>
+                    <th className="inbox-updated">Updated</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((t) => (
+                    <tr key={t.id}>
+                      <td className="inbox-conversation">
+                        <button
+                          className="record-link"
+                          onClick={() =>
+                            records?.open({
+                              module: "inbox",
+                              type: "thread",
+                              id: t.id,
+                            })
+                          }
+                        >
+                          <span>{t.subject || "(No subject)"}</span>
+                          {t.snippet && (
+                            <span className="inbox-snippet">{t.snippet}</span>
+                          )}
+                        </button>
+                      </td>
+                      {!mailbox && (
+                        <td className="inbox-wide muted">
+                          {boxes.find((m) => m.id === t.mailboxId)?.name}
+                        </td>
+                      )}
+                      <td className="inbox-status">
+                        <span className={`badge ${threadStatus[t.status].tone}`}>
+                          {threadStatus[t.status].label}
+                        </span>
+                      </td>
+                      <td
+                        className={`inbox-wide${t.assigneeId ? "" : " muted"}`}
+                      >
+                        <span className="inbox-assignee">
+                          <Avatar
+                            name={names.get(t.assigneeId ?? "")}
+                            size={18}
+                          />
+                          <span>
+                            {t.assigneeId
+                              ? (names.get(t.assigneeId) ?? "Assigned")
+                              : "Unassigned"}
+                          </span>
+                        </span>
+                      </td>
+                      <td className="col-optional muted">
+                        {[t.ticketId && "Ticket", t.taskId && "Task"]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </td>
+                      <td className="inbox-updated">
+                        <time dateTime={t.updatedAt}>
+                          {formatDateTime(t.updatedAt)}
+                        </time>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+            {setup && !rows.length && loading && (
+              <p className="module-status" role="status">
+                Loading conversations…
+              </p>
+            )}
+            {setup && !rows.length && !loading && !error && (
+              <div className="empty-state">
+                <Envelope size={20} aria-hidden="true" />
+                {!boxes.length ? (
+                  !setup.configured ? (
+                    <>
+                      <h2>Mail is not set up yet</h2>
+                      <p>
+                        An operator sets the Google OAuth client and the Inbox
+                        encryption key on this server. After that, a workspace
+                        owner adds a mailbox in Connections.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <h2>No mailboxes yet</h2>
+                      <p>
+                        {canManage
+                          ? "Add a mailbox and connect its Google account. Customer conversations from that address appear here."
+                          : "No mailbox is shared with you. A workspace owner can add one in Connections and share it with you."}
+                      </p>
+                      {canManage && (
+                        <button className="primary" onClick={openConnections}>
+                          Open connections
+                        </button>
+                      )}
+                    </>
+                  )
+                ) : filtered ? (
+                  <>
+                    <h2>No matching conversations</h2>
+                    <p>Change the search or the filters to see more.</p>
+                  </>
+                ) : !mailbox ? (
+                  <>
+                    <h2>No conversations yet</h2>
+                    <p>
+                      New mail from connected mailboxes appears here after the
+                      next sync.
+                    </p>
+                  </>
+                ) : !mailbox.connected ? (
+                  <>
+                    <h2>This mailbox is not connected</h2>
+                    <p>
+                      {mailbox.canManage
+                        ? "Connect its Google account in Connections to start capturing mail."
+                        : "Its owner can connect a Google account in Connections."}
+                    </p>
+                    {mailbox.canManage && (
+                      <button className="primary" onClick={openConnections}>
+                        Open connections
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <h2>No conversations yet</h2>
+                    <p>
+                      {mailbox.enabled
+                        ? "New mail appears here after the next sync."
+                        : "This mailbox is paused. Its owner can resume it in Connections."}{" "}
+                      Mail from before{" "}
+                      {formatDay(new Date(mailbox.captureSince))} is not
+                      captured.
+                    </p>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+          {boxes.length > 0 && (
+            <div className="view-footer">
+              {mailbox ? (
+                <span>
+                  <span>
+                    {mailbox.lastSyncedAt ? (
+                      <>
+                        Last synced{" "}
+                        <time dateTime={mailbox.lastSyncedAt}>
+                          {formatDateTime(mailbox.lastSyncedAt)}
+                        </time>
+                      </>
+                    ) : (
+                      "Not synced yet"
+                    )}
+                  </span>
+                  {" · "}
+                  <span>
+                    Captures mail from{" "}
+                    <time dateTime={mailbox.captureSince}>
+                      {formatDay(new Date(mailbox.captureSince))}
+                    </time>
+                  </span>
+                </span>
+              ) : (
+                <span>
+                  {boxes.length === 1
+                    ? "1 mailbox"
+                    : `${boxes.length} mailboxes`}
+                </span>
+              )}
+              {more && (
                 <button
                   className="quiet"
                   disabled={loading}
-                  onClick={() => setRevision((v) => v + 1)}
+                  onClick={() => void loadMore()}
                 >
-                  Refresh
-                </button>
-              </div>
-              {mailbox && (
-                <div className="inbox-caption">
-                  <span>
-                    {mailbox.lastSyncedAt
-                      ? `Last synchronized ${new Date(mailbox.lastSyncedAt).toLocaleString()}`
-                      : "No synchronization completed"}{" "}
-                    · Capture from {mailbox.captureSince.slice(0, 10)}
-                  </span>
-                  {actions.permissions.includes("inbox:write") && (
-                    <button
-                      disabled={
-                        mutation.busy || !mailbox.connected || !mailbox.enabled
-                      }
-                      onClick={() =>
-                        void mutation.run(
-                          "inbox.mailbox.sync",
-                          { id: mailbox.id, expectedVersion: mailbox.version },
-                          () => setRevision((v) => v + 1),
-                        )
-                      }
-                    >
-                      {mailbox.syncRequested ? "Sync queued" : "Sync now"}
-                    </button>
-                  )}
-                </div>
-              )}
-              {mailbox?.error && (
-                <p role="status" className="inbox-notice">
-                  {mailbox.error}
-                </p>
-              )}
-              <div aria-busy={loading}>
-                {rows.map((t) => (
-                  <button
-                    key={t.id}
-                    className="inbox-row"
-                    onClick={() =>
-                      records?.open({
-                        module: "inbox",
-                        type: "thread",
-                        id: t.id,
-                      })
-                    }
-                  >
-                    <div>
-                      <strong>{t.subject || "(No subject)"}</strong>
-                      <span className={`inbox-status ${t.status}`}>
-                        {t.status}
-                      </span>
-                    </div>
-                    <p>{t.snippet || "Open conversation"}</p>
-                    <small>
-                      {new Date(t.updatedAt).toLocaleString()}{" "}
-                      {t.ticketId ? " · Support ticket" : ""}
-                      {t.taskId ? " · Project task" : ""}
-                    </small>
-                  </button>
-                ))}
-                {!rows.length && (
-                  <div className="inbox-empty">
-                    <Envelope size={32} />
-                    <h2>
-                      {loading
-                        ? "Loading conversations…"
-                        : "No conversations here yet"}
-                    </h2>
-                    <p>
-                      {mailbox?.connected
-                        ? "The Inbox worker imports recent mail. Adjust filters or synchronize to check for messages."
-                        : "Connect a mailbox in Connections to start capturing customer conversations."}
-                    </p>
-                  </div>
-                )}
-              </div>
-              {more && (
-                <button disabled={loading} onClick={() => void loadMore()}>
-                  Load more conversations
+                  Load more
                 </button>
               )}
             </div>
-          </div>
+          )}
         </>
       )}
     </section>
@@ -336,8 +641,9 @@ export const webModule: WebModule = {
   manifest,
   title: "Inbox",
   description: "Connected customer email and reviewed replies.",
-  viewLabel: "Customer inbox",
+  viewLabel: "Conversations",
   icon: Envelope,
+  layout: "workspace",
   component: InboxPage,
   records: [
     { type: "thread", title: "Customer conversation", component: InboxRecord },
@@ -367,7 +673,7 @@ export const webModule: WebModule = {
           timestamp: thread.updatedAt,
           title: thread.subject || "(No subject)",
           ...(thread.snippet ? { summary: thread.snippet } : {}),
-          badge: thread.status,
+          badge: threadStatus[thread.status].label,
           recordRef: { module: "inbox", type: "thread", id: thread.id },
         }));
       },

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { createHmac, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
@@ -82,7 +82,7 @@ async function assertNoHorizontalOverflow(page: Page) {
   expect(fits).toBe(true);
 }
 
-test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycles, Views, and collapsible Projects", async ({
+test("Linear sidebar navigates Triage, My tasks, Active fallback, Backlog, Cycles, Views, and collapsible Projects", async ({
   page,
 }) => {
   const errors: string[] = [];
@@ -159,10 +159,10 @@ test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycl
     page.getByRole("button", { name: pendingTriageTask.title, exact: true }),
   ).toBeVisible();
 
-  // My Issues
-  await sidebar.getByRole("button", { name: "My Issues", exact: true }).click();
+  // My tasks
+  await sidebar.getByRole("button", { name: "My tasks", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "My Issues", exact: true }),
+    page.getByRole("heading", { name: "My tasks", exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: myActiveTask.title, exact: true }),
@@ -220,14 +220,16 @@ test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycl
     page.getByRole("button", { name: backlogTask.title, exact: true }),
   ).toHaveCount(0);
   const savedViewName = `High focus ${suffix}`;
-  await page
+  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  const saveView = page.getByRole("dialog", { name: "Save view", exact: true });
+  await saveView
     .getByLabel("New saved view name", { exact: true })
     .fill(savedViewName);
-  await page.getByRole("button", { name: "Save view", exact: true }).click();
+  await saveView.getByRole("button", { name: "Save view", exact: true }).click();
   await expect(
     page.getByRole("button", { name: savedViewName, exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "All issues", exact: true }).click();
+  await page.getByRole("button", { name: "All tasks", exact: true }).click();
   await expect(
     page.getByRole("button", { name: backlogTask.title, exact: true }),
   ).toBeVisible();
@@ -238,11 +240,14 @@ test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycl
   await page
     .getByRole("button", { name: `Delete view ${savedViewName}`, exact: true })
     .click();
+  await page
+    .getByRole("button", { name: "Delete saved view", exact: true })
+    .click();
   await expect(
     page.getByRole("button", { name: savedViewName, exact: true }),
   ).toHaveCount(0);
 
-  // Collapsible Projects tree -> Issues / Cycles / Milestones
+  // Collapsible Projects tree -> Tasks / Cycles / Milestones
   const projectsToggle = sidebar.getByRole("button", {
     name: "Projects",
     exact: true,
@@ -258,7 +263,7 @@ test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycl
     .filter({ hasText: projectA.name });
   await projectNodeBtn.click();
   await expect(
-    sidebar.getByRole("button", { name: `${projectA.name} issues`, exact: true }),
+    sidebar.getByRole("button", { name: `${projectA.name} tasks`, exact: true }),
   ).toBeVisible();
   await sidebar
     .getByRole("button", { name: `${projectA.name} cycles`, exact: true })
@@ -274,7 +279,7 @@ test("Linear sidebar navigates Triage, My Issues, Active fallback, Backlog, Cycl
   ).toBeVisible();
   await expect(page.locator(".milestones-view")).toContainText(projectA.name);
   await sidebar
-    .getByRole("button", { name: `${projectA.name} issues`, exact: true })
+    .getByRole("button", { name: `${projectA.name} tasks`, exact: true })
     .click();
   await expect(
     page.getByRole("heading", { name: projectA.name, exact: true }),
@@ -312,7 +317,7 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
   let createDialog = page.getByRole("dialog", { name: "New cycle", exact: true });
   await expect(createDialog).toBeVisible();
   await createDialog
-    .getByLabel("Cycle name (optional)", { exact: true })
+    .getByLabel("Cycle name", { exact: true })
     .fill(`Sprint 1 ${suffix}`);
   await createDialog.getByLabel("Start date", { exact: true }).fill("2027-02-01");
   await createDialog.getByLabel("End date", { exact: true }).fill("2027-02-14");
@@ -324,7 +329,7 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
   await page.getByRole("button", { name: "New cycle", exact: true }).click();
   createDialog = page.getByRole("dialog", { name: "New cycle", exact: true });
   await createDialog
-    .getByLabel("Cycle name (optional)", { exact: true })
+    .getByLabel("Cycle name", { exact: true })
     .fill(`Sprint 2 ${suffix}`);
   await createDialog.getByLabel("Start date", { exact: true }).fill("2027-02-15");
   await createDialog.getByLabel("End date", { exact: true }).fill("2027-02-28");
@@ -332,24 +337,22 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
   await createDialog.getByRole("button", { name: "Create cycle", exact: true }).click();
   await expect(createDialog).toBeHidden();
 
-  const sprint1Card = page
-    .locator(".cycle-card")
-    .filter({ hasText: `Sprint 1 ${suffix}` });
-  const sprint2Card = page
-    .locator(".cycle-card")
-    .filter({ hasText: `Sprint 2 ${suffix}` });
-  await expect(sprint1Card).toBeVisible();
-  await expect(sprint2Card).toBeVisible();
+  const cycleRows = page
+    .getByRole("table", { name: "Cycles", exact: true })
+    .locator("tbody tr");
+  const sprint1Row = cycleRows.filter({ hasText: `Sprint 1 ${suffix}` });
+  const sprint2Row = cycleRows.filter({ hasText: `Sprint 2 ${suffix}` });
+  await expect(sprint1Row).toBeVisible();
+  await expect(sprint2Row).toBeVisible();
 
-  // Activate Sprint 1
-  await sprint1Card
+  // Activate Sprint 1: select it, then use the action beside its tasks.
+  await sprint1Row
+    .getByRole("button", { name: `Sprint 1 ${suffix}`, exact: true })
+    .click();
+  await page
     .getByRole("button", { name: "Activate cycle", exact: true })
     .click();
-  await expect(
-    page
-      .getByRole("region", { name: "Active cycle", exact: true })
-      .locator(".cycle-card"),
-  ).toContainText(`Sprint 1 ${suffix}`);
+  await expect(sprint1Row).toContainText("Active");
 
   const cycles = await action<{ id: string; name: string }[]>(
     page,
@@ -394,12 +397,16 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
 
   // Return to Cycles and complete Sprint 1 rolling unfinished into Sprint 2
   await sidebar.getByRole("button", { name: "Cycles", exact: true }).click();
-  const activeCard = page
-    .getByRole("region", { name: "Active cycle", exact: true })
-    .locator(".cycle-card")
-    .filter({ hasText: `Sprint 1 ${suffix}` });
-  await expect(activeCard).toContainText("1 / 2 done (50%)");
-  await activeCard
+  await expect(sprint1Row).toContainText("Active");
+  await expect(sprint1Row).toContainText("1 / 2");
+  await expect(sprint1Row.getByRole("progressbar")).toHaveAttribute(
+    "aria-valuenow",
+    "50",
+  );
+  await sprint1Row
+    .getByRole("button", { name: `Sprint 1 ${suffix}`, exact: true })
+    .click();
+  await page
     .getByRole("button", { name: "Complete cycle", exact: true })
     .click();
 
@@ -407,7 +414,7 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
     name: `Complete Sprint 1 ${suffix}`,
     exact: true,
   });
-  await expect(completeDialog).toContainText("1 unfinished issue will roll over");
+  await expect(completeDialog).toContainText("1 unfinished task will roll over");
   await completeDialog
     .getByLabel("Rollover target cycle", { exact: true })
     .selectOption(sprint2.id);
@@ -422,19 +429,10 @@ test("Cycles create, activate, and atomically roll over unfinished tasks on comp
   await expect(completeDialog).toBeHidden();
 
   await expect(
-    page.getByRole("status").filter({ hasText: "Rolled over 1 unfinished issue" }),
+    page.getByRole("status").filter({ hasText: "Rolled over 1 unfinished task" }),
   ).toBeVisible();
-  await expect(
-    page
-      .getByRole("region", { name: "Active cycle", exact: true })
-      .locator(".cycle-card"),
-  ).toContainText(`Sprint 2 ${suffix}`);
-  await expect(
-    page
-      .getByRole("region", { name: "Completed", exact: true })
-      .locator(".cycle-card")
-      .filter({ hasText: `Sprint 1 ${suffix}` }),
-  ).toBeVisible();
+  await expect(sprint2Row).toContainText("Active");
+  await expect(sprint1Row).toContainText("Completed");
 
   // Verify server-side atomic rollover: unfinished -> Sprint 2, finished -> Sprint 1
   const afterUnfinished = await action<{ cycleId: string | null }>(
@@ -504,22 +502,23 @@ test("Milestones create, track task progress, and clear tasks cleanly on delete"
     .fill("All release gates verified");
   await dialog.getByLabel("Target date", { exact: true }).fill("2027-09-01");
   await dialog.getByLabel("Milestone status", { exact: true }).selectOption("active");
-  await dialog.getByRole("button", { name: "Save milestone", exact: true }).click();
+  await dialog.getByRole("button", { name: "Create milestone", exact: true }).click();
   await expect(dialog).toBeHidden();
 
   const card = page
-    .locator(".milestone-card")
+    .getByRole("table", { name: "Milestones", exact: true })
+    .locator("tbody tr")
     .filter({ hasText: milestoneName });
   await expect(card).toBeVisible();
-  await expect(card).toContainText("0 / 0 done (0%)");
+  await expect(card).toContainText("0 / 0");
 
   // Assign the task to the milestone via Side-Peek property rail Combobox
   await sidebar
-    .getByRole("button", { name: `${project.name} issues`, exact: true })
+    .getByRole("button", { name: `${project.name} tasks`, exact: true })
     .click();
   await page.getByRole("button", { name: "List", exact: true }).click();
   await page.getByRole("button", { name: task.title, exact: true }).click();
-  const peek = page.getByRole("dialog", { name: "Task details", exact: true });
+  const peek = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(peek).toBeVisible();
   await peek.getByRole("button", { name: "Milestone", exact: true }).click();
   const msPopover = page.getByRole("dialog", { name: "Milestone", exact: true });
@@ -531,27 +530,35 @@ test("Milestones create, track task progress, and clear tasks cleanly on delete"
   await sidebar
     .getByRole("button", { name: `${project.name} milestones`, exact: true })
     .click();
-  await expect(card).toContainText("0 / 1 done (0%)");
+  await expect(card).toContainText("0 / 1");
   const bar = page.getByRole("progressbar", {
     name: `${milestoneName} progress`,
     exact: true,
   });
   await expect(bar).toHaveAttribute("aria-valuenow", "0");
 
-  // Mark task done via inline status popover in the milestone issues list
-  const msPanel = page.locator(".milestone-issues-panel");
+  // Mark task done via inline status popover in the milestone task list
+  const msPanel = page.locator(".milestones-view .issue-tracker");
   const taskRow = msPanel.locator(".issue-row").filter({ hasText: task.title });
   await taskRow.getByRole("button", { name: /^Status:/ }).click();
   await page
-    .getByRole("listbox", { name: `Status for ${task.title}`, exact: true })
-    .getByRole("option", { name: "Done", exact: true })
+    .getByRole("dialog", { name: `Status for ${task.title}`, exact: true })
+    .getByRole("button", { name: "Done", exact: true })
     .click();
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
-  await expect(card).toContainText("1 / 1 done (100%)");
+  await expect(card).toContainText("1 / 1");
   await expect(bar).toHaveAttribute("aria-valuenow", "100");
 
   // Delete milestone -> clears task.milestoneId cleanly
-  await card
+  await page
+    .getByRole("button", { name: "Edit milestone", exact: true })
+    .click();
+  await page
+    .getByRole("dialog", { name: "Edit milestone", exact: true })
+    .getByRole("button", { name: "Delete milestone", exact: true })
+    .click();
+  // The edit form closes and the confirmation asks before deleting.
+  await page
     .getByRole("button", { name: "Delete milestone", exact: true })
     .click();
   await expect(
@@ -588,7 +595,11 @@ test("Triage queue resolves pending items with Accept, Decline, Duplicate, and S
       title: `Original issue ${suffix}`,
     },
   );
-  const toAccept = await action<{ id: string; title: string }>(
+  const toAccept = await action<{
+    id: string;
+    identifier: string;
+    title: string;
+  }>(
     page,
     "projects.task.create",
     {
@@ -597,7 +608,11 @@ test("Triage queue resolves pending items with Accept, Decline, Duplicate, and S
       triageState: "pending",
     },
   );
-  const toDecline = await action<{ id: string; title: string }>(
+  const toDecline = await action<{
+    id: string;
+    identifier: string;
+    title: string;
+  }>(
     page,
     "projects.task.create",
     {
@@ -635,36 +650,35 @@ test("Triage queue resolves pending items with Accept, Decline, Duplicate, and S
     page.getByRole("heading", { name: "Triage", exact: true }),
   ).toBeVisible();
 
-  const pendingList = page.getByRole("list", {
-    name: "pending triage issues",
-    exact: true,
-  });
+  const pendingRows = page
+    .getByRole("table", { name: "pending triage tasks", exact: true })
+    .locator("tbody tr");
+  const more = (row: Locator, task: { identifier: string }) =>
+    row.getByRole("button", {
+      name: `Triage ${task.identifier}`,
+      exact: true,
+    });
 
   // Accept
-  await pendingList
-    .locator(".triage-card")
-    .filter({ hasText: toAccept.title })
-    .getByRole("button", { name: "Accept", exact: true })
-    .click();
-  await expect(
-    pendingList.locator(".triage-card").filter({ hasText: toAccept.title }),
-  ).toHaveCount(0);
+  await more(pendingRows.filter({ hasText: toAccept.title }), toAccept).click();
+  await page.getByRole("button", { name: "Accept", exact: true }).click();
+  await expect(pendingRows.filter({ hasText: toAccept.title })).toHaveCount(0);
 
   // Decline
-  await pendingList
-    .locator(".triage-card")
-    .filter({ hasText: toDecline.title })
-    .getByRole("button", { name: "Decline", exact: true })
-    .click();
-  await expect(
-    pendingList.locator(".triage-card").filter({ hasText: toDecline.title }),
-  ).toHaveCount(0);
+  await more(pendingRows.filter({ hasText: toDecline.title }), toDecline).click();
+  await page.getByRole("button", { name: "Decline", exact: true }).click();
+  await expect(pendingRows.filter({ hasText: toDecline.title })).toHaveCount(
+    0,
+  );
 
   // Duplicate
-  const dupCard = pendingList
-    .locator(".triage-card")
-    .filter({ hasText: toDuplicate.title });
-  await dupCard.getByRole("button", { name: "Duplicate", exact: true }).click();
+  await more(
+    pendingRows.filter({ hasText: toDuplicate.title }),
+    toDuplicate,
+  ).click();
+  await page
+    .getByRole("button", { name: "Mark as duplicate…", exact: true })
+    .click();
   const dupPopover = page.getByRole("dialog", {
     name: `Mark ${toDuplicate.identifier} as duplicate`,
     exact: true,
@@ -688,14 +702,12 @@ test("Triage queue resolves pending items with Accept, Decline, Duplicate, and S
     .getByRole("button", { name: "Confirm duplicate", exact: true })
     .click();
   await expect(
-    pendingList.locator(".triage-card").filter({ hasText: toDuplicate.title }),
+    pendingRows.filter({ hasText: toDuplicate.title }),
   ).toHaveCount(0);
 
   // Snooze -> verify in Snoozed tab
-  const snoozeCard = pendingList
-    .locator(".triage-card")
-    .filter({ hasText: toSnooze.title });
-  await snoozeCard.getByRole("button", { name: "Snooze", exact: true }).click();
+  await more(pendingRows.filter({ hasText: toSnooze.title }), toSnooze).click();
+  await page.getByRole("button", { name: "Snooze…", exact: true }).click();
   const snoozePopover = page.getByRole("dialog", {
     name: `Snooze ${toSnooze.identifier}`,
     exact: true,
@@ -704,19 +716,16 @@ test("Triage queue resolves pending items with Accept, Decline, Duplicate, and S
     .getByLabel(`Snooze until for ${toSnooze.identifier}`, { exact: true })
     .fill("2028-04-01");
   await snoozePopover
-    .getByRole("button", { name: "Snooze issue", exact: true })
+    .getByRole("button", { name: "Snooze task", exact: true })
     .click();
-  await expect(
-    pendingList.locator(".triage-card").filter({ hasText: toSnooze.title }),
-  ).toHaveCount(0);
+  await expect(pendingRows.filter({ hasText: toSnooze.title })).toHaveCount(0);
 
-  await page.getByRole("tab", { name: "Snoozed", exact: true }).click();
-  const snoozedList = page.getByRole("list", {
-    name: "snoozed triage issues",
-    exact: true,
-  });
+  await page.getByRole("button", { name: "Snoozed", exact: true }).click();
   await expect(
-    snoozedList.locator(".triage-card").filter({ hasText: toSnooze.title }),
+    page
+      .getByRole("table", { name: "snoozed triage tasks", exact: true })
+      .locator("tbody tr")
+      .filter({ hasText: toSnooze.title }),
   ).toBeVisible();
 
   // Verify persisted backend triage states
@@ -792,6 +801,10 @@ test("Issue canvas supports full-page & peek, auto-save title/Tiptap description
 
     await ownerPage.goto("/github");
     await ownerPage
+      .getByRole("navigation", { name: "GitHub views" })
+      .getByRole("button", { name: "Repositories", exact: true })
+      .click();
+    await ownerPage
       .getByRole("button", { name: "Connect a repository", exact: true })
       .click();
     const repoDialog = ownerPage.getByRole("dialog", {
@@ -856,7 +869,7 @@ test("Issue canvas supports full-page & peek, auto-save title/Tiptap description
   await page.getByRole("button", { name: "List", exact: true }).click();
   await page.getByRole("button", { name: task.title, exact: true }).click();
 
-  const peek = page.getByRole("dialog", { name: "Task details", exact: true });
+  const peek = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(peek).toBeVisible();
   await expect(peek.locator("article.task-canvas.is-peek")).toBeVisible();
   await expect(
@@ -889,17 +902,17 @@ test("Issue canvas supports full-page & peek, auto-save title/Tiptap description
     page.getByRole("textbox", { name: "Description", exact: true }),
   ).toContainText(`Auto-saved markdown body ${suffix}`);
 
-  // Interactive sub-issue checklist + "+ Add sub-issue"
+  // Interactive subtask checklist + "+ Add subtask"
   const subSection = page.getByRole("region", {
-    name: "Sub-issues",
+    name: "Subtasks",
     exact: true,
   });
   const subTitle = `Verify sub-task ${suffix}`;
   await subSection
-    .getByLabel("Add sub-issue title", { exact: true })
+    .getByLabel("Add subtask title", { exact: true })
     .fill(subTitle);
   await subSection
-    .getByRole("button", { name: "Add sub-issue", exact: true })
+    .getByRole("button", { name: "Add subtask", exact: true })
     .click();
   await expect(subSection).toContainText(subTitle);
   await expect(subSection).toContainText("0 / 1 done");
@@ -1049,13 +1062,13 @@ test("Issue canvas supports full-page & peek, auto-save title/Tiptap description
       .filter({ hasText: "Notify @Browser owner" }),
   ).toBeVisible();
 
-  // Stream filter tabs (Comments / Activity / All)
-  await activityRegion.getByRole("tab", { name: "Activity", exact: true }).click();
+  // Stream filter (Comments / Activity / All)
+  await activityRegion.getByRole("button", { name: "Activity", exact: true }).click();
   await expect(activityRegion).toContainText("Created");
   await expect(activityRegion.locator(".task-comment-item")).toHaveCount(0);
-  await activityRegion.getByRole("tab", { name: "Comments", exact: true }).click();
+  await activityRegion.getByRole("button", { name: "Comments", exact: true }).click();
   await expect(activityRegion.locator(".task-comment-item")).toHaveCount(2);
-  await activityRegion.getByRole("tab", { name: "All", exact: true }).click();
+  await activityRegion.getByRole("button", { name: "All", exact: true }).click();
 
   // Live GitHub PR pills via webhook + SSE invalidation
   const prPayload = (fields: object, actionKind = "opened") => ({
@@ -1080,10 +1093,8 @@ test("Issue canvas supports full-page & peek, auto-save title/Tiptap description
   await deliverGitHubWebhook(page, "pull_request", prPayload({}));
   const ghRegion = page.getByRole("region", { name: "GitHub", exact: true });
   await expect(
-    ghRegion.getByRole("button", {
-      name: "#42 Add Linear canvas PR pill",
-      exact: true,
-    }),
+    // The row's name also carries the repository and the state.
+    ghRegion.getByRole("button", { name: "#42 Add Linear canvas PR pill" }),
   ).toBeVisible({ timeout: 10_000 });
   await expect(ghRegion).toContainText(`example-org/${repoName}`);
   await expect(ghRegion).toContainText("Open");
@@ -1187,8 +1198,8 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
   // Inline Priority popover
   await row1.getByRole("button", { name: /^Priority:/ }).click();
   await page
-    .getByRole("listbox", { name: `Priority for ${task1.title}`, exact: true })
-    .getByRole("option", { name: /High/ })
+    .getByRole("dialog", { name: `Priority for ${task1.title}`, exact: true })
+    .getByRole("button", { name: /High/ })
     .click();
   await expect(
     page.getByRole("status").filter({ hasText: "set to High" }),
@@ -1197,8 +1208,8 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
   // Inline Status popover
   await row1.getByRole("button", { name: /^Status:/ }).click();
   await page
-    .getByRole("listbox", { name: `Status for ${task1.title}`, exact: true })
-    .getByRole("option", { name: "In progress", exact: true })
+    .getByRole("dialog", { name: `Status for ${task1.title}`, exact: true })
+    .getByRole("button", { name: "In progress", exact: true })
     .click();
   await expect(
     page.getByRole("status").filter({ hasText: "set to In progress" }),
@@ -1219,8 +1230,8 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
   // Inline Cycle popover
   await row1.getByRole("button", { name: "Cycle", exact: true }).click();
   await page
-    .getByRole("listbox", { name: `Cycle for ${task1.title}`, exact: true })
-    .getByRole("option", { name: new RegExp(cycle.name) })
+    .getByRole("dialog", { name: `Cycle for ${task1.title}`, exact: true })
+    .getByRole("button", { name: new RegExp(cycle.name) })
     .click();
   await expect(row1).toContainText(cycle.name);
 
@@ -1232,15 +1243,15 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
     .click();
   await expect(row1).toContainText("Browser editor");
 
-  // Multi-select checkboxes + floating bulk bar
+  // Multi-select checkboxes + the selection bar above the list
   await page
     .getByRole("checkbox", { name: `Select task: ${task1.title}`, exact: true })
     .check();
   await page
     .getByRole("checkbox", { name: `Select task: ${task2.title}`, exact: true })
     .check();
-  const bulkBar = page.getByRole("region", {
-    name: "Bulk task actions",
+  const bulkBar = page.getByRole("group", {
+    name: "Selected tasks",
     exact: true,
   });
   await expect(bulkBar).toBeVisible();
@@ -1248,8 +1259,8 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
 
   await bulkBar.getByRole("button", { name: "Priority", exact: true }).click();
   await page
-    .getByRole("listbox", { name: "Bulk priority", exact: true })
-    .getByRole("option", { name: /Urgent/ })
+    .getByRole("dialog", { name: "Bulk priority", exact: true })
+    .getByRole("button", { name: /Urgent/ })
     .click();
   await expect(
     page.getByRole("status").filter({ hasText: "2 tasks set to Urgent" }),
@@ -1257,14 +1268,16 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
 
   await bulkBar.getByRole("button", { name: "Status", exact: true }).click();
   await page
-    .getByRole("listbox", { name: "Bulk status", exact: true })
-    .getByRole("option", { name: "In review", exact: true })
+    .getByRole("dialog", { name: "Bulk status", exact: true })
+    .getByRole("button", { name: "In review", exact: true })
     .click();
   await expect(
     page.getByRole("status").filter({ hasText: "2 tasks moved to In review" }),
   ).toBeVisible();
 
-  await bulkBar.getByRole("button", { name: "Clear", exact: true }).click();
+  await bulkBar
+    .getByRole("button", { name: "Clear task selection", exact: true })
+    .click();
   await expect(bulkBar).toHaveCount(0);
 
   // Global C shortcut from Home -> navigates to /projects?quickCreate=1 and opens Quick Create with "Create more"
@@ -1284,7 +1297,7 @@ test("Inline row popovers, floating bulk bar, and global C quick-create with Cre
 
   // Ensure project dropdown has resolved before filling
   const saveBtn = quickDialog.getByRole("button", {
-    name: "Save task",
+    name: "Create task",
     exact: true,
   });
   await expect(saveBtn).toBeEnabled();
@@ -1463,7 +1476,10 @@ test("visual QA captures Linear sidebar/list, Triage, Cycles, and Full-Page Issu
 
   await sidebar.getByRole("button", { name: "Cycles", exact: true }).click();
   await expect(
-    page.locator(".cycle-card").filter({ hasText: cycle.name }),
+    page
+      .getByRole("table", { name: "Cycles", exact: true })
+      .locator("tbody tr")
+      .filter({ hasText: cycle.name }),
   ).toBeVisible();
   await setTheme(page, "dark");
   await page.screenshot({

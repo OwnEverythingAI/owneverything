@@ -2,7 +2,10 @@ import {
   WorkspaceMessageCursor,
   WorkspaceMessageResults,
 } from "@owneverything/contracts";
-import type { WebSearchContribution } from "@owneverything/core/web";
+import {
+  formatDateTime,
+  type WebSearchContribution,
+} from "@owneverything/core/web";
 
 export const messageSearch: WebSearchContribution = {
   key: "messages",
@@ -23,7 +26,7 @@ export const messageSearch: WebSearchContribution = {
         reference: { module: "messaging", type: "message", id: row.id },
         title: row.excerpt.slice(0, 200),
         description:
-          `${row.channelName} · ${row.authorName} · ${row.createdAt.slice(0, 10)}${row.parentId ? " · Thread reply" : ""}`.slice(
+          `${row.channelName} · ${row.authorName} · ${formatDateTime(row.createdAt)}${row.parentId ? " · Thread reply" : ""}`.slice(
             0,
             500,
           ),

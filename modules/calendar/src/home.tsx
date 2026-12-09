@@ -1,18 +1,21 @@
 import { useEffect, useState } from "react";
 import { EventRangeResult } from "@owneverything/contracts";
-import type { ModulePageProps } from "@owneverything/core/web";
+import { errorText, type ModulePageProps } from "@owneverything/core/web";
 import {
   dayStart,
-  errorText,
   format,
   localDay,
   occurrenceRecordId,
   onDay,
   responseLabels,
+  responseTones,
   shiftDay,
   whenLabel,
   type Occurrence,
 } from "./web-shared.ts";
+
+/** How many upcoming events the Home view lists after today's. */
+const UPCOMING = 20;
 
 export function CalendarHome({ actions, records }: ModulePageProps) {
   const [items, setItems] = useState<Occurrence[] | null>(null);
@@ -43,9 +46,19 @@ export function CalendarHome({ actions, records }: ModulePageProps) {
     };
   }, [actions, allowed, records?.revision]);
   if (!allowed)
-    return <p className="record-caption">Calendar access is not available for this role.</p>;
-  if (error) return <p role="alert">{error}</p>;
-  if (!items) return <p role="status">Loading calendar…</p>;
+    return <p className="module-empty">Calendar access is not available for this role.</p>;
+  if (error)
+    return (
+      <p className="notice danger" role="alert">
+        {error}
+      </p>
+    );
+  if (!items)
+    return (
+      <p className="module-status" role="status">
+        Loading calendar…
+      </p>
+    );
   const today = localDay(new Date(now));
   const current = items.filter((o) => Date.parse(o.end) > now);
   const todays = current.filter((o) => onDay(o, today));
@@ -53,62 +66,85 @@ export function CalendarHome({ actions, records }: ModulePageProps) {
   const unanswered = new Set(
     current.filter((o) => o.myResponse === "needs_action").map((o) => o.eventId),
   ).size;
-  const row = (o: Occurrence, withDay = false) => (
-    <li key={`${o.eventId}:${o.occurrenceDate}`}>
-      <button
-        className="calendar-home-row"
-        disabled={!records}
-        onClick={() =>
-          records?.open({ module: "calendar", type: "event", id: occurrenceRecordId(o) })
-        }
-      >
-        <span className="calendar-home-when">
-          {withDay && (
-            <small>
-              {format.day(o.allDay ? o.startDate : localDay(new Date(o.start)), {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-              })}
-            </small>
-          )}
-          {whenLabel(o)}
-        </span>
-        <strong>{o.title}</strong>
-        {o.myResponse && (
-          <small className={`calendar-response calendar-response-${o.myResponse}`}>
-            {responseLabels[o.myResponse]}
-          </small>
-        )}
-      </button>
-    </li>
-  );
+  const rows = [...todays, ...upcoming.slice(0, UPCOMING)];
   return (
     <div className="calendar-home">
-      <section aria-labelledby="calendar-today">
-        <h2 id="calendar-today">Today</h2>
-        {todays.length ? (
-          <ul>{todays.map((o) => row(o))}</ul>
-        ) : (
-          <p className="empty-message">Nothing else scheduled today.</p>
-        )}
-      </section>
-      <section aria-labelledby="calendar-upcoming">
-        <h2 id="calendar-upcoming">Next 7 days</h2>
-        {upcoming.length ? (
-          <ul>{upcoming.slice(0, 20).map((o) => row(o, true))}</ul>
-        ) : (
-          <p className="empty-message">No upcoming events.</p>
-        )}
-      </section>
-      <p className="record-caption">
-        {unanswered > 0
-          ? `${unanswered} ${unanswered === 1 ? "invitation awaits" : "invitations await"} your answer. `
-          : ""}
-        Reminders appear in your Inbox; there are no email or push
-        notifications.{" "}
-        <a href="/calendar">Open the calendar</a>
-      </p>
+      <div className="tab-summary">
+        <p>
+          {todays.length ? `${todays.length} today` : "Nothing else today"} · {upcoming.length} in
+          the next 7 days
+          {unanswered > 0 &&
+            ` · ${unanswered} ${unanswered === 1 ? "invitation awaits" : "invitations await"} your answer`}
+        </p>
+        <a className="button-link" href="/calendar">
+          Open calendar
+        </a>
+      </div>
+      {rows.length > 0 ? (
+        <div className="table-scroll">
+          <table className="list-table">
+            <thead>
+              <tr>
+                <th>Event</th>
+                <th className="col-secondary">When</th>
+                <th className="col-optional">Where</th>
+                <th>Your response</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((o) => {
+                const day = o.allDay ? o.startDate : localDay(new Date(o.start));
+                const dateTime = o.allDay ? o.startDate : o.start;
+                const date = onDay(o, today)
+                  ? "Today"
+                  : format.day(day, { weekday: "short", month: "short", day: "numeric" });
+                return (
+                  <tr key={`${o.eventId}:${o.occurrenceDate}`}>
+                    <td className="calendar-home-event">
+                      <button
+                        type="button"
+                        className="record-link"
+                        disabled={!records}
+                        onClick={() =>
+                          records?.open({ module: "calendar", type: "event", id: occurrenceRecordId(o) })
+                        }
+                      >
+                        <span>{o.title}</span>
+                        {/* A narrow list has no When column: the time sits under the name, and its hours wrap under the date when they must. */}
+                        <small>
+                          <time dateTime={dateTime}>
+                            <span>{date} ·</span> <span>{whenLabel(o)}</span>
+                          </time>
+                        </small>
+                      </button>
+                    </td>
+                    <td className="col-secondary">
+                      <time dateTime={dateTime}>
+                        {date} · {whenLabel(o)}
+                      </time>
+                    </td>
+                    <td className="col-optional muted">{o.location}</td>
+                    <td>
+                      {o.myResponse && (
+                        <span className={`badge${responseTones[o.myResponse]}`}>
+                          {responseLabels[o.myResponse]}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <p className="module-empty">No events today or in the next 7 days.</p>
+      )}
+      {upcoming.length > UPCOMING && (
+        <p className="record-caption">
+          Showing the first {UPCOMING} upcoming events. Open the calendar for the rest.
+        </p>
+      )}
     </div>
   );
 }

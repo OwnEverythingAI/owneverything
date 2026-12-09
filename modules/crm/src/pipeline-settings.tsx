@@ -5,9 +5,15 @@ import {
   CrmPipelinePreview,
   CrmPipelinePublication,
 } from "@owneverything/contracts";
-import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type ConfirmAction,
+} from "@owneverything/core/web";
+import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
+import { Trash } from "@phosphor-icons/react/Trash";
 import type { Pipeline } from "./use-pipeline.ts";
-import { errorText } from "./web-data.ts";
 
 type State = z.infer<typeof CrmConfigurationState>;
 type Preview = z.infer<typeof CrmPipelinePreview>;
@@ -71,7 +77,20 @@ export function PipelineSettings({
     }, 250);
     return () => clearTimeout(timer);
   }, [actions, JSON.stringify(draft), JSON.stringify(mapping)]);
-  if (!state || !draft) return error ? <p role="alert">{error}</p> : <p role="status">Loading pipeline…</p>;
+  if (!state || !draft)
+    return (
+      <div className="view-body reading narrow">
+        {error ? (
+          <p className="notice danger" role="alert">
+            {error}
+          </p>
+        ) : (
+          <p className="module-status" role="status">
+            Loading pipeline…
+          </p>
+        )}
+      </div>
+    );
   const open = draft.stages.filter((stage) => stage.category === "open");
   const terminal = draft.stages.filter((stage) => stage.category !== "open");
   const removedKeys = new Set(preview?.removedStages.map((s) => s.key) ?? []);
@@ -96,8 +115,7 @@ export function PipelineSettings({
     setError("");
     try {
       if (
-        confirm &&
-        !(await confirm({
+        !(await confirm?.({
           title: revisionId ? "Revert pipeline?" : "Publish pipeline?",
           message: `${preview?.removedStages.reduce((n, s) => n + s.dealCount, 0) ?? 0} deals in removed stages will move to their mapped stage. Earlier revisions stay in history.`,
           confirmLabel: revisionId ? "Revert" : "Publish",
@@ -127,162 +145,190 @@ export function PipelineSettings({
     }
   }
   return (
-    <section className="crm-pipeline-settings" aria-labelledby="crm-pipeline-title">
-      <div className="crm-forecast-head">
-        <h2 id="crm-pipeline-title">Pipeline stages</h2>
-        <span className="record-caption">
-          {state.current ? `Revision ${state.current.revision}` : "Default stages (never published)"}
-        </span>
-      </div>
-      <p className="crm-estimate-note">
-        Rename, reorder, add or remove open stages and set their probabilities.
-        Won and lost stay last. Deals in a removed stage must be mapped to an open
-        stage before publishing.
-      </p>
-      <ol className="crm-stage-editor">
-        {open.map((stage, index) => (
-          <li key={index}>
-            <input
-              aria-label={`Stage ${index + 1} label`}
-              value={stage.label}
-              maxLength={60}
-              onChange={(e) => update(index, { label: e.target.value })}
-            />
-            <input
-              aria-label={`Stage ${index + 1} key`}
-              value={stage.key}
-              maxLength={40}
-              pattern="[a-z][a-z0-9-]*"
-              onChange={(e) => update(index, { key: e.target.value })}
-            />
-            <label className="crm-percent">
+    <div className="view-body reading narrow crm-pipeline-settings">
+      <section className="module-section" aria-labelledby="crm-pipeline-title">
+        <div className="module-section-heading">
+          <div>
+            <h2 id="crm-pipeline-title">Pipeline stages</h2>
+            <p>
+              Rename, reorder, add or remove open stages and set their probabilities. Won and lost
+              stay last. Deals in a removed stage must be mapped to an open stage before publishing.
+            </p>
+          </div>
+          <span className="badge">
+            {state.current ? `Revision ${state.current.revision}` : "Default stages"}
+          </span>
+        </div>
+        <div className="crm-stage-editor-head" aria-hidden="true">
+          <span>Label</span>
+          <span>Key</span>
+          <span>Probability</span>
+        </div>
+        <ol className="crm-stage-editor">
+          {open.map((stage, index) => (
+            <li key={index}>
               <input
-                aria-label={`Stage ${index + 1} probability`}
-                type="number"
-                min={0}
-                max={100}
-                value={stage.probability}
-                onChange={(e) => update(index, { probability: Math.max(0, Math.min(100, Number(e.target.value))) })}
+                aria-label={`Stage ${index + 1} label`}
+                value={stage.label}
+                maxLength={60}
+                onChange={(e) => update(index, { label: e.target.value })}
               />
-              %
-            </label>
-            <button
-              type="button"
-              aria-label={`Move ${stage.label} up`}
-              disabled={index === 0}
-              onClick={() => {
-                const next = [...open];
-                [next[index - 1], next[index]] = [next[index]!, next[index - 1]!];
-                setOpen(next);
-              }}
-            >
-              ↑
-            </button>
-            <button
-              className="danger"
-              type="button"
-              aria-label={`Remove ${stage.label}`}
-              disabled={open.length === 1}
-              onClick={() => setOpen(open.filter((_, i) => i !== index))}
-            >
-              Remove
-            </button>
-          </li>
-        ))}
-        {terminal.map((stage) => (
-          <li key={stage.key} className="crm-stage-fixed">
-            <input
-              aria-label={`${stage.category} stage label`}
-              value={stage.label}
-              maxLength={60}
-              onChange={(e) => {
-                setRevertFrom(null);
-                setDraft({
-                  stages: draft.stages.map((s) => (s.key === stage.key ? { ...s, label: e.target.value } : s)),
-                });
-              }}
-            />
-            <code>{stage.key}</code>
-            <span className="record-caption">{stage.probability}% · fixed</span>
-          </li>
-        ))}
-      </ol>
-      <button
-        type="button"
-        disabled={draft.stages.length >= 20}
-        onClick={() => {
-          const label = `New stage ${open.length + 1}`;
-          let key = slug(label);
-          while (draft.stages.some((s) => s.key === key)) key = `${key}-x`;
-          setOpen([...open, { key, label, probability: 50, category: "open" }]);
-        }}
-      >
-        Add stage
-      </button>
-      {preview && preview.removedStages.length > 0 && (
-        <fieldset className="crm-stage-mapping">
-          <legend>Removed stages</legend>
-          {preview.removedStages.map((stage) => (
-            <label key={stage.key}>
-              {stage.label} · {stage.dealCount} deal{stage.dealCount === 1 ? "" : "s"}
-              <select
-                aria-label={`Move deals from ${stage.label}`}
-                value={mapping[stage.key] ?? ""}
-                required={stage.dealCount > 0}
-                onChange={(e) => setMapping({ ...mapping, [stage.key]: e.target.value })}
-              >
-                <option value="">{stage.dealCount ? "Choose a stage…" : "No deals to move"}</option>
-                {open
-                  .filter((s) => !removedKeys.has(s.key))
-                  .map((s) => (
-                    <option key={s.key} value={s.key}>
-                      {s.label}
-                    </option>
-                  ))}
-              </select>
-            </label>
-          ))}
-        </fieldset>
-      )}
-      {error && <p role="alert">{error}</p>}
-      {status && <p role="status">{status}</p>}
-      <div className="dialog-actions">
-        <button className="danger" type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>
-          Discard changes
-        </button>
-        <button
-          className="primary"
-          disabled={busy || !preview || preview.unmappedKeys.length > 0 || !!error}
-          onClick={() => void publish()}
-        >
-          {busy ? "Publishing…" : revertFrom ? "Revert to this revision" : "Publish pipeline"}
-        </button>
-      </div>
-      <h3>History</h3>
-      <ul className="crm-history">
-        {state.history.map((revision) => (
-          <li key={revision.id}>
-            <span>
-              Revision {revision.revision} · {new Date(revision.createdAt).toLocaleString()}
-            </span>
-            {revision.id !== state.current?.id && (
+              <input
+                aria-label={`Stage ${index + 1} key`}
+                value={stage.key}
+                maxLength={40}
+                pattern="[a-z][a-z0-9-]*"
+                onChange={(e) => update(index, { key: e.target.value })}
+              />
+              <label className="crm-percent">
+                <input
+                  aria-label={`Stage ${index + 1} probability`}
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={stage.probability}
+                  onChange={(e) => update(index, { probability: Math.max(0, Math.min(100, Number(e.target.value))) })}
+                />
+                %
+              </label>
               <button
-                disabled={busy}
+                type="button"
+                className="icon-button"
+                aria-label={`Move ${stage.label} up`}
+                title="Move up"
+                disabled={index === 0}
                 onClick={() => {
-                  // Preview the earlier content so removed stages can be mapped first.
-                  const content = revision.content as Pipeline;
-                  setDraft(structuredClone(content));
-                  setRevertFrom(revision.id);
-                  setStatus(`Loaded revision ${revision.revision}. Map any removed stages, then revert.`);
+                  const next = [...open];
+                  [next[index - 1], next[index]] = [next[index]!, next[index - 1]!];
+                  setOpen(next);
                 }}
               >
-                Load for revert
+                <ArrowUp size={16} aria-hidden="true" />
               </button>
-            )}
-          </li>
-        ))}
-        {!state.history.length && <li className="record-caption">No revisions yet.</li>}
-      </ul>
-    </section>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={`Remove ${stage.label}`}
+                title="Remove stage"
+                disabled={open.length === 1}
+                onClick={() => setOpen(open.filter((_, i) => i !== index))}
+              >
+                <Trash size={16} aria-hidden="true" />
+              </button>
+            </li>
+          ))}
+          {terminal.map((stage) => (
+            <li key={stage.key} className="crm-stage-fixed">
+              <input
+                aria-label={`${stage.category} stage label`}
+                value={stage.label}
+                maxLength={60}
+                onChange={(e) => {
+                  setRevertFrom(null);
+                  setDraft({
+                    stages: draft.stages.map((s) => (s.key === stage.key ? { ...s, label: e.target.value } : s)),
+                  });
+                }}
+              />
+              <code>{stage.key}</code>
+              <span className="record-caption numeric">{stage.probability}% · fixed</span>
+            </li>
+          ))}
+        </ol>
+        <button
+          type="button"
+          disabled={draft.stages.length >= 20}
+          onClick={() => {
+            const label = `New stage ${open.length + 1}`;
+            let key = slug(label);
+            while (draft.stages.some((s) => s.key === key)) key = `${key}-x`;
+            setOpen([...open, { key, label, probability: 50, category: "open" }]);
+          }}
+        >
+          Add stage
+        </button>
+        {preview && preview.removedStages.length > 0 && (
+          <fieldset className="crm-stage-mapping">
+            <legend>Removed stages</legend>
+            {preview.removedStages.map((stage) => (
+              <label key={stage.key}>
+                {stage.label} · {stage.dealCount} deal{stage.dealCount === 1 ? "" : "s"}
+                <select
+                  aria-label={`Move deals from ${stage.label}`}
+                  value={mapping[stage.key] ?? ""}
+                  required={stage.dealCount > 0}
+                  onChange={(e) => setMapping({ ...mapping, [stage.key]: e.target.value })}
+                >
+                  <option value="">{stage.dealCount ? "Choose a stage…" : "No deals to move"}</option>
+                  {open
+                    .filter((s) => !removedKeys.has(s.key))
+                    .map((s) => (
+                      <option key={s.key} value={s.key}>
+                        {s.label}
+                      </option>
+                    ))}
+                </select>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {error && (
+          <p className="notice danger" role="alert">
+            {error}
+          </p>
+        )}
+        {status && (
+          <p className="notice" role="status">
+            {status}
+          </p>
+        )}
+        <div className="dialog-actions">
+          <button className="quiet" type="button" disabled={busy} onClick={() => setReload((n) => n + 1)}>
+            Discard changes
+          </button>
+          <button
+            className="primary"
+            disabled={busy || !preview || preview.unmappedKeys.length > 0 || !!error}
+            onClick={() => void publish()}
+          >
+            {busy ? "Publishing…" : revertFrom ? "Revert to this revision" : "Publish pipeline"}
+          </button>
+        </div>
+      </section>
+      <section className="module-section" aria-labelledby="crm-pipeline-history-title">
+        <div className="module-section-heading">
+          <h2 id="crm-pipeline-history-title">History</h2>
+        </div>
+        {state.history.length > 0 ? (
+          <ul className="crm-history">
+            {state.history.map((revision) => (
+              <li key={revision.id}>
+                <span>Revision {revision.revision}</span>
+                <time dateTime={revision.createdAt}>{formatDateTime(revision.createdAt)}</time>
+                {revision.id === state.current?.id ? (
+                  <span className="badge accent">Current</span>
+                ) : (
+                  <button
+                    className="quiet"
+                    disabled={busy}
+                    onClick={() => {
+                      // Preview the earlier content so removed stages can be mapped first.
+                      const content = revision.content as Pipeline;
+                      setDraft(structuredClone(content));
+                      setRevertFrom(revision.id);
+                      setStatus(`Loaded revision ${revision.revision}. Map any removed stages, then revert.`);
+                    }}
+                  >
+                    Load for revert
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="module-empty">No revisions yet. Publishing the pipeline creates the first one.</p>
+        )}
+      </section>
+    </div>
   );
 }

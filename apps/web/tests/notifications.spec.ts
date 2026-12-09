@@ -88,15 +88,17 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
           .getByRole("navigation", { name: "Main navigation" })
           .getByRole("link", { name: /^Notifications, \d+\+? unread notifications$/ }),
       ).toBeVisible();
-      await editor.getByRole("button", { name: "Inbox", exact: true }).click();
+      await editor
+        .getByRole("button", { name: "Notifications", exact: true })
+        .click();
       await expect(editor).toHaveURL(/home=notifications/);
       const inbox = editor.getByRole("region", {
-        name: "Notification inbox",
+        name: "Notifications",
         exact: true,
       });
-      const mine = inbox.locator("li").filter({ hasText: prefix });
+      const mine = inbox.locator("tbody tr").filter({ hasText: prefix });
       const mentions = inbox
-        .locator("li")
+        .locator("tbody tr")
         .filter({ hasText: `Browser owner mentioned you in #${prefix}` });
       await expect(mentions).toHaveCount(3);
       await expect(mine).toHaveCount(4);
@@ -104,12 +106,16 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
       await expect(inbox).not.toContainText(`${prefix} update`);
 
       // Filter by source and kind.
-      await inbox.getByLabel("Application").selectOption("projects");
+      await inbox.getByLabel("App", { exact: true }).selectOption("projects");
       await expect(mine).toHaveCount(1);
-      await inbox.getByLabel("Application").selectOption("");
+      await inbox.getByLabel("App", { exact: true }).selectOption("");
       await inbox.getByLabel("Kind").selectOption("mention");
       await expect(mine).toHaveCount(3);
-      await inbox.getByLabel("Application").selectOption("messaging");
+      // The bulk action cannot filter by kind, so it narrows to the rows shown.
+      await expect(
+        inbox.getByRole("button", { name: "Mark these done", exact: true }),
+      ).toBeVisible();
+      await inbox.getByLabel("App", { exact: true }).selectOption("messaging");
       await expect(mentions).toHaveCount(3);
 
       // Keyboard: Enter opens through the module's own panel; e marks done.
@@ -119,7 +125,7 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
         .focus();
       await editor.keyboard.press("Enter");
       const record = editor.getByRole("dialog", {
-        name: "Message details",
+        name: "Message",
         exact: true,
       });
       await expect(record).toContainText(`${prefix} update 2`);
@@ -143,17 +149,18 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
         .getByRole("button", { name: "Mark selected done (2)", exact: true })
         .click();
       await expect(mentions).toHaveCount(0);
-      await inbox.getByLabel("Show").selectOption("all");
+      const show = inbox.getByRole("group", { name: "Show", exact: true });
+      await show.getByRole("button", { name: "All", exact: true }).click();
       await expect(mentions).toHaveCount(3);
       await expect(mentions.first()).toContainText("Done");
-      await inbox.getByLabel("Show").selectOption("unread");
+      await show.getByRole("button", { name: "Unread", exact: true }).click();
       await inbox.getByLabel("Kind").selectOption("");
-      await inbox.getByLabel("Application").selectOption("");
+      await inbox.getByLabel("App", { exact: true }).selectOption("");
 
       // A record you cannot read opens to its module's unavailable state.
-      const missing = inbox.locator("li").filter({ hasText: missingTitle });
+      const missing = inbox.locator("tbody tr").filter({ hasText: missingTitle });
       await missing.getByRole("button", { name: missingTitle, exact: true }).click();
-      const task = editor.getByRole("dialog", { name: "Task details", exact: true });
+      const task = editor.getByRole("dialog", { name: "Task", exact: true });
       await expect(task).toBeVisible();
       await expect(task).not.toContainText("Fictional record");
       await task
@@ -162,12 +169,18 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
       await expect(missing).toHaveCount(1);
 
       // Muting a source hides it here; storage is unchanged.
-      await inbox.getByText("Quiet settings", { exact: true }).click();
-      await inbox.getByRole("checkbox", { name: "Projects", exact: true }).check();
       await inbox
+        .getByRole("button", { name: "Quiet settings", exact: true })
+        .click();
+      const quiet = editor.getByRole("dialog", {
+        name: "Quiet settings",
+        exact: true,
+      });
+      await quiet.getByRole("checkbox", { name: "Projects", exact: true }).check();
+      await quiet
         .getByRole("button", { name: "Save quiet settings", exact: true })
         .click();
-      await expect(inbox.getByText("Quiet settings saved.")).toBeVisible();
+      await expect(quiet.getByText("Quiet settings saved.")).toBeVisible();
       await expect(missing).toHaveCount(0);
       const [stored] = await db.db
         .select()
@@ -179,11 +192,12 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
           ),
         );
       expect(stored?.acknowledgedAt).toBeNull();
-      await inbox.getByRole("checkbox", { name: "Projects", exact: true }).uncheck();
-      await inbox
+      await quiet.getByRole("checkbox", { name: "Projects", exact: true }).uncheck();
+      await quiet
         .getByRole("button", { name: "Save quiet settings", exact: true })
         .click();
       await expect(missing).toHaveCount(1);
+      await quiet.getByRole("button", { name: "Close panel", exact: true }).click();
 
       await inbox.getByRole("button", { name: "Mark all done", exact: true }).click();
       await expect(mine).toHaveCount(0);
@@ -192,6 +206,24 @@ test("the unified inbox merges sources, filters, acknowledges by keyboard and in
           .getByRole("navigation", { name: "Main navigation" })
           .getByRole("link", { name: "Notifications", exact: true }),
       ).toBeVisible();
+
+      // The Notifications page keeps the same inbox behind sidebar views.
+      await editor.goto("/notifications");
+      const views = editor.getByRole("navigation", {
+        name: "Notifications views",
+      });
+      await expect(
+        editor.getByRole("heading", { name: "Unread notifications", level: 1 }),
+      ).toBeVisible();
+      await views.getByRole("button", { name: "All", exact: true }).click();
+      await expect(mentions).toHaveCount(3);
+      await expect(mentions.first()).toContainText("Done");
+      await views
+        .getByRole("button", { name: "Quiet settings", exact: true })
+        .click();
+      await expect(
+        inbox.getByRole("checkbox", { name: "Projects", exact: true }),
+      ).not.toBeChecked();
 
       await editor.setViewportSize({ width: 390, height: 844 });
       expect(

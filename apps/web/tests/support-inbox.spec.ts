@@ -56,10 +56,10 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
   await search.fill(prefix);
   const rows = page.locator(".support-table tbody tr");
   await expect(rows).toHaveCount(50);
-  await page
-    .getByRole("button", { name: "Load more tickets", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Load more", exact: true }).click();
   await expect(rows).toHaveCount(65);
+  // Focus lands on the first row that Load more added.
+  await expect(rows.nth(50).locator(".support-ticket-row")).toBeFocused();
   await page
     .getByRole("checkbox", { name: "Select 50 loaded tickets", exact: true })
     .check();
@@ -76,11 +76,14 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
   await expect(page.locator(".support-table tbody input:checked")).toHaveCount(
     0,
   );
-  await page
-    .getByLabel("Ticket assignment", { exact: true })
-    .selectOption("mine");
+  const mine = page
+    .getByRole("navigation", { name: "Support views" })
+    .getByRole("button", { name: "My tickets", exact: true });
+  await mine.click();
   await expect(rows).toHaveCount(11);
-  await page.getByLabel("Filter by queue", { exact: true }).fill("Delivery");
+  await page
+    .getByLabel("Filter by queue", { exact: true })
+    .selectOption("Delivery");
   await page
     .getByLabel("Filter by company", { exact: true })
     .selectOption(company.id);
@@ -94,9 +97,7 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
   await expect(page.getByLabel("Ticket priority", { exact: true })).toHaveValue(
     "urgent",
   );
-  await expect(
-    page.getByLabel("Ticket assignment", { exact: true }),
-  ).toHaveValue("mine");
+  await expect(mine).toHaveAttribute("aria-current", "page");
   await expect(rows).toHaveCount(11);
   await page.setViewportSize({ width: 1440, height: 1000 });
   expect((await rows.first().boundingBox())!.height).toBeLessThan(50);
@@ -109,7 +110,7 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
     .innerText();
   await rows.first().locator(".support-ticket-row").click();
   const panel = page.getByRole("dialog", {
-    name: "Ticket details",
+    name: "Ticket",
     exact: true,
   });
   await expect(panel.getByLabel("Subject", { exact: true })).toHaveValue(
@@ -117,11 +118,12 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
   );
   await panel.getByLabel("Priority", { exact: true }).selectOption("normal");
   await panel
-    .getByRole("button", { name: "Save changes", exact: true })
+    .getByRole("button", { name: "Save ticket", exact: true })
     .click();
+  await expect(panel.getByText("Ticket saved.", { exact: true })).toBeVisible();
   await expect(
-    panel.getByRole("button", { name: "Save changes", exact: true }),
-  ).toBeEnabled();
+    panel.getByRole("button", { name: "Save ticket", exact: true }),
+  ).toBeFocused();
   await page.getByRole("button", { name: "Close record panel" }).click();
   await expect(rows).toHaveCount(10);
   await expect(search).toHaveValue(prefix);
@@ -137,10 +139,14 @@ test("dense support inbox filters stored tickets, restores links and keeps edite
     path: test.info().outputPath("owneverything-support-inbox-mobile.png"),
   });
   await page
-    .getByRole("button", { name: "Clear ticket filters", exact: true })
+    .getByRole("button", { name: "Clear filters", exact: true })
     .click();
   await expect(search).toHaveValue("");
+  await expect(page.getByLabel("Filter by queue", { exact: true })).toHaveValue(
+    "",
+  );
+  // Clearing the filters keeps the view chosen in the sidebar.
   await expect(
-    page.getByLabel("Ticket assignment", { exact: true }),
-  ).toHaveValue("any");
+    page.getByRole("heading", { name: "My tickets", exact: true }),
+  ).toBeVisible();
 });

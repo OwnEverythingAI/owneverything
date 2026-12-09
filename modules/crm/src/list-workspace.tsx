@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import {
   CrmAttributeDefinition,
@@ -9,7 +9,7 @@ import {
   CrmListView,
   CrmSortSpec,
 } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { errorText, type ActionClient, type ModulePageProps } from "@owneverything/core/web";
 import {
   Combobox,
   createIdempotencyKey,
@@ -26,10 +26,8 @@ import { Kanban } from "@phosphor-icons/react/Kanban";
 import { List as ListIcon } from "@phosphor-icons/react/List";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { Trash } from "@phosphor-icons/react/Trash";
-import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
 import {
   attributeToFilterField,
-  errorText,
   formatCustomAttributeValue,
   LIVE_INVALIDATION_EVENT,
   type CrmAttributeDef,
@@ -37,6 +35,7 @@ import {
   type CrmListItem,
   type CrmListViewItem,
   type CrmObjectItem,
+  recordCount,
 } from "./web-data.ts";
 import {
   AddAttributeDialog,
@@ -57,11 +56,13 @@ export function ListWorkspace({
   objects,
   onSchemaChanged,
   onDeleted,
+  confirm,
 }: {
   actions: ActionClient;
   listId: string;
   records?: ModulePageProps["records"];
   Dialog?: ModulePageProps["Dialog"];
+  confirm?: ModulePageProps["confirm"];
   members: readonly { id: string; name: string }[];
   objects: readonly CrmObjectItem[];
   onSchemaChanged: () => void;
@@ -302,7 +303,7 @@ export function ListWorkspace({
     () =>
       stageAttr?.config.options ?? [
         { id: "lead", label: "Lead" },
-        { id: "in_review", label: "In Review" },
+        { id: "in_review", label: "In review" },
         { id: "qualified", label: "Qualified" },
         { id: "done", label: "Done" },
       ],
@@ -447,6 +448,11 @@ export function ListWorkspace({
     );
   }
 
+  // The host's `records` changes when a record opens or closes. Cells read it
+  // here so the columns, and the link focus returns to, stay mounted.
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
+
   const columns = useMemo<DataTableColumn<CrmListEntryItem>[]>(() => {
     const cols: DataTableColumn<CrmListEntryItem>[] = [
       {
@@ -454,18 +460,16 @@ export function ListWorkspace({
         header: "Record",
         sortable: true,
         enableHiding: false,
-        aggregation: "count",
-        formatAggregation: (val) => `${val ?? 0} entries`,
         accessorFn: (row) => row.targetTitle,
         cell: ({ row }) => (
           <div className="crm-record-title-text">
-            {records ? (
+            {recordsRef.current ? (
               <button
                 type="button"
-                className="crm-record-link"
+                className="record-link crm-record-link"
                 onClick={(e) => {
                   e.stopPropagation();
-                  records.open({
+                  recordsRef.current?.open({
                     module: "crm",
                     type:
                       row.targetKind === "custom_record"
@@ -496,7 +500,7 @@ export function ListWorkspace({
             stageOptions.find((s) => s.id === row.stageOptionId)?.label ??
             row.stageOptionId ??
             "Unstaged";
-          if (!canWrite) return <span className="stage">{currentLabel}</span>;
+          if (!canWrite) return <span className="crm-stage">{currentLabel}</span>;
           return (
             <select
               className="quiet"
@@ -541,6 +545,7 @@ export function ListWorkspace({
                 <button
                   type="button"
                   className="crm-cell-btn"
+                  aria-label={`Edit ${def.label}: ${value == null ? "empty" : formatted}`}
                 >
                   <span className={value == null ? "crm-cell-placeholder" : undefined}>
                     {formatted}
@@ -573,7 +578,7 @@ export function ListWorkspace({
     if (canWrite) {
       cols.push({
         id: "__actions__",
-        header: "",
+        header: () => <span className="sr-only">Remove</span>,
         enableHiding: false,
         width: 90,
         cell: ({ row }) => (
@@ -592,7 +597,7 @@ export function ListWorkspace({
       });
     }
     return cols;
-  }, [attrs, canWrite, members, objects, records, stageOptions, actions]);
+  }, [attrs, canWrite, members, objects, stageOptions, actions]);
 
   const unaddedCandidates = useMemo(() => {
     const present = new Set(entries.map((e) => e.targetId));
@@ -604,12 +609,23 @@ export function ListWorkspace({
       <header className="view-header">
         <div className="view-header-title">
           <h1 id="crm-title">{list?.name ?? "List"}</h1>
-          <span className="count">
-            {entries.length}
-            {nextOffset !== null ? "+" : ""}
-          </span>
+          {!error && (!loading || entries.length > 0) && (
+            <span className="count">
+              {entries.length}
+              {nextOffset !== null ? "+" : ""}
+            </span>
+          )}
         </div>
         <div className="toolbar-actions">
+          <button
+            type="button"
+            className="quiet crm-refresh"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => loading || setRevision((v) => v + 1)}
+          >
+            Refresh
+          </button>
           {canEnrichList && entries.length > 0 && (
             <button
               type="button"
@@ -663,7 +679,16 @@ export function ListWorkspace({
             <button
               type="button"
               className="quiet danger"
-              onClick={() => {
+              onClick={async () => {
+                if (
+                  !(await confirm?.({
+                    title: "Archive this list?",
+                    message: `${list.name} leaves the sidebar for everyone. The records in it are kept.`,
+                    confirmLabel: "Archive list",
+                    tone: "danger",
+                  }))
+                )
+                  return;
                 void actions
                   .execute(
                     "crm.list.delete",
@@ -698,7 +723,7 @@ export function ListWorkspace({
         </div>
       </header>
       {list?.description && (
-        <p className="view-description" title={list.description}>
+        <p className="view-description truncate" title={list.description}>
           {list.description}
         </p>
       )}
@@ -745,8 +770,8 @@ export function ListWorkspace({
             ))}
           </div>
         </div>
-        <div className="crm-filters">
-          {canWrite && (
+        {canWrite && (
+          <div className="crm-filters">
             <details className="crm-save-view">
               <summary>Save view</summary>
               <form
@@ -779,27 +804,51 @@ export function ListWorkspace({
                 </button>
               </form>
             </details>
-          )}
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Refresh"
-            title="Refresh"
-            disabled={loading}
-            onClick={() => setRevision((v) => v + 1)}
-          >
-            <ArrowsClockwise size={16} aria-hidden="true" />
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
+      {canEnrichList && selectedRowIds.length > 0 && (
+        <div
+          className="work-queue-selection"
+          role="region"
+          aria-label="List bulk actions"
+        >
+          <strong className="numeric">{selectedRowIds.length} selected</strong>
+          <button
+            type="button"
+            onClick={() => {
+              const entryMap = new Map(entries.map((entry) => [entry.id, entry]));
+              const targets: EnrichTargetItem[] = selectedRowIds
+                .map((id) => entryMap.get(id))
+                .filter((entry): entry is CrmListEntryItem => Boolean(entry))
+                .map((entry) => ({
+                  targetKind: list!.targetKind as "company" | "contact",
+                  targetId: entry.targetId,
+                  title: entry.targetTitle,
+                }));
+              setEnrichDialogState({ targets, hasMoreEntries: false });
+            }}
+          >
+            Enrich selected
+          </button>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => setSelectedIds({})}
+          >
+            Clear
+          </button>
+        </div>
+      )}
+
       {error && (
-        <p role="alert" className="crm-alert">
+        <p role="alert" className="notice danger">
           {error}
         </p>
       )}
       {notice && (
-        <p role="status" className="crm-save-status">
+        <p role="status" className="notice">
           {notice}
         </p>
       )}
@@ -911,53 +960,19 @@ export function ListWorkspace({
         <span>
           {loading && entries.length === 0
             ? "Loading entries…"
-            : `${entries.length} entries loaded`}
+            : `${entries.length}${nextOffset !== null ? "+" : ""} ${entries.length === 1 ? "entry" : "entries"}`}
         </span>
         {nextOffset !== null && (
           <button
             type="button"
             className="quiet"
-            disabled={loading}
-            onClick={() => void loadEntries(nextOffset)}
+            aria-disabled={loading}
+            onClick={() => loading || void loadEntries(nextOffset)}
           >
             Load more
           </button>
         )}
       </div>
-
-      {canEnrichList && selectedRowIds.length > 0 && (
-        <div
-          className="crm-bulk-bar"
-          role="region"
-          aria-label="List bulk actions"
-        >
-          <strong>{selectedRowIds.length} selected</strong>
-          <button
-            type="button"
-            onClick={() => {
-              const entryMap = new Map(entries.map((entry) => [entry.id, entry]));
-              const targets: EnrichTargetItem[] = selectedRowIds
-                .map((id) => entryMap.get(id))
-                .filter((entry): entry is CrmListEntryItem => Boolean(entry))
-                .map((entry) => ({
-                  targetKind: list!.targetKind as "company" | "contact",
-                  targetId: entry.targetId,
-                  title: entry.targetTitle,
-                }));
-              setEnrichDialogState({ targets, hasMoreEntries: false });
-            }}
-          >
-            Enrich selected
-          </button>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => setSelectedIds({})}
-          >
-            Clear
-          </button>
-        </div>
-      )}
 
       {list && (
         <AddAttributeDialog
@@ -983,7 +998,7 @@ export function ListWorkspace({
         hasMoreEntries={enrichDialogState?.hasMoreEntries}
         Dialog={Dialog}
         onEnriched={({ queued, skipped, failed }) => {
-          const parts = [`Queued enrichment for ${queued} records`];
+          const parts = [`Queued enrichment for ${recordCount(queued)}`];
           if (skipped > 0) parts.push(`${skipped} skipped`);
           if (failed > 0) parts.push(`${failed} failed`);
           setNotice(`${parts.join(", ")}.`);

@@ -14,12 +14,14 @@ import {
   DocumentRevision,
   type DocumentCover,
 } from "@owneverything/contracts";
-import type {
-  ActionClient,
-  ConfirmAction,
-  EmbedRenderer,
-  RecordMentionProvider,
-  RecordNavigation,
+import {
+  formatDateTime,
+  type ActionClient,
+  type ConfirmAction,
+  type EmbedRenderer,
+  type ModulePageProps,
+  type RecordMentionProvider,
+  type RecordNavigation,
 } from "@owneverything/core/web";
 import { Brain } from "@phosphor-icons/react/Brain";
 import { ChatCircle } from "@phosphor-icons/react/ChatCircle";
@@ -127,6 +129,7 @@ export function DocumentEditor({
   records,
   embedRenderer,
   recordMentions,
+  Dialog,
 }: {
   doc: Doc;
   spaceName?: string | undefined;
@@ -145,6 +148,7 @@ export function DocumentEditor({
   records?: RecordNavigation | undefined;
   embedRenderer?: EmbedRenderer | undefined;
   recordMentions?: RecordMentionProvider | undefined;
+  Dialog?: ModulePageProps["Dialog"];
 }) {
   const [commentsOpen, setCommentsOpen] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
@@ -685,8 +689,8 @@ export function DocumentEditor({
     if (canCreateIssues) {
       items.push({
         id: "create-issues",
-        label: "Create issues",
-        title: "Turn selected text into Projects issues",
+        label: "Create tasks",
+        title: "Turn selected text into Projects tasks",
         onAction: ({ selectedMarkdown, selectedText }) => {
           const snippet = selectedMarkdown.trim() || selectedText.trim();
           if (!snippet) return;
@@ -698,7 +702,7 @@ export function DocumentEditor({
       items.push({
         id: "promote-memory",
         label: "Promote to Memory",
-        title: "Save selected text to Business Memory",
+        title: "Save selected text to Memory",
         onAction: ({ selectedMarkdown, selectedText }) => {
           const snippet = selectedMarkdown.trim() || selectedText.trim();
           if (!snippet) return;
@@ -711,7 +715,8 @@ export function DocumentEditor({
 
   return (
     <article className="document-sheet">
-      <h1 className="sr-only">{committedDoc.title}</h1>
+      {/* An editor's title is a field, so the heading is spoken only; a reader's title is the heading. */}
+      {canWrite && <h1 className="sr-only">{committedDoc.title}</h1>}
       <div className="document-pagebar">
         {(spaceName || breadcrumbs.length > 0) && (
           <nav className="document-breadcrumbs" aria-label="Page breadcrumbs">
@@ -783,8 +788,8 @@ export function DocumentEditor({
               <button
                 type="button"
                 className="icon-button"
-                aria-label="Turn into issues"
-                data-tooltip="Turn into issues"
+                aria-label="Turn into tasks"
+                data-tooltip="Turn into tasks"
                 disabled={busy}
                 onClick={() => setIssuesDialogState({ open: true })}
               >
@@ -833,7 +838,7 @@ export function DocumentEditor({
             </button>
             <button
               type="button"
-              className="icon-button"
+              className="icon-button keys-hint"
               aria-label="Shortcuts"
               data-tooltip="Keyboard shortcuts (?)"
               aria-expanded={helpOpen}
@@ -851,7 +856,7 @@ export function DocumentEditor({
               onClick={() => setCommentsOpen((open) => !open)}
             >
               <ChatCircle size={16} aria-hidden="true" />
-              Comments
+              <span className="document-comments-label">Comments</span>
               {openThreads && (
                 <span
                   className="document-count"
@@ -1142,30 +1147,34 @@ export function DocumentEditor({
                     {icon}
                   </span>
                 )}
-                <textarea
-                  ref={titleInput}
-                  className="document-title"
-                  aria-label="Document title"
-                  name="title"
-                  required
-                  rows={1}
-                  value={title}
-                  maxLength={200}
-                  placeholder="Untitled"
-                  onKeyDown={(e) => {
-                    // A title is one line: Enter saves like any other field.
-                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                      e.preventDefault();
-                      e.currentTarget.form?.requestSubmit();
-                    }
-                  }}
-                  onChange={(e) => {
-                    const next = e.target.value.replace(/[\r\n]+/g, " ");
-                    setTitle(next);
-                    titleRef.current = next;
-                    markDraftEdited();
-                  }}
-                />
+                {canWrite ? (
+                  <textarea
+                    ref={titleInput}
+                    className="document-title"
+                    aria-label="Document title"
+                    name="title"
+                    required
+                    rows={1}
+                    value={title}
+                    maxLength={200}
+                    placeholder="Untitled"
+                    onKeyDown={(e) => {
+                      // A title is one line: Enter saves like any other field.
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        e.currentTarget.form?.requestSubmit();
+                      }
+                    }}
+                    onChange={(e) => {
+                      const next = e.target.value.replace(/[\r\n]+/g, " ");
+                      setTitle(next);
+                      titleRef.current = next;
+                      markDraftEdited();
+                    }}
+                  />
+                ) : (
+                  <h1 className="document-title">{title}</h1>
+                )}
               </div>
               <details className="document-properties">
                 <summary>Page properties</summary>
@@ -1184,7 +1193,7 @@ export function DocumentEditor({
                     }}
                   />
                 </label>
-                {committedDoc.kind === "page" && (
+                {canWrite && committedDoc.kind === "page" && (
                   <label className="document-template-flag">
                     <input
                       type="checkbox"
@@ -1226,31 +1235,36 @@ export function DocumentEditor({
                   />
                 </div>
               </details>
-              {committedDoc.kind === "page" && (
-                <PageEditor
-                  value={body}
-                  editable={canWrite && !busy}
-                  onUploadImage={handleUploadFileForDoc}
-                  commentThreads={commentAnchors}
-                  activeCommentId={activeCommentId}
-                  onStartInlineComment={handleStartInlineComment}
-                  onSelectComment={handleSelectComment}
-                  onOrphanedAnchorsChange={setOrphanedThreadIds}
-                  embedRenderer={embedRenderer}
-                  recordMentions={recordMentions}
-                  bubbleActions={bubbleActions}
-                  onChange={(value) => {
-                    setBody(value);
-                    bodyRef.current = value;
-                    markDraftEdited();
-                  }}
-                />
-              )}
+            </fieldset>
+            {/* Outside the fieldset: a reader can still follow links and mentions in the page. */}
+            {committedDoc.kind === "page" && (
+              <PageEditor
+                value={body}
+                editable={canWrite && !busy}
+                onUploadImage={handleUploadFileForDoc}
+                commentThreads={commentAnchors}
+                activeCommentId={activeCommentId}
+                onStartInlineComment={handleStartInlineComment}
+                onSelectComment={handleSelectComment}
+                onOrphanedAnchorsChange={setOrphanedThreadIds}
+                embedRenderer={embedRenderer}
+                recordMentions={recordMentions}
+                bubbleActions={bubbleActions}
+                onChange={(value) => {
+                  setBody(value);
+                  bodyRef.current = value;
+                  markDraftEdited();
+                }}
+              />
+            )}
+            <fieldset disabled={busy || !canWrite}>
               <div className="document-editor-footer">
-                <span {...(tooLong ? { role: "alert" } : {})}>
-                  {body.length.toLocaleString()} / 500,000 characters
-                  {tooLong ? " · Shorten this page before saving." : ""}
-                </span>
+                {committedDoc.kind === "page" && (
+                  <span {...(tooLong ? { role: "alert" } : {})}>
+                    {body.length.toLocaleString("en-US")} / 500,000 characters
+                    {tooLong ? " · Shorten this page before saving." : ""}
+                  </span>
+                )}
                 {canWrite && (
                   <button
                     disabled={!dirty || tooLong || saving || busy}
@@ -1334,38 +1348,22 @@ export function DocumentEditor({
             {history.map((r) => (
               <div className="document-revision-row" key={r.version}>
                 <span className="document-revision-label">
-                  Revision {r.version} ·{" "}
-                  {new Date(r.updatedAt ?? r.createdAt).toLocaleString()}
+                  <span>
+                    Revision {r.version} ·{" "}
+                    <time dateTime={r.updatedAt ?? r.createdAt}>
+                      {formatDateTime(r.updatedAt ?? r.createdAt)}
+                    </time>
+                  </span>
                   <span
-                    className={`document-revision-badge is-${r.revisionMode}`}
+                    className={`badge document-revision-badge is-${r.revisionMode}${r.revisionMode === "auto" ? "" : " accent"}`}
                   >
                     {r.revisionMode === "auto" ? "Auto-save" : "Checkpoint"}
                   </span>
                 </span>
-                <button
-                  className="quiet"
-                  disabled={busy}
-                  onClick={() =>
-                    void run(async () => {
-                      if (committedDoc.kind === "file")
-                        await fileDownload(r.version);
-                      else
-                        setPreview(
-                          DocumentRevision.parse(
-                            await actions.execute("documents.revision.get", {
-                              id: committedDoc.id,
-                              version: r.version,
-                            }),
-                          ),
-                        );
-                    })
-                  }
-                >
-                  {committedDoc.kind === "file" ? "Download" : "View"}
-                </button>
                 {canWrite && r.version !== committedDoc.version && (
                   <button
                     className="quiet"
+                    aria-label={`Restore revision ${r.version}`}
                     disabled={busy}
                     onClick={() =>
                       void run(async () => {
@@ -1393,9 +1391,30 @@ export function DocumentEditor({
                       })
                     }
                   >
-                    Restore revision {r.version}
+                    Restore
                   </button>
                 )}
+                <button
+                  className="quiet"
+                  disabled={busy}
+                  onClick={() =>
+                    void run(async () => {
+                      if (committedDoc.kind === "file")
+                        await fileDownload(r.version);
+                      else
+                        setPreview(
+                          DocumentRevision.parse(
+                            await actions.execute("documents.revision.get", {
+                              id: committedDoc.id,
+                              version: r.version,
+                            }),
+                          ),
+                        );
+                    })
+                  }
+                >
+                  {committedDoc.kind === "file" ? "Download" : "View"}
+                </button>
               </div>
             ))}
             {more && (
@@ -1465,6 +1484,7 @@ export function DocumentEditor({
           initialMarkdown={issuesDialogState.initialMarkdown}
           canWrite={canWrite}
           records={records}
+          Dialog={Dialog}
           onLinkBackTasks={(tasks) => {
             if (!canWrite || tasks.length === 0) return { linked: false };
             const linksBlock = tasks
@@ -1476,14 +1496,14 @@ export function DocumentEditor({
             const currentBody = bodyRef.current;
             const separator =
               currentBody.trim().length > 0
-                ? "\n\n### Linked issues\n"
-                : "### Linked issues\n";
+                ? "\n\n### Linked tasks\n"
+                : "### Linked tasks\n";
             const nextBody = `${currentBody.replace(/\s+$/, "")}${separator}${linksBlock}`;
             if (nextBody.length > DOCUMENT_BODY_MAX_LENGTH) {
               return {
                 linked: false,
                 warning:
-                  "Issues were created, but linking them back would exceed the 500,000 character document limit.",
+                  "Tasks were created, but linking them back would exceed the 500,000 character document limit.",
               };
             }
             bodyRef.current = nextBody;
@@ -1509,6 +1529,7 @@ export function DocumentEditor({
           }}
           initialMarkdown={memoryDialogState.initialMarkdown}
           records={records}
+          Dialog={Dialog}
         />
       )}
     </article>

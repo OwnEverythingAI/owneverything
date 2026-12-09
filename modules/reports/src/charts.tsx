@@ -1,7 +1,17 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
-import type { z } from "zod";
-import type { ReportBars, ReportSeries, ReportTable } from "@owneverything/contracts";
 import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+} from "react";
+import type { z } from "zod";
+import type { ReportBars, ReportList, ReportSeries, ReportTable } from "@owneverything/contracts";
+import { formatDateTime, type RecordNavigation } from "@owneverything/core/web";
+import {
+  age,
   formatValue,
   NO_DATA,
   tickLabel,
@@ -13,18 +23,22 @@ import {
 type Series = z.infer<typeof ReportSeries>;
 type Bars = z.infer<typeof ReportBars>;
 type Table = z.infer<typeof ReportTable>;
+type List = z.infer<typeof ReportList>;
 
 /** Hand-written SVG charts (no charting dependency), drawn from action results. */
 
 function useWidth(initial = 560) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(initial);
-  useEffect(() => {
+  // Charts render only in the browser, after their report has loaded, so the
+  // plot is measured before its first paint.
+  useLayoutEffect(() => {
     const element = ref.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setWidth(Math.max(180, Math.floor(entry.contentRect.width)));
-    });
+    if (!element) return;
+    const measure = () => setWidth(Math.max(180, Math.floor(element.clientWidth)));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
@@ -72,8 +86,8 @@ function TableView({
   return (
     <details className="report-table-view">
       <summary>Show as table</summary>
-      <div className="report-table-scroll">
-        <table>
+      <div className="table-scroll">
+        <table className="list-table">
           <caption className="sr-only">{caption}</caption>
           <thead>
             <tr>
@@ -93,7 +107,7 @@ function TableView({
                       {cell}
                     </th>
                   ) : (
-                    <td key={i} className={cell === NO_DATA ? "numeric no-data" : "numeric"}>
+                    <td key={i} className={cell === NO_DATA ? "numeric muted" : "numeric"}>
                       {cell}
                     </td>
                   ),
@@ -142,12 +156,8 @@ function Readout({
   if (!week) return null;
   const flip = x > width - 170;
   return (
-    <div
-      className="report-tooltip"
-      role="status"
-      style={flip ? { right: width - x + 10 } : { left: x + 10 }}
-    >
-      <small>{weekRange(week)}</small>
+    <div className="report-tooltip" style={flip ? { right: width - x + 10 } : { left: x + 10 }}>
+      <small>Week of {weekRange(week)}</small>
       {series.lines.map((line, i) => (
         <div key={line.key} className="report-tooltip-row">
           {series.lines.length > 1 && <i className={`report-key ${lineClass[i]}`} aria-hidden="true" />}
@@ -213,12 +223,15 @@ export function LineChart({ series }: { series: Series }) {
           ))}
         </ul>
       )}
-      <div ref={ref} className="report-plot" {...focusProps}
-        role="img"
-        aria-label={`${series.title}. ${empty ? "No data." : "Use the left and right arrow keys to read each week."}`}
-        aria-describedby={descId}
-      >
-        <svg width={width} height={height} aria-hidden="true">
+      <div ref={ref} className="report-plot">
+        <svg
+          width={width}
+          height={height}
+          role="img"
+          aria-label={`${series.title}. ${empty ? "No data." : "Use the left and right arrow keys to read each week."}`}
+          aria-describedby={descId}
+          {...focusProps}
+        >
           {series.weeks.map((week, i) =>
             series.lines.every((l) => l.values[i] === null) ? (
               <rect key={week} className="report-nodata" x={left + i * band} y={top} width={band} height={plot} />
@@ -265,7 +278,9 @@ export function LineChart({ series }: { series: Series }) {
             onPointerLeave={() => setIndex(null)}
           />
         </svg>
-        {index !== null && <Readout series={series} index={index} x={x(index)} width={width} />}
+        <div role="status">
+          {index !== null && <Readout series={series} index={index} x={x(index)} width={width} />}
+        </div>
       </div>
       {series.weeks.some((_, i) => series.lines.every((l) => l.values[i] === null)) && (
         <p className="report-chart-note"><i className="report-key report-nodata-key" aria-hidden="true" /> Shaded weeks: no data.</p>
@@ -331,17 +346,20 @@ function Columns({
   );
   const only: Series = { ...series, lines: [line] };
   return (
-    <div className="report-multiple">
+    <div>
       <div className="report-multiple-head">
         <span>{line.label}</span>
         <strong>{formatValue(total, series.unit, series.currency)}</strong>
       </div>
-      <div ref={ref} className="report-plot" {...focusProps}
-        role="img"
-        aria-label={`${series.title}: ${line.label}, ${formatValue(total, series.unit, series.currency)} in the window. Use the left and right arrow keys to read each week.`}
-        aria-describedby={describedBy}
-      >
-        <svg width={width} height={height} aria-hidden="true">
+      <div ref={ref} className="report-plot">
+        <svg
+          width={width}
+          height={height}
+          role="img"
+          aria-label={`${series.title}: ${line.label}, ${formatValue(total, series.unit, series.currency)} in the window. Use the left and right arrow keys to read each week.`}
+          aria-describedby={describedBy}
+          {...focusProps}
+        >
           {scale.map((t) => (
             <g key={t}>
               <line className={t === 0 ? "report-baseline" : "report-gridline"} x1={left} x2={left + plotWidth} y1={y(t)} y2={y(t)} />
@@ -369,11 +387,18 @@ function Columns({
               />
             );
           })}
-          {xLabels(series.weeks, plotWidth).filter((_, i, all) => series.lines.length === 1 || i === 0 || i === all.length - 1).map(({ week, i }) => (
-            <text key={week} className="report-tick" x={left + (i + 0.5) * band} y={top + plot + 15} textAnchor="middle">
-              {weekLabel(week)}
-            </text>
-          ))}
+          {xLabels(series.weeks, plotWidth).filter((_, i, all) => series.lines.length === 1 || i === 0 || i === all.length - 1).map(({ week, i }) =>
+            // The last week's label ends at the plot's edge, so it stays inside the chart.
+            i === n - 1 ? (
+              <text key={week} className="report-tick" x={left + plotWidth} y={top + plot + 15} textAnchor="end">
+                {weekLabel(week)}
+              </text>
+            ) : (
+              <text key={week} className="report-tick" x={left + (i + 0.5) * band} y={top + plot + 15} textAnchor="middle">
+                {weekLabel(week)}
+              </text>
+            ),
+          )}
           <rect
             className="report-hit"
             x={left}
@@ -384,9 +409,11 @@ function Columns({
             onPointerLeave={() => setIndex(null)}
           />
         </svg>
-        {index !== null && (
-          <Readout series={only} index={index} x={left + (index + 0.5) * band} width={width} />
-        )}
+        <div role="status">
+          {index !== null && (
+            <Readout series={only} index={index} x={left + (index + 0.5) * band} width={width} />
+          )}
+        </div>
       </div>
     </div>
   );
@@ -396,36 +423,37 @@ export function WeeklyChart({ series }: { series: Series }) {
   return series.form === "lines" ? <LineChart series={series} /> : <SmallMultiples series={series} />;
 }
 
-/** Horizontal bars with the value at each tip. */
-export function BarChart({ bars }: { bars: Bars }) {
+/** Horizontal bars with the value at each tip. `rowStart` puts the chart first in a new row of the grid. */
+export function BarChart({ bars, rowStart = false }: { bars: Bars; rowStart?: boolean }) {
   const max = Math.max(0, ...bars.rows.map((r) => r.value ?? 0)) || 1;
+  const rows = bars.rows.map((row) => ({ ...row, text: formatValue(row.value, bars.unit, bars.currency) }));
+  // Bars share the track that is left beside the longest value label, so lengths
+  // stay proportional and no label runs past its row.
+  const reserve = Math.max(0, ...rows.map((row) => row.text.length + (row.detail ? row.detail.length + 1 : 0)));
   return (
-    <figure className="report-chart">
+    <figure className={`report-chart${rowStart ? " report-row-start" : ""}`}>
       <figcaption>
         <span className="report-chart-title">{bars.title}</span>
         <span className="report-definition">{bars.definition}</span>
       </figcaption>
-      {bars.rows.length === 0 ? (
-        <p className="empty-message">Nothing to show in this window.</p>
+      {rows.length === 0 ? (
+        <p className="module-empty">Nothing to show in this window.</p>
       ) : (
-        <ul className="report-bars">
-          {bars.rows.map((row) => {
-            const text = formatValue(row.value, bars.unit, bars.currency);
-            return (
-              <li key={row.key} title={`${row.label}: ${text}${row.detail ? `, ${row.detail}` : ""}`}>
-                <span className="report-bar-label">{row.label}</span>
-                <span className="report-bar-track">
-                  {row.value !== null && row.value > 0 && (
-                    <span className="report-bar" style={{ width: `${(row.value / max) * 100}%` }} />
-                  )}
-                  <span className={`report-bar-value${row.value === null ? " no-data" : ""}`}>
-                    {text}
-                    {row.detail && <small>{row.detail}</small>}
-                  </span>
+        <ul className="report-bars" style={{ "--report-bar-reserve": `${reserve}ch` } as CSSProperties}>
+          {rows.map((row) => (
+            <li key={row.key} title={`${row.label}: ${row.text}${row.detail ? `, ${row.detail}` : ""}`}>
+              <span className="report-bar-label">{row.label}</span>
+              <span className="report-bar-track">
+                {row.value !== null && row.value > 0 && (
+                  <span className="report-bar" style={{ "--report-bar-share": row.value / max } as CSSProperties} />
+                )}
+                <span className={`report-bar-value${row.value === null ? " report-no-data" : ""}`}>
+                  {row.text}
+                  {row.detail && <small>{row.detail}</small>}
                 </span>
-              </li>
-            );
-          })}
+              </span>
+            </li>
+          ))}
         </ul>
       )}
     </figure>
@@ -440,10 +468,10 @@ export function MatrixTable({ table }: { table: Table }) {
         <span className="report-definition">{table.definition}</span>
       </figcaption>
       {table.rows.length === 0 ? (
-        <p className="empty-message">Nothing to show.</p>
+        <p className="module-empty">Nothing to show.</p>
       ) : (
-        <div className="report-table-scroll">
-          <table className="report-matrix">
+        <div className="table-scroll">
+          <table className="list-table">
             <thead>
               <tr>
                 <th scope="col">{table.rowHeader}</th>
@@ -459,6 +487,64 @@ export function MatrixTable({ table }: { table: Table }) {
                   {row.values.map((v, i) => (
                     <td key={i} className="numeric">{formatValue(v, "count", null)}</td>
                   ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </figure>
+  );
+}
+
+/** Records in a set order, such as the oldest open tasks. A row opens its record. */
+export function RecordList({ list, records }: { list: List; records?: RecordNavigation | undefined }) {
+  const aged = list.rows.some((row) => row.at);
+  return (
+    <figure className="report-chart">
+      <figcaption>
+        <span className="report-chart-title">{list.title}</span>
+        <span className="report-definition">{list.definition}</span>
+      </figcaption>
+      {list.rows.length === 0 ? (
+        <p className="module-empty">Nothing to show.</p>
+      ) : (
+        <div className="table-scroll">
+          <table className="list-table report-list">
+            <caption className="sr-only">{list.title}</caption>
+            <thead>
+              <tr>
+                <th scope="col"><span className="sr-only">Record</span></th>
+                {aged && <th scope="col"><span className="sr-only">Age</span></th>}
+              </tr>
+            </thead>
+            <tbody>
+              {list.rows.map(({ key, label, detail, reference, at }) => (
+                <tr key={key}>
+                  <td>
+                    <div className="report-list-item">
+                      {reference && records ? (
+                        <button type="button" className="record-link" onClick={() => records.open(reference)}>
+                          <span>{label}</span>
+                        </button>
+                      ) : (
+                        <span>{label}</span>
+                      )}
+                      <small>
+                        {detail}
+                        {at && <span className="report-list-age"> · open {age(at)}</span>}
+                      </small>
+                    </div>
+                  </td>
+                  {aged && (
+                    <td className="numeric">
+                      {at && (
+                        <time dateTime={at} title={formatDateTime(at)}>
+                          open {age(at)}
+                        </time>
+                      )}
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

@@ -9,19 +9,33 @@ showing the content of a change. See [ADR 0060](adr/0060-audit-surface.md).
 ## Browse the audit trail
 
 1. Sign in as a workspace owner and open **Audit** from the left rail. Other
-   roles see a short explanation instead; their records still show Activity.
-2. **Actions** lists committed changes and refused or failed attempts, newest
-   first. Each row shows the action name (for example `support.ticket.update`),
-   the actor, the time, the outcome, the first 12 characters of the retry key's
-   hash and links to the records the action touched.
-3. **Events** lists published events with their type, the record (aggregate)
-   they are about, the actor, the time and whether they were delivered.
-4. Filter by date range, actor kind, action or event-type prefix (such as
-   `support.` or `crm.deal.`), outcome or delivery state. Choose **Show older**
-   to load the next page.
-5. Choose an actor's name to see only what that member, agent or service did.
-   Agent rows include the agent run when there was one. Choose **Show
-   everyone** to clear it.
+   roles see a short explanation instead; their records still show their own
+   audit trail.
+2. **Actions** in the sidebar lists committed changes and refused or failed
+   attempts, newest first. Each row shows the action name (for example
+   `support.ticket.update`), the actor, the time, the outcome, links to the
+   records the action touched (labelled by type and short ID, such as
+   `Ticket 5625faa3…`) and the first 12 characters of the retry key's hash.
+   Hover a time to see it to the second.
+3. **Events** lists published events with their type, the actor, the time,
+   whether they were delivered and the ID of the record (aggregate) they are
+   about.
+4. Both lists open on what people did. Background services record an action
+   every few seconds, so choose **Agents**, **Background services** or
+   **Everyone** under **Actor** to include them.
+5. Filter by action or event-type prefix (such as `support.` or `crm.deal.`),
+   outcome or delivery state, and date range. Choose **Load more** to load the
+   next page.
+6. Choose an actor's name to see only what that member, agent or service did.
+   Agent rows include the agent run when there was one. Choose the × beside
+   the name in the toolbar to clear it.
+
+Filters stay as you set them while you move between **Actions**, **Events**
+and **Retention**.
+
+In a narrow window the lists keep the name, actor, time and outcome. The retry
+key and attempts drop out first, then the record links; on a phone the time
+and the actor move under the name.
 
 Rows never include inputs, results, event contents, error messages or raw retry
 keys. A record link opens the record through its module, which checks your
@@ -29,18 +43,18 @@ access again.
 
 ## Record activity
 
-Tasks, tickets, deals, companies, documents and requests show an **Activity**
-section in the record panel. It lists the actions that touched the record and
-the events the record's module published about it. You see it only if you can
-already read the record: the server first calls the module's own `get` action
-for you and refuses with the module's own error if that fails. A company's
-activity includes deals and tickets created for it, but never links to those
-other records.
+Tasks, tickets, deals, companies, documents and knowledge entries show an
+**Audit trail** section in the record panel. It lists the actions that touched
+the record and the events the record's module published about it. You see it
+only if you can already read the record: the server first calls the module's
+own `get` action for you and refuses with the module's own error if that
+fails. A company's activity includes deals and tickets created for it, but
+never links to those other records.
 
 ## Retention
 
 By default nothing is ever deleted. To limit how long rows are kept, open
-**Retention** on the Audit page (you need `configuration:publish`), enter a
+**Retention** in the Audit sidebar (you need `configuration:publish`), enter a
 number of days (at least 30) for receipts and failed attempts, for delivered
 events, or both, and choose **Save retention**. An hourly job deletes up to
 1,000 rows per table per run beyond each window and leaves its own receipt.

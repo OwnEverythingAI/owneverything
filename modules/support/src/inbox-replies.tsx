@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
-import type { RecordPageProps } from "@owneverything/core/web";
+import { errorText, type RecordPageProps } from "@owneverything/core/web";
 import { InboxResult, InboxThreadDetail } from "@owneverything/contracts";
 import { CannedReplyPicker, missingText } from "./canned-replies-web.tsx";
-import { errorText, retryKey } from "./web-data.ts";
+import { retryKey } from "./web-data.ts";
 
 type Detail = z.infer<typeof InboxThreadDetail>;
 /** The bare address from a `Name <address>` header value. */
@@ -80,9 +80,13 @@ export function InboxCannedReplies({
     }
   }
   return (
-    <section className="support-inbox-replies" aria-label="Canned replies for this conversation">
+    <div className="support-inbox-replies">
       {!detail ? (
-        <p role="status">Loading conversation…</p>
+        !error && (
+          <p role="status" className="module-status">
+            Loading conversation…
+          </p>
+        )
       ) : (
         <>
           <p className="record-caption">
@@ -90,17 +94,19 @@ export function InboxCannedReplies({
               ? "Placeholders use the linked Support ticket."
               : "No Support ticket is linked, so {{ticket}} and {{customer}} stay as written."}
           </p>
-          <label>
-            Recipient
-            <input
-              aria-label="Canned reply recipient"
-              type="email"
-              value={to}
-              maxLength={254}
-              disabled={busy}
-              onChange={(event) => setTo(event.target.value)}
-            />
-          </label>
+          <fieldset className="record-fields">
+            <label>
+              Recipient
+              <input
+                aria-label="Canned reply recipient"
+                type="email"
+                value={to}
+                maxLength={254}
+                disabled={busy}
+                onChange={(event) => setTo(event.target.value)}
+              />
+            </label>
+          </fieldset>
           <CannedReplyPicker
             actions={actions}
             ticketId={detail.thread.ticketId}
@@ -110,8 +116,16 @@ export function InboxCannedReplies({
           />
         </>
       )}
-      {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
-    </section>
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="notice success">
+          {notice}
+        </p>
+      )}
+    </div>
   );
 }

@@ -1,13 +1,17 @@
 import { useRef, useState } from "react";
 import { z } from "zod";
 import { BulkTicketChanges, TicketRecord } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import {
+  errorText,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
 import { statusName, workflowFor, type Desk } from "./desk-model.ts";
+import { StatusLabel } from "./desk-web.tsx";
 import {
   type Ticket,
   type Options,
   priorities,
-  errorText,
   retryKey,
 } from "./web-data.ts";
 
@@ -29,6 +33,7 @@ export function BulkTicketEditor({
   saved(count: number): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const first = useRef<HTMLSelectElement>(null);
   const [review, setReview] = useState<Ticket[]>([]);
   const [status, setStatus] = useState("");
   const [priority, setPriority] = useState("");
@@ -53,6 +58,8 @@ export function BulkTicketEditor({
     setError("");
     pending.current = null;
     dialog.current?.showModal();
+    // Opening focuses the panel's first control; start on the first field instead.
+    first.current?.focus();
   }
   async function apply() {
     if (busy) return;
@@ -93,10 +100,16 @@ export function BulkTicketEditor({
   return (
     <>
       {selected.length > 0 && (
-        <div className="work-queue-selection" aria-label="Selected tickets">
-          <strong>{selected.length} selected</strong>
-          <button onClick={open}>Edit selected tickets</button>
-          <button onClick={clear}>Clear ticket selection</button>
+        <div
+          className="work-queue-selection"
+          role="group"
+          aria-label="Selected tickets"
+        >
+          <strong className="numeric">{selected.length} selected</strong>
+          <button onClick={open}>Edit</button>
+          <button className="quiet" onClick={clear}>
+            Clear
+          </button>
           <span>Up to 50 tickets per change</span>
         </div>
       )}
@@ -115,15 +128,19 @@ export function BulkTicketEditor({
             void apply();
           }}
         >
-          <h2 id="bulk-ticket-title">Edit {review.length} selected tickets</h2>
-          <p className="record-caption">
-            Only the fields chosen below will change. Every ticket must match
-            its reviewed version; the entire group saves together.
+          <h2 id="bulk-ticket-title">
+            Edit {review.length} selected{" "}
+            {review.length === 1 ? "ticket" : "tickets"}
+          </h2>
+          <p>
+            Only the fields you choose change. Every ticket must still match
+            the version you reviewed, and the whole group saves together.
           </p>
           <fieldset className="record-fields" disabled={busy}>
             <label>
               Status
               <select
+                ref={first}
                 aria-label="Bulk ticket status"
                 value={status}
                 onChange={(event) => setStatus(event.target.value)}
@@ -187,21 +204,31 @@ export function BulkTicketEditor({
               </small>
             )}
           </fieldset>
-          <details className="bulk-ticket-review" open>
-            <summary>Selected tickets · {review.length}</summary>
+          <details className="support-bulk-review" open>
+            <summary>
+              Selected tickets <span className="count">{review.length}</span>
+            </summary>
             <ul>
               {review.map((ticket) => (
                 <li key={ticket.id}>
                   <strong>{ticket.subject}</strong>
                   <small>
-                    {statusName(desk, ticket.queue, ticket.status)} · {priorities[ticket.priority]} ·{" "}
-                    {ticket.queue} · v{ticket.version}
+                    <StatusLabel
+                      category={ticket.statusCategory}
+                      name={statusName(desk, ticket.queue, ticket.status)}
+                    />{" "}
+                    · {priorities[ticket.priority]} priority · {ticket.queue} ·
+                    Version {ticket.version}
                   </small>
                 </li>
               ))}
             </ul>
           </details>
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <p role="alert" className="notice danger">
+              {error}
+            </p>
+          )}
           <div className="dialog-actions">
             <button
               className="quiet"
@@ -218,7 +245,9 @@ export function BulkTicketEditor({
                 (!status && !priority && !queue.trim() && assignee === "keep")
               }
             >
-              {busy ? "Applying…" : `Apply to ${review.length} tickets`}
+              {busy
+                ? "Applying…"
+                : `Apply to ${review.length} ${review.length === 1 ? "ticket" : "tickets"}`}
             </button>
           </div>
         </form>

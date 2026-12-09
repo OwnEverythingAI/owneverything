@@ -7,7 +7,14 @@ import {
 } from "@owneverything/contracts";
 import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { Avatar, Popover } from "@owneverything/ui";
+import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { ListChecks } from "@phosphor-icons/react/ListChecks";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { X } from "@phosphor-icons/react/X";
 import { BulkTaskEditor } from "./bulk-task-editor.tsx";
+import { OverdueMark, PriorityIcon } from "./priority-icon.tsx";
 import { useTaskQuery } from "./use-task-query.ts";
 import {
   categoryNames,
@@ -42,7 +49,9 @@ export function WorkQueue(props: ModulePageProps) {
   return props.actions ? (
     <LiveWorkQueue {...props} actions={props.actions} />
   ) : (
-    <p>Connect a workspace to query and save your team's current work.</p>
+    <p className="module-empty">
+      Sign in to a workspace to see your team's current work.
+    </p>
   );
 }
 
@@ -50,6 +59,7 @@ function LiveWorkQueue({
   actions,
   records,
   viewState,
+  confirm,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
   const [selectedTasks, setSelectedTasks] = useState<
@@ -72,7 +82,6 @@ function LiveWorkQueue({
   const [saving, setSaving] = useState(false);
   const [saveAs, setSaveAs] = useState(false);
   const [name, setName] = useState("");
-  const [deleting, setDeleting] = useState(false);
   const [notice, setNotice] = useState("");
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   const syncTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -145,7 +154,6 @@ function LiveWorkQueue({
   function choose(next: Filters, viewId?: string) {
     setFilters(next);
     setSelectedView(viewId);
-    setDeleting(false);
     setNotice("");
     clearTimeout(syncTimer.current);
     syncTimer.current = setTimeout(
@@ -202,7 +210,6 @@ function LiveWorkQueue({
       }
       setSaveAs(false);
       setName("");
-      setDeleting(false);
       pending.current = null;
     } catch (cause) {
       setViewError(errorText(cause));
@@ -210,136 +217,94 @@ function LiveWorkQueue({
       setSaving(false);
     }
   }
+  async function remove() {
+    if (!currentView) return;
+    if (
+      !(await confirm?.({
+        title: "Delete saved view",
+        message: `Delete “${currentView.name}”? Tasks stay in place.`,
+        confirmLabel: "Delete saved view",
+        cancelLabel: "Keep view",
+        tone: "danger",
+      }))
+    )
+      return;
+    await save("delete");
+  }
 
   if (!queue.canRead)
     return (
-      <p role="status">Your role does not include access to project work.</p>
+      <p className="module-empty" role="status">
+        Your role does not include access to project work.
+      </p>
     );
+  const viewAlert = viewError && (
+    <div className="notice danger" role="alert">
+      <span>{viewError}</span>
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => setViewsRevision((value) => value + 1)}
+        disabled={viewsLoading}
+      >
+        Reload saved views
+      </button>
+    </div>
+  );
+  // "Open statuses" and "Any status" are the two answers to includeCompleted;
+  // an explicit status or category overrides it on the server.
+  const statusValue = filters.status
+    ? `status:${filters.status}`
+    : filters.statusCategory
+      ? `category:${filters.statusCategory}`
+      : filters.includeCompleted
+        ? "any"
+        : "";
+  const loadedCount = Math.min(50, queue.rows.length);
+  // A count is only true once a load has answered: not while the first one runs, nor after it failed.
+  const answered =
+    queue.rows.length > 0 || (!queue.loading && !queue.error);
   return (
-    <section className="work-queue" aria-label="Project work queue">
-      <div className="work-queue-presets" aria-label="Task views">
-        {presets.map((preset) => (
+    <section className="projects-queue" aria-label="Project work queue">
+      <div className="projects-queue-toolbar">
+        <div
+          className="segmented projects-queue-scopes"
+          role="group"
+          aria-label="Task views"
+        >
+          {presets.map((preset) => {
+            const active = !selectedView && same(filters, preset.filters);
+            return (
+              <button
+                key={preset.name}
+                type="button"
+                aria-pressed={active}
+                className={active ? "active" : ""}
+                onClick={() => choose(preset.filters)}
+              >
+                {preset.name}
+              </button>
+            );
+          })}
+        </div>
+        <div className="toolbar-actions projects-queue-views">
           <button
-            key={preset.name}
-            aria-pressed={!selectedView && same(filters, preset.filters)}
-            className={
-              !selectedView && same(filters, preset.filters) ? "active" : ""
-            }
-            onClick={() => choose(preset.filters)}
+            type="button"
+            className="quiet"
+            aria-label="Refresh work"
+            aria-disabled={queue.loading}
+            aria-busy={queue.loading}
+            onClick={() => {
+              if (!queue.loading) setRevision((value) => value + 1);
+            }}
           >
-            {preset.name}
+            Refresh
           </button>
-        ))}
-        <span className="work-queue-spacer" />
-        <button
-          className="quiet"
-          onClick={() => setRevision((value) => value + 1)}
-          disabled={queue.loading}
-        >
-          Refresh work
-        </button>
-      </div>
-      <div className="work-queue-toolbar">
-        <input
-          className="work-queue-search"
-          aria-label="Search all tasks"
-          placeholder="Search tasks and projects…"
-          maxLength={200}
-          value={filters.query}
-          onChange={(event) => change({ query: event.target.value })}
-        />
-        <select
-          aria-label="Task status filter"
-          value={
-            filters.status
-              ? `status:${filters.status}`
-              : filters.statusCategory
-                ? `category:${filters.statusCategory}`
-                : ""
-          }
-          onChange={(event) => {
-            const {
-              status: _previous,
-              statusCategory: _category,
-              ...rest
-            } = filters;
-            const [kind, value] = event.target.value.split(":");
-            choose(
-              TaskQueryFilters.parse({
-                ...rest,
-                ...(kind === "status" ? { status: value } : {}),
-                ...(kind === "category" ? { statusCategory: value } : {}),
-              }),
-              selectedView,
-            );
-          }}
-        >
-          <option value="">
-            {filters.includeCompleted ? "Any status" : "Open statuses"}
-          </option>
-          <optgroup label="Status category, any workflow">
-            {Object.entries(categoryNames).map(([value, label]) => (
-              <option key={value} value={`category:${value}`}>
-                {label}
-              </option>
-            ))}
-          </optgroup>
-          <optgroup label="Default workflow status">
-            {defaultWorkflow.statuses.map((status) => (
-              <option key={status.key} value={`status:${status.key}`}>
-                {status.name}
-              </option>
-            ))}
-            {filters.status &&
-              !defaultWorkflow.statuses.some((s) => s.key === filters.status) && (
-                <option value={`status:${filters.status}`}>{filters.status}</option>
-              )}
-          </optgroup>
-        </select>
-        <select
-          aria-label="Task assignment filter"
-          value={filters.assignment}
-          onChange={(event) => {
-            const { assigneeId: _previous, ...rest } = filters;
-            choose(
-              TaskQueryFilters.parse({
-                ...rest,
-                assignment: event.target.value,
-              }),
-              selectedView,
-            );
-          }}
-        >
-          <option value="any">Anyone</option>
-          <option value="mine">Assigned to me</option>
-          <option value="unassigned">Unassigned</option>
-        </select>
-        <select
-          aria-label="Task due filter"
-          value={filters.due}
-          onChange={(event) =>
-            change({ due: event.target.value as Filters["due"] })
-          }
-        >
-          <option value="any">Any due date</option>
-          <option value="overdue">Overdue</option>
-          <option value="today">Due today</option>
-          <option value="undated">No due date</option>
-        </select>
-        <button
-          onClick={() => {
-            setSaveAs(!saveAs);
-            setName(currentView?.name ?? "");
-            setDeleting(false);
-          }}
-        >
-          Save view
-        </button>
-      </div>
-      <div className="work-queue-saved">
-        <label>
-          Saved views{" "}
+          {currentView && !same(filters, currentView.filters) && (
+            <span className="badge">Unsaved changes</span>
+          )}
           <select
+            className={`quiet${selectedView ? " is-active" : ""}`}
             aria-label="Saved task view"
             value={selectedView ?? ""}
             disabled={viewsLoading || saving}
@@ -352,7 +317,7 @@ function LiveWorkQueue({
             }}
           >
             <option value="">
-              {viewsLoading ? "Loading views…" : "Personal views"}
+              {viewsLoading ? "Loading views…" : "Saved views"}
             </option>
             {selectedView && !currentView && (
               <option value={selectedView}>Unavailable saved view</option>
@@ -363,156 +328,242 @@ function LiveWorkQueue({
               </option>
             ))}
           </select>
-        </label>
-        {currentView && (
-          <>
-            <span>
-              {same(filters, currentView.filters)
-                ? "Saved filters"
-                : "Unsaved filter changes"}
-            </span>
+          {viewsAfter && (
             <button
-              onClick={() => {
-                setSaveAs(true);
-                setName(currentView.name);
+              type="button"
+              className="quiet"
+              disabled={viewsLoading}
+              onClick={async () => {
+                setViewsLoading(true);
+                setViewError("");
+                try {
+                  const page = z.array(TaskSavedView).parse(
+                    await actions.execute("projects.taskView.list", {
+                      after: viewsAfter,
+                      limit: 100,
+                    }),
+                  );
+                  setViews((previous) => [
+                    ...previous,
+                    ...page.filter(
+                      (view) => !previous.some((entry) => entry.id === view.id),
+                    ),
+                  ]);
+                  setViewsAfter(
+                    page.length === 100 ? page.at(-1)?.id : undefined,
+                  );
+                } catch (cause) {
+                  setViewError(errorText(cause));
+                } finally {
+                  setViewsLoading(false);
+                }
               }}
             >
-              Edit view
+              More saved views
             </button>
-            <button className="danger" onClick={() => setDeleting(true)} disabled={saving}>
-              Delete view
-            </button>
-          </>
-        )}
-        {viewsAfter && (
-          <button
-            disabled={viewsLoading}
-            onClick={async () => {
-              setViewsLoading(true);
-              setViewError("");
-              try {
-                const page = z.array(TaskSavedView).parse(
-                  await actions.execute("projects.taskView.list", {
-                    after: viewsAfter,
-                    limit: 100,
-                  }),
-                );
-                setViews((previous) => [
-                  ...previous,
-                  ...page.filter(
-                    (view) => !previous.some((entry) => entry.id === view.id),
-                  ),
-                ]);
-                setViewsAfter(
-                  page.length === 100 ? page.at(-1)?.id : undefined,
-                );
-              } catch (cause) {
-                setViewError(errorText(cause));
-              } finally {
-                setViewsLoading(false);
-              }
+          )}
+          <Popover
+            role="dialog"
+            ariaLabel={currentView ? "Edit saved view" : "Save view"}
+            align="end"
+            open={saveAs}
+            onOpenChange={(open) => {
+              setSaveAs(open);
+              if (open) setName(currentView?.name ?? "");
             }}
-          >
-            More saved views
-          </button>
-        )}
-        {filters.projectId && (
-          <button
-            onClick={() => {
-              const { projectId: _previous, ...rest } = filters;
-              choose(TaskQueryFilters.parse(rest), selectedView);
-            }}
-          >
-            Project filter ×
-          </button>
-        )}
-        {filters.assigneeId && (
-          <button
-            onClick={() => {
-              const { assigneeId: _previous, ...rest } = filters;
-              choose(TaskQueryFilters.parse(rest), selectedView);
-            }}
-          >
-            Specific assignee ×
-          </button>
-        )}
-        <label>
-          <input
-            type="checkbox"
-            checked={filters.includeCompleted}
-            onChange={(event) =>
-              change({ includeCompleted: event.target.checked })
+            trigger={
+              <button type="button" className="quiet">
+                {currentView ? "Edit view" : "Save view"}
+              </button>
             }
-          />
-          Include completed
-        </label>
-      </div>
-      {saveAs && (
-        <form
-          className="work-queue-save"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void save("create");
-          }}
-        >
-          <label>
-            View name{" "}
-            <input
-              aria-label="View name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              required
-              maxLength={60}
-            />
-          </label>
-          <button className="primary" disabled={saving || !name.trim()}>
-            Save as new view
-          </button>
+          >
+            <form
+              className="projects-popover-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void save("create");
+              }}
+            >
+              <label>
+                View name
+                <input
+                  aria-label="View name"
+                  value={name}
+                  onChange={(event) => setName(event.target.value)}
+                  required
+                  maxLength={60}
+                />
+              </label>
+              <p className="record-caption">
+                Saves the current filters. Only you see your saved views.
+              </p>
+              {viewAlert}
+              <div className="projects-popover-actions">
+                <button
+                  className="quiet"
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setSaveAs(false)}
+                >
+                  Cancel
+                </button>
+                {currentView && (
+                  <button
+                    type="button"
+                    disabled={saving || !name.trim()}
+                    onClick={() => void save("update")}
+                  >
+                    Update saved view
+                  </button>
+                )}
+                <button className="primary" disabled={saving || !name.trim()}>
+                  Save as new view
+                </button>
+              </div>
+            </form>
+          </Popover>
           {currentView && (
             <button
               type="button"
-              disabled={saving || !name.trim()}
-              onClick={() => void save("update")}
+              className="quiet danger"
+              disabled={saving}
+              onClick={() => void remove()}
             >
-              Update saved view
+              Delete view
             </button>
           )}
-          <button
-            className="quiet"
-            type="button"
-            disabled={saving}
-            onClick={() => setSaveAs(false)}
-          >
-            Cancel
-          </button>
-        </form>
-      )}
-      {deleting && (
-        <div className="work-queue-save">
-          <span>Delete “{currentView?.name}”? Tasks will stay in place.</span>
-          <button className="danger" disabled={saving} onClick={() => void save("delete")}>
-            Delete saved view
-          </button>
-          <button disabled={saving} onClick={() => setDeleting(false)}>
-            Keep view
-          </button>
         </div>
-      )}
-      {viewError && (
-        <div role="alert">
-          <p>{viewError}</p>
-          <button
-            className="quiet"
-            onClick={() => setViewsRevision((value) => value + 1)}
-            disabled={viewsLoading}
+      </div>
+      <div className="projects-queue-toolbar">
+        <label className="search projects-queue-search">
+          <MagnifyingGlass size={14} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="Search all tasks"
+            placeholder="Search tasks and projects…"
+            maxLength={200}
+            value={filters.query}
+            onChange={(event) => change({ query: event.target.value })}
+          />
+        </label>
+        <div className="projects-queue-filters">
+          <select
+            className={`quiet${statusValue ? " is-active" : ""}`}
+            aria-label="Task status filter"
+            value={statusValue}
+            onChange={(event) => {
+              const {
+                status: _previous,
+                statusCategory: _category,
+                ...rest
+              } = filters;
+              const [kind, value] = event.target.value.split(":");
+              choose(
+                TaskQueryFilters.parse({
+                  ...rest,
+                  ...(kind === "status" ? { status: value } : {}),
+                  ...(kind === "category" ? { statusCategory: value } : {}),
+                  ...(kind === "any" ? { includeCompleted: true } : {}),
+                  ...(kind === "" ? { includeCompleted: false } : {}),
+                }),
+                selectedView,
+              );
+            }}
           >
-            Reload saved views
-          </button>
+            <option value="">Open statuses</option>
+            <option value="any">Any status</option>
+            <optgroup label="Category, in any workflow">
+              {Object.entries(categoryNames).map(([value, label]) => (
+                <option key={value} value={`category:${value}`}>
+                  {label}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Status, in the default workflow">
+              {defaultWorkflow.statuses.map((status) => (
+                <option key={status.key} value={`status:${status.key}`}>
+                  {status.name}
+                </option>
+              ))}
+              {filters.status &&
+                !defaultWorkflow.statuses.some(
+                  (s) => s.key === filters.status,
+                ) && (
+                  <option value={`status:${filters.status}`}>
+                    {filters.status}
+                  </option>
+                )}
+            </optgroup>
+          </select>
+          <select
+            className={`quiet${filters.assignment !== "any" ? " is-active" : ""}`}
+            aria-label="Task assignment filter"
+            value={filters.assignment}
+            onChange={(event) => {
+              const { assigneeId: _previous, ...rest } = filters;
+              choose(
+                TaskQueryFilters.parse({
+                  ...rest,
+                  assignment: event.target.value,
+                }),
+                selectedView,
+              );
+            }}
+          >
+            <option value="any">Anyone</option>
+            <option value="mine">Assigned to me</option>
+            <option value="unassigned">Unassigned</option>
+          </select>
+          <select
+            className={`quiet${filters.due !== "any" ? " is-active" : ""}`}
+            aria-label="Task due filter"
+            value={filters.due}
+            onChange={(event) =>
+              change({ due: event.target.value as Filters["due"] })
+            }
+          >
+            <option value="any">Any due date</option>
+            <option value="overdue">Overdue</option>
+            <option value="today">Due today</option>
+            <option value="undated">No due date</option>
+          </select>
+          {filters.projectId && (
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Clear project filter"
+              title="Clear project filter"
+              onClick={() => {
+                const { projectId: _previous, ...rest } = filters;
+                choose(TaskQueryFilters.parse(rest), selectedView);
+              }}
+            >
+              One project
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
+          {filters.assigneeId && (
+            <button
+              type="button"
+              className="quiet"
+              aria-label="Clear assignee filter"
+              title="Clear assignee filter"
+              onClick={() => {
+                const { assigneeId: _previous, ...rest } = filters;
+                choose(TaskQueryFilters.parse(rest), selectedView);
+              }}
+            >
+              One assignee
+              <X size={12} aria-hidden="true" />
+            </button>
+          )}
         </div>
-      )}
+      </div>
+      {!saveAs && viewAlert}
       {notice && (
-        <p className="work-queue-notice" role="status">
-          {notice}
+        <p className="notice success" role="status">
+          <CheckCircle size={16} aria-hidden="true" />
+          <span>{notice}</span>
         </p>
       )}
       {canWrite && (
@@ -523,21 +574,35 @@ function LiveWorkQueue({
           clear={() => setSelectedTasks(new Map())}
           saved={(count) => {
             setSelectedTasks(new Map());
-            setNotice(`${count} tasks updated.`);
+            setNotice(`${count} ${count === 1 ? "task" : "tasks"} updated.`);
             setRevision((n) => n + 1);
           }}
         />
       )}
-      {queue.error && <p role="alert">{queue.error}</p>}
-      <div className="table-scroll work-queue-table" aria-busy={queue.loading}>
-        <table>
+      {queue.error && (
+        <div className="notice danger" role="alert">
+          <span>{queue.error}</span>
+          <button
+            type="button"
+            className="quiet"
+            aria-disabled={queue.loading}
+            onClick={() => {
+              if (!queue.loading) setRevision((value) => value + 1);
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      <div className="table-scroll projects-fit" aria-busy={queue.loading}>
+        <table className="list-table projects-table">
           <thead>
             <tr>
               {canWrite && (
-                <th className="work-queue-select">
+                <th className="select-col">
                   <input
                     type="checkbox"
-                    aria-label={`Select ${Math.min(50, queue.rows.length)} loaded tasks`}
+                    aria-label={`Select ${loadedCount} loaded tasks`}
                     disabled={queue.loading || !queue.rows.length}
                     checked={
                       queue.rows.length > 0 &&
@@ -560,145 +625,183 @@ function LiveWorkQueue({
                 </th>
               )}
               <th>Task</th>
-              <th className="work-queue-project-column">Project</th>
-              <th className="work-queue-status-column">Status</th>
-              <th className="work-queue-assignee-column">Assignee</th>
-              <th className="work-queue-due-column">Due date ↑</th>
+              <th className="projects-col-project col-optional">
+                Project
+              </th>
+              <th className="projects-col-status projects-col-compact">
+                <span>Status</span>
+              </th>
+              <th className="projects-col-assignee col-optional">
+                Assignee
+              </th>
+              <th className="projects-col-due" aria-sort="ascending">
+                <span className="projects-inline">
+                  Due date
+                  <ArrowUp size={12} aria-hidden="true" />
+                </span>
+              </th>
             </tr>
           </thead>
           <tbody>
-            {queue.rows.map((task) => (
-              <tr
-                key={task.id}
-                className={
-                  selectedTasks.has(task.id)
-                    ? "work-queue-row-selected"
-                    : undefined
-                }
-              >
-                {canWrite && (
-                  <td className="work-queue-select">
-                    <input
-                      type="checkbox"
-                      aria-label={`Select task: ${task.title}`}
-                      checked={selectedTasks.has(task.id)}
-                      disabled={
-                        queue.loading ||
-                        (!selectedTasks.has(task.id) &&
-                          selectedTasks.size >= 50)
-                      }
-                      onChange={(event) =>
-                        setSelectedTasks((old) => {
-                          const next = new Map(old);
-                          if (event.target.checked) next.set(task.id, task);
-                          else next.delete(task.id);
-                          return next;
+            {queue.rows.map((task) => {
+              const assignee = task.assigneeId
+                ? (task.assigneeName ?? "Assigned member")
+                : null;
+              const overdue =
+                task.dueDate !== null &&
+                task.dueDate < queue.today &&
+                !isClosed(task.statusCategory);
+              return (
+                <tr
+                  key={task.id}
+                  className={selectedTasks.has(task.id) ? "selected" : undefined}
+                >
+                  {canWrite && (
+                    <td className="select-col">
+                      <label>
+                        <input
+                          type="checkbox"
+                          aria-label={`Select task: ${task.title}`}
+                          checked={selectedTasks.has(task.id)}
+                          disabled={
+                            queue.loading ||
+                            (!selectedTasks.has(task.id) &&
+                              selectedTasks.size >= 50)
+                          }
+                          onChange={(event) =>
+                            setSelectedTasks((old) => {
+                              const next = new Map(old);
+                              if (event.target.checked) next.set(task.id, task);
+                              else next.delete(task.id);
+                              return next;
+                            })
+                          }
+                        />
+                      </label>
+                    </td>
+                  )}
+                  <td>
+                    <div className="projects-inline">
+                      <PriorityIcon priority={task.priority} />
+                      <span className="task-identifier">{task.identifier}</span>
+                      <button
+                        type="button"
+                        className="record-link"
+                        onClick={() =>
+                          records?.open({
+                            module: "projects",
+                            type: "task",
+                            id: task.id,
+                          })
+                        }
+                        disabled={!records}
+                      >
+                        <span>{task.title}</span>
+                      </button>
+                    </div>
+                  </td>
+                  <td className="col-optional">
+                    <button
+                      type="button"
+                      className="record-link projects-quiet-link"
+                      onClick={() =>
+                        records?.open({
+                          module: "projects",
+                          type: "project",
+                          id: task.projectId,
                         })
                       }
-                    />
+                      disabled={!records}
+                    >
+                      <span>{task.projectName}</span>
+                    </button>
                   </td>
-                )}
-                <td>
-                  <div className="work-queue-task">
-                  <span className="task-identifier">{task.identifier}</span>
-                  <button
-                    className="record-link"
-                    onClick={() =>
-                      records?.open({
-                        module: "projects",
-                        type: "task",
-                        id: task.id,
-                      })
-                    }
-                    disabled={!records}
+                  <td className="projects-col-compact">
+                    <span className="projects-inline" title={task.statusName}>
+                      <span
+                        className={`status-dot status-category-${task.statusCategory}`}
+                        aria-hidden="true"
+                      />
+                      <span>{task.statusName}</span>
+                    </span>
+                  </td>
+                  <td
+                    className={`col-optional${assignee ? "" : " muted"}`}
                   >
-                    {task.title}
-                  </button>
-                  </div>
-                </td>
-                <td>
-                  <button
-                    className="record-link work-queue-project"
-                    onClick={() =>
-                      records?.open({
-                        module: "projects",
-                        type: "project",
-                        id: task.projectId,
-                      })
-                    }
-                    disabled={!records}
-                  >
-                    {task.projectName}
-                  </button>
-                </td>
-                <td>
-                  <span
-                    className={`work-status work-status-${task.status} work-status-category-${task.statusCategory}`}
-                  >
-                    {task.statusName}
-                  </span>
-                </td>
-                <td>
-                  {task.assigneeId ? (
-                    (task.assigneeName ?? "Assigned member")
-                  ) : (
-                    <span className="muted">Unassigned</span>
-                  )}
-                </td>
-                <td
-                  className={
-                    task.dueDate &&
-                    task.dueDate < queue.today &&
-                    !isClosed(task.statusCategory)
-                      ? "work-overdue"
-                      : ""
-                  }
-                >
-                  {task.dueDate ? (
-                    <time dateTime={task.dueDate} title={task.dueDate}>
-                      {formatDay(task.dueDate)}
-                    </time>
-                  ) : (
-                    "—"
-                  )}
-                </td>
-              </tr>
-            ))}
+                    <span className="projects-inline">
+                      <Avatar name={assignee} size={18} />
+                      <span>{assignee ?? "Unassigned"}</span>
+                    </span>
+                  </td>
+                  <td className="muted">
+                    {overdue && <OverdueMark />}
+                    {task.dueDate ? (
+                      <time dateTime={task.dueDate}>
+                        {formatDay(task.dueDate)}
+                      </time>
+                    ) : (
+                      "No date"
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
-        {!queue.rows.length && (
-          <p className="work-queue-empty">
-            {queue.loading ? (
-              "Loading work…"
-            ) : queue.error ? (
-              "Work could not be loaded. Refresh to try again."
-            ) : (
-              <>
-                No tasks match this view. Change a filter,{" "}
+      </div>
+      {!queue.rows.length &&
+        !queue.error &&
+        (queue.loading ? (
+          <p className="module-status" role="status">
+            Loading work…
+          </p>
+        ) : (
+          <div className="empty-state">
+            <ListChecks size={20} aria-hidden="true" />
+            <h2>No tasks match this view</h2>
+            {canWrite ? (
+              <p>
+                Change a filter, or{" "}
                 <a className="text-link" href="/projects">
                   open Projects
                 </a>{" "}
-                to create work, or{" "}
-                <a className="text-link" href="/catalog">
-                  browse App Catalog
-                </a>
-                .
-              </>
+                to add work.
+              </p>
+            ) : (
+              <p>Change a filter to see more tasks.</p>
             )}
-          </p>
-        )}
-      </div>
+          </div>
+        ))}
       <div className="table-footer">
         <span>
-          {queue.rows.length}
-          {queue.hasMore ? "+" : ""} tasks · Due date order · {queue.today}
+          {answered && (
+            <>
+              {queue.rows.length}
+              {queue.hasMore ? "+" : ""}{" "}
+              {queue.rows.length === 1 && !queue.hasMore ? "task" : "tasks"}
+              {" · "}
+            </>
+          )}
+          Due date order, undated last
+          {queue.today && (
+            <>
+              {" "}
+              · Today is{" "}
+              <time dateTime={queue.today}>{formatDay(queue.today)}</time>
+            </>
+          )}
         </span>
         {queue.hasMore && (
           <button
-            disabled={queue.loading}
-            onClick={() => void queue.loadMore()}
+            type="button"
+            className="quiet"
+            aria-disabled={queue.loading}
+            aria-busy={queue.loading}
+            onClick={() => {
+              if (!queue.loading) void queue.loadMore();
+            }}
           >
-            {queue.loading ? "Loading…" : "Load more work"}
+            {queue.loading ? "Loading…" : "Load more"}
           </button>
         )}
       </div>

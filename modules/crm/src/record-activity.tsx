@@ -7,16 +7,19 @@ import {
   type ActivityContent,
   type RecordReference,
 } from "@owneverything/contracts";
-import type {
-  ActionClient,
-  RecordPageProps,
-  WebRecordTimelineContribution,
-  WebRecordTimelineItem,
+import {
+  errorText,
+  formatDateTime,
+  formatDay,
+  type ActionClient,
+  type RecordPageProps,
+  type WebRecordTimelineContribution,
+  type WebRecordTimelineItem,
 } from "@owneverything/core/web";
 import { LookupSelect } from "./lookup-select.tsx";
 import { Markdown } from "./markdown.tsx";
 import { useMembers } from "./use-members.ts";
-import { errorText } from "./web-data.ts";
+import { sentenceCase } from "./web-data.ts";
 
 type Entry = z.infer<typeof TimelinePage>["entries"][number];
 type Activity = z.infer<typeof ActivityRecord>;
@@ -47,8 +50,6 @@ const moduleLabel: Record<string, string> = {
 const localDateTime = (date = new Date()) =>
   new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 const localDate = () => localDateTime().slice(0, 10);
-const when = (iso: string) =>
-  new Date(iso).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
 /** Retry keys survive an uncertain submission of the same input. */
 function useRetryKey() {
@@ -239,7 +240,7 @@ export function RecordActivity({
           ))}
         </div>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && <p role="alert" className="notice danger">{error}</p>}
       <ol className="crm-timeline" aria-label="Timeline" aria-busy={loading}>
         {unifiedRows.map((row) =>
           row.kind === "crm" ? (
@@ -260,7 +261,9 @@ export function RecordActivity({
               <span className="crm-entry-kind">{row.sourceTitle}</span>
               <div className="crm-entry-body">
                 <p className="crm-entry-meta">
-                  <span className="crm-timeline-source-badge">{row.item.sourceType}</span>
+                  <span className="badge">
+                    {sentenceCase(row.item.sourceType)}
+                  </span>
                   {row.item.badge && ` · ${row.item.badge}`}
                   {row.item.actorLabel && ` · ${row.item.actorLabel}`}
                 </p>
@@ -281,12 +284,12 @@ export function RecordActivity({
                   <p className="record-caption">{row.item.summary}</p>
                 )}
               </div>
-              <time dateTime={row.item.timestamp}>{when(row.item.timestamp)}</time>
+              <time dateTime={row.item.timestamp}>{formatDateTime(row.item.timestamp)}</time>
             </li>
           ),
         )}
       </ol>
-      {loading && !unifiedRows.length && <p role="status">Loading activity…</p>}
+      {loading && !unifiedRows.length && <p role="status" className="module-status">Loading activity…</p>}
       {!loading && !unifiedRows.length && !error && (
         <p className="record-caption">No activity yet.</p>
       )}
@@ -444,11 +447,11 @@ function Composer({
           </div>
         )}
       </fieldset>
-      {error && <p role="alert">{error}</p>}
       <div className="dialog-actions">
         <button className="primary" disabled={saving}>
           {saving ? "Saving…" : `Log ${kindLabel[kind].toLowerCase()}`}
         </button>
+        {error && <p role="alert" className="form-error">{error}</p>}
       </div>
     </form>
   );
@@ -475,7 +478,7 @@ function TimelineItem({
           {entry.contactName ?? "Contact"} moved from {entry.fromCompanyName ?? (entry.fromCompanyId ? "a restricted company" : "no company")} to{" "}
           {entry.toCompanyName ?? (entry.toCompanyId ? "a restricted company" : "no company")}
         </p>
-        <time dateTime={entry.at}>{when(entry.at)}</time>
+        <time dateTime={entry.at}>{formatDateTime(entry.at)}</time>
       </>
     );
   if (entry.kind === "link") {
@@ -499,7 +502,7 @@ function TimelineItem({
             <span className="crm-restricted">A linked {label} is no longer available</span>
           )}
         </p>
-        <time dateTime={entry.at}>{when(entry.at)}</time>
+        <time dateTime={entry.at}>{formatDateTime(entry.at)}</time>
       </>
     );
   }
@@ -550,7 +553,8 @@ function ActivityItem({
           {(content.kind === "call" || content.kind === "meeting") && content.durationMinutes !== null
             ? ` · ${content.durationMinutes} min`
             : ""}
-          {content.kind === "reminder" && ` · due ${content.dueDate}${activity.assigneeName ? ` · ${activity.assigneeName}` : ""}`}
+          {content.kind === "reminder" &&
+            ` · due ${formatDay(content.dueDate)}${activity.assigneeName ? ` · assigned to ${activity.assigneeName}` : ""}`}
           {activity.completedAt && " · done"}
           {activity.version > 1 && (
             <>
@@ -614,14 +618,15 @@ function ActivityItem({
             {history.map((revision) => (
               <li key={revision.version}>
                 <small>
-                  Version {revision.version} · {when(revision.editedAt)}
+                  Version {revision.version} ·{" "}
+                  <time dateTime={revision.editedAt}>{formatDateTime(revision.editedAt)}</time>
                 </small>
                 <Markdown source={revision.content.body} />
               </li>
             ))}
           </ol>
         )}
-        {error && <p role="alert">{error}</p>}
+        {error && <p role="alert" className="form-error">{error}</p>}
         {(mine || completable) && (
           <div className="crm-entry-actions">
             {completable && (
@@ -656,7 +661,7 @@ function ActivityItem({
           </div>
         )}
       </div>
-      <time dateTime={at}>{when(at)}</time>
+      <time dateTime={at}>{formatDateTime(at)}</time>
     </>
   );
 }

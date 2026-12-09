@@ -22,9 +22,17 @@ is an existing, authorized action with a receipt.
 
 ## How a run works
 
-1. A workspace owner registers a **manifest** on the Remote Plugins page. It
-   stays disabled. The page lists exactly which actions (with their kind and
-   permission) and which events the plugin asks for.
+The Remote Plugins page (`/remote-plugins`) has three views in its sidebar.
+**External apps** lists the services installed from an `app.json`
+([below](#external-applications-appjson-v05)). **Command runners** lists the
+remote plugins registered from a manifest; the page calls a remote plugin a
+command runner. **Runs** lists every run, newest first, and can be filtered by
+status.
+
+1. A workspace owner registers a **manifest** with **Register a manifest** in
+   the Command runners view. It stays disabled. Opening the runner lists
+   exactly which actions (with their kind and permission) and which events the
+   plugin asks for.
 2. The owner enables it. From then on the owner is its **responsible member**:
    runs act as the plugin's own managed identity (`remote-plugin:<id>`), never
    as the owner, and can do at most what both the manifest and the owner's
@@ -52,7 +60,13 @@ confirmed, or the worker's lease expires, the run is **uncertain**: the plugin
 may already have changed things. Nothing is retried automatically. An owner
 reviews the run's receipts and either closes it as failed or retries it. A
 retry keeps the run ID, so retry keys the plugin used are replayed instead of
-repeated.
+repeated. Filter the Runs view by **Uncertain** to find the runs that are
+waiting for this review.
+
+To change a registered manifest, open the runner and choose **Replace
+manifest**. The runner is disabled again until an owner reviews what the new
+manifest may call and enables it. A manifest cannot be replaced while one of
+its runs is starting or running.
 
 Cancelling a run revokes its credential at once and asks the runtime to stop.
 A process that keeps running can no longer reach the workspace. Disabling the
@@ -264,7 +278,7 @@ isolation.
 
 In v0.5, external HTTP services can also connect using the **Standard External App Manifest (`app.json`)**:
 
-- **1-click install**: Owners open `/catalog`, click **Install External App**, and import an `app.json` from a URL (`GET /app.json`) or paste/upload JSON. Manifest fetches and health checks validate target URLs with `validateOutboundUrl` strictly outside database transactions.
+- **1-click install**: Owners open `/catalog`, click **Install external app**, and import an `app.json` from a URL (`GET /app.json`) or paste/upload JSON. Manifest fetches and health checks validate target URLs with `validateOutboundUrl` strictly outside database transactions.
 - **Sealed secrets**: Setup secrets and an HMAC-SHA256 webhook signing secret are sealed with AES-256-GCM (`OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY`, `OWNEVERYTHING_APP_ENCRYPTION_KEY`, `OWNEVERYTHING_AGENT_ENCRYPTION_KEY`, or `OWNEVERYTHING_AUTH_SECRET` HKDF fallback). Auto-generated or rotated webhook secrets are returned once and stripped from `action_receipts`.
 - **Signed outbound event webhooks**: Outbox events matching `manifest.subscribes` (supporting glob patterns via `matchesEventPattern`, suppressing self-loops) are queued and delivered outside DB transactions by the unified worker's `remote-plugins:external-app-webhooks` loop with `X-OwnEverything-Event`, `X-OwnEverything-Delivery`, `X-OwnEverything-Timestamp`, and `X-OwnEverything-Signature: sha256=<hex>` over `${timestamp}.${rawBody}`.
 - **Scoped `/api/mcp` callback & runtime gating**: Each webhook delivery provisions a short-lived `oe_run_` credential scoped strictly to `manifest.requestedActions`, enabled workspace apps, the responsible owner's role, and the app's `autonomyPolicy`. Disabling the external app or disabling `remote-plugins` in `/catalog` immediately blocks active credentials at `POST /api/mcp`.

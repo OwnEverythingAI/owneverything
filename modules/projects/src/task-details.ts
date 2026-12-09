@@ -77,7 +77,7 @@ export function installTaskDetails({
   actions.register("projects", {
     name: "projects.task.relations",
     description:
-      "Read a task's parent, sub-issues, blocking tasks and the tasks it blocks, with identifiers and statuses.",
+      "Read a task's parent, subtasks, blocking tasks and the tasks it blocks, with identifiers and statuses.",
     permission: "project:read",
     mutation: false,
     riskTier: "read",

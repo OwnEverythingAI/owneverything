@@ -1,79 +1,58 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { z } from "zod";
-import type { ActionClient } from "@owneverything/core/web";
+import { ChartBar } from "@phosphor-icons/react/ChartBar";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+} from "@owneverything/core/web";
 import { SupportDashboard } from "@owneverything/contracts";
 import {
-  categoryLabels,
   calendarSummary,
   statusName,
   workflowFor,
   type Desk,
 } from "./desk-model.ts";
-import { slaState } from "./sla.ts";
-import { demoTickets, errorText } from "./web-data.ts";
+import { StatusLabel } from "./desk-web.tsx";
 
 type Dashboard = z.infer<typeof SupportDashboard>;
-type Category = keyof typeof categoryLabels;
-const categories = Object.keys(categoryLabels) as Category[];
 const slaLabels = {
   breached: "Breached",
   due_soon: "Due within 1h",
   on_track: "On track",
   paused: "Paused",
 } as const;
+const slaTones = { breached: " danger", due_soon: " warn", on_track: "", paused: "" };
 
-/** Counts from the demo fixtures, computed the same way as the server. */
-function demoDashboard(now: Date): Dashboard {
-  const queues = new Map<string, Dashboard["queues"][number]>();
-  for (const ticket of demoTickets) {
-    let entry = queues.get(ticket.queue);
-    if (!entry) {
-      entry = {
-        queue: ticket.queue,
-        total: 0,
-        categories: { new: 0, open: 0, pending: 0, resolved: 0, closed: 0 },
-        statuses: [],
-        sla: { breached: 0, due_soon: 0, on_track: 0, paused: 0, none: 0 },
-      };
-      queues.set(ticket.queue, entry);
-    }
-    entry.total++;
-    entry.categories[ticket.statusCategory]++;
-    entry.sla[slaState(ticket, now)]++;
-    const status = entry.statuses.find((s) => s.status === ticket.status);
-    if (status) status.tickets++;
-    else entry.statuses.push({ status: ticket.status, tickets: 1 });
-  }
-  return {
-    generatedAt: now.toISOString(),
-    queues: [...queues.values()].sort((a, b) => a.queue.localeCompare(b.queue)),
-  };
-}
-
+/**
+ * Stored tickets counted per queue by status and SLA state, for everyone or
+ * for the current member. Each count opens the matching ticket list.
+ */
 export function QueueDashboard({
   actions,
   desk,
   mine,
   revision,
+  notices,
+  setMine,
   openTickets,
 }: {
-  actions: ActionClient | undefined;
+  actions: ActionClient;
   desk: Desk;
   mine: boolean;
   revision: number;
+  /** Page-level messages, shown under the toolbar. */
+  notices: ReactNode;
+  setMine(mine: boolean): void;
   openTickets(filter: {
     queue: string;
-    category?: Category;
     status?: string;
     sla?: keyof typeof slaLabels;
   }): void;
 }) {
-  const [data, setData] = useState<Dashboard | null>(
-    actions ? null : demoDashboard(new Date()),
-  );
+  const [data, setData] = useState<Dashboard | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!actions) return;
     let cancelled = false;
     setData(null);
     setError("");
@@ -89,18 +68,7 @@ export function QueueDashboard({
       cancelled = true;
     };
   }, [actions, mine, revision]);
-  if (error)
-    return (
-      <p role="alert" className="action-error">
-        {error}
-      </p>
-    );
-  if (!data) return <p role="status">Loading queue counts…</p>;
-  const order = (queueName: string, key: string) => {
-    const index = workflowFor(desk, queueName).statuses.findIndex((s) => s.key === key);
-    return index < 0 ? 99 : index;
-  };
-  const totals = data.queues.reduce(
+  const totals = (data?.queues ?? []).reduce(
     (sum, queue) => {
       sum.open += queue.total - queue.categories.resolved - queue.categories.closed;
       sum.breached += queue.sla.breached;
@@ -110,95 +78,149 @@ export function QueueDashboard({
     { open: 0, breached: 0, dueSoon: 0 },
   );
   return (
-    <section className="support-dashboard" aria-label="Queue dashboard">
-      <div className="support-dashboard-summary">
-        <div>
-          <span className="support-stat">{totals.open}</span>
-          <span>not resolved</span>
+    <>
+      <div className="view-toolbar">
+        <div className="segmented" role="group" aria-label="Tickets counted">
+          <button type="button" aria-pressed={!mine} onClick={() => setMine(false)}>
+            Everyone
+          </button>
+          <button type="button" aria-pressed={mine} onClick={() => setMine(true)}>
+            Assigned to me
+          </button>
         </div>
-        <div className={totals.breached ? "alert" : ""}>
-          <span className="support-stat">{totals.breached}</span>
-          <span>SLA breached</span>
-        </div>
-        <div>
-          <span className="support-stat">{totals.dueSoon}</span>
-          <span>due within an hour</span>
-        </div>
-        <p>
-          Stored tickets counted at {data.generatedAt.slice(11, 16)} UTC.
-          SLA times use business hours ({calendarSummary(desk.calendar)}), no
-          holidays.
-        </p>
       </div>
-      {!data.queues.length ? (
-        <p className="support-note-hint">
-          {mine ? "No tickets are assigned to you." : "No tickets yet."}
-        </p>
-      ) : (
-        <ul className="support-queue-list">
-          {data.queues.map((queue) => (
-            <li key={queue.queue} aria-label={`Queue ${queue.queue}`}>
-              <div className="support-queue-head">
-                <button
-                  className="record-link"
-                  onClick={() => openTickets({ queue: queue.queue })}
-                >
-                  {queue.queue}
-                </button>
-                <span>{queue.total} tickets</span>
+      {notices}
+      <div className="view-body reading">
+        {error ? (
+          <p role="alert" className="notice danger">
+            {error}
+          </p>
+        ) : !data ? (
+          <p role="status" className="module-status">
+            Loading queue counts…
+          </p>
+        ) : (
+          <section className="support-dashboard" aria-label="Queue dashboard">
+            <div className="stat-grid">
+              <div className="stat-tile">
+                <span className="stat-label">Not resolved</span>
+                <span className="stat-value">{totals.open}</span>
+                <span className="stat-detail">New, open and pending tickets</span>
               </div>
-              <div className="support-queue-bar" aria-hidden="true">
-                {categories.map((category) =>
-                  queue.categories[category] ? (
-                    <span
-                      key={category}
-                      className={`cat-${category}`}
-                      style={{ flexGrow: queue.categories[category] }}
-                    />
-                  ) : null,
-                )}
+              <div className="stat-tile">
+                <span className="stat-label">SLA breached</span>
+                <span className="stat-value">{totals.breached}</span>
+                <span className="stat-detail">
+                  A response or resolution target has passed
+                </span>
               </div>
-              <div className="support-queue-counts">
-                <div aria-label={`${queue.queue} by status`}>
-                  {[...queue.statuses]
-                    .sort(
-                      (a, b) =>
-                        order(queue.queue, a.status) - order(queue.queue, b.status),
-                    )
-                    .map((entry) => (
-                    <button
-                      key={entry.status}
-                      onClick={() =>
-                        openTickets({ queue: queue.queue, status: entry.status })
-                      }
-                    >
-                      <span>{statusName(desk, queue.queue, entry.status)}</span>
-                      <strong>{entry.tickets}</strong>
-                    </button>
-                  ))}
-                </div>
-                <div aria-label={`${queue.queue} by SLA`}>
-                  {(Object.keys(slaLabels) as (keyof typeof slaLabels)[]).map(
-                    (state) => (
-                      <button
-                        key={state}
-                        className={`support-sla-count ${state}`}
-                        disabled={!queue.sla[state]}
-                        onClick={() =>
-                          openTickets({ queue: queue.queue, sla: state })
-                        }
-                      >
-                        <span>{slaLabels[state]}</span>
-                        <strong>{queue.sla[state]}</strong>
-                      </button>
-                    ),
-                  )}
-                </div>
+              <div className="stat-tile">
+                <span className="stat-label">Due within an hour</span>
+                <span className="stat-value">{totals.dueSoon}</span>
+                <span className="stat-detail">
+                  A target falls due in the next hour
+                </span>
               </div>
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
+            </div>
+            <p className="record-caption">
+              Counted{" "}
+              <time dateTime={data.generatedAt}>
+                {formatDateTime(data.generatedAt)}
+              </time>
+              . SLA times use business hours ({calendarSummary(desk.calendar)}),
+              no holidays.
+            </p>
+            {!data.queues.length ? (
+              <div className="empty-state">
+                <ChartBar size={20} aria-hidden="true" />
+                <h2>{mine ? "Nothing assigned to you" : "No tickets yet"}</h2>
+                <p>
+                  {mine
+                    ? "Tickets assigned to you are counted here by queue."
+                    : "Tickets are counted here by queue once the first one is created."}
+                </p>
+              </div>
+            ) : (
+              <ul className="support-queue-list">
+                {data.queues.map((queue) => {
+                  const statuses = workflowFor(desk, queue.queue).statuses;
+                  const order = (key: string) => {
+                    const index = statuses.findIndex((s) => s.key === key);
+                    return index < 0 ? statuses.length : index;
+                  };
+                  return (
+                    <li key={queue.queue} aria-label={`Queue ${queue.queue}`}>
+                      <div className="support-queue-head">
+                        <button
+                          className="record-link"
+                          onClick={() => openTickets({ queue: queue.queue })}
+                        >
+                          {queue.queue}
+                        </button>
+                        <span className="count">
+                          {queue.total} {queue.total === 1 ? "ticket" : "tickets"}
+                        </span>
+                      </div>
+                      <div className="support-queue-counts">
+                        <div role="group" aria-label={`${queue.queue} by status`}>
+                          {[...queue.statuses]
+                            .sort((a, b) => order(a.status) - order(b.status))
+                            .map((entry) => (
+                              <button
+                                key={entry.status}
+                                className="quiet"
+                                onClick={() =>
+                                  openTickets({
+                                    queue: queue.queue,
+                                    status: entry.status,
+                                  })
+                                }
+                              >
+                                <StatusLabel
+                                  category={
+                                    statuses.find((s) => s.key === entry.status)
+                                      ?.category
+                                  }
+                                  name={statusName(desk, queue.queue, entry.status)}
+                                />
+                                <strong className="numeric">{entry.tickets}</strong>
+                              </button>
+                            ))}
+                        </div>
+                        <div
+                          className="support-queue-sla"
+                          role="group"
+                          aria-label={`${queue.queue} by SLA`}
+                        >
+                          {(Object.keys(slaLabels) as (keyof typeof slaLabels)[]).map(
+                            (state) => (
+                              <button
+                                key={state}
+                                className="quiet"
+                                disabled={!queue.sla[state]}
+                                onClick={() =>
+                                  openTickets({ queue: queue.queue, sla: state })
+                                }
+                              >
+                                <span
+                                  className={`badge${queue.sla[state] ? slaTones[state] : ""}`}
+                                >
+                                  {slaLabels[state]}
+                                </span>
+                                <strong className="numeric">{queue.sla[state]}</strong>
+                              </button>
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        )}
+      </div>
+    </>
   );
 }

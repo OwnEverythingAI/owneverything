@@ -8,9 +8,10 @@ import "./reports.css";
 export const webModule = {
   manifest,
   title: "Reports",
-  description: "Operating reports on issues, support, sales, operations and the workspace.",
+  description: "Operating reports on tasks, support, sales, operations and the workspace.",
   component: ReportsPage,
   home: { title: "Reports", component: ReportsHome },
   icon: ChartBar,
   viewLabel: "Weekly operating reports",
+  layout: "workspace",
 } satisfies WebModule;

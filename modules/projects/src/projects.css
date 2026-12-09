@@ -1,15 +1,41 @@
 /*
  * Projects workspace. Shell, page frame, tabs, controls, boards, status dots,
  * priority icons and label chips come from the host design system; this file
- * adds only what is specific to issue tracking.
+ * adds only what is specific to task tracking.
  */
 
-/* Sidebar: workspace views, then the project tree. */
-.project-sidebar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 1px;
+/* ───────────────────────── Used by several views ───────────────────────── */
+
+/* The square that marks a project. */
+.project-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 2.5px;
+  background: var(--hue-purple);
 }
+/* The last line of a task card: its dates and people. */
+.task-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+/* A task's history is a ruled section, like the linked records above it. */
+.task-activity {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.record-refresh {
+  margin-top: 16px;
+  color: var(--muted);
+}
+
+/* Sidebar: workspace views, then the project tree. */
 .project-sidebar .side-nav-item > span:not(.project-sidebar-badge, .project-dot) {
   flex: 1;
   min-width: 0;
@@ -37,14 +63,14 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding-right: 2px;
 }
 .project-sidebar-section-toggle {
   flex: 1;
   justify-content: flex-start;
   gap: 4px;
-  min-height: 24px;
+  min-height: var(--control-h-sm);
   padding: 0 8px;
   border: 0;
   background: transparent;
@@ -57,19 +83,6 @@
   background: transparent;
   color: var(--text);
 }
-.project-sidebar-add {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--faint);
-}
-.project-sidebar-add:hover {
-  background: var(--hover);
-  color: var(--text);
-}
 .project-sidebar-tree,
 .project-sidebar-node {
   display: grid;
@@ -78,11 +91,6 @@
 }
 .project-sidebar .project-dot {
   margin: 0 4px;
-}
-.project-sidebar-project-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 /* An open project highlights the child view, not the project row itself. */
 .project-sidebar-node:has(.project-sidebar-subitems) > .project-sidebar-project.selected {
@@ -110,9 +118,9 @@
 }
 .project-switcher {
   flex: none;
-  width: 22px;
-  min-height: 22px;
-  height: 22px;
+  width: var(--control-h-sm);
+  min-height: var(--control-h-sm);
+  height: var(--control-h-sm);
   padding: 0;
   border-color: transparent;
   background-color: transparent;
@@ -140,24 +148,17 @@
   margin-right: 8px;
   color: var(--faint);
 }
-.project-summary {
-  display: inline-block;
-}
-.project-summary::first-letter {
-  text-transform: uppercase;
-}
 .onboarding-note {
   flex: none;
   padding: 0 var(--gutter) 8px;
   color: var(--muted);
   font-size: var(--text-sm);
 }
-.project-detail-workspace > .form-error,
 .project-detail-workspace > .module-status {
   margin: 0 var(--gutter) 8px;
 }
 
-/* Issue tracker: a toolbar, then a list or board that scrolls on its own. */
+/* Task tracker: a toolbar, then a list or board that scrolls on its own. */
 .workspace-layout .module-page:has(> .issue-tracker) {
   overflow: hidden;
 }
@@ -166,47 +167,56 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  /* Full-bleed: the toolbar and the list keep the gutter themselves. */
+  margin-inline: 0;
+  container-type: inline-size;
 }
-.issue-toolbar {
-  gap: 16px;
+.issue-tracker > .board {
+  padding-inline: var(--gutter);
 }
+/* One row: layout and search take what the filters leave. */
 .issue-toolbar > .view-toolbar-group {
+  flex: 1 1 0;
+}
+.issue-toolbar > .view-toolbar-group > .segmented,
+.issue-toolbar > .icon-button {
   flex: none;
 }
+/* The search keeps the shared width and gives way before the filters do. */
 .issue-search {
-  width: 184px;
+  min-width: 0;
 }
 .issue-controls {
   display: flex;
-  flex: 1;
-  flex-wrap: nowrap;
+  flex: none;
   align-items: center;
   gap: 2px;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.issue-controls > :first-child {
-  margin-left: auto;
-}
-.issue-controls > * {
-  flex: none;
 }
 .issue-controls select {
   max-width: 148px;
 }
-.issue-tracker > [role="alert"],
-.issue-notice {
-  flex: none;
-  margin: 0;
-  padding: 8px var(--gutter);
-  border-bottom: 1px solid var(--border);
-  color: var(--muted);
-  font-size: var(--text-sm);
+/*
+ * Narrower than the controls: layout, search and shortcuts share a row and
+ * the filters wrap under them, so none is pushed out of sight.
+ */
+@container (max-width: 1120px) {
+  .issue-toolbar {
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    padding-block: 4px;
+  }
+  .issue-controls {
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+    order: 1;
+  }
+  .issue-controls > .toolbar-divider {
+    display: none;
+  }
 }
-.issue-tracker > [role="alert"] {
-  background: var(--danger-soft);
-  color: var(--danger);
+/* The selection bar and messages keep their height above the list. */
+.issue-tracker > :is(.work-queue-selection, .notice) {
+  flex: none;
 }
 .issue-footer button {
   min-height: var(--control-h-sm);
@@ -236,7 +246,7 @@
 }
 .issue-row {
   display: grid;
-  grid-template-columns: 16px 20px 20px minmax(0, 1fr) auto auto 48px 72px minmax(96px, 148px);
+  grid-template-columns: 16px 20px 20px minmax(0, 1fr) auto auto 48px 96px minmax(96px, 148px);
   align-items: center;
   gap: 8px;
   width: 100%;
@@ -257,6 +267,13 @@
 .issue-row.is-selected {
   background: var(--selected);
 }
+/* The checkbox's label fills its cell, so a tap beside the box selects the row. */
+.issue-row-select {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  cursor: pointer;
+}
 .issue-row-checkbox {
   opacity: 0;
 }
@@ -276,7 +293,7 @@
   justify-content: center;
   gap: 6px;
   min-width: 0;
-  min-height: 24px;
+  min-height: var(--control-h-sm);
   padding: 0 4px;
   border: 0;
   border-radius: var(--r-sm);
@@ -296,6 +313,13 @@
 .issue-row:hover .issue-cell-placeholder,
 .issue-cell-btn:focus-visible .issue-cell-placeholder {
   opacity: 1;
+}
+/* Without hover, what a pointer would reveal is always shown. */
+@media (hover: none) {
+  .issue-row-checkbox,
+  .issue-cell-placeholder {
+    opacity: 1;
+  }
 }
 .issue-row-title-btn {
   display: flex;
@@ -361,9 +385,6 @@
 .issue-due {
   text-align: right;
 }
-.issue-due.work-overdue {
-  color: var(--danger);
-}
 .issue-assignee {
   display: flex;
   align-items: center;
@@ -379,9 +400,6 @@
   justify-content: flex-start;
   width: 100%;
   color: var(--muted);
-}
-.issue-list > .empty-message {
-  padding: 48px 16px;
 }
 
 /* Board */
@@ -447,7 +465,7 @@
   justify-content: flex-start;
   gap: 8px;
   width: 100%;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 0 8px;
   border: 0;
   border-radius: var(--r-md);
@@ -462,24 +480,25 @@
   color: var(--faint);
   font-size: var(--text-xs);
 }
-.issue-popover-option:hover {
-  background: var(--hover);
+/* Popovers sit on the raised surface, where only `--press` shows as a row state. */
+.issue-popover-option:hover,
+.issue-popover-option.is-selected {
+  background: var(--press);
 }
 .issue-popover-option.is-selected {
-  background: var(--hover);
   font-weight: 500;
 }
 .issue-popover-check {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 0 8px;
   border-radius: var(--r-md);
   cursor: pointer;
 }
 .issue-popover-check:hover {
-  background: var(--hover);
+  background: var(--press);
 }
 .issue-popover-done {
   align-self: flex-end;
@@ -498,47 +517,6 @@
   min-height: var(--control-h-sm);
   padding: 2px 8px;
   font-size: var(--text-sm);
-}
-
-/* Bulk actions float above the list while rows are selected. */
-.issue-bulk-bar {
-  position: absolute;
-  bottom: 44px;
-  left: 50%;
-  z-index: 20;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  width: max-content;
-  max-width: calc(100% - 2 * var(--gutter));
-  padding: 6px 8px 6px 14px;
-  border-radius: var(--r-xl);
-  background: var(--raised);
-  box-shadow: var(--shadow-modal);
-  transform: translateX(-50%);
-}
-.issue-tracker {
-  position: relative;
-}
-.issue-bulk-bar strong {
-  padding-right: 6px;
-  font-size: var(--text-base);
-  font-variant-numeric: tabular-nums;
-}
-.issue-bulk-bar .work-queue-selection {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-}
-.issue-bulk-bar .work-queue-selection strong,
-.issue-bulk-bar .work-queue-selection span,
-.issue-bulk-bar .work-queue-selection button:nth-of-type(2) {
-  display: none;
 }
 
 /* Shortcuts dialog */
@@ -560,19 +538,39 @@
 
 @media (max-width: 900px) {
   .issue-row {
-    grid-template-columns: 16px 20px 20px minmax(0, 1fr) 72px 28px;
+    grid-template-columns: 16px 20px 20px minmax(0, 1fr) 96px 28px;
   }
   .issue-row .label-chips-cell,
   .issue-row .issue-cycle-cell,
   .issue-row .issue-estimate {
     display: none;
   }
-  .issue-assignee > span:last-child,
+  .issue-assignee > span:last-child:not(.oe-popover-anchor),
   .issue-assignee-trigger > span:last-child {
     display: none;
   }
+  .issue-assignee-trigger {
+    padding: 0;
+  }
   .project-meta .project-customer {
     display: none;
+  }
+  /* Project header: the title and New task first, the quiet actions under them. */
+  .project-detail-workspace > .view-header {
+    justify-content: flex-start;
+    column-gap: 8px;
+  }
+  .project-detail-workspace > .view-header > .view-header-title {
+    flex: 1 1 calc(100% - 120px);
+  }
+  .project-detail-workspace > .view-header > .toolbar-actions {
+    display: contents;
+  }
+  .project-detail-workspace > .view-header > .toolbar-actions > button {
+    order: 2;
+  }
+  .project-detail-workspace > .view-header > .toolbar-actions > button.primary {
+    order: 1;
   }
 }
 @media (max-width: 1180px) {
@@ -581,309 +579,40 @@
   }
 }
 
-/* Empty active cycle callout */
-.empty-cycle-callout {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 0 0 14px;
-  padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--r-md);
-  background: var(--sidebar);
-  font-size: 12px;
+/* Cycles and milestones: the title keeps its width; the project beside it gives way. */
+:is(.cycles-view, .milestones-view) > .view-header h1 {
+  flex: none;
 }
-
-.empty-cycle-callout p {
-  margin: 3px 0 0;
-  color: var(--muted);
-}
-
-/* Saved views surface */
-.saved-views-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
-}
-
-.saved-views-chips {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.saved-views-chips button.active {
-  background: var(--selected);
-  border-color: var(--accent);
-  font-weight: 550;
-}
-
-.saved-view-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.saved-views-create {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-/* Triage queue */
-.triage-list {
-  list-style: none;
-  margin: 14px 0 0;
-  padding: 0;
-  display: grid;
-  gap: 10px;
-}
-
-.triage-card {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--card);
-}
-
-.triage-card-main {
-  display: grid;
-  gap: 5px;
+.milestones-view > .view-header :is(.select-prefixed, select) {
   min-width: 0;
-  flex: 1 1 320px;
 }
 
-.triage-card-meta {
+/*
+ * Cycles and milestones: the list on top, then the selected one's tasks.
+ * The list keeps its own scroll so the tracker below stays in view.
+ */
+.projects-plan-list {
+  flex: none;
+  max-height: 38vh;
+}
+.projects-plan-heading {
   display: flex;
+  flex: none;
   flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
-  font-size: 11.5px;
-  color: var(--muted);
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px var(--gutter) 0;
 }
-
-.triage-title-btn {
-  padding: 0;
-  text-align: left;
-  font-size: 13.5px;
-  color: var(--text);
-}
-
-.triage-title-btn strong {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.triage-description {
-  font-size: 12px;
-  color: var(--muted);
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+.projects-plan-heading h2 {
+  min-width: 0;
   overflow: hidden;
-}
-
-.triage-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-}
-
-.triage-popover-form {
-  display: grid;
-  gap: 10px;
-  min-width: 240px;
-  padding: 4px;
-}
-
-.triage-popover-form label {
-  display: grid;
-  gap: 5px;
-  font-size: 12px;
-}
-
-.triage-popover-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-
-/* Cycles & Milestones */
-.cycles-groups {
-  display: grid;
-  gap: 20px;
-}
-
-.cycle-group-title {
-  font-size: 12px;
+  font-size: var(--text-md);
   font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.cycle-cards,
-.milestone-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
-}
-
-.cycle-card,
-.milestone-card {
-  display: grid;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--card);
-}
-
-.cycle-card.is-selected,
-.milestone-card.is-selected {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 1px var(--accent);
-}
-
-.cycle-card-head,
-.milestone-card-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.cycle-select-btn,
-.milestone-select-btn {
-  display: grid;
-  justify-items: start;
-  gap: 2px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  flex: 1;
-  min-width: 0;
-}
-
-.cycle-select-btn strong,
-.milestone-select-btn strong {
-  color: var(--text);
-}
-
-.cycle-select-btn:hover,
-.milestone-select-btn:hover {
-  background: transparent;
-}
-
-.cycle-dates,
-.milestone-target-date {
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.cycle-status-badge,
-.milestone-status-badge,
-.task-triage-badge {
-  padding: 2px 7px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--sidebar);
-  text-transform: capitalize;
+  text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.cycle-status-badge.status-active,
-.milestone-status-badge.status-active {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--selected);
-}
-
-.cycle-status-badge.status-completed,
-.milestone-status-badge.status-completed {
-  color: var(--success);
-  border-color: var(--success);
-}
-
-.cycle-card-meta,
-.milestone-card-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.cycle-rollover-badge {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: var(--r-sm);
-  background: var(--sidebar);
-  border: 1px solid var(--border);
-}
-
-.cycle-progress {
-  width: 100%;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--hover);
-  overflow: hidden;
-}
-
-.cycle-progress span {
-  display: block;
-  height: 100%;
-  background: var(--accent);
-  border-radius: 999px;
-  transition: width 160ms var(--ease);
-}
-
-.cycle-card-actions,
-.milestone-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.milestone-description {
-  font-size: 12px;
-  color: var(--muted);
-}
-
-.cycle-issues-panel,
-.milestone-issues-panel {
-  margin-top: 24px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border);
-}
-
-.cycle-issues-heading {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 10px;
 }
 
 /* Task canvas (peek and full page): the work on the left, properties on the right. */
@@ -926,78 +655,73 @@
   gap: 20px;
   min-width: 0;
 }
+/*
+ * The title wraps and grows with its text: a hidden copy of the text
+ * (`data-value`) shares the field's grid cell and sets its height.
+ */
 .task-title-field {
-  margin: 0;
-}
-.task-canvas .task-title-input {
-  width: 100%;
-  min-height: 0;
-  margin-left: -8px;
-  padding: 4px 8px;
-  border: 1px solid transparent;
-  border-radius: var(--r-md);
-  background: transparent;
-  color: var(--text);
+  display: grid;
+  margin: 0 0 0 -8px;
   font-size: var(--text-xl);
   font-weight: 600;
   letter-spacing: -0.015em;
   line-height: 28px;
+  text-wrap: wrap;
 }
-.task-canvas .task-title-input:hover:not(:disabled, :focus) {
+.task-title-field::after,
+.task-title-input {
+  grid-area: 1 / 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  font: inherit;
+  letter-spacing: inherit;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.task-title-field::after {
+  content: attr(data-value);
+  visibility: hidden;
+}
+.task-title-input {
+  min-height: 0;
+  overflow: hidden;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  resize: none;
+}
+.task-title-input:hover:not(:disabled, :focus) {
   border-color: transparent;
   background: var(--hover);
+}
+/* Read-only: the title and property values read as text, not as greyed-out controls. */
+.task-title-input:disabled,
+.task-rail-fields :is(input, select, .oe-combobox-trigger):disabled {
+  opacity: 1;
+  cursor: default;
 }
 .task-description-field {
   min-width: 0;
 }
-.task-canvas-main > section,
-.task-relations,
-.task-activity {
+/* The canvas spaces its sections itself, so each is a ruled block without a margin. */
+.task-canvas-main > section {
   margin: 0;
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
-.task-canvas h4 {
+.task-canvas :is(h2, h4) {
   margin: 0 0 8px;
   font-size: var(--text-base);
   font-weight: 600;
+  letter-spacing: 0;
 }
-.task-relations h5 {
+/* On its own page a relation group is an h3; it reads like the panel's h5. */
+.task-relations div > h3 {
   margin: 8px 0 4px;
   color: var(--muted);
   font-size: var(--text-sm);
   font-weight: 500;
-}
-.task-relations ul,
-.task-activity ol {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.task-relations .record-related-link {
-  display: flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  width: 100%;
-  min-height: 28px;
-  margin: 0;
-  padding: 0 6px;
-  border: 0;
-  border-radius: var(--r-md);
-  background: none;
-  color: var(--text);
-  font-weight: 400;
-  text-align: left;
-}
-.task-relations .record-related-link:hover {
-  background: var(--hover);
-}
-.task-relations .record-related-link small {
-  margin-left: auto;
-  color: var(--faint);
 }
 .task-subissues-head {
   display: flex;
@@ -1006,21 +730,14 @@
   gap: 8px;
   margin-bottom: 8px;
 }
-.task-subissues-head h4 {
+.task-subissues-head :is(h2, h4) {
   margin: 0;
-}
-.task-subissue-list {
-  display: grid;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
 }
 .task-subissue-item {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h);
 }
 .task-add-subissue {
   display: flex;
@@ -1038,38 +755,18 @@
 /* Activity and comments */
 .task-stream-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 12px;
 }
-.task-stream-header h4 {
+.task-stream-header :is(h2, h4) {
   margin: 0;
-}
-.task-stream-tabs {
-  display: inline-flex;
-  gap: 1px;
-  padding: 2px;
-  border-radius: var(--r-md);
-  background: var(--hover);
-}
-.task-stream-tabs button {
-  min-height: 22px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--muted);
-  font-size: var(--text-sm);
-  font-weight: 500;
-}
-.task-stream-tabs button.active {
-  background: var(--card);
-  color: var(--text);
-  box-shadow: var(--shadow-sm);
 }
 .task-stream-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   margin: 0;
   padding: 0;
@@ -1108,7 +805,7 @@
   margin-left: auto;
 }
 .task-comment-actions button {
-  min-height: 22px;
+  min-height: var(--control-h-sm);
   padding: 0 6px;
   font-size: var(--text-xs);
 }
@@ -1160,7 +857,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 28px;
+  min-height: var(--control-h);
   padding: 0 8px;
   border: 0;
   border-radius: var(--r-md);
@@ -1174,7 +871,7 @@
 }
 .task-mention-option.is-active,
 .task-mention-option:hover {
-  background: var(--hover);
+  background: var(--press);
 }
 
 /* Property rail */
@@ -1196,7 +893,7 @@
 .task-canvas.is-peek .property-row {
   grid-template-columns: 76px minmax(0, 1fr);
 }
-.task-rail-fields > label > small {
+.task-rail-fields > :is(label, .property-row) > small {
   grid-column: 2;
 }
 .task-rail-fields .oe-combobox-trigger {
@@ -1215,11 +912,6 @@
   color: var(--muted);
   font-size: var(--text-sm);
   font-weight: 500;
-}
-.task-rail-fields select[multiple] {
-  min-height: 96px;
-  padding: 4px;
-  border-color: var(--border);
 }
 .task-label-field {
   display: flex;
@@ -1245,7 +937,7 @@
   flex-direction: row;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
+  min-height: var(--control-h-sm);
   margin: 0;
   color: var(--text);
 }
@@ -1273,93 +965,6 @@
 .task-rail-actions .record-refresh {
   margin-top: 0;
 }
-/* GitHub linked PR pills */
-.github-linked-pills {
-  display: grid;
-  gap: 8px;
-}
-
-.github-linked-pill {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  background: var(--card);
-}
-
-.github-pill-title {
-  padding: 0;
-  font-weight: 550;
-  text-align: left;
-}
-
-.github-pill-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.github-state-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--sidebar);
-  font-size: 11px;
-}
-
-/* Portfolio */
-.project-portfolio td:nth-child(4) {
-  text-transform: capitalize;
-}
-.project-portfolio td:last-child button {
-  border-color: transparent;
-  background: transparent;
-  color: var(--muted);
-}
-.project-portfolio td:last-child button:hover {
-  background: var(--press);
-  color: var(--text);
-}
-.portfolio-filters {
-  margin-block: 4px 12px;
-}
-.project-portfolio .portfolio-record-link {
-  font-weight: 500;
-}
-
-/* Onboarding template settings: a collapsed section under the portfolio. */
-.onboarding-configuration {
-  max-width: 760px;
-  margin-block: 24px 48px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-lg);
-  background: var(--card);
-}
-.onboarding-configuration > summary {
-  padding: 12px 16px;
-  font-size: var(--text-base);
-  font-weight: 500;
-}
-.onboarding-configuration[open] > summary {
-  border-bottom: 1px solid var(--border);
-}
-.onboarding-configuration > :not(summary) {
-  margin-inline: 16px;
-}
-.onboarding-configuration > p {
-  margin-block: 12px;
-  color: var(--muted);
-}
-.onboarding-configuration fieldset {
-  border-radius: var(--r-lg);
-}
 
 /* Responsive layout */
 @media (max-width: 900px) {
@@ -1373,5 +978,764 @@
     padding: 16px 0 0;
     border-top: 1px solid var(--border);
     border-left: 0;
+  }
+}
+
+/* Small shared pieces: an icon or dot beside one line of text, and the overdue mark. */
+.projects-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.projects-inline > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projects-overdue {
+  margin-right: 4px;
+  color: var(--danger);
+  vertical-align: -1px;
+}
+
+/* A short form inside a popover: fields, then right-aligned actions. */
+.projects-popover-form {
+  display: grid;
+  gap: 10px;
+  min-width: 264px;
+  padding: 8px;
+}
+.projects-popover-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.projects-popover-form .notice {
+  margin: 0;
+}
+.projects-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* A message at the top of a full-bleed view sits on the gutter. */
+.projects-view-notice {
+  margin: 8px var(--gutter);
+}
+
+/*
+ * Lists of work, cycles, milestones and projects. Fixed layout gives the first
+ * column whatever the others leave, so a long title truncates instead of
+ * pushing the table sideways.
+ */
+.projects-table {
+  table-layout: fixed;
+}
+.projects-table td {
+  max-width: none;
+}
+.projects-col-project {
+  width: 24%;
+}
+.projects-col-status {
+  width: 128px;
+}
+.projects-col-assignee {
+  width: 160px;
+}
+.projects-col-due {
+  width: 116px;
+}
+.projects-col-dates {
+  width: 176px;
+}
+.projects-col-progress {
+  width: 152px;
+}
+.projects-col-customer {
+  width: 15%;
+}
+.projects-col-count {
+  width: 84px;
+}
+.projects-col-open {
+  width: 56px;
+}
+.projects-inline > :is(.task-identifier, .priority-icon, .status-dot) {
+  flex: none;
+}
+.projects-table .task-identifier {
+  min-width: 64px;
+}
+.projects-inline > .record-link {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* A muted second fact after a row's title: it takes what the title leaves. */
+.projects-row-detail {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projects-quiet-link {
+  color: var(--muted);
+  font-weight: 400;
+}
+.projects-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.projects-progress-bar {
+  flex: none;
+  width: 56px;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--press);
+}
+.projects-progress-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+/*
+ * These lists sit beside a sidebar that opens and closes, so columns follow
+ * the width of the list, not the window. The shared `col-optional` and
+ * `col-secondary` leave at 860px and 560px; here the widest list gives up a
+ * column sooner, and the rest tighten.
+ */
+.projects-fit {
+  container-type: inline-size;
+}
+@container (max-width: 1040px) {
+  .projects-col-extra {
+    display: none;
+  }
+}
+@container (max-width: 560px) {
+  .projects-table .task-identifier,
+  .projects-progress-bar,
+  th.projects-col-compact > span,
+  td.projects-col-compact .projects-inline > span:last-child {
+    display: none;
+  }
+  .list-table :is(th, td).projects-col-compact {
+    width: 24px;
+    padding-inline: 0;
+  }
+  .projects-col-status {
+    width: 104px;
+  }
+  .projects-col-due {
+    width: 92px;
+  }
+  .projects-col-progress {
+    width: 88px;
+  }
+}
+
+/* A filter toolbar that wraps instead of pushing controls off the page. */
+.projects-toolbar {
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding-block: 6px;
+}
+.projects-toolbar .view-toolbar-group {
+  flex-wrap: wrap;
+}
+.projects-toolbar-check {
+  gap: 6px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  white-space: nowrap;
+}
+/* Saved views: the tabs scroll, the actions stay in reach. */
+.projects-views-toolbar > .view-tabs {
+  flex: 1;
+  min-width: 0;
+}
+.projects-views-toolbar > .view-toolbar-group {
+  flex: none;
+}
+
+/* Home tab: the cross-project work queue. */
+.projects-queue-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+.projects-queue-scopes {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.projects-queue-scopes > button {
+  flex: none;
+}
+.projects-queue-views {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+.projects-queue-views select {
+  max-width: 200px;
+}
+.projects-queue-search {
+  flex: 1 1 220px;
+  max-width: 320px;
+}
+.projects-queue-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+.projects-queue .work-queue-selection {
+  padding-inline: 12px;
+  border-radius: var(--r-md);
+  background: var(--selected);
+}
+
+/* Bulk edit: the tasks a change will touch. */
+.projects-bulk-review {
+  margin-top: 16px;
+  font-size: var(--text-base);
+}
+.projects-bulk-review summary {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.projects-bulk-review ul {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.projects-bulk-review li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+/* Deadline calendar: a month of counts beside the selected day's tasks. */
+.projects-calendar-body {
+  padding: 16px var(--gutter) 32px;
+}
+.projects-calendar-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(280px, 1fr);
+  align-items: start;
+  gap: 24px;
+}
+.projects-calendar-weekdays,
+.projects-calendar-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+.projects-calendar-weekdays span {
+  padding: 0 8px 6px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.projects-calendar-grid {
+  border-top: 1px solid var(--border);
+  border-left: 1px solid var(--border);
+}
+.projects-calendar-day {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 2px;
+  min-width: 0;
+  min-height: 72px;
+  padding: 6px 8px;
+  border: 0;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+.projects-calendar-day:hover:not(:disabled) {
+  background: var(--hover);
+}
+.projects-calendar-day.is-outside {
+  background: var(--sidebar);
+}
+.projects-calendar-day[aria-pressed="true"] {
+  background: var(--selected);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.projects-calendar-day time {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.projects-calendar-day.is-outside time {
+  color: var(--faint);
+}
+.projects-calendar-day[aria-current="date"] time {
+  color: var(--accent);
+  font-weight: 600;
+}
+.projects-calendar-count {
+  min-height: 20px;
+  font-size: var(--text-md);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+.projects-calendar-day small {
+  overflow: hidden;
+  max-width: 100%;
+  color: var(--faint);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projects-calendar-agenda {
+  min-width: 0;
+}
+.projects-calendar-agenda-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.projects-calendar-agenda-heading h2 {
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.projects-calendar-agenda > .notice {
+  margin: 8px 0 0;
+}
+.projects-calendar-agenda > button.quiet {
+  margin-top: 8px;
+}
+.projects-calendar-task {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 6px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  text-align: left;
+}
+.projects-calendar-task:hover:not(:disabled) {
+  background: var(--hover);
+}
+.projects-calendar-task-title {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: var(--text-base);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projects-calendar-task-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.projects-calendar-task-meta > .projects-inline {
+  flex: none;
+}
+@container (max-width: 820px) {
+  .projects-calendar-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@container (max-width: 560px) {
+  .projects-calendar-day {
+    min-height: 56px;
+    padding: 4px 6px;
+  }
+}
+
+/* Workflow dialog: one line per status. */
+.projects-workflow-statuses {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.projects-workflow-statuses li {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) 128px minmax(0, 96px) auto auto auto;
+  align-items: center;
+  gap: 6px;
+}
+.projects-workflow-statuses :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+.projects-workflow-statuses code {
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.projects-workflow .record-field-pair {
+  align-items: end;
+  margin-top: 20px;
+}
+/* The checkbox sits level with the select beside it. */
+.projects-workflow .record-field-pair > label {
+  margin: 0;
+}
+.projects-workflow .record-field-pair > .checkbox-label {
+  min-height: var(--control-h-lg);
+}
+.projects-workflow-preview {
+  display: grid;
+  gap: 8px;
+  margin: 4px 0 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--hover);
+  font-size: var(--text-base);
+}
+.projects-workflow-preview :is(p, label) {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 400;
+}
+
+/* Published revisions of a workflow or template, newest first. */
+.projects-revisions {
+  margin-top: 20px;
+  font-size: var(--text-base);
+}
+.projects-revisions summary {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.projects-revisions-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.projects-revisions-heading h3 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.projects-revisions > p {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.projects-revisions :is(ol, ul) {
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.projects-revisions li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--row-h);
+  border-bottom: 1px solid var(--border);
+}
+
+/* Labels dialog: one line per label. */
+.projects-labels {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.projects-labels li {
+  border-bottom: 1px solid var(--border);
+}
+.projects-labels form,
+.projects-label-create {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) 128px auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+}
+.projects-label-create {
+  grid-template-columns: minmax(0, 1fr) 128px auto;
+}
+.projects-labels :is(input[name="name"], select),
+.projects-label-create :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+.projects-labels .checkbox-label {
+  margin: 0;
+  white-space: nowrap;
+}
+.projects-label-swatch {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--label, var(--hue-gray));
+}
+/* The keyboard label picker: a short list of checkboxes. */
+.issue-label-picker {
+  gap: 4px;
+}
+.issue-label-picker legend {
+  margin-bottom: 6px;
+  padding: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.issue-label-picker .checkbox-label {
+  min-height: var(--control-h);
+}
+
+/* Onboarding template dialog. */
+.projects-template-tasks {
+  display: grid;
+  gap: 4px;
+  margin: 20px 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.projects-template-tasks > li {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+.projects-template-task-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.projects-template-tasks .record-fields {
+  gap: 8px;
+}
+.projects-template-task-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 208px;
+  gap: 12px;
+}
+.projects-template-preview {
+  font-size: var(--text-base);
+}
+dialog .projects-template-preview {
+  margin: 16px 0 0;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  background: var(--hover);
+}
+.projects-template-preview h3 {
+  margin: 0 0 4px;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.projects-template-preview > p {
+  margin: 0 0 8px;
+  color: var(--muted);
+}
+.projects-template-preview ol {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 20px;
+}
+.projects-template-preview li strong {
+  font-weight: 500;
+}
+.projects-template-preview li small {
+  margin-left: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.projects-template-preview li p {
+  margin: 2px 0 0;
+  color: var(--muted);
+}
+
+/* Project and template records in the side panel. */
+.projects-record {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.projects-record > :is(h1, h3, p) {
+  margin: 0;
+}
+/* With the grid gap this gives the task list the spacing of a task's sections. */
+.projects-record > .task-relations {
+  margin-top: 8px;
+}
+.projects-record-text {
+  font-size: var(--text-base);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.projects-record-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Tasks embedded in a document: a compact list or board. */
+.oe-embed-projects-list {
+  display: grid;
+}
+.oe-embed-issue-row {
+  display: grid;
+  grid-template-columns: 14px 12px auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--row-h);
+  padding: 0 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 400;
+  text-align: left;
+}
+.oe-embed-issue-row:last-child {
+  border-bottom: 0;
+}
+.oe-embed-issue-row:hover {
+  background: var(--hover);
+}
+.oe-embed-issue-row .task-identifier {
+  min-width: 56px;
+}
+.oe-embed-issue-row .issue-row-title {
+  font-weight: 500;
+}
+.oe-embed-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.oe-embed-projects-list.is-compact .oe-embed-meta > :is(span:not(.oe-avatar), time) {
+  display: none;
+}
+.oe-embed-projects-board {
+  padding: 4px 12px 12px;
+}
+.oe-embed-projects-board.is-compact {
+  grid-auto-columns: minmax(220px, 1fr);
+}
+.oe-embed-projects-board .column-heading {
+  position: static;
+  background: transparent;
+}
+.oe-embed-projects-board .column-heading h4 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+/* The signed-out preview: layout switch and search above a fictional board. */
+.projects-demo-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+@media (max-width: 700px) {
+  .projects-template-open > span {
+    display: none;
+  }
+  .projects-template-open {
+    padding-inline: 5px;
+  }
+  /* The agenda heading already counts the selected day's tasks. */
+  .projects-calendar > .view-footer > span + span {
+    display: none;
+  }
+  /* The quiet project actions keep to one row; their padding spaces them. */
+  .project-detail-workspace > .view-header {
+    column-gap: 0;
+  }
+  /* Task rows drop the identifier so the title stays readable. */
+  .issue-row {
+    grid-template-columns: 16px 20px 20px minmax(0, 1fr) auto 24px;
+    gap: 6px;
+  }
+  .issue-row-title-btn .task-identifier {
+    display: none;
+  }
+  .projects-workflow-statuses li {
+    grid-template-columns: 12px minmax(0, 1fr) auto auto auto;
+  }
+  .projects-workflow-statuses li > select {
+    grid-area: 2 / 2;
+  }
+  .projects-workflow-statuses li > code {
+    grid-area: 2 / 3 / auto / -1;
+  }
+  .projects-labels form {
+    grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  }
+  .projects-labels form > input {
+    grid-column: 2 / -1;
+  }
+  .projects-labels form > select {
+    grid-column: 1 / 3;
+  }
+  .projects-label-create {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .projects-label-create > input {
+    grid-column: 1 / -1;
+  }
+  .projects-template-task-line {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

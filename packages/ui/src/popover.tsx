@@ -18,6 +18,7 @@ import {
   useCallback,
   useMemo,
   useState,
+  type KeyboardEvent,
   type ReactElement,
   type ReactNode,
 } from "react";
@@ -116,25 +117,45 @@ export function Popover({
   const hasPopup =
     role === "menu" ? "menu" : role === "listbox" ? "listbox" : "dialog";
 
+  const close = useCallback(() => setOpen(false), [setOpen]);
+  // Escape closes the popover and nothing else. Without this, a `<dialog>`
+  // around the popover would close with it and lose what was typed there.
+  const keepEscape = {
+    onKeyDown: (event: KeyboardEvent) => {
+      if (isOpen && event.key === "Escape") event.preventDefault();
+    },
+  };
+  // The span carries the handlers and the trigger inside it carries the ARIA.
+  // Left on the span, the role and state would wrap every trigger in a second,
+  // nameless control.
+  const {
+    role: _role,
+    "aria-expanded": _expanded,
+    "aria-haspopup": _hasPopup,
+    "aria-controls": controls,
+    ...anchorProps
+  } = getReferenceProps(keepEscape);
+
   const accessibleTrigger = isValidElement<Record<string, unknown>>(
     renderedTrigger,
   ) ? (
     cloneElement(renderedTrigger as ReactElement<Record<string, unknown>>, {
       "aria-expanded": isOpen,
       "aria-haspopup": hasPopup,
+      "aria-controls": controls,
     })
   ) : (
     <button
       type="button"
       aria-expanded={isOpen}
       aria-haspopup={hasPopup}
+      aria-controls={controls as string | undefined}
       disabled={disabled}
     >
       {renderedTrigger}
     </button>
   );
 
-  const close = useCallback(() => setOpen(false), [setOpen]);
   const content =
     typeof children === "function" ? children({ close }) : children;
 
@@ -143,7 +164,7 @@ export function Popover({
       <span
         ref={setReferenceRef}
         className="oe-popover-anchor"
-        {...getReferenceProps()}
+        {...anchorProps}
       >
         {accessibleTrigger}
       </span>
@@ -155,7 +176,7 @@ export function Popover({
               style={floatingStyles}
               className={className ? `oe-popover ${className}` : "oe-popover"}
               aria-label={ariaLabel}
-              {...getFloatingProps()}
+              {...getFloatingProps(keepEscape)}
             >
               {content}
             </div>

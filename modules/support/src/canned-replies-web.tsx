@@ -1,11 +1,24 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { z } from "zod";
+import { ChatText } from "@phosphor-icons/react/ChatText";
+import { Plus } from "@phosphor-icons/react/Plus";
 import {
   CannedReplyRecord,
   RenderedCannedReply,
 } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { errorText, retryKey } from "./web-data.ts";
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { retryKey } from "./web-data.ts";
 
 type Reply = z.infer<typeof CannedReplyRecord>;
 
@@ -117,23 +130,36 @@ export function CannedReplyPicker({
       >
         {busy ? "Inserting…" : insertLabel}
       </button>
-      {error && <span role="alert">{error}</span>}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
     </div>
   );
 }
 
 /** The workspace's canned replies: everyone can use them; only authors edit theirs. */
-export function CannedReplies({ actions }: { actions: ActionClient | undefined }) {
+export function CannedReplies({
+  actions,
+  Dialog = "dialog",
+  notices,
+}: {
+  actions: ActionClient;
+  Dialog: ModulePageProps["Dialog"];
+  /** Page-level messages, shown under the view header. */
+  notices: ReactNode;
+}) {
   const [rows, setRows] = useState<Reply[]>([]);
-  const [loading, setLoading] = useState(Boolean(actions));
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<Reply | "new" | null>(null);
   const [revision, setRevision] = useState(0);
-  const canWrite = Boolean(actions?.permissions.includes("support:write"));
+  const canWrite = actions.permissions.includes("support:write");
   useEffect(() => {
-    if (!actions) return;
     let cancelled = false;
     setLoading(true);
+    setError("");
     void loadCannedReplies(actions, true)
       .then((result) => {
         if (!cancelled) setRows(result);
@@ -148,95 +174,125 @@ export function CannedReplies({ actions }: { actions: ActionClient | undefined }
       cancelled = true;
     };
   }, [actions, revision]);
-  if (!actions)
-    return (
-      <section className="support-replies" aria-label="Canned replies">
-        <p className="support-demo">
-          Demo preview · Canned replies are saved per workspace. Sign in to a
-          configured workspace to write them.
-        </p>
-      </section>
-    );
   return (
-    <section className="support-replies" aria-label="Canned replies">
-      <div className="support-section-heading">
-        <div>
-          <h2>Canned replies</h2>
-          <p>
-            Shared wording for common answers. Placeholders{" "}
-            <code>{"{{customer}}"}</code>, <code>{"{{ticket}}"}</code> and{" "}
-            <code>{"{{agent}}"}</code> are filled when you insert one into a
-            note or an Inbox reply draft. Only the author can edit a reply.
-          </p>
+    <>
+      <header className="view-header">
+        <div className="view-header-title">
+          <h1 id="support-title">Canned replies</h1>
+          {!loading && !error && <span className="count">{rows.length}</span>}
         </div>
-        {canWrite && editing === null && (
-          <button className="primary" onClick={() => setEditing("new")}>
-            New canned reply
-          </button>
+        {canWrite && (
+          <div className="toolbar-actions">
+            <button className="primary" onClick={() => setEditing("new")}>
+              <Plus size={14} weight="bold" aria-hidden="true" />
+              New canned reply
+            </button>
+          </div>
+        )}
+      </header>
+      <p className="view-description">
+        Shared wording for notes and reply drafts.
+      </p>
+      {notices}
+      <div className="view-body reading narrow">
+        {error && (
+          <p role="alert" className="notice danger">
+            <span>{error}</span>
+            <button
+              className="quiet"
+              onClick={() => setRevision((value) => value + 1)}
+            >
+              Retry
+            </button>
+          </p>
+        )}
+        {loading ? (
+          <p role="status" className="module-status">
+            Loading canned replies…
+          </p>
+        ) : error && !rows.length ? null : !rows.length ? (
+          <div className="empty-state">
+            <ChatText size={20} aria-hidden="true" />
+            <h2>No canned replies yet</h2>
+            <p>
+              Save the answers you write most often, then insert them into a
+              ticket note.
+            </p>
+            {canWrite && (
+              <button onClick={() => setEditing("new")}>
+                Write the first reply
+              </button>
+            )}
+          </div>
+        ) : (
+          <ul className="support-reply-list">
+            {rows.map((reply) => (
+              <li key={reply.id}>
+                <div className="support-reply-head">
+                  <h2>{reply.title}</h2>
+                  {reply.archived && <span className="badge">Archived</span>}
+                  {reply.editable && (
+                    <button
+                      className="quiet"
+                      aria-label={`Edit ${reply.title}`}
+                      onClick={() => setEditing(reply)}
+                    >
+                      Edit
+                    </button>
+                  )}
+                </div>
+                <p className="record-caption">
+                  Version {reply.version} · Updated{" "}
+                  <time dateTime={reply.updatedAt}>
+                    {formatDateTime(reply.updatedAt)}
+                  </time>
+                  {reply.editable ? " · Yours" : ""}
+                </p>
+                <p className="support-reply-body">{reply.body}</p>
+              </li>
+            ))}
+          </ul>
         )}
       </div>
-      {error && (
-        <p role="alert" className="action-error">
-          {error}
-        </p>
-      )}
       {editing !== null && (
         <CannedReplyForm
           actions={actions}
           reply={editing === "new" ? null : editing}
+          Dialog={Dialog}
           onDone={(saved) => {
             setEditing(null);
             if (saved) setRevision((value) => value + 1);
           }}
         />
       )}
-      {loading ? (
-        <p role="status">Loading canned replies…</p>
-      ) : !rows.length ? (
-        <p className="support-note-hint">
-          No canned replies yet. Save the answers you write most often.
-        </p>
-      ) : (
-        <ul className="support-reply-list">
-          {rows.map((reply) => (
-            <li key={reply.id} className={reply.archived ? "archived" : ""}>
-              <div>
-                <strong>{reply.title}</strong>
-                {reply.archived && <span className="support-chip">Archived</span>}
-                <small>
-                  v{reply.version} · updated {reply.updatedAt.slice(0, 10)}
-                  {reply.editable ? " · yours" : ""}
-                </small>
-              </div>
-              <p>{reply.body}</p>
-              {reply.editable && editing === null && (
-                <button onClick={() => setEditing(reply)}>
-                  Edit {reply.title}
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
+    </>
   );
 }
 
 function CannedReplyForm({
   actions,
   reply,
+  Dialog = "dialog",
   onDone,
 }: {
   actions: ActionClient;
   reply: Reply | null;
+  Dialog: ModulePageProps["Dialog"];
   onDone(saved: boolean): void;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const first = useRef<HTMLInputElement>(null);
   const [title, setTitle] = useState(reply?.title ?? "");
   const [body, setBody] = useState(reply?.body ?? "");
   const [archived, setArchived] = useState(reply?.archived ?? false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    // Opening focuses the panel's first control; start on the title instead.
+    first.current?.focus();
+  }, []);
   async function submit(event: FormEvent) {
     event.preventDefault();
     const input = reply
@@ -252,6 +308,7 @@ function CannedReplyForm({
           retryKey(pending, input),
         ),
       );
+      dialog.current?.close();
       onDone(true);
     } catch (cause) {
       setError(errorText(cause));
@@ -260,50 +317,78 @@ function CannedReplyForm({
     }
   }
   return (
-    <form className="support-reply-form" onSubmit={(e) => void submit(e)}>
-      <label>
-        Title
-        <input
-          aria-label="Canned reply title"
-          value={title}
-          required
-          maxLength={120}
-          disabled={busy}
-          onChange={(event) => setTitle(event.target.value)}
-        />
-      </label>
-      <label>
-        Text
-        <textarea
-          aria-label="Canned reply text"
-          value={body}
-          required
-          maxLength={10000}
-          disabled={busy}
-          placeholder="Hi {{customer}}, thanks for getting in touch about {{ticket}}…"
-          onChange={(event) => setBody(event.target.value)}
-        />
-      </label>
-      {reply && (
-        <label className="support-inline-check">
-          <input
-            type="checkbox"
-            checked={archived}
+    <Dialog
+      ref={dialog}
+      className="record-dialog"
+      aria-labelledby="support-reply-title"
+      aria-busy={busy}
+      onCancel={(event) => {
+        if (busy) event.preventDefault();
+      }}
+      onClose={() => onDone(false)}
+    >
+      <form onSubmit={(e) => void submit(e)}>
+        <h2 id="support-reply-title">
+          {reply ? "Edit canned reply" : "New canned reply"}
+        </h2>
+        <fieldset className="record-fields" disabled={busy}>
+          <label>
+            Title
+            <input
+              ref={first}
+              aria-label="Canned reply title"
+              value={title}
+              required
+              maxLength={120}
+              onChange={(event) => setTitle(event.target.value)}
+            />
+          </label>
+          <label>
+            Text
+            <textarea
+              aria-label="Canned reply text"
+              value={body}
+              required
+              rows={8}
+              maxLength={10000}
+              placeholder="Hi {{customer}}, thanks for getting in touch about {{ticket}}…"
+              onChange={(event) => setBody(event.target.value)}
+            />
+            <small>
+              {"{{customer}}"}, {"{{ticket}}"} and {"{{agent}}"} are filled in
+              when the reply is inserted.
+            </small>
+          </label>
+          {reply && (
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={archived}
+                onChange={(event) => setArchived(event.target.checked)}
+              />
+              Archived and hidden from the picker
+            </label>
+          )}
+        </fieldset>
+        {error && (
+          <p role="alert" className="notice danger">
+            {error}
+          </p>
+        )}
+        <div className="dialog-actions">
+          <button
+            className="quiet"
+            type="button"
             disabled={busy}
-            onChange={(event) => setArchived(event.target.checked)}
-          />
-          Archived (hidden from the shared picker)
-        </label>
-      )}
-      {error && <p role="alert">{error}</p>}
-      <div className="dialog-actions">
-        <button className="quiet" type="button" disabled={busy} onClick={() => onDone(false)}>
-          Cancel
-        </button>
-        <button className="primary" disabled={busy || !title.trim() || !body.trim()}>
-          {busy ? "Saving…" : reply ? "Save canned reply" : "Create canned reply"}
-        </button>
-      </div>
-    </form>
+            onClick={() => dialog.current?.close()}
+          >
+            Cancel
+          </button>
+          <button className="primary" disabled={busy || !title.trim() || !body.trim()}>
+            {busy ? "Saving…" : reply ? "Save canned reply" : "Create canned reply"}
+          </button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

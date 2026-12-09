@@ -1,20 +1,28 @@
 import { useEffect, useState } from "react";
+import { X } from "@phosphor-icons/react/X";
 import { z } from "zod";
 import { ChannelServiceGrant } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { useDismissDetails } from "./controls.tsx";
-import { errorText, type Conversation } from "./web-shared.ts";
+import {
+  errorText,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { Dialog } from "./controls.tsx";
+import type { Conversation } from "./web-shared.ts";
 
 export function ServiceSettings({
   actions,
   channel,
   changed,
+  close,
+  Panel,
 }: {
   actions: ActionClient;
   channel: Conversation;
   changed: () => void;
+  close: () => void;
+  Panel?: ModulePageProps["Dialog"];
 }) {
-  const details = useDismissDetails();
   const [grants, setGrants] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -67,29 +75,56 @@ export function ServiceSettings({
     }
   }
   return (
-    <details
-      ref={details}
-      name="conversation-tools"
-      className="messaging-settings"
+    <Dialog
+      title="Automated posts"
+      busy={busy}
+      close={close}
+      {...(Panel ? { Panel } : {})}
     >
-      <summary>Automated posts</summary>
       <p>
         Allow an installed service to post here under its own name. It cannot
         read message history. Removing access stops future posts; existing
         messages remain.
       </p>
-      {error && <p role="alert">{error}</p>}
-      <ul>
-        {grants.map((id) => (
-          <li key={id}>
-            {id}{" "}
-            <button className="danger" disabled={busy} onClick={() => void update(id, false)}>
-              Revoke {id}
-            </button>
-          </li>
-        ))}
-      </ul>
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
+      {grants.length > 0 && (
+        <table className="list-table messaging-grants">
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th className="actions-col">
+                <span className="sr-only">Access</span>
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {grants.map((id) => (
+              <tr key={id}>
+                <td>
+                  <code>{id}</code>
+                </td>
+                <td className="actions-col">
+                  <button
+                    className="icon-button danger"
+                    aria-label={`Revoke ${id}`}
+                    title={`Revoke ${id}`}
+                    disabled={busy}
+                    onClick={() => void update(id, false)}
+                  >
+                    <X size={16} aria-hidden="true" />
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <form
+        className="messaging-inline-form"
         onSubmit={(e) => {
           e.preventDefault();
           const id = String(new FormData(e.currentTarget).get("service") ?? "");
@@ -109,6 +144,6 @@ export function ServiceSettings({
         </label>
         <button disabled={busy}>Allow automated posts</button>
       </form>
-    </details>
+    </Dialog>
   );
 }

@@ -1,0 +1,546 @@
+/*
+ * Support. The frame, tabs, toolbar controls, list table, badges, status
+ * dots, stat tiles, notices, property lists and dialogs come from the host
+ * design system; this file adds only what is specific to tickets.
+ */
+
+/* ───────────────────────── Workspace frame ───────────────────────── */
+
+/* The toolbar lays out by the room the page has, which the sidebar changes. */
+.support-page {
+  container-type: inline-size;
+}
+/* Messages sit on the gutter between the frame parts. */
+.support-page > .notice {
+  margin-block: 8px;
+}
+/* Search, then the filters on one line that scrolls sideways when it runs out of room. */
+.support-toolbar {
+  gap: 6px 8px;
+  padding-block: 6px;
+}
+.support-toolbar > .search {
+  flex: none;
+}
+.support-filters {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  /* Room for the focus rings the scroll container would clip. */
+  margin: -4px;
+  padding: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.support-filters > :first-child {
+  margin-left: auto;
+}
+.support-filters > * {
+  flex: none;
+}
+.support-filters select {
+  max-width: 160px;
+}
+
+/* ───────────────────────── Ticket list ───────────────────────── */
+
+/*
+ * Fixed columns: the subject takes the room the others leave, and the table
+ * scrolls sideways before the subject gets narrower than about 240px. Below
+ * 860px of list width it gives up columns instead (see Responsive).
+ */
+.support-table .list-table {
+  min-width: 1100px;
+  table-layout: fixed;
+}
+.support-table .list-table td {
+  max-width: none;
+}
+.support-select-column {
+  width: calc(var(--gutter) + 18px);
+}
+.support-priority-column {
+  width: 38px;
+  padding-right: 0;
+  text-overflow: clip;
+}
+.support-priority-column:first-child {
+  width: calc(var(--gutter) + 26px);
+}
+.support-company-column {
+  width: 128px;
+}
+.support-status-column {
+  width: 140px;
+}
+.support-sla-column {
+  width: 152px;
+}
+.support-queue-column {
+  width: 92px;
+}
+.support-assignee-column {
+  width: 140px;
+}
+.support-updated-column {
+  width: calc(120px + var(--gutter));
+}
+/* The rows on screen stay, dimmed, while the list reloads. */
+.support-page > .view-body[aria-busy="true"] tbody {
+  opacity: 0.5;
+}
+/* The row that j and k have moved to; it scrolls clear of the sticky header. */
+.support-table tbody tr {
+  scroll-margin-top: 32px;
+}
+.support-table tbody tr[data-focused]:not(.selected) td {
+  background: var(--hover);
+}
+.support-table tbody tr[data-focused] td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* A status reads as running text after its dot, so a cell can truncate it. */
+.support-status .status-dot {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: -2px;
+}
+.support-sla {
+  font-variant-numeric: tabular-nums;
+}
+.support-assignee {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.support-assignee > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ───────────────────────── Queue overview ───────────────────────── */
+
+.support-dashboard {
+  display: grid;
+  gap: 12px;
+}
+.support-queue-list {
+  margin: 4px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+.support-queue-list > li {
+  display: grid;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-queue-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.support-queue-head .record-link {
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+/*
+ * Status counts on one line and SLA counts on the next. They line up with the
+ * queue name: each quiet button is pulled out by its own padding.
+ */
+.support-queue-counts {
+  display: grid;
+  gap: 2px;
+  margin-inline: -10px;
+}
+.support-queue-counts > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+/* The four SLA counts sit in fixed columns, so they line up from queue to queue. */
+.support-queue-counts > .support-queue-sla {
+  display: grid;
+  grid-template-columns: repeat(4, 132px);
+}
+.support-queue-sla button {
+  justify-content: flex-start;
+}
+/* A zero count opens nothing, and its caption still has to be read. */
+.support-queue-sla button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.support-queue-counts button {
+  gap: 8px;
+  font-weight: 400;
+}
+.support-queue-counts strong {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* ───────────────────────── Canned replies ───────────────────────── */
+
+.support-reply-list {
+  margin-block: 0;
+  padding: 0;
+  list-style: none;
+}
+.support-reply-list > li {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-reply-list > li:first-child {
+  padding-top: 0;
+}
+.support-reply-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-h);
+}
+.support-reply-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.support-reply-head button {
+  margin-left: auto;
+}
+.support-reply-body {
+  margin-top: 8px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* One control height per row: the insert button is as tall as the select beside it. */
+.support-canned-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.support-canned-picker select {
+  flex: 1 1 160px;
+  max-width: 260px;
+}
+.support-canned-picker button {
+  min-height: var(--control-h-lg);
+}
+.support-canned-picker .notice {
+  flex-basis: 100%;
+  margin: 0;
+}
+.support-inbox-replies {
+  display: grid;
+  gap: 8px;
+}
+
+/* ───────────────────────── Desk settings ───────────────────────── */
+
+.support-settings-help {
+  margin-bottom: 12px;
+  color: var(--muted);
+}
+.support-settings-help ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+.support-settings-editor {
+  display: block;
+  width: 100%;
+  min-height: 360px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  tab-size: 2;
+}
+.support-settings-editor ~ .notice,
+.support-settings-mapping {
+  margin-top: 12px;
+}
+.support-settings-mapping legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 600;
+}
+
+/* ───────────────────────── Ticket record ───────────────────────── */
+
+.support-detail > :is(h1, h3) {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+.support-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+/* The link to the chosen project lines up with the values above it. */
+.support-open-project {
+  justify-self: start;
+  margin-left: -2px;
+}
+.support-edit .record-fields {
+  margin-top: 16px;
+}
+/* A member who cannot edit still reads every value at full contrast. */
+.support-edit :is(input, select, textarea):disabled {
+  opacity: 1;
+}
+/* Read-only: the subject and description are text, not fields that look editable. */
+.support-read-only .record-fields input {
+  padding-inline: 0;
+  border: 0;
+  background: none;
+}
+.support-description {
+  margin-top: 6px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.support-section {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+/* In the panel the sticky save bar gives back the panel's bottom padding; restore it here. */
+.support-in-panel > .support-edit:not(.support-read-only) + .support-section {
+  margin-top: 40px;
+}
+.support-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: var(--control-h);
+  margin-bottom: 8px;
+}
+.support-section-head > :is(h2, h4) {
+  font-size: var(--text-base);
+  white-space: nowrap;
+}
+/* A section's "nothing here" line is quiet text; the next section draws the rule. */
+.support-detail .module-empty {
+  padding: 0;
+  border-bottom: 0;
+  text-align: left;
+}
+.support-detail section > .record-caption {
+  margin-top: 8px;
+}
+.support-sla-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+.support-reply-record {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.support-reply-record .record-caption {
+  flex-basis: 100%;
+}
+/* A related ticket's state holds its status and its number, side by side. */
+.support-detail .record-related-link small {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.support-notes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.support-notes li {
+  padding: 12px 0;
+}
+.support-notes li + li {
+  border-top: 1px solid var(--border);
+}
+.support-notes p {
+  margin-top: 4px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.support-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.support-note-meta strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.support-detail section > form {
+  margin-top: 16px;
+}
+/* A note that failed says so beside its button. */
+.support-detail section > form > .notice {
+  margin: 12px 0 0;
+}
+.support-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.support-form-actions .record-caption {
+  margin-right: auto;
+}
+
+/* ───────────────────────── Dialogs ───────────────────────── */
+
+/* Find a ticket: a search field over a short list of matches. */
+.support-picker {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.support-picker ul {
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  list-style: none;
+}
+.support-picker li + li {
+  border-top: 1px solid var(--border);
+}
+.support-picker li button {
+  display: grid;
+  justify-content: stretch;
+  justify-items: start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 400;
+  text-align: left;
+}
+.support-picker li button:hover {
+  background: var(--hover);
+}
+/*
+ * Opened from the ticket panel, the merge dialog is a small raised dialog:
+ * --hover does not show on it.
+ */
+.support-detail .record-dialog .support-picker li button:hover:not([aria-pressed="true"]) {
+  background: var(--press);
+}
+.support-picker li button[aria-pressed="true"] {
+  background: var(--selected);
+}
+.support-picker li strong {
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.support-picker-empty {
+  padding: 16px 12px;
+  color: var(--faint);
+  text-align: center;
+}
+.support-bulk-review {
+  margin-top: 20px;
+}
+.support-bulk-review summary {
+  font-weight: 500;
+}
+.support-bulk-review ul {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.support-bulk-review li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-shortcuts dl {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.support-shortcuts dl div {
+  display: grid;
+  grid-template-columns: 88px 1fr;
+  align-items: center;
+}
+.support-shortcuts dd {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* ───────────────────────── Responsive ───────────────────────── */
+
+/* Once the subject keeps its width without them, company and status names stop truncating. */
+@container (min-width: 1248px) {
+  .support-company-column {
+    width: 180px;
+  }
+  .support-status-column {
+    width: 184px;
+  }
+}
+/* The list has given up columns (`col-optional`, then `col-secondary`), so it fits its width. */
+@container (max-width: 860px) {
+  .support-table .list-table {
+    min-width: 0;
+  }
+}
+/* Narrower: the search takes a row, and the filters scroll on the next. */
+@container (max-width: 960px) {
+  .support-toolbar {
+    flex-wrap: wrap;
+  }
+  .support-toolbar > .search {
+    flex: 1;
+    width: auto;
+  }
+  .support-filters {
+    flex-basis: 100%;
+  }
+  .support-filters > :first-child {
+    margin-left: 0;
+  }
+}
+@media (max-width: 700px) {
+  .support-queue-counts > .support-queue-sla {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .support-detail .record-related-link small .task-identifier {
+    display: none;
+  }
+}

@@ -56,8 +56,12 @@ test("owners register an agent, grant a project and issue a credential shown onc
     page.getByRole("heading", { name: "Registered agents", exact: true }),
   ).toBeVisible();
 
-  const form = page.locator("form").filter({
-    has: page.getByRole("button", { name: "Register agent" }),
+  await page
+    .getByRole("button", { name: "Register agent", exact: true })
+    .click();
+  const form = page.getByRole("dialog", {
+    name: "Register an agent",
+    exact: true,
   });
   await form.getByLabel("Name", { exact: true }).fill(`Helper ${suffix}`);
   await form.getByLabel("Agent ID", { exact: true }).fill(`helper-${suffix}`);
@@ -71,6 +75,15 @@ test("owners register an agent, grant a project and issue a credential shown onc
   await expect(detail.getByText(`agent:helper-${suffix}`)).toBeVisible();
   await expect(detail.getByText("Active", { exact: true })).toBeVisible();
 
+  // Grants and the credential are on the Access tab. Only granted resources
+  // have a row, so the project is added before its access is chosen.
+  await detail.getByRole("tab", { name: "Access", exact: true }).click();
+  await expect(
+    detail.getByRole("combobox", { name: project.name, exact: true }),
+  ).toHaveCount(0);
+  await detail
+    .getByRole("combobox", { name: "Add a project", exact: true })
+    .selectOption({ label: project.name });
   await detail
     .getByRole("combobox", { name: project.name, exact: true })
     .selectOption("propose");
@@ -92,23 +105,40 @@ test("owners register an agent, grant a project and issue a credential shown onc
   await expect(page.getByText(plaintext, { exact: true })).toHaveCount(1);
   await detail.getByRole("button", { name: "I have stored it" }).click();
   await expect(page.getByText(plaintext, { exact: true })).toHaveCount(0);
-  await expect(detail.getByText("memory:read, project:read", { exact: true })).toBeVisible();
   await expect(
     detail.getByText("The credential has not been used yet.", { exact: false }),
   ).toBeVisible();
 
-  // It is never shown again, even after reloading.
+  // It is never shown again, even after reloading. The link returns to the
+  // agent and its open tab, and the ticks show what the saved credential holds.
   await page.reload();
-  await page
-    .getByRole("button", { name: "Registered agents", exact: true })
-    .click();
-  await page
-    .getByRole("button", { name: `Manage Helper ${suffix}`, exact: true })
-    .click();
   await expect(
     page.getByRole("region", { name: `Helper ${suffix}` }),
   ).toBeVisible();
   expect(await page.content()).not.toContain(plaintext);
+  await expect(
+    detail.getByRole("tab", { name: "Access", exact: true }),
+  ).toHaveAttribute("aria-selected", "true");
+  await expect(detail.getByLabel(/Read granted projects/)).toBeChecked();
+  await expect(
+    detail.getByLabel(/Read briefs that name this agent/),
+  ).toBeChecked();
+  await expect(
+    detail
+      .getByRole("group", { name: "Credential permissions", exact: true })
+      .getByRole("checkbox", { checked: true }),
+  ).toHaveCount(2);
+
+  // The list opens the same agent.
+  await page
+    .getByRole("button", { name: "Registered agents", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: `Helper ${suffix}`, exact: true })
+    .click();
+  await expect(
+    page.getByRole("region", { name: `Helper ${suffix}` }),
+  ).toBeVisible();
 
   // Disabling asks for confirmation and shows the state.
   await page.getByRole("button", { name: "Disable agent" }).click();
@@ -119,12 +149,34 @@ test("owners register an agent, grant a project and issue a credential shown onc
       .getByRole("region", { name: `Helper ${suffix}` })
       .getByText("Disabled", { exact: true }),
   ).toBeVisible();
+
+  // A disabled agent's credential cannot be rotated, but it can be revoked.
+  await detail.getByRole("tab", { name: "Access", exact: true }).click();
+  await expect(
+    detail.getByRole("button", { name: "Rotate credential", exact: true }),
+  ).toBeDisabled();
+  await detail
+    .getByRole("button", { name: "Revoke credential", exact: true })
+    .click();
+  await page
+    .getByRole("dialog", { name: "Revoke credential" })
+    .getByRole("button", { name: "Revoke credential", exact: true })
+    .click();
+  await expect(
+    detail.getByText("No active credential: the last one was revoked."),
+  ).toBeVisible();
+  const identity = (await action(page, "workspace.agent.get", {
+    agentId: `agent:helper-${suffix}`,
+  })) as { enabled: boolean };
+  expect(identity.enabled).toBe(false);
 });
 
-test("editors do not see the registered agents tab", async ({ page }) => {
+test("editors do not see the registered agents view", async ({ page }) => {
   await login(page, fixture.editorEmail);
   await page.goto("/agents");
-  await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Connect your AI", exact: true }),
+  ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Registered agents", exact: true }),
   ).toHaveCount(0);

@@ -26,8 +26,28 @@ scheduling or templating; anything more is a [plugin](plugins.md).
 }
 ```
 
-The browser page at `/automations` builds this with selects; you do not write
-JSON by hand.
+The Automations app at `/automations` builds this from pickers; you do not
+write JSON by hand. The event and the action are chosen from searchable lists:
+type part of a name, such as `ticket`. Its sidebar has three views:
+
+- **Published automations** lists the rules in the current revision: the event
+  and action, the responsible member, runs and failures in this revision, and
+  whether the rule is enabled. Members who can publish open a rule to edit it,
+  enable or disable it from its row, and add one with **New automation**.
+  Other members open a rule to read its conditions, input and last error.
+- **Run log** shows the 50 most recent runs with their outcome, attempts and
+  error. Open a run to read its error in full.
+- **Publication history** lists each revision with who published it and when,
+  and reverts to an earlier one.
+
+In the editor, **Validate** checks the rule once it has an event and an
+action, and turns on **Publish**. Every rule is checked together, so a rule
+whose event or action is no longer available blocks publishing until it is
+fixed or removed; the editor names it.
+
+A **Starter recipes** view appears when an enabled integration pack ships
+automation templates. A recipe opens in the editor, or is added disabled when
+it is complete.
 
 ## What a rule can contain
 

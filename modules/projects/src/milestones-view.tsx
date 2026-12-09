@@ -7,10 +7,23 @@ import {
   type TaskSearchRow,
   type WorkspaceMember,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { Flag } from "@phosphor-icons/react/Flag";
 import { Plus } from "@phosphor-icons/react/Plus";
-import { IssueTracker, IssueViewState, type IssueView } from "./issue-views.tsx";
-import { defaultWorkflow, useWorkflow } from "./workflow-web.ts";
+import {
+  IssueTracker,
+  IssueViewState,
+  Progress,
+  type IssueView,
+} from "./issue-views.tsx";
+import {
+  defaultWorkflow,
+  sentenceCase,
+  stateBadge,
+  useWorkflow,
+} from "./workflow-web.ts";
 
 type Milestone = z.infer<typeof ProjectMilestone>;
 type Project = z.infer<typeof ProjectRecord>;
@@ -27,6 +40,7 @@ export function MilestonesView({
   actions,
   records,
   Dialog = "dialog",
+  confirm,
   projects,
   projectId,
   onSelectProject,
@@ -37,6 +51,7 @@ export function MilestonesView({
   actions: ActionClient;
   records: ModulePageProps["records"];
   Dialog: ModulePageProps["Dialog"];
+  confirm: ModulePageProps["confirm"];
   projects: Project[];
   projectId: string;
   onSelectProject(id: string): void;
@@ -167,6 +182,15 @@ export function MilestonesView({
 
   async function remove(milestone: Milestone) {
     if (saving) return;
+    if (
+      !(await confirm?.({
+        title: "Delete milestone",
+        message: `Delete “${milestone.name}”? Its tasks stay in the project without a milestone.`,
+        confirmLabel: "Delete milestone",
+        tone: "danger",
+      }))
+    )
+      return;
     setSaving(true);
     setError("");
     setNotice("");
@@ -185,188 +209,192 @@ export function MilestonesView({
     }
   }
 
-  if (!canRead) return <p>Your role does not include project access.</p>;
+  if (!canRead)
+    return (
+      <p className="module-empty">Your role does not include project access.</p>
+    );
 
   return (
     <section
       className="module-page milestones-view"
       aria-labelledby="milestones-title"
     >
-      <div className="page-heading">
-        <div>
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="milestones-title">Milestones</h1>
-          <p>
-            {activeProject
-              ? `Delivery checkpoints and scoped issue progress for ${activeProject.name}.`
-              : "Track project delivery checkpoints and scoped issue progress."}
-          </p>
+          <label className="select-prefixed">
+            <span>Project</span>
+            <select
+              className="quiet"
+              aria-label="Select project"
+              value={projectId}
+              disabled={!projects.length}
+              onChange={(event) => onSelectProject(event.target.value)}
+            >
+              {!projects.length && <option value="">No projects yet</option>}
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
         <div className="toolbar-actions">
           <button
             type="button"
             className="quiet"
-            disabled={loading}
-            onClick={() => setRevision((v) => v + 1)}
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) setRevision((v) => v + 1);
+            }}
           >
             Refresh
           </button>
-          {canWrite && projectId && (
+          {/* An empty view offers the same action in its empty state instead. */}
+          {canWrite && projectId && milestones.length > 0 && (
             <button
               type="button"
               className="primary"
               onClick={() => openDialog(null)}
             >
-              <Plus size={16} />
+              <Plus size={14} weight="bold" aria-hidden="true" />
               New milestone
             </button>
           )}
         </div>
-      </div>
-
-      <div className="project-controls">
-        <label>
-          Project{" "}
-          <select
-            aria-label="Select project"
-            value={projectId}
-            disabled={!projects.length}
-            onChange={(event) => onSelectProject(event.target.value)}
-          >
-            {!projects.length && <option value="">No projects yet</option>}
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
+      </header>
 
       {error && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="notice danger projects-view-notice">
           {error}
         </p>
       )}
       {notice && (
-        <p role="status" className="issue-notice">
-          {notice}
+        <p role="status" className="notice success projects-view-notice">
+          <CheckCircle size={16} aria-hidden="true" />
+          <span>{notice}</span>
         </p>
       )}
 
       {!projectId ? (
-        <div className="empty-state">
-          <h3>No project selected.</h3>
-          <p>Select or create a project to manage milestones.</p>
+        <div className="view-body">
+          <div className="empty-state">
+            <Flag size={20} aria-hidden="true" />
+            <h2>No project selected</h2>
+            <p>Milestones belong to a project. Create a project to add one.</p>
+          </div>
         </div>
       ) : loading && !milestones.length ? (
         <p role="status" className="module-status">
           Loading milestones…
         </p>
-      ) : !milestones.length ? (
-        <div className="empty-state">
-          <h3>No milestones yet.</h3>
-          <p>
-            Group {activeProject?.name ?? "project"} issues into target
-            milestones to track release readiness.
-          </p>
-          {canWrite && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => openDialog(null)}
-            >
-              New milestone
-            </button>
-          )}
+      ) : error && !milestones.length ? null : !milestones.length ? (
+        <div className="view-body">
+          <div className="empty-state">
+            <Flag size={20} aria-hidden="true" />
+            <h2>No milestones yet</h2>
+            <p>
+              A milestone groups {activeProject?.name ?? "project"} tasks
+              around a target date and shows how many are done.
+            </p>
+            {canWrite && (
+              <button
+                type="button"
+                className="primary"
+                onClick={() => openDialog(null)}
+              >
+                New milestone
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <>
-          <div className="milestone-cards">
-            {milestones.map((milestone) => {
-              const pct = milestone.totalTasks
-                ? Math.round(
-                    (milestone.completedTasks / milestone.totalTasks) * 100,
-                  )
-                : 0;
-              const isSelected = selectedMilestone?.id === milestone.id;
-              return (
-                <div
-                  key={milestone.id}
-                  className={`milestone-card${isSelected ? " is-selected" : ""}`}
-                >
-                  <div className="milestone-card-head">
-                    <button
-                      type="button"
-                      className="milestone-select-btn"
-                      aria-pressed={isSelected}
-                      onClick={() => setSelectedId(milestone.id)}
+          <div className="view-body projects-plan-list projects-fit">
+            <table className="list-table projects-table" aria-label="Milestones">
+              <thead>
+                <tr>
+                  <th>Milestone</th>
+                  <th className="projects-col-dates col-secondary">
+                    Target date
+                  </th>
+                  <th className="projects-col-status">Status</th>
+                  <th className="projects-col-progress">Progress</th>
+                </tr>
+              </thead>
+              <tbody>
+                {milestones.map((milestone) => {
+                  const isSelected = selectedMilestone?.id === milestone.id;
+                  return (
+                    <tr
+                      key={milestone.id}
+                      className={isSelected ? "selected" : undefined}
                     >
-                      <strong>{milestone.name}</strong>
-                      <span className="milestone-target-date">
-                        {milestone.targetDate
-                          ? `Target ${milestone.targetDate}`
-                          : "No target date"}
-                      </span>
-                    </button>
-                    <span
-                      className={`milestone-status-badge status-${milestone.status}`}
-                    >
-                      {milestone.status}
-                    </span>
-                  </div>
-                  {milestone.description && (
-                    <p className="milestone-description">
-                      {milestone.description}
-                    </p>
-                  )}
-                  <div className="milestone-card-meta">
-                    <span>
-                      {milestone.completedTasks} / {milestone.totalTasks} done (
-                      {pct}%)
-                    </span>
-                  </div>
-                  <div
-                    className="cycle-progress"
-                    role="progressbar"
-                    aria-valuenow={pct}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    aria-label={`${milestone.name} progress`}
-                  >
-                    <span style={{ width: `${pct}%` }} />
-                  </div>
-                  {canWrite && (
-                    <div className="milestone-card-actions">
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => openDialog(milestone)}
-                      >
-                        Edit milestone
-                      </button>
-                      <button
-                        type="button"
-                        className="quiet danger"
-                        disabled={saving}
-                        onClick={() => void remove(milestone)}
-                      >
-                        Delete milestone
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                      <td>
+                        <div className="projects-inline">
+                          <button
+                            type="button"
+                            className="record-link"
+                            aria-pressed={isSelected}
+                            onClick={() => setSelectedId(milestone.id)}
+                          >
+                            <span>{milestone.name}</span>
+                          </button>
+                          {milestone.description && (
+                            <span
+                              className="projects-row-detail"
+                              title={milestone.description}
+                            >
+                              {milestone.description}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="muted col-secondary">
+                        {milestone.targetDate ? (
+                          <time dateTime={milestone.targetDate}>
+                            {formatDay(milestone.targetDate)}
+                          </time>
+                        ) : (
+                          "No date"
+                        )}
+                      </td>
+                      <td>
+                        <span className={stateBadge(milestone.status)}>
+                          {sentenceCase(milestone.status)}
+                        </span>
+                      </td>
+                      <td>
+                        <Progress
+                          name={milestone.name}
+                          done={milestone.completedTasks}
+                          total={milestone.totalTasks}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
 
           {selectedMilestone && (
-            <div className="milestone-issues-panel">
-              <div className="cycle-issues-heading">
-                <h2>{selectedMilestone.name} issues</h2>
-                {selectedMilestone.targetDate && (
-                  <span className="record-caption">
-                    Target {selectedMilestone.targetDate}
-                  </span>
+            <>
+              <div className="projects-plan-heading">
+                <h2>{selectedMilestone.name} tasks</h2>
+                {canWrite && (
+                  <div className="toolbar-actions">
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={saving}
+                      onClick={() => openDialog(selectedMilestone)}
+                    >
+                      Edit milestone
+                    </button>
+                  </div>
                 )}
               </div>
               <IssueTracker
@@ -393,9 +421,9 @@ export function MilestonesView({
                   })
                 }
                 onCreate={onCreateTask}
-                emptyMessage="No issues assigned to this milestone yet."
+                emptyTitle="No tasks in this milestone yet"
               />
-            </div>
+            </>
           )}
         </>
       )}
@@ -455,15 +483,32 @@ export function MilestonesView({
                 >
                   {milestoneStatuses.map((status) => (
                     <option key={status} value={status}>
-                      {status}
+                      {sentenceCase(status)}
                     </option>
                   ))}
                 </select>
               </label>
             </div>
           </fieldset>
-          {formError && <p role="alert">{formError}</p>}
+          {formError && (
+            <p role="alert" className="form-error">
+              {formError}
+            </p>
+          )}
           <div className="dialog-actions">
+            {editing && (
+              <button
+                type="button"
+                className="danger"
+                disabled={saving}
+                onClick={() => {
+                  dialog.current?.close();
+                  void remove(editing);
+                }}
+              >
+                Delete milestone
+              </button>
+            )}
             <button
               type="button"
               className="quiet"
@@ -473,7 +518,11 @@ export function MilestonesView({
               Cancel
             </button>
             <button className="primary" disabled={saving}>
-              {saving ? "Saving…" : "Save milestone"}
+              {saving
+                ? "Saving…"
+                : editing
+                  ? "Save milestone"
+                  : "Create milestone"}
             </button>
           </div>
         </form>

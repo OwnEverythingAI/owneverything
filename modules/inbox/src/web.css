@@ -1,285 +1,371 @@
-.inbox-page input:not([type="checkbox"]),
-.inbox-page select {
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--card);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
+/*
+ * Inbox. The frame, lists, forms, badges and notices come from the design
+ * system (docs/design-system.md). These rules cover what is specific to
+ * shared mail: the conversation list, mailbox connections and the
+ * conversation record.
+ */
+
+/* Page notices sit between the view header and the toolbar. */
+.inbox-page > .notice {
+  margin-bottom: 8px;
 }
-.inbox-page button:not(.inbox-row):not(.inbox-mailboxes button) {
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--card);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
+
+/*
+ * Conversation list: the first column takes the spare width and truncates.
+ * Columns drop out as the list narrows, so it never scrolls sideways: Linked
+ * work first, with the shared `col-optional`. The read-only mailbox table in
+ * Connections behaves the same way.
+ */
+.inbox-page > .view-body {
+  container-type: inline-size;
 }
-.inbox-page button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+.inbox-table .inbox-conversation,
+.inbox-mailboxes td:first-child {
+  width: 100%;
+  max-width: 0;
 }
-.inbox-page .page-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-}
-.inbox-page .page-heading > button {
-  align-self: flex-start;
-}
-.inbox-list {
+.inbox-snippet {
+  flex: 1 1 0;
   min-width: 0;
-}
-.inbox-layout {
-  display: grid;
-  grid-template-columns: 210px minmax(0, 1fr);
-  border: 1px solid var(--border, #ddd);
-  border-radius: 12px;
   overflow: hidden;
-  margin-top: 20px;
+  color: var(--muted);
+  font-weight: 400;
+  text-overflow: ellipsis;
 }
-.inbox-mailboxes {
-  padding: 18px;
-  border-right: 1px solid var(--border, #ddd);
-}
-.inbox-mailboxes h2 {
-  font-size: 13px;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  opacity: 0.65;
-  margin: 0 0 14px;
-}
-.inbox-mailboxes > button {
+/* An assignee: the avatar, then the name, which truncates. */
+.inbox-assignee {
   display: flex;
   align-items: center;
-  gap: 10px;
-  text-align: left;
-  width: 100%;
-  padding: 12px 8px;
-  border: 0;
-  background: transparent;
-  border-radius: 7px;
+  gap: 6px;
 }
-.inbox-mailboxes button.selected {
-  background: var(--hover, #eef2f0);
-}
-.inbox-mailboxes small {
-  display: block;
-  font-size: 12px;
-  opacity: 0.65;
-  overflow-wrap: anywhere;
-}
-.inbox-toolbar,
-.inbox-caption,
-.inbox-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.inbox-toolbar {
-  padding: 14px;
-  border-bottom: 1px solid var(--border, #ddd);
-}
-.inbox-toolbar label {
-  flex: 1;
-  min-width: 140px;
-}
-.inbox-toolbar input {
-  width: 100%;
-}
-.inbox-caption {
-  padding: 10px 16px;
-  font-size: 12px;
-  justify-content: space-between;
-  opacity: 0.75;
-}
-.inbox-row {
-  display: block;
-  width: 100%;
-  text-align: left;
-  padding: 18px 20px;
-  border: 0;
-  border-top: 1px solid var(--border, #ddd);
-  background: transparent;
-  color: inherit;
-}
-.inbox-row:hover {
-  background: var(--hover, #f4f5f4);
-}
-.inbox-row > div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-}
-.inbox-row p {
-  font-size: 13px;
-  margin: 8px 0;
-  white-space: nowrap;
+.inbox-assignee > span:last-child {
   overflow: hidden;
   text-overflow: ellipsis;
-  opacity: 0.7;
 }
-.inbox-row small {
-  opacity: 0.6;
-  font-size: 12px;
-}
-.inbox-status {
-  font-size: 12px;
-  padding: 3px 8px;
-  border: 1px solid var(--border, #ddd);
-  border-radius: 12px;
-  text-transform: capitalize;
-  flex-shrink: 0;
-}
-.inbox-settings {
-  padding: 20px;
-  border: 1px solid var(--border, #ddd);
-  border-radius: 10px;
-  margin: 18px 0;
-}
-.inbox-settings > p,
-.inbox-notice {
-  font-size: 13px;
-  line-height: 1.6;
-}
-.inbox-notice {
-  padding: 12px 16px;
-  background: var(--hover, #f4f5f4);
-  border-radius: 8px;
-}
-.inbox-settings form,
-.inbox-record form {
-  display: grid;
-  gap: 12px;
-}
-.inbox-settings label,
-.inbox-record label {
-  display: grid;
-  gap: 6px;
-  font-size: 13px;
-}
-.inbox-settings input:not([type="checkbox"]),
-.inbox-record input,
-.inbox-record select,
-.inbox-record textarea {
-  width: 100%;
-  min-width: 0;
-}
-.inbox-checkbox {
-  display: flex !important;
-  align-items: center;
-  gap: 8px;
-}
-.inbox-checkbox input {
-  width: auto !important;
-}
-.inbox-connection {
-  border-top: 1px solid var(--border, #ddd);
-  padding: 20px 0;
-  margin-top: 16px;
-}
-.inbox-connection fieldset {
-  border: 1px solid var(--border, #ddd);
-  padding: 12px;
-  display: grid;
-  gap: 8px;
-}
-.inbox-connection legend {
-  font-size: 12px;
-}
-.inbox-connection .inbox-actions {
-  margin-top: 12px;
-}
-.inbox-record {
-  display: grid;
-  gap: 24px;
-  min-width: 0;
-}
-.inbox-record h2,
-.inbox-record h3 {
-  overflow-wrap: anywhere;
-}
-.inbox-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.inbox-context {
-  padding: 16px;
-  background: var(--hover, #f6f7f6);
-  border-radius: 8px;
-}
-.inbox-context .inbox-actions {
-  margin-bottom: 12px;
-}
-.inbox-message,
-.inbox-review {
-  border: 1px solid var(--border, #ddd);
-  border-radius: 9px;
-  padding: 16px;
-  margin: 12px 0;
-  overflow-wrap: anywhere;
-}
-.inbox-message header {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-}
-.inbox-message time,
-.inbox-message small {
-  font-size: 12px;
-  opacity: 0.65;
-}
-.inbox-message p,
-.inbox-reply-body {
-  white-space: pre-wrap;
-  font-size: 13px;
-  line-height: 1.7;
-  overflow-wrap: anywhere;
-}
-.inbox-message.outbound {
-  border-left: 3px solid #557b68;
-}
-.inbox-record textarea {
-  min-height: 130px;
-  resize: vertical;
-}
-.inbox-record .inbox-actions {
-  margin-top: 12px;
-}
-.inbox-record h3 {
-  font-size: 16px;
-}
-.inbox-record button {
-  max-width: 100%;
-}
-@media (max-width: 760px) {
-  .inbox-layout {
-    grid-template-columns: 1fr;
+/* Narrower: two more columns leave and the subject sits over its preview. */
+@container (max-width: 700px) {
+  .inbox-wide {
+    display: none;
   }
-  .inbox-mailboxes {
-    border-right: 0;
-    border-bottom: 1px solid var(--border, #ddd);
+  .inbox-table td {
+    height: 52px;
   }
-  .inbox-mailboxes > button {
-    display: inline-flex;
+  .inbox-conversation .record-link {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    width: 100%;
+  }
+  .inbox-snippet {
+    flex: none;
+  }
+}
+/* On a phone each conversation is a block: the time and status sit on the right. */
+@container (max-width: 440px) {
+  .inbox-table,
+  .inbox-table tbody {
+    display: block;
+  }
+  .inbox-table thead {
+    display: none;
+  }
+  .inbox-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 12px;
+    align-items: center;
+    padding: 8px var(--gutter);
+    border-bottom: 1px solid var(--border);
+  }
+  .inbox-table td {
+    height: auto;
+    padding: 0;
+    border: 0;
+  }
+  .inbox-table .inbox-conversation {
+    grid-row: 1 / span 2;
     width: auto;
-    margin-right: 8px;
+    max-width: none;
   }
-  .inbox-fields {
-    grid-template-columns: 1fr;
-  }
-  .inbox-toolbar > select {
-    max-width: 100%;
-  }
-  .inbox-row {
-    padding: 14px;
+  .inbox-updated {
+    grid-area: 1 / 2;
+    font-size: var(--text-sm);
+    text-align: right;
   }
   .inbox-status {
-    align-self: flex-start;
+    grid-area: 2 / 2;
+    justify-self: end;
+  }
+}
+
+/* On a phone the footer breaks between its two facts, not inside one. */
+.inbox-page > .view-footer span > span {
+  white-space: nowrap;
+}
+
+/* Forms on the Connections view and in the record: fields, then a row of buttons. */
+:is(.inbox-connection, .inbox-record) form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+/* Connections: add a mailbox, then one section per mailbox. */
+.inbox-add {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.inbox-add .record-fields {
+  flex: 1;
+}
+.inbox-add button {
+  min-height: var(--control-h-lg);
+}
+.inbox-connection {
+  padding-top: 24px;
+  border-top: 1px solid var(--border);
+}
+/*
+ * The state and the connection actions sit beside the mailbox name, level
+ * with it, and under it when the column is too narrow to hold both.
+ */
+.inbox-connection .module-section-heading {
+  align-items: flex-start;
+}
+@container (max-width: 700px) {
+  .inbox-connection .module-section-heading {
+    flex-direction: column;
+  }
+}
+.inbox-connection form {
+  justify-items: start;
+}
+.inbox-connection .record-fields {
+  width: 100%;
+}
+.inbox-share {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.inbox-share legend {
+  margin-bottom: 8px;
+  padding: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+/* Conversation record: the thread and replies on the left, triage on the right. */
+.inbox-record {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+}
+.inbox-record-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.inbox-record-header > div:first-child {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.inbox-record-title {
+  margin: 0 0 2px;
+  font-size: var(--text-lg);
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+.inbox-record-header .record-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+/* Section titles in the record, whatever heading level the presentation gives them. */
+.inbox-heading {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: 0;
+}
+.inbox-record-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  align-items: start;
+  gap: 24px;
+}
+.inbox-record-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 20px;
+  min-width: 0;
+}
+/* Each block of the main column: a heading, then its content. */
+.inbox-record-main > :not(.notice) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.inbox-record-main > :not(.notice) + * {
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+/*
+ * An error stays in sight in the thread column, wherever the action that
+ * caused it was. Its shadow fills the gap above it, so the thread does not
+ * show between the panel header and the error while it is stuck.
+ */
+.inbox-record-main > .notice {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  box-shadow: 0 -20px 0 var(--bg);
+}
+.inbox-record-rail {
+  position: sticky;
+  top: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding-left: 20px;
+  border-left: 1px solid var(--border);
+}
+.inbox-record-rail :is(.property-list > label, .property-row, .record-properties) {
+  grid-template-columns: 64px minmax(0, 1fr);
+}
+.inbox-record-rail form {
+  justify-items: start;
+}
+.inbox-record-rail .property-list {
+  width: 100%;
+}
+.inbox-record-rail .task-relations {
+  margin-top: 0;
+}
+
+/* Messages read as one stream, oldest first, divided by hairlines. */
+.inbox-record-main > .inbox-messages {
+  gap: 0;
+}
+.inbox-messages > .record-caption {
+  margin-bottom: 8px;
+}
+.inbox-message {
+  padding: 12px 0;
+  border-top: 1px solid var(--border);
+}
+.inbox-message header,
+.inbox-review header,
+.inbox-history summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+.inbox-message header strong {
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.inbox-address {
+  min-width: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.inbox-message header time,
+.inbox-review header time,
+.inbox-history summary time {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.inbox-message-text {
+  max-width: 80ch;
+  margin: 8px 0 0;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.inbox-attachments {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+/* A reply or handoff that still needs someone is a card; the editor follows. */
+.inbox-compose textarea {
+  min-height: 120px;
+}
+.inbox-review {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+}
+.inbox-review .inbox-message-text,
+.inbox-review .notice {
+  margin: 0;
+}
+.inbox-reconcile {
+  justify-items: start;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+/* Sent and cancelled replies: one line each, opening to the text that was saved. */
+.inbox-history {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.inbox-history summary {
+  min-height: var(--control-h-lg);
+  align-items: center;
+  border-radius: var(--r-sm);
+  list-style: none;
+}
+.inbox-history summary::-webkit-details-marker {
+  display: none;
+}
+.inbox-history summary svg {
+  flex: none;
+  color: var(--faint);
+}
+.inbox-history details[open] summary svg {
+  transform: rotate(90deg);
+}
+.inbox-history details > :not(summary) {
+  margin: 4px 0 8px;
+}
+
+/* In a narrow panel the triage rail sits above the thread. */
+@container (max-width: 620px) {
+  .inbox-record-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+  .inbox-record-rail {
+    position: static;
+    order: -1;
+    padding: 0 0 16px;
+    border-bottom: 1px solid var(--border);
+    border-left: 0;
   }
 }

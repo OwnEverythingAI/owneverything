@@ -4,11 +4,13 @@ import {
   ConfigurationRevision,
   OnboardingTemplateConfiguration,
 } from "@owneverything/contracts";
+import { formatDateTime } from "@owneverything/core/web";
 import type { RecordPageProps } from "@owneverything/core/web";
 
 export function ConfigurationRecordView({
   actions,
   reference,
+  presentation,
 }: RecordPageProps) {
   const [revision, setRevision] = useState<z.infer<
     typeof ConfigurationRevision
@@ -35,39 +37,63 @@ export function ConfigurationRecordView({
     };
   }, [actions, reference.id]);
   if (!actions)
-    return <p>Configuration history requires a connected workspace.</p>;
-  if (error) return <p role="alert">{error}</p>;
-  if (!revision) return <p role="status">Loading published revision…</p>;
+    return (
+      <p className="module-status" role="status">
+        Template history needs a signed-in workspace.
+      </p>
+    );
+  if (error)
+    return (
+      <p className="notice danger" role="alert">
+        {error}
+      </p>
+    );
+  if (!revision)
+    return (
+      <p className="module-status" role="status">
+        Loading published revision…
+      </p>
+    );
   const parsed = OnboardingTemplateConfiguration.safeParse(revision.content);
   if (!parsed.success)
     return (
-      <p role="alert">This revision uses an unsupported template format.</p>
+      <p className="notice danger" role="alert">
+        This revision uses a template format this version cannot read.
+      </p>
     );
+  // On its own page the record supplies the page's heading; in the panel the host does.
+  const Title = presentation === "full" ? "h1" : "h3";
   return (
-    <article className="configuration-record">
+    <article className="projects-record">
+      <Title>{parsed.data.name}</Title>
       <p className="record-caption">
-        Published revision {revision.revision} ·{" "}
-        {new Date(revision.createdAt).toLocaleString()}
+        Onboarding template · Revision {revision.revision} · Published{" "}
+        <time dateTime={revision.createdAt}>
+          {formatDateTime(revision.createdAt)}
+        </time>
       </p>
-      <h3>{parsed.data.name}</h3>
-      <p className="request-text">{parsed.data.description}</p>
+      {parsed.data.description && (
+        <p className="projects-record-text">{parsed.data.description}</p>
+      )}
       <p className="record-caption">
-        This is the saved revision, which may have been superseded. Customer
-        plugin policy can further adjust the template when creating a project.
+        This is the revision as it was published. A newer revision may be in
+        use, and a plugin can adjust the template when a project is created.
       </p>
-      <ol className="template-task-list">
-        {parsed.data.tasks.map((task) => (
-          <li key={task.key}>
-            <strong>{task.title}</strong>
-            <small>
-              {task.dueAfterDays === null
-                ? "No due date"
-                : `Day ${task.dueAfterDays} after the deal is won`}
-            </small>
-            <p className="request-text">{task.description}</p>
-          </li>
-        ))}
-      </ol>
+      <section className="projects-template-preview" aria-label="Template tasks">
+        <ol>
+          {parsed.data.tasks.map((task) => (
+            <li key={task.key}>
+              <strong>{task.title}</strong>
+              <small>
+                {task.dueAfterDays === null
+                  ? "No due date"
+                  : `Due on day ${task.dueAfterDays} after the deal is won`}
+              </small>
+              {task.description && <p>{task.description}</p>}
+            </li>
+          ))}
+        </ol>
+      </section>
     </article>
   );
 }

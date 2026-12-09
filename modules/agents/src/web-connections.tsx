@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { X } from "@phosphor-icons/react/X";
+import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   AgentConnection,
@@ -7,30 +8,30 @@ import {
 } from "@owneverything/contracts";
 import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
 import { useMutation } from "./web-actions.ts";
-import { dateText, money } from "./web-format.ts";
+import { microUsd, money, sentence, usdText } from "./web-format.ts";
+import { Moment } from "./web-parts.tsx";
 import {
   curatedModelsForProvider,
   defaultModelForProvider,
   type CuratedAgentModel,
 } from "./model-catalog.ts";
 type Operations = z.infer<typeof AgentOperations>;
-type Connection = z.infer<typeof AgentConnection>;
+export type Connection = z.infer<typeof AgentConnection>;
 type ModelDraft = { id: string; input: string; output: string };
 const emptyModel = (): ModelDraft => ({ id: "", input: "", output: "" });
-const presetToDraft = (preset: CuratedAgentModel): ModelDraft => ({
-  id: preset.id,
-  input: String(preset.inputMicroUsdPerMillion),
-  output: String(preset.outputMicroUsdPerMillion),
+/** Rates are typed in dollars per million tokens and saved as microUSD. */
+const toDraft = (model: {
+  id: string;
+  inputMicroUsdPerMillion: number;
+  outputMicroUsdPerMillion: number;
+}): ModelDraft => ({
+  id: model.id,
+  input: usdText(model.inputMicroUsdPerMillion),
+  output: usdText(model.outputMicroUsdPerMillion),
 });
 const isBlankRow = (row: ModelDraft) =>
   !row.id.trim() && row.input === "" && row.output === "";
-const formatUsdRateHint = (raw: string): string | null => {
-  if (raw === "") return null;
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return null;
-  return `${money(n)} / 1M`;
-};
-const providerLabel = (provider: Connection["provider"]) =>
+export const providerLabel = (provider: Connection["provider"]) =>
   ({
     anthropic: "Anthropic",
     openai: "OpenAI",
@@ -38,30 +39,115 @@ const providerLabel = (provider: Connection["provider"]) =>
     openai_compatible: "OpenAI-compatible",
     ollama: "Ollama",
   })[provider];
-const statusLabel = (value: Connection["status"]) =>
-  ({
-    unchecked: "Not validated",
-    queued: "Validation queued",
-    checking: "Validating",
-    validated: "Validated",
-    invalid: "Validation failed",
-    revoked: "Revoked",
-  })[value];
-export function ConnectionSummary({
-  connection,
-  actions,
-  changed,
-  edit,
-  confirm,
+const STATUS: Record<Connection["status"], [label: string, tone: string]> = {
+  unchecked: ["Not validated", " warn"],
+  queued: ["Validation queued", " accent"],
+  checking: ["Validating", " accent"],
+  validated: ["Validated", " success"],
+  invalid: ["Validation failed", " danger"],
+  revoked: ["Revoked", ""],
+};
+function ConnectionStatus({ status }: { status: Connection["status"] }) {
+  const [label, tone] = STATUS[status];
+  return <span className={`badge${tone}`}>{label}</span>;
+}
+
+export function ConnectionsTable({
+  connections,
+  open,
 }: {
+  connections: Connection[];
+  open: (connection: Connection) => void;
+}) {
+  return (
+    <div className="table-scroll">
+      <table className="list-table">
+        <thead>
+          <tr>
+            <th scope="col">Connection</th>
+            <th scope="col" className="col-secondary">
+              Provider
+            </th>
+            <th scope="col" className="col-secondary">
+              Models
+            </th>
+            <th scope="col" className="col-secondary">
+              Last checked
+            </th>
+            <th scope="col">Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {connections.map((connection) => (
+            <tr key={connection.id}>
+              <td>
+                <button
+                  type="button"
+                  className="record-link"
+                  onClick={() => open(connection)}
+                >
+                  <span>{connection.name}</span>
+                </button>
+              </td>
+              <td className="col-secondary">
+                {providerLabel(connection.provider)}
+              </td>
+              <td className="col-secondary">
+                <span className="agents-id">{connection.models[0]?.id}</span>
+                {connection.models.length > 1 &&
+                  ` +${connection.models.length - 1}`}
+              </td>
+              <td className="muted col-secondary">
+                {connection.checkedAt ? (
+                  <Moment value={connection.checkedAt} />
+                ) : (
+                  "Never"
+                )}
+              </td>
+              <td>
+                <ConnectionStatus status={connection.status} />
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** One connection in the side panel: its facts, its models and what can be done to it. */
+export function ConnectionPanel({
+  titleId,
+  connection,
+  providers,
+  configured,
+  actions,
+  confirm,
+  changed,
+}: {
+  titleId: string;
   connection: Connection;
+  providers: Operations["providers"];
+  configured: boolean;
   actions: ActionClient;
-  changed: () => void;
-  edit: () => void;
   confirm: ConfirmAction;
+  changed: () => void;
 }) {
   const mutation = useMutation(actions);
+  const [editing, setEditing] = useState(false);
+  const validate = useRef<HTMLButtonElement>(null);
+  const configure = useRef<HTMLButtonElement>(null);
+  const wasEditing = useRef(false);
+  // A form that was just saved or cancelled took the focus with it. After an
+  // edit, return to its button; after a new connection, validation is next.
+  useEffect(() => {
+    if (!editing && document.activeElement === document.body)
+      (wasEditing.current ? configure : validate).current?.focus();
+    wasEditing.current = editing;
+  }, [editing]);
   const revoked = connection.status === "revoked";
+  const pending =
+    connection.status === "queued" || connection.status === "checking";
   async function change(action: "validate" | "revoke") {
     await mutation.execute(
       `agents.connection.${action}`,
@@ -71,103 +157,161 @@ export function ConnectionSummary({
   }
   return (
     <>
-      <div className="agents-section-heading">
-        <div>
-          <h3>{connection.name}</h3>
-          <p className="agents-muted">
-            {providerLabel(connection.provider)} · Version {connection.version}
-            {connection.baseUrl ? ` · ${connection.baseUrl}` : ""}
-          </p>
-        </div>
-        <span className={`agents-badge agents-badge-${connection.status}`}>
-          {statusLabel(connection.status)}
-        </span>
-      </div>
-      {connection.checkedAt && (
-        <p className="agents-muted">
-          Last checked {dateText(connection.checkedAt)}
-        </p>
-      )}
-      <ul className="agents-model-list">
-        {connection.models.map((model) => (
-          <li key={model.id}>
-            <strong>{model.id}</strong>
-            <span>
-              {money(model.inputMicroUsdPerMillion)} input /{" "}
-              {money(model.outputMicroUsdPerMillion)} output per million tokens
-            </span>
-          </li>
-        ))}
-      </ul>
-      {connection.status === "invalid" && (
-        <p className="agents-notice">
-          Validation failed. Check the endpoint, key, and model access, then
-          save a correction or queue another check.
-        </p>
-      )}
-      {(connection.status === "queued" || connection.status === "checking") && (
-        <p role="status">
-          The worker will check credentials and model access. No inference
-          request is made by validation.
-        </p>
-      )}
-      <div className="agents-actions">
-        <button disabled={mutation.busy || revoked} onClick={edit}>
-          Configure or rotate key
-        </button>
-        <button
-          disabled={
-            mutation.busy ||
-            revoked ||
-            connection.status === "queued" ||
-            connection.status === "checking"
-          }
-          onClick={() => void change("validate")}
-        >
-          Queue validation
-        </button>
-        <button
-          className="agents-danger danger"
-          disabled={mutation.busy || revoked}
-          onClick={async () => {
-            if (
-              await confirm({
-                title: "Revoke provider connection",
-                message:
-                  "New requests will be blocked. Requests already sent to the provider may still complete and incur costs.",
-                confirmLabel: "Revoke connection",
-                tone: "danger",
-                cancelLabel: "Keep connection",
-              })
-            )
-              void change("revoke");
+      <header>
+        <h2 id={titleId}>{connection.name}</h2>
+        <ConnectionStatus status={connection.status} />
+      </header>
+      {editing ? (
+        <ConnectionForm
+          actions={actions}
+          providers={providers}
+          configured={configured}
+          connection={connection}
+          done={() => {
+            setEditing(false);
+            changed();
           }}
-        >
-          Revoke connection
-        </button>
-      </div>
-      {mutation.error && (
-        <p role="alert" className="agents-error">
-          {mutation.error} Refresh operations to check the latest connection
-          version.
-        </p>
+          cancel={() => setEditing(false)}
+        />
+      ) : (
+        <>
+          <div className="agents-stack">
+            <dl className="record-properties">
+              <dt>Provider</dt>
+              <dd>{providerLabel(connection.provider)}</dd>
+              {connection.baseUrl && (
+                <>
+                  <dt>Base URL</dt>
+                  <dd>{connection.baseUrl}</dd>
+                </>
+              )}
+              <dt>Version</dt>
+              <dd>{connection.version}</dd>
+              <dt>Last checked</dt>
+              <dd>
+                {connection.checkedAt ? (
+                  <Moment value={connection.checkedAt} />
+                ) : (
+                  "Never"
+                )}
+              </dd>
+            </dl>
+            <div className="table-scroll">
+              <table className="list-table agents-rates">
+                <thead>
+                  <tr>
+                    <th scope="col">Allowed model</th>
+                    <th scope="col" className="numeric">
+                      Input per 1M tokens
+                    </th>
+                    <th scope="col" className="numeric">
+                      Output per 1M tokens
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {connection.models.map((model) => (
+                    <tr key={model.id}>
+                      <td>
+                        <span className="agents-id">{model.id}</span>
+                      </td>
+                      <td className="numeric">
+                        {money(model.inputMicroUsdPerMillion)}
+                      </td>
+                      <td className="numeric">
+                        {money(model.outputMicroUsdPerMillion)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {connection.status === "invalid" && (
+              <p className="notice warn">
+                <span>
+                  Validation failed. Check the endpoint, key and model access,
+                  then save a correction or queue another check.
+                </span>
+              </p>
+            )}
+            {pending && (
+              <p className="module-status" role="status">
+                The worker will check the credentials and model access.
+                Validation makes no inference request.
+              </p>
+            )}
+            {mutation.error && (
+              <p className="notice danger" role="alert">
+                <span>
+                  {sentence(mutation.error)} The connection may have changed;
+                  check its status and try again.
+                </span>
+              </p>
+            )}
+          </div>
+          <div className="dialog-actions">
+            <button
+              type="button"
+              className="danger"
+              disabled={mutation.busy || revoked}
+              onClick={async () => {
+                if (
+                  await confirm({
+                    title: "Revoke provider connection",
+                    message:
+                      "New requests will be blocked. Requests already sent to the provider may still complete and incur costs.",
+                    confirmLabel: "Revoke connection",
+                    tone: "danger",
+                    cancelLabel: "Keep connection",
+                  })
+                )
+                  void change("revoke");
+              }}
+            >
+              Revoke connection
+            </button>
+            <button
+              type="button"
+              ref={configure}
+              disabled={mutation.busy || revoked}
+              onClick={() => setEditing(true)}
+            >
+              Configure or rotate key
+            </button>
+            <button
+              type="button"
+              ref={validate}
+              className={
+                connection.status === "unchecked" ||
+                connection.status === "invalid"
+                  ? "primary"
+                  : undefined
+              }
+              disabled={mutation.busy || revoked || pending}
+              onClick={() => void change("validate")}
+            >
+              Queue validation
+            </button>
+          </div>
+        </>
       )}
     </>
   );
 }
+
 export function ConnectionForm({
   actions,
   providers,
-  configured = true,
+  configured,
   connection,
   done,
   cancel,
 }: {
   actions: ActionClient;
   providers: Operations["providers"];
-  configured?: boolean;
+  configured: boolean;
   connection: Connection | null;
-  done: () => void;
+  done: (saved: Connection) => void;
   cancel: () => void;
 }) {
   const [name, setName] = useState(connection?.name ?? "");
@@ -178,11 +322,7 @@ export function ConnectionForm({
   const [baseUrl, setBaseUrl] = useState(connection?.baseUrl ?? "");
   const [apiKey, setApiKey] = useState("");
   const [models, setModels] = useState<ModelDraft[]>(
-    connection?.models.map((model) => ({
-      id: model.id,
-      input: String(model.inputMicroUsdPerMillion),
-      output: String(model.outputMicroUsdPerMillion),
-    })) ?? [emptyModel()],
+    connection?.models.map(toDraft) ?? [emptyModel()],
   );
   const [touchedModels, setTouchedModels] = useState(!!connection);
   const [validationError, setValidationError] = useState("");
@@ -206,15 +346,14 @@ export function ConnectionForm({
         return rows.filter((row) => row.id.trim() !== preset.id);
       }
       if (rows.length === 1 && isBlankRow(rows[0]!)) {
-        return [presetToDraft(preset)];
+        return [toDraft(preset)];
       }
       if (rows.length >= 20) return rows;
-      return [...rows, presetToDraft(preset)];
+      return [...rows, toDraft(preset)];
     });
   }
   return (
     <form
-      className="agents-inset-form"
       aria-label={
         connection ? `Configure ${connection.name}` : "Add provider connection"
       }
@@ -231,10 +370,8 @@ export function ConnectionForm({
           ...(apiKey ? { apiKey } : {}),
           models: models.map((model) => ({
             id: model.id,
-            inputMicroUsdPerMillion:
-              model.input === "" ? NaN : Number(model.input),
-            outputMicroUsdPerMillion:
-              model.output === "" ? NaN : Number(model.output),
+            inputMicroUsdPerMillion: microUsd(model.input),
+            outputMicroUsdPerMillion: microUsd(model.output),
           })),
         };
         const parsed = SaveAgentConnection.safeParse(input);
@@ -244,36 +381,42 @@ export function ConnectionForm({
           (!isCustomEndpoint && !connection && !apiKey.trim())
         ) {
           setValidationError(
-            "Enter a name, an available provider, a valid endpoint URL (for OpenAI-compatible/Ollama) or API key, and model IDs with whole-number estimates between 0 and 1,000,000,000 microUSD per million tokens.",
+            "Enter a name, an available provider, an endpoint URL for OpenAI-compatible or Ollama connections or an API key for the others, and model IDs with rates between $0 and $1,000 per million tokens.",
           );
           return;
         }
         setValidationError("");
         setApiKey("");
-        void mutation.execute("agents.connection.save", parsed.data, done);
+        void mutation.execute("agents.connection.save", parsed.data, (output) =>
+          done(AgentConnection.parse(output)),
+        );
       }}
     >
-      <h3>{connection ? "Configure connection" : "New provider connection"}</h3>
       {!configured && (
-        <p className="agents-notice">
-          Encryption key is not configured. Keyless Ollama connections can still
-          be saved without an API key.
+        <p className="notice warn">
+          <span>
+            The agent encryption key is not configured, so API keys cannot be
+            stored. A keyless Ollama connection can still be saved.
+          </span>
         </p>
       )}
       {connection && expectedVersion !== connection.version && (
-        <p className="agents-notice">
-          This connection changed while the form was open. Your entries are
-          retained. Cancel and reopen the form to load the saved version.
+        <p className="notice warn">
+          <span>
+            This connection changed while the form was open. Your entries are
+            kept. Cancel and reopen the form to load the saved version.
+          </span>
         </p>
       )}
-      <fieldset disabled={mutation.busy}>
-        <div className="agents-grid">
+      <fieldset className="record-fields" disabled={mutation.busy}>
+        <div className="record-field-pair">
           <label>
             Connection name
             <input
               required
+              autoFocus
               maxLength={120}
-              placeholder="e.g. Google Gemini Production"
+              placeholder="e.g. Production models"
               value={name}
               onChange={(event) => setName(event.target.value)}
             />
@@ -293,7 +436,7 @@ export function ConnectionForm({
                 if (!touchedModels) {
                   const defaultPreset = defaultModelForProvider(next);
                   setModels(
-                    defaultPreset ? [presetToDraft(defaultPreset)] : [emptyModel()],
+                    defaultPreset ? [toDraft(defaultPreset)] : [emptyModel()],
                   );
                 }
               }}
@@ -324,128 +467,106 @@ export function ConnectionForm({
             />
           </label>
         )}
-        <label>
-          {connection
-            ? "New API key (optional)"
-            : isCustomEndpoint
-              ? "API key (optional for local Ollama)"
-              : "API key"}
-          <input
-            required={!connection && !isCustomEndpoint}
-            type="password"
-            autoComplete="new-password"
-            maxLength={4096}
-            placeholder={
-              connection ? "Leave blank to keep saved key" : "Paste API key"
-            }
-            value={apiKey}
-            onChange={(event) => setApiKey(event.target.value)}
-          />
-        </label>
-        <p className="agents-muted">
-          {connection
-            ? "Leave blank to retain the saved key. Enter a new key to rotate it. "
-            : ""}
-          The key field clears on submission. If saving fails, re-enter a key to
-          retry rotation. Model or key changes require worker validation.
-        </p>
-        <h4>Model allowlist and cost estimates</h4>
+        <div>
+          <label>
+            {connection ? "New API key" : "API key"}
+            <input
+              required={!connection && !isCustomEndpoint}
+              type="password"
+              autoComplete="new-password"
+              maxLength={4096}
+              placeholder={
+                connection ? "Leave blank to keep the saved key" : "Paste API key"
+              }
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+            />
+          </label>
+          <p className="record-caption">
+            {connection
+              ? "Leave blank to keep the saved key, or enter a new one to rotate it."
+              : "The key is encrypted on the server and never shown again."}{" "}
+            The field clears when you save; if saving fails, enter the key
+            again.
+          </p>
+        </div>
+        <h3>Allowed models</h3>
         {curatedModels.length > 0 && (
-          <div className="agents-presets">
-            <p className="agents-muted">
-              Choose models to enable — IDs and default per-million-token
-              estimates fill in automatically. You can override any rate or add
-              a custom model ID below.
-            </p>
-            <div className="agents-preset-grid">
-              {curatedModels.map((preset) => {
-                const enabled = selectedIds.has(preset.id);
-                const onlySelected = enabled && models.length <= 1;
-                return (
-                  <label
-                    key={preset.id}
-                    className={`agents-preset-card${enabled ? " is-selected" : ""}`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={enabled}
-                      disabled={onlySelected}
-                      onChange={() => toggleCuratedModel(preset)}
-                    />
-                    <span className="agents-preset-body">
-                      <strong>{preset.label}</strong>
-                      <span className="agents-identifier">{preset.id}</span>
-                      <span className="agents-muted">
-                        {money(preset.inputMicroUsdPerMillion)} in /{" "}
-                        {money(preset.outputMicroUsdPerMillion)} out per 1M ·{" "}
-                        {preset.note}
-                      </span>
+          <fieldset className="agents-fieldset agents-options">
+            <legend>Suggested models</legend>
+            {curatedModels.map((preset) => {
+              const enabled = selectedIds.has(preset.id);
+              return (
+                <label key={preset.id} className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={enabled}
+                    disabled={enabled && models.length <= 1}
+                    onChange={() => toggleCuratedModel(preset)}
+                  />
+                  <span>
+                    {preset.label}{" "}
+                    <span className="record-caption">
+                      <span className="agents-id">{preset.id}</span> ·{" "}
+                      {money(preset.inputMicroUsdPerMillion)} in,{" "}
+                      {money(preset.outputMicroUsdPerMillion)} out per 1M ·{" "}
+                      {preset.note}
                     </span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
+                  </span>
+                </label>
+              );
+            })}
+          </fieldset>
         )}
-        <p className="agents-muted">
-          Use exact provider model IDs. Rates are operator estimates in integer
-          microUSD per million tokens (1 USD = 1,000,000 microUSD). Provider
-          invoices remain authoritative.
+        <p className="record-caption">
+          Use the provider’s exact model IDs. Rates are your estimates in US
+          dollars per million tokens; the provider’s invoice is authoritative.
         </p>
-        {models.map((model, index) => {
-          const inputHint = formatUsdRateHint(model.input);
-          const outputHint = formatUsdRateHint(model.output);
-          return (
-            <div className="agents-model-editor" key={index}>
+        <div className="agents-models">
+          {models.map((model, index) => (
+            <div className="agents-model-row" key={index}>
               <label>
-                Model {index + 1} ID
+                Model {index + 1}
                 <input
                   required
+                  aria-label={`Model ${index + 1} ID`}
                   maxLength={120}
                   value={model.id}
                   onChange={(event) => update(index, "id", event.target.value)}
                 />
               </label>
-              <div className="agents-rate-field">
-                <label>
-                  Model {index + 1} input rate (microUSD / million)
-                  <input
-                    required
-                    type="number"
-                    min="0"
-                    max="1000000000"
-                    step="1"
-                    value={model.input}
-                    onChange={(event) => update(index, "input", event.target.value)}
-                  />
-                </label>
-                {inputHint && (
-                  <span className="agents-muted agents-rate-hint">{inputHint}</span>
-                )}
-              </div>
-              <div className="agents-rate-field">
-                <label>
-                  Model {index + 1} output rate (microUSD / million)
-                  <input
-                    required
-                    type="number"
-                    min="0"
-                    max="1000000000"
-                    step="1"
-                    value={model.output}
-                    onChange={(event) =>
-                      update(index, "output", event.target.value)
-                    }
-                  />
-                </label>
-                {outputHint && (
-                  <span className="agents-muted agents-rate-hint">
-                    {outputHint}
-                  </span>
-                )}
-              </div>
+              <label>
+                Input (USD)
+                <input
+                  required
+                  aria-label={`Model ${index + 1} input rate (USD per 1M tokens)`}
+                  type="number"
+                  min="0"
+                  max="1000"
+                  step="any"
+                  value={model.input}
+                  onChange={(event) =>
+                    update(index, "input", event.target.value)
+                  }
+                />
+              </label>
+              <label>
+                Output (USD)
+                <input
+                  required
+                  aria-label={`Model ${index + 1} output rate (USD per 1M tokens)`}
+                  type="number"
+                  min="0"
+                  max="1000"
+                  step="any"
+                  value={model.output}
+                  onChange={(event) =>
+                    update(index, "output", event.target.value)
+                  }
+                />
+              </label>
               <button
-                className="danger"
+                className="icon-button"
                 type="button"
                 disabled={models.length === 1}
                 onClick={() => {
@@ -453,41 +574,56 @@ export function ConnectionForm({
                   setModels((rows) => rows.filter((_, at) => at !== index));
                 }}
                 aria-label={`Remove model ${index + 1}`}
+                title="Remove model"
               >
-                Remove
+                <X size={16} aria-hidden="true" />
               </button>
             </div>
-          );
-        })}
-        <button
-          type="button"
-          disabled={models.length >= 20}
-          onClick={() => {
-            setTouchedModels(true);
-            setModels((rows) => [...rows, emptyModel()]);
-          }}
-        >
-          Add allowed model
-        </button>
+          ))}
+        </div>
         <div className="agents-actions">
-          <button className="primary">
-            {mutation.busy ? "Saving connection…" : "Save provider connection"}
-          </button>
-          <button className="quiet" type="button" onClick={cancel}>
-            Cancel
+          <button
+            type="button"
+            disabled={models.length >= 20}
+            onClick={() => {
+              setTouchedModels(true);
+              setModels((rows) => [...rows, emptyModel()]);
+            }}
+          >
+            Add allowed model
           </button>
         </div>
+        <p className="record-caption">
+          A saved change to the key or the models needs validation again before
+          the connection is used.
+        </p>
       </fieldset>
       {validationError && (
-        <p role="alert" className="agents-error">
-          {validationError}
+        <p role="alert" className="notice danger">
+          <span>{validationError}</span>
         </p>
       )}
       {mutation.error && (
-        <p role="alert" className="agents-error">
-          {mutation.error} Refresh operations if the connection version changed.
+        <p role="alert" className="notice danger">
+          <span>
+            {sentence(mutation.error)} If the connection changed, cancel and
+            reopen the form.
+          </span>
         </p>
       )}
+      <div className="dialog-actions">
+        <button
+          className="quiet"
+          type="button"
+          disabled={mutation.busy}
+          onClick={cancel}
+        >
+          Cancel
+        </button>
+        <button className="primary" disabled={mutation.busy}>
+          {mutation.busy ? "Saving connection…" : "Save provider connection"}
+        </button>
+      </div>
     </form>
   );
 }

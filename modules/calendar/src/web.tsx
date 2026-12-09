@@ -53,7 +53,7 @@ export const webModule = {
           timestamp: event.startAt,
           title: event.title,
           ...(event.location ? { summary: event.location } : {}),
-          badge: event.allDay ? "All day" : "Event",
+          ...(event.allDay ? { badge: "All day" } : {}),
           recordRef: { module: "calendar", type: "event", id: event.id },
         }));
       },
@@ -62,4 +62,5 @@ export const webModule = {
   home: { title: "Calendar", component: CalendarHome },
   icon: CalendarDots,
   viewLabel: "Month, week, agenda",
+  layout: "workspace",
 } satisfies WebModule;

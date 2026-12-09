@@ -4,10 +4,9 @@ import { Paperclip } from "@phosphor-icons/react/Paperclip";
 import { PaperPlaneRight } from "@phosphor-icons/react/PaperPlaneRight";
 import { z } from "zod";
 import { MessagingMember } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+import { Avatar, Combobox } from "@owneverything/ui";
 import { DocumentPicker } from "./document-link.tsx";
-import { Picker } from "./controls.tsx";
-import { errorText } from "./web-shared.ts";
 
 type Attempt = { fingerprint: string; key: string };
 type Draft = {
@@ -16,6 +15,8 @@ type Draft = {
   mentionIds: string[];
   attempt: Attempt | null;
 };
+/** The most people one message can mention; the send action refuses more. */
+const MENTION_LIMIT = 20;
 /** Memory only: drafts live for this workspace visit, never in shared browser storage. */
 export type DraftStore = Map<string, Draft>;
 
@@ -186,22 +187,39 @@ export function Composer({
         }}
       />
       {error && (
-        <p role="alert" className="collab-error">
+        <p role="alert" className="form-error">
           {error} Your draft is preserved; retry to send it.
         </p>
       )}
       {mentioning && (
         <div className="messaging-composer-panel">
-          <Picker
-            label="Notify teammates"
-            options={people}
-            value={mentionIds}
-            onChange={setMentionIds}
-            multiple
-            disabled={busy}
-            placeholder="Search participants to mention"
-          />
-          <small>Selected teammates receive an in-app mention.</small>
+          <fieldset className="record-fields">
+            <label>
+              Notify teammates
+              <Combobox
+                multiple
+                ariaLabel="Notify teammates"
+                placeholder="Choose participants to mention"
+                searchPlaceholder="Search participants…"
+                options={people.map((p) => ({
+                  value: p.id,
+                  label: p.name,
+                  icon: <Avatar name={p.name} size={18} />,
+                }))}
+                value={mentionIds}
+                onChange={(next) =>
+                  setMentionIds(
+                    Array.isArray(next) ? next.slice(0, MENTION_LIMIT) : [],
+                  )
+                }
+                disabled={busy}
+              />
+            </label>
+          </fieldset>
+          <small>
+            Each person you choose gets a notification. A message can mention
+            up to {MENTION_LIMIT} people.
+          </small>
         </div>
       )}
       {attach && (
@@ -215,7 +233,7 @@ export function Composer({
         </div>
       )}
       <div className="messaging-composer-footer">
-        <div>
+        <div className="messaging-composer-tools">
           <button
             type="button"
             className="icon-button"
@@ -225,7 +243,7 @@ export function Composer({
             disabled={busy}
             onClick={() => setMentioning(!mentioning)}
           >
-            <At size={20} />
+            <At size={16} aria-hidden="true" />
             {mentionIds.length > 0 && <span>{mentionIds.length}</span>}
           </button>
           {actions.permissions.includes("documents:read") && (
@@ -238,7 +256,7 @@ export function Composer({
               disabled={busy}
               onClick={() => setAttach(!attach)}
             >
-              <Paperclip size={20} />
+              <Paperclip size={16} aria-hidden="true" />
               {documentId && <span>1</span>}
             </button>
           )}
@@ -249,12 +267,12 @@ export function Composer({
           {body.length > 7000 && ` · ${body.length}/8,000`}
         </span>
         <button
-          className="messaging-send"
+          className="primary"
           aria-label={parentId ? "Send reply" : "Send message"}
           title={parentId ? "Send reply" : "Send message"}
           disabled={busy || !body.trim()}
         >
-          <PaperPlaneRight size={18} />
+          <PaperPlaneRight size={14} aria-hidden="true" />
           <span>{busy ? "Sending…" : "Send"}</span>
         </button>
       </div>

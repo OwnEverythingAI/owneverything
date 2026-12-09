@@ -1,32 +1,37 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChatCircle } from "@phosphor-icons/react/ChatCircle";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { z } from "zod";
 import { MessageView } from "@owneverything/contracts";
-import type { ActionClient, ConfirmAction } from "@owneverything/core/web";
-import { useDismissDetails } from "./controls.tsx";
+import {
+  errorText,
+  formatDay,
+  type ActionClient,
+  type ConfirmAction,
+} from "@owneverything/core/web";
 import { MessageCard, type Viewer } from "./message-card.tsx";
-import { errorText, mergeMessages, type Message } from "./web-shared.ts";
+import { mergeMessages, type Message } from "./web-shared.ts";
 
 export { MessageCard } from "./message-card.tsx";
 
 /** Consecutive messages from one author within this window share a header. */
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
-export function dayLabel(iso: string, now = new Date()) {
-  const day = new Date(iso);
-  const start = (d: Date) =>
-    new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-  const diff = Math.round((start(now) - start(day)) / 86_400_000);
-  if (diff === 0) return "Today";
-  if (diff === 1) return "Yesterday";
-  return day.toLocaleDateString(undefined, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    ...(day.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
-  });
+/** The reader's calendar day for a moment, as `YYYY-MM-DD`. */
+function localDay(value: string | Date) {
+  const d = new Date(value);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
-const sameDay = (a: string, b: string) =>
-  new Date(a).toDateString() === new Date(b).toDateString();
+function dayLabel(day: string, now = new Date()) {
+  if (day === localDay(now)) return "Today";
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  return day === localDay(yesterday) ? "Yesterday" : formatDay(day, now);
+}
+const daySeparator = (day: string) => (
+  <div className="messaging-day" role="separator" aria-label={dayLabel(day)}>
+    <time dateTime={day}>{dayLabel(day)}</time>
+  </div>
+);
 const sameAuthor = (a: Message, b: Message) =>
   a.author.kind === b.author.kind && a.author.id === b.author.id;
 
@@ -69,6 +74,10 @@ export function Timeline({
   const lastSequence = useRef(0);
   const [newMessages, setNewMessages] = useState(false);
   const [away, setAway] = useState(false);
+  // Messages from other people that arrived while this was open, for a screen reader.
+  const [arrived, setArrived] = useState<string[]>([]);
+  const mine = (m: Message) =>
+    m.author.kind === "user" && m.author.id === viewer?.userId;
   const replace = (message: Message) => {
     setRows((old) => old.map((m) => (m.id === message.id ? message : m)));
     setRoot((old) => (old?.id === message.id ? message : old));
@@ -113,7 +122,15 @@ export function Timeline({
     ) {
       setNewMessages(true);
     }
+    const fresh = rows.filter(
+      (m) => m.sequence > lastSequence.current && !mine(m),
+    );
+    // Not the history a conversation opens with: only what arrives after it.
+    if (lastSequence.current && fresh.length)
+      setArrived(fresh.map((m) => m.id));
     lastSequence.current = rows.at(-1)?.sequence ?? 0;
+    // Only new rows matter here, not who is reading.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rows]);
   useEffect(() => {
     let active = true;
@@ -223,11 +240,7 @@ export function Timeline({
   const firstUnread =
     readSequence === undefined
       ? undefined
-      : rows.find(
-          (m) =>
-            m.sequence > readSequence &&
-            !(m.author.kind === "user" && m.author.id === viewer?.userId),
-        )?.id;
+      : rows.find((m) => m.sequence > readSequence && !mine(m))?.id;
   const card = (m: Message, grouped = false) => (
     <MessageCard
       actions={actions}
@@ -260,12 +273,13 @@ export function Timeline({
         aria-label={parentId ? "Thread messages" : "Channel messages"}
       >
         {error && (
-          <p role="alert" className="collab-error">
+          <p role="alert" className="notice danger">
             {error}
           </p>
         )}
         {root && (
-          <div className="messaging-thread-root">
+          <>
+            {daySeparator(localDay(root.createdAt))}
             {card(root)}
             <div className="messaging-divider">
               <span>
@@ -274,40 +288,42 @@ export function Timeline({
                   : "No replies yet"}
               </span>
             </div>
-          </div>
+          </>
         )}
         {more && rows.length > 0 && (
           <button
-            className="messaging-older"
+            className="quiet messaging-older"
             disabled={loadingOlder}
             onClick={() => void older()}
           >
             Load older {parentId ? "replies" : "messages"}
           </button>
         )}
-        {!rows.length && !error && !(parentId && root) && (
-          <div className="messaging-empty">
-            <h3>
-              {loaded
-                ? parentId
-                  ? "Start a reply"
-                  : "Start the conversation"
-                : "Loading conversation…"}
-            </h3>
-            <p>
-              {loaded
-                ? "Updates, decisions, and questions belong here."
-                : "Checking your access and loading messages."}
+        {/* A loaded thread always has its root, so only a channel can be empty. */}
+        {!rows.length &&
+          !error &&
+          !root &&
+          (loaded ? (
+            <div className="empty-state">
+              <ChatCircle size={20} aria-hidden="true" />
+              <h2>No messages yet</h2>
+              <p>
+                {viewer?.write
+                  ? "Write the first message below."
+                  : "Messages will appear here as people post them."}
+              </p>
+            </div>
+          ) : (
+            <p className="module-status" role="status">
+              Loading messages…
             </p>
-          </div>
-        )}
+          ))}
         {rows.map((m, i) => {
           const prev = rows[i - 1];
+          const day = localDay(m.createdAt);
           // A thread's first reply continues the day of the message shown above it.
-          const newDay = !sameDay(
-            (prev ?? root)?.createdAt ?? "",
-            m.createdAt,
-          );
+          const before = (prev ?? root)?.createdAt;
+          const newDay = !before || localDay(before) !== day;
           const divider = m.id === firstUnread;
           const grouped =
             !!prev &&
@@ -321,11 +337,7 @@ export function Timeline({
               GROUP_WINDOW_MS;
           return (
             <Fragment key={m.id}>
-              {newDay && (
-                <div className="messaging-day" role="separator">
-                  <span>{dayLabel(m.createdAt)}</span>
-                </div>
-              )}
+              {newDay && daySeparator(day)}
               {divider && (
                 <div
                   className="messaging-new-divider"
@@ -340,13 +352,20 @@ export function Timeline({
           );
         })}
       </div>
+      {/* Read from the rows, so a deleted message leaves this announcement too. */}
+      <p className="sr-only" role="status">
+        {rows
+          .filter((m) => arrived.includes(m.id) && !m.deletedAt)
+          .map((m) => `${m.authorName}: ${m.body}`)
+          .join("\n")}
+      </p>
       {newMessages ? (
-        <button className="messaging-jump" onClick={latest}>
+        <button className="messaging-jump new" onClick={latest}>
           New messages ↓
         </button>
       ) : (
         away && (
-          <button className="messaging-jump subtle" onClick={latest}>
+          <button className="messaging-jump" onClick={latest}>
             Jump to latest ↓
           </button>
         )
@@ -355,16 +374,18 @@ export function Timeline({
   );
 }
 
+/** Search one conversation. Results open their thread through `openThread`. */
 export function MessageSearch({
   actions,
   channelId,
   openThread,
+  viewer,
 }: {
   actions: ActionClient;
   channelId: string;
   openThread: (id: string) => void;
+  viewer?: Viewer;
 }) {
-  const details = useDismissDetails();
   const [query, setQuery] = useState(""),
     [results, setResults] = useState<Message[] | null>(null),
     [error, setError] = useState(""),
@@ -396,21 +417,21 @@ export function MessageSearch({
     }
   }
   return (
-    <details
-      ref={details}
-      name="conversation-tools"
-      className="messaging-search"
-    >
-      <summary>Search this conversation</summary>
+    <div className="messaging-search">
       <form
+        className="messaging-inline-form"
+        role="search"
         onSubmit={(e) => {
           e.preventDefault();
           void search();
         }}
       >
-        <label>
-          Search messages
+        <label className="search">
+          <MagnifyingGlass size={14} aria-hidden="true" />
           <input
+            type="search"
+            aria-label="Search messages"
+            placeholder="Words in a message"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             maxLength={200}
@@ -419,35 +440,39 @@ export function MessageSearch({
         </label>
         <button disabled={busy}>Search</button>
       </form>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
       {results && (
-        <div>
-          <p>
+        <>
+          <p className="record-caption" role="status">
             {results.length
               ? `Results for “${searched}”`
-              : "No matching messages."}
+              : `No messages match “${searched}”.`}
           </p>
           {results.map((m) => (
             <MessageCard
               key={m.id}
               actions={actions}
               message={m}
-              openThread={(id) => {
-                openThread(id);
-                if (details.current) details.current.open = false;
-              }}
+              openThread={openThread}
+              dated
+              {...(viewer ? { viewer } : {})}
             />
           ))}
           {more && (
             <button
+              className="quiet"
               disabled={busy}
               onClick={() => void search(results.at(-1)!.sequence)}
             >
-              More results
+              Load more
             </button>
           )}
-        </div>
+        </>
       )}
-    </details>
+    </div>
   );
 }

@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { TaskSearchResult, type TaskSearchRow } from "@owneverything/contracts";
-import type { ActionClient, RecordNavigation } from "@owneverything/core/web";
+import {
+  errorText,
+  type ActionClient,
+  type RecordNavigation,
+} from "@owneverything/core/web";
 import type { z } from "zod";
-import { errorText, type Options, type Ticket } from "./web-data.ts";
+import type { Options, Ticket } from "./web-data.ts";
 
 type Row = z.infer<typeof TaskSearchRow>;
 const today = () => {
@@ -20,11 +24,13 @@ export function LinkedTasks({
   actions,
   options,
   records,
+  Heading,
 }: {
   ticket: Ticket;
   actions: ActionClient;
   options: Options;
   records: RecordNavigation;
+  Heading: "h2" | "h4";
 }) {
   const reference = { module: "support", type: "ticket", id: ticket.id };
   const canRead = actions.permissions.includes("project:read");
@@ -32,6 +38,7 @@ export function LinkedTasks({
   const [rows, setRows] = useState<Row[]>([]);
   const [loading, setLoading] = useState(canRead);
   const [error, setError] = useState("");
+  const [unavailable, setUnavailable] = useState(false);
   const [status, setStatus] = useState("");
   const [creating, setCreating] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -42,6 +49,7 @@ export function LinkedTasks({
     let cancelled = false;
     setLoading(true);
     setError("");
+    setUnavailable(false);
     void actions
       .execute("projects.task.search", {
         reference,
@@ -54,12 +62,9 @@ export function LinkedTasks({
         if (!cancelled) setRows(TaskSearchResult.parse(value).rows);
       })
       .catch((cause) => {
-        if (!cancelled)
-          setError(
-            /unknown action/i.test(errorText(cause))
-              ? "Projects is not enabled. Existing task links are kept and reappear when it is enabled again."
-              : errorText(cause),
-          );
+        if (cancelled) return;
+        if (/unknown action/i.test(errorText(cause))) setUnavailable(true);
+        else setError(errorText(cause));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -70,10 +75,19 @@ export function LinkedTasks({
   }, [actions, ticket.id, canRead, reload]);
   if (!canRead) return null;
   return (
-    <section className="task-relations linked-tasks" aria-label="Linked tasks">
-      <h4>Linked tasks</h4>
+    <section className="task-relations" aria-label="Linked tasks">
+      <div className="support-section-head">
+        <Heading>Linked tasks</Heading>
+        {canCreate && !creating && (
+          <button className="quiet" onClick={() => setCreating(true)}>
+            Create linked task
+          </button>
+        )}
+      </div>
       {loading ? (
-        <p role="status">Loading linked tasks…</p>
+        <p role="status" className="module-status">
+          Loading linked tasks…
+        </p>
       ) : rows.length ? (
         <ul>
           {rows.map((row) => (
@@ -82,24 +96,42 @@ export function LinkedTasks({
                 className="record-related-link"
                 onClick={() => records.open({ module: "projects", type: "task", id: row.id })}
               >
-                <span className={`status-dot status-category-${row.statusCategory}`} />
-                <span className="task-identifier">{row.identifier}</span> {row.title}
+                <span
+                  className={`status-dot status-category-${row.statusCategory}`}
+                  aria-hidden="true"
+                />
+                <span className="task-identifier">{row.identifier}</span>
+                <span>{row.title}</span>
                 <small>{row.statusName}</small>
               </button>
             </li>
           ))}
         </ul>
       ) : (
-        !error && <p className="record-caption">No tasks link to this ticket yet.</p>
+        !error &&
+        !unavailable &&
+        !creating && (
+          <p className="module-empty">No tasks link to this ticket yet.</p>
+        )
       )}
-      {error && <p role="alert">{error}</p>}
-      {status && <p role="status">{status}</p>}
-      {canCreate && !creating && (
-        <button onClick={() => setCreating(true)}>Create linked task</button>
+      {unavailable && (
+        <p role="status" className="notice">
+          Projects is not enabled. Existing task links are kept and reappear
+          when it is enabled again.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
+      {status && (
+        <p role="status" className="notice success">
+          {status}
+        </p>
       )}
       {canCreate && creating && (
         <form
-          className="record-edit-form"
           onSubmit={async (event) => {
             event.preventDefault();
             if (busy) return;
@@ -160,11 +192,11 @@ export function LinkedTasks({
               />
             </label>
           </fieldset>
-          <div className="record-form-actions">
+          <div className="support-form-actions">
             <button className="quiet" type="button" disabled={busy} onClick={() => setCreating(false)}>
               Cancel
             </button>
-            <button className="primary" disabled={busy}>
+            <button disabled={busy}>
               {busy ? "Creating…" : "Create task"}
             </button>
           </div>

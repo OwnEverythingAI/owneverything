@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useRouter, useRouterState } from "@tanstack/react-router";
 import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
@@ -57,6 +57,10 @@ export function WorkspaceSearch({
   const [results, setResults] = useState<Record<string, Result>>({});
   const [reload, setReload] = useState(0);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [shortcutHint, setShortcutHint] = useState("⌘K");
+  useEffect(() => {
+    if (!/Mac|iPhone|iPad/.test(navigator.platform)) setShortcutHint("Ctrl K");
+  }, []);
   const epoch = useRef(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -68,6 +72,9 @@ export function WorkspaceSearch({
     [providers, scope],
   );
   const text = query.trim();
+  const activeModule = modules.find(
+    (module) => module.manifest.name === location.pathname.split("/")[1],
+  )?.manifest.name;
 
   const allCommands = useMemo(
     () =>
@@ -75,8 +82,9 @@ export function WorkspaceSearch({
         modules,
         permissions: actions?.permissions ?? [],
         openRecordReference,
+        activeModule,
       }),
-    [modules, actions?.permissions, openRecordReference],
+    [modules, actions?.permissions, openRecordReference, activeModule],
   );
   const filteredCommands = useMemo(
     () => (scope ? [] : filterPaletteCommands(allCommands, text)),
@@ -110,6 +118,16 @@ export function WorkspaceSearch({
       : -1;
   const activeItem =
     clampedActiveIndex >= 0 ? paletteItems[clampedActiveIndex] : undefined;
+  // The field keeps focus while the arrow keys move through the items, so
+  // each item has an id the field can name as the active one.
+  const listId = useId();
+  const itemIds = useMemo(
+    () =>
+      new Map(
+        paletteItems.map((item, index) => [item.key, `${listId}-${index}`]),
+      ),
+    [paletteItems, listId],
+  );
 
   useEffect(() => {
     setActiveIndex(0);
@@ -182,11 +200,19 @@ export function WorkspaceSearch({
 
   useEffect(() => {
     if (!open || !available) return;
+    const previous = document.activeElement;
     dialog.current?.showModal();
     input.current?.focus();
     return () => {
       dialog.current?.close();
-      trigger.current?.focus();
+      // Back to where the member was, or to the Search button when that is gone.
+      if (
+        previous instanceof HTMLElement &&
+        previous !== document.body &&
+        previous.isConnected
+      )
+        previous.focus();
+      else trigger.current?.focus();
     };
   }, [open, available]);
 
@@ -321,7 +347,27 @@ export function WorkspaceSearch({
   }
 
   if (!available) return null;
+  // The lists the field controls: the commands, then each source that has rows.
+  const listIds =
+    [
+      ...(filteredCommands.length > 0 ? [`${listId}-commands`] : []),
+      ...(text
+        ? selected
+            .filter((provider) => results[provider.id]?.rows.length)
+            .map((provider) => `${listId}-${provider.id}`)
+        : []),
+    ].join(" ") || undefined;
   const loading = Object.values(results).some((result) => result.loading);
+  // Every source answered and none has a row, and no command matches either.
+  const nothingFound =
+    filteredCommands.length === 0 &&
+    selected.length > 0 &&
+    selected.every((provider) => {
+      const result = results[provider.id];
+      return (
+        result && !result.loading && !result.failed && !result.rows.length
+      );
+    });
 
   return (
     <>
@@ -335,7 +381,7 @@ export function WorkspaceSearch({
       >
         <MagnifyingGlass size={16} />
         <span>Search</span>
-        <kbd aria-hidden="true">⌘K</kbd>
+        <kbd aria-hidden="true">{shortcutHint}</kbd>
       </button>
       {open && (
         <WorkspaceDialog
@@ -347,14 +393,23 @@ export function WorkspaceSearch({
             setOpen(false);
           }}
         >
-          <h2 id="workspace-search-title">Search workspace</h2>
+          <h2 id="workspace-search-title" className="sr-only">
+            Search workspace
+          </h2>
           <div className="workspace-search-controls">
             <input
               ref={input}
               autoFocus
               type="search"
+              role="combobox"
+              aria-expanded={paletteItems.length > 0}
+              aria-controls={listIds}
+              aria-activedescendant={
+                activeItem ? itemIds.get(activeItem.key) : undefined
+              }
+              aria-autocomplete="list"
               aria-label="Search workspace records"
-              placeholder="Jump to apps, run commands, or search records…"
+              placeholder="Search or jump to…"
               maxLength={200}
               value={query}
               onChange={(event) => setQuery(event.target.value)}
@@ -403,11 +458,11 @@ export function WorkspaceSearch({
               }}
             />
             <select
-              aria-label="Search application"
+              aria-label="Search in"
               value={scope}
               onChange={(event) => setScope(event.target.value)}
             >
-              <option value="">All available sources</option>
+              <option value="">All sources</option>
               {providers.map((provider) => (
                 <option key={provider.id} value={provider.id}>
                   {provider.contribution.title}
@@ -419,35 +474,41 @@ export function WorkspaceSearch({
             <>
               {filteredCommands.length > 0 && (
                 <section
-                  className="workspace-search-group workspace-search-commands"
+                  className="workspace-search-group"
                   aria-label="Quick actions & navigation"
                 >
                   <header>
                     <h3>Quick actions &amp; navigation</h3>
                     <small>{filteredCommands.length}</small>
                   </header>
-                  {filteredCommands.map((command) => {
-                    const itemKey = `cmd:${command.id}`;
-                    const isActive = activeItem?.key === itemKey;
-                    return (
-                      <button
-                        key={itemKey}
-                        ref={(node) => setItemRef(itemKey, node)}
-                        type="button"
-                        className={`workspace-search-command${isActive ? " is-active" : ""}`}
-                        data-active={isActive ? "true" : undefined}
-                        onClick={() => runCommand(command)}
-                      >
-                        <span className="workspace-search-command-title">
-                          {command.title}
-                        </span>
-                        <span className="workspace-search-command-meta">
+                  <div
+                    id={`${listId}-commands`}
+                    role="listbox"
+                    aria-label="Quick actions & navigation"
+                  >
+                    {filteredCommands.map((command) => {
+                      const itemKey = `cmd:${command.id}`;
+                      const isActive = activeItem?.key === itemKey;
+                      return (
+                        <button
+                          key={itemKey}
+                          ref={(node) => setItemRef(itemKey, node)}
+                          id={itemIds.get(itemKey)}
+                          role="option"
+                          aria-selected={isActive}
+                          type="button"
+                          className={`workspace-search-command${isActive ? " is-active" : ""}`}
+                          data-active={isActive ? "true" : undefined}
+                          onClick={() => runCommand(command)}
+                        >
+                          <span className="workspace-search-command-title">
+                            {command.title}
+                          </span>
                           {command.shortcut && <kbd>{command.shortcut}</kbd>}
-                          <small>{command.section}</small>
-                        </span>
-                      </button>
-                    );
-                  })}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </section>
               )}
               <p className="workspace-search-hint">
@@ -457,44 +518,63 @@ export function WorkspaceSearch({
             </>
           ) : (
             <>
-              <p className="workspace-search-status" role="status">
+              <p
+                className={loading ? "workspace-search-status" : "sr-only"}
+                role="status"
+              >
                 {loading ? "Searching…" : "Search complete"}
               </p>
+              {nothingFound && (
+                <p className="workspace-search-empty">
+                  No results for “{text}”
+                  {scope
+                    ? ` in ${selected[0]!.contribution.title.toLowerCase()}. Try a different word, or search all sources.`
+                    : ". Try a different word."}
+                </p>
+              )}
               {!scope && filteredCommands.length > 0 && (
                 <section
-                  className="workspace-search-group workspace-search-commands"
+                  className="workspace-search-group"
                   aria-label="Commands"
                 >
                   <header>
                     <h3>Commands</h3>
                     <small>{filteredCommands.length}</small>
                   </header>
-                  {filteredCommands.map((command) => {
-                    const itemKey = `cmd:${command.id}`;
-                    const isActive = activeItem?.key === itemKey;
-                    return (
-                      <button
-                        key={itemKey}
-                        ref={(node) => setItemRef(itemKey, node)}
-                        type="button"
-                        className={`workspace-search-command${isActive ? " is-active" : ""}`}
-                        data-active={isActive ? "true" : undefined}
-                        onClick={() => runCommand(command)}
-                      >
-                        <span className="workspace-search-command-title">
-                          {command.title}
-                        </span>
-                        <span className="workspace-search-command-meta">
+                  <div
+                    id={`${listId}-commands`}
+                    role="listbox"
+                    aria-label="Commands"
+                  >
+                    {filteredCommands.map((command) => {
+                      const itemKey = `cmd:${command.id}`;
+                      const isActive = activeItem?.key === itemKey;
+                      return (
+                        <button
+                          key={itemKey}
+                          ref={(node) => setItemRef(itemKey, node)}
+                          id={itemIds.get(itemKey)}
+                          role="option"
+                          aria-selected={isActive}
+                          type="button"
+                          className={`workspace-search-command${isActive ? " is-active" : ""}`}
+                          data-active={isActive ? "true" : undefined}
+                          onClick={() => runCommand(command)}
+                        >
+                          <span className="workspace-search-command-title">
+                            {command.title}
+                          </span>
                           {command.shortcut && <kbd>{command.shortcut}</kbd>}
-                          <small>{command.section}</small>
-                        </span>
-                      </button>
-                    );
-                  })}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </section>
               )}
-              {selected.map((provider) => {
+              {/* When no source has a match, the sentence above says so once. A chosen source keeps its group. */}
+              {(nothingFound && !scope ? [] : selected).map((provider) => {
                 const result = results[provider.id];
+                const finished = result && !result.loading && !result.failed;
                 return (
                   <section
                     className="workspace-search-group"
@@ -503,43 +583,65 @@ export function WorkspaceSearch({
                   >
                     <header>
                       <h3>{provider.contribution.title}</h3>
-                      <small>{result?.rows.length ?? 0} loaded</small>
+                      {finished && (
+                        <small>
+                          {result.rows.length
+                            ? `${result.rows.length}${result.nextCursor ? "+" : ""}`
+                            : "No matches."}
+                        </small>
+                      )}
                     </header>
-                    {result?.rows.map((row) => {
-                      const itemKey = `rec:${provider.id}:${JSON.stringify(row.reference)}`;
-                      const isActive = activeItem?.key === itemKey;
-                      const canOpenFullPage =
-                        Boolean(records?.openFullPage) &&
-                        supportsFullPageRecord(modules, row.reference);
-                      return (
-                        <div
-                          key={itemKey}
-                          className={`workspace-search-result-row${isActive ? " is-active" : ""}`}
-                          data-active={isActive ? "true" : undefined}
-                        >
-                          <button
-                            ref={(node) => setItemRef(itemKey, node)}
-                            type="button"
-                            className="workspace-search-result"
-                            onClick={() => openRecord(row.reference)}
-                          >
-                            <strong>{row.title}</strong>
-                            {row.description && <span>{row.description}</span>}
-                          </button>
-                          {canOpenFullPage && (
-                            <button
-                              type="button"
-                              className="workspace-search-result-fullpage"
-                              aria-label={`Open ${row.title} in full page`}
-                              title={`Open ${row.title} in full page`}
-                              onClick={() => openRecordFullPage(row.reference)}
+                    {result && result.rows.length > 0 && (
+                      <div
+                        id={`${listId}-${provider.id}`}
+                        role="listbox"
+                        aria-label={provider.contribution.title}
+                      >
+                        {result.rows.map((row) => {
+                          const itemKey = `rec:${provider.id}:${JSON.stringify(row.reference)}`;
+                          const isActive = activeItem?.key === itemKey;
+                          const canOpenFullPage =
+                            Boolean(records?.openFullPage) &&
+                            supportsFullPageRecord(modules, row.reference);
+                          return (
+                            <div
+                              key={itemKey}
+                              role="none"
+                              className={`workspace-search-result-row${isActive ? " is-active" : ""}`}
+                              data-active={isActive ? "true" : undefined}
                             >
-                              <ArrowSquareOut size={15} />
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
+                              <button
+                                ref={(node) => setItemRef(itemKey, node)}
+                                id={itemIds.get(itemKey)}
+                                role="option"
+                                aria-selected={isActive}
+                                type="button"
+                                className="workspace-search-result"
+                                onClick={() => openRecord(row.reference)}
+                              >
+                                <strong>{row.title}</strong>
+                                {row.description && (
+                                  <span>{row.description}</span>
+                                )}
+                              </button>
+                              {canOpenFullPage && (
+                                <button
+                                  type="button"
+                                  className="workspace-search-result-fullpage"
+                                  aria-label={`Open ${row.title} in full page`}
+                                  title={`Open ${row.title} in full page`}
+                                  onClick={() =>
+                                    openRecordFullPage(row.reference)
+                                  }
+                                >
+                                  <ArrowSquareOut size={15} />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                     {result?.failed && (
                       <p className="workspace-search-error" role="alert">
                         Unable to search{" "}
@@ -552,16 +654,10 @@ export function WorkspaceSearch({
                         </button>
                       </p>
                     )}
-                    {result &&
-                      !result.loading &&
-                      !result.failed &&
-                      !result.rows.length && (
-                        <p className="workspace-search-empty">No matches.</p>
-                      )}
                     {result?.nextCursor && (
                       <button
                         type="button"
-                        disabled={result.loading}
+                        aria-disabled={result.loading}
                         className="workspace-search-more"
                         onClick={() => void more(provider)}
                       >

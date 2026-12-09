@@ -18,7 +18,7 @@ personal calendars, two of them shared) with 39 events, three of them recurring,
 and 36 attendance responses. Fifteen documents link to a company or an earlier brief, so
 those records show backlinks, and four documents carry a comment thread that
 mentions the owner (one resolved). Tasks carry identifiers, priorities, estimates and labels; the first 12
-projects include a sub-issue and a blocking dependency, and 12 tickets have a
+projects include a subtask and a blocking dependency, and 12 tickets have a
 linked follow-up task. Dates span past and
 upcoming work; completed projects retain completed tasks. Creation timestamps
 are current: this is a year-sized dataset, not a backdated activity history, so
@@ -85,7 +85,7 @@ will refuse it too.
 
 - **Home:** switch between Mine, All open, Reviews and Overdue; search across
   projects; load another page; save filters; select tasks for a reviewed bulk edit.
-- **Inbox:** the owner's Home Inbox and the Notifications rail badge hold
+- **Notifications:** the owner's Home Notifications tab and the Notifications rail badge hold
   fictional mentions and direct messages, two already marked done; try the
   filters, `j`/`k`/`e`, bulk acknowledgement and quiet settings.
 - **Projects:** explore the portfolio, open a project or task in a side panel,
@@ -96,7 +96,7 @@ will refuse it too.
 - **Documents and Messages:** inspect linked briefs, revisions, history searches
   and message threads. Open a company panel to see its **Documents** section,
   read the comment threads, try **New from template** in Team decisions, and
-  check your Home **Inbox** for comment mentions and messages as the owner. The private Leadership planning channel belongs to the owner.
+  check the **Notifications** tab on Home for comment mentions and messages as the owner. The private Leadership planning channel belongs to the owner.
 - **Calendar:** switch between Month, Week and Agenda with `m`, `w`, `a`, `t`,
   `n` and `p`; open the recurring standup (one occurrence is cancelled), answer
   an invitation, follow an event's linked project, deal, ticket or document, and

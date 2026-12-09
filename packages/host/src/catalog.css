@@ -1,0 +1,237 @@
+/*
+ * App Catalog: card grids for apps and integrations, and the panels that
+ * connect, install and configure them. Everything else comes from the design
+ * system (docs/design-system.md).
+ */
+
+/* Signed out there is no sidebar, so the views sit in a row under the heading. */
+.catalog-page > .catalog-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+  margin-bottom: 16px;
+}
+.catalog-page > .catalog-nav .side-nav-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+}
+.catalog-page > .catalog-nav .side-nav-label {
+  padding: 0 4px 0 0;
+}
+.catalog-page > .catalog-nav .side-nav-item {
+  width: auto;
+}
+.catalog-page > .catalog-nav .side-nav-item > svg {
+  display: none;
+}
+
+/* The search's group takes the toolbar's spare room, and the search may shrink
+ * below its input's natural width so on a phone it ends before the category filter. */
+.catalog-page .view-toolbar-group:first-child {
+  flex: 1;
+}
+
+/* Cards: an app or an integration is an object. */
+.catalog-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+  margin-block: 0;
+  padding: 0;
+  list-style: none;
+}
+.catalog-grid > li {
+  display: flex;
+  min-width: 0;
+}
+.catalog-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.catalog-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.catalog-card-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: var(--control-h-lg);
+  height: var(--control-h-lg);
+  border-radius: var(--r-md);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.catalog-card-title {
+  flex: 1;
+  min-width: 0;
+}
+/* State sits top right: one badge, or two stacked. */
+.catalog-card-badges {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.catalog-card-title h2 {
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.catalog-card-title h2 small {
+  font-weight: 400;
+}
+/* A line of plain facts: category, trust tier, tool count. State is a badge. */
+.catalog-meta {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 16px;
+}
+.catalog-meta:empty {
+  display: none;
+}
+/* The dot stays with the fact before it, so a wrapped line never starts with one. */
+.catalog-meta > span:not(:last-child)::after {
+  content: "\00a0·";
+  color: var(--faint);
+}
+.catalog-card-description {
+  flex: 1;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.catalog-card-url {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.catalog-card-actions {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+/* A quiet first action lines its text up with the card's text. */
+.catalog-card-actions > button.quiet:first-child {
+  margin-left: -10px;
+}
+.catalog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Panels: a version beside the title is quieter than the name. */
+.catalog-page .workspace-dialog-body > h2 small {
+  font-weight: 400;
+}
+.catalog-page .segmented + .notice {
+  margin-top: 12px;
+}
+.catalog-page .workspace-dialog-body textarea {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+/* A field with its help text, and titled blocks down the panel. */
+.catalog-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.catalog-secret-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+.catalog-section {
+  margin-top: 24px;
+}
+.catalog-section > h3 {
+  margin-bottom: 8px;
+}
+.catalog-section > h3 small {
+  font-weight: 400;
+}
+.catalog-section > p:not([class]) {
+  margin: 0 0 12px;
+  color: var(--muted);
+}
+.catalog-section > .catalog-actions,
+.catalog-section > .table-scroll + p {
+  margin-top: 12px;
+}
+.catalog-section + :not(.catalog-section, .dialog-actions) {
+  margin-top: 24px;
+}
+/* A value to copy: a secret shown once, or a webhook address. */
+.catalog-code {
+  display: block;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+/* A tool's name gives way before the risk and approval columns do. */
+.catalog-tool-name {
+  display: inline-block;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+/* A tool with two choices stacks them inside its row. */
+.catalog-section td:has(> .checkbox-label + .checkbox-label) {
+  padding-block: 6px;
+}
+.catalog-section td > .checkbox-label + .checkbox-label {
+  margin-top: 4px;
+}
+/* The last column takes the width that is left; a long error truncates and its full text is the cell's title. */
+.catalog-section td.catalog-response {
+  width: 100%;
+  min-width: 120px;
+  max-width: 0;
+}
+/* What else a newer version changes: the labels are longer than a record's. */
+.catalog-changes {
+  grid-template-columns: 168px minmax(0, 1fr);
+}
+/* On a phone the method drops under the name and the approval choices wrap, so nothing leaves the panel. */
+@media (max-width: 700px) {
+  .catalog-tools :is(th, td) {
+    padding-inline: 8px;
+  }
+  .catalog-tools td {
+    padding-block: 6px;
+  }
+  .catalog-tool-name {
+    max-width: 104px;
+  }
+  .catalog-tools td:first-child > small {
+    display: block;
+  }
+  .catalog-tools td:last-child {
+    white-space: normal;
+  }
+}

@@ -178,17 +178,22 @@ export function buildEmbedRenderer({
       }
       const { mod, embed } = findContribution(module, viewKey);
       if (!mod) {
+        const title = modules.find(
+          (entry) => entry.manifest.name === module,
+        )?.title;
         return (
           <EmbedFallback
-            message={`Embedded view unavailable — the '${module}' application is not enabled in this workspace.`}
+            message={
+              title
+                ? `The ${title} app is not enabled in this workspace.`
+                : "The app for this embedded view is not enabled in this workspace."
+            }
           />
         );
       }
       if (!embed) {
         return (
-          <EmbedFallback
-            message={`Embedded view '${module}/${viewKey}' is not registered.`}
-          />
+          <EmbedFallback message="This embedded view is no longer available." />
         );
       }
       if (!actions.permissions.includes(embed.permission)) {
@@ -216,7 +221,13 @@ export function buildEmbedRenderer({
           key={`${module}:${viewKey}:${configKey}`}
           title={embed.title}
         >
-          <Suspense fallback={<p role="status">Loading {embed.title}…</p>}>
+          <Suspense
+            fallback={
+              <p className="module-status" role="status">
+                Loading {embed.title}…
+              </p>
+            }
+          >
             <EmbedComponent
               module={module}
               viewKey={viewKey}
@@ -263,7 +274,13 @@ export function buildEmbedRenderer({
           key={`${module}:${viewKey}:picker:${pickerConfigKey}`}
           title={embed.title}
         >
-          <Suspense fallback={<p role="status">Loading {embed.title} options…</p>}>
+          <Suspense
+            fallback={
+              <p className="module-status" role="status">
+                Loading {embed.title} options…
+              </p>
+            }
+          >
             <PickerComponent
               actions={actions}
               {...(safeInitial !== undefined ? { initialConfig: safeInitial } : {})}

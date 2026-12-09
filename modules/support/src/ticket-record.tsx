@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
+import { Lifebuoy } from "@phosphor-icons/react/Lifebuoy";
 import { TicketRecord } from "@owneverything/contracts";
-import type { RecordPageProps } from "@owneverything/core/web";
+import {
+  errorText,
+  isUnavailable,
+  type RecordPageProps,
+} from "@owneverything/core/web";
 import { TicketDetail } from "./ticket-detail.tsx";
-import { LinkedTasks } from "./linked-tasks.tsx";
 import { useDesk } from "./desk-web.tsx";
 import {
   type Ticket,
@@ -10,7 +14,6 @@ import {
   loadLinkOptions,
   demoOptions,
   demoTickets,
-  errorText,
   initialOptions,
 } from "./web-data.ts";
 
@@ -18,7 +21,9 @@ export function TicketRecordView({
   reference,
   actions,
   records,
+  presentation,
   onChanged,
+  onUnavailable,
   draft,
 }: RecordPageProps) {
   const [ticket, setTicket] = useState<Ticket | null>(null);
@@ -35,9 +40,11 @@ export function TicketRecordView({
     setTicket(null);
     setError("");
     if (!actions) {
-      setTicket(demoTickets.find((entry) => entry.id === reference.id) ?? null);
+      const demo = demoTickets.find((entry) => entry.id === reference.id);
+      setTicket(demo ?? null);
       setOptions(demoOptions);
       setLoading(false);
+      onUnavailable?.(!demo);
       return;
     }
     void Promise.all([
@@ -50,10 +57,14 @@ export function TicketRecordView({
         if (!cancelled) {
           setTicket(record);
           setOptions(links);
+          onUnavailable?.(false);
         }
       })
       .catch((cause) => {
-        if (!cancelled) setError(errorText(cause));
+        if (cancelled) return;
+        setError(errorText(cause));
+        // No such ticket, or no access: the host leaves out the sections under the message.
+        if (isUnavailable(cause)) onUnavailable?.();
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -62,50 +73,52 @@ export function TicketRecordView({
       cancelled = true;
     };
   }, [actions, reference.id, reload]);
-  if (loading) return <p role="status">Loading ticket…</p>;
-  if (error)
+  if (loading)
     return (
-      <div role="alert">
-        <p>{error}</p>
-        <button onClick={() => setReload((value) => value + 1)}>
-          Retry loading ticket
-        </button>
-      </div>
-    );
-  if (!ticket)
-    return (
-      <p role="status">
-        This ticket is unavailable or you no longer have access.
+      <p role="status" className="module-status">
+        Loading ticket…
       </p>
     );
-  const project = options.projects.find(
-    (entry) => entry.id === ticket.projectId,
-  );
+  if (error) {
+    const retry = (
+      <button className="quiet" onClick={() => setReload((value) => value + 1)}>
+        Retry
+      </button>
+    );
+    // On the ticket's own page this state is the whole page, so it carries the h1.
+    return presentation === "full" ? (
+      <div role="alert" className="empty-state page-message">
+        <Lifebuoy size={20} aria-hidden="true" />
+        <h1>This ticket could not be opened</h1>
+        <p>{error}</p>
+        {retry}
+      </div>
+    ) : (
+      <div role="alert" className="notice danger">
+        <span>{error}</span>
+        {retry}
+      </div>
+    );
+  }
+  if (!ticket)
+    return (
+      <div role="status" className="empty-state">
+        <Lifebuoy size={20} aria-hidden="true" />
+        <p>This ticket is unavailable or you no longer have access.</p>
+      </div>
+    );
   return (
     <>
       {!actions && (
-        <p className="record-caption">
-          Fictional preview · No saved workspace data
+        <p className="notice">
+          Fictional preview. Nothing here is saved workspace data.
         </p>
-      )}
-      {project && (
-        <button
-          className="record-related-link"
-          onClick={() =>
-            records.open({
-              module: "projects",
-              type: "project",
-              id: project.id,
-            })
-          }
-        >
-          Open project: {project.name}
-        </button>
       )}
       <TicketDetail
         ticket={ticket}
         desk={desk}
         records={records}
+        full={presentation === "full"}
         draft={draft}
         actions={actions}
         options={options}
@@ -114,25 +127,11 @@ export function TicketRecordView({
           setTicket(saved);
           onChanged();
         }}
-        onBack={records.close}
-      />
-      {actions && (
-        <LinkedTasks
-          ticket={ticket}
-          actions={actions}
-          options={options}
-          records={records}
-        />
-      )}
-      <button
-        className="record-refresh quiet"
-        onClick={async () => {
+        onReload={async () => {
           if (!draft || (await draft.confirmDiscard()))
             setReload((value) => value + 1);
         }}
-      >
-        Reload latest ticket
-      </button>
+      />
     </>
   );
 }

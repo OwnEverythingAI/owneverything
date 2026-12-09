@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { z } from "zod";
 import {
@@ -41,68 +41,22 @@ export function sanitizeExternalDeepLinkUrl(
   }
 }
 
-/**
- * Maps an `ExternalLinkBadgeTone` to the host design system's `.label-chip`
- * modifier classes (ADR 0071).
- */
+/** Maps an `ExternalLinkBadgeTone` to the design system's `.badge` tones. */
 export function badgeToneClassName(
   tone: ExternalLinkBadgeTone | string | null | undefined,
 ): string {
   switch (tone) {
     case "info":
-      return "label-chip label-blue";
+      return "badge accent";
     case "success":
-      return "label-chip label-green";
+      return "badge success";
     case "warning":
-      return "label-chip label-yellow";
+      return "badge warn";
     case "danger":
-      return "label-chip label-red";
+      return "badge danger";
     case "neutral":
     default:
-      return "label-chip label-gray";
-  }
-}
-
-function badgeToneStyle(
-  tone: ExternalLinkBadgeTone | string | null | undefined,
-): CSSProperties {
-  switch (tone) {
-    case "info":
-      return {
-        "--label": "var(--hue-blue)",
-        background: "var(--selected)",
-        color: "var(--accent)",
-        borderColor: "transparent",
-      } as CSSProperties;
-    case "success":
-      return {
-        "--label": "var(--hue-green)",
-        background: "var(--success-soft)",
-        color: "var(--success)",
-        borderColor: "transparent",
-      } as CSSProperties;
-    case "warning":
-      return {
-        "--label": "var(--hue-amber)",
-        background: "var(--warn-soft)",
-        color: "var(--warn)",
-        borderColor: "transparent",
-      } as CSSProperties;
-    case "danger":
-      return {
-        "--label": "var(--hue-red)",
-        background: "var(--danger-soft)",
-        color: "var(--danger)",
-        borderColor: "transparent",
-      } as CSSProperties;
-    case "neutral":
-    default:
-      return {
-        "--label": "var(--hue-gray)",
-        background: "var(--bg)",
-        color: "var(--muted)",
-        borderColor: "var(--border)",
-      } as CSSProperties;
+      return "badge";
   }
 }
 
@@ -164,6 +118,8 @@ export interface ExternalLinksSectionProps {
   recordId: string;
   actions?: ActionClient | undefined;
   revision?: number | undefined;
+  /** On a record's own page the heading sits one level under the page title. */
+  presentation?: "panel" | "full" | undefined;
 }
 
 /**
@@ -172,28 +128,23 @@ export interface ExternalLinksSectionProps {
  */
 export function ExternalLinksCardList({
   links,
+  presentation,
 }: {
   links: readonly WorkspaceExternalLink[];
+  presentation?: "panel" | "full" | undefined;
 }) {
   if (links.length === 0) {
     return null;
   }
+  const Heading = presentation === "full" ? "h2" : "h3";
 
   return (
     <section
       className="workspace-record-section"
       aria-label="External links"
     >
-      <h3>External links</h3>
-      <ul
-        style={{
-          display: "grid",
-          gap: "8px",
-          margin: 0,
-          padding: 0,
-          listStyle: "none",
-        }}
-      >
+      <Heading>External links</Heading>
+      <ul className="external-links">
         {links.map((link) => {
           const appBadge = link.externalAppSlug?.trim() || link.externalType;
           const status = link.status?.trim() || null;
@@ -202,132 +153,35 @@ export function ExternalLinksCardList({
           const heading = link.title.trim() || link.externalId;
 
           return (
-            <li
-              key={link.id}
-              style={{
-                display: "grid",
-                gap: "8px",
-                padding: "10px 12px",
-                border: "1px solid var(--border)",
-                borderRadius: "var(--r-lg)",
-                background: "var(--card)",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "8px",
-                }}
-              >
-                <div
-                  style={{
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    gap: "6px",
-                    minWidth: 0,
-                  }}
-                >
-                  <span
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      height: "20px",
-                      padding: "0 6px",
-                      borderRadius: "var(--r-sm)",
-                      background: "var(--hover)",
-                      color: "var(--muted)",
-                      fontSize: "var(--text-xs)",
-                      fontWeight: 500,
-                      lineHeight: 1,
-                    }}
-                  >
-                    {appBadge}
+            <li key={link.id}>
+              <div className="external-link-heading">
+                <span className="badge">{appBadge}</span>
+                {status && (
+                  <span className={badgeToneClassName(link.badgeTone)}>
+                    {status}
                   </span>
-                  {status && (
-                    <span
-                      className={badgeToneClassName(link.badgeTone)}
-                      style={badgeToneStyle(link.badgeTone)}
-                    >
-                      {status}
-                    </span>
-                  )}
-                </div>
+                )}
                 {safeUrl && (
                   <a
+                    className="text-link"
                     href={safeUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label={`Open ${heading} in ${appBadge}`}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      color: "var(--accent)",
-                      fontSize: "var(--text-sm)",
-                      fontWeight: 500,
-                      whiteSpace: "nowrap",
-                    }}
                   >
                     Open
                     <ArrowSquareOut size={14} aria-hidden="true" />
                   </a>
                 )}
               </div>
-
-              <div
-                style={{
-                  color: "var(--text)",
-                  fontSize: "var(--text-base)",
-                  fontWeight: 500,
-                  lineHeight: 1.4,
-                  overflowWrap: "anywhere",
-                }}
-              >
-                {heading}
-              </div>
-
+              <strong>{heading}</strong>
               {highlights.length > 0 && (
-                <dl
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))",
-                    gap: "6px 12px",
-                    margin: 0,
-                    paddingTop: "8px",
-                    borderTop: "1px solid var(--border)",
-                  }}
-                >
+                <dl className="record-properties">
                   {highlights.map((entry) => (
-                    <div key={entry.key} style={{ minWidth: 0 }}>
-                      <dt
-                        style={{
-                          color: "var(--faint)",
-                          fontSize: "var(--text-xs)",
-                          fontWeight: 500,
-                          lineHeight: 1.3,
-                        }}
-                      >
-                        {entry.label}
-                      </dt>
-                      <dd
-                        title={entry.value}
-                        style={{
-                          margin: "1px 0 0",
-                          color: "var(--muted)",
-                          fontSize: "var(--text-sm)",
-                          lineHeight: 1.4,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {entry.value}
-                      </dd>
-                    </div>
+                    <Fragment key={entry.key}>
+                      <dt>{entry.label}</dt>
+                      <dd title={entry.value}>{entry.value}</dd>
+                    </Fragment>
                   ))}
                 </dl>
               )}
@@ -345,6 +199,7 @@ function ExternalLinksSectionContent({
   recordId,
   actions,
   revision = 0,
+  presentation,
 }: ExternalLinksSectionProps) {
   const [links, setLinks] = useState<WorkspaceExternalLink[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -392,7 +247,7 @@ function ExternalLinksSectionContent({
     };
   }, [actions, module, recordType, recordId, revision, refreshTick]);
 
-  return <ExternalLinksCardList links={links} />;
+  return <ExternalLinksCardList links={links} presentation={presentation} />;
 }
 
 function ConnectedExternalLinksSection(
@@ -416,6 +271,7 @@ export function ExternalLinksSection(props: ExternalLinksSectionProps) {
       recordType={props.recordType}
       recordId={props.recordId}
       revision={props.revision}
+      presentation={props.presentation}
     />
   );
 }

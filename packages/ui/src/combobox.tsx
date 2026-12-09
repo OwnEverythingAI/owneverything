@@ -31,6 +31,12 @@ export interface ComboboxProps<T extends string = string> {
   ariaLabel: string;
   onCreateOption?: (query: string) => void | Promise<void>;
   createLabel?: (query: string) => string;
+  /**
+   * Called with the search text as it changes, and with "" when the list
+   * closes. When given, the caller does the searching and passes the matches
+   * as `options`; they are shown as passed instead of being filtered here.
+   */
+  onQueryChange?: (query: string) => void;
   renderTrigger?: (selected: readonly ComboboxOption<T>[]) => ReactNode;
   className?: string;
 }
@@ -67,13 +73,20 @@ export function Combobox<T extends string = string>({
   ariaLabel,
   onCreateOption,
   createLabel = (query) => `Create “${query}”`,
+  onQueryChange,
   renderTrigger,
   className,
 }: ComboboxProps<T>) {
   const listboxId = useId();
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
+  const [query, setQueryState] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const remote = Boolean(onQueryChange);
+  function setQuery(next: string) {
+    if (next === query) return;
+    setQueryState(next);
+    onQueryChange?.(next);
+  }
 
   const selectedValues = useMemo(() => {
     if (value === null) return [] as readonly T[];
@@ -86,8 +99,8 @@ export function Combobox<T extends string = string>({
   );
 
   const filtered = useMemo(
-    () => filterComboboxOptions(options, query),
-    [options, query],
+    () => (remote ? [...options] : filterComboboxOptions(options, query)),
+    [options, query, remote],
   );
 
   const trimmedQuery = query.trim();
@@ -176,9 +189,13 @@ export function Combobox<T extends string = string>({
           : "oe-combobox-trigger"
       }
       aria-label={ariaLabel}
+      // The label replaces the button's text as its name, so the chosen value
+      // is given as its description: a reader hears both.
+      aria-describedby={`${listboxId}-value`}
       disabled={disabled}
     >
       <span
+        id={`${listboxId}-value`}
         className={
           selectedOptions.length
             ? "oe-combobox-trigger-label"

@@ -1,0 +1,148 @@
+/*
+ * GitHub: only what the shared system does not cover. See docs/design-system.md.
+ */
+
+/* The repository filter stays a chip however long a name is, and gives way to the state filter. */
+.github-page .view-toolbar select:first-child {
+  min-width: 0;
+  max-width: 200px;
+  text-overflow: ellipsis;
+}
+/*
+ * In a list of items or repositories the name takes the room the other columns
+ * leave, and truncates there. Names truncate sooner, so one long name cannot
+ * crowd it out.
+ */
+:is(.github-items, .github-repositories) td:first-child {
+  width: 100%;
+  min-width: 240px;
+  max-width: 0;
+}
+/* Under 560px of list only the name and the last column are left, and the name gives way. */
+@container (max-width: 560px) {
+  :is(.github-items, .github-repositories) td:first-child {
+    min-width: 0;
+  }
+}
+.github-items .record-link > svg {
+  flex: none;
+  align-self: center;
+  color: var(--muted);
+}
+:is(.github-items, .github-repositories) .record-link > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.github-items .github-repository {
+  max-width: 200px;
+}
+.github-items .github-login {
+  max-width: 140px;
+}
+.github-items .github-reviewers {
+  max-width: 220px;
+}
+/* The note under Home's table keeps clear of the last row. */
+.github-table-note {
+  margin-top: 8px;
+}
+
+/* A short form on one row: its fields, then its button at the same height. */
+.github-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+.github-inline-form label {
+  min-width: 0;
+}
+.github-inline-form input {
+  width: 240px;
+  max-width: 100%;
+}
+.github-inline-form button {
+  min-height: var(--control-h-lg);
+}
+.github-inline-form + .record-caption {
+  max-width: 64ch;
+  margin-top: 8px;
+}
+/* What a save did, on the row of the button that did it. */
+.github-inline-status {
+  margin: 0;
+  line-height: var(--control-h-lg);
+}
+/* A field whose hint follows its label, close enough to read as one. */
+.github-hinted-field label {
+  margin-bottom: 6px;
+}
+.github-hinted-field small {
+  display: block;
+}
+/* The webhook's address on a line of its own, selected whole with one click. */
+.github-address {
+  display: block;
+  margin-block: 4px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* The item record: title and actions, facts, then the shared ruled sections. */
+.github-record-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+/* In a narrow panel the actions drop under the title, which then has the full width. */
+.github-record-head > div:first-child {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.github-record-head :is(h1, h3) {
+  margin: 0 0 2px;
+  overflow-wrap: anywhere;
+}
+/* A section's heading, note, list and action sit one gap apart. */
+.github-record-section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.github-record-section > :is(h2, h4) {
+  margin: 0;
+}
+/* Text received from GitHub, set apart as a quotation. */
+.github-external {
+  margin: 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--border-strong);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* A record's deliveries: the action, then when it happened, one ruled row each. */
+.github-list > li {
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--row-h);
+  border-bottom: 1px solid var(--border);
+}
+.github-list > li:last-child {
+  border-bottom: 0;
+}
+/* In the section the host adds to a task or ticket, the rule and the gap above are the host's. */
+.github-linked {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+/* A repository's name can be long: it gives way along with the title, so the state stays in view. */
+.github-linked small {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -37,9 +37,12 @@ test("owners browse the audit trail with filters and an actor drill-in, without 
   });
 
   await page.goto("/audit");
-  await expect(page.getByRole("heading", { name: "Audit", level: 1 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Actions", level: 1 })).toBeVisible();
   const trail = page.getByRole("region", { name: "Audit trail", exact: true });
-  const rows = trail.getByRole("list", { name: "Actions" }).locator("li");
+  const views = page.getByRole("navigation", { name: "Audit views" });
+  const rows = trail.getByRole("table", { name: "Actions" }).locator("tbody tr");
+  // Background services are left out until asked for.
+  await expect(trail.getByLabel("Actor")).toHaveValue("user");
   await expect(rows.filter({ hasText: "support.ticket.create" }).first()).toContainText(
     "Browser owner",
   );
@@ -70,24 +73,43 @@ test("owners browse the audit trail with filters and an actor drill-in, without 
     .first()
     .getByRole("button", { name: "Browser owner" })
     .click();
-  await expect(trail.getByRole("heading", { name: "What Browser owner did" })).toBeVisible();
+  await expect(trail.getByText("Only Browser owner")).toBeVisible();
   await expect(rows.first()).toContainText("Browser owner");
-  await trail.getByRole("button", { name: "Show everyone" }).click();
-  await expect(trail.getByRole("heading", { name: "Audit trail" })).toBeVisible();
+  await trail.getByRole("button", { name: "Clear actor filter" }).click();
+  await expect(trail.getByLabel("Actor")).toHaveValue("user");
+
+  // On a phone the time and the actor fold under the name instead of scrolling sideways.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(
+    rows
+      .filter({ hasText: "crm.company.create" })
+      .first()
+      .getByRole("button", { name: "Browser owner" }),
+  ).toBeVisible();
+  expect(
+    await trail
+      .locator(".view-body")
+      .evaluate((body) => body.scrollWidth <= body.clientWidth),
+  ).toBe(true);
+  await page.setViewportSize({ width: 1280, height: 720 });
 
   // Events show type and delivery, not payloads.
-  await trail.getByRole("tab", { name: "Events" }).click();
+  await views.getByRole("button", { name: "Events", exact: true }).click();
   await trail.getByLabel("Event type starts with").fill("support.");
-  const events = trail.getByRole("list", { name: "Events" }).locator("li");
+  const events = trail.getByRole("table", { name: "Events" }).locator("tbody tr");
   await expect(events.first()).toContainText("support.");
   await expect(trail).not.toContainText(`${prefix} confidential subject`);
 
   // Retention defaults to keeping everything.
-  await page.getByText("Retention", { exact: true }).click();
-  await expect(page.getByText(/Receipts: kept forever/)).toBeVisible();
+  await views.getByRole("button", { name: "Retention", exact: true }).click();
+  await expect(trail.getByLabel("Receipts and failed attempts")).toHaveValue("");
+  await expect(trail.getByLabel("Delivered events")).toHaveValue("");
+  await expect(
+    trail.getByText("Leave a field empty to keep everything."),
+  ).toBeVisible();
 });
 
-test("a ticket panel shows its Activity and other roles cannot browse the trail", async ({
+test("a ticket panel shows its audit trail and other roles cannot browse the trail", async ({
   page,
   browser,
 }) => {
@@ -98,14 +120,16 @@ test("a ticket panel shows its Activity and other roles cannot browse the trail"
     subject: `${prefix} export question`,
   });
   await page.goto(`/support?recordModule=support&recordType=ticket&recordId=${ticket.id}`);
-  const panel = page.getByRole("dialog", { name: "Ticket details", exact: true });
-  const activity = panel.getByRole("region", { name: "Activity", exact: true });
-  await expect(activity.locator("li:not(.event)").filter({ hasText: "support.ticket.create" })).toContainText(
-    "Browser owner",
-  );
+  const panel = page.getByRole("dialog", { name: "Ticket", exact: true });
+  const activity = panel.getByRole("region", { name: "Audit trail", exact: true });
+  await expect(
+    activity.locator("tbody tr:not(.audit-event)").filter({ hasText: "support.ticket.create" }),
+  ).toContainText("Browser owner");
   await expect(activity).toContainText("Contents are not shown");
   // The ticket's own events appear beside its receipts.
-  await expect(activity.locator("li.event").filter({ hasText: "support.ticket." }).first()).toBeVisible();
+  await expect(
+    activity.locator("tbody tr.audit-event").filter({ hasText: "support.ticket." }).first(),
+  ).toBeVisible();
 
   const context = await browser.newContext();
   const editor = await context.newPage();
@@ -116,11 +140,11 @@ test("a ticket panel shows its Activity and other roles cannot browse the trail"
       editor.getByText("Only workspace owners can browse the audit trail."),
     ).toBeVisible();
     await editor.goto(`/support?recordModule=support&recordType=ticket&recordId=${ticket.id}`);
-    const editorPanel = editor.getByRole("dialog", { name: "Ticket details", exact: true });
+    const editorPanel = editor.getByRole("dialog", { name: "Ticket", exact: true });
     await expect(
       editorPanel
-        .getByRole("region", { name: "Activity", exact: true })
-        .locator("li:not(.event)")
+        .getByRole("region", { name: "Audit trail", exact: true })
+        .locator("tbody tr:not(.audit-event)")
         .filter({ hasText: "support.ticket.create" }),
     ).toBeVisible();
   } finally {

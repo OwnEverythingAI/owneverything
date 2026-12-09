@@ -44,9 +44,9 @@ test("reports show labelled numbers, charts, separate currencies and CSV export"
     });
 
   await page.goto("/reports");
-  await expect(page.getByRole("heading", { name: "Reports", level: 1 })).toBeVisible();
-  for (const name of ["Issues", "Support", "Sales", "Operations", "Messages", "Documents"])
-    await expect(page.getByRole("heading", { name, level: 3 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "All reports", level: 1 })).toBeVisible();
+  for (const name of ["Tasks", "Support", "Sales", "Operations", "Messages", "Documents"])
+    await expect(page.getByRole("heading", { name, level: 2 })).toBeVisible();
   const support = page.getByRole("region", { name: "Support" });
   await expect(support.locator(".report-tile")).toHaveCount(5);
   await expect(support.locator(".report-tile").filter({ hasText: "First response SLA met" })).toBeVisible();
@@ -83,22 +83,47 @@ test("reports show labelled numbers, charts, separate currencies and CSV export"
   await page.reload();
   await expect(page.getByRole("button", { name: "4 weeks" })).toHaveAttribute("aria-pressed", "true");
 
+  // The export button keeps the focus while it works and afterwards.
   const download = page.waitForEvent("download");
-  await page.getByRole("region", { name: "Support" }).getByRole("button", { name: "Export CSV" }).click();
+  const exportSupport = page.getByRole("region", { name: "Support" }).getByRole("button", { name: "Export CSV" });
+  await exportSupport.click();
   const file = await download;
+  await expect(exportSupport).toBeFocused();
   expect(file.suggestedFilename()).toMatch(/^support-report-.*\.csv$/);
   const csv = await readFile((await file.path())!, "utf8");
   expect(csv.split("\r\n")[0]).toBe(
     '"report","section","kind","series","period_start","label","value","previous_value","unit","currency","estimate","window_from","window_to","definition"',
   );
 
+  // The sidebar opens one report alone, with its export in the view header; the report is kept in the link.
+  const nav = page.getByRole("navigation", { name: "Report views" });
+  await nav.getByRole("button", { name: "Support", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Support", level: 1 })).toBeVisible();
+  await expect(nav.getByRole("button", { name: "Support", exact: true })).toHaveAttribute("aria-current", "page");
+  await expect(page.locator(".report-tile")).toHaveCount(5);
+  await expect(page).toHaveURL((url) => url.searchParams.get("view.reports")?.includes('"view":"support"') ?? false);
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Support", level: 1 })).toBeVisible();
+  await expect(page.getByRole("button", { name: "4 weeks" })).toHaveAttribute("aria-pressed", "true");
+  const headerDownload = page.waitForEvent("download");
+  await page.locator(".view-header").getByRole("button", { name: "Export CSV" }).click();
+  expect((await headerDownload).suggestedFilename()).toMatch(/^support-report-.*\.csv$/);
+
+  // Sales is a snapshot, so its view offers no window.
+  await nav.getByRole("button", { name: "Sales", exact: true }).click();
+  await expect(page.getByText("Current totals. This report has no time window.")).toBeVisible();
+  await expect(page.getByRole("group", { name: "Time window" })).toHaveCount(0);
+  await nav.getByRole("button", { name: "All reports", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "All reports", level: 1 })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Time window" })).toBeVisible();
+
   await expect(page.getByRole("heading", { name: "Not reported" })).toBeVisible();
   await expect(page.getByText("Active members per week", { exact: true })).toBeVisible();
 
   // Home shows up to three headline tiles.
   await page.goto("/?home=reports");
-  await expect(page.locator(".reports-home .report-tile")).toHaveCount(3);
-  await expect(page.locator(".reports-home").getByText("Issues: Completed")).toBeVisible();
+  await expect(page.locator(".workspace-home .report-tile")).toHaveCount(3);
+  await expect(page.locator(".workspace-home").getByText("Tasks: Completed")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -106,10 +131,32 @@ test("a narrow screen stacks report charts without horizontal scrolling", async 
   await page.setViewportSize({ width: 390, height: 900 });
   await login(page, fixture.viewerEmail);
   await page.goto("/reports");
-  await expect(page.getByRole("heading", { name: "Issues", level: 3 })).toBeVisible();
-  await expect(page.getByRole("region", { name: "Issues" }).locator(".report-tile")).toHaveCount(4);
+  await expect(page.getByRole("heading", { name: "Tasks", level: 2 })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Tasks" }).locator(".report-tile")).toHaveCount(4);
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(1);
+});
+
+test("a report whose app is not enabled is hidden and names the app it needs", async ({ page }) => {
+  await resetAuthTestState(["reports"]);
+  await login(page);
+  await page.goto("/reports");
+  await expect(page.getByRole("heading", { name: "Tasks", level: 2 })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Documents", level: 2 })).toBeVisible();
+  await expect(page.getByRole("region", { name: "Hidden reports" }).getByRole("listitem")).toHaveText([
+    "Support needs the Support app, which is not enabled.",
+    "Sales needs the CRM app, which is not enabled.",
+    "Operations needs the Ops app, which is not enabled.",
+    "Messages needs the Messages app, which is not enabled.",
+  ]);
+  const nav = page.getByRole("navigation", { name: "Report views" });
+  await expect(nav.getByRole("button")).toHaveText(["All reports", "Tasks", "Documents"]);
+  await expect(page.locator("main").getByRole("alert")).toHaveCount(0);
+
+  // Home skips the hidden reports instead of failing.
+  await page.goto("/?home=reports");
+  await expect(page.locator(".workspace-home").getByText("Tasks: Completed")).toBeVisible();
+  await expect(page.locator(".workspace-home .report-tile")).toHaveCount(2);
 });

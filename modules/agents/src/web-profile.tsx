@@ -9,14 +9,41 @@ import {
   AutonomyDecision,
   CliRunnerPreset,
 } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { errorText, useMutation } from "./web-actions.ts";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+import { useMutation } from "./web-actions.ts";
+import { providerLabel } from "./web-connections.tsx";
+import { microUsd, usdText, type RunnerKind } from "./web-format.ts";
+import { RunnerOptions } from "./web-templates.tsx";
 
 type Profile = z.infer<typeof AgentProfile>;
 type Connection = z.infer<typeof AgentConnection>;
 type Policy = z.infer<typeof AgentAutonomyPolicy>;
 type Decision = z.infer<typeof AutonomyDecision>;
 type CliPreset = z.infer<typeof CliRunnerPreset>;
+
+function DecisionSelect({
+  label,
+  value,
+  change,
+}: {
+  label: string;
+  value: Decision;
+  change: (value: Decision) => void;
+}) {
+  return (
+    <label>
+      {label}
+      <select
+        value={value}
+        onChange={(e) => change(e.target.value as Decision)}
+      >
+        <option value="auto">Run automatically</option>
+        <option value="approve">Ask for approval</option>
+        <option value="deny">Deny</option>
+      </select>
+    </label>
+  );
+}
 
 export function AutonomyPolicyEditor({
   agentId,
@@ -49,6 +76,7 @@ export function AutonomyPolicyEditor({
 
   return (
     <form
+      className="module-section"
       aria-labelledby="agent-policy-title"
       onSubmit={(event) => {
         event.preventDefault();
@@ -59,14 +87,14 @@ export function AutonomyPolicyEditor({
           const eqIdx = line.indexOf("=");
           if (eqIdx <= 0) {
             setValidationError(
-              "Action overrides must be `action.name=auto|approve|deny` one per line.",
+              "Write each override on its own line as action.name=auto, action.name=approve or action.name=deny.",
             );
             return;
           }
           const act = line.slice(0, eqIdx).trim();
           const dec = AutonomyDecision.safeParse(line.slice(eqIdx + 1).trim());
           if (!act || !dec.success) {
-            setValidationError(`Invalid action override line: ${line}`);
+            setValidationError(`This override is not valid: ${line}`);
             return;
           }
           overrides[act] = dec.data;
@@ -89,70 +117,52 @@ export function AutonomyPolicyEditor({
         );
       }}
     >
-      <h3 id="agent-policy-title">Autonomy policy</h3>
-      <p className="agents-muted">
-        Control whether each action risk tier executes automatically, pauses in
-        the Approvals Inbox, or is denied.
-      </p>
-      <fieldset disabled={mutation.busy}>
-        <div className="agents-grid">
-          <label>
-            Read tier
-            <select
-              value={read}
-              onChange={(e) => setRead(e.target.value as Decision)}
-            >
-              <option value="auto">Auto</option>
-              <option value="approve">Approve</option>
-              <option value="deny">Deny</option>
-            </select>
-          </label>
-          <label>
-            Internal write tier
-            <select
-              value={internalWrite}
-              onChange={(e) => setInternalWrite(e.target.value as Decision)}
-            >
-              <option value="auto">Auto</option>
-              <option value="approve">Approve</option>
-              <option value="deny">Deny</option>
-            </select>
-          </label>
-          <label>
-            External effect tier
-            <select
-              value={externalEffect}
-              onChange={(e) => setExternalEffect(e.target.value as Decision)}
-            >
-              <option value="auto">Auto</option>
-              <option value="approve">Approve</option>
-              <option value="deny">Deny</option>
-            </select>
-          </label>
-          <label>
-            Admin tier
-            <select
-              value={admin}
-              onChange={(e) => setAdmin(e.target.value as Decision)}
-            >
-              <option value="auto">Auto</option>
-              <option value="approve">Approve</option>
-              <option value="deny">Deny</option>
-            </select>
-          </label>
+      <div className="module-section-heading">
+        <div>
+          <h2 id="agent-policy-title">Autonomy policy</h2>
+          <p>
+            Whether actions of each risk tier run at once, wait in Approvals
+            or are refused.
+          </p>
         </div>
-        <label>
-          Per-action overrides (optional, one `action=auto|approve|deny` per line)
-          <textarea
-            rows={2}
-            value={overridesText}
-            onChange={(e) => setOverridesText(e.target.value)}
-            placeholder="inbox.reply.approve=approve"
+      </div>
+      <fieldset className="record-fields agents-form" disabled={mutation.busy}>
+        <div className="record-field-pair">
+          <DecisionSelect label="Read tier" value={read} change={setRead} />
+          <DecisionSelect
+            label="Internal write tier"
+            value={internalWrite}
+            change={setInternalWrite}
           />
-        </label>
+        </div>
+        <div className="record-field-pair">
+          <DecisionSelect
+            label="External effect tier"
+            value={externalEffect}
+            change={setExternalEffect}
+          />
+          <DecisionSelect label="Admin tier" value={admin} change={setAdmin} />
+        </div>
+        <div>
+          <label>
+            Overrides for single actions
+            <textarea
+              rows={2}
+              className="agents-mono"
+              aria-describedby="agent-policy-overrides-help"
+              value={overridesText}
+              onChange={(e) => setOverridesText(e.target.value)}
+              placeholder="inbox.reply.approve=approve"
+            />
+          </label>
+          <p id="agent-policy-overrides-help" className="record-caption">
+            Optional. One per line: an action name, an equals sign, then auto,
+            approve or deny.
+          </p>
+        </div>
         {(validationError || mutation.error) && (
-          <p role="alert" className="agents-error">
-            {validationError || mutation.error}
+          <p role="alert" className="notice danger">
+            <span>{validationError || mutation.error}</span>
           </p>
         )}
         <div className="agents-actions">
@@ -165,10 +175,13 @@ export function AutonomyPolicyEditor({
 
 export function AgentProfileEditor({
   agentId,
+  resumed,
   actions,
   changed,
 }: {
   agentId: string;
+  /** Changes when the agent is resumed outside this form, which saves a new profile version. */
+  resumed: number;
   actions: ActionClient;
   changed: () => void;
 }) {
@@ -178,7 +191,7 @@ export function AgentProfileEditor({
   const [loadError, setLoadError] = useState("");
   const [refresh, setRefresh] = useState(0);
 
-  const [runnerKind, setRunnerKind] = useState<"builtin" | "webhook" | "cli">("builtin");
+  const [runnerKind, setRunnerKind] = useState<RunnerKind>("builtin");
   const [connectionId, setConnectionId] = useState("");
   const [model, setModel] = useState("");
   const [allowWebFetch, setAllowWebFetch] = useState(false);
@@ -257,7 +270,7 @@ export function AgentProfileEditor({
             p.triggers.some((t) => t.kind === "mention" && t.enabled),
           );
           setMonthlyCap(
-            p.monthlyMicroUsdCap !== null ? String(p.monthlyMicroUsdCap) : "",
+            p.monthlyMicroUsdCap !== null ? usdText(p.monthlyMicroUsdCap) : "",
           );
           setMaxConcurrentRuns(String(p.maxConcurrentRuns));
           setMaxRunsPerHour(String(p.maxRunsPerHour));
@@ -275,46 +288,39 @@ export function AgentProfileEditor({
     return () => {
       active = false;
     };
-  }, [actions, agentId, refresh]);
+  }, [actions, agentId, refresh, resumed]);
 
   if (!actions.permissions.includes("agents:manage")) return null;
 
   const selectedConn = connections.find((c) => c.id === connectionId);
 
   return (
-    <section aria-labelledby="agent-runtime-profile-title">
-      <h3 id="agent-runtime-profile-title">Runner, triggers, and budgets</h3>
-      {loading && <p role="status">Loading runtime profile…</p>}
-      {loadError && (
-        <p role="alert" className="agents-error">
-          {loadError}
+    <section
+      className="module-section"
+      aria-labelledby="agent-runtime-profile-title"
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2 id="agent-runtime-profile-title">Runner, triggers and limits</h2>
+          <p>
+            How this agent runs, what starts a run and how much each run may
+            do.
+          </p>
+        </div>
+      </div>
+      {loading && (
+        <p className="module-status" role="status">
+          Loading runner, triggers and limits…
         </p>
       )}
-      {profile?.pausedAt && (
-        <div className="agents-notice" role="status">
-          <strong>Agent paused:</strong> {profile.pausedReason ?? "Paused"}
-          <div className="agents-actions">
-            <button
-              type="button"
-              disabled={pauseMutation.busy}
-              onClick={() =>
-                void pauseMutation.execute(
-                  "agents.agent.resume",
-                  { agentId },
-                  () => {
-                    setRefresh((v) => v + 1);
-                    changed();
-                  },
-                )
-              }
-            >
-              Resume agent
-            </button>
-          </div>
-        </div>
+      {loadError && (
+        <p role="alert" className="notice danger">
+          <span>{loadError}</span>
+        </p>
       )}
       {!loading && (
         <form
+          className="agents-form"
           onSubmit={(event) => {
             event.preventDefault();
             const triggers: z.infer<typeof AgentTriggerRule>[] = [
@@ -388,7 +394,7 @@ export function AgentProfileEditor({
                 permissions,
                 allowedActions: allowedActions.length ? allowedActions : null,
                 monthlyMicroUsdCap: monthlyCap.trim()
-                  ? Number(monthlyCap)
+                  ? microUsd(monthlyCap)
                   : null,
                 maxConcurrentRuns: Number(maxConcurrentRuns) || 2,
                 maxRunsPerHour: Number(maxRunsPerHour) || 30,
@@ -403,33 +409,20 @@ export function AgentProfileEditor({
             );
           }}
         >
-          <fieldset disabled={saveMutation.busy}>
-            <div className="agents-grid">
-              <label>
-                Runner adapter
-                <select
-                  value={runnerKind}
-                  onChange={(e) =>
-                    setRunnerKind(e.target.value as "builtin" | "webhook" | "cli")
-                  }
-                >
-                  <option value="builtin">Builtin Workspace Runner</option>
-                  <option value="webhook">Webhook / MCP Runner</option>
-                  <option value="cli">CLI Subprocess Runner</option>
-                </select>
-              </label>
-              <label>
-                Memory scopes (comma-separated)
-                <input
-                  value={memoryScopes}
-                  onChange={(e) => setMemoryScopes(e.target.value)}
-                  placeholder="workspace, customer, project"
-                />
-              </label>
-            </div>
+          <fieldset className="record-fields" disabled={saveMutation.busy}>
+            <h3>Runner</h3>
+            <label>
+              Runner adapter
+              <select
+                value={runnerKind}
+                onChange={(e) => setRunnerKind(e.target.value as RunnerKind)}
+              >
+                <RunnerOptions />
+              </select>
+            </label>
             {runnerKind === "builtin" && (
-              <div className="agents-inset-form">
-                <div className="agents-grid">
+              <>
+                <div className="record-field-pair">
                   <label>
                     Provider connection
                     <select
@@ -444,7 +437,7 @@ export function AgentProfileEditor({
                       <option value="">Choose a connection</option>
                       {connections.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name} ({c.provider})
+                          {c.name} ({providerLabel(c.provider)})
                         </option>
                       ))}
                     </select>
@@ -467,24 +460,24 @@ export function AgentProfileEditor({
                       <input
                         value={model}
                         onChange={(e) => setModel(e.target.value)}
-                        placeholder="claude-sonnet-4-6"
+                        placeholder="Exact model ID"
                       />
                     )}
                   </label>
                 </div>
-                <label className="agents-checkbox">
+                <label className="checkbox-label">
                   <input
                     type="checkbox"
                     checked={allowWebFetch}
                     onChange={(e) => setAllowWebFetch(e.target.checked)}
                   />
-                  Enable SSRF-protected `web_fetch` tool
+                  Allow the web_fetch tool, which refuses private addresses
                 </label>
-              </div>
+              </>
             )}
             {runnerKind === "webhook" && (
-              <div className="agents-inset-form">
-                <div className="agents-grid">
+              <>
+                <div className="record-field-pair">
                   <label>
                     Webhook wakeup URL
                     <input
@@ -496,7 +489,7 @@ export function AgentProfileEditor({
                     />
                   </label>
                   <label>
-                    Webhook signing secret (optional)
+                    Webhook signing secret
                     <input
                       type="password"
                       autoComplete="new-password"
@@ -504,8 +497,8 @@ export function AgentProfileEditor({
                       onChange={(e) => setWebhookSecret(e.target.value)}
                       placeholder={
                         profile?.webhookConfig?.hasSecret
-                          ? "Leave blank to keep existing secret"
-                          : "Minimum 8 characters"
+                          ? "Leave blank to keep the saved secret"
+                          : "Optional, at least 8 characters"
                       }
                     />
                   </label>
@@ -520,11 +513,11 @@ export function AgentProfileEditor({
                     onChange={(e) => setWebhookTimeoutMs(e.target.value)}
                   />
                 </label>
-              </div>
+              </>
             )}
             {runnerKind === "cli" && (
-              <div className="agents-inset-form">
-                <div className="agents-grid">
+              <>
+                <div className="record-field-pair">
                   <label>
                     CLI preset
                     <select
@@ -533,9 +526,9 @@ export function AgentProfileEditor({
                         setCliPreset(e.target.value as CliPreset)
                       }
                     >
-                      <option value="claude">Claude Code (claude)</option>
-                      <option value="codex">Codex (codex)</option>
-                      <option value="openclaw">OpenClaw (openclaw)</option>
+                      <option value="claude">claude</option>
+                      <option value="codex">codex</option>
+                      <option value="openclaw">openclaw</option>
                     </select>
                   </label>
                   <label>
@@ -550,69 +543,91 @@ export function AgentProfileEditor({
                   </label>
                 </div>
                 <label>
-                  Working directory (optional)
+                  Working directory
                   <input
                     value={cliWorkingDir}
                     onChange={(e) => setCliWorkingDir(e.target.value)}
-                    placeholder="Defaults to isolated temp directory"
+                    placeholder="An isolated temporary directory"
                   />
                 </label>
-              </div>
+              </>
             )}
+            <h3>Instructions and access</h3>
             <label>
               System instructions
               <textarea
-                rows={3}
+                rows={4}
                 value={systemInstructions}
                 onChange={(e) => setSystemInstructions(e.target.value)}
               />
             </label>
-            <div className="agents-grid">
-              <label>
-                Role permissions (comma-separated)
-                <input
-                  value={permissionsText}
-                  onChange={(e) => setPermissionsText(e.target.value)}
-                  placeholder="project:read, project:write, memory:read"
-                />
-              </label>
-              <label>
-                Allowed actions (optional, comma-separated)
-                <input
-                  value={allowedActionsText}
-                  onChange={(e) => setAllowedActionsText(e.target.value)}
-                  placeholder="Leave blank for all permitted actions"
-                />
-              </label>
-            </div>
             <label>
-              Event trigger patterns (comma-separated, supports `*` and `prefix.*`)
-              <input
-                value={eventPatterns}
-                onChange={(e) => setEventPatterns(e.target.value)}
-                placeholder="crm.deal.won, support.*"
+              Role permissions
+              <textarea
+                rows={2}
+                className="agents-mono"
+                value={permissionsText}
+                onChange={(e) => setPermissionsText(e.target.value)}
+                placeholder="project:read, project:write, memory:read"
               />
             </label>
-            <div className="agents-grid">
-              <label className="agents-checkbox">
+            <label>
+              Allowed actions
+              <textarea
+                rows={2}
+                className="agents-mono"
+                value={allowedActionsText}
+                onChange={(e) => setAllowedActionsText(e.target.value)}
+                placeholder="Every action the permissions allow"
+              />
+            </label>
+            <div>
+              <label>
+                Memory scopes
                 <input
-                  type="checkbox"
-                  checked={heartbeatEnabled}
-                  onChange={(e) => setHeartbeatEnabled(e.target.checked)}
+                  value={memoryScopes}
+                  onChange={(e) => setMemoryScopes(e.target.value)}
+                  placeholder="workspace, customer, project"
                 />
-                Enable scheduled heartbeat
               </label>
-              <label className="agents-checkbox">
-                <input
-                  type="checkbox"
-                  checked={mentionEnabled}
-                  onChange={(e) => setMentionEnabled(e.target.checked)}
-                />
-                Respond to `@mention` triggers
-              </label>
+              <p className="record-caption">
+                Separate permissions, actions and scopes with commas.
+              </p>
             </div>
+            <h3>Triggers</h3>
+            <div>
+              <label>
+                Event trigger patterns
+                <input
+                  aria-describedby="agent-event-patterns-help"
+                  value={eventPatterns}
+                  onChange={(e) => setEventPatterns(e.target.value)}
+                  placeholder="crm.deal.won, support.*"
+                />
+              </label>
+              <p id="agent-event-patterns-help" className="record-caption">
+                Separate patterns with commas. Use * for every event or a
+                prefix such as support.* for one app.
+              </p>
+            </div>
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={mentionEnabled}
+                onChange={(e) => setMentionEnabled(e.target.checked)}
+              />
+              Run when the agent is mentioned
+            </label>
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={heartbeatEnabled}
+                onChange={(e) => setHeartbeatEnabled(e.target.checked)}
+              />
+              Run on a schedule
+            </label>
             {heartbeatEnabled && (
-              <div className="agents-grid">
+              <div className="record-field-pair">
                 <label>
                   Heartbeat interval (minutes)
                   <input
@@ -632,15 +647,17 @@ export function AgentProfileEditor({
                 </label>
               </div>
             )}
-            <div className="agents-grid">
+            <h3>Limits</h3>
+            <div className="agents-limits">
               <label>
-                Monthly agent USD cap (microUSD, optional)
+                Monthly cap (USD)
                 <input
                   type="number"
                   min="0"
+                  step="any"
                   value={monthlyCap}
                   onChange={(e) => setMonthlyCap(e.target.value)}
-                  placeholder="Unlimited"
+                  placeholder="No cap"
                 />
               </label>
               <label>
@@ -685,14 +702,12 @@ export function AgentProfileEditor({
               </label>
             </div>
             {(saveMutation.error || pauseMutation.error) && (
-              <p role="alert" className="agents-error">
-                {saveMutation.error || pauseMutation.error}
+              <p role="alert" className="notice danger">
+                <span>{saveMutation.error || pauseMutation.error}</span>
               </p>
             )}
             <div className="agents-actions">
-              <button className="primary" type="submit">
-                Save runtime profile
-              </button>
+              <button type="submit">Save runner, triggers and limits</button>
               {profile && !profile.pausedAt && (
                 <button
                   type="button"

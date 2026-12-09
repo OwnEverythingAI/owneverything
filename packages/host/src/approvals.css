@@ -1,0 +1,118 @@
+/*
+ * Approvals. The frame, list table, badges, notices, forms and empty states
+ * come from the host design system; this file adds only what is specific to
+ * the request list and the review panel.
+ */
+
+/*
+ * The action name keeps its width and the input preview takes what is left.
+ * As the list narrows, columns the review panel also shows drop out, so the
+ * action, its risk tier and its status stay on screen without scrolling.
+ */
+.approvals-page .view-body {
+  container: approvals-list / inline-size;
+}
+.approvals-mono,
+td.approvals-input {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+.approvals-table td.approvals-action {
+  max-width: 260px;
+}
+.approvals-table td.approvals-input {
+  width: 100%;
+  max-width: 0;
+  color: var(--muted);
+}
+.approvals-table td.approvals-agent {
+  max-width: 160px;
+}
+.approvals-edited {
+  margin-left: 4px;
+}
+/* Resolved views carry a status column, so they shed each column a step earlier. */
+@container approvals-list (max-width: 1010px) {
+  .approvals-resolved .approvals-input {
+    display: none;
+  }
+  .approvals-resolved td.approvals-action {
+    width: 100%;
+    max-width: 0;
+  }
+}
+@container approvals-list (max-width: 860px) {
+  .approvals-table .approvals-input,
+  .approvals-resolved .approvals-agent {
+    display: none;
+  }
+  .approvals-table td.approvals-action {
+    width: 100%;
+    max-width: 0;
+  }
+}
+@container approvals-list (max-width: 680px) {
+  .approvals-table .approvals-agent,
+  .approvals-resolved .approvals-requested {
+    display: none;
+  }
+}
+@container approvals-list (max-width: 480px) {
+  .approvals-table .approvals-requested,
+  .approvals-resolved .approvals-tier {
+    display: none;
+  }
+  /* The risk tier is the last column left, so it keeps the list's outer gutter. */
+  .approvals-table .approvals-tier {
+    padding-right: var(--gutter);
+  }
+}
+
+/* ───────────────────────── Review panel ───────────────────────── */
+
+/* The title can be a long action name; the state badges stay beside it. */
+.approvals-review-heading {
+  align-items: flex-start;
+}
+.approvals-review-heading h2 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.approvals-review-heading p {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  margin-top: 2px;
+}
+.approvals-avatar {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.approvals-payload {
+  margin-top: 20px;
+}
+.approvals-payload h3 {
+  margin-bottom: 8px;
+}
+.approvals-payload pre {
+  max-height: 320px;
+  margin: 0;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.approvals-payload + .notice {
+  margin: 16px 0 0;
+}
+.approvals-resolve {
+  margin-top: 20px;
+}
+textarea.approvals-json {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}

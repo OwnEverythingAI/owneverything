@@ -1,9 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { TicketMergeResult, TicketRecord } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { errorText, retryKey, type Ticket } from "./web-data.ts";
+import {
+  errorText,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { retryKey, type Ticket } from "./web-data.ts";
 import { statusName, type Desk } from "./desk-model.ts";
+import { StatusLabel } from "./desk-web.tsx";
 
 /** Search loaded-on-demand tickets by subject; never lists merged tickets. */
 export function TicketPicker({
@@ -54,17 +60,22 @@ export function TicketPicker({
   );
   return (
     <div className="support-picker">
-      <label>
-        {label}
+      <label className="search">
+        <MagnifyingGlass size={14} aria-hidden="true" />
         <input
           aria-label={label}
           value={query}
           maxLength={200}
+          autoFocus
           placeholder="Search by subject…"
           onChange={(event) => setQuery(event.target.value)}
         />
       </label>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
       <ul aria-label="Matching tickets" aria-busy={loading}>
         {choices.map((row) => (
           <li key={row.id}>
@@ -75,8 +86,12 @@ export function TicketPicker({
             >
               <strong>{row.subject}</strong>
               <small>
-                #{row.id.slice(0, 8)} · {row.queue} ·{" "}
-                {statusName(desk, row.queue, row.status)}
+                <StatusLabel
+                  category={row.statusCategory}
+                  name={statusName(desk, row.queue, row.status)}
+                />{" "}
+                · {row.queue} ·{" "}
+                <span className="task-identifier">#{row.id.slice(0, 8)}</span>
               </small>
             </button>
           </li>
@@ -112,6 +127,8 @@ export function MergeDialog({
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   useEffect(() => {
     dialog.current?.showModal();
+    // Opening focuses the panel's first control; start in the search instead.
+    dialog.current?.querySelector<HTMLElement>(".support-picker input")?.focus();
   }, []);
   async function merge() {
     if (!target || busy) return;
@@ -142,10 +159,12 @@ export function MergeDialog({
   return (
     <Dialog
       ref={dialog}
-      className="record-dialog support-merge-dialog"
+      className="record-dialog"
       aria-labelledby="support-merge-title"
       aria-busy={busy}
       onCancel={(event) => {
+        // Inside the ticket panel, Escape closes this dialog and not the panel too.
+        event.stopPropagation();
         if (busy) event.preventDefault();
       }}
       onClose={onClose}
@@ -157,11 +176,11 @@ export function MergeDialog({
         }}
       >
         <h2 id="support-merge-title">Merge “{source.subject}”</h2>
-        <p className="record-caption">
+        <p>
           Choose the ticket to keep. This ticket moves to its queue's closed
-          status and points to the one you choose; both get an internal note.
-          Its notes and links stay here and are referenced from the kept ticket.
-          You can unmerge it later. Nothing is sent to the customer.
+          status and points to the one you choose. Both get an internal note,
+          and this ticket's notes and links stay here. You can unmerge it
+          later. Nothing is sent to the customer.
         </p>
         <TicketPicker
           actions={actions}
@@ -172,12 +191,18 @@ export function MergeDialog({
           label="Find the ticket to keep"
         />
         {target && (
-          <p className="support-merge-summary" role="status">
-            Merge <strong>{source.subject}</strong> into{" "}
-            <strong>{target.subject}</strong>
+          <p className="notice" role="status">
+            <span>
+              Merge <strong>{source.subject}</strong> into{" "}
+              <strong>{target.subject}</strong>
+            </span>
           </p>
         )}
-        {error && <p role="alert">{error}</p>}
+        {error && (
+          <p role="alert" className="notice danger">
+            {error}
+          </p>
+        )}
         <div className="dialog-actions">
           <button
             className="quiet"

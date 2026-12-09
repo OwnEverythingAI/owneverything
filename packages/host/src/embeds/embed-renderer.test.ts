@@ -34,7 +34,7 @@ function makeTestModules(capturedConfigs: unknown[]): readonly WebModule[] {
     embedViews: [
       {
         viewKey: "issues",
-        title: "Projects issues",
+        title: "Projects tasks",
         description: "Live filtered issues",
         permission: "project:read",
         validateConfig(raw) {
@@ -152,21 +152,22 @@ test("buildEmbedRenderer enforces ACL, enabledApps, and invalid viewKey/slug fal
   const disabledHtml = renderToStaticMarkup(
     renderer.render({ module: "crm", viewKey: "records", config: {} }),
   );
-  assert.match(disabledHtml, /Embedded view unavailable/);
-  assert.match(disabledHtml, /crm/);
+  assert.match(
+    disabledHtml,
+    /The CRM app is not enabled in this workspace\./,
+  );
 
   const missingViewHtml = renderToStaticMarkup(
     renderer.render({ module: "projects", viewKey: "nonexistent", config: {} }),
   );
-  assert.match(missingViewHtml, /projects\/nonexistent/);
-  assert.match(missingViewHtml, /not registered/);
+  assert.match(missingViewHtml, /This embedded view is no longer available\./);
 
   const forbiddenHtml = renderToStaticMarkup(
     renderer.render({ module: "projects", viewKey: "issues", config: {} }),
   );
   assert.match(
     forbiddenHtml,
-    /You do not have permission to view this embedded Projects issues/,
+    /You do not have permission to view this embedded Projects tasks/,
   );
 
   const badSlugHtml = renderToStaticMarkup(

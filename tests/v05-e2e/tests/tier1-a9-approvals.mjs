@@ -193,7 +193,16 @@ export function registerTier1A9(registry) {
           await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
           await obs.page.goto(`${baseUrl}/approvals`, { waitUntil: "networkidle" });
           await obs.page.getByText("support.note.create").first().waitFor({ state: "visible" });
-          await obs.page.getByRole("button", { name: "Approve", exact: true }).first().click();
+          // A request is approved from its review panel, which its row opens.
+          await obs.page
+            .getByRole("table", { name: "Approval requests" })
+            .getByRole("button", { name: "support.note.create", exact: true })
+            .first()
+            .click();
+          await obs.page
+            .getByRole("dialog", { name: "Approval details" })
+            .getByRole("button", { name: "Approve", exact: true })
+            .click();
 
           await pollUntil(async () => {
             const notes = await client.action("support.note.list", { ticketId: ticket.id });
@@ -262,10 +271,20 @@ export function registerTier1A9(registry) {
         try {
           await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
           await obs.page.goto(`${baseUrl}/approvals`, { waitUntil: "networkidle" });
-          await obs.page.getByRole("button", { name: "Reject", exact: true }).first().click();
-          const dialog = obs.page.getByRole("dialog", { name: "Reject support.note.create" });
+          // A request is rejected from its review panel, which its row opens and
+          // which is headed by the action it would run.
+          await obs.page
+            .getByRole("table", { name: "Approval requests" })
+            .getByRole("button", { name: "support.note.create", exact: true })
+            .first()
+            .click();
+          const dialog = obs.page.getByRole("dialog", { name: "Approval details" });
           await dialog.waitFor({ state: "visible" });
-          await dialog.getByLabel("Rejection note (optional)").fill("Declined by E2E owner");
+          await dialog
+            .getByRole("heading", { name: "support.note.create", exact: true })
+            .waitFor({ state: "visible" });
+          await dialog.getByRole("button", { name: "Reject", exact: true }).click();
+          await dialog.getByLabel("Rejection note").fill("Declined by E2E owner");
           await dialog.getByRole("button", { name: "Confirm reject", exact: true }).click();
           await dialog.waitFor({ state: "hidden" });
 

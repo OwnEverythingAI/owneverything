@@ -1,5 +1,6 @@
 import { SearchMemoryEntriesResult } from "@owneverything/contracts";
 import type { WebSearchContribution } from "@owneverything/core/web";
+import { KIND_LABELS, SCOPE_LABELS } from "./web-shared.ts";
 
 export const memoryEntrySearch: WebSearchContribution = {
   key: "entries",
@@ -18,7 +19,7 @@ export const memoryEntrySearch: WebSearchContribution = {
       rows: page.rows.map((entry) => ({
         reference: { module: "memory", type: "entry", id: entry.id },
         title: entry.title,
-        description: `${entry.kind} · ${entry.scopeLabel ?? entry.scopeKind}${entry.tags.length ? ` · ${entry.tags.join(", ")}` : ""} · v${entry.version}`.slice(
+        description: `${KIND_LABELS[entry.kind]} · ${entry.scopeLabel ?? SCOPE_LABELS[entry.scopeKind]}${entry.tags.length ? ` · ${entry.tags.join(", ")}` : ""}`.slice(
           0,
           500,
         ),

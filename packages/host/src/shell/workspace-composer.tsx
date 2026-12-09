@@ -90,7 +90,9 @@ export function WorkspaceComposer({
             <strong>{contribution.title}</strong>
             <button
               type="button"
+              className="icon-button"
               aria-label="Minimize composer"
+              title="Minimize"
               disabled={busy}
               onClick={minimize}
             >
@@ -117,7 +119,11 @@ export function WorkspaceComposer({
               }
             }}
           />
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <p className="form-error" role="alert">
+              {error}
+            </p>
+          )}
           <div className="workspace-composer-footer">
             <span>Save a request, then review its next step.</span>
             <button

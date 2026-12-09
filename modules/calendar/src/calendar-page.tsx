@@ -1,19 +1,44 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentProps,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { CalendarList, EventRangeResult } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import {
+  errorText,
+  formatDay,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { CalendarBlank } from "@phosphor-icons/react/CalendarBlank";
+import { CalendarDots } from "@phosphor-icons/react/CalendarDots";
+import { CalendarX } from "@phosphor-icons/react/CalendarX";
+import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
+import { CaretRight } from "@phosphor-icons/react/CaretRight";
+import { EyeSlash } from "@phosphor-icons/react/EyeSlash";
+import { GearSix } from "@phosphor-icons/react/GearSix";
+import { Plus } from "@phosphor-icons/react/Plus";
+import { Warning } from "@phosphor-icons/react/Warning";
 import { EventForm } from "./event-form.tsx";
 import { CalendarSettings } from "./settings.tsx";
 import {
+  browserTimeZone,
   CalendarViewState,
   coveredDays,
   dayStart,
-  errorText,
   format,
   localDay,
   occurrenceRecordId,
   onDay,
   rangeLabel,
   responseLabels,
+  responseTones,
   shiftDay,
   step,
   viewDays,
@@ -23,24 +48,49 @@ import {
   type View,
 } from "./web-shared.ts";
 
+/** One hour of the week timeline; calendar.css reads it as `--calendar-hour`. */
 const HOUR_PX = 44;
+/** The shortest block the week timeline draws: one line of text. */
+const MIN_BLOCK_PX = 20;
+/** The week's hour gutter (calendar.css). */
+const GUTTER_PX = 56;
+/** A month cell's day-number row and one event line, as calendar.css sizes them. */
+const DAY_HEAD_PX = 30;
+const EVENT_LINE_PX = 22;
 const views: [View, string, string][] = [
   ["month", "Month", "m"],
   ["week", "Week", "w"],
   ["agenda", "Agenda", "a"],
 ];
+const weekdayHeadings = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+type ViewValue = {
+  view: View;
+  anchor: string;
+  hidden: string[];
+  settings: string | undefined;
+};
+/** The shared props of every button that opens an event. */
+type EventButton = (
+  o: Occurrence,
+  className: string,
+) => ComponentProps<"button">;
 
 export function CalendarPage(props: ModulePageProps) {
   if (!props.actions)
     return (
-      <section className="module-page calendar-page" aria-labelledby="calendar-title">
+      <section className="module-page" aria-labelledby="calendar-title">
         <div className="page-heading">
           <div>
             <h1 id="calendar-title">Calendar</h1>
             <p>Shared and personal calendars with events and attendance.</p>
           </div>
         </div>
-        <p>Sign in to use the calendar. This preview contains no calendar data.</p>
+        <div className="empty-state">
+          <CalendarDots size={20} aria-hidden="true" />
+          <h2>Sign in to use the calendar</h2>
+          <p>This preview contains no calendar data.</p>
+        </div>
       </section>
     );
   return <LiveCalendar {...props} actions={props.actions} />;
@@ -52,11 +102,12 @@ function useCalendarView(viewState: ModulePageProps["viewState"]) {
   const raw = viewState?.value ?? local;
   const parsed = CalendarViewState.parse(raw);
   const replace = useCallback(
-    (next: { view: View; anchor: string; hidden: string[] }) => {
+    (next: ViewValue) => {
       const value = {
         view: next.view,
         anchor: next.anchor,
         ...(next.hidden.length ? { hidden: next.hidden } : {}),
+        ...(next.settings ? { settings: next.settings } : {}),
       };
       if (viewState) viewState.replace(value);
       else setLocal(value);
@@ -70,6 +121,7 @@ function LiveCalendar({
   actions,
   records,
   viewState,
+  navigation,
   confirm,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
@@ -80,10 +132,11 @@ function LiveCalendar({
   const view = parsed.view;
   const anchor = parsed.anchor ?? today;
   const hidden = parsed.hidden;
+  const settings = parsed.settings;
   const go = useCallback(
-    (next: Partial<{ view: View; anchor: string; hidden: string[] }>) =>
-      replace({ view, anchor, hidden, ...next }),
-    [replace, view, anchor, hidden],
+    (next: Partial<ViewValue>) =>
+      replace({ view, anchor, hidden, settings, ...next }),
+    [replace, view, anchor, hidden, settings],
   );
   const [calendars, setCalendars] = useState<Calendar[] | null>(null);
   const [listRevision, setListRevision] = useState(0);
@@ -93,9 +146,7 @@ function LiveCalendar({
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [creating, setCreating] = useState<string | null>(null);
-  const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const createDialog = useRef<HTMLDialogElement>(null);
-  const settingsDialog = useRef<HTMLDialogElement>(null);
   const ensured = useRef(false);
   const canRead = actions.permissions.includes("calendar:read");
   const canWrite = actions.permissions.includes("calendar:write");
@@ -113,10 +164,7 @@ function LiveCalendar({
       if (!cancelled) setCalendars(list.calendars);
     }
     void load().catch((cause) => {
-      if (!cancelled) {
-        setCalendars([]);
-        setError(errorText(cause));
-      }
+      if (!cancelled) setError(errorText(cause));
     });
     return () => {
       cancelled = true;
@@ -125,9 +173,13 @@ function LiveCalendar({
 
   const days = useMemo(() => (anchor ? viewDays(view, anchor) : []), [view, anchor]);
   const hiddenKey = hidden.join(",");
+  const inSettings = Boolean(settings);
+  /** The calendar the settings view shows: the one in the URL, or the first. */
+  const configured = calendars?.find((c) => c.id === settings) ?? calendars?.[0];
+  const allHidden = Boolean(calendars?.length && calendars.every((c) => hidden.includes(c.id)));
   const epoch = useRef(0);
   useEffect(() => {
-    if (!calendars || !days.length) return;
+    if (!calendars || !days.length || inSettings) return;
     const current = ++epoch.current;
     setLoading(true);
     setError("");
@@ -153,16 +205,18 @@ function LiveCalendar({
       .finally(() => {
         if (current === epoch.current) setLoading(false);
       });
-  }, [actions, calendars, days, hiddenKey, revision, records?.revision]);
+  }, [actions, calendars, days, hiddenKey, revision, records?.revision, inSettings]);
 
   // Keyboard navigation: t today, n/p next/previous, m/w/a views.
   useEffect(() => {
-    if (!anchor) return;
+    if (!anchor || inSettings) return;
     function onKey(event: KeyboardEvent) {
       if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
       const target = event.target as HTMLElement | null;
       if (
-        target?.closest("input, textarea, select, [contenteditable=''], [contenteditable='true']") ||
+        target?.closest(
+          "input:not([type='checkbox']), textarea, select, [contenteditable=''], [contenteditable='true']",
+        ) ||
         document.querySelector("dialog[open]")
       )
         return;
@@ -177,7 +231,7 @@ function LiveCalendar({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go, view, anchor]);
+  }, [go, view, anchor, inSettings]);
 
   const colorOf = useMemo(() => {
     const map = new Map((calendars ?? []).map((c) => [c.id, c.color]));
@@ -190,192 +244,358 @@ function LiveCalendar({
         : (calendars?.find((c) => c.id === o.calendarId)?.name ?? "Calendar"),
     [calendars],
   );
-  const open = (o: Occurrence) =>
-    records?.open({ module: "calendar", type: "event", id: occurrenceRecordId(o) });
 
-  if (!canRead) return <p>Your role does not include calendar access.</p>;
-  const chip = (o: Occurrence, compact = false) => (
+  if (!canRead)
+    return (
+      <section className="module-page" aria-labelledby="calendar-title">
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1 id="calendar-title">Calendar</h1>
+          </div>
+        </header>
+        <div className="view-body">
+          <div className="empty-state">
+            <CalendarX size={20} aria-hidden="true" />
+            <h2>No calendar access</h2>
+            <p>Your role does not include calendar access. A workspace owner can change it.</p>
+          </div>
+        </div>
+      </section>
+    );
+
+  const eventButton: EventButton = (o, className) => ({
+    type: "button",
+    className: `${className} calendar-color-${colorOf(o)}${o.invitation ? " invitation" : ""}${o.myResponse === "declined" ? " declined" : ""}${o.myResponse === "needs_action" ? " unanswered" : ""}`,
+    disabled: !records,
+    "aria-label": `${o.title}, ${whenLabel(o)}, ${nameOf(o)}${o.myResponse ? `, ${responseLabels[o.myResponse]}` : ""}`,
+    onClick: () =>
+      records?.open({ module: "calendar", type: "event", id: occurrenceRecordId(o) }),
+  });
+  const chip = (o: Occurrence) => (
     <button
       key={`${o.eventId}:${o.occurrenceDate}`}
-      className={`calendar-chip calendar-color-${colorOf(o)}${o.invitation ? " invitation" : ""}${o.myResponse === "declined" ? " declined" : ""}${o.myResponse === "needs_action" ? " unanswered" : ""}${o.allDay ? " all-day" : ""}`}
-      disabled={!records}
-      aria-label={`${o.title}, ${whenLabel(o)}, ${nameOf(o)}${o.myResponse ? `, ${responseLabels[o.myResponse]}` : ""}`}
-      onClick={() => open(o)}
+      {...eventButton(o, `calendar-chip${o.allDay ? " all-day" : ""}`)}
     >
       {!o.allDay && <time dateTime={o.start}>{format.time(o.start)}</time>}
       <span>{o.title}</span>
-      {!compact && o.location && <small>{o.location}</small>}
     </button>
   );
 
-  return (
-    <section className="module-page calendar-page" aria-labelledby="calendar-title">
-      <div className="page-heading">
-        <div>
-          <h1 id="calendar-title">Calendar</h1>
-          <p>
-            The team calendar and personal calendars, shown in your time zone. No external calendar
-            sync.
-          </p>
-        </div>
-        <div className="calendar-heading-actions">
-          <button
-            disabled={!calendars?.length}
-            onClick={() => {
-              setSettingsFor(calendars?.[0]?.id ?? null);
-              settingsDialog.current?.showModal();
-            }}
-          >
-            Calendar settings
-          </button>
-          {canWrite && (
-            <button
-              className="primary"
-              disabled={!calendars?.some((c) => c.access !== "view")}
-              onClick={() => {
-                setCreating(
-                  today >= days[0]! && today <= days.at(-1)!
-                    ? today
-                    : view === "month"
-                      ? `${anchor.slice(0, 7)}-01`
-                      : days[0]!,
-                );
-                createDialog.current?.showModal();
-              }}
+  const nav = (
+    <>
+      <nav className="side-nav-group" aria-label="Calendar views">
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={inSettings ? undefined : "page"}
+          onClick={() => {
+            go({ settings: undefined });
+            navigation?.close();
+          }}
+        >
+          <CalendarDots size={16} aria-hidden="true" />
+          <span>Events</span>
+        </button>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={inSettings ? "page" : undefined}
+          disabled={!calendars?.length}
+          onClick={() => {
+            go({ settings: settings ?? calendars?.[0]?.id });
+            navigation?.close();
+          }}
+        >
+          <GearSix size={16} aria-hidden="true" />
+          <span>Settings</span>
+        </button>
+      </nav>
+      {/* On Events the calendars are toggles; in Settings they choose the calendar to set up. */}
+      <div
+        className="side-nav-group"
+        role="group"
+        aria-label={inSettings ? "Calendar settings" : "Calendars shown"}
+      >
+        <p className="side-nav-label">Calendars</p>
+        {calendars?.map((c) => {
+          const shared = c.kind === "personal" && c.access !== "owner";
+          const title = shared ? `Shared by ${c.ownerName ?? "a former member"}` : undefined;
+          if (inSettings)
+            return (
+              <button
+                key={c.id}
+                type="button"
+                className={`side-nav-item calendar-color-${c.color}`}
+                aria-current={c.id === configured?.id ? "true" : undefined}
+                title={title}
+                onClick={() => {
+                  go({ settings: c.id });
+                  navigation?.close();
+                }}
+              >
+                <span className="calendar-dot" aria-hidden="true" />
+                <span>{c.name}</span>
+                {shared && <span className="side-nav-count">Shared</span>}
+              </button>
+            );
+          return (
+            <label
+              key={c.id}
+              className={`side-nav-item calendar-toggle calendar-color-${c.color}`}
+              title={title}
             >
-              New event
-            </button>
-          )}
-        </div>
+              <input
+                type="checkbox"
+                checked={!hidden.includes(c.id)}
+                onChange={(e) =>
+                  go({
+                    hidden: e.target.checked ? hidden.filter((id) => id !== c.id) : [...hidden, c.id],
+                  })
+                }
+              />
+              <span>{c.name}</span>
+              {shared && <span className="side-nav-count">Shared</span>}
+            </label>
+          );
+        })}
+        {calendars?.length === 0 && <p className="calendar-side-empty">No calendars yet</p>}
       </div>
-      {!anchor || !calendars ? (
-        <p role="status">Loading calendar…</p>
+    </>
+  );
+  const showAll = (
+    <button type="button" className="quiet" onClick={() => go({ hidden: [] })}>
+      Show all calendars
+    </button>
+  );
+  const pending = error ? (
+    <p className="notice danger" role="alert">
+      <Warning size={16} aria-hidden="true" />
+      <span>{error}</span>
+      <button
+        type="button"
+        className="quiet"
+        onClick={() => {
+          setError("");
+          setListRevision((n) => n + 1);
+        }}
+      >
+        Retry
+      </button>
+    </p>
+  ) : (
+    <p className="module-status" role="status">
+      Loading calendar…
+    </p>
+  );
+
+  return (
+    <section className="module-page calendar-page" aria-label="Calendar">
+      {navigation?.render(nav)}
+      {inSettings ? (
+        calendars ? (
+          <CalendarSettings
+            actions={actions}
+            calendar={configured}
+            confirm={confirm}
+            onChanged={() => setListRevision((n) => n + 1)}
+          />
+        ) : (
+          <>
+            <header className="view-header">
+              <div className="view-header-title">
+                <h1>Settings</h1>
+              </div>
+            </header>
+            {pending}
+          </>
+        )
       ) : (
         <>
-          <div className="calendar-toolbar">
-            <div className="calendar-nav">
-              <button aria-label="Previous period" title="Previous (p)" onClick={() => go({ anchor: step(view, anchor, -1) })}>
-                ←
-              </button>
-              <button title="Today (t)" onClick={() => go({ anchor: localDay() })}>
-                Today
-              </button>
-              <button aria-label="Next period" title="Next (n)" onClick={() => go({ anchor: step(view, anchor, 1) })}>
-                →
-              </button>
-              <h2 className="calendar-range" aria-live="polite">
-                {rangeLabel(view, anchor)}
-              </h2>
-            </div>
-            <div className="view-tabs" role="group" aria-label="Calendar view">
-              {views.map(([value, label, key]) => (
+          <header className="view-header">
+            <div className="view-header-title">
+              <h1 aria-live="polite">{anchor ? rangeLabel(view, anchor) : "Calendar"}</h1>
+              <div className="calendar-nav">
                 <button
-                  key={value}
-                  className={`view-tab${view === value ? " active" : ""}`}
-                  aria-pressed={view === value}
-                  title={`${label} (${key})`}
-                  onClick={() => go({ view: value })}
+                  type="button"
+                  className="icon-button"
+                  aria-label="Previous period"
+                  aria-keyshortcuts="p"
+                  title="Previous (P)"
+                  disabled={!anchor}
+                  onClick={() => go({ anchor: step(view, anchor, -1) })}
                 >
-                  {label}
+                  <CaretLeft size={16} aria-hidden="true" />
                 </button>
-              ))}
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label="Next period"
+                  aria-keyshortcuts="n"
+                  title="Next (N)"
+                  disabled={!anchor}
+                  onClick={() => go({ anchor: step(view, anchor, 1) })}
+                >
+                  <CaretRight size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="quiet"
+                  aria-keyshortcuts="t"
+                  title="Today (T)"
+                  disabled={!anchor}
+                  onClick={() => go({ anchor: localDay() })}
+                >
+                  Today
+                </button>
+              </div>
             </div>
-          </div>
-          <div className="calendar-filters" role="group" aria-label="Calendars shown">
-            {calendars.map((c) => (
-              <label key={c.id} className={`calendar-filter calendar-color-${c.color}`}>
-                <input
-                  type="checkbox"
-                  checked={!hidden.includes(c.id)}
-                  onChange={(e) =>
-                    go({
-                      hidden: e.target.checked ? hidden.filter((id) => id !== c.id) : [...hidden, c.id],
-                    })
-                  }
-                />
-                <span>
-                  {c.name}
-                  {c.kind === "personal" && c.access !== "owner" && <small> · shared</small>}
+            <div className="toolbar-actions">
+              <div className="segmented" role="group" aria-label="Calendar view">
+                {views.map(([value, label, key]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    aria-pressed={view === value}
+                    aria-keyshortcuts={key}
+                    title={`${label} (${key.toUpperCase()})`}
+                    onClick={() => go({ view: value })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {canWrite && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!anchor || !calendars?.some((c) => c.access !== "view")}
+                  onClick={() => {
+                    setCreating(
+                      today >= days[0]! && today <= days.at(-1)!
+                        ? today
+                        : view === "month"
+                          ? `${anchor.slice(0, 7)}-01`
+                          : days[0]!,
+                    );
+                    createDialog.current?.showModal();
+                  }}
+                >
+                  <Plus size={14} weight="bold" aria-hidden="true" />
+                  New event
+                </button>
+              )}
+            </div>
+          </header>
+          {!anchor || !calendars ? (
+            pending
+          ) : (
+            <>
+              {error && (
+                <p className="notice danger" role="alert">
+                  <Warning size={16} aria-hidden="true" />
+                  <span>{error}</span>
+                  <button type="button" className="quiet" onClick={() => setRevision((n) => n + 1)}>
+                    Retry
+                  </button>
+                </p>
+              )}
+              {truncated && (
+                <p className="notice warn" role="status">
+                  <Warning size={16} aria-hidden="true" />
+                  <span>
+                    Too many events to show at once. Choose a shorter view or hide a calendar.
+                  </span>
+                </p>
+              )}
+              {allHidden && view !== "agenda" && (
+                <p className="notice" role="status">
+                  <EyeSlash size={16} aria-hidden="true" />
+                  <span>All calendars are hidden. Events you are invited to still appear.</span>
+                  {showAll}
+                </p>
+              )}
+              <div className="view-body calendar-surface" aria-busy={loading}>
+                {view === "month" && (
+                  <MonthView
+                    days={days}
+                    anchor={anchor}
+                    today={today}
+                    occurrences={occurrences}
+                    chip={chip}
+                    onDay={(day) => go({ view: "week", anchor: day })}
+                    onMore={(day) => go({ view: "agenda", anchor: day })}
+                  />
+                )}
+                {view === "week" && (
+                  <WeekView
+                    days={days}
+                    today={today}
+                    occurrences={occurrences}
+                    chip={chip}
+                    eventButton={eventButton}
+                  />
+                )}
+                {view === "agenda" && (
+                  <AgendaView
+                    days={days}
+                    today={today}
+                    occurrences={occurrences}
+                    eventButton={eventButton}
+                    nameOf={nameOf}
+                    loading={loading}
+                    showAll={allHidden ? showAll : null}
+                  />
+                )}
+              </div>
+              <div className="view-footer">
+                <span>Times shown in {browserTimeZone()}</span>
+                <span className="calendar-shortcuts keys-hint">
+                  <span>
+                    <kbd>T</kbd> today
+                  </span>
+                  <span>
+                    <kbd>P</kbd> <kbd>N</kbd> previous, next
+                  </span>
+                  <span>
+                    <kbd>M</kbd> <kbd>W</kbd> <kbd>A</kbd> month, week, agenda
+                  </span>
                 </span>
-              </label>
-            ))}
-            <span className="calendar-shortcuts" aria-hidden="true">
-              <kbd>t</kbd> today · <kbd>n</kbd>/<kbd>p</kbd> move · <kbd>m</kbd> <kbd>w</kbd> <kbd>a</kbd> views
-            </span>
-          </div>
-          {error && <p role="alert">{error}</p>}
-          {truncated && (
-            <p className="record-caption" role="status">
-              Too many events to show at once; narrow the view or hide a calendar.
-            </p>
+              </div>
+            </>
           )}
-          <div aria-busy={loading} className="calendar-surface">
-            {view === "month" && (
-              <MonthView
-                days={days}
-                anchor={anchor}
-                today={today}
-                occurrences={occurrences}
-                chip={chip}
-                onDay={(day) => go({ view: "week", anchor: day })}
-                onMore={(day) => go({ view: "agenda", anchor: day })}
-              />
-            )}
-            {view === "week" && (
-              <WeekView days={days} today={today} occurrences={occurrences} chip={chip} colorOf={colorOf} open={open} nameOf={nameOf} />
-            )}
-            {view === "agenda" && (
-              <AgendaView days={days} today={today} occurrences={occurrences} chip={chip} loading={loading} />
-            )}
-          </div>
         </>
       )}
       <Dialog
         ref={createDialog}
+        className="record-dialog"
         aria-labelledby="calendar-create-title"
         onClose={() => setCreating(null)}
       >
         {creating !== null && calendars && (
-          <div>
-            <h2 id="calendar-create-title">New event</h2>
-            <p className="record-caption">Saved to the selected calendar. Attendees see it on their own calendar.</p>
-            <EventForm
-              key={creating}
-              actions={actions}
-              calendars={calendars}
-              event={null}
-              day={creating}
-              onCancel={() => createDialog.current?.close()}
-              onSaved={(result) => {
-                createDialog.current?.close();
-                setRevision((n) => n + 1);
-                records?.open({ module: "calendar", type: "event", id: result.id });
-              }}
-            />
-          </div>
-        )}
-      </Dialog>
-      <Dialog
-        ref={settingsDialog}
-        aria-labelledby="calendar-settings-title"
-        onClose={() => setSettingsFor(null)}
-      >
-        {settingsFor !== null && calendars && (
-          <CalendarSettings
+          <EventForm
+            key={creating}
+            heading={
+              <>
+                <h2 id="calendar-create-title">New event</h2>
+                <p>Saved to the calendar you choose. Members you invite see it on their own calendar.</p>
+              </>
+            }
             actions={actions}
             calendars={calendars}
-            initialId={settingsFor}
-            confirm={confirm}
-            onChanged={() => setListRevision((n) => n + 1)}
-            onClose={() => settingsDialog.current?.close()}
+            event={null}
+            day={creating}
+            onCancel={() => createDialog.current?.close()}
+            onSaved={(result) => {
+              createDialog.current?.close();
+              setRevision((n) => n + 1);
+              records?.open({ module: "calendar", type: "event", id: result.id });
+            }}
           />
         )}
       </Dialog>
     </section>
   );
 }
-
-const weekdayHeadings = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 function MonthView({
   days,
@@ -390,11 +610,26 @@ function MonthView({
   anchor: string;
   today: string;
   occurrences: Occurrence[];
-  chip(o: Occurrence, compact?: boolean): ReactNode;
+  chip(o: Occurrence): ReactNode;
   onDay(day: string): void;
   onMore(day: string): void;
 }) {
   const month = anchor.slice(0, 7);
+  // The six week rows share the height; each day shows the event lines that fit.
+  const grid = useRef<HTMLDivElement>(null);
+  const [lines, setLines] = useState(3);
+  useLayoutEffect(() => {
+    const element = grid.current;
+    if (!element) return;
+    const measure = () =>
+      setLines(
+        Math.max(1, Math.floor((element.clientHeight / 6 - DAY_HEAD_PX) / EVENT_LINE_PX)),
+      );
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   return (
     <div className="calendar-month">
       <div className="calendar-weekdays" aria-hidden="true">
@@ -402,22 +637,28 @@ function MonthView({
           <span key={d}>{d}</span>
         ))}
       </div>
-      <div className="calendar-month-grid" role="grid" aria-label={`Events in ${format.day(anchor, { month: "long", year: "numeric" })}`}>
+      <div
+        ref={grid}
+        className="calendar-month-grid"
+        role="grid"
+        aria-label={`Events in ${format.day(anchor, { month: "long", year: "numeric" })}`}
+      >
         {Array.from({ length: 6 }, (_, week) => (
           <div role="row" key={week} className="calendar-month-row">
             {days.slice(week * 7, week * 7 + 7).map((day) => {
               const items = occurrences
                 .filter((o) => onDay(o, day))
                 .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.start.localeCompare(b.start));
-              const shown = items.slice(0, 3);
+              const shown = items.length > lines ? items.slice(0, lines - 1) : items;
               return (
                 <div
                   role="gridcell"
                   key={day}
                   className={`calendar-day${day.startsWith(month) ? "" : " outside"}${day === today ? " today" : ""}`}
-                  aria-label={`${format.day(day, { weekday: "long", month: "long", day: "numeric" })}: ${items.length} events`}
+                  aria-label={`${format.day(day, { weekday: "long", month: "long", day: "numeric" })}: ${items.length} ${items.length === 1 ? "event" : "events"}`}
                 >
                   <button
+                    type="button"
                     className="calendar-day-number"
                     aria-label={`Show the week of ${format.day(day, { month: "long", day: "numeric" })}`}
                     aria-current={day === today ? "date" : undefined}
@@ -425,10 +666,17 @@ function MonthView({
                   >
                     <time dateTime={day}>{Number(day.slice(8))}</time>
                   </button>
-                  {shown.map((o) => chip(o, true))}
+                  {shown.map(chip)}
                   {items.length > shown.length && (
-                    <button className="calendar-more" onClick={() => onMore(day)}>
-                      +{items.length - shown.length} more
+                    <button
+                      type="button"
+                      className="calendar-more"
+                      aria-label={`${items.length - shown.length} more, show the agenda from ${format.day(day, { month: "long", day: "numeric" })}`}
+                      title="Show the agenda from this day"
+                      onClick={() => onMore(day)}
+                    >
+                      +{items.length - shown.length}
+                      <span> more</span>
                     </button>
                   )}
                 </div>
@@ -474,97 +722,121 @@ function WeekView({
   today,
   occurrences,
   chip,
-  colorOf,
-  open,
-  nameOf,
+  eventButton,
 }: {
   days: string[];
   today: string;
   occurrences: Occurrence[];
-  chip(o: Occurrence, compact?: boolean): ReactNode;
-  colorOf(o: Occurrence): string;
-  open(o: Occurrence): void;
-  nameOf(o: Occurrence): string;
+  chip(o: Occurrence): ReactNode;
+  eventButton: EventButton;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
-    if (scroller.current) scroller.current.scrollTop = 7 * HOUR_PX;
+    // Open at 7:00, with room for its label under the sticky headings.
+    if (scroller.current) scroller.current.scrollTop = 7 * HOUR_PX - 12;
     const timer = setInterval(() => setNow(new Date()), 60_000);
     return () => clearInterval(timer);
   }, []);
+  // Below 700px (calendar.css) the week scrolls sideways and shows as many whole days of at
+  // least 640px / 7 as fit beside the hour gutter. The width is the scrollport's, without the
+  // scrollbar, so no day is cut at either end of the scroll.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const size = () => {
+      const width = element.clientWidth - GUTTER_PX;
+      const fit = Math.min(7, Math.max(1, Math.floor(width / ((640 - GUTTER_PX) / 7))));
+      element.style.setProperty("--calendar-day", `${width / fit}px`);
+    };
+    size();
+    const observer = new ResizeObserver(size);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  // A narrow screen scrolls the week sideways, a whole day at a time: start at today's column.
+  useEffect(() => {
+    const element = scroller.current;
+    const columns = element?.querySelectorAll<HTMLElement>(".calendar-week-day");
+    const column = columns?.[Math.max(days.indexOf(today), 0)];
+    if (element && column) element.scrollLeft = column.offsetLeft - columns[0]!.offsetLeft;
+  }, [today]);
   const allDay = occurrences.filter((o) => o.allDay || coveredDays(o).first !== coveredDays(o).last);
   const timed = occurrences.filter((o) => !allDay.includes(o));
+  // A block is never shorter than one line, so lanes treat it as that long.
+  const minimum = (MIN_BLOCK_PX / HOUR_PX) * 3_600_000;
   return (
-    <div className="calendar-week">
-      <div className="calendar-week-head" role="row">
-        <span aria-hidden="true" />
-        {days.map((day) => (
-          <div key={day} role="columnheader" className={day === today ? "today" : undefined} aria-current={day === today ? "date" : undefined}>
-            <small>{format.day(day, { weekday: "short" })}</small>
-            <time dateTime={day}>{Number(day.slice(8))}</time>
-          </div>
-        ))}
-      </div>
-      <div className="calendar-week-allday" aria-label="All-day and multi-day events">
-        <span className="calendar-hour-label">All day</span>
-        {days.map((day) => (
-          <div key={day}>{allDay.filter((o) => onDay(o, day)).map((o) => chip(o, true))}</div>
-        ))}
-      </div>
-      <div className="calendar-week-scroll" ref={scroller}>
-        <div className="calendar-week-grid" style={{ height: 24 * HOUR_PX }}>
-          <div className="calendar-hours" aria-hidden="true">
-            {Array.from({ length: 24 }, (_, hour) => (
-              <span key={hour} style={{ top: hour * HOUR_PX }}>
-                {hour === 0 ? "" : new Intl.DateTimeFormat(undefined, { hour: "numeric" }).format(new Date(2000, 0, 1, hour))}
-              </span>
-            ))}
-          </div>
-          {days.map((day) => {
-            const start = dayStart(day).getTime();
-            const end = dayStart(shiftDay(day, 1)).getTime();
-            const items = timed
-              .filter((o) => Date.parse(o.start) < end && Date.parse(o.end) > start)
-              .map((o) => ({
-                o,
-                start: Math.max(Date.parse(o.start), start),
-                end: Math.min(Math.max(Date.parse(o.end), Date.parse(o.start) + 15 * 60_000), end),
-              }));
-            const layout = lanes(items);
-            const minutes = (now.getTime() - start) / 60_000;
-            return (
-              <div key={day} className={`calendar-week-day${day === today ? " today" : ""}`} aria-label={format.day(day, { weekday: "long", month: "long", day: "numeric" })} role="group">
-                {items.map(({ o, start: s, end: e }, index) => {
-                  const place = layout[index]!;
-                  const top = ((s - start) / 3_600_000) * HOUR_PX;
-                  const height = Math.max(((e - s) / 3_600_000) * HOUR_PX, 18);
-                  return (
-                    <button
-                      key={`${o.eventId}:${o.occurrenceDate}`}
-                      className={`calendar-block calendar-color-${colorOf(o)}${o.invitation ? " invitation" : ""}${o.myResponse === "declined" ? " declined" : ""}${o.myResponse === "needs_action" ? " unanswered" : ""}`}
-                      style={{
-                        top,
-                        height,
-                        left: `calc(${(place.lane / place.lanes) * 100}% + 2px)`,
-                        width: `calc(${100 / place.lanes}% - 4px)`,
-                      }}
-                      aria-label={`${o.title}, ${whenLabel(o)}, ${nameOf(o)}${o.myResponse ? `, ${responseLabels[o.myResponse]}` : ""}`}
-                      onClick={() => open(o)}
-                    >
-                      <strong>{o.title}</strong>
-                      {height > 30 && <time dateTime={o.start}>{whenLabel(o)}</time>}
-                      {height > 48 && o.location && <small>{o.location}</small>}
-                    </button>
-                  );
-                })}
-                {day === today && minutes >= 0 && minutes < 1440 && (
-                  <span className="calendar-now" style={{ top: (minutes / 60) * HOUR_PX }} aria-hidden="true" />
-                )}
-              </div>
-            );
-          })}
+    <div
+      className="calendar-week"
+      ref={scroller}
+      style={{ "--calendar-hour": `${HOUR_PX}px` } as CSSProperties}
+    >
+      <div className="calendar-week-top">
+        <div className="calendar-week-head">
+          <span aria-hidden="true" />
+          {days.map((day) => (
+            <div key={day} className={day === today ? "today" : undefined} aria-current={day === today ? "date" : undefined}>
+              <small>{format.day(day, { weekday: "short" })}</small>
+              <time dateTime={day}>{Number(day.slice(8))}</time>
+            </div>
+          ))}
         </div>
+        <div className="calendar-week-allday" role="group" aria-label="All-day and multi-day events">
+          <span>All day</span>
+          {days.map((day) => (
+            <div key={day}>{allDay.filter((o) => onDay(o, day)).map(chip)}</div>
+          ))}
+        </div>
+      </div>
+      <div className="calendar-week-grid" style={{ height: 24 * HOUR_PX }}>
+        <div className="calendar-hours" aria-hidden="true">
+          {Array.from({ length: 23 }, (_, n) => (
+            <span key={n} style={{ top: (n + 1) * HOUR_PX }}>
+              {format.hour(n + 1)}
+            </span>
+          ))}
+        </div>
+        {days.map((day) => {
+          const start = dayStart(day).getTime();
+          const end = dayStart(shiftDay(day, 1)).getTime();
+          const items = timed
+            .filter((o) => Date.parse(o.start) < end && Date.parse(o.end) > start)
+            .map((o) => ({
+              o,
+              start: Math.max(Date.parse(o.start), start),
+              end: Math.min(Math.max(Date.parse(o.end), Date.parse(o.start) + minimum), end),
+            }));
+          const layout = lanes(items);
+          const minutes = (now.getTime() - start) / 60_000;
+          return (
+            <div key={day} className={`calendar-week-day${day === today ? " today" : ""}`} aria-label={format.day(day, { weekday: "long", month: "long", day: "numeric" })} role="group">
+              {items.map(({ o, start: s, end: e }, index) => {
+                const place = layout[index]!;
+                const top = ((s - start) / 3_600_000) * HOUR_PX;
+                const height = Math.max(((e - s) / 3_600_000) * HOUR_PX, MIN_BLOCK_PX);
+                return (
+                  <button
+                    key={`${o.eventId}:${o.occurrenceDate}`}
+                    {...eventButton(o, "calendar-block")}
+                    style={{
+                      top,
+                      height,
+                      left: `calc(${(place.lane / place.lanes) * 100}% + 2px)`,
+                      width: `calc(${100 / place.lanes}% - 4px)`,
+                    }}
+                  >
+                    <strong>{o.title}</strong>
+                    {height >= 33 && <time dateTime={o.start}>{whenLabel(o)}</time>}
+                    {height >= 48 && o.location && <small>{o.location}</small>}
+                  </button>
+                );
+              })}
+              {day === today && minutes >= 0 && minutes < 1440 && (
+                <span className="calendar-now" style={{ top: (minutes / 60) * HOUR_PX }} aria-hidden="true" />
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );
@@ -574,32 +846,69 @@ function AgendaView({
   days,
   today,
   occurrences,
-  chip,
+  eventButton,
+  nameOf,
   loading,
+  showAll,
 }: {
   days: string[];
   today: string;
   occurrences: Occurrence[];
-  chip(o: Occurrence, compact?: boolean): ReactNode;
+  eventButton: EventButton;
+  nameOf(o: Occurrence): string;
   loading: boolean;
+  /** The button that shows every calendar again, when all of them are hidden. */
+  showAll: ReactNode;
 }) {
   const groups = days
     .map((day) => ({ day, items: occurrences.filter((o) => onDay(o, day)) }))
     .filter((g) => g.items.length);
   if (!groups.length && !loading)
-    return <p className="empty-message">No events in the next {days.length} days.</p>;
+    return showAll ? (
+      <div className="empty-state">
+        <EyeSlash size={20} aria-hidden="true" />
+        <h2>All calendars are hidden</h2>
+        <p>Tick a calendar in the sidebar to see its events here.</p>
+        {showAll}
+      </div>
+    ) : (
+      <div className="empty-state">
+        <CalendarBlank size={20} aria-hidden="true" />
+        <h2>Nothing scheduled</h2>
+        <p>
+          No events from <time dateTime={days[0]}>{formatDay(days[0]!)}</time> to{" "}
+          <time dateTime={days.at(-1)}>{formatDay(days.at(-1)!)}</time> on the calendars shown.
+        </p>
+      </div>
+    );
   return (
     <ol className="calendar-agenda" aria-label="Agenda">
       {groups.map(({ day, items }) => (
-        <li key={day} className={day === today ? "today" : undefined}>
-          <h3>
+        <li key={day}>
+          <h2>
             <time dateTime={day}>
-              <span>{format.day(day, { weekday: "short" })}</span>
-              <strong>{Number(day.slice(8))}</strong>
-              <small>{format.day(day, { month: "short" })}</small>
+              {format.day(day, { weekday: "long", month: "short", day: "numeric" })}
             </time>
-          </h3>
-          <div>{items.map((o) => chip(o))}</div>
+            {day === today && <span className="badge accent">Today</span>}
+          </h2>
+          <ul>
+            {items.map((o) => (
+              <li key={`${o.eventId}:${o.occurrenceDate}`}>
+                <button {...eventButton(o, "calendar-agenda-row")}>
+                  <time dateTime={o.start}>{whenLabel(o)}</time>
+                  <span className="calendar-dot" />
+                  <strong>{o.title}</strong>
+                  {o.location && <small>{o.location}</small>}
+                  {o.myResponse && (
+                    <span className={`badge${responseTones[o.myResponse]}`}>
+                      {responseLabels[o.myResponse]}
+                    </span>
+                  )}
+                  <span className="calendar-agenda-calendar">{nameOf(o)}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
         </li>
       ))}
     </ol>

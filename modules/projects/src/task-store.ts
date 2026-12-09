@@ -241,7 +241,7 @@ export async function checkParent(
   if (parent.parentId)
     throw new ActionError(
       "INVALID_INPUT",
-      "Sub-issues are one level deep; the chosen parent is already a sub-issue",
+      "Subtasks are one level deep; the chosen parent is already a subtask",
     );
   if (task.id) {
     const [child] = await ctx.tx
@@ -257,7 +257,7 @@ export async function checkParent(
     if (child)
       throw new ActionError(
         "INVALID_INPUT",
-        "A task with sub-issues cannot become a sub-issue",
+        "A task with subtasks cannot become a subtask",
       );
   }
 }

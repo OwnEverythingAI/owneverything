@@ -10,10 +10,13 @@ import {
   TaskSearchResult,
   WorkspaceMember,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { Popover } from "@owneverything/ui";
 import { CaretDown } from "@phosphor-icons/react/CaretDown";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
 import { CalendarBlank } from "@phosphor-icons/react/CalendarBlank";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { Folder } from "@phosphor-icons/react/Folder";
 import { Funnel } from "@phosphor-icons/react/Funnel";
 import { Lightning } from "@phosphor-icons/react/Lightning";
@@ -71,6 +74,18 @@ type Member = z.infer<typeof WorkspaceMember>;
 type Label = z.infer<typeof LabelRecord>;
 type Cycle = z.infer<typeof ProjectCycle>;
 type SavedView = z.infer<typeof TaskSavedView>;
+type Row = z.infer<typeof TaskSearchResult>["rows"][number];
+
+const workspaceViews = [
+  ["triage", "Triage", Tray],
+  ["my_issues", "My tasks", UserCircle],
+  ["active", "Active", Lightning],
+  ["backlog", "Backlog", Stack],
+  ["cycles", "Cycles", ListChecks],
+  ["views", "Views", Funnel],
+  ["portfolio", "Project portfolio", Folder],
+  ["calendar", "Deadline calendar", CalendarBlank],
+] as const;
 
 export function ProjectWorkspace(
   props: ModulePageProps & { actions: ActionClient },
@@ -243,115 +258,44 @@ export function ProjectWorkspace(
     [cycles],
   );
   const excludeBacklogFilter = useCallback(
-    (row: z.infer<typeof TaskSearchResult>["rows"][number]) =>
-      row.statusCategory !== "backlog",
+    (row: Row) => row.statusCategory !== "backlog",
     [],
   );
 
   const selectedProjectId = view.projectId ?? projects[0]?.id ?? "";
 
   const navigation = (
-    <nav className="project-surface-navigation project-sidebar side-nav-group" aria-label="Project views">
+    <nav className="project-sidebar side-nav-group" aria-label="Project views">
       <p className="side-nav-label">Workspace</p>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "triage" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "triage"}
-        onClick={() => {
-          change({ ...view, surface: "triage" });
-          props.navigation?.close();
-        }}
-      >
-        <Tray size={16} aria-hidden="true" />
-        <span>Triage</span>
-        {pendingTriageCount > 0 && (
-          <span className="project-sidebar-badge side-nav-count">{pendingTriageCount}</span>
-        )}
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "my_issues" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "my_issues"}
-        onClick={() => {
-          change({ ...view, surface: "my_issues" });
-          props.navigation?.close();
-        }}
-      >
-        <UserCircle size={16} aria-hidden="true" />
-        <span>My Issues</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "active" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "active"}
-        onClick={() => {
-          change({ ...view, surface: "active" });
-          props.navigation?.close();
-        }}
-      >
-        <Lightning size={16} aria-hidden="true" />
-        <span>Active</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "backlog" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "backlog"}
-        onClick={() => {
-          change({ ...view, surface: "backlog" });
-          props.navigation?.close();
-        }}
-      >
-        <Stack size={16} aria-hidden="true" />
-        <span>Backlog</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "cycles" && !view.projectScopedCycles ? " active selected" : ""}`}
-        aria-pressed={view.surface === "cycles" && !view.projectScopedCycles}
-        onClick={() => {
-          change({ ...view, surface: "cycles", projectScopedCycles: false });
-          props.navigation?.close();
-        }}
-      >
-        <ListChecks size={16} aria-hidden="true" />
-        <span>Cycles</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "views" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "views"}
-        onClick={() => {
-          change({ ...view, surface: "views" });
-          props.navigation?.close();
-        }}
-      >
-        <Funnel size={16} aria-hidden="true" />
-        <span>Views</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "portfolio" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "portfolio"}
-        onClick={() => {
-          change({ ...view, surface: "portfolio" });
-          props.navigation?.close();
-        }}
-      >
-        <Folder size={16} aria-hidden="true" />
-        <span>Project portfolio</span>
-      </button>
-      <button
-        type="button"
-        className={`side-nav-item${view.surface === "calendar" ? " active selected" : ""}`}
-        aria-pressed={view.surface === "calendar"}
-        onClick={() => {
-          change({ ...view, surface: "calendar" });
-          props.navigation?.close();
-        }}
-      >
-        <CalendarBlank size={16} aria-hidden="true" />
-        <span>Deadline calendar</span>
-      </button>
+      {workspaceViews.map(([surface, label, Icon]) => {
+        const current =
+          view.surface === surface &&
+          !(surface === "cycles" && view.projectScopedCycles);
+        return (
+          <button
+            key={surface}
+            type="button"
+            className="side-nav-item"
+            aria-current={current ? "page" : undefined}
+            onClick={() => {
+              change({
+                ...view,
+                surface,
+                ...(surface === "cycles" ? { projectScopedCycles: false } : {}),
+              });
+              props.navigation?.close();
+            }}
+          >
+            <Icon size={16} aria-hidden="true" />
+            <span>{label}</span>
+            {surface === "triage" && pendingTriageCount > 0 && (
+              <span className="project-sidebar-badge side-nav-count">
+                {pendingTriageCount}
+              </span>
+            )}
+          </button>
+        );
+      })}
 
       <div className="project-sidebar-projects">
         <div className="project-sidebar-section-head">
@@ -362,16 +306,16 @@ export function ProjectWorkspace(
             onClick={() => setProjectsExpanded((v) => !v)}
           >
             {projectsExpanded ? (
-              <CaretDown size={12} />
+              <CaretDown size={12} aria-hidden="true" />
             ) : (
-              <CaretRight size={12} />
+              <CaretRight size={12} aria-hidden="true" />
             )}
             <span>Projects</span>
           </button>
           {canWrite && (
             <button
               type="button"
-              className="project-sidebar-add"
+              className="side-nav-add"
               aria-label="New project"
               title="New project"
               onClick={() => {
@@ -380,7 +324,7 @@ export function ProjectWorkspace(
                 props.navigation?.close();
               }}
             >
-              <Plus size={13} />
+              <Plus size={13} aria-hidden="true" />
             </button>
           )}
         </div>
@@ -389,11 +333,19 @@ export function ProjectWorkspace(
             {projects.map((p) => {
               const isCurrentProject = selectedProjectId === p.id;
               const isOpen = expandedProjectId === p.id;
+              const scopedCycles =
+                view.surface === "cycles" && view.projectScopedCycles;
+              const inProject =
+                isCurrentProject &&
+                (view.surface === "workspace" ||
+                  view.surface === "milestones" ||
+                  scopedCycles);
               return (
                 <div key={p.id} className="project-sidebar-node">
                   <button
                     type="button"
-                    className={`side-nav-item project-sidebar-project${isCurrentProject && view.surface === "workspace" ? " active selected" : ""}`}
+                    className={`side-nav-item project-sidebar-project${inProject ? " selected" : ""}`}
+                    aria-expanded={isOpen}
                     onClick={() => {
                       setExpandedProjectId(isOpen ? "" : p.id);
                       change({
@@ -404,16 +356,19 @@ export function ProjectWorkspace(
                     }}
                   >
                     <span className="project-dot" aria-hidden="true" />
-                    <span className="project-sidebar-project-name">
-                      {p.name}
-                    </span>
+                    <span>{p.name}</span>
                   </button>
                   {isOpen && (
                     <div className="project-sidebar-subitems">
                       <button
                         type="button"
-                        aria-label={`${p.name} issues`}
-                        className={`side-nav-item${view.surface === "workspace" && isCurrentProject ? " active selected" : ""}`}
+                        aria-label={`${p.name} tasks`}
+                        className="side-nav-item"
+                        aria-current={
+                          view.surface === "workspace" && isCurrentProject
+                            ? "page"
+                            : undefined
+                        }
                         onClick={() => {
                           change({
                             ...view,
@@ -423,12 +378,15 @@ export function ProjectWorkspace(
                           props.navigation?.close();
                         }}
                       >
-                        Issues
+                        Tasks
                       </button>
                       <button
                         type="button"
                         aria-label={`${p.name} cycles`}
-                        className={`side-nav-item${view.surface === "cycles" && view.projectScopedCycles && isCurrentProject ? " active selected" : ""}`}
+                        className="side-nav-item"
+                        aria-current={
+                          scopedCycles && isCurrentProject ? "page" : undefined
+                        }
                         onClick={() => {
                           change({
                             ...view,
@@ -444,7 +402,12 @@ export function ProjectWorkspace(
                       <button
                         type="button"
                         aria-label={`${p.name} milestones`}
-                        className={`side-nav-item${view.surface === "milestones" && isCurrentProject ? " active selected" : ""}`}
+                        className="side-nav-item"
+                        aria-current={
+                          view.surface === "milestones" && isCurrentProject
+                            ? "page"
+                            : undefined
+                        }
                         onClick={() => {
                           change({
                             ...view,
@@ -472,6 +435,30 @@ export function ProjectWorkspace(
     setQuickCreateOpen(true);
   }
 
+  // The cross-project task views share one tracker configuration.
+  const tracker = {
+    actions,
+    Dialog,
+    workflow: defaultWorkflow,
+    members,
+    labels,
+    cycles,
+    view: surfaceIssueView,
+    change: setSurfaceIssueView,
+    revision: externalRevision + (props.records?.revision ?? 0),
+    openTask: (task: Row) =>
+      props.records?.open({ module: "projects", type: "task", id: task.id }),
+    onCreate: () => openQuickCreate(),
+  };
+  const newTask = canWrite && projects.length > 0 && (
+    <button type="button" className="primary" onClick={() => openQuickCreate()}>
+      <Plus size={14} weight="bold" aria-hidden="true" />
+      New task
+    </button>
+  );
+  const showCycles = () =>
+    change({ ...view, surface: "cycles", projectScopedCycles: false });
+
   return (
     <>
       {props.navigation ? props.navigation.render(navigation) : navigation}
@@ -494,7 +481,11 @@ export function ProjectWorkspace(
           members={members}
           labels={labels}
           {...(view.projectScopedCycles && selectedProjectId
-            ? { projectId: selectedProjectId }
+            ? {
+                projectId: selectedProjectId,
+                projectName:
+                  projects.find((p) => p.id === selectedProjectId)?.name ?? "",
+              }
             : {})}
           onCreateTask={() => openQuickCreate()}
           onCyclesChanged={() => setMetaRevision((v) => v + 1)}
@@ -504,6 +495,7 @@ export function ProjectWorkspace(
           actions={actions}
           records={props.records}
           Dialog={Dialog}
+          confirm={props.confirm}
           projects={projects}
           projectId={selectedProjectId}
           onSelectProject={(projectId) => change({ ...view, projectId })}
@@ -512,101 +504,56 @@ export function ProjectWorkspace(
           onCreateTask={() => openQuickCreate(selectedProjectId)}
         />
       ) : view.surface === "my_issues" ? (
-        <section className="module-page" aria-labelledby="my-issues-title">
-          <div className="page-heading">
-            <div>
-              <h1 id="my-issues-title">My Issues</h1>
-              <p>Issues assigned to you across all workspace projects.</p>
+        <section className="module-page" aria-labelledby="my-tasks-title">
+          <header className="view-header">
+            <div className="view-header-title">
+              <h1 id="my-tasks-title">My tasks</h1>
             </div>
-            {canWrite && projects.length > 0 && (
-              <button
-                type="button"
-                className="primary"
-                onClick={() => openQuickCreate()}
-              >
-                <Plus size={16} />
-                New issue
-              </button>
-            )}
-          </div>
+            <div className="toolbar-actions">{newTask}</div>
+          </header>
           <IssueTracker
             key="surface:my_issues"
-            actions={actions}
-            Dialog={Dialog}
-            workflow={defaultWorkflow}
-            members={members}
-            labels={labels}
-            cycles={cycles}
-            view={surfaceIssueView}
-            change={setSurfaceIssueView}
-            revision={externalRevision + (props.records?.revision ?? 0)}
+            {...tracker}
             lockedFilters={{ assignment: "mine", includeTriage: false }}
-            openTask={(task) =>
-              props.records?.open({
-                module: "projects",
-                type: "task",
-                id: task.id,
-              })
-            }
-            onCreate={() => openQuickCreate()}
-            emptyMessage="No issues assigned to you yet."
+            emptyTitle="No tasks assigned to you"
           />
         </section>
       ) : view.surface === "active" ? (
         <section className="module-page" aria-labelledby="active-title">
-          <div className="page-heading">
-            <div>
+          <header className="view-header">
+            <div className="view-header-title">
               <h1 id="active-title">
                 {activeCycle ? `Active · ${activeCycle.name}` : "Active"}
               </h1>
-              <p>
-                {activeCycle
-                  ? `${activeCycle.startDate} – ${activeCycle.endDate} · ${activeCycle.completedTasks} of ${activeCycle.totalTasks} done`
-                  : "Open, non-backlog issues currently in flight across the workspace."}
-              </p>
-            </div>
-            <div className="toolbar-actions">
-              <button
-                type="button"
-                className="quiet"
-                onClick={() =>
-                  change({ ...view, surface: "cycles", projectScopedCycles: false })
-                }
-              >
-                Cycles
-              </button>
-              {canWrite && projects.length > 0 && (
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => openQuickCreate()}
-                >
-                  <Plus size={16} />
-                  New issue
-                </button>
+              {activeCycle && (
+                <span className="view-header-meta">
+                  <time dateTime={activeCycle.startDate}>
+                    {formatDay(activeCycle.startDate)}
+                  </time>{" "}
+                  –{" "}
+                  <time dateTime={activeCycle.endDate}>
+                    {formatDay(activeCycle.endDate)}
+                  </time>{" "}
+                  · {activeCycle.completedTasks} of {activeCycle.totalTasks}{" "}
+                  done
+                </span>
               )}
             </div>
-          </div>
+            <div className="toolbar-actions">
+              <button type="button" className="quiet" onClick={showCycles}>
+                Cycles
+              </button>
+              {newTask}
+            </div>
+          </header>
           {!activeCycle && (
-            <div className="empty-cycle-callout" role="region" aria-label="No active cycle">
-              <div>
-                <strong>No cycle is currently active</strong>
-                <p>
-                  Showing open non-backlog issues. Start a cycle to focus sprint
-                  delivery and track cycle progress.
-                </p>
-              </div>
+            <div className="notice" role="region" aria-label="No active cycle">
+              <span>
+                <strong>No cycle is active.</strong> These are the open tasks
+                outside the backlog.
+              </span>
               {canWrite && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    change({
-                      ...view,
-                      surface: "cycles",
-                      projectScopedCycles: false,
-                    })
-                  }
-                >
+                <button type="button" className="quiet" onClick={showCycles}>
                   Start a cycle
                 </button>
               )}
@@ -614,84 +561,43 @@ export function ProjectWorkspace(
           )}
           <IssueTracker
             key={`surface:active:${activeCycle?.id ?? "fallback"}`}
-            actions={actions}
-            Dialog={Dialog}
-            workflow={defaultWorkflow}
-            members={members}
-            labels={labels}
-            cycles={cycles}
-            view={surfaceIssueView}
-            change={setSurfaceIssueView}
-            revision={externalRevision + (props.records?.revision ?? 0)}
+            {...tracker}
             lockedFilters={
               activeCycle
                 ? { cycleId: activeCycle.id, includeTriage: false }
                 : { includeCompleted: false, includeTriage: false }
             }
             {...(!activeCycle ? { clientFilter: excludeBacklogFilter } : {})}
-            openTask={(task) =>
-              props.records?.open({
-                module: "projects",
-                type: "task",
-                id: task.id,
-              })
-            }
-            onCreate={() => openQuickCreate()}
-            emptyMessage={
+            emptyTitle={
               activeCycle
-                ? "No issues in the active cycle yet."
-                : "No open non-backlog issues."
+                ? "No tasks in the active cycle yet"
+                : "No open tasks outside the backlog"
             }
           />
         </section>
       ) : view.surface === "backlog" ? (
         <section className="module-page" aria-labelledby="backlog-title">
-          <div className="page-heading">
-            <div>
+          <header className="view-header">
+            <div className="view-header-title">
               <h1 id="backlog-title">Backlog</h1>
-              <p>Planned work waiting to be scheduled into a cycle.</p>
             </div>
-            {canWrite && projects.length > 0 && (
-              <button
-                type="button"
-                className="primary"
-                onClick={() => openQuickCreate()}
-              >
-                <Plus size={16} />
-                New issue
-              </button>
-            )}
-          </div>
+            <div className="toolbar-actions">{newTask}</div>
+          </header>
           <IssueTracker
             key="surface:backlog"
-            actions={actions}
-            Dialog={Dialog}
-            workflow={defaultWorkflow}
-            members={members}
-            labels={labels}
-            cycles={cycles}
-            view={surfaceIssueView}
-            change={setSurfaceIssueView}
-            revision={externalRevision + (props.records?.revision ?? 0)}
+            {...tracker}
             lockedFilters={{
               statusCategory: "backlog",
               includeTriage: false,
             }}
-            openTask={(task) =>
-              props.records?.open({
-                module: "projects",
-                type: "task",
-                id: task.id,
-              })
-            }
-            onCreate={() => openQuickCreate()}
-            emptyMessage="No backlog issues."
+            emptyTitle="The backlog is empty"
           />
         </section>
       ) : view.surface === "views" ? (
         <SavedViewsSurface
           actions={actions}
           Dialog={Dialog}
+          confirm={props.confirm}
           records={props.records}
           members={members}
           labels={labels}
@@ -710,6 +616,8 @@ export function ProjectWorkspace(
         <ProjectPortfolio
           actions={actions}
           records={props.records}
+          Dialog={Dialog}
+          members={members}
           filters={view.portfolio}
           change={(portfolio) => change({ ...view, portfolio }, 240)}
           openProject={(projectId) =>
@@ -752,6 +660,7 @@ export function ProjectWorkspace(
 function SavedViewsSurface({
   actions,
   Dialog,
+  confirm,
   records,
   members,
   labels,
@@ -761,6 +670,7 @@ function SavedViewsSurface({
 }: {
   actions: ActionClient;
   Dialog: ModulePageProps["Dialog"];
+  confirm: ModulePageProps["confirm"];
   records: ModulePageProps["records"];
   members: Member[];
   labels: Label[];
@@ -774,9 +684,11 @@ function SavedViewsSurface({
     IssueViewState.parse({ layout: "list" }),
   );
   const [viewName, setViewName] = useState("");
+  const [naming, setNaming] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const current = views.find((saved) => saved.id === issueView.viewId);
 
   const loadViews = useCallback(async () => {
     try {
@@ -809,8 +721,9 @@ function SavedViewsSurface({
       );
       setViews((prev) => [...prev, created]);
       setViewName("");
+      setNaming(false);
       setIssueView((prev) => ({ ...prev, viewId: created.id }));
-      setNotice(`Saved view "${created.name}".`);
+      setNotice(`Saved view “${created.name}”.`);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to save view");
     } finally {
@@ -820,6 +733,15 @@ function SavedViewsSurface({
 
   async function deleteView(view: SavedView) {
     if (saving) return;
+    if (
+      !(await confirm?.({
+        title: "Delete saved view",
+        message: `Delete “${view.name}”? Tasks stay in place.`,
+        confirmLabel: "Delete saved view",
+        tone: "danger",
+      }))
+    )
+      return;
     setSaving(true);
     setError("");
     setNotice("");
@@ -833,7 +755,7 @@ function SavedViewsSurface({
       if (issueView.viewId === view.id) {
         setIssueView((prev) => ({ ...prev, viewId: undefined }));
       }
-      setNotice(`Deleted view "${view.name}".`);
+      setNotice(`Deleted view “${view.name}”.`);
     } catch (cause) {
       setError(
         cause instanceof Error ? cause.message : "Unable to delete view",
@@ -845,24 +767,26 @@ function SavedViewsSurface({
 
   return (
     <section className="module-page" aria-labelledby="views-title">
-      <div className="page-heading">
-        <div>
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="views-title">Views</h1>
-          <p>Saved cross-project filter presets for your workspace.</p>
         </div>
-        {canWrite && (
-          <button type="button" className="primary" onClick={onCreateTask}>
-            <Plus size={16} />
-            New issue
-          </button>
-        )}
-      </div>
+        <div className="toolbar-actions">
+          {canWrite && (
+            <button type="button" className="primary" onClick={onCreateTask}>
+              <Plus size={14} weight="bold" aria-hidden="true" />
+              New task
+            </button>
+          )}
+        </div>
+      </header>
 
-      <div className="saved-views-bar">
-        <div className="saved-views-chips">
+      <div className="view-toolbar projects-views-toolbar">
+        <div className="view-tabs" role="group" aria-label="Saved views">
           <button
             type="button"
-            className={!issueView.viewId ? "active" : ""}
+            className={`view-tab${issueView.viewId ? "" : " active"}`}
+            aria-pressed={!issueView.viewId}
             onClick={() =>
               setIssueView((prev) => ({
                 ...prev,
@@ -871,58 +795,109 @@ function SavedViewsSurface({
               }))
             }
           >
-            All issues
+            All tasks
           </button>
           {views.map((saved) => (
-            <span key={saved.id} className="saved-view-chip">
-              <button
-                type="button"
-                className={issueView.viewId === saved.id ? "active" : ""}
-                onClick={() =>
-                  setIssueView((prev) => ({
-                    ...prev,
-                    viewId: saved.id,
-                    filters: saved.filters,
-                  }))
-                }
-              >
-                {saved.name}
-              </button>
-              <button
-                type="button"
-                className="quiet danger"
-                aria-label={`Delete view ${saved.name}`}
-                onClick={() => void deleteView(saved)}
-              >
-                ×
-              </button>
-            </span>
+            <button
+              key={saved.id}
+              type="button"
+              className={`view-tab${issueView.viewId === saved.id ? " active" : ""}`}
+              aria-pressed={issueView.viewId === saved.id}
+              onClick={() =>
+                setIssueView((prev) => ({
+                  ...prev,
+                  viewId: saved.id,
+                  filters: saved.filters,
+                }))
+              }
+            >
+              {saved.name}
+            </button>
           ))}
         </div>
-        <form
-          className="saved-views-create"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void saveCurrentView();
-          }}
-        >
-          <input
-            aria-label="New saved view name"
-            placeholder="Save current filters as…"
-            maxLength={60}
-            value={viewName}
-            onChange={(event) => setViewName(event.target.value)}
-          />
-          <button type="submit" disabled={!viewName.trim() || saving}>
-            Save view
-          </button>
-        </form>
+        <div className="view-toolbar-group">
+          <Popover
+            role="dialog"
+            ariaLabel="Save view"
+            align="end"
+            open={naming}
+            onOpenChange={(open) => {
+              setNaming(open);
+              if (open) setError("");
+            }}
+            trigger={
+              <button type="button" className="quiet">
+                Save view
+              </button>
+            }
+          >
+            <form
+              className="projects-popover-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveCurrentView();
+              }}
+            >
+              <label>
+                View name
+                <input
+                  aria-label="New saved view name"
+                  maxLength={60}
+                  required
+                  value={viewName}
+                  onChange={(event) => setViewName(event.target.value)}
+                />
+              </label>
+              <p className="record-caption">
+                Saves the current filters. Only you see your saved views.
+              </p>
+              {error && (
+                <p role="alert" className="notice danger">
+                  {error}
+                </p>
+              )}
+              <div className="projects-popover-actions">
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={saving}
+                  onClick={() => setNaming(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="primary"
+                  disabled={!viewName.trim() || saving}
+                >
+                  Save view
+                </button>
+              </div>
+            </form>
+          </Popover>
+          {current && (
+            <button
+              type="button"
+              className="quiet danger"
+              aria-label={`Delete view ${current.name}`}
+              disabled={saving}
+              onClick={() => void deleteView(current)}
+            >
+              Delete view
+            </button>
+          )}
+        </div>
       </div>
 
-      {error && <p role="alert">{error}</p>}
+      {error && !naming && (
+        <p role="alert" className="notice danger projects-view-notice">
+          {error}
+        </p>
+      )}
       {notice && (
-        <p role="status" className="issue-notice">
-          {notice}
+        <p role="status" className="notice success projects-view-notice">
+          <CheckCircle size={16} aria-hidden="true" />
+          <span>{notice}</span>
         </p>
       )}
 
@@ -937,6 +912,7 @@ function SavedViewsSurface({
         view={issueView}
         change={setIssueView}
         revision={revision + (records?.revision ?? 0)}
+        savedViewPicker={false}
         openTask={(task) =>
           records?.open({ module: "projects", type: "task", id: task.id })
         }

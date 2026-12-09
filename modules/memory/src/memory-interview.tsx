@@ -2,6 +2,7 @@ import { Brain } from "@phosphor-icons/react/Brain";
 import { useEffect, useRef, useState } from "react";
 import type { MemoryEntry } from "@owneverything/contracts";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { KIND_LABELS } from "./web-shared.ts";
 
 export interface InterviewQuestion {
   id: string;
@@ -22,7 +23,7 @@ export const INTERVIEW_QUESTIONS: readonly InterviewQuestion[] = [
     helper:
       "Give people and agents a crisp baseline description they can reuse across emails, docs, and proposals.",
     placeholder:
-      "We help regional businesses reach local audiences through curated weekly guides and community sponsorships…",
+      "We build scheduling software for independent repair shops. They use it to book jobs, order parts and remind customers…",
     tags: ["onboarding", "company"],
   },
   {
@@ -33,7 +34,7 @@ export const INTERVIEW_QUESTIONS: readonly InterviewQuestion[] = [
     helper:
       "Include buyer roles, company size, geography, or common triggers that make someone ready to buy.",
     placeholder:
-      "Local venues, hospitality owners, and event organizers looking for predictable weekend foot traffic…",
+      "Owner-run repair shops with two to ten technicians who lose jobs to missed calls and a paper diary…",
     tags: ["onboarding", "icp"],
   },
   {
@@ -44,7 +45,7 @@ export const INTERVIEW_QUESTIONS: readonly InterviewQuestion[] = [
     helper:
       "Agents use this entry when drafting proposals, answering pricing questions, or qualifying deals in CRM.",
     placeholder:
-      "Starter tier at $99/mo, Growth tier at $299/mo, plus a one-time onboarding package…",
+      "Two plans billed monthly per location: one for a single shop and one for groups, plus a one-off setup fee…",
     tags: ["onboarding", "pricing"],
   },
   {
@@ -68,7 +69,7 @@ export const INTERVIEW_QUESTIONS: readonly InterviewQuestion[] = [
     helper:
       "Keeps projects, deals, and agent suggestions aligned with what matters right now.",
     placeholder:
-      "Focus 100% on closing our first 10 paying customers; defer secondary integrations until after Q1…",
+      "Move every customer to the new booking page this quarter; no custom integrations until that is done…",
     tags: ["onboarding", "strategy"],
   },
   {
@@ -80,7 +81,7 @@ export const INTERVIEW_QUESTIONS: readonly InterviewQuestion[] = [
     helper:
       "Describe the steps from trigger to human approval (e.g. inbound lead triage, outreach drafting, support replies).",
     placeholder:
-      "Research new leads added to CRM, draft a personalized intro email, and pause in the Approvals Inbox for review…",
+      "Research new leads added to CRM, draft a personalized intro email, and pause in Approvals for review…",
     tags: ["onboarding", "operations"],
   },
 ];
@@ -120,13 +121,6 @@ export function buildInterviewEntries(
 const EXTERNAL_INTERVIEW_PROMPT =
   "Interview me one question at a time about our business, offerings, pricing, target customers, and operating playbooks. As we go, save each confirmed fact, decision, and playbook into OwnEverything shared memory.";
 
-const KIND_LABELS: Record<MemoryEntry["kind"], string> = {
-  fact: "Fact",
-  decision: "Decision",
-  playbook: "Playbook",
-  learning: "Learning",
-};
-
 export function MemoryInterviewDialog({
   open,
   actions,
@@ -147,13 +141,14 @@ export function MemoryInterviewDialog({
   const [saving, setSaving] = useState(false);
   const [savedIds, setSavedIds] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState("");
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [promptCopy, setPromptCopy] = useState<"" | "copied" | "failed">("");
   const idempotencyKeys = useRef(new Map<string, string>());
 
   const isReview = step >= INTERVIEW_QUESTIONS.length;
   const current = !isReview ? INTERVIEW_QUESTIONS[step]! : null;
   const drafts = buildInterviewEntries(answers, titles);
 
+  // The dialog stays mounted so closing it returns focus to the button that opened it.
   useEffect(() => {
     const node = dialogRef.current;
     if (!node) return;
@@ -164,8 +159,6 @@ export function MemoryInterviewDialog({
     }
   }, [open]);
 
-  if (!open) return null;
-
   function resetAndClose() {
     if (saving) return;
     setStep(0);
@@ -173,7 +166,7 @@ export function MemoryInterviewDialog({
     setTitles({});
     setSavedIds(new Set());
     setError("");
-    setCopiedPrompt(false);
+    setPromptCopy("");
     idempotencyKeys.current.clear();
     onClose();
   }
@@ -230,7 +223,6 @@ export function MemoryInterviewDialog({
   return (
     <Dialog
       ref={dialogRef}
-      className="memory-interview-dialog"
       aria-label="Guided business memory interview"
       aria-busy={saving}
       onCancel={(event) => {
@@ -238,74 +230,69 @@ export function MemoryInterviewDialog({
         resetAndClose();
       }}
     >
-      <div className="memory-interview-head">
-        <div>
-          <p className="eyebrow">
-            {isReview
-              ? "Final step · Review & save"
-              : `Question ${step + 1} of ${INTERVIEW_QUESTIONS.length}`}
-          </p>
-          <h2>
-            {isReview
-              ? "Review your business memory"
-              : current!.title}
-          </h2>
-        </div>
-        <span className="memory-badge">
-          {drafts.length} {drafts.length === 1 ? "entry" : "entries"} ready
-        </span>
-      </div>
-
-      <div className="memory-interview-progress" aria-hidden="true">
-        <span style={{ width: `${progressPercent}%` }} />
-      </div>
-
-      {!isReview && current ? (
-        <div className="memory-interview-step">
-          <p className="memory-interview-prompt">{current.prompt}</p>
-          <p className="record-caption">{current.helper}</p>
-          <label className="memory-form-field">
-            Your answer
-            <textarea
-              rows={5}
-              maxLength={4000}
-              placeholder={current.placeholder}
-              value={answers[current.id] ?? ""}
-              onChange={(event) =>
-                setAnswers((prev) => ({
-                  ...prev,
-                  [current.id]: event.target.value,
-                }))
-              }
-            />
-          </label>
-          <div className="memory-interview-meta">
-            <span className={`memory-badge memory-kind-${current.kind}`}>
-              Saves as {KIND_LABELS[current.kind]}
+      {open && (
+        <>
+          <header className="memory-interview-head">
+            <div>
+              {!isReview && (
+                <p className="record-caption">
+                  Question {step + 1} of {INTERVIEW_QUESTIONS.length}
+                </p>
+              )}
+              <h2>{isReview ? "Review your entries" : current!.title}</h2>
+            </div>
+            <span className="badge">
+              {drafts.length} {drafts.length === 1 ? "entry" : "entries"} ready
             </span>
-            <span className="record-caption">
-              Tags: {current.tags.map((t) => `#${t}`).join(" ")}
-            </span>
+          </header>
+
+          <div className="memory-interview-progress" aria-hidden="true">
+            <span style={{ width: `${progressPercent}%` }} />
           </div>
-        </div>
-      ) : (
-        <div className="memory-interview-review">
-          {drafts.length === 0 ? (
-            <div className="empty-state">
-              <Brain size={20} aria-hidden />
-              <h3>No answers entered yet</h3>
-              <p>
-                Go back and answer at least one question to seed your shared
-                business memory.
+
+          {!isReview && current ? (
+            <>
+              <p className="memory-interview-prompt">{current.prompt}</p>
+              <p className="record-caption">{current.helper}</p>
+              <label>
+                Your answer
+                <textarea
+                  rows={6}
+                  maxLength={4000}
+                  placeholder={current.placeholder}
+                  value={answers[current.id] ?? ""}
+                  onChange={(event) =>
+                    setAnswers((prev) => ({
+                      ...prev,
+                      [current.id]: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <p className="record-caption memory-record-meta">
+                <span className="badge">
+                  Saved as a {KIND_LABELS[current.kind].toLowerCase()}
+                </span>
+                <span>Tags: {current.tags.join(", ")}</span>
               </p>
+            </>
+          ) : drafts.length === 0 ? (
+            <div className="empty-state">
+              <Brain size={20} aria-hidden="true" />
+              <h3>No answers yet</h3>
+              <p>Go back and answer at least one question to save an entry.</p>
             </div>
           ) : (
             <ul className="memory-interview-list">
               {drafts.map((draft) => (
-                <li key={draft.questionId} className="memory-interview-item">
-                  <div className="memory-interview-item-head">
+                <li key={draft.questionId}>
+                  <div>
                     <input
-                      aria-label={`Title for ${draft.questionId}`}
+                      aria-label={`Title of the entry for "${
+                        INTERVIEW_QUESTIONS.find(
+                          (question) => question.id === draft.questionId,
+                        )!.title
+                      }"`}
                       maxLength={200}
                       value={titles[draft.questionId] ?? draft.title}
                       disabled={saving}
@@ -316,93 +303,112 @@ export function MemoryInterviewDialog({
                         }))
                       }
                     />
-                    <span className={`memory-badge memory-kind-${draft.kind}`}>
-                      {KIND_LABELS[draft.kind]}
-                    </span>
+                    <span className="badge">{KIND_LABELS[draft.kind]}</span>
                   </div>
-                  <p className="memory-entry-excerpt">{draft.body}</p>
+                  <p>{draft.body}</p>
                 </li>
               ))}
             </ul>
           )}
-        </div>
-      )}
 
-      {error && (
-        <p role="alert" className="catalog-alert">
-          {error}
-        </p>
-      )}
+          {error && (
+            <p role="alert" className="notice danger">
+              {error}
+            </p>
+          )}
 
-      <div className="memory-interview-mcp-tip">
-        <span className="record-caption">
-          Prefer a live back-and-forth with your connected AI assistant?
-        </span>
-        <div className="memory-interview-tip-actions">
-          <a href="/agents?tab=mcp" className="memory-interview-link">
-            Open MCP setup
-          </a>
-          <button
-            type="button"
-            className="quiet"
-            onClick={() => {
-              void navigator.clipboard?.writeText(EXTERNAL_INTERVIEW_PROMPT);
-              setCopiedPrompt(true);
-            }}
-          >
-            {copiedPrompt ? "Interview prompt copied" : "Copy MCP interview prompt"}
-          </button>
-        </div>
-      </div>
+          {promptCopy === "failed" && (
+            <p role="alert" className="notice warn">
+              Could not copy to the clipboard. Select the prompt here instead:
+              “{EXTERNAL_INTERVIEW_PROMPT}”
+            </p>
+          )}
 
-      <div className="dialog-actions">
-        <button
-          type="button"
-          className="quiet"
-          disabled={saving}
-          onClick={resetAndClose}
-        >
-          Cancel
-        </button>
-        {step > 0 && (
-          <button
-            type="button"
-            disabled={saving}
-            onClick={() => setStep((s) => Math.max(0, s - 1))}
-          >
-            Back
-          </button>
-        )}
-        {!isReview ? (
-          <>
+          <div className="memory-interview-tip">
+            <span className="record-caption">
+              Prefer to be interviewed by your own AI assistant?
+            </span>
+            {/* A new tab, so the answers typed so far stay in this dialog. */}
+            <a
+              href="/agents?tab=mcp"
+              target="_blank"
+              rel="noreferrer"
+              className="text-link"
+            >
+              Connect your AI
+            </a>
             <button
               type="button"
               className="quiet"
-              onClick={() => setStep((s) => s + 1)}
+              onClick={() => {
+                if (!navigator.clipboard) return setPromptCopy("failed");
+                navigator.clipboard.writeText(EXTERNAL_INTERVIEW_PROMPT).then(
+                  () => setPromptCopy("copied"),
+                  () => setPromptCopy("failed"),
+                );
+              }}
             >
-              Skip
+              {promptCopy === "copied"
+                ? "Interview prompt copied"
+                : "Copy MCP interview prompt"}
             </button>
+          </div>
+
+          <div className="dialog-actions">
             <button
               type="button"
-              className="primary"
-              onClick={() => setStep((s) => s + 1)}
+              className="quiet"
+              disabled={saving}
+              onClick={resetAndClose}
             >
-              {step === INTERVIEW_QUESTIONS.length - 1 ? "Review entries" : "Next"}
+              Cancel
             </button>
-          </>
-        ) : (
-          <button
-            type="button"
-            className="primary"
-            disabled={saving || drafts.length === 0}
-            onClick={() => void saveAll()}
-          >
-            {saving
-              ? "Saving to memory…"
-              : `Save ${drafts.length} ${drafts.length === 1 ? "entry" : "entries"}`}
-          </button>
-        )}
-      </div>
+            {step > 0 && (
+              <button
+                type="button"
+                className="quiet"
+                disabled={saving}
+                onClick={() => setStep((s) => Math.max(0, s - 1))}
+              >
+                Back
+              </button>
+            )}
+            {!isReview ? (
+              <>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => setStep((s) => s + 1)}
+                >
+                  Skip
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => setStep((s) => s + 1)}
+                >
+                  {step === INTERVIEW_QUESTIONS.length - 1
+                    ? "Review entries"
+                    : "Next"}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="primary"
+                disabled={saving || drafts.length === 0}
+                onClick={() => void saveAll()}
+              >
+                {saving
+                  ? "Saving to memory…"
+                  : drafts.length === 0
+                    ? "Save entries"
+                    : `Save ${drafts.length} ${drafts.length === 1 ? "entry" : "entries"}`}
+              </button>
+            )}
+          </div>
+        </>
+      )}
     </Dialog>
   );
 }

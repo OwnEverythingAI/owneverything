@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { z } from "zod";
 import {
   BulkTaskChanges,
@@ -8,6 +8,7 @@ import {
   WorkspaceMember,
   type TaskSearchRow,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
 import { defaultWorkflow, priorityNames, useWorkflow } from "./workflow-web.ts";
 
@@ -22,12 +23,15 @@ export function BulkTaskEditor({
   Dialog = "dialog",
   clear,
   saved,
+  children,
 }: {
   actions: ActionClient;
   selected: Row[];
   Dialog: ModulePageProps["Dialog"];
   clear(): void;
   saved(count: number): void;
+  /** One-field changes a list offers in the bar, before the full editor. */
+  children?: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [opened, setOpened] = useState(false);
@@ -205,12 +209,17 @@ export function BulkTaskEditor({
   return (
     <>
       {selected.length > 0 && (
-        <div className="work-queue-selection" aria-label="Selected tasks">
+        <div
+          className="work-queue-selection"
+          role="group"
+          aria-label="Selected tasks"
+        >
           <strong>{selected.length} selected</strong>
+          {children}
           <button type="button" onClick={open}>
             Edit selected tasks
           </button>
-          <button type="button" onClick={clear}>
+          <button type="button" className="quiet" onClick={clear}>
             Clear task selection
           </button>
           <span>Up to 50 tasks per change</span>
@@ -218,7 +227,7 @@ export function BulkTaskEditor({
       )}
       <Dialog
         ref={dialog}
-        className="record-dialog bulk-task-dialog"
+        className="record-dialog"
         aria-labelledby="bulk-task-title"
         aria-busy={busy}
         onClose={() => setOpened(false)}
@@ -232,10 +241,12 @@ export function BulkTaskEditor({
             void apply();
           }}
         >
-          <h2 id="bulk-task-title">Edit {review.length} selected tasks</h2>
+          <h2 id="bulk-task-title">
+            Edit {review.length} selected {review.length === 1 ? "task" : "tasks"}
+          </h2>
           <p className="record-caption">
-            Only the fields selected below will change. Every task must still
-            match the version shown here; the group saves together.
+            Only the fields you change are updated. The tasks save together,
+            or not at all if one was edited after you selected it.
           </p>
           <fieldset className="record-fields" disabled={busy}>
             <label>
@@ -324,11 +335,18 @@ export function BulkTaskEditor({
                 </select>
               </label>
             )}
-            {membersBusy && <small>Loading members…</small>}
-            {memberError && <p role="alert">{memberError}</p>}
+            {membersBusy && (
+              <p className="record-caption">Loading members…</p>
+            )}
+            {memberError && (
+              <p role="alert" className="form-error">
+                {memberError}
+              </p>
+            )}
             {after && (
               <button
                 type="button"
+                className="quiet"
                 disabled={membersBusy}
                 onClick={() => void moreMembers()}
               >
@@ -336,11 +354,12 @@ export function BulkTaskEditor({
               </button>
             )}
             {!canReadMembers && (
-              <small>
-                Assigning another member requires member-directory access.
-              </small>
+              <p className="record-caption">
+                Your role cannot list members, so you can only unassign tasks
+                here.
+              </p>
             )}
-            <label className="bulk-due-toggle">
+            <label className="checkbox-label">
               <input
                 type="checkbox"
                 checked={changeDue}
@@ -357,27 +376,41 @@ export function BulkTaskEditor({
                   value={dueDate}
                   onChange={(event) => setDueDate(event.target.value)}
                 />
-                <small>Leave blank to remove the due date.</small>
+                <small className="record-caption">
+                  Leave blank to remove the due date.
+                </small>
               </label>
             )}
           </fieldset>
-          <details className="bulk-task-review" open>
+          <details className="projects-bulk-review" open>
             <summary>Selected tasks · {review.length}</summary>
             <ul>
               {review.map((task) => (
                 <li key={task.id}>
-                  <strong>
-                    {task.identifier} · {task.title}
-                  </strong>
+                  <span>
+                    <span className="task-identifier">{task.identifier}</span>{" "}
+                    {task.title}
+                  </span>
                   <small>
                     {task.projectName} · {task.statusName} ·{" "}
-                    {task.dueDate ?? "No due date"} · v{task.version}
+                    {task.dueDate ? (
+                      <time dateTime={task.dueDate}>
+                        {formatDay(task.dueDate)}
+                      </time>
+                    ) : (
+                      "No due date"
+                    )}{" "}
+                    · Version {task.version}
                   </small>
                 </li>
               ))}
             </ul>
           </details>
-          {error && <p role="alert">{error}</p>}
+          {error && (
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+          )}
           <div className="dialog-actions">
             <button
               className="quiet"
@@ -388,7 +421,9 @@ export function BulkTaskEditor({
               Cancel
             </button>
             <button className="primary" disabled={busy || !hasChanges}>
-              {busy ? "Applying…" : `Apply to ${review.length} tasks`}
+              {busy
+                ? "Applying…"
+                : `Apply to ${review.length} ${review.length === 1 ? "task" : "tasks"}`}
             </button>
           </div>
         </form>

@@ -87,7 +87,7 @@ test("CRM searches beyond the first page, keeps filters on reload, and opens lin
   ).toHaveValue(target.name);
   await page.getByRole("button", { name: target.name, exact: true }).click();
   const companyPanel = page.getByRole("dialog", {
-    name: "Company details",
+    name: "Company",
     exact: true,
   });
   await expect(
@@ -101,7 +101,7 @@ test("CRM searches beyond the first page, keeps filters on reload, and opens lin
     .getByRole("region", { name: "Company deals" })
     .getByRole("button", { name: new RegExp(deal.name) })
     .click();
-  const panel = page.getByRole("dialog", { name: "Deal details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Deal", exact: true });
   await expect(
     panel.getByLabel("Company", { exact: true }).locator("option:checked"),
   ).toHaveText(target.name);
@@ -142,9 +142,11 @@ test("CRM searches beyond the first page, keeps filters on reload, and opens lin
     target.id,
   );
   await create.getByLabel("Name", { exact: true }).fill(`${prefix} expansion`);
-  await create.getByRole("button", { name: "Save deal", exact: true }).click();
+  await create.getByRole("button", { name: "Create deal", exact: true }).click();
   await expect(create).toBeHidden();
-  await expect(page.getByRole("status")).toContainText(`${prefix} expansion`);
+  await expect(
+    page.getByRole("status").filter({ hasText: "Saved deal" }),
+  ).toContainText(`${prefix} expansion`);
   await page
     .getByRole("button", { name: "Open saved deal", exact: true })
     .click();
@@ -158,6 +160,20 @@ test("CRM searches beyond the first page, keeps filters on reload, and opens lin
   await expect(page.locator(".crm-workspace tbody tr")).toHaveCount(1);
   await page.getByLabel("Filter stage", { exact: true }).selectOption("");
   await expect(page.locator(".crm-workspace tbody tr")).toHaveCount(2);
+  // Closing a record returns focus to the row that opened it.
+  const rowLink = page.getByRole("button", {
+    name: `${prefix} expansion`,
+    exact: true,
+  });
+  await rowLink.click();
+  await expect(panel).toBeVisible();
+  // An untouched record has nothing to save.
+  await expect(
+    panel.getByRole("button", { name: "Save deal", exact: true }),
+  ).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(panel).toBeHidden();
+  await expect(rowLink).toBeFocused();
   expect(errors).toEqual([]);
 });
 
@@ -186,7 +202,7 @@ test("CRM search panels preserve drafts on conflict and enforce viewer access", 
     .getByText(title, { exact: true })
     .click();
   const panel = page.getByRole("dialog", {
-    name: "Company details",
+    name: "Company",
     exact: true,
   });
   await panel.getByLabel("Name", { exact: true }).fill(`${title} draft`);
@@ -228,7 +244,7 @@ test("CRM search panels preserve drafts on conflict and enforce viewer access", 
       `/?recordModule=crm&recordType=company&recordId=${company.id}`,
     );
     const readOnly = viewer.getByRole("dialog", {
-      name: "Company details",
+      name: "Company",
       exact: true,
     });
     await expect(readOnly.getByLabel("Name", { exact: true })).toBeDisabled();

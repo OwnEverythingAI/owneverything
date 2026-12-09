@@ -50,7 +50,7 @@ export function registerTier2A2(registry) {
           await obs.page.goto(`${baseUrl}/catalog`, { waitUntil: "networkidle" });
           assert.equal(obs.page.url().includes("/login"), false, "Expected authenticated catalog load");
           await obs.page
-            .getByText("Only workspace owners can enable, disable, or configure applications.")
+            .getByText("Only workspace owners can enable, disable or configure apps.")
             .waitFor({ state: "visible" });
           assert.equal(await obs.page.getByRole("button", { name: "Enable", exact: true }).count(), 0);
           assert.equal(await obs.page.getByRole("button", { name: "Disable", exact: true }).count(), 0);

@@ -8,8 +8,7 @@ import type { ActionClient } from "@owneverything/core/web";
 export type Conversation = z.infer<typeof ChannelSummary>;
 export type Message = z.infer<typeof MessageView>;
 export type Person = z.infer<typeof MessagingMember>;
-export const errorText = (e: unknown) =>
-  e instanceof Error ? e.message : "Unable to complete this action";
+/** Every workspace member, by name. */
 export async function directory(actions: ActionClient) {
   const all: Person[] = [];
   for (;;) {
@@ -21,7 +20,8 @@ export async function directory(actions: ActionClient) {
       }),
     );
     all.push(...batch);
-    if (batch.length < 100) return all;
+    if (batch.length < 100)
+      return all.sort((a, b) => a.name.localeCompare(b.name));
   }
 }
 export function mergeMessages(old: Message[], fresh: Message[]) {
