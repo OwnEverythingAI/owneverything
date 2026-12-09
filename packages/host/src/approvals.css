@@ -1,0 +1,31 @@
+/*
+ * Rules moved unchanged from the host legacy stylesheet. They stay in the
+ * `legacy` cascade layer (below the design system) until this screen adopts
+ * the system classes; move a rule out of this block when it does, and delete
+ * the block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .approval-inbox { display: grid; gap: 16px; }
+  .approval-inbox .view-tabs { border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+  .approval-filters input { font-size: 12px; min-width: 180px; }
+  .approval-select-all { display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; color: var(--text); }
+  .approval-row { align-items: flex-start; }
+  .approval-copy { gap: 5px; }
+  .approval-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .approval-header code { font-size: 12px; font-weight: 600; }
+  .approval-status { font-size: 11px; font-weight: 600; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--sidebar); color: var(--muted); }
+  .approval-meta { font-size: 12px; color: var(--muted); }
+  .approval-meta strong { color: var(--text); font-weight: 550; }
+  .approval-reason { font-size: 12px; color: var(--text); }
+  .approval-payload { margin-top: 4px; font-size: 12px; }
+  .approval-payload summary { color: var(--muted); font-size: 12px; }
+  .approval-payload pre { margin: 6px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--sidebar); font-size: 12px; overflow-x: auto; max-height: 220px; }
+  .approval-actions { display: flex; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
+  .approval-actions button { font-size: 12px; }
+  .approval-actions button.primary, .approval-dialog-actions button.primary { background: var(--primary); color: var(--primary-text); border-color: var(--primary); }
+  .approval-dialog { display: grid; gap: 12px; min-width: 0; }
+  .approval-dialog label { display: grid; gap: 6px; font-size: 12px; }
+  .approval-dialog textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); }
+  .approval-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+}

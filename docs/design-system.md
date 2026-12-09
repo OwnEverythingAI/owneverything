@@ -13,6 +13,7 @@ the decision; this page is the working reference.
 | `packages/host/src/styles/system.css` | `system` | Shell, page frames, shared components |
 | `packages/host/src/styles/legacy.css` | `legacy` | Host screen rules that predate the system. Never add to it |
 | `packages/ui/src/styles.css`, `packages/ui/src/editor/editor.css` | none | `.oe-*` primitives and the editor |
+| `packages/host/src/<screen>.css` | none | What is specific to one host screen (Catalog, Approvals, Notifications, Audit, Team) |
 | `modules/<name>/src/*.css` | none | What is specific to one module |
 
 A later layer beats an earlier one whatever the selector specificity, and
@@ -24,8 +25,8 @@ A module owns its stylesheet and imports it from its web entry
 name (`.notes-…`) and use only the shared classes listed on this page besides.
 The host stylesheet holds no module's rules.
 
-Some module stylesheets end with an `@layer legacy { … }` block: rules moved
-unchanged out of the host stylesheet. When a screen adopts the system classes,
+Some module and host screen stylesheets end with an `@layer legacy { … }`
+block: rules moved unchanged out of the host stylesheet. When a screen adopts the system classes,
 delete its rules from that block (or move what is still specific to the screen
 above it, unlayered). Delete the block when it is empty.
 

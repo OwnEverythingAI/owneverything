@@ -1,3 +1,4 @@
+import "./notifications.css";
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Bell } from "@phosphor-icons/react/Bell";
 import { z } from "zod";

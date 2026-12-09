@@ -1,3 +1,4 @@
+import "./team.css";
 import { useEffect, useState } from "react";
 import { UsersThree } from "@phosphor-icons/react/UsersThree";
 import { z } from "zod";

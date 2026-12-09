@@ -1,0 +1,12 @@
+/*
+ * Rules moved unchanged from the host legacy stylesheet. They stay in the
+ * `legacy` cascade layer (below the design system) until this screen adopts
+ * the system classes; move a rule out of this block when it does, and delete
+ * the block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .message-home-footer { display: flex; align-items: center; justify-content: space-between; padding-top: 14px; font-size: 12px; color: var(--muted); }
+  .notification-keys { margin: 0 0 8px; }
+  .notification-row.done .notification-open { color: var(--muted); font-weight: 400; }
+}

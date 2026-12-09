@@ -1,0 +1,55 @@
+/*
+ * Rules moved unchanged from the host legacy stylesheet. They stay in the
+ * `legacy` cascade layer (below the design system) until this screen adopts
+ * the system classes; move a rule out of this block when it does, and delete
+ * the block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .audit-filters input { font-size: 12px; min-width: 0; }
+  .audit-actor-filter { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 12px; }
+  .audit-actor-filter button { font-size: 12px; }
+  .audit-row { display: block; padding: 9px 12px; border-top: 1px solid var(--border); min-width: 0; }
+  .audit-row:first-child { border-top: 0; }
+  .audit-copy { display: grid; gap: 3px; min-width: 0; }
+  .audit-copy code { font-size: 12px; overflow-wrap: anywhere; }
+  .audit-copy > span { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .audit-copy > span strong { color: var(--text); font-weight: 550; }
+  .audit-row.failed .audit-copy > span strong { color: var(--accent); }
+  .audit-copy .record-link { padding: 0; font-size: inherit; }
+  .audit-copy small { display: flex; flex-wrap: wrap; gap: 4px 10px; color: var(--muted); font-size: 11px; }
+  .audit-trail .view-tabs { margin-bottom: 10px; }
+  .audit-activity { display: grid; gap: 8px; }
+  .audit-activity > button, .audit-trail > button { justify-self: start; font-size: 12px; margin-top: 8px; }
+  .audit-retention fieldset label { display: grid; gap: 4px; }
+  .audit-copy {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: baseline;
+    gap: 2px 16px;
+  }
+  .audit-copy code {
+    color: var(--text);
+  }
+  .audit-copy > span {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: flex-end;
+    gap: 0 5px;
+    white-space: nowrap;
+  }
+  .audit-copy > small {
+    grid-column: 1 / -1;
+  }
+  .audit-row.failed .audit-copy > span strong {
+    color: var(--danger);
+  }
+  @media (max-width: 700px) {
+    .audit-copy {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .audit-copy > span {
+      justify-content: flex-start;
+    }
+  }
+}

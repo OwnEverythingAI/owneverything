@@ -1,0 +1,294 @@
+/*
+ * Rules moved unchanged from the host legacy stylesheet. They stay in the
+ * `legacy` cascade layer (below the design system) until this screen adopts
+ * the system classes; move a rule out of this block when it does, and delete
+ * the block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .catalog-page {
+    max-width: 1040px;
+  }
+  .catalog-controls {
+    display: grid;
+    gap: 12px;
+    margin: 4px 0 16px;
+  }
+  .catalog-search input {
+    width: 100%;
+    max-width: 460px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--r-md);
+    background: var(--card);
+    color: var(--text);
+    font-size: 12px;
+  }
+  .catalog-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .catalog-filter-button {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .catalog-filter-button.active,
+  .catalog-filter-button[aria-pressed="true"] {
+    background: var(--selected);
+    border-color: var(--accent);
+    color: var(--text);
+    font-weight: 550;
+  }
+  .catalog-notice {
+    margin: 0 0 12px;
+  }
+  .catalog-grid {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+  }
+  .catalog-grid > li {
+    min-width: 0;
+    display: flex;
+  }
+  .catalog-card {
+    width: 100%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 18px;
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
+    background: var(--card);
+    transition:
+      border-color var(--fast) var(--ease),
+      box-shadow var(--fast) var(--ease);
+  }
+  .catalog-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 4px 16px rgb(0 0 0 / 4%);
+  }
+  .catalog-card.enabled {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  }
+  .catalog-card-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .catalog-card-icon {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--sidebar);
+    color: var(--muted);
+  }
+  .catalog-card.enabled .catalog-card-icon {
+    background: var(--selected);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+    color: var(--accent);
+  }
+  .catalog-card-head > div {
+    min-width: 0;
+    flex: 1;
+  }
+  .catalog-card-head h3 {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0 0 6px;
+  }
+  .catalog-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .catalog-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--sidebar);
+  }
+  .catalog-badge-enabled {
+    color: var(--text);
+    border-color: var(--accent);
+    background: var(--selected);
+  }
+  .catalog-badge-configured {
+    color: #2f9e5b;
+    border-color: color-mix(in srgb, #2f9e5b 45%, var(--border));
+  }
+  .catalog-card-description {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.55;
+    flex: 1;
+  }
+  .catalog-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 10px;
+    margin-top: auto;
+    border-top: 1px solid var(--border);
+  }
+  .catalog-card-actions button {
+    font-size: 12px;
+    padding: 6px 11px;
+  }
+  .catalog-drawer {
+    width: min(560px, calc(100vw - 32px));
+  }
+  .catalog-toolbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .catalog-toolbar-actions button.primary,
+  .catalog-card-actions button.primary,
+  .catalog-secret-banner button.primary {
+    background: var(--primary);
+    color: var(--primary-text);
+    border-color: var(--primary);
+  }
+  .catalog-external-section {
+    margin-top: 28px;
+    display: grid;
+    gap: 12px;
+  }
+  .catalog-ext-version {
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .catalog-mode-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .catalog-manifest-preview {
+    display: grid;
+    gap: 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    min-width: 0;
+  }
+  .catalog-manifest-preview h3,
+  .catalog-manifest-preview h4 {
+    margin: 0;
+    font-size: 13px;
+  }
+  .catalog-capabilities-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .catalog-capabilities-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .catalog-capabilities-table th,
+  .catalog-capabilities-table td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+  }
+  .catalog-capabilities-table tr:last-child td {
+    border-bottom: 0;
+  }
+  .catalog-secret-banner {
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid var(--accent);
+    border-radius: 8px;
+    background: var(--sidebar);
+    min-width: 0;
+  }
+  .catalog-secret-banner h3,
+  .catalog-secret-banner p {
+    margin: 0;
+    font-size: 12px;
+  }
+  .catalog-secret-code {
+    display: block;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .catalog-deliveries-list {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 4px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .catalog-drawer-form {
+    display: grid;
+    gap: 14px;
+    min-width: 0;
+  }
+  .catalog-field,
+  .catalog-secret-row {
+    display: grid;
+    gap: 6px;
+    min-width: 0;
+  }
+  .catalog-drawer-form label:not(.checkbox-label) {
+    margin: 0;
+  }
+  .catalog-secret-row {
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--sidebar);
+  }
+  .catalog-secret-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .catalog-secret-status {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .catalog-field-help {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+  @media (max-width: 700px) {
+    .catalog-search input {
+      max-width: none;
+    }
+    .catalog-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+}

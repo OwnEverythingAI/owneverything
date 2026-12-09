@@ -1,3 +1,4 @@
+import "./approvals.css";
 import { useEffect, useRef, useState } from "react";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import {

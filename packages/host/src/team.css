@@ -1,0 +1,85 @@
+/*
+ * Rules moved unchanged from the host legacy stylesheet. They stay in the
+ * `legacy` cascade layer (below the design system) until this screen adopts
+ * the system classes; move a rule out of this block when it does, and delete
+ * the block when it is empty. See docs/design-system.md.
+ */
+@layer base, legacy, system;
+@layer legacy {
+  .collab-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 0;
+  }
+  .collab-row p {
+    margin: 4px 0;
+    font-size: 0.85rem;
+  }
+  .collab-grow {
+    flex: 1;
+    min-width: 180px;
+    overflow-wrap: anywhere;
+  }
+  @media (max-width: 760px) {
+    .collab-row label {
+      width: 100%;
+    }
+    
+  }
+  .team-page .team-lede {
+    color: var(--muted);
+    font-size: 13px;
+    margin-bottom: 8px;
+  }
+  .team-page .collab-card {
+    border-radius: var(--r-lg);
+    padding: 18px 20px;
+    margin: 16px 0;
+  }
+  .team-page .collab-card h2 {
+    font-size: 15px;
+    margin-bottom: 10px;
+  }
+  .team-page .collab-row {
+    align-items: flex-end;
+    padding: 10px 0;
+  }
+  .team-page .collab-row + .collab-row {
+    border-top: 1px solid var(--border);
+  }
+  .team-page .collab-row label {
+    margin: 0;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .team-page .collab-card select {
+    padding: 0 28px 0 10px;
+    background: var(--card)
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23787c87' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")
+      no-repeat right 9px center / 12px 12px;
+  }
+  .team-page .collab-card input[type="email"] {
+    width: 280px;
+  }
+  .team-page .collab-card button {
+    height: 32px;
+    margin: 0;
+    padding: 0 12px;
+    border-radius: var(--r-md);
+  }
+  .team-page .collab-grow {
+    align-self: center;
+  }
+  .team-page .collab-grow p {
+    margin: 2px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .team-page .empty-message {
+    padding: 18px 0 10px;
+    text-align: left;
+  }
+}

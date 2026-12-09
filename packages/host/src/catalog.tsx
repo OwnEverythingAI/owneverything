@@ -1,3 +1,4 @@
+import "./catalog.css";
 import {
   useEffect,
   useMemo,
