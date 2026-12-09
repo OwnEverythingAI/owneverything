@@ -1518,11 +1518,14 @@ wait
         try {
           await setupObs.page.goto(`${baseUrl}/setup`, { waitUntil: "networkidle" });
           await setupObs.page
-            .getByText(/64-character hex workspace setup code/i)
+            .getByText(/Copy the 64-character hex setup code from your server/i)
             .waitFor({ state: "visible" });
-          const pattern = await setupObs.page
-            .getByLabel("Setup code")
-            .getAttribute("pattern");
+          const setupCode = setupObs.page.getByLabel("Setup code");
+          assert.match(
+            (await setupCode.getAttribute("title")) ?? "",
+            /64-character hexadecimal setup code/i,
+          );
+          const pattern = await setupCode.getAttribute("pattern");
           assert.equal(pattern, "[a-fA-F0-9]{64}");
           setupObs.assertClean();
         } finally {
@@ -1553,24 +1556,25 @@ wait
           // 2. /approvals filtered empty copy
           await obs.page.goto(`${baseUrl}/approvals`, { waitUntil: "networkidle" });
           await obs.page
-            .getByText(/No pending approvals in this workspace/i)
+            .getByRole("heading", { name: "No pending approvals", exact: true })
             .waitFor({ state: "visible" });
 
           await obs.page.getByLabel("Agent ID").fill("agent:nonexistent-filter");
           await obs.page
-            .getByText("No approvals match these filters.")
+            .getByRole("heading", { name: "No approvals match these filters", exact: true })
             .waitFor({ state: "visible" });
 
-          // 3. /agents dark-mode .agents-danger uses theme --danger token (not light-mode #813e2b)
+          // 3. /agents dark-mode destructive button uses theme --danger token (not light-mode #813e2b)
           await obs.page.goto(`${baseUrl}/agents`, { waitUntil: "networkidle" });
           await obs.page
+            .getByRole("navigation", { name: "Agents views" })
             .getByRole("button", { name: "Registered agents", exact: true })
             .click();
+          // The agent's row opens its page; "Disable agent" is its destructive action.
           await obs.page
-            .getByRole("button", { name: /^Manage / })
-            .first()
+            .getByRole("button", { name: "E2E Agent", exact: true })
             .click();
-          const dangerBtn = obs.page.locator("button.agents-danger").first();
+          const dangerBtn = obs.page.getByRole("button", { name: "Disable agent", exact: true });
           await dangerBtn.waitFor({ state: "visible" });
           const computedColor = await dangerBtn.evaluate(
             (el) => getComputedStyle(el).color,
@@ -1578,9 +1582,10 @@ wait
           assert.notEqual(
             computedColor,
             "rgb(129, 62, 43)",
-            `Dark mode .agents-danger must not stay hardcoded light-mode #813e2b (got ${computedColor})`,
+            `Dark mode danger button must not stay hardcoded light-mode #813e2b (got ${computedColor})`,
           );
-          assert.equal(computedColor, "rgb(240, 141, 123)");
+          // --danger in the dark theme is #f0806c (packages/host/src/styles/tokens.css).
+          assert.equal(computedColor, "rgb(240, 128, 108)");
           obs.assertClean();
         } finally {
           await obs.close();

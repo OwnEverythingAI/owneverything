@@ -57,8 +57,12 @@ export function registerTier3(registry) {
           const deals = await mcp.callReadTool("crm.deal.list", {});
           assert.ok(Array.isArray(deals.rows ?? deals));
 
-          // Disable crm while keeping support enabled
-          await crmCard.getByRole("button", { name: "Disable", exact: true }).click();
+          // Disable crm (from its Configure panel) while keeping support enabled
+          await crmCard.getByRole("button", { name: "Configure", exact: true }).click();
+          await obs.page
+            .getByRole("dialog", { name: "Configure CRM" })
+            .getByRole("button", { name: "Disable app", exact: true })
+            .click();
           await obs.page.getByRole("button", { name: "Disable CRM", exact: true }).click();
           await crmCard.getByText("Disabled", { exact: true }).waitFor({ state: "visible" });
           await nav.getByRole("link", { name: "CRM", exact: true }).waitFor({ state: "detached" });
@@ -281,7 +285,16 @@ export function registerTier3(registry) {
           try {
             await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
             await obs.page.goto(`${baseUrl}/approvals`, { waitUntil: "networkidle" });
-            await obs.page.getByRole("button", { name: "Approve", exact: true }).first().click();
+            // A request is approved from its review panel, which its row opens.
+            await obs.page
+              .getByRole("table", { name: "Approval requests" })
+              .getByRole("button", { name: "support.note.create", exact: true })
+              .first()
+              .click();
+            await obs.page
+              .getByRole("dialog", { name: "Approval details" })
+              .getByRole("button", { name: "Approve", exact: true })
+              .click();
 
             await pollUntil(async () => {
               const notes = await client.action("support.note.list", { ticketId: ticket.id });
@@ -812,7 +825,11 @@ export function registerTier3(registry) {
         try {
           await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
           await obs.page.goto(`${baseUrl}/audit`, { waitUntil: "networkidle" });
-          await obs.page.getByRole("tab", { name: "Events" }).click();
+          // Events is a view in the context sidebar.
+          await obs.page
+            .getByRole("navigation", { name: "Audit views" })
+            .getByRole("button", { name: "Events", exact: true })
+            .click();
           await obs.page.getByText("workspace.approval.resolved").first().waitFor({ state: "visible" });
           obs.assertClean();
         } finally {
@@ -1004,8 +1021,8 @@ export function registerTier3(registry) {
           const memCard = obs.page.locator('[data-app-id="memory"]');
           await memCard.getByRole("button", { name: "Configure", exact: true }).click();
           const drawer = obs.page.getByRole("dialog", { name: "Configure Memory" });
-          await drawer.getByLabel("Slack Team ID", { exact: true }).fill("T01234567");
-          await drawer.getByLabel("Slack Bot Token", { exact: true }).fill(botToken);
+          await drawer.getByLabel("Slack team ID", { exact: true }).fill("T01234567");
+          await drawer.getByLabel("Slack bot token", { exact: true }).fill(botToken);
           await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
           await drawer.waitFor({ state: "hidden" });
 
@@ -1021,7 +1038,8 @@ export function registerTier3(registry) {
           }
 
           await obs.page.goto(`${baseUrl}/memory`, { waitUntil: "networkidle" });
-          await obs.page.getByRole("heading", { name: /Memory/i }).first().waitFor({ state: "visible" });
+          // The Memory page's h1 names its opening view; "Memory" is the sidebar title.
+          await obs.page.getByRole("heading", { name: "All entries", level: 1 }).waitFor({ state: "visible" });
           obs.assertClean();
         } finally {
           await obs.close();

@@ -39,6 +39,11 @@ export function registerTier1A12(registry) {
           try {
             await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
             await obs.page.goto(`${baseUrl}/catalog`, { waitUntil: "networkidle" });
+            // Installed external apps are listed in the catalog's Installed view.
+            await obs.page
+              .getByRole("navigation", { name: "Catalog views" })
+              .getByRole("button", { name: "Installed", exact: true })
+              .click();
             await obs.page.getByText(refApp.getManifest().name).first().waitFor({ state: "visible" });
             obs.assertClean();
           } finally {
@@ -206,6 +211,11 @@ export function registerTier1A12(registry) {
           try {
             await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
             await obs.page.goto(`${baseUrl}/catalog`, { waitUntil: "networkidle" });
+            // Installed external apps are listed in the catalog's Installed view.
+            await obs.page
+              .getByRole("navigation", { name: "Catalog views" })
+              .getByRole("button", { name: "Installed", exact: true })
+              .click();
             const card = obs.page.locator(`[data-external-app-id="${installed.app.id}"]`);
             await card.getByRole("button", { name: "Configure", exact: true }).click();
             const drawer = obs.page.getByRole("dialog");
@@ -214,7 +224,8 @@ export function registerTier1A12(registry) {
             await obs.page
               .getByText(`${refApp.getManifest().name} configuration saved.`)
               .waitFor({ state: "visible" });
-            await drawer.getByText(/Saved \(encrypted/).waitFor({ state: "visible" });
+            // The stored secret is reported by a "Saved" badge beside its field.
+            await drawer.getByText("Saved", { exact: true }).waitFor({ state: "visible" });
             await drawer.getByRole("button", { name: "Close", exact: true }).click();
             await drawer.waitFor({ state: "hidden" });
 

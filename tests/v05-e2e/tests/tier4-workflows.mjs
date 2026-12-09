@@ -162,7 +162,7 @@ export function registerTier4(registry) {
               return (runs.rows ?? runs).some((r) => r.status === "completed");
             }, { label: "Support Triager run completed" });
 
-            // 5. Verify partial update (auto) & approval queue (approve) & human approval -> Audit Events tab
+            // 5. Verify partial update (auto) & approval queue (approve) & human approval -> Audit Events view
             const { mcp } = await issueAgentMcpClient(ctx, agent.agentId, [
               "support:read",
               "support:write",
@@ -188,7 +188,16 @@ export function registerTier4(registry) {
             }, { label: "Hero loop pending note queued in Approvals Inbox" });
 
             await obs.page.goto(`${baseUrl}/approvals`, { waitUntil: "networkidle" });
-            await obs.page.getByRole("button", { name: "Approve", exact: true }).first().click();
+            // A request is approved from its review panel, which its row opens.
+            await obs.page
+              .getByRole("table", { name: "Approval requests" })
+              .getByRole("button", { name: "support.note.create", exact: true })
+              .first()
+              .click();
+            await obs.page
+              .getByRole("dialog", { name: "Approval details" })
+              .getByRole("button", { name: "Approve", exact: true })
+              .click();
 
             await pollUntil(async () => {
               const notes = await client.action("support.note.list", { ticketId: ticket.id });
@@ -198,7 +207,11 @@ export function registerTier4(registry) {
             }, { label: "Hero loop approved note executed atomically" });
 
             await obs.page.goto(`${baseUrl}/audit`, { waitUntil: "networkidle" });
-            await obs.page.getByRole("tab", { name: "Events" }).click();
+            // Events is a view in the context sidebar.
+            await obs.page
+              .getByRole("navigation", { name: "Audit views" })
+              .getByRole("button", { name: "Events", exact: true })
+              .click();
             await obs.page.getByText("workspace.approval.resolved").first().waitFor({ state: "visible" });
             obs.assertClean();
           } finally {

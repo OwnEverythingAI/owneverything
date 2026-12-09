@@ -36,7 +36,12 @@ export function registerTier1A2(registry) {
             await card.waitFor({ state: "visible" });
             const text = await card.innerText();
             assert.ok(text.includes(entry.description), `Card ${entry.id} missing description`);
-            assert.ok(text.includes(entry.starter ? "Starter" : "Catalog"));
+            // Starter apps carry a "Starter" tag; every other card carries none.
+            assert.equal(
+              await card.getByText("Starter", { exact: true }).count(),
+              entry.starter ? 1 : 0,
+              `Card ${entry.id} should ${entry.starter ? "" : "not "}be tagged Starter`,
+            );
             assert.ok(text.includes(entry.enabled ? "Enabled" : "Disabled"));
           }
           obs.assertClean();
@@ -63,7 +68,7 @@ export function registerTier1A2(registry) {
           await loginViaBrowser(obs.page, baseUrl, owner.email, owner.password);
           await obs.page.goto(`${baseUrl}/catalog`, { waitUntil: "networkidle" });
 
-          const searchBox = obs.page.getByRole("searchbox", { name: "Search applications" });
+          const searchBox = obs.page.getByRole("searchbox", { name: "Search apps" });
           await searchBox.fill("CRM");
           await obs.page.locator('[data-app-id="crm"]').waitFor({ state: "visible" });
           assert.equal(await obs.page.locator('[data-app-id="support"]').count(), 0);
@@ -79,19 +84,24 @@ export function registerTier1A2(registry) {
           await searchBox.fill("");
           assert.equal(await obs.page.locator("[data-app-id]").count(), 14);
 
-          const filterGroup = obs.page.getByRole("group", { name: "Filter applications by category" });
-          await filterGroup.getByRole("button", { name: "Starter", exact: true }).click();
+          // Categories are views in the context sidebar. The view is part of the
+          // link, so the page h1 naming it is the signal that the list changed.
+          const views = obs.page.getByRole("navigation", { name: "Catalog views" });
+          const viewTitle = (name) => obs.page.getByRole("heading", { name, level: 1, exact: true });
+          await views.getByRole("button", { name: "Starter", exact: true }).click();
+          await viewTitle("Starter apps").waitFor({ state: "visible" });
           assert.equal(await obs.page.locator("[data-app-id]").count(), 4);
 
-          await filterGroup.getByRole("button", { name: "Revenue", exact: true }).click();
+          await views.getByRole("button", { name: "Revenue", exact: true }).click();
           await obs.page.locator('[data-app-id="crm"]').waitFor({ state: "visible" });
           assert.equal(await obs.page.locator("[data-app-id]").count(), 1);
 
-          await filterGroup.getByRole("button", { name: "Support", exact: true }).click();
+          await views.getByRole("button", { name: "Support", exact: true }).click();
           await obs.page.locator('[data-app-id="support"]').waitFor({ state: "visible" });
           assert.equal(await obs.page.locator("[data-app-id]").count(), 1);
 
-          await filterGroup.getByRole("button", { name: "All", exact: true }).click();
+          await views.getByRole("button", { name: "All apps", exact: true }).click();
+          await viewTitle("All apps").waitFor({ state: "visible" });
           assert.equal(await obs.page.locator("[data-app-id]").count(), 14);
           obs.assertClean();
         } finally {
@@ -136,7 +146,7 @@ export function registerTier1A2(registry) {
             "alive",
           );
 
-          await nav.getByRole("link", { name: "Overview", exact: true }).click();
+          await nav.getByRole("link", { name: "Home", exact: true }).click();
           await obs.page
             .locator('[aria-label="Workspace views"]')
             .getByRole("button", { name: "CRM next steps", exact: true })
@@ -146,7 +156,12 @@ export function registerTier1A2(registry) {
           await nav.getByRole("link", { name: "CRM", exact: true }).waitFor({ state: "visible" });
 
           await nav.getByRole("link", { name: "App Catalog", exact: true }).click();
-          await crmCard.getByRole("button", { name: "Disable", exact: true }).click();
+          // An enabled app is disabled from its Configure panel, behind the same confirmation.
+          await crmCard.getByRole("button", { name: "Configure", exact: true }).click();
+          await obs.page
+            .getByRole("dialog", { name: "Configure CRM" })
+            .getByRole("button", { name: "Disable app", exact: true })
+            .click();
           await obs.page.getByRole("button", { name: "Disable CRM", exact: true }).click();
           await crmCard.getByText("Disabled").waitFor({ state: "visible" });
           await nav.getByRole("link", { name: "CRM", exact: true }).waitFor({ state: "detached" });
@@ -182,8 +197,8 @@ export function registerTier1A2(registry) {
           await drawer.waitFor({ state: "visible" });
 
           await drawer.getByLabel("Default SLA (hours)", { exact: true }).fill("12");
-          await drawer.getByLabel("Escalation Webhook URL", { exact: true }).fill("https://hooks.example.test/support");
-          await drawer.getByLabel("Webhook Signing Secret", { exact: true }).fill(secretValue);
+          await drawer.getByLabel("Escalation webhook URL", { exact: true }).fill("https://hooks.example.test/support");
+          await drawer.getByLabel("Webhook signing secret", { exact: true }).fill(secretValue);
           await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
 
           await drawer.waitFor({ state: "hidden" });
@@ -195,11 +210,12 @@ export function registerTier1A2(registry) {
 
           assert.equal(await drawer.getByLabel("Default SLA (hours)", { exact: true }).inputValue(), "12");
           assert.equal(
-            await drawer.getByLabel("Escalation Webhook URL", { exact: true }).inputValue(),
+            await drawer.getByLabel("Escalation webhook URL", { exact: true }).inputValue(),
             "https://hooks.example.test/support",
           );
-          assert.equal(await drawer.getByLabel("Webhook Signing Secret", { exact: true }).inputValue(), "");
-          assert.ok((await drawer.innerText()).includes("Saved (encrypted — hidden)"));
+          assert.equal(await drawer.getByLabel("Webhook signing secret", { exact: true }).inputValue(), "");
+          // The stored secret is reported by a "Saved" badge beside its empty field.
+          await drawer.getByText("Saved", { exact: true }).waitFor({ state: "visible" });
 
           const domLeaked = await obs.page.evaluate(
             (needle) =>
@@ -265,9 +281,9 @@ export function registerTier1A2(registry) {
 
           // Explicitly clear secret via checkbox
           await supportCard.getByRole("button", { name: "Configure", exact: true }).click();
-          await drawer.getByRole("checkbox", { name: "Clear stored secret for Webhook Signing Secret", exact: true }).check();
+          await drawer.getByRole("checkbox", { name: "Clear stored secret for Webhook signing secret", exact: true }).check();
           assert.equal(
-            await drawer.getByLabel("Webhook Signing Secret", { exact: true }).isDisabled(),
+            await drawer.getByLabel("Webhook signing secret", { exact: true }).isDisabled(),
             true,
           );
           await drawer.getByRole("button", { name: "Save configuration", exact: true }).click();
