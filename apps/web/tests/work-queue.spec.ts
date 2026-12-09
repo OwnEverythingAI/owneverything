@@ -44,18 +44,18 @@ test("work queue searches beyond one page, saves durable personal views, preserv
   const search = page.getByLabel("Search all tasks", { exact: true });
   await search.pressSequentially(prefix);
   await expect(search).toHaveValue(prefix);
-  const rows = page.locator(".work-queue-table tbody tr");
+  const rows = page.locator(".projects-queue tbody tr");
   await expect(rows).toHaveCount(50);
   await page
-    .getByRole("button", { name: "Load more work", exact: true })
+    .getByRole("button", { name: "Load more", exact: true })
     .click();
   await expect(rows).toHaveCount(100);
   await page
-    .getByRole("button", { name: "Load more work", exact: true })
+    .getByRole("button", { name: "Load more", exact: true })
     .click();
   await expect(rows).toHaveCount(125);
   await expect(
-    page.getByRole("button", { name: "Load more work", exact: true }),
+    page.getByRole("button", { name: "Load more", exact: true }),
   ).toHaveCount(0);
   // A query starts from the database, rather than filtering the loaded page.
   await search.fill(`${prefix} task 124`);
@@ -77,14 +77,17 @@ test("work queue searches beyond one page, saves durable personal views, preserv
   await page
     .getByRole("button", { name: `${prefix} task 124`, exact: true })
     .click();
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await panel.getByLabel("Status", { exact: true }).selectOption("done");
   await panel.getByRole("button", { name: "Save task", exact: true }).click();
   await expect(panel.getByText("Task saved.", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Close record panel" }).click();
   await expect(search).toHaveValue(`${prefix} task 124`);
   await expect(rows).toHaveCount(0);
-  await page.getByLabel("Include completed", { exact: true }).check();
+  // Completed tasks are one of the status filter's choices.
+  await page
+    .getByLabel("Task status filter", { exact: true })
+    .selectOption({ label: "Any status" });
   await expect(rows).toHaveCount(1);
   await page.getByRole("button", { name: "Edit view", exact: true }).click();
   await page.getByLabel("View name", { exact: true }).fill(`${prefix} renamed`);
@@ -96,8 +99,8 @@ test("work queue searches beyond one page, saves durable personal views, preserv
   ).toHaveCount(1);
   await page.reload();
   await expect(
-    page.getByLabel("Include completed", { exact: true }),
-  ).toBeChecked();
+    page.getByLabel("Task status filter", { exact: true }),
+  ).toHaveValue("any");
   await page.getByRole("button", { name: "Mine", exact: true }).click();
   await page
     .getByLabel("Saved task view", { exact: true })
@@ -119,12 +122,16 @@ test("work queue searches beyond one page, saves durable personal views, preserv
   await expect(rows).toHaveCount(50);
   // Adding the optional selection column must not shift title widths onto it
   // or push the deadline column beyond the desktop table viewport.
-  const selectCell = await page.locator("th.work-queue-select").boundingBox();
+  const selectCell = await page
+    .locator(".projects-queue th.select-col")
+    .boundingBox();
   expect(selectCell?.width).toBeLessThan(50);
   const dueCell = await page
-    .getByRole("columnheader", { name: "Due date ↑" })
+    .getByRole("columnheader", { name: "Due date", exact: true })
     .boundingBox();
-  const tableViewport = await page.locator(".work-queue-table").boundingBox();
+  const tableViewport = await page
+    .locator(".projects-queue .table-scroll")
+    .boundingBox();
   expect(dueCell).not.toBeNull();
   expect(tableViewport).not.toBeNull();
   expect(dueCell!.x + dueCell!.width).toBeLessThanOrEqual(

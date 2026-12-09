@@ -39,12 +39,17 @@ test("workspace dates hydrate with the browser's local day when it differs from 
     return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   });
   await page.reload();
-  await expect(page.locator(".work-queue .table-footer")).toContainText(day);
+  // Footers show the day in the viewer's format; the machine date is on <time>.
+  await expect(
+    page.locator(`.projects-queue .table-footer time[datetime="${day}"]`),
+  ).toBeVisible();
   const portfolioQuery = new URLSearchParams({
     "view.projects": JSON.stringify({ surface: "portfolio" }),
   });
   await page.goto(`/projects?${portfolioQuery}`);
-  await expect(page.locator(".project-portfolio .table-footer")).toContainText(day);
+  await expect(
+    page.locator(`.project-portfolio .view-footer time[datetime="${day}"]`),
+  ).toBeVisible();
   const query = new URLSearchParams({
     "view.projects": JSON.stringify({
       surface: "calendar",
@@ -52,7 +57,9 @@ test("workspace dates hydrate with the browser's local day when it differs from 
     }),
   });
   await page.goto(`/projects?${query}`);
-  const today = page.locator('.deadline-grid [aria-current="date"] time');
+  const today = page.locator(
+    '.projects-calendar-grid [aria-current="date"] time',
+  );
   await expect(today).toHaveAttribute("datetime", day);
   await expect(
     page.getByRole("group", { name: "Task deadlines by day", exact: true }),
@@ -107,12 +114,12 @@ test("deadline calendar counts a full month, pages a crowded day, edits dates an
     name: "Selected day tasks",
     exact: true,
   });
-  await expect(agenda.locator(".deadline-task-row")).toHaveCount(50);
+  await expect(agenda.locator(".projects-calendar-task")).toHaveCount(50);
   await agenda
     .getByRole("button", { name: "More tasks for this day", exact: true })
     .click();
-  await expect(agenda.locator(".deadline-task-row")).toHaveCount(51);
-  await expect(page.locator(".task-calendar")).toContainText(
+  await expect(agenda.locator(".projects-calendar-task")).toHaveCount(51);
+  await expect(page.locator(".projects-calendar")).toContainText(
     "51 matching tasks this month",
   );
   await expect(page).toHaveURL(/2028-02-29/);
@@ -135,7 +142,7 @@ test("deadline calendar counts a full month, pages a crowded day, edits dates an
     .getByRole("button")
     .filter({ hasText: "Move this deadline" })
     .click();
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await panel.getByLabel("Due date", { exact: true }).fill("2028-03-01");
   await panel.getByRole("button", { name: "Save task", exact: true }).click();
   await expect(panel.getByText("Task saved.", { exact: true })).toBeVisible();
@@ -143,11 +150,11 @@ test("deadline calendar counts a full month, pages a crowded day, edits dates an
   await expect(
     page.getByRole("button", { name: /February 29, 2028: 51 tasks/ }),
   ).toBeVisible();
-  await page.getByRole("button", { name: /March 1, 2028: 1 tasks/ }).click();
+  await page.getByRole("button", { name: /March 1, 2028: 1 task\b/ }).click();
   await expect(page.getByLabel("Deadline month", { exact: true })).toHaveValue(
     "2028-03",
   );
-  await expect(agenda.locator(".deadline-task-row")).toHaveCount(1);
+  await expect(agenda.locator(".projects-calendar-task")).toHaveCount(1);
   await expect(agenda).toContainText(extra.title);
   await page.screenshot({
     path: test.info().outputPath("owneverything-deadline-calendar-desktop.png"),

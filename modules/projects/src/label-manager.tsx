@@ -2,6 +2,7 @@ import { useRef, useState } from "react";
 import type { z } from "zod";
 import { LabelColor, LabelRecord } from "@owneverything/contracts";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { sentenceCase } from "./workflow-web.ts";
 
 type Label = z.infer<typeof LabelRecord>;
 const message = (cause: unknown) =>
@@ -48,7 +49,7 @@ export function LabelManager({
         <p className="record-caption">
           Labels are shared by every project in this workspace. Archived labels stay on existing tasks but cannot be added again.
         </p>
-        <ul className="label-manager">
+        <ul className="projects-labels">
           {labels.map((label) => (
             <li key={`${label.id}:${label.version}`}>
               <form
@@ -69,27 +70,28 @@ export function LabelManager({
                   );
                 }}
               >
-                <span className={`label-chip label-${label.color}`} aria-hidden>
-                  {" "}
-                </span>
+                <span
+                  className={`projects-label-swatch label-${label.color}`}
+                  aria-hidden="true"
+                />
                 <input name="name" aria-label={`Label name: ${label.name}`} defaultValue={label.name} maxLength={40} required />
                 <select name="color" aria-label={`Label color: ${label.name}`} defaultValue={label.color}>
                   {LabelColor.options.map((color) => (
-                    <option key={color} value={color}>{color}</option>
+                    <option key={color} value={color}>{sentenceCase(color)}</option>
                   ))}
                 </select>
                 <label className="checkbox-label">
                   <input type="checkbox" name="archived" defaultChecked={label.archived} />
                   Archived
                 </label>
-                <button disabled={busy}>Save</button>
+                <button className="quiet" disabled={busy}>Save</button>
               </form>
             </li>
           ))}
           {!labels.length && <li className="record-caption">No labels yet.</li>}
         </ul>
         <form
-          className="label-create"
+          className="projects-label-create"
           onSubmit={async (event) => {
             event.preventDefault();
             const form = event.currentTarget;
@@ -102,13 +104,21 @@ export function LabelManager({
           <input name="name" aria-label="New label name" placeholder="New label" maxLength={40} required />
           <select name="color" aria-label="New label color" defaultValue="blue">
             {LabelColor.options.map((color) => (
-              <option key={color} value={color}>{color}</option>
+              <option key={color} value={color}>{sentenceCase(color)}</option>
             ))}
           </select>
           <button className="primary" disabled={busy}>Create label</button>
         </form>
-        {error && <p role="alert">{error}</p>}
-        {status && <p role="status">{status}</p>}
+        {error && (
+          <p role="alert" className="form-error">
+            {error}
+          </p>
+        )}
+        {status && (
+          <p role="status" className="record-caption">
+            {status}
+          </p>
+        )}
         <div className="dialog-actions">
           <button className="quiet" type="button" onClick={() => dialog.current?.close()}>Close</button>
         </div>

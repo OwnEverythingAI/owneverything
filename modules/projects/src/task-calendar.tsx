@@ -2,8 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { TaskCalendarResult, TaskQueryFilters } from "@owneverything/contracts";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
+import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
+import { CaretRight } from "@phosphor-icons/react/CaretRight";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { localDate, useTaskQuery } from "./use-task-query.ts";
 import { dateLabel, monthDays, shiftMonth } from "./calendar-dates.ts";
+import { OverdueMark } from "./priority-icon.tsx";
 
 export const DeadlineView = z
   .object({
@@ -111,36 +116,50 @@ export function TaskCalendar({
       change({ ...view, month: value, day: `${value}-01` });
   }
   if (!actions.permissions.includes("project:read"))
-    return <p>Your role does not include project access.</p>;
-  if (!mounted) return <p role="status">Loading deadline calendar…</p>;
+    return (
+      <p className="module-empty">Your role does not include project access.</p>
+    );
+  if (!mounted)
+    return (
+      <p className="module-status" role="status">
+        Loading deadline calendar…
+      </p>
+    );
   return (
     <section
-      className="module-page task-calendar"
+      className="module-page projects-calendar"
       aria-labelledby="deadline-title"
     >
-      <div className="page-heading">
-        <div>
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="deadline-title">Deadline calendar</h1>
-          <p className="record-caption">
-            Project task due dates across the workspace.
-          </p>
         </div>
-        <button
-          className="quiet"
-          onClick={() => setRevision((n) => n + 1)}
-          disabled={loading || agenda.loading}
-        >
-          Refresh deadlines
-        </button>
-      </div>
-      <div className="deadline-toolbar">
-        <div className="deadline-month">
+        <div className="toolbar-actions">
           <button
+            type="button"
+            className="quiet"
+            aria-label="Refresh deadlines"
+            aria-disabled={loading || agenda.loading}
+            aria-busy={loading || agenda.loading}
+            onClick={() => {
+              if (!loading && !agenda.loading) setRevision((n) => n + 1);
+            }}
+          >
+            Refresh
+          </button>
+        </div>
+      </header>
+      <div className="view-toolbar projects-toolbar">
+        <div className="view-toolbar-group">
+          <button
+            type="button"
+            className="icon-button"
             aria-label="Previous deadline month"
+            title="Previous month"
             disabled={view.month === "1900-01"}
             onClick={() => month(shiftMonth(view.month, -1))}
           >
-            ←
+            <CaretLeft size={16} aria-hidden="true" />
           </button>
           <input
             aria-label="Deadline month"
@@ -154,13 +173,19 @@ export function TaskCalendar({
             }}
           />
           <button
+            type="button"
+            className="icon-button"
             aria-label="Next deadline month"
+            title="Next month"
             disabled={view.month === "2100-12"}
             onClick={() => month(shiftMonth(view.month, 1))}
           >
-            →
+            <CaretRight size={16} aria-hidden="true" />
           </button>
           <button
+            type="button"
+            className="quiet"
+            disabled={!agenda.today}
             onClick={() =>
               change({
                 ...view,
@@ -172,149 +197,199 @@ export function TaskCalendar({
             Today
           </button>
         </div>
-        <input
-          aria-label="Search deadline tasks"
-          maxLength={200}
-          placeholder="Find tasks or projects…"
-          value={view.query}
-          onChange={(event) => change({ ...view, query: event.target.value })}
-        />
-        <select
-          aria-label="Deadline assignment"
-          value={view.assignment}
-          onChange={(event) =>
-            change({
-              ...view,
-              assignment: DeadlineView.shape.assignment.parse(
-                event.target.value,
-              ),
-            })
-          }
-        >
-          <option value="any">All owners</option>
-          <option value="mine">Assigned to me</option>
-          <option value="unassigned">Unassigned</option>
-        </select>
-        <label>
-          <input
-            type="checkbox"
-            checked={view.includeCompleted}
+        <div className="view-toolbar-group">
+          <label className="search">
+            <MagnifyingGlass size={14} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="Search deadline tasks"
+              maxLength={200}
+              placeholder="Search tasks and projects…"
+              value={view.query}
+              onChange={(event) =>
+                change({ ...view, query: event.target.value })
+              }
+            />
+          </label>
+          <select
+            className={`quiet${view.assignment !== "any" ? " is-active" : ""}`}
+            aria-label="Deadline assignment"
+            value={view.assignment}
             onChange={(event) =>
-              change({ ...view, includeCompleted: event.target.checked })
+              change({
+                ...view,
+                assignment: DeadlineView.shape.assignment.parse(
+                  event.target.value,
+                ),
+              })
             }
-          />
-          Include completed
-        </label>
-      </div>
-      {error && <p role="alert">{error}</p>}
-      <div className="deadline-layout">
-        <div>
-          <div className="deadline-weekdays" aria-hidden="true">
-            {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day) => (
-              <span key={day}>{day}</span>
-            ))}
-          </div>
-          <div
-            className="deadline-grid"
-            role="group"
-            aria-label="Task deadlines by day"
-            aria-busy={loading}
           >
-            {days.map((day) => {
-              const count = byDate.get(day);
-              const outside = !day.startsWith(view.month);
-              const disabled =
-                day.slice(0, 7) < "1900-01" || day.slice(0, 7) > "2100-12";
+            <option value="any">Anyone</option>
+            <option value="mine">Assigned to me</option>
+            <option value="unassigned">Unassigned</option>
+          </select>
+          <label className="checkbox-label projects-toolbar-check">
+            <input
+              type="checkbox"
+              checked={view.includeCompleted}
+              onChange={(event) =>
+                change({ ...view, includeCompleted: event.target.checked })
+              }
+            />
+            Include completed
+          </label>
+        </div>
+      </div>
+      <div className="view-body projects-calendar-body projects-fit">
+        {error && (
+          <p className="notice danger" role="alert">
+            {error}
+          </p>
+        )}
+        <div className="projects-calendar-layout">
+          <div>
+            <div className="projects-calendar-weekdays" aria-hidden="true">
+              {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((day) => (
+                <span key={day}>{day}</span>
+              ))}
+            </div>
+            <div
+              className="projects-calendar-grid"
+              role="group"
+              aria-label="Task deadlines by day"
+              aria-busy={loading}
+            >
+              {days.map((day) => {
+                const count = byDate.get(day);
+                const outside = !day.startsWith(view.month);
+                const disabled =
+                  day.slice(0, 7) < "1900-01" || day.slice(0, 7) > "2100-12";
+                const overdue =
+                  day < agenda.today &&
+                  count !== undefined &&
+                  count.count > count.completed;
+                return (
+                  <button
+                    key={day}
+                    type="button"
+                    disabled={disabled}
+                    aria-label={`${dateLabel(day, { weekday: "long", month: "long", day: "numeric", year: "numeric" })}: ${loading ? "loading" : error ? "unavailable" : `${count?.count ?? 0} ${count?.count === 1 ? "task" : "tasks"}${overdue ? ", overdue" : ""}`}`}
+                    aria-pressed={day === view.day}
+                    aria-current={day === agenda.today ? "date" : undefined}
+                    className={`projects-calendar-day${outside ? " is-outside" : ""}`}
+                    onClick={() =>
+                      change({ ...view, month: day.slice(0, 7), day })
+                    }
+                  >
+                    <time dateTime={day}>{Number(day.slice(-2))}</time>
+                    <span className="projects-calendar-count">
+                      {overdue && <OverdueMark />}
+                      {loading ? "…" : error ? "?" : (count?.count ?? "")}
+                    </span>
+                    {count?.completed ? (
+                      <small>{count.completed} done</small>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <section
+            className="projects-calendar-agenda"
+            aria-label="Selected day tasks"
+          >
+            <div className="projects-calendar-agenda-heading">
+              <h2>
+                {dateLabel(view.day, {
+                  weekday: "short",
+                  month: "short",
+                  day: "numeric",
+                })}
+              </h2>
+              <span className="count">
+                {selected?.count ?? (loading ? "…" : 0)}
+              </span>
+            </div>
+            {agenda.error && (
+              <p className="notice danger" role="alert">
+                {agenda.error}
+              </p>
+            )}
+            {agenda.rows.map((task) => {
+              const assignee = task.assigneeId
+                ? (task.assigneeName ?? "Assigned member")
+                : null;
               return (
                 <button
-                  key={day}
-                  disabled={disabled}
-                  aria-label={`${dateLabel(day, { weekday: "long", month: "long", day: "numeric", year: "numeric" })}: ${loading ? "loading" : error ? "unavailable" : `${count?.count ?? 0} tasks`}`}
-                  aria-pressed={day === view.day}
-                  aria-current={day === agenda.today ? "date" : undefined}
-                  className={`${outside ? "outside " : ""}${day < agenda.today && count && count.count > count.completed ? "overdue" : ""}`}
+                  type="button"
+                  className="projects-calendar-task"
+                  key={task.id}
+                  disabled={!records}
                   onClick={() =>
-                    change({ ...view, month: day.slice(0, 7), day })
+                    records?.open({
+                      module: "projects",
+                      type: "task",
+                      id: task.id,
+                    })
                   }
                 >
-                  <time dateTime={day}>{Number(day.slice(-2))}</time>
-                  <span>
-                    {loading ? "…" : error ? "?" : (count?.count ?? "")}
+                  <span className="projects-calendar-task-title">
+                    <span className="task-identifier">{task.identifier}</span>{" "}
+                    {task.title}
                   </span>
-                  {count?.completed ? (
-                    <small>{count.completed} done</small>
-                  ) : null}
+                  <span className="projects-calendar-task-meta">
+                    <span className="projects-inline">
+                      <span
+                        className={`status-dot status-category-${task.statusCategory}`}
+                        aria-hidden="true"
+                      />
+                      <span>{task.statusName}</span>
+                    </span>
+                    <span className="projects-inline">
+                      <Avatar name={assignee} size={18} />
+                      <span>{assignee ?? "Unassigned"}</span>
+                    </span>
+                    <span className="projects-row-detail">{task.projectName}</span>
+                  </span>
                 </button>
               );
             })}
-          </div>
-          <p className="record-caption">
-            {loading
-              ? "Counting all matching tasks…"
-              : error
-                ? "Deadline counts unavailable."
-                : `${monthCount} matching tasks this month. Counts include every matching task.`}{" "}
-            Undated tasks remain in Current work.
-          </p>
+            {agenda.loading && (
+              <p className="module-status" role="status">
+                Loading day tasks…
+              </p>
+            )}
+            {!agenda.loading && !agenda.error && !agenda.rows.length && (
+              <p className="module-empty">No matching deadlines on this day.</p>
+            )}
+            {agenda.hasMore && (
+              <button
+                type="button"
+                className="quiet"
+                disabled={agenda.loading}
+                onClick={() => void agenda.loadMore()}
+              >
+                More tasks for this day
+              </button>
+            )}
+          </section>
         </div>
-        <section className="deadline-agenda" aria-label="Selected day tasks">
-          <div className="deadline-agenda-heading">
-            <h2>
-              {dateLabel(view.day, {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-              })}
-            </h2>
-            <span className="count">
-              {selected?.count ?? (loading ? "…" : 0)}
-            </span>
-          </div>
-          {agenda.error && <p role="alert">{agenda.error}</p>}
-          {agenda.rows.map((task) => (
-            <button
-              className="deadline-task-row"
-              key={task.id}
-              disabled={!records}
-              onClick={() =>
-                records?.open({ module: "projects", type: "task", id: task.id })
-              }
-            >
-              <strong>
-                <span className="task-identifier">{task.identifier}</span>{" "}
-                {task.title}
-              </strong>
-              <span>{task.projectName}</span>
-              <small>
-                <span
-                  className={`work-status work-status-${task.status} work-status-category-${task.statusCategory}`}
-                >
-                  {task.statusName}
-                </span>
-                {task.assigneeName ??
-                  (task.assigneeId ? "Assigned member" : "Unassigned")}
-              </small>
-            </button>
-          ))}
-          {agenda.loading && <p role="status">Loading day tasks…</p>}
-          {!agenda.loading && !agenda.error && !agenda.rows.length && (
-            <p className="empty-message">No matching deadlines on this day.</p>
-          )}
-          {agenda.hasMore && (
-            <button
-              disabled={agenda.loading}
-              onClick={() => void agenda.loadMore()}
-            >
-              More tasks for this day
-            </button>
-          )}
-          {agenda.rows.length > 0 && (
-            <p className="record-caption">
-              {agenda.rows.length} tasks loaded
-              {agenda.hasMore ? " · More available" : ""}
-            </p>
-          )}
-        </section>
+      </div>
+      <div className="view-footer">
+        <span>
+          {loading
+            ? "Counting matching tasks…"
+            : error
+              ? "Deadline counts are unavailable."
+              : `${monthCount} matching ${monthCount === 1 ? "task" : "tasks"} this month`}{" "}
+          · Tasks without a due date stay in Current work
+        </span>
+        {agenda.rows.length > 0 && (
+          <span>
+            {agenda.rows.length}
+            {agenda.hasMore ? "+" : ""} shown for the selected day
+          </span>
+        )}
       </div>
     </section>
   );

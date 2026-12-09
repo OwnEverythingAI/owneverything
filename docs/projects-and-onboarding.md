@@ -2,9 +2,9 @@
 
 Authenticated workspaces can create projects, add/edit tasks, assign workspace
 members and move tasks through each project's workflow (by default Backlog, To
-do, In progress, In review, Done and Cancelled). Tasks are issues: each has an
+do, In progress, In review, Done and Cancelled). Each task has an
 identifier such as `ONB-12`, a priority, labels, an optional estimate,
-sub-issues and blocking dependencies (see [Issue tracking](#issue-tracking)).
+subtasks and blocking dependencies (see [Issue tracking](#issue-tracking)).
 Board and list views use the same saved records. Viewer roles can read; editors and owners
 can write. Project status is planned, active, completed or archived. Status does
 not lock tasks or trigger additional workflows.
@@ -22,8 +22,9 @@ When Projects is installed, authenticated Home shows a dense task queue across
 projects. Mine, All open, Reviews, Overdue, Unassigned and Completed are starting
 filters. Search matches task titles, descriptions and project names on the server,
 including records beyond the first page. Assignment, status and due filters can
-be combined. Due dates sort ascending, undated last, with ID as a stable tie-breaker;
-load more work with the returned cursor. Counts describe loaded results, not an
+be combined; the status filter starts at open statuses, and **Any status** adds
+completed and cancelled tasks. Due dates sort ascending, undated last, with ID as a stable tie-breaker;
+**Load more** continues with the returned cursor. Counts describe loaded results, not an
 estimated workspace total. Changing a due date can move a task between pages;
 refresh starts a fresh live query.
 
@@ -99,11 +100,11 @@ case and one of nine palette colors; create and edit them with
 `projects.label.create` and `projects.label.update`. Archive a label instead of
 deleting it: it stays on existing tasks but cannot be added again.
 
-**Relations.** A task may have one parent in the same project. Sub-issues are
-one level deep: a sub-issue cannot have its own sub-issues and a parent cannot
-become a sub-issue. A task lists the tasks that block it in `blockedByIds`
+**Relations.** A task may have one parent in the same project. Subtasks are
+one level deep: a subtask cannot have its own subtasks and a parent cannot
+become a subtask. A task lists the tasks that block it in `blockedByIds`
 (same project); a change that would create a blocking cycle is rejected.
-`projects.task.relations` returns the parent, sub-issues, blockers and blocked
+`projects.task.relations` returns the parent, subtasks, blockers and blocked
 tasks with identifiers, statuses and status categories.
 
 **Activity.** Each create, update and workflow move records its field-level
@@ -114,7 +115,7 @@ first. Description edits are recorded without their content.
 status, or a list. The list groups by status, priority, assignee or label (a task
 with two labels appears under both) and sorts by priority, due date or newest.
 Search (including identifiers), priority, label and status-category filters run
-on the server; **Apply a saved view** reuses a personal view's filters inside the
+on the server; **Saved views** reuses a personal view's filters inside the
 current project. The layout, grouping, sort and filters are kept in the page
 address. Editors drag a card to another column to change its status. The card
 moves at once and the regular update action saves it with the card's version.
@@ -130,7 +131,7 @@ a field or while a dialog is open.
 
 **Task panel.** Besides the original fields, the panel edits priority, estimate,
 labels, the parent task and blocking tasks, and shows relations (parent,
-sub-issues, blocked by, blocks), records linked from other modules, and the
+subtasks, blocked by, blocks), records linked from other modules, and the
 activity list. Owners with `configuration:publish` use **Workflow** to rename,
 reorder, add or remove statuses, preview the effect and choose where tasks in a
 removed status go before publishing, and to load and republish an earlier
@@ -138,14 +139,24 @@ revision. Editors use **Labels** to create, rename, recolor or archive labels.
 The project dialog sets the key when creating a project and allows the one key
 change afterwards.
 
-**Writing tasks.** `status` and the issue-tracking fields are optional inputs to
+**Writing tasks.** `status` and the tracking fields are optional inputs to
 `projects.task.create` and `projects.task.update`. Create uses the workflow
 default status when `status` is omitted and no priority, labels or relations;
-update keeps the current `status` and any issue field you omit. Every update
+update keeps the current `status` and any tracking field you omit. Every update
 still needs the expected version. Task search filters by `status`,
 `statusCategory`, `priority`, `labelId` and linked `reference`, sorts by `due`,
 `priority` or `number`, and returns each row's identifier and status name;
 saved personal views store the same filters.
+
+**Triage, cycles and milestones.** **Triage** lists new tasks that wait for a
+decision. For editors, each row's menu accepts the task, declines it, marks it
+as a duplicate of another task, or snoozes it until a date. **Cycles** lists
+the workspace's cycles, active first, with their dates and progress. Select a
+cycle to see its tasks underneath and, for editors, to activate or complete
+it; completing asks where unfinished tasks go. A project's **Milestones** work
+the same way: select one to see its tasks and to edit it, and delete it from
+the edit form. Deleting a milestone leaves its tasks in the project. **Views**
+shows each saved view as a tab; **Save view** names the current filters.
 
 ## Change selected tasks together
 
@@ -328,7 +339,8 @@ open **Onboarding template settings**, edit the project name, description and or
 tasks, validate and preview, then publish. Each task has a stable key and an
 optional UTC calendar-day offset from the deal-won event. A revert publishes an
 earlier template as a new revision. Existing projects and task edits are never
-regenerated by publication, revert or upgrades.
+regenerated by publication, revert or upgrades. Closing the settings keeps an
+unpublished draft until the page is reloaded; **Reload saved template** discards it.
 
 Only owners receive `configuration:publish` in the reference host. Project write
 access does not grant publication authority. Custom hosts must grant the
@@ -364,7 +376,7 @@ materializes all revisions alongside the database, which stays authoritative.
 Choose **Project portfolio** in Projects to browse saved projects across the
 workspace. Search matches names, descriptions and permitted customer names.
 Filter by status, your ownership, unassigned ownership or overdue work. Each
-page loads 50 projects; **Load more projects** continues by ID. The displayed
+page loads 50 projects; **Load more** continues by ID. The displayed
 count is the number loaded, not a total estimate.
 
 Progress, overdue counts and next due dates include every task in each project,

@@ -7,11 +7,19 @@ import {
   type TaskSearchRow,
   type WorkspaceMember,
 } from "@owneverything/contracts";
+import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { ListChecks } from "@phosphor-icons/react/ListChecks";
 import { Plus } from "@phosphor-icons/react/Plus";
-import { IssueTracker, IssueViewState, type IssueView } from "./issue-views.tsx";
+import {
+  IssueTracker,
+  IssueViewState,
+  Progress,
+  type IssueView,
+} from "./issue-views.tsx";
 import { localDate } from "./use-task-query.ts";
-import { defaultWorkflow } from "./workflow-web.ts";
+import { defaultWorkflow, sentenceCase, stateBadge } from "./workflow-web.ts";
 
 type Cycle = z.infer<typeof ProjectCycle>;
 type Member = z.infer<typeof WorkspaceMember>;
@@ -35,6 +43,7 @@ export function CyclesView({
   members,
   labels,
   projectId,
+  projectName,
   onCreateTask,
   onCyclesChanged,
 }: {
@@ -43,7 +52,9 @@ export function CyclesView({
   Dialog: ModulePageProps["Dialog"];
   members: Member[];
   labels: Label[];
+  /** Limits the task list, not the cycles, to one project. */
   projectId?: string;
+  projectName?: string;
   onCreateTask(): void;
   onCyclesChanged?(): void;
 }) {
@@ -213,7 +224,7 @@ export function CyclesView({
       completeDialog.current?.close();
       setCompleting(null);
       setNotice(
-        `Completed ${result.completedCycle.name}${result.rolledOverCount ? ` · Rolled over ${result.rolledOverCount} unfinished ${result.rolledOverCount === 1 ? "issue" : "issues"}` : ""}.`,
+        `Completed ${result.completedCycle.name}${result.rolledOverCount ? ` · Rolled over ${result.rolledOverCount} unfinished ${result.rolledOverCount === 1 ? "task" : "tasks"}` : ""}.`,
       );
       if (result.targetCycle) setSelectedId(result.targetCycle.id);
       setRevision((v) => v + 1);
@@ -225,58 +236,63 @@ export function CyclesView({
     }
   }
 
-  if (!canRead) return <p>Your role does not include project access.</p>;
+  if (!canRead)
+    return (
+      <p className="module-empty">Your role does not include project access.</p>
+    );
 
-  const groups: Array<{ title: string; items: Cycle[] }> = [
-    { title: "Active cycle", items: activeCycle ? [activeCycle] : [] },
-    { title: "Upcoming", items: upcomingCycles },
-    { title: "Completed", items: completedCycles },
+  // Active first, then what is planned, then what is done.
+  const ordered = [
+    ...(activeCycle ? [activeCycle] : []),
+    ...upcomingCycles,
+    ...completedCycles,
   ];
+  function openCreate() {
+    setCreateFormKey((k) => k + 1);
+    setFormError("");
+    createDialog.current?.showModal();
+  }
 
   return (
     <section className="module-page cycles-view" aria-labelledby="cycles-title">
-      <div className="page-heading">
-        <div>
+      <header className="view-header">
+        <div className="view-header-title">
           <h1 id="cycles-title">Cycles</h1>
-          <p>
-            Time-boxed workspace sprints with automatic rollover for unfinished
-            work.
-          </p>
+          {projectId && projectName && (
+            <span className="view-header-meta">Tasks in {projectName}</span>
+          )}
         </div>
         <div className="toolbar-actions">
           <button
             type="button"
             className="quiet"
-            disabled={loading}
-            onClick={() => setRevision((v) => v + 1)}
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) setRevision((v) => v + 1);
+            }}
           >
             Refresh
           </button>
-          {canWrite && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setCreateFormKey((k) => k + 1);
-                setFormError("");
-                createDialog.current?.showModal();
-              }}
-            >
-              <Plus size={16} />
+          {/* An empty view offers the same action in its empty state instead. */}
+          {canWrite && cycles.length > 0 && (
+            <button type="button" className="primary" onClick={openCreate}>
+              <Plus size={14} weight="bold" aria-hidden="true" />
               New cycle
             </button>
           )}
         </div>
-      </div>
+      </header>
 
       {error && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="notice danger projects-view-notice">
           {error}
         </p>
       )}
       {notice && (
-        <p role="status" className="issue-notice">
-          {notice}
+        <p role="status" className="notice success projects-view-notice">
+          <CheckCircle size={16} aria-hidden="true" />
+          <span>{notice}</span>
         </p>
       )}
 
@@ -284,133 +300,117 @@ export function CyclesView({
         <p role="status" className="module-status">
           Loading cycles…
         </p>
-      ) : !cycles.length ? (
-        <div className="empty-state">
-          <h3>No cycles yet.</h3>
-          <p>
-            Create your first cycle to focus the team on a shared sprint window.
-          </p>
-          {canWrite && (
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setCreateFormKey((k) => k + 1);
-                setFormError("");
-                createDialog.current?.showModal();
-              }}
-            >
-              New cycle
-            </button>
-          )}
+      ) : error && !cycles.length ? null : !cycles.length ? (
+        <div className="view-body">
+          <div className="empty-state">
+            <ListChecks size={20} aria-hidden="true" />
+            <h2>No cycles yet</h2>
+            <p>
+              A cycle is a fixed window of work, such as a two-week sprint.
+              Unfinished tasks can roll over when it ends.
+            </p>
+            {canWrite && (
+              <button type="button" className="primary" onClick={openCreate}>
+                New cycle
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <>
-          <div className="cycles-groups">
-            {groups.map((group) =>
-              group.items.length ? (
-                <section
-                  key={group.title}
-                  className="cycle-group"
-                  aria-label={group.title}
-                >
-                  <h2 className="cycle-group-title">{group.title}</h2>
-                  <div className="cycle-cards">
-                    {group.items.map((cycle) => {
-                      const pct = cycle.totalTasks
-                        ? Math.round(
-                            (cycle.completedTasks / cycle.totalTasks) * 100,
-                          )
-                        : 0;
-                      const isSelected = selectedCycle?.id === cycle.id;
-                      return (
-                        <div
-                          key={cycle.id}
-                          className={`cycle-card${isSelected ? " is-selected" : ""}`}
+          <div className="view-body projects-plan-list projects-fit">
+            <table className="list-table projects-table" aria-label="Cycles">
+              <thead>
+                <tr>
+                  <th>Cycle</th>
+                  <th className="projects-col-dates col-secondary">Dates</th>
+                  <th className="projects-col-status">Status</th>
+                  <th className="projects-col-progress">Progress</th>
+                  <th className="projects-col-status col-optional">
+                    Rollover
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {ordered.map((cycle) => {
+                  const isSelected = selectedCycle?.id === cycle.id;
+                  return (
+                    <tr
+                      key={cycle.id}
+                      className={isSelected ? "selected" : undefined}
+                    >
+                      <td>
+                        <button
+                          type="button"
+                          className="record-link"
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedId(cycle.id)}
                         >
-                          <div className="cycle-card-head">
-                            <button
-                              type="button"
-                              className="cycle-select-btn"
-                              aria-pressed={isSelected}
-                              onClick={() => setSelectedId(cycle.id)}
-                            >
-                              <strong>{cycle.name}</strong>
-                              <span className="cycle-dates">
-                                {cycle.startDate} → {cycle.endDate}
-                              </span>
-                            </button>
-                            <span
-                              className={`cycle-status-badge status-${cycle.status}`}
-                            >
-                              {cycle.status}
-                            </span>
-                          </div>
-                          <div className="cycle-card-meta">
-                            <span>
-                              {cycle.completedTasks} / {cycle.totalTasks} done (
-                              {pct}%)
-                            </span>
-                            {cycle.autoRollover && (
-                              <span className="cycle-rollover-badge">
-                                Auto-rollover
-                              </span>
-                            )}
-                          </div>
-                          <div
-                            className="cycle-progress"
-                            role="progressbar"
-                            aria-valuenow={pct}
-                            aria-valuemin={0}
-                            aria-valuemax={100}
-                            aria-label={`${cycle.name} progress`}
-                          >
-                            <span style={{ width: `${pct}%` }} />
-                          </div>
-                          {canWrite && cycle.status !== "completed" && (
-                            <div className="cycle-card-actions">
-                              {cycle.status === "upcoming" && (
-                                <button
-                                  type="button"
-                                  disabled={saving || Boolean(activeCycle)}
-                                  title={
-                                    activeCycle
-                                      ? "Complete the active cycle first"
-                                      : undefined
-                                  }
-                                  onClick={() => void activate(cycle)}
-                                >
-                                  Activate cycle
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className={
-                                  cycle.status === "active" ? "primary" : ""
-                                }
-                                disabled={saving}
-                                onClick={() => openComplete(cycle)}
-                              >
-                                Complete cycle
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              ) : null,
-            )}
+                          <span>{cycle.name}</span>
+                        </button>
+                      </td>
+                      <td className="muted col-secondary">
+                        <time dateTime={cycle.startDate}>
+                          {formatDay(cycle.startDate)}
+                        </time>{" "}
+                        –{" "}
+                        <time dateTime={cycle.endDate}>
+                          {formatDay(cycle.endDate)}
+                        </time>
+                      </td>
+                      <td>
+                        <span className={stateBadge(cycle.status)}>
+                          {sentenceCase(cycle.status)}
+                        </span>
+                      </td>
+                      <td>
+                        <Progress
+                          name={cycle.name}
+                          done={cycle.completedTasks}
+                          total={cycle.totalTasks}
+                        />
+                      </td>
+                      <td className="muted col-optional">
+                        {cycle.autoRollover ? "Rolls over" : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
 
           {selectedCycle && (
-            <div className="cycle-issues-panel">
-              <div className="cycle-issues-heading">
-                <h2>{selectedCycle.name} issues</h2>
-                <span className="record-caption">
-                  {selectedCycle.startDate} – {selectedCycle.endDate}
-                </span>
+            <>
+              <div className="projects-plan-heading">
+                <h2>{selectedCycle.name} tasks</h2>
+                {canWrite && selectedCycle.status !== "completed" && (
+                  <div className="toolbar-actions">
+                    {selectedCycle.status === "upcoming" && (
+                      <button
+                        type="button"
+                        className="quiet"
+                        disabled={saving || Boolean(activeCycle)}
+                        title={
+                          activeCycle
+                            ? "Complete the active cycle first"
+                            : undefined
+                        }
+                        onClick={() => void activate(selectedCycle)}
+                      >
+                        Activate cycle
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="quiet"
+                      disabled={saving}
+                      onClick={() => openComplete(selectedCycle)}
+                    >
+                      Complete cycle
+                    </button>
+                  </div>
+                )}
               </div>
               <IssueTracker
                 key={`${selectedCycle.id}:${projectId ?? "all"}`}
@@ -433,9 +433,13 @@ export function CyclesView({
                   })
                 }
                 onCreate={onCreateTask}
-                emptyMessage="No issues assigned to this cycle yet."
+                emptyTitle={
+                  projectId && projectName
+                    ? `No tasks from ${projectName} in this cycle`
+                    : "No tasks in this cycle yet"
+                }
               />
-            </div>
+            </>
           )}
         </>
       )}
@@ -458,7 +462,7 @@ export function CyclesView({
           <h2 id="create-cycle-title">New cycle</h2>
           <fieldset className="record-fields" disabled={saving}>
             <label>
-              Cycle name (optional)
+              Cycle name
               <input
                 name="name"
                 maxLength={100}
@@ -501,10 +505,14 @@ export function CyclesView({
             </label>
             <label className="checkbox-label">
               <input type="checkbox" name="autoRollover" defaultChecked />
-              Auto-rollover unfinished issues on completion
+              Roll unfinished tasks over when the cycle completes
             </label>
           </fieldset>
-          {formError && <p role="alert">{formError}</p>}
+          {formError && (
+            <p role="alert" className="form-error">
+              {formError}
+            </p>
+          )}
           <div className="dialog-actions">
             <button
               type="button"
@@ -541,13 +549,13 @@ export function CyclesView({
               {Math.max(0, completing.totalTasks - completing.completedTasks)}{" "}
               unfinished{" "}
               {completing.totalTasks - completing.completedTasks === 1
-                ? "issue"
-                : "issues"}{" "}
+                ? "task"
+                : "tasks"}{" "}
               will roll over when this cycle completes.
             </p>
             <fieldset className="record-fields" disabled={saving}>
               <label>
-                Roll over unfinished issues to
+                Roll over unfinished tasks to
                 <select
                   aria-label="Rollover target cycle"
                   value={targetChoice}
@@ -557,10 +565,11 @@ export function CyclesView({
                     .filter((c) => c.id !== completing.id)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.name} ({c.startDate} – {c.endDate})
+                        {c.name} ({formatDay(c.startDate)} –{" "}
+                        {formatDay(c.endDate)})
                       </option>
                     ))}
-                  <option value="backlog">Backlog (clear cycle)</option>
+                  <option value="backlog">No cycle</option>
                 </select>
               </label>
               {targetChoice !== "backlog" && (
@@ -576,7 +585,11 @@ export function CyclesView({
                 </label>
               )}
             </fieldset>
-            {formError && <p role="alert">{formError}</p>}
+            {formError && (
+              <p role="alert" className="form-error">
+                {formError}
+              </p>
+            )}
             <div className="dialog-actions">
               <button
                 type="button"

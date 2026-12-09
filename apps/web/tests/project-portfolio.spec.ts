@@ -71,7 +71,7 @@ test("portfolio searches beyond a page, shows complete task progress and preserv
   await page.getByLabel("Search all projects", { exact: true }).fill(prefix);
   await expect(page.locator(".project-portfolio tbody tr")).toHaveCount(50);
   await page
-    .getByRole("button", { name: "More portfolio projects", exact: true })
+    .getByRole("button", { name: "Load more", exact: true })
     .click();
   await expect(page.locator(".project-portfolio tbody tr")).toHaveCount(55);
   const target = records.sort((a, b) => a.id.localeCompare(b.id)).at(-1)!;
@@ -94,10 +94,10 @@ test("portfolio searches beyond a page, shows complete task progress and preserv
   await expect(
     row.getByLabel("25 of 53 tasks complete", { exact: true }),
   ).toBeVisible();
-  await expect(row).toContainText("2026-01-01");
+  await expect(row.locator('time[datetime="2026-01-01"]')).toBeVisible();
   await row.getByRole("button", { name: tracked.name, exact: true }).click();
   const record = page.getByRole("dialog", {
-    name: "Project details",
+    name: "Project",
     exact: true,
   });
   await expect(
@@ -165,7 +165,7 @@ test("project workspace search opens records and selecting another project persi
     exact: true,
   });
   await search
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("projects.projects");
   await search
     .getByLabel("Search workspace records", { exact: true })
@@ -173,7 +173,7 @@ test("project workspace search opens records and selecting another project persi
   await expect(search.locator(".workspace-search-result")).toHaveCount(2);
   await search.getByText(one.name, { exact: true }).click();
   const record = page.getByRole("dialog", {
-    name: "Project details",
+    name: "Project",
     exact: true,
   });
   await record

@@ -7,7 +7,12 @@ import {
   TaskWorkflowPreview,
   TaskWorkflowState,
 } from "@owneverything/contracts";
+import { errorText, formatDateTime } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { ArrowDown } from "@phosphor-icons/react/ArrowDown";
+import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
+import { Plus } from "@phosphor-icons/react/Plus";
+import { Trash } from "@phosphor-icons/react/Trash";
 import { categoryNames, type StatusCategory, type Workflow } from "./workflow-web.ts";
 
 type Draft = {
@@ -16,8 +21,6 @@ type Draft = {
   cancelledCountsDone: boolean;
 };
 type Revision = z.infer<typeof ConfigurationRevision>;
-const message = (cause: unknown) =>
-  cause instanceof Error ? cause.message : "Unable to complete the action";
 const toDraft = (workflow: Workflow): Draft => ({
   statuses: workflow.statuses.map((status) => ({ ...status, added: false })),
   defaultStatus: workflow.defaultStatus,
@@ -75,7 +78,7 @@ export function WorkflowEditor({
       setMapping({});
       setPreview(null);
     } catch (cause) {
-      setError(message(cause));
+      setError(errorText(cause));
     } finally {
       setBusy(false);
     }
@@ -105,7 +108,7 @@ export function WorkflowEditor({
       setPreview(result);
       return result;
     } catch (cause) {
-      setError(cause instanceof z.ZodError ? cause.issues.map((issue) => issue.message).join(". ") : message(cause));
+      setError(cause instanceof z.ZodError ? cause.issues.map((issue) => issue.message).join(". ") : errorText(cause));
       return null;
     }
   }
@@ -133,7 +136,7 @@ export function WorkflowEditor({
       setStatus(`Published revision ${saved.revision}.`);
       onPublished();
     } catch (cause) {
-      setError(message(cause));
+      setError(errorText(cause));
     } finally {
       setBusy(false);
     }
@@ -156,7 +159,7 @@ export function WorkflowEditor({
       >
         Workflow
       </button>
-      <Dialog ref={dialog} className="record-dialog workflow-dialog" aria-labelledby="workflow-title" aria-busy={busy}>
+      <Dialog ref={dialog} className="record-dialog projects-workflow" aria-labelledby="workflow-title" aria-busy={busy}>
         <form
           onSubmit={(event) => {
             event.preventDefault();
@@ -169,13 +172,17 @@ export function WorkflowEditor({
             after you publish. Tasks in a removed status move to the status you choose.
           </p>
           {!draft ? (
-            <p role="status">{busy ? "Loading workflow…" : error}</p>
+            busy && (
+              <p className="module-status" role="status">
+                Loading workflow…
+              </p>
+            )
           ) : (
             <>
-              <ol className="workflow-statuses" aria-label="Workflow statuses">
+              <ol className="projects-workflow-statuses" aria-label="Workflow statuses">
                 {draft.statuses.map((entry, index) => (
                   <li key={entry.key}>
-                    <span className={`status-dot status-category-${entry.category}`} />
+                    <span className={`status-dot status-category-${entry.category}`} aria-hidden="true" />
                     <input
                       aria-label={`Status name ${index + 1}`}
                       value={entry.name}
@@ -203,16 +210,35 @@ export function WorkflowEditor({
                       ))}
                     </select>
                     <code title="Status key, used by saved views and integrations">{entry.key}</code>
-                    <button type="button" aria-label={`Move ${entry.name} up`} disabled={index === 0} onClick={() => move(index, -1)}>↑</button>
-                    <button type="button" aria-label={`Move ${entry.name} down`} disabled={index === draft.statuses.length - 1} onClick={() => move(index, 1)}>↓</button>
                     <button
-                      className="danger"
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Move ${entry.name} up`}
+                      title="Move up"
+                      disabled={index === 0}
+                      onClick={() => move(index, -1)}
+                    >
+                      <ArrowUp size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Move ${entry.name} down`}
+                      title="Move down"
+                      disabled={index === draft.statuses.length - 1}
+                      onClick={() => move(index, 1)}
+                    >
+                      <ArrowDown size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      className="icon-button"
                       type="button"
                       aria-label={`Remove ${entry.name}`}
+                      title={entry.key === draft.defaultStatus ? "The default status cannot be removed" : "Remove status"}
                       disabled={draft.statuses.length === 1 || entry.key === draft.defaultStatus}
                       onClick={() => edit({ ...draft, statuses: draft.statuses.filter((_, i) => i !== index) })}
                     >
-                      Remove
+                      <Trash size={16} aria-hidden="true" />
                     </button>
                   </li>
                 ))}
@@ -230,6 +256,7 @@ export function WorkflowEditor({
                   });
                 }}
               >
+                <Plus size={14} aria-hidden="true" />
                 Add status
               </button>
               <div className="record-field-pair">
@@ -257,7 +284,7 @@ export function WorkflowEditor({
                 </label>
               </div>
               {preview && (
-                <section className="workflow-preview" aria-label="Workflow preview">
+                <section className="projects-workflow-preview" aria-label="Workflow preview">
                   {!preview.moves.length && !preview.unmapped.length && !preview.recategorized ? (
                     <p>No tasks change.</p>
                   ) : null}
@@ -267,7 +294,13 @@ export function WorkflowEditor({
                       <code>{entry.to}</code>.
                     </p>
                   ))}
-                  {preview.recategorized > 0 && <p>{preview.recategorized} tasks change category.</p>}
+                  {preview.recategorized > 0 && (
+                    <p>
+                      {preview.recategorized === 1
+                        ? "1 task changes category."
+                        : `${preview.recategorized} tasks change category.`}
+                    </p>
+                  )}
                   {preview.unmapped.map((entry) => (
                     <label key={entry.status}>
                       Move {entry.tasks} task{entry.tasks === 1 ? "" : "s"} from removed status <code>{entry.status}</code> to
@@ -289,15 +322,19 @@ export function WorkflowEditor({
                 </section>
               )}
               {history.length > 0 && (
-                <details className="workflow-history">
+                <details className="projects-revisions">
                   <summary>History · {history.length} revisions</summary>
                   <ul>
                     {history.map((entry) => (
                       <li key={entry.id}>
-                        Revision {entry.revision} · {new Date(entry.createdAt).toLocaleString()}
+                        <span>
+                          Revision {entry.revision} ·{" "}
+                          <time dateTime={entry.createdAt}>{formatDateTime(entry.createdAt)}</time>
+                        </span>
                         {entry.revision !== revision && (
                           <button
                             type="button"
+                            className="quiet"
                             onClick={() => {
                               const parsed = TaskWorkflowConfiguration.safeParse(entry.content);
                               if (!parsed.success) {
@@ -321,8 +358,16 @@ export function WorkflowEditor({
               )}
             </>
           )}
-          {error && <p role="alert">{error}</p>}
-          {status && <p role="status">{status}</p>}
+          {error && (
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+          )}
+          {status && (
+            <p role="status" className="record-caption">
+              {status}
+            </p>
+          )}
           <div className="dialog-actions">
             <button className="quiet" type="button" disabled={busy} onClick={() => dialog.current?.close()}>
               Close

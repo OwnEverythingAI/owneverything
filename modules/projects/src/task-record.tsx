@@ -21,12 +21,20 @@ import {
   TaskSearchResult,
   WorkspaceMember,
 } from "@owneverything/contracts";
+import {
+  formatDateTime,
+  formatDay,
+  isUnavailable,
+} from "@owneverything/core/web";
 import type { ActionClient, RecordPageProps } from "@owneverything/core/web";
 import { Combobox, createIdempotencyKey } from "@owneverything/ui";
 import { MarkdownEditor } from "@owneverything/ui/editor";
+import { ListChecks } from "@phosphor-icons/react/ListChecks";
 import { initialTasks } from "./demo-data.ts";
 import {
+  actorName,
   priorityNames,
+  sentenceCase,
   statusName,
   useWorkflow,
   type Workflow,
@@ -72,18 +80,21 @@ export function TaskRecordView(props: RecordPageProps) {
   const task = initialTasks.find(
     (entry) => String(entry.id) === props.reference.id,
   );
+  const Title = props.presentation === "full" ? "h1" : "h3";
   return task ? (
     <article>
       <p className="record-caption">
         Fictional preview · No saved workspace data
       </p>
-      <h3>{task.title}</h3>
+      <Title>{task.title}</Title>
       <p>{task.description}</p>
       <dl className="record-properties">
         <dt>Status</dt>
         <dd>{task.status}</dd>
         <dt>Due</dt>
-        <dd>{task.date}</dd>
+        <dd>
+          <time dateTime={task.date}>{formatDay(task.date)}</time>
+        </dd>
       </dl>
     </article>
   ) : (
@@ -97,6 +108,7 @@ function LiveTaskRecord({
   records,
   presentation = "peek",
   onChanged,
+  onUnavailable,
   draft,
   recordMentions,
 }: RecordPageProps & { actions: ActionClient }) {
@@ -119,7 +131,10 @@ function LiveTaskRecord({
   );
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  // The error the load threw, kept whole so its status can be read.
+  const [loadFailure, setLoadFailure] = useState<{ cause: unknown } | null>(
+    null,
+  );
   const [reload, setReload] = useState(0);
   const { workflow } = useWorkflow(actions, task?.projectId, reload);
 
@@ -166,7 +181,7 @@ function LiveTaskRecord({
     setLoading(true);
     setTask(null);
     setProject(null);
-    setError("");
+    setLoadFailure(null);
     async function load() {
       // Record links accept a task ID or a stable identifier such as ONB-12.
       const byIdentifier = /^[A-Za-z][A-Za-z0-9]{1,9}-[1-9][0-9]*$/.test(
@@ -179,7 +194,11 @@ function LiveTaskRecord({
             })
           : await actions.execute("projects.task.get", { id: reference.id }),
       );
-      if (!next || cancelled) return;
+      if (cancelled) return;
+      if (!next) {
+        onUnavailable?.();
+        return;
+      }
       const parent = ProjectRecord.nullable().parse(
         await actions.execute("projects.project.get", { id: next.projectId }),
       );
@@ -256,11 +275,14 @@ function LiveTaskRecord({
         );
         setCycles(z.array(ProjectCycle).parse(cycleRows));
         setMilestones(z.array(ProjectMilestone).parse(milestoneRows));
+        onUnavailable?.(false);
       }
     }
     void load()
       .catch((cause) => {
-        if (!cancelled) setError(errorText(cause));
+        if (cancelled) return;
+        setLoadFailure({ cause });
+        if (isUnavailable(cause)) onUnavailable?.();
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -268,6 +290,7 @@ function LiveTaskRecord({
     return () => {
       cancelled = true;
     };
+    // The host's callback belongs to this record; a new one is no reason to load again.
   }, [actions, reference.id, reload]);
 
   useEffect(() => {
@@ -299,23 +322,43 @@ function LiveTaskRecord({
     };
   }, [actions, refreshAuxiliary]);
 
-  if (loading) return <p role="status">Loading task…</p>;
-  if (error)
+  if (loading)
     return (
-      <div role="alert">
-        <p>{error}</p>
-        <button onClick={() => setReload((value) => value + 1)}>
+      <p className="module-status" role="status">
+        Loading task…
+      </p>
+    );
+  if (loadFailure)
+    return (
+      <div className="notice danger" role="alert">
+        <span>{errorText(loadFailure.cause)}</span>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => setReload((value) => value + 1)}
+        >
           Retry loading task
         </button>
       </div>
     );
   if (!task)
-    return (
-      <p role="status">
+    return presentation === "full" ? (
+      <div className="empty-state page-message" role="status">
+        <ListChecks size={20} aria-hidden="true" />
+        <h1>This task is unavailable</h1>
+        <p>It was removed, or you no longer have access.</p>
+      </div>
+    ) : (
+      <p className="module-status" role="status">
         This task is unavailable or you no longer have access.
       </p>
     );
-  if (!workflow) return <p role="status">Loading workflow…</p>;
+  if (!workflow)
+    return (
+      <p className="module-status" role="status">
+        Loading workflow…
+      </p>
+    );
 
   return (
     <TaskCanvas
@@ -356,18 +399,6 @@ function LiveTaskRecord({
   );
 }
 
-function actorName(
-  actor: Activity["actor"],
-  members: Member[],
-) {
-  if (actor.kind === "user")
-    return (
-      members.find((member) => member.id === actor.id)?.name ??
-      "A workspace member"
-    );
-  return actor.kind === "agent" ? "An agent" : "The system";
-}
-
 function describeChange(
   change: Activity["changes"][number],
   context: {
@@ -380,62 +411,66 @@ function describeChange(
   },
 ) {
   const person = (id: unknown) =>
-    id
-      ? (context.members.find((member) => member.id === id)?.name ?? "a member")
-      : "nobody";
+    context.members.find((member) => member.id === id)?.name ?? "a member";
   const task = (id: unknown) =>
-    id
-      ? (context.siblings.find((t) => t.id === id)?.identifier ?? "a task")
-      : "none";
+    context.siblings.find((t) => t.id === id)?.identifier ?? "another task";
   const status = (key: unknown) =>
     context.workflow ? statusName(context.workflow, String(key)) : String(key);
   const labelNames = (ids: unknown) =>
     (Array.isArray(ids) ? ids : [])
-      .map((id) => context.labels.find((l) => l.id === id)?.name ?? "label")
-      .join(", ") || "none";
-  const cycleName = (id: unknown) =>
-    id
-      ? (context.cycles.find((c) => c.id === id)?.name ?? "a cycle")
-      : "none";
-  const milestoneName = (id: unknown) =>
-    id
-      ? (context.milestones.find((m) => m.id === id)?.name ?? "a milestone")
-      : "none";
+      .map((id) => context.labels.find((l) => l.id === id)?.name ?? "a label")
+      .join(", ");
+  // One sentence per change: what it is now, or that it was removed.
+  const set = (what: string, value: string | false | null | undefined) =>
+    value ? `Set ${what} to ${value}` : `Removed ${what}`;
+  const { to } = change;
   switch (change.field) {
     case "created":
-      return `Created ${String(change.to ?? "")}`;
+      return `Created ${String(to ?? "")}`;
     case "title":
-      return `Title updated to "${String(change.to ?? "")}"`;
+      return `Renamed to “${String(to ?? "")}”`;
     case "status":
-      return `Status ${status(change.from)} → ${status(change.to)}`;
+      return `Changed status from ${status(change.from)} to ${status(to)}`;
     case "assignee":
-      return `Assignee ${person(change.from)} → ${person(change.to)}`;
+      return to ? `Assigned to ${person(to)}` : "Removed assignee";
     case "priority":
-      return `Priority ${priorityNames[change.from as keyof typeof priorityNames] ?? change.from} → ${priorityNames[change.to as keyof typeof priorityNames] ?? change.to}`;
+      return set(
+        "priority",
+        to !== "none" &&
+          (priorityNames[to as keyof typeof priorityNames] ?? String(to)),
+      );
     case "labels":
-      return `Labels ${labelNames(change.from)} → ${labelNames(change.to)}`;
+      return set("labels", labelNames(to));
     case "parent":
-      return `Parent ${task(change.from)} → ${task(change.to)}`;
+      return set("parent", to ? task(to) : null);
     case "blockedBy":
-      return `Blocked by ${(Array.isArray(change.to) ? change.to : []).map(task).join(", ") || "nothing"}`;
+      return Array.isArray(to) && to.length
+        ? `Marked as blocked by ${to.map(task).join(", ")}`
+        : "Removed blockers";
     case "description":
-      return "Description edited";
+      return "Edited description";
     case "references":
-      return "Linked records changed";
+      return "Changed linked records";
     case "dueDate":
-      return `Due ${String(change.from ?? "none")} → ${String(change.to ?? "none")}`;
+      return set("due date", typeof to === "string" && formatDay(to));
     case "estimate":
-      return `Estimate ${String(change.from ?? "none")} → ${String(change.to ?? "none")}`;
+      return set("estimate", to !== null && to !== undefined && String(to));
     case "cycle":
-      return `Cycle ${cycleName(change.from)} → ${cycleName(change.to)}`;
+      return set(
+        "cycle",
+        to ? (context.cycles.find((c) => c.id === to)?.name ?? "a cycle") : null,
+      );
     case "milestone":
-      return `Milestone ${milestoneName(change.from)} → ${milestoneName(change.to)}`;
+      return set(
+        "milestone",
+        to
+          ? (context.milestones.find((m) => m.id === to)?.name ?? "a milestone")
+          : null,
+      );
     case "triageState":
-      return `Triage ${String(change.from ?? "none")} → ${String(change.to ?? "none")}`;
-    default: {
-      const fieldName = String(change.field);
-      return `${fieldName[0]!.toUpperCase()}${fieldName.slice(1)} changed`;
-    }
+      return to ? `Marked as ${String(to)} in triage` : "Left triage";
+    default:
+      return `Changed ${String(change.field)}`;
   }
 }
 
@@ -489,6 +524,11 @@ function TaskCanvas({
   onTextDirtyChange(dirty: boolean): void;
 }) {
   const canWrite = actions.permissions.includes("project:write");
+  // On its own page the record supplies the page's heading; in the panel the host does.
+  const [Title, Heading, GroupHeading] =
+    presentation === "full"
+      ? (["h1", "h2", "h3"] as const)
+      : (["div", "h4", "h5"] as const);
 
   // Latest committed server snapshot (updated after every queued or explicit save).
   const latestTaskRef = useRef<Task>(initialTask);
@@ -865,7 +905,7 @@ function TaskCanvas({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [copyBranch]);
 
-  // Sub-issues inline creation & toggle.
+  // Subtasks: inline creation and toggle.
   const [subIssueTitle, setSubIssueTitle] = useState("");
   const [subIssueBusy, setSubIssueBusy] = useState(false);
   const [optimisticChildDone, setOptimisticChildDone] = useState<
@@ -1124,7 +1164,7 @@ function TaskCanvas({
 
   return (
     <article
-      className={`task-record task-canvas ${presentation === "full" ? "is-full" : "is-peek"}`}
+      className={`task-canvas ${presentation === "full" ? "is-full" : "is-peek"}`}
     >
       <div className="task-meta-bar">
         <p className="record-caption">
@@ -1146,7 +1186,7 @@ function TaskCanvas({
           ) : null}
           <button
             type="button"
-            className="quiet task-copy-branch"
+            className="quiet"
             title={`Copy branch name (${branchName}) · Cmd/Ctrl+Shift+.`}
             onClick={copyBranch}
           >
@@ -1156,57 +1196,74 @@ function TaskCanvas({
       </div>
 
       {saveError && (
-        <p role="alert" className="form-error task-save-error">
+        <p role="alert" className="form-error">
           {saveError}
         </p>
       )}
 
       <div className="task-canvas-grid">
         <div className="task-canvas-main">
-          <div className="task-title-field">
-            <input
+          {/* In the panel the title is a field; this keeps it in the outline. */}
+          {presentation !== "full" && <h3 className="sr-only">{title}</h3>}
+          {/* `data-value` feeds the hidden copy that sizes the field (see projects.css). */}
+          <Title
+            className="task-title-field"
+            data-value={title}
+            aria-label={presentation === "full" ? title : undefined}
+          >
+            <textarea
               aria-label="Task title"
               className="task-title-input"
+              rows={1}
               value={title}
               disabled={!canWrite || explicitSaving}
               required
               maxLength={200}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.preventDefault();
+              }}
               onChange={(event) => {
-                const next = event.target.value;
+                const next = event.target.value.replace(/\s*\n\s*/g, " ");
                 setTitle(next);
                 setSaveStatus("dirty");
                 setSaveError("");
                 scheduleTextDebounce(next, description);
               }}
             />
-          </div>
+          </Title>
 
           <div className="task-description-field">
-            <MarkdownEditor
-              label="Description"
-              value={description}
-              editable={canWrite && !explicitSaving}
-              placeholder="Add a description, or type ‘/’ for commands, ‘@’ or ‘[[’ to link records…"
-              enableRecordMentions={Boolean(recordMentions)}
-              mentionAdapter={recordMentions}
-              onChange={(nextMarkdown) => {
-                setDescription(nextMarkdown);
-                setSaveStatus("dirty");
-                setSaveError("");
-                scheduleTextDebounce(title, nextMarkdown);
-              }}
-            />
+            {canWrite || description ? (
+              <MarkdownEditor
+                label="Description"
+                value={description}
+                editable={canWrite && !explicitSaving}
+                placeholder="Add a description, or type ‘/’ for commands, ‘@’ or ‘[[’ to link records…"
+                enableRecordMentions={Boolean(recordMentions)}
+                mentionAdapter={recordMentions}
+                onChange={(nextMarkdown) => {
+                  setDescription(nextMarkdown);
+                  setSaveStatus("dirty");
+                  setSaveError("");
+                  scheduleTextDebounce(title, nextMarkdown);
+                }}
+              />
+            ) : (
+              <p className="record-caption">No description</p>
+            )}
             {descriptionError && (
-              <p className="form-error">{descriptionError}</p>
+              <p role="alert" className="form-error">
+                {descriptionError}
+              </p>
             )}
           </div>
 
           <section
             className="task-subissues task-relations"
-            aria-label="Sub-issues"
+            aria-label="Subtasks"
           >
             <div className="task-subissues-head">
-              <h4>Sub-issues</h4>
+              <Heading>Subtasks</Heading>
               {subIssues.length > 0 && (
                 <small>
                   {
@@ -1218,7 +1275,7 @@ function TaskCanvas({
               )}
             </div>
             {subIssues.length > 0 ? (
-              <ul className="task-subissue-list">
+              <ul>
                 {subIssues.map((child) => (
                   <li key={child.id} className="task-subissue-item">
                     {canWrite && (
@@ -1246,24 +1303,25 @@ function TaskCanvas({
                     >
                       <span
                         className={`status-dot status-category-${child.statusCategory}`}
+                        aria-hidden="true"
                       />
                       <span className="task-identifier">
                         {child.identifier}
-                      </span>{" "}
-                      {child.title}
+                      </span>
+                      <span>{child.title}</span>
                       <small>{statusName(workflow, child.status)}</small>
                     </button>
                   </li>
                 ))}
               </ul>
             ) : (
-              <p className="record-caption">No sub-issues yet.</p>
+              <p className="record-caption">No subtasks yet.</p>
             )}
             {canWrite && (
               <div className="task-add-subissue">
                 <input
-                  aria-label="Add sub-issue title"
-                  placeholder="+ Add sub-issue…"
+                  aria-label="Add subtask title"
+                  placeholder="+ Add subtask…"
                   maxLength={200}
                   value={subIssueTitle}
                   disabled={subIssueBusy}
@@ -1280,7 +1338,7 @@ function TaskCanvas({
                   disabled={!subIssueTitle.trim() || subIssueBusy}
                   onClick={() => void addSubIssue()}
                 >
-                  Add sub-issue
+                  Add subtask
                 </button>
               </div>
             )}
@@ -1288,7 +1346,7 @@ function TaskCanvas({
 
           {relations && (
             <section className="task-relations" aria-label="Task relations">
-              <h4>Relations</h4>
+              <Heading>Relations</Heading>
               {[
                 ["Parent", relations.parent ? [relations.parent] : []],
                 ["Blocked by", relations.blockedBy],
@@ -1299,7 +1357,7 @@ function TaskCanvas({
                 >["children"];
                 return list.length ? (
                   <div key={heading as string}>
-                    <h5>{heading as string}</h5>
+                    <GroupHeading>{heading as string}</GroupHeading>
                     <ul>
                       {list.map((item) => (
                         <li key={item.id}>
@@ -1316,11 +1374,14 @@ function TaskCanvas({
                           >
                             <span
                               className={`status-dot status-category-${item.statusCategory}`}
+                              aria-hidden="true"
                             />
                             <span className="task-identifier">
                               {item.identifier}
-                            </span>{" "}
-                            {item.title}
+                            </span>
+                            <span>
+                              {item.title}
+                            </span>
                             <small>{statusName(workflow, item.status)}</small>
                           </button>
                         </li>
@@ -1341,7 +1402,7 @@ function TaskCanvas({
 
           {committedTask.references.length > 0 && (
             <section className="task-relations" aria-label="Linked records">
-              <h4>Linked records</h4>
+              <Heading>Linked records</Heading>
               <ul>
                 {committedTask.references.map((linked) => (
                   <li key={`${linked.module}:${linked.type}:${linked.id}`}>
@@ -1363,10 +1424,10 @@ function TaskCanvas({
 
           <section className="task-activity" aria-label="Task activity">
             <div className="task-stream-header">
-              <h4>Activity &amp; comments</h4>
+              <Heading>Activity &amp; comments</Heading>
               <div
-                className="task-stream-tabs"
-                role="tablist"
+                className="segmented"
+                role="group"
                 aria-label="Activity filter"
               >
                 {(
@@ -1379,8 +1440,7 @@ function TaskCanvas({
                   <button
                     key={key}
                     type="button"
-                    role="tab"
-                    aria-selected={streamFilter === key}
+                    aria-pressed={streamFilter === key}
                     className={streamFilter === key ? "active" : ""}
                     onClick={() => setStreamFilter(key)}
                   >
@@ -1413,8 +1473,9 @@ function TaskCanvas({
                         </span>
                         <small>
                           {actorName(entry.actor, members)} ·{" "}
-                          {new Date(entry.occurredAt).toLocaleString()} · v
-                          {entry.version}
+                          <time dateTime={entry.occurredAt}>
+                            {formatDateTime(entry.occurredAt)}
+                          </time>
                         </small>
                       </li>
                     );
@@ -1428,7 +1489,9 @@ function TaskCanvas({
                       <div className="task-comment-head">
                         <strong>{comment.authorName}</strong>
                         <small>
-                          {new Date(comment.createdAt).toLocaleString()}
+                          <time dateTime={comment.createdAt}>
+                            {formatDateTime(comment.createdAt)}
+                          </time>
                           {comment.editedAt ? " · edited" : ""}
                         </small>
                         {canWrite && isOwn && !comment.deletedAt && !isEditing && (
@@ -1479,7 +1542,6 @@ function TaskCanvas({
                             </button>
                             <button
                               type="button"
-                              className="primary"
                               disabled={
                                 !editingCommentBody.trim() || commentBusy
                               }
@@ -1505,7 +1567,7 @@ function TaskCanvas({
                 <textarea
                   ref={commentInputRef}
                   aria-label="Add comment"
-                  placeholder="Write a comment… Type @ to mention a member or @agent:<slug>"
+                  placeholder="Write a comment. Type @ to mention a member or an agent."
                   maxLength={8000}
                   value={commentBody}
                   disabled={commentBusy}
@@ -1554,7 +1616,6 @@ function TaskCanvas({
                 <div className="task-comment-submit">
                   <button
                     type="button"
-                    className="primary"
                     disabled={!commentBody.trim() || commentBusy}
                     onClick={() => void submitComment()}
                   >
@@ -1639,7 +1700,7 @@ function TaskCanvas({
               </select>
             </label>
 
-            <div className="task-rail-combobox property-row">
+            <div className="property-row">
               <span className="task-rail-label">Cycle</span>
               <Combobox
                 ariaLabel="Cycle"
@@ -1650,7 +1711,7 @@ function TaskCanvas({
                 options={cycles.map((c) => ({
                   value: c.id,
                   label: c.name,
-                  description: `${c.startDate} – ${c.endDate} (${c.status})`,
+                  description: `${formatDay(c.startDate)} – ${formatDay(c.endDate)} · ${sentenceCase(c.status)}`,
                 }))}
                 value={cycleId}
                 onChange={(next) => {
@@ -1661,7 +1722,7 @@ function TaskCanvas({
               />
             </div>
 
-            <div className="task-rail-combobox property-row">
+            <div className="property-row">
               <span className="task-rail-label">Milestone</span>
               <Combobox
                 ariaLabel="Milestone"
@@ -1673,8 +1734,8 @@ function TaskCanvas({
                   value: m.id,
                   label: m.name,
                   description: m.targetDate
-                    ? `Target ${m.targetDate} (${m.status})`
-                    : m.status,
+                    ? `Target ${formatDay(m.targetDate)} · ${sentenceCase(m.status)}`
+                    : sentenceCase(m.status),
                 }))}
                 value={milestoneId}
                 onChange={(next) => {
@@ -1701,13 +1762,14 @@ function TaskCanvas({
             </label>
 
             <label>
-              Estimate (points)
+              Estimate
               <input
                 aria-label="Estimate (points)"
                 type="number"
                 min={0}
                 max={100}
                 step={1}
+                placeholder="Points"
                 value={estimate}
                 disabled={!canWrite}
                 onChange={(event) => {
@@ -1725,114 +1787,133 @@ function TaskCanvas({
               />
             </label>
 
-            <fieldset className="task-label-field" disabled={!canWrite}>
+            <fieldset className="task-label-field">
               <legend>Labels</legend>
-              {labels
-                .filter(
-                  (label) => !label.archived || labelIds.includes(label.id),
+              {canWrite ? (
+                labels
+                  .filter(
+                    (label) => !label.archived || labelIds.includes(label.id),
+                  )
+                  .map((label) => (
+                    <label key={label.id} className="checkbox-label">
+                      <input
+                        type="checkbox"
+                        checked={labelIds.includes(label.id)}
+                        onChange={(event) => {
+                          const next = event.target.checked
+                            ? [...labelIds, label.id]
+                            : labelIds.filter((id) => id !== label.id);
+                          setLabelIds(next);
+                          enqueuePropertyUpdate({ labelIds: next });
+                        }}
+                      />
+                      <span className={`label-chip label-${label.color}`}>
+                        {label.name}
+                      </span>
+                      {label.archived && <small>archived</small>}
+                    </label>
+                  ))
+              ) : (
+                labelIds.length > 0 && (
+                  <span className="label-chips">
+                    {labels
+                      .filter((label) => labelIds.includes(label.id))
+                      .map((label) => (
+                        <span
+                          key={label.id}
+                          className={`label-chip label-${label.color}`}
+                        >
+                          {label.name}
+                        </span>
+                      ))}
+                  </span>
                 )
-                .map((label) => (
-                  <label key={label.id} className="checkbox-label">
-                    <input
-                      type="checkbox"
-                      checked={labelIds.includes(label.id)}
-                      onChange={(event) => {
-                        const next = event.target.checked
-                          ? [...labelIds, label.id]
-                          : labelIds.filter((id) => id !== label.id);
-                        setLabelIds(next);
-                        enqueuePropertyUpdate({ labelIds: next });
-                      }}
-                    />
-                    <span className={`label-chip label-${label.color}`}>
-                      {label.name}
-                    </span>
-                    {label.archived && <small>archived</small>}
-                  </label>
-                ))}
-              {!labels.length && (
-                <p className="record-caption">No workspace labels yet.</p>
+              )}
+              {!(canWrite ? labels : labelIds).length && (
+                <p className="record-caption">
+                  {canWrite ? "No workspace labels yet." : "No labels"}
+                </p>
               )}
             </fieldset>
 
-            <label>
-              Parent task
-              <select
-                aria-label="Parent task"
-                value={parentId}
+            <div className="property-row">
+              <span className="task-rail-label">Parent task</span>
+              <Combobox
+                ariaLabel="Parent task"
+                clearable
                 disabled={!canWrite || hasChildren}
-                onChange={(event) => {
-                  const next = event.target.value;
-                  setParentId(next);
-                  enqueuePropertyUpdate({ parentId: next || null });
+                placeholder="No parent"
+                searchPlaceholder="Search tasks…"
+                options={[
+                  ...siblings
+                    .filter(
+                      (option) =>
+                        option.id !== committedTask.id && !option.parentId,
+                    )
+                    .map((option) => ({
+                      value: option.id,
+                      label: `${option.identifier} · ${option.title}`,
+                    })),
+                  ...(parentId && !siblings.some((o) => o.id === parentId)
+                    ? [{ value: parentId, label: "Current parent" }]
+                    : []),
+                ]}
+                value={parentId || null}
+                onChange={(next) => {
+                  const value = typeof next === "string" ? next : "";
+                  setParentId(value);
+                  enqueuePropertyUpdate({ parentId: value || null });
                 }}
-              >
-                <option value="">No parent</option>
-                {siblings
-                  .filter(
-                    (option) =>
-                      option.id !== committedTask.id && !option.parentId,
-                  )
-                  .map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.identifier} {option.title}
-                    </option>
-                  ))}
-                {parentId && !siblings.some((o) => o.id === parentId) && (
-                  <option value={parentId}>Current parent</option>
-                )}
-              </select>
+              />
               {hasChildren && (
                 <small className="record-caption">
-                  This task has sub-issues, so it cannot become one.
+                  This task has subtasks, so it cannot become one.
                 </small>
               )}
-            </label>
+            </div>
 
-            <label>
-              Blocked by
-              <select
-                aria-label="Blocked by"
+            <div className="property-row">
+              <span className="task-rail-label">Blocked by</span>
+              <Combobox
+                ariaLabel="Blocked by"
                 multiple
-                size={Math.min(Math.max(siblings.length - 1, 2), 6)}
-                value={blockedByIds}
+                clearable
                 disabled={!canWrite}
-                onChange={(event) => {
-                  const next = [...event.currentTarget.selectedOptions].map(
-                    (o) => o.value,
-                  );
-                  setBlockedByIds(next);
-                  enqueuePropertyUpdate({ blockedByIds: next });
+                placeholder="Nothing"
+                searchPlaceholder="Search tasks…"
+                options={[
+                  ...siblings
+                    .filter((option) => option.id !== committedTask.id)
+                    .map((option) => ({
+                      value: option.id,
+                      label: `${option.identifier} · ${option.title}`,
+                    })),
+                  ...blockedByIds
+                    .filter((id) => !siblings.some((option) => option.id === id))
+                    .map((id) => ({ value: id, label: "Another task" })),
+                ]}
+                value={blockedByIds}
+                onChange={(next) => {
+                  const ids =
+                    typeof next === "string" ? [next] : [...(next ?? [])];
+                  setBlockedByIds(ids);
+                  enqueuePropertyUpdate({ blockedByIds: ids });
                 }}
-              >
-                {siblings
-                  .filter((option) => option.id !== committedTask.id)
-                  .map((option) => (
-                    <option key={option.id} value={option.id}>
-                      {option.identifier} {option.title}
-                    </option>
-                  ))}
-                {blockedByIds
-                  .filter((id) => !siblings.some((option) => option.id === id))
-                  .map((id) => (
-                    <option key={id} value={id}>
-                      Current blocking task
-                    </option>
-                  ))}
-              </select>
-              <small className="record-caption">
-                Choose tasks in this project; blocking cycles are rejected.
-              </small>
-            </label>
+              />
+            </div>
 
             {committedTask.triageState && (
               <div className="task-rail-triage">
-                <span className="task-rail-label">Triage</span>
-                <span
-                  className={`task-triage-badge state-${committedTask.triageState}`}
-                >
-                  {committedTask.triageState}
-                </span>
+                <div className="property-row">
+                  <span className="task-rail-label">Triage</span>
+                  <span>
+                    <span
+                      className={`badge${committedTask.triageState === "pending" ? " warn" : committedTask.triageState === "accepted" ? " success" : ""}`}
+                    >
+                      {sentenceCase(committedTask.triageState)}
+                    </span>
+                  </span>
+                </div>
                 {canWrite &&
                   (committedTask.triageState === "pending" ||
                     committedTask.triageState === "snoozed") && (
@@ -1866,8 +1947,17 @@ function TaskCanvas({
               <button
                 type="button"
                 className="primary"
-                disabled={explicitSaving || Boolean(descriptionError)}
-                onClick={() => void commitTextFlush(true)}
+                aria-disabled={explicitSaving || Boolean(descriptionError)}
+                aria-busy={explicitSaving}
+                onClick={() => {
+                  // Every change saves itself; this sends what is still unsaved.
+                  if (
+                    (dirty || saveStatus === "dirty") &&
+                    !explicitSaving &&
+                    !descriptionError
+                  )
+                    void commitTextFlush(true);
+                }}
               >
                 {explicitSaving ? "Saving…" : "Save task"}
               </button>
@@ -1879,7 +1969,7 @@ function TaskCanvas({
               className="record-refresh quiet"
               onClick={() => void onReloadRequest()}
             >
-              Reload latest task
+              Reload task
             </button>
           </div>
         </aside>

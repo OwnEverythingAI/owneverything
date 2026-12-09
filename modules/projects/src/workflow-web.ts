@@ -39,6 +39,27 @@ export const priorityNames = {
 export const isClosed = (category: StatusCategory) =>
   category === "completed" || category === "cancelled";
 
+/** A stored key such as `in_progress` as a sentence-case label. */
+export function sentenceCase(key: string) {
+  const text = key.replaceAll("_", " ").trim();
+  return text ? text.charAt(0).toUpperCase() + text.slice(1) : key;
+}
+/** The shared badge for a project, cycle or milestone state. */
+export const stateBadge = (state: string) =>
+  `badge${state === "active" ? " accent" : state === "completed" ? " success" : ""}`;
+/** Who made a change, for activity and revision lists. */
+export function actorName(
+  actor: { kind: string; id: string },
+  members: readonly { id: string; name: string }[],
+) {
+  if (actor.kind === "user")
+    return (
+      members.find((member) => member.id === actor.id)?.name ??
+      "A workspace member"
+    );
+  return actor.kind === "agent" ? "An agent" : "The system";
+}
+
 export function statusName(workflow: Workflow, key: string) {
   return workflow.statuses.find((status) => status.key === key)?.name ?? key;
 }

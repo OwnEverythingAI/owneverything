@@ -459,7 +459,7 @@ test(
       await expectActionError(
         asEditor("projects.task.update", update(a, { parentId: b.id })),
         "INVALID_INPUT",
-        /sub-issues cannot/,
+        /subtasks cannot/,
       );
       const outsider = parseTask(
         await asEditor("projects.task.create", { projectId: other.id, title: "Outside" }),

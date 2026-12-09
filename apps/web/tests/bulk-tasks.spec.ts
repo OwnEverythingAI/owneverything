@@ -42,7 +42,7 @@ test("bulk task review preserves expansion and retries a lost response without a
     })),
   });
   await filter(page, prefix);
-  await expect(page.locator(".work-queue tbody tr")).toHaveCount(3);
+  await expect(page.locator(".projects-queue tbody tr")).toHaveCount(3);
   await page
     .getByRole("checkbox", { name: "Select 3 loaded tasks", exact: true })
     .check();
@@ -102,7 +102,10 @@ test("bulk task review preserves expansion and retries a lost response without a
     await expect(panel).toBeHidden();
     expect(keys).toHaveLength(2);
     expect(keys[0]).toBe(keys[1]);
-    await expect(page.getByRole("status")).toContainText("3 tasks updated.");
+    // The reloading list is a status region too.
+    await expect(
+      page.getByRole("status").filter({ hasText: "3 tasks updated." }),
+    ).toBeVisible();
     const rows = await action(page, "projects.task.list", {
       projectId: project.id,
     });
@@ -142,7 +145,7 @@ test("bulk conflicts leave every selected task unchanged and viewers have no bul
     await action(page, "projects.task.list", { projectId: project.id })
   ).sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id));
   await filter(page, prefix);
-  await expect(page.locator(".work-queue tbody tr")).toHaveCount(2);
+  await expect(page.locator(".projects-queue tbody tr")).toHaveCount(2);
   await page
     .getByRole("checkbox", { name: "Select 2 loaded tasks", exact: true })
     .check();
@@ -190,8 +193,8 @@ test("bulk conflicts leave every selected task unchanged and viewers have no bul
   try {
     await login(viewer, fixture.viewerEmail);
     await filter(viewer, prefix);
-    await expect(viewer.locator(".work-queue tbody tr")).toHaveCount(2);
-    await expect(viewer.locator(".work-queue-select")).toHaveCount(0);
+    await expect(viewer.locator(".projects-queue tbody tr")).toHaveCount(2);
+    await expect(viewer.locator(".projects-queue .select-col")).toHaveCount(0);
   } finally {
     await context.close();
   }
@@ -213,19 +216,19 @@ test("bulk selection is limited to 50 explicit tasks and clears with filters", a
       })),
     });
   await filter(page, prefix);
-  await expect(page.locator(".work-queue tbody tr")).toHaveCount(50);
+  await expect(page.locator(".projects-queue tbody tr")).toHaveCount(50);
   await page
-    .getByRole("button", { name: "Load more work", exact: true })
+    .getByRole("button", { name: "Load more", exact: true })
     .click();
-  await expect(page.locator(".work-queue tbody tr")).toHaveCount(51);
+  await expect(page.locator(".projects-queue tbody tr")).toHaveCount(51);
   await page
     .getByRole("checkbox", { name: "Select 50 loaded tasks", exact: true })
     .check();
   await expect(
-    page.locator(".work-queue tbody input[type=checkbox]:checked"),
+    page.locator(".projects-queue tbody input[type=checkbox]:checked"),
   ).toHaveCount(50);
   await expect(
-    page.locator(".work-queue tbody input[type=checkbox]:not(:checked)"),
+    page.locator(".projects-queue tbody input[type=checkbox]:not(:checked)"),
   ).toBeDisabled();
   await page
     .getByRole("button", { name: "Edit selected tasks", exact: true })
@@ -248,7 +251,7 @@ test("bulk selection is limited to 50 explicit tasks and clears with filters", a
   await page
     .getByLabel("Search all tasks", { exact: true })
     .fill(`${prefix} B`);
-  await expect(page.locator(".work-queue tbody tr")).toHaveCount(1);
+  await expect(page.locator(".projects-queue tbody tr")).toHaveCount(1);
   await expect(
     page.getByRole("button", { name: "Edit selected tasks", exact: true }),
   ).toHaveCount(0);

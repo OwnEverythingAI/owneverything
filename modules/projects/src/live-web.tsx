@@ -1,4 +1,3 @@
-import { ArrowsClockwise } from "@phosphor-icons/react/ArrowsClockwise";
 import { Folder } from "@phosphor-icons/react/Folder";
 import { Plus } from "@phosphor-icons/react/Plus";
 import {
@@ -8,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { errorText } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
 import {
   LabelRecord,
@@ -22,6 +22,7 @@ import { z } from "zod";
 import {
   defaultWorkflow,
   priorityNames,
+  sentenceCase,
   useWorkflow,
 } from "./workflow-web.ts";
 import {
@@ -41,8 +42,6 @@ type Member = z.infer<typeof WorkspaceMember>;
 
 const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
 const projectStatuses = ["planned", "active", "completed", "archived"] as const;
-const message = (error: unknown) =>
-  error instanceof Error ? error.message : "Unable to complete the action";
 
 export function QuickCreateTaskDialog({
   actions,
@@ -185,7 +184,7 @@ export function QuickCreateTaskDialog({
         onClose();
       }
     } catch (error) {
-      setFormError(message(error));
+      setFormError(errorText(error));
     } finally {
       setSaving(false);
     }
@@ -213,7 +212,7 @@ export function QuickCreateTaskDialog({
       >
         <h2 id="quick-create-task-title">New task</h2>
         {createdBanner && (
-          <p className="issue-notice" role="status">
+          <p className="notice success" role="status">
             {createdBanner}
           </p>
         )}
@@ -334,7 +333,7 @@ export function QuickCreateTaskDialog({
                 <option value="">No cycle</option>
                 {cycles.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name} ({c.status})
+                    {c.name} ({sentenceCase(c.status)})
                   </option>
                 ))}
               </select>
@@ -374,10 +373,15 @@ export function QuickCreateTaskDialog({
             Create more
           </label>
         </fieldset>
-        {formError && <p role="alert">{formError}</p>}
+        {formError && (
+          <p role="alert" className="form-error">
+            {formError}
+          </p>
+        )}
         <div className="dialog-actions">
           <button
             type="button"
+            className="quiet"
             disabled={saving}
             onClick={onClose}
           >
@@ -385,7 +389,7 @@ export function QuickCreateTaskDialog({
           </button>
           {canWrite && (
             <button className="primary" disabled={saving || !projectId}>
-              {saving ? "Saving…" : "Save task"}
+              {saving ? "Saving…" : "Create task"}
             </button>
           )}
         </div>
@@ -632,7 +636,7 @@ export function LiveProjectsPage({
         }
       })
       .catch((error) => {
-        if (!cancelled) setError(message(error));
+        if (!cancelled) setError(errorText(error));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -678,7 +682,7 @@ export function LiveProjectsPage({
       setLabelRevision((value) => value + 1);
       setWorkflowRevision((value) => value + 1);
     } catch (error) {
-      setError(message(error));
+      setError(errorText(error));
     } finally {
       setLoading(false);
     }
@@ -735,7 +739,7 @@ export function LiveProjectsPage({
       pending.current = null;
       dialog.current?.close();
     } catch (error) {
-      setFormError(message(error));
+      setFormError(errorText(error));
     } finally {
       setSaving(false);
     }
@@ -800,10 +804,8 @@ export function LiveProjectsPage({
               <span className="task-identifier" title="Project key">
                 {project.key}
               </span>
-              <span className={`project-status project-status-${project.status}`}>
-                <span className="project-summary">
-                  {project.status} · {memberName(project.ownerId)}
-                </span>
+              <span>
+                {sentenceCase(project.status)} · {memberName(project.ownerId)}
               </span>
               {customerName && (
                 <span className="project-customer" title="Customer">
@@ -816,24 +818,28 @@ export function LiveProjectsPage({
         <div className="toolbar-actions">
           <button
             type="button"
-            className="icon-button"
-            aria-label="Refresh"
-            title="Refresh"
-            disabled={loading}
-            onClick={() => void refresh()}
+            className="quiet"
+            aria-disabled={loading}
+            aria-busy={loading}
+            onClick={() => {
+              if (!loading) void refresh();
+            }}
           >
-            <ArrowsClockwise size={16} aria-hidden="true" />
+            Refresh
           </button>
           {moreProjects && (
             <button
+              type="button"
               className="quiet"
-              disabled={loading}
+              aria-disabled={loading}
+              aria-busy={loading}
               onClick={async () => {
+                if (loading) return;
                 setLoading(true);
                 try {
                   await loadProjects(projectAfter);
                 } catch (error) {
-                  setError(message(error));
+                  setError(errorText(error));
                 } finally {
                   setLoading(false);
                 }
@@ -879,18 +885,19 @@ export function LiveProjectsPage({
         </div>
       </header>
       {project?.description && (
-        <p className="view-description" title={project.description}>
+        <p className="view-description truncate" title={project.description}>
           {project.description}
         </p>
       )}
       {project?.onboarding && (
         <p className="onboarding-note">
           Created from a won deal · {project.onboarding.template.tasks.length}{" "}
-          onboarding tasks
+          onboarding{" "}
+          {project.onboarding.template.tasks.length === 1 ? "task" : "tasks"}
         </p>
       )}
       {error && (
-        <p role="alert" className="form-error">
+        <p role="alert" className="notice danger projects-view-notice">
           {error}
         </p>
       )}
@@ -898,17 +905,17 @@ export function LiveProjectsPage({
         <p role="status" className="module-status">
           Loading projects…
         </p>
-      ) : !project ? (
-        <div className="empty-state">
-          <Folder size={20} aria-hidden />
-          <h3>No projects yet.</h3>
-          <p>
-            {canWrite
-              ? "Create your first project here, or enable CRM in App Catalog to auto-create onboarding projects from won deals."
-              : "Projects will appear here when your team creates them."}
-          </p>
-          {canWrite && (
+      ) : error && !project ? null : !project ? (
+        <div className="view-body">
+          <div className="empty-state">
+            <Folder size={20} aria-hidden="true" />
+            <h2>No projects yet</h2>
             <p>
+              {canWrite
+                ? "A project holds tasks, cycles and milestones. With CRM enabled, a won deal also creates an onboarding project."
+                : "Projects appear here when your team creates them."}
+            </p>
+            {canWrite && (
               <button
                 type="button"
                 className="primary"
@@ -917,8 +924,8 @@ export function LiveProjectsPage({
               >
                 Create your first project
               </button>
-            </p>
-          )}
+            )}
+          </div>
         </div>
       ) : (
         <IssueTracker
@@ -1006,7 +1013,7 @@ export function LiveProjectsPage({
                 {editing.kind === "project"
                   ? projectStatuses.map((status) => (
                       <option key={status} value={status}>
-                        {status}
+                        {sentenceCase(status)}
                       </option>
                     ))
                   : workflow.statuses.map((status) => (
@@ -1113,10 +1120,15 @@ export function LiveProjectsPage({
               </>
             )}
           </fieldset>
-          {formError && <p role="alert">{formError}</p>}
+          {formError && (
+            <p role="alert" className="form-error">
+              {formError}
+            </p>
+          )}
           <div className="dialog-actions">
             <button
               type="button"
+              className="quiet"
               disabled={saving}
               onClick={() => dialog.current?.close()}
             >
@@ -1124,7 +1136,9 @@ export function LiveProjectsPage({
             </button>
             {canWrite && (
               <button className="primary" disabled={saving}>
-                {saving ? "Saving…" : `Save ${editing.kind}`}
+                {saving
+                  ? "Saving…"
+                  : `${editing.record ? "Save" : "Create"} ${editing.kind}`}
               </button>
             )}
           </div>

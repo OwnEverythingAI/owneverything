@@ -119,7 +119,7 @@ test("board drag moves a task with its version and rolls back a stale move", asy
     .getByRole("region", { name: "In progress", exact: true })
     .getByRole("button", { name: "Tidy onboarding copy" })
     .dragTo(page.getByRole("region", { name: "Done", exact: true }));
-  await expect(page.getByRole("status").filter({ hasText: "was not changed" })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "was not changed" })).toBeVisible();
   await expect(
     page.getByRole("region", { name: "In progress", exact: true }).getByRole("button", { name: "Tidy onboarding copy" }),
   ).toBeVisible();
@@ -151,7 +151,7 @@ test("keyboard shortcuts move focus, open, and change priority and status", asyn
   await expect.poll(async () => (await action(page, "projects.task.get", { id: urgent.id })).status).toBe("done");
   await page.keyboard.press("k");
   await page.keyboard.press("Enter");
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(panel).toBeVisible();
   await expect(panel.getByRole("region", { name: "Task activity" })).toContainText("Created");
   await page.keyboard.press("Escape");
@@ -169,7 +169,7 @@ test("a support ticket lists linked tasks and creates one with the link prefille
     projectId: project.id,
   });
   await page.goto(`/support?recordModule=support&recordType=ticket&recordId=${ticket.id}`);
-  const panel = page.getByRole("dialog", { name: "Ticket details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Ticket", exact: true });
   const linked = panel.getByRole("region", { name: "Linked tasks" });
   await expect(linked).toContainText("No tasks link to this ticket yet.");
   await linked.getByRole("button", { name: "Create linked task" }).click();
@@ -180,8 +180,8 @@ test("a support ticket lists linked tasks and creates one with the link prefille
   const task = linked.getByRole("button", { name: /Export fails for large reports/ });
   await expect(task).toContainText("To do");
   await task.click();
-  const taskPanel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const taskPanel = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(taskPanel.getByRole("region", { name: "Linked records" })).toBeVisible();
   await taskPanel.getByRole("button", { name: "Open linked support ticket" }).click();
-  await expect(page.getByRole("dialog", { name: "Ticket details", exact: true })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Ticket", exact: true })).toBeVisible();
 });
