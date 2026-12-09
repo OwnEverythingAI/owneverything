@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { covered, fillWeeks, reportWindows } from "./window.ts";
-import { delta, formatValue, money, ticks } from "./format.ts";
+import { delta, formatValue, money, tileValue, ticks } from "./format.ts";
 
 test("a past window covers whole UTC weeks and the previous window precedes it", () => {
   // Wednesday 2026-09-30; its week starts Monday 2026-09-28.
@@ -71,4 +71,12 @@ test("formatting keeps currencies apart and never shows missing data as zero", (
   assert.equal(delta({ ...base, value: 12, previous: 8, better: "lower" })?.tone, "bad");
   assert.equal(delta({ ...base, value: 12, previous: null, better: null }), null);
   assert.equal(delta({ ...base, windowed: false, value: 3, previous: 1, better: null }), null);
+  // A tile keeps small amounts exact, drops cents from 10,000 and shortens from a million.
+  const amount = { ...base, unit: "money", currency: "USD", windowed: false, previous: null, better: null } as const;
+  assert.equal(tileValue({ ...amount, value: 1_250 }), "$12.50");
+  assert.equal(tileValue({ ...amount, value: 3_653_750 }), "$36,538");
+  assert.equal(tileValue({ ...amount, value: 99_999_999 }), "$1M");
+  assert.equal(tileValue({ ...amount, value: 3_784_175_050 }), "$37.84M");
+  assert.equal(tileValue({ ...amount, value: null }), "No data");
+  assert.equal(tileValue({ ...base, value: 749, previous: null, better: null }), "749");
 });
