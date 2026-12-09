@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
+import { FileText } from "@phosphor-icons/react/FileText";
 import { z } from "zod";
 import { DocumentRecord, DocumentSpace } from "@owneverything/contracts";
-import type { ActionClient } from "@owneverything/core/web";
-import { Picker } from "./controls.tsx";
-import { errorText } from "./web-shared.ts";
+import { errorText, type ActionClient } from "@owneverything/core/web";
+import { Combobox } from "@owneverything/ui";
 
 export function DocumentPicker({
   actions,
@@ -90,39 +90,70 @@ export function DocumentPicker({
     };
   }, [actions, space]);
   return (
-    <div className="messaging-attachment">
-      <Picker
-        label="Document space"
-        options={spaces}
-        value={space ? [space] : []}
-        disabled={disabled}
-        onChange={(ids) => {
-          setSpace(ids[0] ?? "");
-          onChange("");
-        }}
-        placeholder="Choose a space"
-      />
-      <Picker
-        label="Linked document"
-        options={docs.map((d) => ({ id: d.id, name: d.title }))}
-        value={value ? [value] : []}
-        disabled={disabled || !space}
-        onChange={(ids) => onChange(ids[0] ?? "")}
-        placeholder="Find a document"
-      />
+    <fieldset className="record-fields messaging-attachment">
+      <label>
+        Document space
+        <Combobox
+          ariaLabel="Document space"
+          placeholder="Choose a space"
+          searchPlaceholder="Search spaces…"
+          options={spaces.map((s) => ({ value: s.id, label: s.name }))}
+          value={space || null}
+          disabled={disabled}
+          onChange={(id) => {
+            setSpace(typeof id === "string" ? id : "");
+            onChange("");
+          }}
+        />
+      </label>
+      <label>
+        Linked document
+        <Combobox
+          ariaLabel="Linked document"
+          placeholder="Find a document"
+          searchPlaceholder="Search documents…"
+          options={docs.map((d) => ({ value: d.id, label: d.title }))}
+          value={value || null}
+          disabled={disabled || !space}
+          onChange={(id) => onChange(typeof id === "string" ? id : "")}
+        />
+      </label>
       {value && (
-        <button className="danger" type="button" disabled={disabled} onClick={() => onChange("")}>
+        <button
+          className="quiet danger"
+          type="button"
+          disabled={disabled}
+          onClick={() => onChange("")}
+        >
           Remove document link
         </button>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="form-error">
+          {error}
+        </p>
+      )}
       <small>
-        Readers need their own document access. Sharing this link does not grant
-        it.
+        Readers need their own access to the document. Linking it here does not
+        share it.
       </small>
-    </div>
+    </fieldset>
   );
 }
+/**
+ * A page's text without its Markdown markers, because the preview is plain
+ * text: block markers at the start of a line, then links and images (their
+ * text stays), then paired emphasis and code marks. A lone `*` or `_`, and
+ * one inside a word such as `snake_case`, is left as written.
+ */
+const plainText = (body: string) =>
+  body
+    .replace(/^[ \t]*(#{1,6}|>|[-*+]|\d+\.)[ \t]+(\[[ xX]\][ \t]+)?/gm, "")
+    .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, "$1")
+    .replace(/(\*\*|__|~~|`)(?=\S)(.+?)(?<=\S)\1/g, "$2")
+    .replace(/(?<![\w*])([*_])(?=\S)(.+?)(?<=\S)\1(?![\w*])/g, "$2")
+    .trim();
+
 export function DocumentLink({
   actions,
   id,
@@ -166,16 +197,18 @@ export function DocumentLink({
   return (
     <div className="messaging-document">
       <button
+        aria-expanded={open}
         onClick={() => {
           setDoc(null);
           setError("");
           setOpen(!open);
         }}
       >
+        <FileText size={14} aria-hidden="true" />
         {open ? "Close document" : "Open linked document"}
       </button>
       {open && (
-        <div>
+        <div className="messaging-document-preview">
           {error ? (
             <p role="status">{error}</p>
           ) : doc ? (
@@ -183,15 +216,15 @@ export function DocumentLink({
               <strong>{doc.title}</strong>
               <p className="messaging-body">
                 {doc.kind === "page"
-                  ? doc.body
-                  : "File · Open Documents to download this file."}
+                  ? plainText(doc.body)
+                  : "This document is a file. Open Documents to download it."}
               </p>
               <small>
-                Revision {doc.version} · Current document access checked
+                Revision {doc.version} · Shown with your current access
               </small>
             </>
           ) : (
-            <p>Checking document access…</p>
+            <p role="status">Checking document access…</p>
           )}
         </div>
       )}

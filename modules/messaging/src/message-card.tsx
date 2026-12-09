@@ -1,63 +1,37 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type CSSProperties,
-  type ReactNode,
-} from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowBendUpLeft } from "@phosphor-icons/react/ArrowBendUpLeft";
+import { FileText } from "@phosphor-icons/react/FileText";
 import { Link } from "@phosphor-icons/react/Link";
 import { PencilSimple } from "@phosphor-icons/react/PencilSimple";
 import { Smiley } from "@phosphor-icons/react/Smiley";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { MessageRecord, MessageView } from "@owneverything/contracts";
-import type {
-  ActionClient,
-  ConfirmAction,
-  RecordNavigation,
+import {
+  errorText,
+  formatDateTime,
+  type ActionClient,
+  type ConfirmAction,
+  type RecordNavigation,
 } from "@owneverything/core/web";
+import { Avatar } from "@owneverything/ui";
 import { DocumentLink } from "./document-link.tsx";
-import { errorText, type Message } from "./web-shared.ts";
+import type { Message } from "./web-shared.ts";
 
 /** A small, fixed palette keeps reactions quick to choose and scan. */
-export const REACTIONS = ["👍", "❤️", "😄", "🎉", "👀", "✅", "🙏", "🚀"];
+const REACTIONS = ["👍", "❤️", "😄", "🎉", "👀", "✅", "🙏", "🚀"];
 
 /** Who is reading, as reported by `messaging.channel.access`. */
 export type Viewer = { userId: string; write: boolean };
 
-export const messageLink = (channelId: string, rootId: string) =>
+const messageLink = (channelId: string, rootId: string) =>
   `/messaging?channelId=${encodeURIComponent(channelId)}&threadId=${encodeURIComponent(rootId)}`;
 
-const time = (iso: string) =>
-  new Date(iso).toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-  });
-const full = (iso: string) =>
-  new Date(iso).toLocaleString(undefined, {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
-export function initials(name: string) {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  return (
-    (parts[0]?.[0] ?? "?") + (parts.length > 1 ? (parts.at(-1)?.[0] ?? "") : "")
-  ).toUpperCase();
-}
-/** Stable per-person hue so consecutive speakers are easy to tell apart. */
-export function hue(id: string) {
-  let h = 0;
-  for (const c of id) h = (h * 31 + c.charCodeAt(0)) % 360;
-  return h;
-}
+/** The time of day from the shared formatter: `4:28 PM`. */
+const clock = (iso: string) => formatDateTime(iso).split(", ").at(-1) ?? "";
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"']+/g;
 /** Plain text with web addresses as links; no HTML or Markdown is interpreted. */
-export function MessageText({ text }: { text: string }) {
+function MessageText({ text }: { text: string }) {
   const parts: ReactNode[] = [];
   let last = 0;
   for (const match of text.matchAll(URL_PATTERN)) {
@@ -65,7 +39,13 @@ export function MessageText({ text }: { text: string }) {
     const start = match.index;
     if (start > last) parts.push(text.slice(last, start));
     parts.push(
-      <a key={start} href={url} target="_blank" rel="noopener noreferrer">
+      <a
+        key={start}
+        className="text-link"
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+      >
         {url}
       </a>,
     );
@@ -91,6 +71,7 @@ export function MessageCard({
   viewer,
   confirm,
   grouped = false,
+  dated = false,
   editing = false,
   setEditing,
   updated,
@@ -103,6 +84,8 @@ export function MessageCard({
   confirm?: ConfirmAction;
   /** A continuation from the same author shortly after their previous message. */
   grouped?: boolean;
+  /** Outside a timeline no day separator gives the date, so show it with the time. */
+  dated?: boolean;
   editing?: boolean;
   setEditing?: (editing: boolean) => void;
   updated?: (message: Message) => void;
@@ -121,10 +104,17 @@ export function MessageCard({
     message.author.id === viewer.userId;
   const canChange = Boolean(own && viewer?.write && !deleted && updated);
   const canReact = Boolean(viewer?.write && !deleted && updated);
+  const canReply = Boolean(
+    openThread && viewer?.write && !message.parentId && message.replies === 0,
+  );
+  const canCopy = Boolean(updated && !deleted);
+  // Deleting asks first, in the host's confirmation dialog.
+  const canDelete = canChange && confirm !== undefined;
   const mentionsMe =
     viewer !== undefined &&
     message.mentions.some((p) => p.id === viewer.userId);
   const rootId = message.parentId ?? message.id;
+  const sent = formatDateTime(message.createdAt);
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 2000);
@@ -156,16 +146,14 @@ export function MessageCard({
     });
   const remove = () =>
     run(async () => {
-      const ok = confirm
-        ? await confirm({
-            title: "Delete this message?",
-            message:
-              "Its text is removed for everyone in this conversation. Thread replies stay. People who already read it may remember it.",
-            confirmLabel: "Delete",
-            tone: "danger",
-            cancelLabel: "Keep message",
-          })
-        : window.confirm("Delete this message for everyone?");
+      const ok = await confirm?.({
+        title: "Delete this message?",
+        message:
+          "Its text is removed for everyone in this conversation. Thread replies stay. People who already read it may remember it.",
+        confirmLabel: "Delete",
+        tone: "danger",
+        cancelLabel: "Keep message",
+      });
       if (!ok) return;
       const input = {
         channelId: message.channelId,
@@ -201,7 +189,6 @@ export function MessageCard({
         grouped ? "grouped" : "",
         mentionsMe ? "mentions-me" : "",
         editing ? "editing" : "",
-        deleted ? "deleted" : "",
         active ? "active" : "",
       ]
         .filter(Boolean)
@@ -214,34 +201,35 @@ export function MessageCard({
         )
           setActive((on) => !on);
       }}
-      aria-label={`${message.authorName}, ${full(message.createdAt)}`}
+      aria-label={`${message.authorName}, ${sent}`}
     >
       {grouped ? (
         <time
           className="messaging-gutter-time"
           dateTime={message.createdAt}
-          title={full(message.createdAt)}
+          title={sent}
         >
-          {time(message.createdAt)}
+          {clock(message.createdAt).split(" ")[0]}
         </time>
       ) : (
-        <div
+        <Avatar
+          name={message.authorName}
+          size={28}
           className="messaging-avatar"
-          aria-hidden="true"
-          style={{ "--hue": hue(message.author.id) } as CSSProperties}
-        >
-          {initials(message.authorName)}
-        </div>
+        />
       )}
       <div className="messaging-message-content">
         {!grouped && (
           <header>
             <strong>{message.authorName}</strong>
             {message.author.kind !== "user" && (
-              <span className="messaging-badge">{message.author.kind}</span>
+              <span className="badge">
+                {message.author.kind[0]!.toUpperCase() +
+                  message.author.kind.slice(1)}
+              </span>
             )}
-            <time dateTime={message.createdAt} title={full(message.createdAt)}>
-              {time(message.createdAt)}
+            <time dateTime={message.createdAt} title={sent}>
+              {dated ? sent : clock(message.createdAt)}
             </time>
           </header>
         )}
@@ -265,7 +253,7 @@ export function MessageCard({
             {message.editedAt && (
               <span
                 className="messaging-edited"
-                title={`Edited ${full(message.editedAt)}`}
+                title={`Edited ${formatDateTime(message.editedAt)}`}
               >
                 {" "}
                 (edited)
@@ -275,11 +263,11 @@ export function MessageCard({
         )}
         {!deleted && message.mentions.length > 0 && (
           <p className="messaging-mentions">
-            <span className="messaging-sr">Notified </span>
+            <span className="sr-only">Notified </span>
             {message.mentions.map((p) => (
               <span
                 key={p.id}
-                className={p.id === viewer?.userId ? "me" : undefined}
+                className={`badge accent${p.id === viewer?.userId ? " me" : ""}`}
               >
                 @{p.name}
               </span>
@@ -288,23 +276,29 @@ export function MessageCard({
         )}
         {message.documentId &&
           (records ? (
-            <button
-              className="messaging-document-link"
-              onClick={() =>
-                records.open({
-                  module: "documents",
-                  type: "document",
-                  id: message.documentId!,
-                })
-              }
-            >
-              Open linked document
-            </button>
+            <div className="messaging-document">
+              <button
+                onClick={() =>
+                  records.open({
+                    module: "documents",
+                    type: "document",
+                    id: message.documentId!,
+                  })
+                }
+              >
+                <FileText size={14} aria-hidden="true" />
+                Open linked document
+              </button>
+            </div>
           ) : (
             <DocumentLink actions={actions} id={message.documentId} />
           ))}
         {message.reactions.length > 0 && (
-          <div className="messaging-reactions" aria-label="Reactions">
+          <div
+            className="messaging-reactions"
+            role="group"
+            aria-label="Reactions"
+          >
             {message.reactions.map((r) => (
               <button
                 key={r.emoji}
@@ -332,17 +326,17 @@ export function MessageCard({
           </button>
         )}
         {error && (
-          <p role="alert" className="collab-error">
+          <p role="alert" className="form-error">
             {error}
           </p>
         )}
         {copied && (
-          <p role="status" className="messaging-muted">
+          <p role="status" className="record-caption">
             Link copied
           </p>
         )}
       </div>
-      {!editing && (canReact || openThread || canChange || updated) && (
+      {!editing && (canReact || canReply || canCopy || canChange) && (
         <div
           className="messaging-actions"
           role="toolbar"
@@ -358,21 +352,21 @@ export function MessageCard({
               disabled={busy}
               onClick={() => setPicking(!picking)}
             >
-              <Smiley size={16} />
+              <Smiley size={16} aria-hidden="true" />
             </button>
           )}
-          {openThread && !message.parentId && message.replies === 0 && (
+          {canReply && (
             <button
               type="button"
               className="icon-button"
               aria-label="Reply in thread"
               title="Reply in thread"
-              onClick={() => openThread(message.id)}
+              onClick={() => openThread?.(message.id)}
             >
-              <ArrowBendUpLeft size={16} />
+              <ArrowBendUpLeft size={16} aria-hidden="true" />
             </button>
           )}
-          {updated && !deleted && (
+          {canCopy && (
             <button
               type="button"
               className="icon-button"
@@ -380,7 +374,7 @@ export function MessageCard({
               title="Copy link"
               onClick={() => void copyLink()}
             >
-              <Link size={16} />
+              <Link size={16} aria-hidden="true" />
             </button>
           )}
           {canChange && setEditing && (
@@ -392,10 +386,10 @@ export function MessageCard({
               disabled={busy}
               onClick={() => setEditing(true)}
             >
-              <PencilSimple size={16} />
+              <PencilSimple size={16} aria-hidden="true" />
             </button>
           )}
-          {canChange && (
+          {canDelete && (
             <button
               type="button"
               className="icon-button danger"
@@ -404,7 +398,7 @@ export function MessageCard({
               disabled={busy}
               onClick={() => void remove()}
             >
-              <Trash size={16} />
+              <Trash size={16} aria-hidden="true" />
             </button>
           )}
           {picking && (
@@ -537,16 +531,16 @@ function EditMessageForm({
         }}
       />
       {error && (
-        <p role="alert" className="collab-error">
+        <p role="alert" className="form-error">
           {error}
         </p>
       )}
-      <div>
+      <div className="messaging-edit-actions">
         <small>Enter to save · Esc to cancel · Mentions are not re-sent</small>
         <button className="quiet" type="button" onClick={close} disabled={busy}>
           Cancel
         </button>
-        <button className="primary" disabled={busy || !body.trim()}>
+        <button disabled={busy || !body.trim()}>
           {busy ? "Saving…" : "Save"}
         </button>
       </div>

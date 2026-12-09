@@ -1,7 +1,7 @@
 # Internal messaging
 
-The Messages application provides workspace/private channels, one-to-one direct
-messages, threads, plain-text search, mentions, an in-app inbox, durable
+The Messages app provides workspace/private channels, one-to-one direct
+messages, threads, plain-text search, mentions, in-app notifications, durable
 unread state, and author edits, deletion and emoji reactions. Conversations refresh every three seconds while the page is
 visible. Human teammates and explicitly scoped onboarding agents can participate;
 see the [agent guide](agents.md) for the reviewed workflow and resource grants.
@@ -18,26 +18,29 @@ see the [agent guide](agents.md) for the reviewed workflow and resource grants.
    current teammates. Invited participants can see its full history. Owners and
    editors can post; workspace viewers remain read-only.
 4. Send an update or choose **Reply in thread**. **Mention teammates** selects
-   participants to notify; typing an `@name` as plain text alone does not notify
-   anyone. **New direct message** opens the same private conversation for a pair,
-   even if both participants start it concurrently.
+   up to 20 participants to notify; typing an `@name` as plain text alone does
+   not notify anyone. **New direct message** opens the same private
+   conversation for a pair, even if both participants start it concurrently.
 5. Use **Link a document** to select a document you can read. Readers need their
-   own permission to open it. The preview rechecks document access and does not
-   turn private document content into shared message content.
+   own permission to open it. The preview shows a page as plain text, rechecks
+   document access and does not turn private document content into shared
+   message content.
 6. Hover a message, or tap it on a touch screen, for its actions: add a
    reaction, reply in thread, copy a link, and edit or delete your own message.
-   Deleting asks for confirmation and leaves "This message was deleted." in place
-   so thread replies keep their context. See [ADR 0045](adr/0045-messaging-interactions.md).
-7. **Inbox** lists unread mentions and incoming direct messages. Open a notice to
-   show its thread; choose **Done** to acknowledge it. **Mark all read** advances
-   the conversation's read marker, including replies, through the latest observed
-   sequence and clears notifications through that point. Newer messages remain
-   unread. Opening a conversation alone does not mark it read.
-8. Mentions and direct messages also appear in the workspace-wide
-   [notification inbox](notifications.md) on Home, alongside other
-   applications. It stores a short title ("Ada mentioned you in #launch-room"),
-   never the message text. Marking a notice done in either inbox clears it in
-   both, and Mark all read or deleting the message clears the unified entry too.
+   Deleting asks for confirmation in the host's dialog and leaves "This message
+   was deleted." in place so thread replies keep their context. A host that
+   supplies no confirmation dialog does not offer Delete. Workspace viewers are
+   not offered Reply in thread. See [ADR 0045](adr/0045-messaging-interactions.md).
+7. Mentions and incoming direct messages appear in
+   [Notifications](notifications.md), alongside other apps: open
+   **Notifications** from the left rail, or the **Notifications** tab on Home. Choose a
+   title to open the message in the side panel, and the check mark at the end
+   of its row (**Mark done**) to acknowledge it. A notification stores a short
+   title ("Ada mentioned you in #launch-room"), never the message text.
+8. In a conversation, **Mark all read** advances the read marker, including
+   replies, through the latest observed sequence and clears notifications
+   through that point. Newer messages remain unread. Opening a conversation
+   alone does not mark it read. Deleting a message clears its notification too.
 
 The composer keeps a failed send's draft and retry key so retrying an unchanged
 message cannot duplicate it after a lost response. Drafts are held in the current
@@ -123,7 +126,7 @@ reactions, revocation and tenant isolation.
 
 Edit history, moderation of other people's messages, retention controls, channel rename/archive and ownership
 transfer, group DMs, uploads, presence, typing indicators, per-channel muting, Markdown formatting and
-email/push notifications are not implemented. Muting a whole application is a
+email/push notifications are not implemented. Muting a whole app is a
 [notification quiet setting](notifications.md). Event-driven onboarding posts are available
 through the [onboarding handoff example plugin](../examples/onboarding-handoff/README.md). See [ADR 0012](adr/0012-internal-messaging.md) for the messaging decisions
 and the [collaboration plan](proposal.md#next-implementation-sequence) for the
@@ -134,12 +137,17 @@ broader sequence.
 Channels and direct messages live in the host's left navigation panel, in
 **Channels**, **Project channels** (channels linked to a project) and **Direct
 messages** sections. Unread counts come from your stored read position. Collapse
-or expand sections and filter conversations by name. With no conversation open,
-the page lists conversations that have unread messages. Cmd+K (Mac) or Ctrl+K opens
-a searchable conversation switcher from anywhere in Messages. On a narrow screen, the
+or expand sections and filter conversations by name. **Unread**, at the top of
+the sidebar, lists the conversations that have unread messages; it is also what
+the page shows with no conversation open. The address keeps the open
+conversation, so a reload or a copied link returns to it. **Jump to…** in the
+sidebar, or Alt+K (Option+K on a Mac) from anywhere in Messages, opens a
+searchable conversation switcher: Enter opens the first match, and the arrow
+keys move between the search field and the list. Cmd+K or Ctrl+K opens the
+workspace search, as on every page. On a narrow screen, the
 sidebar becomes a dismissible drawer and selecting a conversation closes it.
-Threads open beside the timeline on wide screens and replace it on narrow screens;
-Close or Escape returns to the channel.
+Threads open beside the timeline on wide screens and replace it, under the
+conversation's header, on narrow screens; Close or Escape returns to the channel.
 
 Press Enter to send, or Shift+Enter for a new line. Input method composition does
 not send a message. The input grows with the draft and retains focus after sending.
@@ -150,9 +158,10 @@ draft and reuses the same retry key until the payload changes.
 
 Teammate, mention, membership, and document pickers support search, arrow keys,
 Enter to select, and Escape to dismiss. In the reference host, channel creation,
-direct-message setup and the conversation switcher use expandable side panels
-with focus restoration. Standalone hosts can supply the optional dialog adapter.
-Visibility remains a native select.
+direct-message setup, the conversation switcher, member management, automated
+posts, search within a conversation and the shortcut list use expandable side
+panels with focus restoration. Standalone hosts can supply the optional dialog
+adapter. Visibility remains a native select.
 Messages have Today/Yesterday/date separators. Consecutive messages from one
 person within five minutes share a single name and avatar; hover shows each time.
 A **New** divider marks the first message after your stored read position when
@@ -160,10 +169,11 @@ you opened the conversation, and messages that mention you are highlighted.
 Loading older history preserves the scroll position. Incoming messages follow the
 bottom only when the reader is already there. Otherwise, a New messages button
 lets the reader jump down, and **Jump to latest** appears after scrolling far
-up. Mark all read remains explicit, including thread replies, as required by
+up. A message from someone else that arrives while the conversation is open is
+announced to screen readers. Mark all read remains explicit, including thread replies, as required by
 ADR 0012; it also clears the New divider.
 
-The thread panel shows the original message above its replies. Edited messages
+The thread panel shows the original message, under its day, above its replies. Edited messages
 show "(edited)" with the time in a tooltip. Editing changes only the text: it
 does not re-send mentions or notifications. Reaction counts show whether you
 reacted, not who else did. Viewers can read reactions but cannot add them.
@@ -171,14 +181,15 @@ reacted, not who else did. Viewers can read reactions but cannot add them.
 ### Keyboard shortcuts
 
 Press **?** outside a text field, or choose **Keyboard shortcuts** in the
-sidebar, for this list:
+sidebar, for this list. The sidebar entry and the hints about shortcuts are
+not shown on touch screens and phones:
 
 | Keys | Action |
 | --- | --- |
 | Enter / Shift+Enter | Send / new line |
 | ↑ in an empty composer | Edit your last message in that conversation or thread |
 | Esc | Cancel an edit, close a picker, or close the thread |
-| Cmd+K / Ctrl+K | Jump to a conversation |
+| Alt+K | Jump to a conversation |
 | Alt+↑ / Alt+↓ | Previous or next conversation in sidebar order |
 | Alt+Shift+↑ / Alt+Shift+↓ | Previous or next conversation with unread messages |
 

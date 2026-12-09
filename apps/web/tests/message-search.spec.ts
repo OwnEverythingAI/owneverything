@@ -33,7 +33,7 @@ async function search(page: Page, query: string) {
     exact: true,
   });
   await panel
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("messaging.messages");
   await panel
     .getByLabel("Search workspace records", { exact: true })
@@ -85,11 +85,11 @@ test("message history search pages across channels, opens thread context, and re
   await expect(results.locator(".workspace-search-result")).toHaveCount(33);
   await panel.getByText(match.body, { exact: true }).click();
   const record = page.getByRole("dialog", {
-    name: "Message details",
+    name: "Message",
     exact: true,
   });
   await expect(
-    record.locator(".message-record-view > .messaging-message"),
+    record.locator(".messaging-record > .messaging-message"),
   ).toContainText(match.body);
   await record
     .getByRole("button", { name: "Open thread context", exact: true })
@@ -192,7 +192,7 @@ test("message records respect private grants, remove content on revocation, and 
       `/?recordModule=messaging&recordType=message&recordId=${message.id}`,
     );
     const record = viewer.getByRole("dialog", {
-      name: "Message details",
+      name: "Message",
       exact: true,
     });
     await expect(record).toContainText(message.body);
@@ -200,7 +200,7 @@ test("message records respect private grants, remove content on revocation, and 
       .getByRole("button", { name: "Open linked document", exact: true })
       .click();
     await expect(
-      viewer.getByRole("dialog", { name: "Document details", exact: true }),
+      viewer.getByRole("dialog", { name: "Document", exact: true }),
     ).toContainText(doc.title);
     await viewer.goto(
       `/?recordModule=messaging&recordType=message&recordId=${message.id}`,
@@ -211,7 +211,9 @@ test("message records respect private grants, remove content on revocation, and 
     await expect(
       record.getByRole("textbox", { name: "Reply", exact: true }),
     ).toHaveCount(0);
-    await expect(record).toContainText("Read-only conversation access.");
+    await expect(record).toContainText(
+      "Your workspace role can read messages but cannot post.",
+    );
     await expect(
       record.getByRole("region", { name: "Thread messages", exact: true }),
     ).toContainText(message.body);
