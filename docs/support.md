@@ -9,7 +9,7 @@ Tickets open in a right-hand panel with an optional expanded view. Its URL can
 reopen the ticket after a reload; every action still checks current access.
 Closing the panel returns to the inbox's current search and filter. A linked
 project can open its own record view, then a task, without navigating away from
-Support. Disabled applications show an unavailable view rather than being loaded
+Support. Disabled apps show an unavailable view rather than being loaded
 implicitly.
 
 ## Workflow
@@ -30,24 +30,35 @@ implicitly.
 
 ## Working through a large inbox
 
-The inbox is a compact table of tickets, companies, status, priority, queue,
-assignee and update date. Open a title to inspect the description and notes in
-the shared record panel. Columns scroll inside the table on narrow screens.
-Update dates use UTC; the full timestamp is available on the date's tooltip.
+The sidebar lists the ticket views: **All tickets**, **My tickets** and
+**Unassigned**. Each is a compact table: a priority icon, the subject, company,
+status, SLA state, queue, assignee and the last update in your time zone. Open
+a subject to inspect the description and notes in the shared record panel. A
+narrow list gives up columns so the subject stays readable: below 860px of
+list width it keeps the priority, subject, status and SLA state, and on a
+phone the priority, subject and status.
 
-Filters apply before the 50-row page is selected, including **Assigned to me**
-and **Unassigned**. Queue matching uses the exact queue label. Search treats
-percent signs and underscores literally. **Load more tickets** retains the same
-filters and ID cursor; the displayed count describes loaded records, not a
-workspace-wide estimate. A saved ticket edit refreshes the filtered inbox and
-may remove the ticket from that view if it no longer matches.
+The SLA badge carries the risk: red when a target is breached or was missed,
+amber when one falls due within the hour, and neutral when the ticket is on
+track, paused or met its targets.
 
-Filters live in the module's URL state and survive reloads and record-panel
-navigation. These URLs contain public link context, not access grants; avoid
-putting secrets in search text. On a shared link, **Assigned to me** refers to
-the receiving member. The action checks current human membership, and this
-assignment choice is unavailable to service or agent principals. There is no
-separate saved-ticket-view database in this slice.
+The tabs above the list choose a status category (open, pending, resolved,
+closed; a category appears when a configured workflow uses it). The toolbar
+searches and filters by status, SLA state, priority, queue and company.
+Filters apply before the 50-row page is selected. Queue matching uses the
+exact queue label. Search treats percent signs and underscores literally.
+**Load more** retains the same filters and ID cursor; the displayed count
+describes loaded records, not a workspace-wide estimate. A saved ticket edit
+refreshes the list and may remove the ticket from that view if it no longer
+matches. **Clear filters** resets the search and filters and keeps the view
+and tab.
+
+The view, tab and filters live in the module's URL state and survive reloads
+and record-panel navigation. These URLs contain public link context, not
+access grants; avoid putting secrets in search text. On a shared link, **My
+tickets** refers to the receiving member. The action checks current human
+membership, and this assignment choice is unavailable to service or agent
+principals. There is no separate saved-ticket-view database in this slice.
 
 Company and member directories are optional presentation data. A custom role
 with Support access can read the inbox and ticket panels without permission to
@@ -61,7 +72,7 @@ and `pnpm --filter @owneverything/web test:e2e:auth support-inbox.spec.ts`.
 ## Reviewed bulk triage
 
 Members with `support:write` can select up to 50 loaded tickets and choose
-**Edit selected tickets**. The header checkbox selects at most the first 50
+**Edit**. The header checkbox selects at most the first 50
 loaded rows; it never selects an unseen matching result. Changing filters,
 refreshing or saving a record clears the selection. Viewers have no selection
 or bulk-write controls.
@@ -97,8 +108,8 @@ Added in plugin API 0.4.18.
 
 Owners configure the desk under **Support → Desk settings**: one typed,
 revisioned configuration (`support.desk`, ADR 0015) edited as validated JSON.
-**Preview changes** validates it and shows which tickets would move;
-**Publish revision** appends an immutable revision; **History** reverts by
+**Preview** validates it and shows which tickets would move;
+**Publish** appends an immutable revision; **History** reverts by
 publishing earlier content again. Publishing needs `configuration:publish` and
 current membership. Without a revision the built-in defaults apply: the four
 original statuses plus Closed, Monday–Friday 09:00–17:00 UTC, no SLA targets
@@ -128,8 +139,8 @@ the held business time extends the due times when work resumes. Publishing
 new targets does not change existing tickets until their priority or queue
 changes. Lists show **Due in …**, **Breached**, **Paused**, **Met** or
 **Missed** using wall-clock time to the business-hour due time; the tooltip
-gives the exact UTC time. **Due within 1h** means a target falls due within
-one wall-clock hour.
+gives the due time in your time zone. **Due within 1h** means a target falls
+due within one wall-clock hour.
 
 First response is recorded, not inferred: choose **Record first response**
 on the ticket after replying elsewhere (for example in Inbox), or call
@@ -174,21 +185,22 @@ the internal note. With Inbox installed, a **Canned replies** section on Inbox
 conversations saves the text through `inbox.reply.save` as an unapproved draft
 for the linked ticket; Inbox's review and approval still decide what is sent.
 
-**Merging.** **Merge into another ticket…** (or `m` on the list) moves this
+**Merging.** **Merge…** on a ticket (or `m` on the list) moves this
 ticket to its queue's closed status, points it at the ticket you keep and adds
 an internal note to both. Notes and links stay on the merged ticket and are
 listed from the kept one. A merged ticket cannot change status, receive
 recorded replies or be a merge target; unmerge it first. **Unmerge** restores
-its earlier status, or the default if that status was removed. **Link related
+its earlier status, or the default if that status was removed. **Link
 ticket** creates a symmetric link (up to 50 per ticket).
 
-**Views.** **Queues** counts stored tickets per queue by status, category and
-SLA state at request time; each count opens the matching filtered list.
-**My tickets** shows the same counts and list for your assignments. Bulk edits
-offer only statuses shared by every selected queue and stay atomic. Keyboard
-shortcuts follow Projects: `j`/`k` move, `Enter` opens, `s` status, `a`
-assignee, `p` priority, `m` merge and `?` lists them. Shortcuts never fire
-while typing in a field.
+**Views.** **Queue overview** counts stored tickets per queue by status and
+SLA state at request time, for everyone or for your assignments; each count
+opens the matching filtered list. **Canned replies** and **Desk settings**
+(owners only) sit under **Manage**. Bulk edits offer only statuses shared by
+every selected queue and stay atomic. Keyboard shortcuts follow Projects:
+`j`/`k` move, `Enter` opens, `s` status, `a` assignee, `p` priority, `m` merge
+and `?` lists them. Shortcuts never fire while typing in a field, and members
+who cannot edit tickets get only the ones that move and open.
 
 ## Customer overrides
 

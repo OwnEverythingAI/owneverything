@@ -1,23 +1,30 @@
 import "./support.css";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { z } from "zod";
-import { Lifebuoy } from "@phosphor-icons/react/Lifebuoy";
-import { Plus } from "@phosphor-icons/react/Plus";
-import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { ChartBar } from "@phosphor-icons/react/ChartBar";
+import { ChatText } from "@phosphor-icons/react/ChatText";
+import { GearSix } from "@phosphor-icons/react/GearSix";
 import { Keyboard } from "@phosphor-icons/react/Keyboard";
-import type {
-  ActionClient,
-  ModulePageProps,
-  WebModule,
+import { Lifebuoy } from "@phosphor-icons/react/Lifebuoy";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { Plus } from "@phosphor-icons/react/Plus";
+import { Tray } from "@phosphor-icons/react/Tray";
+import { UserCircle } from "@phosphor-icons/react/UserCircle";
+import { UserCircleDashed } from "@phosphor-icons/react/UserCircleDashed";
+import {
+  errorText,
+  type ActionClient,
+  type ModulePageProps,
+  type WebModule,
 } from "@owneverything/core/web";
-import { TicketRecord } from "@owneverything/contracts";
+import { SupportDashboard, TicketRecord } from "@owneverything/contracts";
 import {
   type Ticket,
   type Options,
   type InboxView,
   priorities,
-  errorText,
   initialOptions,
+  demoDesk,
   demoOptions,
   demoTickets,
   loadLinkOptions,
@@ -25,7 +32,6 @@ import {
   ticketListFilters,
   retryKey,
 } from "./web-data.ts";
-import { TicketDetail } from "./ticket-detail.tsx";
 import { TicketInboxTable } from "./ticket-inbox-table.tsx";
 import { BulkTicketEditor } from "./bulk-ticket-editor.tsx";
 import { TicketRecordView } from "./ticket-record.tsx";
@@ -33,8 +39,7 @@ import { LinkFields } from "./link-fields.tsx";
 import { manifest } from "./index.ts";
 import { ticketSearch } from "./search-web.ts";
 import { categoryLabels, type Desk } from "./desk-model.ts";
-import { useDesk, useNow } from "./desk-web.tsx";
-import { slaState } from "./sla.ts";
+import { loadDesk, ticketSummary, useDesk, useNow } from "./desk-web.tsx";
 import { QueueDashboard } from "./queue-dashboard.tsx";
 import { CannedReplies } from "./canned-replies-web.tsx";
 import { DeskSettings } from "./desk-settings.tsx";
@@ -42,55 +47,101 @@ import { MergeDialog } from "./merge-dialog.tsx";
 import { QuickEdit, ShortcutHelp, type QuickField } from "./quick-edit.tsx";
 import { InboxCannedReplies } from "./inbox-replies.tsx";
 
-const sectionLabels = {
-  tickets: "Tickets",
-  mine: "My tickets",
-  queues: "Queues",
-  replies: "Canned replies",
-  settings: "Desk settings",
+/**
+ * The sidebar views. The three ticket lists differ only in whose tickets they
+ * show, so each is the `section` and `assignment` that earlier links already
+ * carry in the view state.
+ */
+const views = {
+  all: { title: "All tickets", icon: Tray, section: "tickets", assignment: "any" },
+  mine: { title: "My tickets", icon: UserCircle, section: "mine", assignment: "any" },
+  unassigned: {
+    title: "Unassigned",
+    icon: UserCircleDashed,
+    section: "tickets",
+    assignment: "unassigned",
+  },
+  queues: { title: "Queue overview", icon: ChartBar, section: "queues", assignment: "any" },
+  replies: { title: "Canned replies", icon: ChatText, section: "replies", assignment: "any" },
+  settings: { title: "Desk settings", icon: GearSix, section: "settings", assignment: "any" },
+} as const;
+type ViewKey = keyof typeof views;
+function viewOf(view: InboxView): ViewKey {
+  if (view.section !== "tickets" && view.section !== "mine") return view.section;
+  if (view.section === "mine" || view.assignment === "mine") return "mine";
+  return view.assignment === "unassigned" ? "unassigned" : "all";
+}
+const emptyViews = {
+  all: ["No tickets yet", "Tickets appear here as your team creates them."],
+  mine: ["Nothing assigned to you", "Tickets assigned to you appear here."],
+  unassigned: ["No unassigned tickets", "Every ticket has an assignee."],
 } as const;
 const slaFilterLabels = {
   breached: "SLA breached",
-  due_soon: "Due within 1h",
-  on_track: "On track",
-  paused: "Paused",
+  due_soon: "SLA due within 1h",
+  on_track: "SLA on track",
+  paused: "SLA paused",
 } as const;
 
+const element = (target: EventTarget | null) => target as HTMLElement | null;
 function editable(target: EventTarget | null) {
-  const element = target as HTMLElement | null;
   return Boolean(
-    element?.closest?.("input, textarea, select, [contenteditable='true']"),
+    element(target)?.closest?.(
+      "input, textarea, select, [contenteditable='true']",
+    ),
   );
 }
 
-function demoMatches(t: Ticket, view: InboxView, now: Date) {
+function SupportPage({ actions, ...props }: ModulePageProps) {
+  return actions ? (
+    <SupportWorkspace {...props} actions={actions} />
+  ) : (
+    <SupportDemo {...props} />
+  );
+}
+
+/** Without a workspace: fictional tickets on a standard page. Nothing is saved. */
+function SupportDemo({ records }: ModulePageProps) {
+  const now = useNow();
+  // Dates use the viewer's time zone, so the rows render after hydration.
+  const [rows, setRows] = useState<Ticket[]>([]);
+  useEffect(() => setRows(demoTickets), []);
   return (
-    (!view.category || t.statusCategory === view.category) &&
-    (!view.status || t.status === view.status) &&
-    (!view.sla || slaState(t, now) === view.sla) &&
-    (!view.priority || t.priority === view.priority) &&
-    (!view.queue.trim() || t.queue === view.queue.trim()) &&
-    (!view.companyId || t.companyId === view.companyId) &&
-    (view.assignment !== "unassigned" || t.assigneeId === null) &&
-    ((view.assignment !== "mine" && view.section !== "mine") ||
-      t.assigneeId === demoOptions.members[0]?.id) &&
-    `${t.subject} ${t.description}`
-      .toLowerCase()
-      .includes(view.query.toLowerCase())
+    <section className="module-page" aria-labelledby="support-title">
+      <div className="page-heading">
+        <div>
+          <h1 id="support-title">Support</h1>
+          <p>
+            A preview with fictional tickets and SLA times. Sign in to a
+            configured workspace to save tickets and notes.
+          </p>
+        </div>
+      </div>
+      <TicketInboxTable
+        rows={rows}
+        options={demoOptions}
+        desk={demoDesk}
+        now={now}
+        open={
+          records &&
+          ((ticket) =>
+            records.open({ module: "support", type: "ticket", id: ticket.id }))
+        }
+      />
+    </section>
   );
 }
 
-function SupportPage({
+function SupportWorkspace({
   actions,
   records,
   viewState,
+  navigation,
   Dialog = "dialog",
-}: ModulePageProps) {
-  const [rows, setRows] = useState<Ticket[]>(actions ? [] : demoTickets);
-  const [options, setOptions] = useState<Options>(
-    actions ? initialOptions : demoOptions,
-  );
-  const [selected, setSelected] = useState<Ticket | null>(null);
+}: ModulePageProps & { actions: ActionClient }) {
+  const [rows, setRows] = useState<Ticket[]>([]);
+  const [options, setOptions] = useState<Options>(initialOptions);
+  const [queues, setQueues] = useState<string[]>([]);
   const [focused, setFocused] = useState<string | undefined>(undefined);
   const [selectedTickets, setSelectedTickets] = useState(
     new Map<string, Ticket>(),
@@ -100,7 +151,7 @@ function SupportPage({
     const parsed = TicketInboxView.safeParse(viewState?.value);
     return parsed.success ? parsed.data : TicketInboxView.parse({});
   });
-  const { query, category, section } = view;
+  const { query, category } = view;
   const viewKey = JSON.stringify(view);
   const linkKey = JSON.stringify(viewState?.value);
   const viewTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
@@ -118,30 +169,51 @@ function SupportPage({
   }
   const [revision, setRevision] = useState(0);
   const [deskRevision, setDeskRevision] = useState(0);
-  const { desk, error: deskError } = useDesk(actions, deskRevision);
+  const {
+    desk,
+    ready: deskReady,
+    error: deskError,
+  } = useDesk(actions, deskRevision);
   const now = useNow();
-  const [loading, setLoading] = useState(Boolean(actions));
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [more, setMore] = useState(false);
   const [after, setAfter] = useState<string>();
   const [creating, setCreating] = useState(false);
   const [creatingTicket, setCreatingTicket] = useState(false);
-  const [optionsReady, setOptionsReady] = useState(!actions);
+  const [optionsReady, setOptionsReady] = useState(false);
   const [quick, setQuick] = useState<{ ticket: Ticket; field: QuickField } | null>(null);
   const [merging, setMerging] = useState<Ticket | null>(null);
   const [help, setHelp] = useState(false);
   const request = useRef(0);
   const dialog = useRef<HTMLDialogElement>(null);
-  const canWrite = Boolean(actions?.permissions.includes("support:write"));
-  const canConfigure = Boolean(
-    actions?.permissions.includes("configuration:publish"),
-  );
-  const listing = section === "tickets" || section === "mine";
+  const title = useRef<HTMLHeadingElement>(null);
+  // Set by Load more: where focus goes once the new rows are on screen.
+  const loadedFrom = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    const index = loadedFrom.current;
+    if (index === undefined) return;
+    loadedFrom.current = undefined;
+    // Load more may have removed itself; without a new row the title takes focus.
+    const row = rows[index];
+    const link =
+      row &&
+      document.querySelector<HTMLElement>(
+        `tr[data-ticket="${row.id}"] .record-link`,
+      );
+    (link ?? title.current)?.focus();
+    // j, k and Enter carry on from the row that has focus.
+    if (link) setFocused(row.id);
+  }, [rows]);
+  const canWrite = actions.permissions.includes("support:write");
+  const canConfigure = actions.permissions.includes("configuration:publish");
+  const current = viewOf(view);
+  const listing = current === "all" || current === "mine" || current === "unassigned";
   useEffect(() => {
     setSelectedTickets(new Map());
   }, [viewKey, revision, records?.revision]);
+  useEffect(() => setNotice(""), [viewKey]);
   useEffect(() => {
-    if (!actions) return;
     let cancelled = false;
     setOptionsReady(false);
     void loadLinkOptions(actions)
@@ -158,17 +230,33 @@ function SupportPage({
       cancelled = true;
     };
   }, [actions, revision]);
+  // The queue filter offers every queue that holds a ticket.
+  useEffect(() => {
+    if (!listing) return;
+    let cancelled = false;
+    void actions
+      .execute("support.dashboard.get", { assignment: "any" })
+      .then((result) => {
+        if (!cancelled)
+          setQueues(
+            SupportDashboard.parse(result).queues.map((entry) => entry.queue),
+          );
+      })
+      .catch((e) => {
+        if (!cancelled) setError(errorText(e));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, listing, revision, records?.revision]);
   useEffect(() => {
     const token = ++request.current;
-    if (!listing) return;
-    if (!actions) {
-      setRows(demoTickets.filter((t) => demoMatches(t, view, new Date())));
-      return;
-    }
-    setLoading(true);
+    // Every view starts a reload without the last failure's message.
     setError("");
+    if (!listing) return;
+    // The previous rows stay, dimmed, until the answer arrives.
+    setLoading(true);
     setMore(false);
-    setRows([]);
     const timer = setTimeout(() => {
       void actions
         .execute("support.ticket.list", {
@@ -183,7 +271,9 @@ function SupportPage({
           setMore(page.length === 50);
         })
         .catch((e) => {
-          if (token === request.current) setError(errorText(e));
+          if (token !== request.current) return;
+          setRows([]);
+          setError(errorText(e));
         })
         .finally(() => {
           if (token === request.current) setLoading(false);
@@ -195,7 +285,7 @@ function SupportPage({
     };
   }, [actions, viewKey, revision, records?.revision]);
   async function loadMore() {
-    if (!actions || !after) return;
+    if (!after || loading) return;
     const token = request.current;
     setLoading(true);
     try {
@@ -207,6 +297,7 @@ function SupportPage({
         }),
       );
       if (token !== request.current) return;
+      loadedFrom.current = rows.length;
       setRows((previous) => [
         ...previous,
         ...page.filter((t) => !previous.some((p) => p.id === t.id)),
@@ -219,16 +310,13 @@ function SupportPage({
       if (token === request.current) setLoading(false);
     }
   }
-  function saved(ticket: Ticket) {
-    setSelected(ticket);
-    setRevision((value) => value + 1);
-    records?.open({ module: "support", type: "ticket", id: ticket.id });
-  }
   function openTicket(ticket: Ticket) {
     setFocused(ticket.id);
-    if (records)
-      records.open({ module: "support", type: "ticket", id: ticket.id });
-    else setSelected(ticket);
+    records?.open({ module: "support", type: "ticket", id: ticket.id });
+  }
+  function saved(ticket: Ticket) {
+    setRevision((value) => value + 1);
+    openTicket(ticket);
   }
   function openCreate() {
     setCreating(true);
@@ -255,7 +343,7 @@ function SupportPage({
       )
         return;
       const index = state.rows.findIndex((row) => row.id === state.focused);
-      const current = state.rows[index];
+      const row = state.rows[index];
       const key = event.key;
       if (key === "?") {
         event.preventDefault();
@@ -271,174 +359,278 @@ function SupportPage({
                 Math.max(0, index + (key === "j" ? 1 : -1)),
               );
         setFocused(state.rows[next]!.id);
-      } else if (key === "Enter" && current) {
+      } else if (key === "Enter") {
+        // On a button or link, Enter belongs to that control.
+        if (!row || element(event.target)?.closest?.("button, a, summary"))
+          return;
         event.preventDefault();
-        openTicket(current);
-      } else if (current && canWrite && actions) {
+        openTicket(row);
+      } else if (row && canWrite) {
         const field = ({ s: "status", a: "assigneeId", p: "priority" } as const)[
           key as "s" | "a" | "p"
         ];
         if (field) {
           event.preventDefault();
-          setQuick({ ticket: current, field });
-        } else if (key === "m" && !current.mergedIntoId) {
+          setQuick({ ticket: row, field });
+        } else if (key === "m" && !row.mergedIntoId) {
           event.preventDefault();
-          setMerging(current);
+          setMerging(row);
         }
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [listing, canWrite, actions, records]);
+  // The category tabs choose what the list shows; these narrow it further.
   const filtered = Boolean(
     query ||
-    category ||
     view.status ||
     view.sla ||
     view.priority ||
     view.queue ||
-    view.companyId ||
-    view.assignment !== "any",
+    view.companyId,
   );
   const allStatuses = uniqueStatuses(desk);
-  const sections = (Object.keys(sectionLabels) as (keyof typeof sectionLabels)[])
-    .filter((key) => key !== "settings" || canConfigure);
+  // Only the categories a configured workflow uses get a tab.
+  const categories = (
+    Object.keys(categoryLabels) as (keyof typeof categoryLabels)[]
+  ).filter(
+    (key) =>
+      key === category ||
+      workflows(desk).some((w) => w.statuses.some((s) => s.category === key)),
+  );
+  const groups: [string, ViewKey[]][] = [
+    ["Tickets", ["all", "mine", "unassigned"]],
+    ["Queues", ["queues"]],
+    ["Manage", canConfigure ? ["replies", "settings"] : ["replies"]],
+  ];
+  const nav = (
+    <nav aria-label="Support views">
+      {groups.map(([label, keys]) => (
+        <div className="side-nav-group" key={label}>
+          <p className="side-nav-label">{label}</p>
+          {keys.map((key) => {
+            const { title, icon: Icon, section, assignment } = views[key];
+            return (
+              <button
+                key={key}
+                type="button"
+                className="side-nav-item"
+                aria-current={current === key ? "page" : undefined}
+                onClick={() => {
+                  change({ ...view, section, assignment });
+                  navigation?.close();
+                }}
+              >
+                <Icon size={16} aria-hidden="true" />
+                <span>{title}</span>
+              </button>
+            );
+          })}
+        </div>
+      ))}
+    </nav>
+  );
+  const newTicket = canWrite && (
+    <button className="primary" disabled={!optionsReady} onClick={openCreate}>
+      <Plus size={14} weight="bold" aria-hidden="true" />
+      New ticket
+    </button>
+  );
+  const refresh = (
+    <button
+      className="quiet"
+      aria-disabled={listing && loading}
+      aria-busy={listing && loading}
+      onClick={() => (listing && loading) || setRevision((value) => value + 1)}
+    >
+      Refresh
+    </button>
+  );
+  const messages = (
+    <>
+      {deskError && (
+        <p role="alert" className="notice danger">
+          {deskError}
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="notice danger">
+          <span>{error}</span>
+          <button
+            className="quiet"
+            onClick={() => setRevision((value) => value + 1)}
+          >
+            Retry
+          </button>
+        </p>
+      )}
+      {notice && (
+        <p role="status" className="notice success">
+          <span>{notice}</span>
+          <button className="quiet" onClick={() => setNotice("")}>
+            Dismiss
+          </button>
+        </p>
+      )}
+    </>
+  );
   return (
     <section
       className="module-page support-page"
       aria-labelledby="support-title"
     >
-      <div className="page-heading">
-        <div>
-          <div className="project-context">Customer care</div>
-          <h1 id="support-title">Support</h1>
-          <p>A clear next step for every customer.</p>
-        </div>
-        {canWrite && (
-          <button
-            className="primary"
-            disabled={!optionsReady}
-            onClick={openCreate}
-          >
-            <Plus size={16} /> New ticket
-          </button>
-        )}
-      </div>
-      {!actions && (
-        <p className="support-demo">
-          Demo preview · Fictional tickets and SLA times. Sign in to a
-          configured workspace to save tickets and notes.
-        </p>
-      )}
-      <nav className="support-sections" aria-label="Support views">
-        {sections.map((key) => (
-          <button
-            key={key}
-            aria-current={section === key ? "page" : undefined}
-            className={section === key ? "active" : ""}
-            onClick={() => change({ ...view, section: key })}
-          >
-            {sectionLabels[key]}
-          </button>
-        ))}
-        {listing && (
-          <button
-            className="support-shortcut-button"
-            aria-label="Keyboard shortcuts"
-            title="Keyboard shortcuts (?)"
-            onClick={() => setHelp(true)}
-          >
-            <Keyboard size={15} /> <kbd>?</kbd>
-          </button>
-        )}
-      </nav>
-      {deskError && (
-        <p role="alert" className="action-error">
-          {deskError}
-        </p>
-      )}
-      {section === "queues" && (
-        <QueueDashboard
-          actions={actions}
-          desk={desk}
-          mine={false}
-          revision={revision}
-          openTickets={(filter) =>
-            change({
-              ...TicketInboxView.parse({}),
-              section: "tickets",
-              queue: filter.queue,
-              status: filter.status ?? "",
-              category: filter.category ?? "",
-              sla: filter.sla ?? "",
-            })
-          }
-        />
-      )}
-      {section === "replies" && <CannedReplies actions={actions} />}
-      {section === "settings" && actions && canConfigure && (
-        <DeskSettings
-          key={deskRevision}
-          actions={actions}
-          desk={desk}
-          onPublished={() => {
-            setDeskRevision((value) => value + 1);
-            setRevision((value) => value + 1);
-          }}
-        />
-      )}
-      {listing && (
+      {navigation?.render(nav)}
+      {current === "queues" ? (
         <>
-          <div className="view-toolbar">
-            <div className="view-tabs">
-              {[["", "All tickets"], ...Object.entries(categoryLabels)].map(
-                ([value, label]) => (
-                  <button
-                    key={value}
-                    className={`view-tab ${category === value ? "active" : ""}`}
-                    aria-pressed={category === value}
-                    onClick={() =>
-                      change({
-                        ...view,
-                        category: value as InboxView["category"],
-                      })
-                    }
-                  >
-                    {label}
-                  </button>
-                ),
+          <header className="view-header">
+            <div className="view-header-title">
+              <h1 id="support-title">{views.queues.title}</h1>
+            </div>
+            <div className="toolbar-actions">
+              {refresh}
+              {newTicket}
+            </div>
+          </header>
+          <QueueDashboard
+            actions={actions}
+            desk={desk}
+            mine={view.assignment === "mine"}
+            revision={revision}
+            notices={messages}
+            setMine={(mine) =>
+              change({ ...view, assignment: mine ? "mine" : "any" })
+            }
+            openTickets={(filter) => {
+              change({
+                ...TicketInboxView.parse({}),
+                section: view.assignment === "mine" ? "mine" : "tickets",
+                queue: filter.queue,
+                status: filter.status ?? "",
+                sla: filter.sla ?? "",
+              });
+              // The count that was pressed is gone; the list's title takes focus.
+              requestAnimationFrame(() => title.current?.focus());
+            }}
+          />
+        </>
+      ) : current === "replies" ? (
+        <CannedReplies actions={actions} Dialog={Dialog} notices={messages} />
+      ) : current === "settings" ? (
+        // The editor starts from the published configuration, so it waits for it.
+        canConfigure && deskReady ? (
+          <DeskSettings
+            actions={actions}
+            desk={desk}
+            notices={messages}
+            onPublished={() => {
+              setDeskRevision((value) => value + 1);
+              setRevision((value) => value + 1);
+            }}
+          />
+        ) : (
+          <>
+            <header className="view-header">
+              <div className="view-header-title">
+                <h1 id="support-title">{views.settings.title}</h1>
+              </div>
+            </header>
+            {messages}
+            <div className="view-body">
+              {!canConfigure ? (
+                <div className="empty-state">
+                  <GearSix size={20} aria-hidden="true" />
+                  <h2>Desk settings need an owner</h2>
+                  <p>
+                    Ask a workspace owner to change workflows, business hours,
+                    SLA targets or assignment rules.
+                  </p>
+                </div>
+              ) : (
+                !deskError && (
+                  <p role="status" className="module-status">
+                    Loading desk settings…
+                  </p>
+                )
               )}
             </div>
-            <div className="support-search-tools">
-              <label className="search">
-                <MagnifyingGlass size={16} />
-                <input
-                  aria-label="Search tickets"
-                  placeholder="Search tickets…"
-                  value={query}
-                  maxLength={200}
-                  onChange={(e) => change({ ...view, query: e.target.value })}
-                />
-              </label>
-              {actions && (
+          </>
+        )
+      ) : (
+        <>
+          <header className="view-header">
+            <div className="view-header-title">
+              <h1 id="support-title" ref={title} tabIndex={-1}>
+                {views[current].title}
+              </h1>
+              {!error && (!loading || rows.length > 0) && (
+                <span className="count">
+                  {rows.length}
+                  {more ? "+" : ""}
+                </span>
+              )}
+            </div>
+            <div className="toolbar-actions">
+              {refresh}
+              <button
+                className="icon-button keys-hint"
+                aria-label="Keyboard shortcuts"
+                title="Keyboard shortcuts"
+                aria-keyshortcuts="?"
+                onClick={() => setHelp(true)}
+              >
+                <Keyboard size={16} aria-hidden="true" />
+              </button>
+              {newTicket}
+            </div>
+          </header>
+          <div className="view-tabs" role="group" aria-label="Status category">
+            {(["", ...categories] as const).map((value) => (
+              <button
+                key={value}
+                className={`view-tab${category === value ? " active" : ""}`}
+                aria-pressed={category === value}
+                onClick={() => change({ ...view, category: value })}
+              >
+                {value ? categoryLabels[value] : "All"}
+              </button>
+            ))}
+          </div>
+          <div className="view-toolbar support-toolbar">
+            <label className="search">
+              <MagnifyingGlass size={14} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Search tickets"
+                placeholder="Search tickets…"
+                value={query}
+                maxLength={200}
+                onChange={(e) => change({ ...view, query: e.target.value })}
+              />
+            </label>
+            <div
+              className="support-filters"
+              role="group"
+              aria-label="Ticket filters"
+            >
+              {filtered && (
                 <button
                   className="quiet"
-                  disabled={loading}
-                  onClick={() => {
-                    setSelected(null);
-                    setRevision((v) => v + 1);
-                  }}
+                  onClick={() =>
+                    change({
+                      ...TicketInboxView.parse({}),
+                      section: view.section,
+                      assignment: view.assignment,
+                      category,
+                    })
+                  }
                 >
-                  Refresh
+                  Clear filters
                 </button>
               )}
-            </div>
-          </div>
-          <div className="support-inbox-filters" aria-label="Ticket filters">
-            <label>
-              <span className="sr-only">Ticket status</span>
               <select
                 aria-label="Ticket status"
+                className={`quiet${view.status ? " is-active" : ""}`}
                 value={view.status}
                 onChange={(event) =>
                   change({ ...view, status: event.target.value })
@@ -451,28 +643,24 @@ function SupportPage({
                   </option>
                 ))}
               </select>
-            </label>
-            <label>
-              <span className="sr-only">SLA state</span>
               <select
                 aria-label="SLA state"
+                className={`quiet${view.sla ? " is-active" : ""}`}
                 value={view.sla}
                 onChange={(event) =>
                   change({ ...view, sla: event.target.value as InboxView["sla"] })
                 }
               >
-                <option value="">Any SLA state</option>
+                <option value="">Any SLA</option>
                 {Object.entries(slaFilterLabels).map(([value, label]) => (
                   <option value={value} key={value}>
                     {label}
                   </option>
                 ))}
               </select>
-            </label>
-            <label>
-              <span className="sr-only">Ticket priority</span>
               <select
                 aria-label="Ticket priority"
+                className={`quiet${view.priority ? " is-active" : ""}`}
                 value={view.priority}
                 onChange={(event) =>
                   change({
@@ -488,45 +676,28 @@ function SupportPage({
                   </option>
                 ))}
               </select>
-            </label>
-            {section === "tickets" && (
-              <label>
-                <span className="sr-only">Ticket assignment</span>
-                <select
-                  aria-label="Ticket assignment"
-                  value={view.assignment}
-                  onChange={(event) =>
-                    change({
-                      ...view,
-                      assignment: event.target.value as InboxView["assignment"],
-                    })
-                  }
-                >
-                  <option value="any">Anyone</option>
-                  <option value="mine">
-                    Assigned to me{!actions ? " (demo Alex)" : ""}
-                  </option>
-                  <option value="unassigned">Unassigned</option>
-                </select>
-              </label>
-            )}
-            <label>
-              <span className="sr-only">Filter by queue</span>
-              <input
+              <select
                 aria-label="Filter by queue"
-                placeholder="Any queue"
+                className={`quiet${view.queue ? " is-active" : ""}`}
                 value={view.queue}
-                maxLength={80}
                 onChange={(event) =>
                   change({ ...view, queue: event.target.value })
                 }
-              />
-            </label>
-            {(!actions || actions.permissions.includes("customer:read")) && (
-              <label>
-                <span className="sr-only">Filter by company</span>
+              >
+                <option value="">Any queue</option>
+                {(view.queue && !queues.includes(view.queue)
+                  ? [view.queue, ...queues]
+                  : queues
+                ).map((name) => (
+                  <option value={name} key={name}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+              {actions.permissions.includes("customer:read") && (
                 <select
                   aria-label="Filter by company"
+                  className={`quiet${view.companyId ? " is-active" : ""}`}
                   value={view.companyId}
                   onChange={(event) =>
                     change({ ...view, companyId: event.target.value })
@@ -547,45 +718,10 @@ function SupportPage({
                       </option>
                     )}
                 </select>
-              </label>
-            )}
-            {filtered && (
-              <button
-                onClick={() =>
-                  change({ ...TicketInboxView.parse({}), section })
-                }
-              >
-                Clear ticket filters
-              </button>
-            )}
+              )}
+            </div>
           </div>
-          {section === "mine" && (
-            <QueueDashboard
-              actions={actions}
-              desk={desk}
-              mine
-              revision={revision}
-              openTickets={(filter) =>
-                change({
-                  ...view,
-                  queue: filter.queue,
-                  status: filter.status ?? "",
-                  sla: filter.sla ?? "",
-                })
-              }
-            />
-          )}
-          {error && (
-            <p role="alert" className="action-error">
-              {error}
-            </p>
-          )}
-          {notice && (
-            <p role="status" className="record-caption">
-              {notice}
-            </p>
-          )}
-          {canWrite && actions && (
+          {canWrite && (
             <BulkTicketEditor
               actions={actions}
               Dialog={Dialog}
@@ -595,30 +731,22 @@ function SupportPage({
               clear={() => setSelectedTickets(new Map())}
               saved={(count) => {
                 setSelectedTickets(new Map());
-                setNotice(`${count} tickets updated.`);
+                setNotice(
+                  `${count} ${count === 1 ? "ticket" : "tickets"} updated.`,
+                );
                 setRevision((value) => value + 1);
               }}
             />
           )}
-          <div
-            className={`support-workspace ${records ? "record-panel-enabled" : selected ? "has-selection" : ""}`}
-          >
-            <div
-              className="support-inbox"
-              aria-label="Ticket inbox"
-              aria-busy={loading}
-            >
-              <div className="support-list-caption">
-                <span>
-                  {section === "mine" ? "My tickets · " : ""}
-                  {category ? categoryLabels[category] : "All tickets"}
-                </span>
-                <span>
-                  {loading
-                    ? "Loading…"
-                    : `${rows.length}${more ? "+" : ""} tickets`}
-                </span>
-              </div>
+          {messages}
+          <div className="view-body" aria-busy={loading}>
+            {loading && !rows.length && (
+              <p role="status" className="module-status">
+                Loading tickets…
+              </p>
+            )}
+            {/* The first load and a failed load show their message alone, not an empty table under it. */}
+            {(rows.length > 0 || (!loading && !error)) && (
               <TicketInboxTable
                 {...(canWrite
                   ? {
@@ -645,61 +773,63 @@ function SupportPage({
                 options={options}
                 desk={desk}
                 now={now}
-                selectedId={selected?.id}
                 focusedId={focused}
                 focus={(ticket) => setFocused(ticket.id)}
                 open={openTicket}
               />
-              {!rows.length && !loading && (
-                <div className="support-empty">
-                  <Lifebuoy size={28} />
-                  <h2>{filtered ? "No matching tickets" : "A fresh inbox"}</h2>
-                  <p>
-                    {filtered
-                      ? "Try another search or filter."
-                      : section === "mine"
-                        ? "Nothing is assigned to you right now."
-                        : "Create a ticket to keep the conversation moving."}
-                  </p>
-                </div>
+            )}
+            {!rows.length && !loading && !error && (
+              <div className="empty-state">
+                <Lifebuoy size={20} aria-hidden="true" />
+                <h2>
+                  {filtered
+                    ? "No matching tickets"
+                    : category
+                      ? `No ${categoryLabels[category].toLowerCase()} tickets`
+                      : emptyViews[current][0]}
+                </h2>
+                <p>
+                  {filtered
+                    ? "Try another search or filter."
+                    : category
+                      ? `Nothing in this view is ${categoryLabels[category].toLowerCase()} right now.`
+                      : emptyViews[current][1]}
+                </p>
+                {!filtered && !category && current === "all" && canWrite && (
+                  <button disabled={!optionsReady} onClick={openCreate}>
+                    Create the first ticket
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="view-footer">
+            <span>
+              {loading
+                ? rows.length > 0 && "Loading tickets…"
+                : error
+                  ? "Tickets could not be loaded"
+                  : `${rows.length}${more ? "+" : ""} ${rows.length === 1 ? "ticket" : "tickets"}`}
+              {!loading && !error && (
+                <span className="keys-hint">
+                  {" "}
+                  · Press <kbd>?</kbd> for shortcuts
+                </span>
               )}
-              {more && (
-                <button
-                  className="support-load-more"
-                  disabled={loading}
-                  onClick={() => void loadMore()}
-                >
-                  Load more tickets
-                </button>
-              )}
-            </div>
-            {!records &&
-              (selected ? (
-                <TicketDetail
-                  key={selected.id}
-                  ticket={selected}
-                  actions={actions}
-                  options={options}
-                  desk={desk}
-                  canWrite={canWrite && optionsReady}
-                  onSaved={saved}
-                  onBack={() => setSelected(null)}
-                />
-              ) : (
-                <div className="support-detail-placeholder">
-                  <Lifebuoy size={32} weight="thin" />
-                  <h2>A little context goes a long way.</h2>
-                  <p>
-                    Select a ticket to see the details,
-                    <br />
-                    connect the work, and keep notes together.
-                  </p>
-                </div>
-              ))}
+            </span>
+            {more && (
+              <button
+                className="quiet"
+                aria-disabled={loading}
+                onClick={() => void loadMore()}
+              >
+                Load more
+              </button>
+            )}
           </div>
         </>
       )}
-      {quick && actions && (
+      {quick && (
         <QuickEdit
           actions={actions}
           desk={desk}
@@ -715,7 +845,7 @@ function SupportPage({
           }}
         />
       )}
-      {merging && actions && (
+      {merging && (
         <MergeDialog
           actions={actions}
           desk={desk}
@@ -731,7 +861,13 @@ function SupportPage({
           }}
         />
       )}
-      {help && <ShortcutHelp Dialog={Dialog} onClose={() => setHelp(false)} />}
+      {help && (
+        <ShortcutHelp
+          Dialog={Dialog}
+          canWrite={canWrite}
+          onClose={() => setHelp(false)}
+        />
+      )}
       <Dialog
         aria-label="New ticket"
         aria-busy={creatingTicket}
@@ -742,7 +878,7 @@ function SupportPage({
         }}
         onClose={() => setCreating(false)}
       >
-        {creating && actions && (
+        {creating && (
           <CreateTicket
             saving={creatingTicket}
             setSaving={setCreatingTicket}
@@ -760,12 +896,15 @@ function SupportPage({
   );
 }
 
-function uniqueStatuses(desk: Desk) {
-  const seen = new Map<string, string>();
-  for (const workflow of [
+function workflows(desk: Desk) {
+  return [
     desk.workflows.default,
     ...desk.workflows.queues.map((entry) => entry.workflow),
-  ])
+  ];
+}
+function uniqueStatuses(desk: Desk) {
+  const seen = new Map<string, string>();
+  for (const workflow of workflows(desk))
     for (const status of workflow.statuses)
       if (!seen.has(status.key)) seen.set(status.key, status.name);
   return [...seen].map(([key, name]) => ({ key, name }));
@@ -821,42 +960,51 @@ function CreateTicket({
     <form onSubmit={(e) => void submit(e)}>
       <h2>New ticket</h2>
       <p>
-        Your workspace templates, routing and assignment rules set the initial
-        priority, queue and assignee; the queue's SLA policy sets due times.
+        Templates, routing and assignment rules set the priority, queue and
+        assignee. The queue's SLA policy sets the due times.
       </p>
-      <label>
-        Subject
-        <input
-          aria-label="Subject"
-          name="subject"
-          required
-          maxLength={200}
-          autoFocus
-          disabled={saving}
-          placeholder="What can we help with?"
-        />
-      </label>
-      <label>
-        Description
-        <textarea
-          aria-label="Description"
-          name="description"
-          maxLength={10000}
-          disabled={saving}
-          placeholder="Add context, or leave blank to use the workspace template."
-        />
-      </label>
-      <LinkFields
-        options={options}
-        companyId={company}
-        projectId={project}
-        onChange={(c, p) => {
-          setCompany(c);
-          setProject(p);
-        }}
-        disabled={saving}
-      />
-      {error && <p role="alert">{error}</p>}
+      <div className="record-fields">
+        <label>
+          Subject
+          <input
+            aria-label="Subject"
+            name="subject"
+            required
+            maxLength={200}
+            autoFocus
+            disabled={saving}
+            placeholder="What the customer needs"
+          />
+        </label>
+        <label>
+          Description
+          <textarea
+            aria-label="Description"
+            name="description"
+            rows={5}
+            maxLength={10000}
+            disabled={saving}
+            placeholder="Add context, or leave blank to use the workspace template."
+          />
+        </label>
+        <div className="record-field-pair">
+          <LinkFields
+            options={options}
+            companyId={company}
+            projectId={project}
+            onChange={(c, p) => {
+              setCompany(c);
+              setProject(p);
+            }}
+            disabled={saving}
+          />
+        </div>
+      </div>
+      {error && (
+        <p role="alert" className="notice danger">
+          {error}
+        </p>
+      )}
       <div className="dialog-actions">
         <button className="quiet" type="button" disabled={saving} onClick={onClose}>
           Cancel
@@ -873,11 +1021,27 @@ export const webModule: WebModule = {
   manifest,
   title: "Support",
   description: "Customer questions, context, and follow-through.",
-  viewLabel: "Ticket inbox",
+  viewLabel: "Tickets",
   icon: Lifebuoy,
+  layout: "workspace",
   component: SupportPage,
   records: [
-    { type: "ticket", title: "Ticket details", component: TicketRecordView },
+    {
+      type: "ticket",
+      title: "Ticket",
+      component: TicketRecordView,
+      // Other apps name a linked ticket by its subject.
+      async resolve({ reference, actions }) {
+        if (!actions.permissions.includes("support:read")) return null;
+        const ticket = TicketRecord.parse(
+          await actions.execute("support.ticket.get", { id: reference.id }),
+        );
+        return {
+          title: ticket.subject,
+          status: categoryLabels[ticket.statusCategory],
+        };
+      },
+    },
   ],
   recordSections: [
     {
@@ -926,12 +1090,12 @@ export const webModule: WebModule = {
           }
         }
         if (!companyId) return [];
-        const tickets = z.array(TicketRecord).parse(
-          await actions.execute("support.ticket.list", {
-            companyId,
-            limit: 25,
-          }),
-        );
+        const [desk, tickets] = await Promise.all([
+          loadDesk(actions),
+          actions
+            .execute("support.ticket.list", { companyId, limit: 25 })
+            .then((result) => z.array(TicketRecord).parse(result)),
+        ]);
         return tickets.map((ticket) => ({
           id: ticket.id,
           module: "support",
@@ -941,7 +1105,7 @@ export const webModule: WebModule = {
           ...(ticket.description
             ? { summary: ticket.description.slice(0, 180) }
             : {}),
-          badge: `${ticket.status.replace(/_/g, " ")} · ${ticket.priority}`,
+          badge: ticketSummary(desk, ticket),
           recordRef: { module: "support", type: "ticket", id: ticket.id },
         }));
       },

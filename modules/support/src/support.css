@@ -1,673 +1,546 @@
-/* A row opens its record from anywhere on the row; other controls stay their own targets. */
-tbody tr:has(> td .support-ticket-row) {
-  position: relative;
-  cursor: pointer;
+/*
+ * Support. The frame, tabs, toolbar controls, list table, badges, status
+ * dots, stat tiles, notices, property lists and dialogs come from the host
+ * design system; this file adds only what is specific to tickets.
+ */
+
+/* ───────────────────────── Workspace frame ───────────────────────── */
+
+/* The toolbar lays out by the room the page has, which the sidebar changes. */
+.support-page {
+  container-type: inline-size;
 }
-tbody tr:has(> td .support-ticket-row) :is(input, select, a, label, button:not(.support-ticket-row)) {
-  position: relative;
-  z-index: 1;
+/* Messages sit on the gutter between the frame parts. */
+.support-page > .notice {
+  margin-block: 8px;
 }
-tbody tr > td:has(.support-ticket-row) ~ td .support-ticket-row {
-  position: relative;
-  z-index: 1;
+/* Search, then the filters on one line that scrolls sideways when it runs out of room. */
+.support-toolbar {
+  gap: 6px 8px;
+  padding-block: 6px;
 }
-tbody tr > td:has(.support-ticket-row) ~ td .support-ticket-row::after {
-  content: none;
+.support-toolbar > .search {
+  flex: none;
 }
+.support-filters {
+  display: flex;
+  flex: 1 1 0;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  /* Room for the focus rings the scroll container would clip. */
+  margin: -4px;
+  padding: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.support-filters > :first-child {
+  margin-left: auto;
+}
+.support-filters > * {
+  flex: none;
+}
+.support-filters select {
+  max-width: 160px;
+}
+
+/* ───────────────────────── Ticket list ───────────────────────── */
 
 /*
- * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
- * cascade layer (below the design system) until this screen adopts the
- * system classes; move a rule out of this block when it does, and delete the
- * block when it is empty. See docs/design-system.md.
+ * Fixed columns: the subject takes the room the others leave, and the table
+ * scrolls sideways before the subject gets narrower than about 240px. Below
+ * 860px of list width it gives up columns instead (see Responsive).
  */
-@layer base, legacy, system;
-@layer legacy {
-  .support-page {
-    padding-bottom: 0;
-  }
-  .support-demo {
-    color: var(--muted);
-    font-size: 12px;
-    margin: 0 0 16px;
-  }
-  .support-search-tools {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .support-workspace {
-    display: grid;
-    grid-template-columns: minmax(260px, 34%) minmax(0, 1fr);
-    border-top: 1px solid var(--border);
-    min-height: 650px;
-  }
-  .support-inbox {
-    border-right: 1px solid var(--border);
-    min-width: 0;
-  }
-  .support-list-caption {
-    display: flex;
-    justify-content: space-between;
-    padding: 16px 18px 12px 0;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .support-inbox-filters { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
-  .support-inbox-filters input, .support-inbox-filters select { padding: 7px 9px; border: 1px solid var(--border); border-radius: 5px; background: var(--card); color: var(--text); font-size: 12px; max-width: 210px; }
-  .support-inbox-filters button { font-size: 12px; }
-  .support-table table { table-layout: fixed; width: 100%; min-width: 980px; }
-  .support-table th { font-size: 11px; text-transform: uppercase; letter-spacing: .03em; padding: 10px; }
-  .support-table td { height: 40px; padding: 8px 10px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .support-table .support-select-column { width: 36px; padding: 8px; text-align: center; }
-  .support-table .support-select-column input { width: 14px; height: 14px; margin: 0; accent-color: var(--ink); }
-  .support-table .support-company-column { width: 16%; }
-  .support-table .support-status-column { width: 150px; }
-  .support-table .support-priority-column { width: 75px; }
-  .support-table .support-queue-column { width: 100px; }
-  .support-table .support-assignee-column { width: 120px; }
-  .support-table .support-updated-column { width: 106px; }
-  .support-table .support-ticket-row { display: block; text-align: left; max-width: 100%; padding: 0; min-height: 20px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .support-table tr.selected { background: var(--selected); }
-  .support-table-status { display: inline-flex; align-items: center; gap: 7px; }
-  @media (max-width: 650px) {
-    .support-inbox-filters { display: grid; grid-template-columns: 1fr 1fr; }
-    .support-inbox-filters label { min-width: 0; }
-    .support-inbox-filters input, .support-inbox-filters select { width: 100%; min-width: 0; max-width: none; }
-  }
-  .support-status-mark {
-    width: 10px;
-    height: 10px;
-    flex-shrink: 0;
-    margin-top: 0;
-    border: 1.5px solid var(--muted);
-    border-radius: 50%;
-  }
-  .support-status-mark.in_progress {
-    border-color: var(--accent);
-    background: var(--selected);
-  }
-  .support-status-mark.waiting {
-    border-color: #b79047;
-    background: #b7904720;
-  }
-  .support-status-mark.resolved {
-    border-color: #58977e;
-    background: #58977e;
-  }
-  .support-priority {
-    color: var(--accent);
-  }
-  .support-detail {
-    padding: 20px 0 40px 32px;
-    min-width: 0;
-  }
-  .support-detail-top {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    font-size: 12px;
-    color: var(--muted);
-    margin-bottom: 22px;
-    flex-wrap: wrap;
-  }
-  .support-ticket-id {
-    margin-left: auto;
-    font-variant-numeric: tabular-nums;
-  }
-  .support-detail h2 {
-    font-size: 21px;
-    line-height: 1.4;
-    letter-spacing: -0.5px;
-    margin: 0 0 24px;
-    overflow-wrap: anywhere;
-  }
-  .support-edit label,
-  .support-note-label {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    color: var(--muted);
-    font-size: 12px;
-    margin-bottom: 16px;
-  }
-  .support-edit input,
-  .support-edit select,
-  .support-edit textarea,
-  .support-notes textarea {
-    width: 100%;
-    min-width: 0;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 9px 10px;
-    background: var(--bg);
-    color: var(--text);
-  }
-  .support-edit input:disabled,
-  .support-edit select:disabled,
-  .support-edit textarea:disabled {
-    opacity: 1;
-  }
-  .support-edit textarea {
-    min-height: 125px;
-    line-height: 1.65;
-    resize: vertical;
-  }
-  .support-properties {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    column-gap: 20px;
-    padding-bottom: 8px;
-    margin-bottom: 16px;
-    border-bottom: 1px solid var(--border);
-  }
-  .support-save {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .support-notes {
-    margin-top: 28px;
-    border-top: 1px solid var(--border);
-    padding-top: 22px;
-  }
-  .support-notes h3 {
-    font-size: 13px;
-    font-weight: 550;
-  }
-  .support-note-hint {
-    color: var(--muted);
-    font-size: 12px;
-    margin: 18px 0;
-  }
-  .support-note {
-    padding: 16px 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .support-note p {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    line-height: 1.7;
-  }
-  .support-note-meta {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--muted);
-  }
-  .support-note-meta strong {
-    color: var(--text);
-    font-weight: 500;
-  }
-  .support-note-label {
-    margin-top: 22px;
-  }
-  .support-notes textarea {
-    min-height: 95px;
-    resize: vertical;
-    line-height: 1.6;
-  }
-  .support-note-actions {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 11px;
-    color: var(--muted);
-  }
-  .support-detail-placeholder,
-  .support-empty {
-    text-align: center;
-    color: var(--muted);
-    padding: 100px 20px;
-  }
-  .support-detail-placeholder h2,
-  .support-empty h2 {
-    font-size: 15px;
-    color: var(--text);
-    font-weight: 500;
-    margin-top: 20px;
-  }
-  .support-detail-placeholder p,
-  .support-empty p {
-    font-size: 12px;
-    line-height: 1.8;
-  }
-  .support-load-more {
-    margin: 16px;
-  }
-  .support-back {
-    display: none;
-  }
-  @media (max-width: 1100px) {
-    .support-page .view-toolbar {
-      align-items: flex-start;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .support-detail {
-      padding-left: 22px;
-    }
-  }
-  @media (max-width: 800px) {
-    .support-workspace {
-      display: block;
-      min-height: 450px;
-    }
-    .support-inbox {
-      border-right: 0;
-    }
-    .support-workspace.has-selection .support-inbox {
-      display: none;
-    }
-    .support-detail-placeholder {
-      display: none;
-    }
-    .support-detail {
-      padding: 20px 0 32px;
-    }
-    .support-back {
-      display: inline-flex;
-    }
-    .support-page .view-tabs {
-      max-width: 100%;
-      overflow-x: auto;
-    }
-    .support-page .view-tab {
-      flex-shrink: 0;
-    }
-    .support-page .view-toolbar {
-      min-width: 0;
-    }
-    .support-search-tools {
-      width: 100%;
-    }
-    .support-search-tools .search {
-      flex: 1;
-      min-width: 0;
-    }
-    .support-search-tools input {
-      width: 100%;
-      min-width: 0;
-    }
-  }
-  .support-properties label {
-    display: grid;
-    grid-template-columns: 64px minmax(0, 1fr);
-    align-items: center;
-    margin-bottom: 8px;
-    gap: 6px;
-  }
-  .support-properties input,
-  .support-properties select {
-    border-color: transparent;
-    background: var(--sidebar);
-    padding: 7px 8px;
-  }
-  .support-properties input:hover,
-  .support-properties select:hover {
-    border-color: var(--border);
-  }
-  @media (max-width: 1050px) {
-    .support-properties {
-      grid-template-columns: minmax(0, 1fr);
-    }
-  }
-  .workspace-record-body .support-detail { border: 0; padding: 0; }
-  .support-workspace.record-panel-enabled { display: block; }
-  .record-panel-enabled .support-inbox { width: 100%; border-right: 0; }
-  .workspace-full-record-body .support-detail { border: 0; padding: 0; }
-  .workspace-full-record-body .support-save { gap: 8px; }
-  .bulk-ticket-review { margin: 18px 0; font-size: 12px; }
-  .bulk-ticket-review summary { cursor: pointer; font-weight: 600; }
-  .bulk-ticket-review ul { list-style: none; margin: 8px 0 0; padding: 0; max-height: 220px; overflow-y: auto; }
-  .bulk-ticket-review li { display: grid; gap: 4px; padding: 8px 0; border-bottom: 1px solid var(--border); }
-  .bulk-ticket-review small { color: var(--muted); }
-  .support-page {
-    --support-amber: #b79047;
-    --support-green: #58977e;
-    --support-red: #b84d40;
-  }
-  .support-sections {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin: 4px 0 16px;
-    padding: 3px;
-    width: fit-content;
-    max-width: 100%;
-    overflow-x: auto;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--sidebar);
-  }
-  .support-sections button {
-    flex-shrink: 0;
-    padding: 6px 11px;
-    border: 0;
-    border-radius: 6px;
-    background: none;
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .support-sections button.active {
-    background: var(--card);
-    color: var(--text);
-    font-weight: 550;
-    box-shadow: 0 0 0 1px var(--border);
-  }
-  .support-sections .support-shortcut-button {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    margin-left: 6px;
-  }
-  .support-page kbd,
-  .support-shortcuts kbd {
-    display: inline-block;
-    min-width: 18px;
-    padding: 1px 5px;
-    border: 1px solid var(--border);
-    border-bottom-width: 2px;
-    border-radius: 4px;
-    background: var(--card);
-    color: var(--text);
-    font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
-    text-align: center;
-  }
-  .support-status-mark.cat-new { border-style: dashed; }
-  .support-status-mark.cat-open { border-color: var(--accent); background: var(--selected); }
-  .support-status-mark.cat-pending { border-color: var(--support-amber); background: #b7904720; }
-  .support-status-mark.cat-resolved { border-color: var(--support-green); background: var(--support-green); }
-  .support-status-mark.cat-closed { border-color: var(--muted); background: var(--muted); }
-  .support-table .support-sla-column { width: 128px; }
-  .support-sla {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 100%;
-    padding: 1px 0 1px 8px;
-    border-left: 2px solid var(--border);
-    color: var(--muted);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .support-sla.on_track { border-color: var(--accent); color: var(--text); }
-  .support-sla.due_soon { border-color: var(--support-amber); color: var(--text); font-weight: 550; }
-  .support-sla.breached { border-color: var(--support-red); color: var(--support-red); font-weight: 550; }
-  .support-sla.paused { border-left-style: dotted; border-color: var(--support-amber); }
-  .support-sla.met { border-color: var(--support-green); }
-  .support-sla.missed { border-color: var(--support-red); }
-  .support-sla.none { border-color: transparent; }
-  .support-merged-tag,
-  .support-chip {
-    display: inline-block;
-    margin-right: 6px;
-    padding: 0 6px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    color: var(--muted);
-    font-size: 11px;
-    line-height: 16px;
-    vertical-align: 1px;
-  }
-  .support-table tr[data-focused] td:first-child { box-shadow: inset 2px 0 0 var(--text); }
-  .support-table tr[data-focused] { background: var(--hover); }
-  .support-service,
-  .support-relations {
-    margin-top: 22px;
-    padding-top: 16px;
-    border-top: 1px solid var(--border);
-  }
-  .support-service h3,
-  .support-relations h3 { margin: 0; font-size: 13px; }
-  .support-relations h4 { margin: 12px 0 4px; font-size: 12px; color: var(--muted); font-weight: 500; text-transform: uppercase; letter-spacing: .03em; }
-  .support-sla-list { display: grid; gap: 6px; margin: 10px 0 6px; }
-  .support-sla-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); align-items: baseline; gap: 10px; }
-  .support-sla-row dt { color: var(--muted); font-size: 12px; }
-  .support-sla-row dd { margin: 0; min-width: 0; }
-  .support-sla-row .support-sla { white-space: normal; }
-  .support-sla-basis { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
-  .support-reply-record { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
-  .support-reply-record button,
-  .support-relation-actions button,
-  .support-relation-list button,
-  .support-merged-banner button,
-  .support-canned-picker button { padding: 5px 9px; font-size: 12px; }
-  .support-reply-record small { color: var(--muted); font-size: 12px; flex-basis: 100%; }
-  .support-relation-actions { display: inline-flex; gap: 6px; flex-wrap: wrap; }
-  .support-relation-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 4px; }
-  .support-relation-list li { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; }
-  .support-relation-label { display: grid; min-width: 0; font-size: 12px; }
-  .support-relation-label small { color: var(--muted); font-size: 12px; }
-  .support-relation-label button { padding: 0; text-align: left; font-size: 12px; }
-  .support-merged-banner {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    margin: 8px 0 14px;
-    padding: 9px 12px;
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--muted);
-    border-radius: 6px;
-    background: var(--sidebar);
-    font-size: 12px;
-  }
-  .support-merged-banner span { flex: 1 1 220px; }
-  .support-canned-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0; }
-  .support-canned-picker select { max-width: 260px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--card); color: var(--text); font-size: 12px; }
-  .support-picker label { display: grid; gap: 6px; font-size: 12px; }
-  .support-picker input { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); font: inherit; font-size: 13px; }
-  .support-picker ul { list-style: none; margin: 8px 0 0; padding: 0; max-height: 260px; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; }
-  .support-picker li + li { border-top: 1px solid var(--border); }
-  .support-picker li button { display: grid; width: 100%; gap: 2px; padding: 8px 10px; border: 0; border-radius: 0; background: none; text-align: left; font-size: 12px; }
-  .support-picker li button[aria-pressed="true"] { background: var(--selected); }
-  .support-picker li button small { color: var(--muted); }
-  .support-picker-empty { padding: 10px; color: var(--muted); font-size: 12px; }
-  .support-merge-summary { font-size: 12px; }
-  .support-quick-edit label { display: grid; gap: 6px; font-size: 12px; }
-  .support-quick-edit select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--text); }
-  .support-shortcuts dl { display: grid; gap: 8px; margin: 14px 0; }
-  .support-shortcuts dl div { display: grid; grid-template-columns: 90px 1fr; align-items: center; font-size: 13px; }
-  .support-shortcuts dd { margin: 0; color: var(--muted); }
-  .support-dashboard { margin-bottom: 18px; }
-  .support-dashboard-summary {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 28px;
-    padding: 4px 0 16px;
-    border-bottom: 1px solid var(--border);
-  }
-  .support-dashboard-summary > div { display: grid; gap: 2px; font-size: 12px; color: var(--muted); }
-  .support-dashboard-summary > div.alert .support-stat { color: var(--support-red); }
-  .support-stat { color: var(--text); font-size: 26px; font-weight: 600; line-height: 1; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
-  .support-dashboard-summary p { flex: 1 1 260px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; text-align: right; }
-  .support-queue-list { list-style: none; margin: 0; padding: 0; }
-  .support-queue-list > li { display: grid; gap: 8px; padding: 14px 0; border-bottom: 1px solid var(--border); }
-  .support-queue-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-  .support-queue-head button { padding: 0; font-size: 14px; font-weight: 600; }
-  .support-queue-head span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-  .support-queue-bar { display: flex; gap: 2px; height: 6px; border-radius: 3px; overflow: hidden; background: var(--hover); }
-  .support-queue-bar span { min-width: 4px; }
-  .support-queue-bar .cat-new { background: var(--muted); opacity: .45; }
-  .support-queue-bar .cat-open { background: var(--accent); }
-  .support-queue-bar .cat-pending { background: var(--support-amber); }
-  .support-queue-bar .cat-resolved { background: var(--support-green); }
-  .support-queue-bar .cat-closed { background: var(--border); }
-  .support-queue-counts { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 18px; }
-  .support-queue-counts > div { display: flex; flex-wrap: wrap; gap: 4px; }
-  .support-queue-counts button {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 6px;
-    padding: 4px 9px;
-    border: 1px solid var(--border);
-    border-radius: 999px;
-    background: var(--card);
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .support-queue-counts button strong { color: var(--text); font-variant-numeric: tabular-nums; }
-  .support-queue-counts button:disabled { opacity: .45; cursor: default; }
-  .support-sla-count.breached:not(:disabled) { border-color: var(--support-red); }
-  .support-sla-count.breached:not(:disabled) strong { color: var(--support-red); }
-  .support-sla-count.due_soon:not(:disabled) { border-color: var(--support-amber); }
-  .support-section-heading { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 14px; }
-  .support-section-heading h2 { margin: 0 0 4px; font-size: 16px; }
-  .support-section-heading p { margin: 0; max-width: 640px; color: var(--muted); font-size: 12px; line-height: 1.6; }
-  .support-section-heading code,
-  .support-settings-help code { font-size: 12px; }
-  .support-reply-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-  .support-reply-list li { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); }
-  .support-reply-list li.archived { opacity: .7; }
-  .support-reply-list li > div { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 13px; }
-  .support-reply-list small { color: var(--muted); font-size: 12px; }
-  .support-reply-list p { margin: 6px 0 8px; white-space: pre-wrap; color: var(--muted); font-size: 12px; line-height: 1.6; }
-  .support-reply-list button { padding: 4px 9px; font-size: 12px; }
-  .support-reply-form,
-  .support-settings { display: grid; gap: 10px; }
-  .support-reply-form { margin-bottom: 16px; padding: 14px; border: 1px solid var(--border); border-radius: 8px; }
-  .support-reply-form label,
-  .support-settings-editor { display: grid; gap: 6px; font-size: 12px; }
-  .support-reply-form input,
-  .support-reply-form textarea,
-  .support-settings-editor textarea,
-  .support-preview select,
-  .support-inbox-replies input {
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: var(--card);
-    color: var(--text);
-    font: inherit;
-    font-size: 13px;
-  }
-  .support-reply-form textarea { min-height: 120px; resize: vertical; }
-  .support-inline-check { display: flex !important; align-items: center; gap: 8px; }
-  .support-settings-editor textarea { min-height: 360px; resize: vertical; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size: 2; }
-  .support-settings-help { font-size: 12px; color: var(--muted); }
-  .support-settings-help ul { margin: 8px 0 0; padding-left: 18px; line-height: 1.7; }
-  .support-preview { padding: 10px 12px; border: 1px solid var(--border); border-left: 3px solid var(--support-green); border-radius: 6px; font-size: 12px; }
-  .support-preview p { margin: 0 0 6px; }
-  .support-preview fieldset { display: grid; gap: 6px; margin: 0; padding: 8px 0 0; border: 0; }
-  .support-preview label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .support-history { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12px; }
-  .support-history li { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); }
-  .support-history button { padding: 4px 9px; font-size: 12px; }
-  .support-inbox-replies { display: grid; gap: 8px; font-size: 12px; }
-  .support-inbox-replies label { display: grid; gap: 4px; }
+.support-table .list-table {
+  min-width: 1100px;
+  table-layout: fixed;
+}
+.support-table .list-table td {
+  max-width: none;
+}
+.support-select-column {
+  width: calc(var(--gutter) + 18px);
+}
+.support-priority-column {
+  width: 38px;
+  padding-right: 0;
+  text-overflow: clip;
+}
+.support-priority-column:first-child {
+  width: calc(var(--gutter) + 26px);
+}
+.support-company-column {
+  width: 128px;
+}
+.support-status-column {
+  width: 140px;
+}
+.support-sla-column {
+  width: 152px;
+}
+.support-queue-column {
+  width: 92px;
+}
+.support-assignee-column {
+  width: 140px;
+}
+.support-updated-column {
+  width: calc(120px + var(--gutter));
+}
+/* The rows on screen stay, dimmed, while the list reloads. */
+.support-page > .view-body[aria-busy="true"] tbody {
+  opacity: 0.5;
+}
+/* The row that j and k have moved to; it scrolls clear of the sticky header. */
+.support-table tbody tr {
+  scroll-margin-top: 32px;
+}
+.support-table tbody tr[data-focused]:not(.selected) td {
+  background: var(--hover);
+}
+.support-table tbody tr[data-focused] td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* A status reads as running text after its dot, so a cell can truncate it. */
+.support-status .status-dot {
+  display: inline-block;
+  margin-right: 8px;
+  vertical-align: -2px;
+}
+.support-sla {
+  font-variant-numeric: tabular-nums;
+}
+.support-assignee {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.support-assignee > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
-  @media (max-width: 720px) {
-    .support-dashboard-summary p { text-align: left; }
-    .support-section-heading { flex-direction: column; }
-    .support-sla-row { grid-template-columns: 1fr; gap: 2px; }
+/* ───────────────────────── Queue overview ───────────────────────── */
+
+.support-dashboard {
+  display: grid;
+  gap: 12px;
+}
+.support-queue-list {
+  margin: 4px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+  list-style: none;
+}
+.support-queue-list > li {
+  display: grid;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-queue-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.support-queue-head .record-link {
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+/*
+ * Status counts on one line and SLA counts on the next. They line up with the
+ * queue name: each quiet button is pulled out by its own padding.
+ */
+.support-queue-counts {
+  display: grid;
+  gap: 2px;
+  margin-inline: -10px;
+}
+.support-queue-counts > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+/* The four SLA counts sit in fixed columns, so they line up from queue to queue. */
+.support-queue-counts > .support-queue-sla {
+  display: grid;
+  grid-template-columns: repeat(4, 132px);
+}
+.support-queue-sla button {
+  justify-content: flex-start;
+}
+/* A zero count opens nothing, and its caption still has to be read. */
+.support-queue-sla button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.support-queue-counts button {
+  gap: 8px;
+  font-weight: 400;
+}
+.support-queue-counts strong {
+  color: var(--text);
+  font-weight: 500;
+}
+
+/* ───────────────────────── Canned replies ───────────────────────── */
+
+.support-reply-list {
+  margin-block: 0;
+  padding: 0;
+  list-style: none;
+}
+.support-reply-list > li {
+  padding: 16px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-reply-list > li:first-child {
+  padding-top: 0;
+}
+.support-reply-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-h);
+}
+.support-reply-head h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.support-reply-head button {
+  margin-left: auto;
+}
+.support-reply-body {
+  margin-top: 8px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* One control height per row: the insert button is as tall as the select beside it. */
+.support-canned-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.support-canned-picker select {
+  flex: 1 1 160px;
+  max-width: 260px;
+}
+.support-canned-picker button {
+  min-height: var(--control-h-lg);
+}
+.support-canned-picker .notice {
+  flex-basis: 100%;
+  margin: 0;
+}
+.support-inbox-replies {
+  display: grid;
+  gap: 8px;
+}
+
+/* ───────────────────────── Desk settings ───────────────────────── */
+
+.support-settings-help {
+  margin-bottom: 12px;
+  color: var(--muted);
+}
+.support-settings-help ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.6;
+}
+.support-settings-editor {
+  display: block;
+  width: 100%;
+  min-height: 360px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  tab-size: 2;
+}
+.support-settings-editor ~ .notice,
+.support-settings-mapping {
+  margin-top: 12px;
+}
+.support-settings-mapping legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 600;
+}
+
+/* ───────────────────────── Ticket record ───────────────────────── */
+
+.support-detail > :is(h1, h3) {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}
+.support-detail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+/* The link to the chosen project lines up with the values above it. */
+.support-open-project {
+  justify-self: start;
+  margin-left: -2px;
+}
+.support-edit .record-fields {
+  margin-top: 16px;
+}
+/* A member who cannot edit still reads every value at full contrast. */
+.support-edit :is(input, select, textarea):disabled {
+  opacity: 1;
+}
+/* Read-only: the subject and description are text, not fields that look editable. */
+.support-read-only .record-fields input {
+  padding-inline: 0;
+  border: 0;
+  background: none;
+}
+.support-description {
+  margin-top: 6px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.support-section {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+/* In the panel the sticky save bar gives back the panel's bottom padding; restore it here. */
+.support-in-panel > .support-edit:not(.support-read-only) + .support-section {
+  margin-top: 40px;
+}
+.support-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: var(--control-h);
+  margin-bottom: 8px;
+}
+.support-section-head > :is(h2, h4) {
+  font-size: var(--text-base);
+  white-space: nowrap;
+}
+/* A section's "nothing here" line is quiet text; the next section draws the rule. */
+.support-detail .module-empty {
+  padding: 0;
+  border-bottom: 0;
+  text-align: left;
+}
+.support-detail section > .record-caption {
+  margin-top: 8px;
+}
+.support-sla-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+}
+.support-reply-record {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.support-reply-record .record-caption {
+  flex-basis: 100%;
+}
+/* A related ticket's state holds its status and its number, side by side. */
+.support-detail .record-related-link small {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.support-notes {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.support-notes li {
+  padding: 12px 0;
+}
+.support-notes li + li {
+  border-top: 1px solid var(--border);
+}
+.support-notes p {
+  margin-top: 4px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.support-note-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.support-note-meta strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.support-detail section > form {
+  margin-top: 16px;
+}
+/* A note that failed says so beside its button. */
+.support-detail section > form > .notice {
+  margin: 12px 0 0;
+}
+.support-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.support-form-actions .record-caption {
+  margin-right: auto;
+}
+
+/* ───────────────────────── Dialogs ───────────────────────── */
+
+/* Find a ticket: a search field over a short list of matches. */
+.support-picker {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.support-picker ul {
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  list-style: none;
+}
+.support-picker li + li {
+  border-top: 1px solid var(--border);
+}
+.support-picker li button {
+  display: grid;
+  justify-content: stretch;
+  justify-items: start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  font-weight: 400;
+  text-align: left;
+}
+.support-picker li button:hover {
+  background: var(--hover);
+}
+/*
+ * Opened from the ticket panel, the merge dialog is a small raised dialog:
+ * --hover does not show on it.
+ */
+.support-detail .record-dialog .support-picker li button:hover:not([aria-pressed="true"]) {
+  background: var(--press);
+}
+.support-picker li button[aria-pressed="true"] {
+  background: var(--selected);
+}
+.support-picker li strong {
+  max-width: 100%;
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.support-picker-empty {
+  padding: 16px 12px;
+  color: var(--faint);
+  text-align: center;
+}
+.support-bulk-review {
+  margin-top: 20px;
+}
+.support-bulk-review summary {
+  font-weight: 500;
+}
+.support-bulk-review ul {
+  max-height: 220px;
+  margin: 8px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.support-bulk-review li {
+  display: grid;
+  gap: 2px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.support-shortcuts dl {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+}
+.support-shortcuts dl div {
+  display: grid;
+  grid-template-columns: 88px 1fr;
+  align-items: center;
+}
+.support-shortcuts dd {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* ───────────────────────── Responsive ───────────────────────── */
+
+/* Once the subject keeps its width without them, company and status names stop truncating. */
+@container (min-width: 1248px) {
+  .support-company-column {
+    width: 180px;
   }
-  tbody tr > td .support-ticket-row::after {
-    content: "";
-    position: absolute;
-    inset: 0;
+  .support-status-column {
+    width: 184px;
   }
-  .workspace-record-body .support-save {
-    position: sticky;
-    bottom: -24px;
-    z-index: 2;
-    margin-top: 16px;
-    padding: 12px 0;
-    background: var(--bg);
-    border-top: 1px solid var(--border);
-    gap: 8px;
+}
+/* The list has given up columns (`col-optional`, then `col-secondary`), so it fits its width. */
+@container (max-width: 860px) {
+  .support-table .list-table {
+    min-width: 0;
   }
-  .support-sections {
-    gap: 14px;
-    padding: 0;
+}
+/* Narrower: the search takes a row, and the filters scroll on the next. */
+@container (max-width: 960px) {
+  .support-toolbar {
+    flex-wrap: wrap;
+  }
+  .support-toolbar > .search {
+    flex: 1;
     width: auto;
-    border: 0;
-    border-bottom: 1px solid var(--border);
-    border-radius: 0;
-    background: none;
   }
-  .support-sections button,
-  .support-sections button.active {
-    padding: 9px 3px;
-    border-radius: 0;
-    border-bottom: 2px solid transparent;
-    margin-bottom: -1px;
-    background: none;
-    box-shadow: none;
+  .support-filters {
+    flex-basis: 100%;
   }
-  .support-sections button.active {
-    border-bottom-color: var(--text);
+  .support-filters > :first-child {
+    margin-left: 0;
   }
-  .support-sections button:hover:not(.active) {
-    color: var(--text);
-    background: none;
+}
+@media (max-width: 700px) {
+  .support-queue-counts > .support-queue-sla {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .support-sections .support-shortcut-button {
-    margin-left: auto;
-  }
-  .support-page .view-tabs {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding: 0 0 8px;
-    border: 0;
-    overflow-x: auto;
-    max-width: 100%;
-  }
-  .support-page .view-tabs .view-tab {
-    flex-shrink: 0;
-    padding: 5px 10px;
-    border: 0;
-    border-radius: var(--r-md);
-    background: transparent;
-    color: var(--muted);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-  }
-  .support-page .view-tabs .view-tab:hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-  .support-page .view-tabs .view-tab.active {
-    background: var(--hover);
-    color: var(--text);
-    font-weight: 550;
-  }
-  .support-page .view-tabs .view-tab.active::after {
-    content: none;
-  }
-  .support-empty {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    width: 100%;
-    max-width: none;
-    margin: 12px 0;
-    padding: 56px 24px;
-    background: none;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--r-lg);
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.55;
-    text-align: center;
-    opacity: 1;
-  }
-  .support-empty {
-    border: 0;
-    margin: 0;
-    padding: 72px 24px;
+  .support-detail .record-related-link small .task-identifier {
+    display: none;
   }
 }

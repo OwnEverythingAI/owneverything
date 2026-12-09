@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { TicketRecord } from "@owneverything/contracts";
-import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { workflowFor, type Desk } from "./desk-model.ts";
 import {
   errorText,
+  type ActionClient,
+  type ModulePageProps,
+} from "@owneverything/core/web";
+import { workflowFor, type Desk } from "./desk-model.ts";
+import {
   priorities,
   retryKey,
   ticketEdit,
@@ -35,6 +38,7 @@ export function QuickEdit({
   onSaved(ticket: Ticket): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const select = useRef<HTMLSelectElement>(null);
   const [value, setValue] = useState(
     String(ticket[field] ?? ""),
   );
@@ -43,6 +47,8 @@ export function QuickEdit({
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   useEffect(() => {
     dialog.current?.showModal();
+    // Opening focuses the panel's first control; start on the field instead.
+    select.current?.focus();
   }, []);
   const choices: [string, string][] =
     field === "status"
@@ -78,7 +84,7 @@ export function QuickEdit({
   return (
     <Dialog
       ref={dialog}
-      className="record-dialog support-quick-edit"
+      className="record-dialog"
       aria-labelledby="support-quick-title"
       aria-busy={busy}
       onCancel={(event) => {
@@ -93,25 +99,32 @@ export function QuickEdit({
         }}
       >
         <h2 id="support-quick-title">
-          {titles[field]} · {ticket.subject}
+          Change {titles[field].toLowerCase()}
         </h2>
-        <label>
-          {titles[field]}
-          <select
-            aria-label={`Quick ${titles[field].toLowerCase()}`}
-            value={value}
-            autoFocus
-            disabled={busy || (field === "status" && Boolean(ticket.mergedIntoId))}
-            onChange={(event) => setValue(event.target.value)}
-          >
-            {choices.map(([key, label]) => (
-              <option key={key} value={key}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </label>
-        {error && <p role="alert">{error}</p>}
+        <p>{ticket.subject}</p>
+        <fieldset className="record-fields">
+          <label>
+            {titles[field]}
+            <select
+              ref={select}
+              aria-label={`Quick ${titles[field].toLowerCase()}`}
+              value={value}
+              disabled={busy || (field === "status" && Boolean(ticket.mergedIntoId))}
+              onChange={(event) => setValue(event.target.value)}
+            >
+              {choices.map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </fieldset>
+        {error && (
+          <p role="alert" className="notice danger">
+            {error}
+          </p>
+        )}
         <div className="dialog-actions">
           <button
             className="quiet"
@@ -130,26 +143,32 @@ export function QuickEdit({
   );
 }
 
-export const shortcuts: [string, string][] = [
-  ["j / k", "Move to the next or previous ticket"],
-  ["Enter", "Open the focused ticket"],
-  ["s", "Change status"],
-  ["a", "Change assignee"],
-  ["p", "Change priority"],
-  ["m", "Merge the focused ticket into another"],
-  ["?", "Show these shortcuts"],
+/** Each shortcut, its description, and whether it changes a ticket. */
+const shortcuts: [string, string, boolean][] = [
+  ["j / k", "Move to the next or previous ticket", false],
+  ["Enter", "Open the focused ticket", false],
+  ["s", "Change status", true],
+  ["a", "Change assignee", true],
+  ["p", "Change priority", true],
+  ["m", "Merge the focused ticket into another", true],
+  ["?", "Show these shortcuts", false],
 ];
 
 export function ShortcutHelp({
   Dialog = "dialog",
+  canWrite,
   onClose,
 }: {
   Dialog?: ModulePageProps["Dialog"];
+  /** Members who cannot edit tickets see only the shortcuts that work for them. */
+  canWrite: boolean;
   onClose(): void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     dialog.current?.showModal();
+    close.current?.focus();
   }, []);
   return (
     <Dialog
@@ -159,27 +178,34 @@ export function ShortcutHelp({
       onClose={onClose}
     >
       <h2 id="support-shortcuts-title">Keyboard shortcuts</h2>
+      <dl>
+        {shortcuts
+          .filter(([, , writes]) => canWrite || !writes)
+          .map(([key, label]) => (
+            <div key={key}>
+              <dt>
+                {key.split(" / ").map((part, index) => (
+                  <span key={part}>
+                    {index > 0 && " / "}
+                    <kbd>{part}</kbd>
+                  </span>
+                ))}
+              </dt>
+              <dd>{label}</dd>
+            </div>
+          ))}
+      </dl>
       <p className="record-caption">
-        Shortcuts act on the focused row and never fire while you type in a
+        Shortcuts act on the focused row and are ignored while you type in a
         field.
       </p>
-      <dl>
-        {shortcuts.map(([key, label]) => (
-          <div key={key}>
-            <dt>
-              {key.split(" / ").map((part, index) => (
-                <span key={part}>
-                  {index > 0 && " / "}
-                  <kbd>{part}</kbd>
-                </span>
-              ))}
-            </dt>
-            <dd>{label}</dd>
-          </div>
-        ))}
-      </dl>
       <div className="dialog-actions">
-        <button className="primary" onClick={() => dialog.current?.close()}>
+        <button
+          ref={close}
+          className="quiet"
+          type="button"
+          onClick={() => dialog.current?.close()}
+        >
           Close
         </button>
       </div>
