@@ -33,6 +33,8 @@ DATABASE_URL=postgres://owneverything:owneverything@localhost:5432/owneverything
 ```
 
 Use `PORT=8080 HOST=127.0.0.1 pnpm start` to change the production address.
+`pnpm test:e2e:auth` serves on port 3101; set `OWNEVERYTHING_E2E_PORT` and a
+separate `DATABASE_URL` to run it beside another checkout or a second run.
 Browser tests require a completed build and a free port 3100. They cover
 server rendering without JavaScript, client navigation, direct page loads,
 404 responses, mobile layout, keyboard access, theme overrides, the
@@ -206,7 +208,9 @@ Shell code lives in the host package; this app holds composition and tests.
 - `packages/host/src/server/`: HTTP handlers, workspace sessions, platform factory.
 - `packages/host/src/cli/`: `pnpm crm`, `pnpm auth`, and `pnpm worker` implementations.
 - `packages/host/src/styles.css`: shared visual styles, using locally hosted Inter and plain CSS tokens.
-- `src/routes/*`: one-line bindings such as `createFileRoute("/$module")(moduleRoute)`.
+- `src/routes/*`: one-line bindings such as `createFileRoute("/$module")({ ...moduleRoute })`.
+  Copy the options: the router writes to the object it is given, and the dev
+  server evaluates a route file again after an edit.
   Server routes keep an inline `{ server: { handlers } }` object so the
   generator recognizes them as server-only and leaves them out of the browser bundle.
 - `src/modules/`, `src/server/platform.ts`, `src/server/workspace.ts`: composition and its tests.

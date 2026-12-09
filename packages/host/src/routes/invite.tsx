@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { authRequest } from "../auth.ts";
 import { useHostContext } from "../context.ts";
 
-/** Mount at `/invite`: `createFileRoute("/invite")(inviteRoute)`. */
+/** Mount at `/invite`: `createFileRoute("/invite")({ ...inviteRoute })`. */
 export const inviteRoute = { component: Invite };
 function Invite() {
   const { workspace } = useHostContext();

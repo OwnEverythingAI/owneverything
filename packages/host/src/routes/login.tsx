@@ -9,7 +9,7 @@ function safeReturnTo(): string {
   return raw && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
 }
 
-/** Mount at `/login`: `createFileRoute("/login")(loginRoute)`. */
+/** Mount at `/login`: `createFileRoute("/login")({ ...loginRoute })`. */
 export const loginRoute = { component: Login };
 function Login() {
   const { workspace } = useHostContext();

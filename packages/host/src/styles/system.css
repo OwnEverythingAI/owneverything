@@ -1828,3 +1828,494 @@ dialog.workspace-dialog.workspace-search-panel {
   color: var(--muted);
   font-size: var(--text-sm);
 }
+
+/* ───────────────────── Reading views and sections ───────────────────── */
+
+/* A reading or settings view inside the workspace frame: one centred column. */
+.view-body.reading {
+  padding: 24px var(--gutter) 64px;
+}
+.view-body.reading > * {
+  width: 100%;
+  max-width: var(--reading-w);
+  margin-inline: auto;
+}
+.view-body.reading.narrow > * {
+  max-width: 720px;
+}
+/* A titled block inside a page: a heading row (title, one sentence, one action), then content. */
+.module-section-heading {
+  display: flex;
+  justify-content: space-between;
+}
+.module-section-heading > div:first-child {
+  min-width: 0;
+}
+.module-section-heading h2 {
+  margin: 0;
+}
+.module-section-heading p {
+  max-width: 76ch;
+  color: var(--muted);
+}
+.module-section-heading > :is(button, .button-link, .toolbar-actions) {
+  flex: none;
+}
+.module-section:first-child,
+.page-heading + .module-section,
+.notice + .module-section {
+  margin-top: 0;
+}
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.module-empty {
+  border-bottom: 1px solid var(--border);
+}
+
+/* ───────────────────────── Notices ───────────────────────── */
+
+/* An inline message about the state of a page or section. Not a toast. */
+.notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--hover);
+  color: var(--text);
+  font-size: var(--text-base);
+  line-height: 20px;
+}
+.notice > svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 2px;
+  color: var(--muted);
+}
+.notice > :is(p, span, div) {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+.notice strong {
+  font-weight: 600;
+}
+.notice > :is(button, .button-link) {
+  flex: none;
+  margin-block: -4px;
+  margin-right: -4px;
+}
+.notice.warn {
+  background: var(--warn-soft);
+}
+.notice.warn > svg {
+  color: var(--warn);
+}
+.notice.success {
+  background: var(--success-soft);
+}
+.notice.success > svg {
+  color: var(--success);
+}
+.notice.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.notice.danger > svg {
+  color: var(--danger);
+}
+/* An alert without its own class still reads as an error. */
+:where([role="alert"]) {
+  padding-left: 12px;
+  border-left: 2px solid var(--danger);
+  color: var(--text);
+}
+:where(.notice, .form-error, .oe-toast)[role="alert"] {
+  border-left: 0;
+}
+
+/* ───────────────────────── Badges ───────────────────────── */
+
+/* A short state word such as Firing, Enabled or Failed. Tone carries the meaning. */
+.badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--r-sm);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.badge svg {
+  width: 12px;
+  height: 12px;
+}
+.badge.success {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.badge.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.badge.accent {
+  background: var(--selected);
+  color: var(--accent);
+}
+.label-gray { --label: var(--hue-gray); }
+.label-red { --label: var(--hue-red); }
+.label-yellow { --label: var(--hue-amber); }
+.label-green { --label: var(--hue-green); }
+.label-blue { --label: var(--hue-blue); }
+.label-purple { --label: var(--hue-purple); }
+
+/* ───────────────────────── Stat tiles ───────────────────────── */
+
+/* A row of figures: label, value, one line of context. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+}
+:is(a, button).stat-tile {
+  align-items: stretch;
+  justify-content: flex-start;
+  font-weight: 400;
+  transition:
+    background-color var(--fast) var(--ease),
+    border-color var(--fast) var(--ease);
+}
+:is(a, button).stat-tile:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+.stat-label {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stat-value {
+  margin-top: 4px;
+  font-size: var(--text-xl);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 28px;
+}
+.stat-detail {
+  color: var(--faint);
+  font-size: var(--text-sm);
+  line-height: 16px;
+}
+
+/* ───────────────────── Lists and tables ───────────────────── */
+
+/*
+ * A plain table as a dense list: sticky header, one-line rows that truncate.
+ * As a direct child of `.view-body` (or its `.table-scroll`) it is full-bleed
+ * and keeps the gutter on its first and last cells.
+ */
+.table-scroll {
+  position: relative;
+  overflow-x: auto;
+}
+.list-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.list-table :is(th, td) {
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.list-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 32px;
+  background: var(--bg);
+}
+.list-table td {
+  max-width: 360px;
+  height: var(--row-h);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.list-table td.muted,
+.list-table td time {
+  color: var(--muted);
+}
+.list-table tbody tr[aria-selected="true"] td,
+.list-table tbody tr.selected td {
+  background: var(--selected);
+}
+.list-table :is(th, td).select-col {
+  width: 36px;
+  padding-right: 0;
+  text-overflow: clip;
+}
+.list-table :is(th, td).actions-col {
+  width: 1%;
+  text-align: right;
+  text-overflow: clip;
+}
+.view-body > .list-table :is(th, td):first-child,
+.view-body > .table-scroll > .list-table :is(th, td):first-child {
+  padding-left: var(--gutter);
+}
+.view-body > .list-table :is(th, td):last-child,
+.view-body > .table-scroll > .list-table :is(th, td):last-child {
+  padding-right: var(--gutter);
+}
+.view-body > .table-scroll {
+  overflow: visible;
+}
+.table-footer {
+  display: flex;
+  justify-content: space-between;
+}
+/* An empty list shows its empty state alone, without orphaned column headers. */
+.table-scroll:has(tbody:empty):has(+ .empty-state),
+.list-table:has(tbody:empty):has(+ .empty-state) {
+  display: none;
+}
+
+/*
+ * A row with a record link opens that record from anywhere on the row. The
+ * link is a real button, so the row stays keyboard and screen-reader friendly;
+ * other controls in the row stay their own targets.
+ */
+.record-link {
+  display: flex;
+  justify-content: flex-start;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--text);
+  font-weight: 500;
+  text-align: left;
+}
+.record-link:hover {
+  background: none;
+}
+.record-link > :is(strong, span):first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.record-link strong {
+  display: block;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+.record-link small {
+  display: block;
+  margin-top: 2px;
+  font-weight: 400;
+}
+tbody tr:has(> td .record-link) {
+  position: relative;
+  cursor: pointer;
+}
+tbody tr > td .record-link::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+tbody tr:has(> td .record-link) :is(input, select, a, label, button:not(.record-link)) {
+  position: relative;
+  z-index: 1;
+}
+/* Only the first record link in a row stretches; later links stay their own targets. */
+tbody tr > td:has(.record-link) ~ td .record-link {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.record-link) ~ td .record-link::after {
+  content: none;
+}
+/* The bar that appears while rows are selected for a bulk change. */
+.work-queue-selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  font-size: var(--text-sm);
+}
+.work-queue-selection > span {
+  color: var(--muted);
+}
+.view-toolbar + .work-queue-selection,
+.module-page > .work-queue-selection {
+  padding-inline: var(--gutter);
+  border-bottom: 1px solid var(--border);
+  background: var(--selected);
+}
+
+/* ───────────────────── Record forms and details ───────────────────── */
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+dialog.record-dialog:not(.workspace-dialog) {
+  max-height: 90dvh;
+  overflow: auto;
+}
+dialog label,
+.record-edit-form label,
+.record-fields label {
+  display: flex;
+  flex-direction: column;
+}
+dialog :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), textarea),
+.record-edit-form :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"]), select, textarea) {
+  width: 100%;
+}
+dialog textarea {
+  min-height: 72px;
+}
+.record-edit-form textarea {
+  min-height: 108px;
+}
+.record-fields {
+  display: grid;
+  gap: 16px;
+}
+.record-field-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.checkbox-label {
+  margin: 0;
+}
+.record-edit-form fieldset fieldset {
+  min-width: 0;
+  margin: 0 0 16px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.record-edit-form fieldset fieldset legend {
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.record-refresh {
+  margin-top: 16px;
+  color: var(--muted);
+}
+/* Read-only facts about a record: a definition list with the label on the left. */
+.record-properties {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin: 0;
+  font-size: var(--text-base);
+}
+.record-properties dt {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+}
+.record-properties dd {
+  min-width: 0;
+  margin: 0;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.record-related-link {
+  margin: 0 0 16px;
+  color: var(--accent);
+  font-size: var(--text-sm);
+}
+.task-identifier {
+  white-space: nowrap;
+}
+.task-card p {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.text-link,
+.empty-state a:not(.button-link),
+.empty-message a {
+  color: var(--accent);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.text-link:hover,
+.empty-state a:not(.button-link):hover,
+.empty-message a:hover {
+  color: var(--accent-hover);
+}
+:is(.empty-state, .document-library-empty, .support-empty, .inbox-empty, .messaging-empty, .agents-empty) > svg {
+  box-sizing: border-box;
+  flex: none;
+}
+
+@media (max-width: 700px) {
+  .view-body.reading {
+    padding: 16px var(--gutter) 48px;
+  }
+  .module-section-heading {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .table-footer {
+    flex-direction: column;
+    gap: 4px;
+  }
+  .record-field-pair {
+    grid-template-columns: 1fr;
+  }
+  .stat-grid {
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  }
+}

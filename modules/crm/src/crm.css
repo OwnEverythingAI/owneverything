@@ -2007,6 +2007,23 @@ dialog .crm-save-status {
   }
 }
 
+/* A row opens its record from anywhere on the row; other controls stay their own targets. */
+tbody tr:has(> td .crm-record-link) {
+  position: relative;
+  cursor: pointer;
+}
+tbody tr:has(> td .crm-record-link) :is(input, select, a, label, button:not(.crm-record-link)) {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.crm-record-link) ~ td .crm-record-link {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.crm-record-link) ~ td .crm-record-link::after {
+  content: none;
+}
+
 /*
  * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
  * cascade layer (below the design system) until this screen adopts the
@@ -2015,6 +2032,26 @@ dialog .crm-save-status {
  */
 @layer base, legacy, system;
 @layer legacy {
+  .stage {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+  .stage:before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    display: inline-block;
+    border-radius: 50%;
+    background: #969ba7;
+  }
+  .owner {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+  }
   .company-avatar {
     width: 26px;
     height: 26px;

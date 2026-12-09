@@ -24,7 +24,7 @@ function findModule(
   return module;
 }
 
-/** Mount at `/$module`: `createFileRoute("/$module")(moduleRoute)`. */
+/** Mount at `/$module`: `createFileRoute("/$module")({ ...moduleRoute })`. */
 export const moduleRoute = {
   beforeLoad: ({
     params,

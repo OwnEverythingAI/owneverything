@@ -1,3 +1,20 @@
+/* A row opens its record from anywhere on the row; other controls stay their own targets. */
+tbody tr:has(> td .support-ticket-row) {
+  position: relative;
+  cursor: pointer;
+}
+tbody tr:has(> td .support-ticket-row) :is(input, select, a, label, button:not(.support-ticket-row)) {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.support-ticket-row) ~ td .support-ticket-row {
+  position: relative;
+  z-index: 1;
+}
+tbody tr > td:has(.support-ticket-row) ~ td .support-ticket-row::after {
+  content: none;
+}
+
 /*
  * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
  * cascade layer (below the design system) until this screen adopts the

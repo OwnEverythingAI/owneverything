@@ -14,7 +14,7 @@ export default defineConfig({
     command: "node --import tsx tests/setup-auth.ts && pnpm start",
     url: `${fixture.origin}/login`,
     env: {
-      PORT: "3101",
+      PORT: fixture.port,
       OWNEVERYTHING_SLACK_TEAM_ID: "TTEST",
       OWNEVERYTHING_SLACK_APP_ID: "ATEST",
       OWNEVERYTHING_SLACK_BOT_USER_ID: "UTEST",

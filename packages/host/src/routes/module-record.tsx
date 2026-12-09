@@ -55,7 +55,7 @@ export function resolveModuleRecord(
   return { module, contribution, reference: parsed.data };
 }
 
-/** Mount at `/$module/$recordType/$recordId`: `createFileRoute("/$module_/$recordType/$recordId")(moduleRecordRoute)`. */
+/** Mount at `/$module/$recordType/$recordId`: `createFileRoute("/$module_/$recordType/$recordId")({ ...moduleRecordRoute })`. */
 export const moduleRecordRoute = {
   beforeLoad: ({
     params,

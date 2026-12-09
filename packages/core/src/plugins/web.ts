@@ -323,3 +323,24 @@ export function formatDay(value: string, now: Date = new Date()): string {
     ? `${month} ${day}`
     : `${month} ${day}, ${year}`;
 }
+
+/**
+ * A timestamp as short text in the viewer's time zone: `Nov 7, 4:28 PM`, or
+ * `Nov 7, 2027, 4:28 PM` outside the current year. Use it for values rendered
+ * in the browser after load; a server render would use the server's zone.
+ * Unparseable input is returned unchanged.
+ */
+export function formatDateTime(
+  value: string | number | Date,
+  now: Date = new Date(),
+): string {
+  const date = value instanceof Date ? value : new Date(value);
+  const month = MONTHS[date.getMonth()];
+  if (Number.isNaN(date.getTime()) || !month) return String(value);
+  const hours = date.getHours();
+  const time = `${hours % 12 || 12}:${String(date.getMinutes()).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+  const day = `${month} ${date.getDate()}`;
+  return date.getFullYear() === now.getFullYear()
+    ? `${day}, ${time}`
+    : `${day}, ${date.getFullYear()}, ${time}`;
+}

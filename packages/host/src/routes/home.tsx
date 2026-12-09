@@ -15,7 +15,7 @@ import { useConfirmation } from "../shell/workspace-confirmations.tsx";
 import { WorkspaceDialog } from "../shell/workspace-dialog.tsx";
 import { WorkspacePulse } from "./home-pulse.tsx";
 
-/** Mount at `/`: `createFileRoute("/")(homeRoute)`. */
+/** Mount at `/`: `createFileRoute("/")({ ...homeRoute })`. */
 export const homeRoute = { component: Home };
 
 function Home() {
