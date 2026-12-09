@@ -28,20 +28,27 @@ behind the experimental `github.client` port.
    `@owneverything/mod-github/webhook` from its own route.
 3. Stop writes, run the normal migration procedure (`pnpm auth migrate` in a
    configured development installation), and restart.
-4. As a workspace owner, open **GitHub → Connect a repository** and enter the
-   owner and repository name. Optionally enter the webhook's ID (shown in the
-   webhook's URL on GitHub) so deliveries from any other hook are rejected.
+4. As a workspace owner, open **GitHub → Repositories**, choose **Connect a
+   repository** and enter the owner and repository name. Optionally enter the
+   webhook's ID (shown in the webhook's URL on GitHub) so deliveries from any
+   other hook are rejected.
 5. On GitHub, add a webhook to the repository (or organization, or app):
-   - Payload URL: `https://<your workspace>/api/github/events`
+   - Payload URL: `https://<your workspace>/api/github/events` (shown in full
+     under **GitHub → Repositories**)
    - Content type: `application/json`
    - Secret: the value from step 1
    - Events: **Pull requests**, **Issues**, **Releases** and **Workflow runs**
 6. GitHub sends a `ping`, which returns 200. Open or edit a pull request and
-   confirm it appears on the GitHub page before relying on it.
+   confirm it appears under **GitHub → Pull requests** before relying on it.
 
-Owners can disable a repository or turn off automatic linking at any time.
-Deliveries for a disabled or unconnected repository are rejected and not
-recorded.
+Owners can open a repository under **GitHub → Repositories** to stop accepting
+its deliveries or turn off automatic linking at any time. Deliveries for a
+disabled or unconnected repository are rejected and not recorded.
+
+The GitHub sidebar lists everything recorded under **All activity** and by
+kind under **Pull requests**, **Issues**, **Releases** and **Workflow runs**.
+Each list can be filtered by repository, and All activity, Pull requests and
+Issues also by state. Lists show new deliveries as they arrive.
 
 ## What is recorded
 
@@ -87,7 +94,8 @@ and issues are scanned for:
 
 Each reference is checked with Projects' or Support's own read action before a
 link is written, so references to missing records link nothing. Editors and
-owners can link and unlink from the record panel. Removing a link is
+owners can link and unlink from the record panel: **Link a task or ticket**
+searches both and links the one you choose. Removing a link is
 remembered: a later edit that still mentions the task does not restore it.
 Links grant no access to the task or ticket.
 
@@ -123,10 +131,11 @@ that label among the 100 most recently seen, when Ops is installed.
 
 ## Home and review requests
 
-Home shows the number of open pull requests. Each member can enter their own
-GitHub login on the GitHub page; Home then also counts open pull requests that
-request their review. The login is not verified with GitHub, grants nothing
-and is never inferred.
+Home's **Pull requests** tab shows how many pull requests are open and lists
+the ten most recently updated with their requested reviewers. Each member can
+enter their own GitHub login under **GitHub → Review requests**; Home then
+also counts the open pull requests that request their review. The login is not
+verified with GitHub, grants nothing and is never inferred.
 
 ## Permissions
 

@@ -49,7 +49,9 @@ test("GitHub page records signed pull requests, links them and shows them on the
   await login(page);
   const name = `app-${randomUUID().slice(0, 8)}`;
   await page.goto("/github");
-  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "All activity", exact: true })).toBeVisible();
+  const views = page.getByRole("navigation", { name: "GitHub views" });
+  await views.getByRole("button", { name: "Repositories", exact: true }).click();
   await page.getByRole("button", { name: "Connect a repository", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Connect a repository", exact: true });
   await dialog.getByLabel("Owner", { exact: true }).fill("example-org");
@@ -99,10 +101,14 @@ test("GitHub page records signed pull requests, links them and shows them on the
     },
   });
 
+  // The sidebar view is the type filter: releases are not listed under pull requests.
+  await views.getByRole("button", { name: "Pull requests", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Pull requests", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Refresh GitHub", exact: true }).click();
-  const toolbar = page.locator(".module-toolbar");
-  await toolbar.getByLabel("Repository").selectOption({ label: `example-org/${name}` });
-  await toolbar.getByLabel("Type").selectOption("pull_request");
+  const repository = page.locator(".view-toolbar").getByLabel("Repository");
+  await repository.selectOption({ label: `example-org/${name}` });
+  // The filter lives in the link, so wait for it to apply before reading the list.
+  await expect(repository).toHaveValue(/.+/);
   const row = page.getByRole("button", { name: "#42 Add CSV export", exact: true });
   await expect(row).toBeVisible();
   await expect(page.getByRole("button", { name: "v9.9.9", exact: true })).not.toBeVisible();
@@ -111,10 +117,13 @@ test("GitHub page records signed pull requests, links them and shows them on the
   await expect(panel.getByRole("heading", { name: "Add CSV export" })).toBeVisible();
   await expect(panel).toContainText("External content, shown as received");
   await expect(panel).toContainText("Detected");
-  await expect(panel.getByRole("button", { name: `Open task ${task.id.slice(0, 8)}` })).toBeVisible();
-  await panel.getByRole("button", { name: `Open task ${task.id.slice(0, 8)}` }).click();
+  // The linked task is named by its identifier and title, as Projects resolves it.
+  const linkedTask = `${task.identifier} Ship the export`;
+  await panel
+    .getByRole("button", { name: `${linkedTask} Task · Detected`, exact: true })
+    .click();
 
-  const taskPanel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const taskPanel = page.getByRole("dialog", { name: "Task", exact: true });
   const section = taskPanel.getByRole("region", { name: "GitHub", exact: true });
   await expect(section.getByRole("button", { name: "#42 Add CSV export" })).toBeVisible();
   await expect(section).toContainText("Open");
@@ -142,16 +151,38 @@ test("GitHub page records signed pull requests, links them and shows them on the
 
   // A member's own login drives the Home review count.
   await page.goto("/github");
+  await views.getByRole("button", { name: "Review requests", exact: true }).click();
   await page.getByLabel("Your GitHub login", { exact: true }).fill("browser-reviewer");
   await page.getByRole("button", { name: "Save login", exact: true }).click();
   await expect(page.getByText("Saved.")).toBeVisible();
+
+  // Unlinking removes the task from the record.
+  await views.getByRole("button", { name: "Pull requests", exact: true }).click();
+  await repository.selectOption({ label: `example-org/${name}` });
+  await expect(repository).toHaveValue(/.+/);
+  await row.click();
+  await panel.getByRole("button", { name: `Unlink ${linkedTask}`, exact: true }).click();
+  await expect(panel).toContainText("No linked task or ticket.");
+
+  // Linking by hand: one search over tasks and tickets.
+  await panel.getByRole("button", { name: "Link a task or ticket", exact: true }).click();
+  await page.getByPlaceholder("Search tasks and tickets").fill(task.identifier);
+  await page.getByRole("option", { name: linkedTask }).click();
+  await expect(
+    panel.getByRole("button", { name: `${linkedTask} Task · Linked by a person`, exact: true }),
+  ).toBeVisible();
   expect(errors).toEqual([]);
 });
 
 test("viewers read GitHub records without configuration or link controls", async ({ page }) => {
   await login(page, fixture.viewerEmail);
   await page.goto("/github");
-  await expect(page.getByRole("heading", { name: "GitHub", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "All activity", exact: true })).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "GitHub views" })
+    .getByRole("button", { name: "Repositories", exact: true })
+    .click();
+  await expect(page.getByRole("heading", { name: "Repositories", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Connect a repository" })).toHaveCount(0);
   const response = await page.request.post("/api/actions", {
     headers: { origin: fixture.origin },
