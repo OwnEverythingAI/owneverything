@@ -1,0 +1,67 @@
+/*
+ * Sign-in, first-owner setup and invitations: one centred panel outside the
+ * workspace shell. Fields, buttons and errors are the shared ones; only the
+ * frame and its rhythm are specific to these pages.
+ */
+.auth-page {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: 32px 16px;
+  overflow: visible;
+  background: var(--sidebar);
+}
+.auth-panel {
+  display: grid;
+  gap: 16px;
+  width: min(100%, 384px);
+  padding: 32px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  background: var(--card);
+  box-shadow: var(--shadow-sm);
+}
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.auth-lede {
+  margin-top: -8px;
+  color: var(--muted);
+}
+.auth-panel form {
+  display: grid;
+  gap: 16px;
+}
+.auth-field {
+  display: grid;
+  gap: 6px;
+}
+.auth-panel :is(button, .button-link) {
+  width: 100%;
+  min-height: var(--control-h-lg);
+}
+.auth-panel :is(.notice, .form-error) {
+  margin: 0;
+}
+.auth-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+.auth-note code {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 700px) {
+  .auth-page {
+    place-items: start center;
+    padding-top: 24px;
+  }
+  .auth-panel {
+    padding: 24px 20px;
+  }
+}

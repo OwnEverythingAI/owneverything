@@ -22,7 +22,7 @@
   /* Text */
   --text: #1b1c20;
   --muted: #62646e;
-  --faint: #8b8d98;
+  --faint: #6e707c;
 
   /* Accent and intent */
   --accent: #4a5bd1;
@@ -94,15 +94,15 @@
   --press: #2b2c33;
   --selected: #262b45;
   --overlay: rgb(0 0 0 / 0.5);
-  --border: #27282d;
+  --border: #2a2b31;
   --border-strong: #383a41;
   --text: #ececef;
   --muted: #9d9fa9;
-  --faint: #70727c;
+  --faint: #888a94;
   --accent: #93a2fa;
   --accent-hover: #a9b5fb;
   --primary: #5766dc;
-  --primary-hover: #6574e6;
+  --primary-hover: #4c5bd2;
   --primary-text: #ffffff;
   --danger: #f0806c;
   --danger-soft: #3a211d;
@@ -134,15 +134,15 @@
     --press: #2b2c33;
     --selected: #262b45;
     --overlay: rgb(0 0 0 / 0.5);
-    --border: #27282d;
+    --border: #2a2b31;
     --border-strong: #383a41;
     --text: #ececef;
     --muted: #9d9fa9;
-    --faint: #70727c;
+    --faint: #888a94;
     --accent: #93a2fa;
     --accent-hover: #a9b5fb;
     --primary: #5766dc;
-    --primary-hover: #6574e6;
+    --primary-hover: #4c5bd2;
     --primary-text: #ffffff;
     --danger: #f0806c;
     --danger-soft: #3a211d;
@@ -162,5 +162,22 @@
     --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px rgb(0 0 0 / 0.6);
     --shadow-panel: -8px 0 28px rgb(0 0 0 / 0.35);
     color-scheme: dark;
+  }
+}
+
+/*
+ * Narrower screens tighten the gutter and the sidebar. These live here, not
+ * in a layered stylesheet, because a layered rule cannot override the
+ * unlayered values above.
+ */
+@media (max-width: 1100px) {
+  :root {
+    --sidebar-w: 220px;
+    --gutter: 20px;
+  }
+}
+@media (max-width: 700px) {
+  :root {
+    --gutter: 16px;
   }
 }

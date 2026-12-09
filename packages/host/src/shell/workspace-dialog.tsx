@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useImperativeHandle,
   useRef,
   useState,
@@ -20,6 +21,26 @@ export function WorkspaceDialog({
   const dialog = useRef<HTMLDialogElement>(null);
   const [expanded, setExpanded] = useState(false);
   useImperativeHandle(ref, () => dialog.current!, []);
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    // The panel controls come first, so the browser opens a dialog with focus
+    // on them. Typing should reach the form: focus moves to its first field.
+    const observer = new MutationObserver(() => {
+      if (
+        !element.open ||
+        !document.activeElement?.closest(".workspace-dialog-controls")
+      )
+        return;
+      element
+        .querySelector<HTMLElement>(
+          '.workspace-dialog-body :is(input:not([type="hidden"]), select, textarea, .oe-combobox-trigger):not(:disabled)',
+        )
+        ?.focus();
+    });
+    observer.observe(element, { attributes: true, attributeFilter: ["open"] });
+    return () => observer.disconnect();
+  }, []);
   const busy = props["aria-busy"] === true || props["aria-busy"] === "true";
   function requestClose() {
     const element = dialog.current;
@@ -49,7 +70,10 @@ export function WorkspaceDialog({
       >
         <button
           type="button"
+          className="icon-button"
+          data-panel-expand=""
           aria-label={expanded ? "Collapse panel" : "Expand panel"}
+          title={expanded ? "Collapse" : "Expand"}
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? (
@@ -60,7 +84,9 @@ export function WorkspaceDialog({
         </button>
         <button
           type="button"
+          className="icon-button"
           aria-label="Close panel"
+          title="Close"
           disabled={busy}
           onClick={requestClose}
         >

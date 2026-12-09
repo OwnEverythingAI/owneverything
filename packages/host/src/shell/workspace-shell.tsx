@@ -1,4 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
+import { ArrowLeft } from "@phosphor-icons/react/ArrowLeft";
 import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { House } from "@phosphor-icons/react/House";
 import { Plug } from "@phosphor-icons/react/Plug";
@@ -11,6 +12,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -21,6 +23,7 @@ import {
   resolveExternalAppBaseUrl,
   type ExternalAppView,
 } from "@owneverything/contracts";
+import { Avatar } from "@owneverything/ui";
 import {
   BADGE_REFRESH_EVENT,
   type ModulePageProps,
@@ -39,6 +42,8 @@ const NavigationContext =
 export const useModuleNavigation = () => useContext(NavigationContext);
 export const themeScript = `try{var t=localStorage.getItem('owneverything.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch{}`;
 type Badge = { value: number; more: boolean };
+/** Below this width the context sidebar is a drawer over the page. */
+const isPhone = () => window.matchMedia("(max-width: 700px)").matches;
 /**
  * Rail counts (ADR 0054). Polled every 30 seconds while the page is visible,
  * and refreshed on focus, navigation and `BADGE_REFRESH_EVENT`. A zero or
@@ -249,13 +254,6 @@ function useIntegrationNavLinks(signedIn: boolean): IntegrationNavLink[] {
   return links;
 }
 
-/** Up to two initials for the account menu trigger. */
-function initialsOf(name: string | undefined): string {
-  const parts = (name ?? "").trim().split(/\s+/).filter(Boolean);
-  const letters = [parts[0]?.[0], parts.length > 1 ? parts.at(-1)?.[0] : ""];
-  return letters.join("").toUpperCase() || "•";
-}
-
 export function WorkspaceShell({
   children,
   modules: enabledModules,
@@ -265,7 +263,7 @@ export function WorkspaceShell({
   children: ReactNode;
   modules: readonly WebModule[];
   signedIn?: boolean;
-  /** Shown in the account menu; initials label its trigger. */
+  /** Shown in the account menu; its avatar is the menu's trigger. */
   userName?: string;
 }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
@@ -278,7 +276,10 @@ export function WorkspaceShell({
   // The last breadcrumb names the view, or the kind of record on a full page.
   const recordType = active && !isModuleRoot ? path.split("/")[2] : undefined;
   const currentLabel = !active
-    ? "Overview"
+    ? // Any other address without an app is the not-found page.
+      path === "/"
+      ? "Home"
+      : undefined
     : isModuleRoot
       ? // A workspace module names its current view in its own header.
         signedIn && active.layout === "workspace"
@@ -286,9 +287,19 @@ export function WorkspaceShell({
         : (active.viewLabel ?? "Overview")
       : active.records?.find((record) => record.type === recordType)?.title;
   const [collapsed, setCollapsed] = useState(false);
+  // Known only in the browser, so the server never renders an open drawer.
+  const [phone, setPhone] = useState(false);
+  const drawerOpen = phone && Boolean(active) && !collapsed;
+  // The address of the page on screen; it changes once a new page has rendered.
+  const shownPath = useRouterState({
+    select: (s) => s.resolvedLocation?.pathname,
+  });
+  const previousPath = useRef(shownPath);
   const [theme, setTheme] = useState<Theme>("system");
   const [navigationTarget, setNavigationTarget] =
     useState<HTMLDivElement | null>(null);
+  // Set when the phone drawer closes after a choice in its navigation.
+  const focusMainOnClose = useRef(false);
   const customNavigation =
     signedIn && active?.layout === "workspace" && isModuleRoot;
   const badges = useRailBadges(enabledModules, path);
@@ -318,7 +329,8 @@ export function WorkspaceShell({
         <Icon size={19} />
         {badge && (
           <span className="rail-badge" aria-hidden="true">
-            {badge.more ? `${badge.value}+` : badge.value}
+            {/* The link's accessible name carries the full count. */}
+            {badge.value > 9 ? "9+" : `${badge.value}${badge.more ? "+" : ""}`}
           </span>
         )}
       </Link>
@@ -328,16 +340,45 @@ export function WorkspaceShell({
     try {
       const saved = localStorage.getItem("owneverything.theme");
       if (saved === "light" || saved === "dark") setTheme(saved);
-      const sidebar = localStorage.getItem("owneverything.sidebar");
+      // The preference is for wide screens. A phone drawer always starts
+      // closed, or it would cover every page it was once opened on.
       setCollapsed(
-        sidebar
-          ? sidebar === "collapsed"
-          : window.matchMedia("(max-width: 700px)").matches,
+        isPhone() ||
+          localStorage.getItem("owneverything.sidebar") === "collapsed",
       );
     } catch {
       /* Storage is optional. */
     }
   }, []);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 700px)");
+    const sync = () => setPhone(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  useEffect(() => {
+    const previous = previousPath.current;
+    previousPath.current = shownPath;
+    if (!previous || !shownPath || previous === shownPath) return;
+    // A link that replaces the page takes the focused control with it. Focus
+    // moves to the new page instead of staying on the document.
+    if (document.activeElement === document.body)
+      document.getElementById("main")?.focus({ preventScroll: true });
+  }, [shownPath]);
+  useEffect(() => {
+    // The chosen entry is hidden with the drawer, so keyboard focus would fall
+    // back to the document. It moves to the page unless the module placed it.
+    if (!collapsed || !focusMainOnClose.current) return;
+    focusMainOnClose.current = false;
+    const focused = document.activeElement;
+    if (
+      !focused ||
+      focused === document.body ||
+      document.getElementById("context-sidebar")?.contains(focused)
+    )
+      document.getElementById("main")?.focus({ preventScroll: true });
+  }, [collapsed]);
   useEffect(() => {
     // Shell menus close when the pointer lands outside them or Escape is pressed.
     const menus = () =>
@@ -350,7 +391,12 @@ export function WorkspaceShell({
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
-      for (const menu of menus()) menu.open = false;
+      for (const menu of menus()) {
+        // The focused control is about to be hidden; its menu button takes focus.
+        if (menu.contains(document.activeElement))
+          menu.querySelector("summary")?.focus();
+        menu.open = false;
+      }
     };
     document.addEventListener("pointerdown", onPointer);
     document.addEventListener("keydown", onKey);
@@ -359,6 +405,30 @@ export function WorkspaceShell({
       document.removeEventListener("keydown", onKey);
     };
   }, []);
+  const hasSidebar = Boolean(active);
+  useEffect(() => {
+    if (!hasSidebar || collapsed) return;
+    // Escape closes the phone drawer from anywhere on the page, the skip link
+    // included, and a module's own navigation from inside it.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (
+        isPhone()
+          ? !document.querySelector("dialog[open]")
+          : customNavigation &&
+            document
+              .getElementById("context-sidebar")
+              ?.contains(event.target as Node)
+      ) {
+        setCollapsed(true);
+        requestAnimationFrame(() =>
+          document.querySelector<HTMLButtonElement>(".expand-sidebar")?.focus(),
+        );
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [hasSidebar, collapsed, customNavigation]);
   function changeTheme(value: Theme) {
     setTheme(value);
     document.documentElement.dataset.theme = value;
@@ -369,7 +439,18 @@ export function WorkspaceShell({
     }
   }
   function toggleSidebar() {
-    setCollapsed(!collapsed);
+    const next = !collapsed;
+    setCollapsed(next);
+    // The pressed button is hidden by the change, so focus moves to its
+    // counterpart instead of falling back to the document.
+    requestAnimationFrame(() =>
+      document
+        .querySelector<HTMLButtonElement>(
+          next ? ".expand-sidebar" : ".sidebar-title .icon-button",
+        )
+        ?.focus(),
+    );
+    if (isPhone()) return;
     try {
       localStorage.setItem(
         "owneverything.sidebar",
@@ -379,37 +460,26 @@ export function WorkspaceShell({
       /* Keep session preference. */
     }
   }
+  /** After a choice in the phone drawer: it closes and focus moves to the page. */
+  function closeDrawer() {
+    if (collapsed || !isPhone()) return;
+    focusMainOnClose.current = true;
+    setCollapsed(true);
+  }
   return (
     <div
-      className={`app-shell ${collapsed ? "sidebar-collapsed" : ""} ${customNavigation ? "workspace-layout" : ""}`}
-      onKeyDown={(event) => {
-        if (
-          customNavigation &&
-          document
-            .getElementById("context-sidebar")
-            ?.contains(event.target as Node) &&
-          event.key === "Escape" &&
-          !event.defaultPrevented
-        ) {
-          setCollapsed(true);
-          requestAnimationFrame(() =>
-            document
-              .querySelector<HTMLButtonElement>(".expand-sidebar")
-              ?.focus(),
-          );
-        }
-      }}
+      className={`app-shell ${collapsed ? "sidebar-collapsed" : ""} ${drawerOpen ? "drawer-open" : ""} ${customNavigation ? "workspace-layout" : ""}`}
     >
-      <aside className="app-rail">
+      <div className="app-rail">
         <Link to="/" className="brand-mark" aria-label="OwnEverything home">
           O
         </Link>
         <nav aria-label="Main navigation">
           <Link
             to="/"
-            aria-label="Overview"
-            data-tooltip="Overview"
-            activeOptions={{ exact: true }}
+            aria-label="Home"
+            data-tooltip="Home"
+            activeOptions={{ exact: true, includeSearch: false }}
             activeProps={{ className: "active", "aria-current": "page" }}
           >
             <House size={19} />
@@ -449,59 +519,61 @@ export function WorkspaceShell({
             <small>System follows your device</small>
           </div>
         </details>
-        {!signedIn && (
-          <span className="demo-avatar" title="Demo workspace">
-            D
-          </span>
-        )}
-      </aside>
+      </div>
       {active && (
-        <aside className="sidebar" id="context-sidebar">
+        <aside
+          className="sidebar"
+          id="context-sidebar"
+          aria-label={`${active.title} sidebar`}
+        >
           <div className="sidebar-title">
             <div className="sidebar-heading">
               {customNavigation ? (
-                <h1>{active.title}</h1>
+                <h2>{active.title}</h2>
               ) : (
                 <strong>{active.title}</strong>
-              )}
-              {!customNavigation && (
-                <span className="workspace-caption">{active.description}</span>
               )}
             </div>
             <button
               className="icon-button"
               onClick={toggleSidebar}
               aria-label="Collapse sidebar"
+              title="Collapse sidebar"
             >
               <SidebarSimple size={16} />
             </button>
           </div>
           {customNavigation ? (
             <div className="module-navigation" ref={setNavigationTarget} />
-          ) : (
+          ) : isModuleRoot ? (
             <nav aria-label={`${active.title} navigation`}>
-              <p className="nav-label">Views</p>
+              <p className="side-nav-label">Views</p>
               <Link
                 to="/$module"
                 params={{ module: active.manifest.name }}
-                activeOptions={{ exact: true }}
+                activeOptions={{ exact: true, includeSearch: false }}
                 activeProps={{ className: "selected", "aria-current": "page" }}
+                onClick={closeDrawer}
               >
                 <ActiveIcon size={16} />
                 {active.viewLabel ?? active.title}
               </Link>
             </nav>
+          ) : (
+            // A record on its own page: the app's views are one step back.
+            <nav aria-label={`${active.title} navigation`}>
+              <Link
+                to="/$module"
+                params={{ module: active.manifest.name }}
+                onClick={closeDrawer}
+              >
+                <ArrowLeft size={16} />
+                Back to {active.title}
+              </Link>
+            </nav>
           )}
           {integrationNavLinks.length > 0 && (
-            <div
-              style={{
-                flex: "none",
-                maxHeight: "160px",
-                overflowY: "auto",
-                padding: "6px 8px 8px",
-                borderTop: "1px solid var(--border)",
-              }}
-            >
+            <div className="sidebar-integrations">
               <nav className="side-nav-group" aria-label="Integrations">
                 <p className="side-nav-label">Integrations</p>
                 {integrationNavLinks.map((item) =>
@@ -526,6 +598,7 @@ export function WorkspaceShell({
                         className: "side-nav-item selected",
                         "aria-current": "page",
                       }}
+                      onClick={closeDrawer}
                     >
                       <Plug size={16} aria-hidden="true" />
                       <span className="side-nav-text">{item.label}</span>
@@ -535,27 +608,28 @@ export function WorkspaceShell({
               </nav>
             </div>
           )}
-          <div className="sidebar-footer">
-            {signedIn ? "Your workspace" : "Demo workspace"}{" "}
-            <span className="footer-caption">
-              {signedIn ? "Connected" : "Local preview"}
-            </span>
-          </div>
+          {!signedIn && (
+            <p className="sidebar-footer">
+              Changes in this demo are not saved.
+            </p>
+          )}
         </aside>
       )}
-      {customNavigation && !collapsed && (
+      {drawerOpen && (
         <button
           className="sidebar-scrim"
           aria-label="Close navigation"
           onClick={() => setCollapsed(true)}
         />
       )}
-      <div className="workspace">
+      {/* The open drawer covers the page; what it covers is out of reach. */}
+      <div className="workspace" inert={drawerOpen}>
         <header className="topbar">
           {active && (
             <button
               className="icon-button expand-sidebar"
               aria-label="Toggle sidebar"
+              title="Toggle sidebar"
               aria-controls="context-sidebar"
               aria-expanded={!collapsed}
               onClick={toggleSidebar}
@@ -584,7 +658,7 @@ export function WorkspaceShell({
           {signedIn ? (
             <details className="account-menu">
               <summary aria-label="Account" title="Account">
-                {initialsOf(userName)}
+                <Avatar name={userName} size={26} />
               </summary>
               <div className="account-menu-panel">
                 {userName && <strong>{userName}</strong>}
@@ -612,10 +686,7 @@ export function WorkspaceShell({
                       navigationTarget
                         ? createPortal(content, navigationTarget)
                         : null,
-                    close: () => {
-                      if (window.matchMedia("(max-width: 700px)").matches)
-                        setCollapsed(true);
-                    },
+                    close: closeDrawer,
                   }
                 : undefined
             }

@@ -251,7 +251,7 @@ test("buildRecordMentionAdapter resolve caches under [module, 'record-mention', 
 
   const projects = makeModule("projects", "Projects", "project:read", {
     recordType: "task",
-    recordTitle: "Task details",
+    recordTitle: "Task",
     searchCalls: [],
     resolveImpl: async ({ reference: ref }) => {
       resolveCount += 1;
@@ -271,7 +271,7 @@ test("buildRecordMentionAdapter resolve caches under [module, 'record-mention', 
 
   const crmDisabled = makeModule("crm", "CRM", "customer:read", {
     recordType: "company",
-    recordTitle: "Company details",
+    recordTitle: "Company",
     searchCalls: [],
     resolveImpl: async () => ({ title: "Hidden Company" }),
   });
@@ -295,7 +295,7 @@ test("buildRecordMentionAdapter resolve caches under [module, 'record-mention', 
     status: "In progress",
     subtitle: "high",
     moduleTitle: "Projects",
-    typeTitle: "Task details",
+    typeTitle: "Task",
     href: "/projects?recordModule=projects&recordType=task&recordId=task-1",
   });
 

@@ -49,6 +49,6 @@ test("summarizeOpenPipeline handles empty and multi-currency pipelines", () => {
     deal({ currency: "EUR", valueMinor: 200000 }),
   ]);
   assert.equal(multi.openCount, 2);
-  assert.equal(multi.headline, "2 open deals");
-  assert.equal(multi.detail, "2 currencies active");
+  assert.equal(multi.headline, "2");
+  assert.equal(multi.detail, "Open deals in 2 currencies");
 });

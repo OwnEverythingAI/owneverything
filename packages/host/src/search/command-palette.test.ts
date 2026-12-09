@@ -35,10 +35,10 @@ test("supportsFullPageRecord checks contribution existence and fullPage flag", (
   const modules: WebModule[] = [
     makeModule("projects", {
       records: [
-        { type: "task", title: "Task details", component: () => null },
+        { type: "task", title: "Task", component: () => null },
         {
           type: "project",
-          title: "Project details",
+          title: "Project",
           component: () => null,
           fullPage: true,
         },
@@ -83,7 +83,7 @@ test("buildPaletteCommands aggregates navigation, permission-gated module comman
     makeModule("projects", {
       viewLabel: "Projects & tasks",
       records: [
-        { type: "task", title: "Task details", component: () => null },
+        { type: "task", title: "Task", component: () => null },
         {
           type: "preview",
           title: "Preview",
@@ -172,6 +172,18 @@ test("buildPaletteCommands aggregates navigation, permission-gated module comman
     panelOnlyCommands.some((c) => c.id === "host:open-current-record-full-page"),
     false,
   );
+
+  // A single-key shortcut belongs to its own application's pages and to pages
+  // outside any application; elsewhere the command stays, without the key.
+  const shortcutOn = (activeModule?: string) =>
+    buildPaletteCommands({
+      modules,
+      permissions: ["projects:write"],
+      activeModule,
+    }).find((c) => c.id === "projects:create-task")!.shortcut;
+  assert.equal(shortcutOn(), "C");
+  assert.equal(shortcutOn("projects"), "C");
+  assert.equal(shortcutOn("documents"), undefined);
 
   await fullCommands.find((c) => c.id === "host:open-current-record-full-page")!.run(context);
   assert.equal(openedFullPageId, "task-42");

@@ -1,9 +1,13 @@
 import { useEffect, useState } from "react";
 import { authRequest } from "../auth.ts";
 import { useHostContext } from "../context.ts";
+import "./auth.css";
 
 /** Mount at `/invite`: `createFileRoute("/invite")({ ...inviteRoute })`. */
-export const inviteRoute = { component: Invite };
+export const inviteRoute = {
+  head: () => ({ meta: [{ title: "Join your workspace · OwnEverything" }] }),
+  component: Invite,
+};
 function Invite() {
   const { workspace } = useHostContext();
   const [token, setToken] = useState("");
@@ -17,6 +21,7 @@ function Invite() {
     window.history.replaceState(null, "", "/invite");
   }, []);
   async function accept(form: HTMLFormElement) {
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
@@ -43,31 +48,54 @@ function Invite() {
     }
   }
   return (
-    <main id="main" className="login-page">
-      <section className="login-panel">
-        <p className="eyebrow">Team access</p>
+    <main id="main" className="auth-page" tabIndex={-1}>
+      <div className="auth-panel">
+        <div className="auth-brand">
+          <span className="brand-mark" aria-hidden="true">
+            O
+          </span>
+          OwnEverything
+        </div>
         <h1>Join your workspace</h1>
         {done ? (
           <>
-            <p>Invitation accepted. Sign in to open your workspace.</p>
-            <a href={workspace.user ? "/" : "/login"}>Continue</a>
+            <p className="notice success" role="status">
+              Invitation accepted. Sign in to open your workspace.
+            </p>
+            <a
+              className="button-link primary"
+              href={workspace.user ? "/" : "/login"}
+            >
+              Continue
+            </a>
           </>
         ) : workspace.mode === "demo" ? (
-          <p>Invitations are unavailable in demo mode.</p>
+          <p className="auth-lede">
+            Invitations are unavailable in demo mode.
+          </p>
         ) : !token ? (
-          <p>Open the invitation link your workspace owner shared.</p>
+          <p className="auth-lede">
+            Open the invitation link your workspace owner shared.
+          </p>
         ) : (
           <>
             {!workspace.user && (
               <>
-                <p>
-                  Already have an account? <a href="/login">Sign in</a>, then
-                  return to this invitation.
+                <p className="auth-lede">
+                  Already have an account?{" "}
+                  <a className="text-link" href="/login">
+                    Sign in
+                  </a>
+                  , then return to this invitation.
                 </p>
                 {workspace.mode !== "local" && (
                   <button
-                    disabled={busy}
+                    className={
+                      workspace.mode === "oidc" ? "primary" : undefined
+                    }
+                    aria-disabled={busy}
                     onClick={() => {
+                      if (busy) return;
                       setBusy(true);
                       void authRequest("sign-in/social", {
                         provider: "company",
@@ -75,7 +103,11 @@ function Invite() {
                       })
                         .then((r) => window.location.assign(r.url ?? "/invite"))
                         .catch((e) => {
-                          setError(String(e));
+                          setError(
+                            e instanceof Error
+                              ? e.message
+                              : "Unable to start single sign-on",
+                          );
                           setBusy(false);
                         });
                     }}
@@ -93,48 +125,65 @@ function Invite() {
                   void accept(e.currentTarget);
                 }}
               >
-                <label>
-                  Invited email
-                  <input
-                    name="email"
-                    type="email"
-                    required
-                    autoComplete="email"
-                  />
-                </label>
-                {!workspace.user && (
-                  <>
-                    <label>
-                      Your name
-                      <input
-                        name="name"
-                        required
-                        maxLength={100}
-                        autoComplete="name"
-                      />
-                    </label>
-                    <label>
-                      Create password
-                      <input
-                        name="password"
-                        type="password"
-                        required
-                        minLength={12}
-                        maxLength={128}
-                        autoComplete="new-password"
-                      />
-                    </label>
-                  </>
+                <fieldset className="record-fields">
+                  <label>
+                    Invited email
+                    <input
+                      name="email"
+                      type="email"
+                      required
+                      autoComplete="email"
+                    />
+                  </label>
+                  {!workspace.user && (
+                    <>
+                      <label>
+                        Your name
+                        <input
+                          name="name"
+                          required
+                          maxLength={100}
+                          autoComplete="name"
+                        />
+                      </label>
+                      <div className="auth-field">
+                        <label>
+                          Create password
+                          <input
+                            name="password"
+                            type="password"
+                            required
+                            minLength={12}
+                            maxLength={128}
+                            autoComplete="new-password"
+                            aria-describedby="invite-password-help"
+                          />
+                        </label>
+                        <p id="invite-password-help" className="auth-note">
+                          Use at least 12 characters.
+                        </p>
+                      </div>
+                    </>
+                  )}
+                </fieldset>
+                {error && (
+                  <p className="form-error" role="alert">
+                    {error}
+                  </p>
                 )}
-                <button className="primary" disabled={busy}>
+                <button className="primary" aria-disabled={busy}>
                   {busy ? "Joining…" : "Accept invitation"}
                 </button>
               </form>
             )}
+            {error && !workspace.user && workspace.mode === "oidc" && (
+              <p className="form-error" role="alert">
+                {error}
+              </p>
+            )}
           </>
         )}
-        {error && <p role="alert">{error}</p>}
-      </section>
+      </div>
     </main>
   );
 }

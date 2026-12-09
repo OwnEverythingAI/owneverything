@@ -1,11 +1,6 @@
+import { useCallback, useMemo, useState } from "react";
 import {
-  Component,
-  useCallback,
-  useMemo,
-  useState,
-  type ReactNode,
-} from "react";
-import {
+  Link,
   notFound,
   useParams,
   useRouter,
@@ -23,7 +18,11 @@ import {
 import { useRecordDraftGuard } from "../records/draft-guard.tsx";
 import { ExternalLinksSection } from "../records/external-links-section.tsx";
 import { readRecordLocation } from "../records/location.ts";
-import { useRecordNavigation } from "../records/workspace-records.tsx";
+import {
+  RecordErrorBoundary,
+  RecordSectionError,
+  useRecordNavigation,
+} from "../records/workspace-records.tsx";
 import { useEmbedRenderer } from "../embeds/embed-renderer.tsx";
 import { useRecordMentionAdapter } from "../records/mention-adapter.tsx";
 import { useConfirmation } from "../shell/workspace-confirmations.tsx";
@@ -109,6 +108,14 @@ function ModuleRecordPage() {
     select: (state) => state.location.pathname,
   });
   const draft = useRecordDraftGuard(pathname, { scope: "pathname" });
+  // Set by the record's own view when it has nothing to show. The sections
+  // other modules add are then left out, so nothing describes a missing record.
+  const [unavailablePath, setUnavailablePath] = useState<string>();
+  const unavailable = unavailablePath === pathname;
+  const reportUnavailable = useCallback(
+    (value = true) => setUnavailablePath(value ? pathname : undefined),
+    [pathname],
+  );
   const [localRevision, setLocalRevision] = useState(0);
   const changed = useCallback(() => {
     setLocalRevision((value) => value + 1);
@@ -167,42 +174,64 @@ function ModuleRecordPage() {
   const Page = resolved.contribution.component;
 
   return (
-    <section className="module-page workspace-full-record-page">
-      <div className="workspace-full-record">
-        {draft.confirmation}
-        <div
-          className="workspace-full-record-body"
-          inert={Boolean(draft.confirmation)}
+    <section className="module-page record-page">
+      {draft.confirmation}
+      <div
+        className="workspace-full-record-body"
+        inert={Boolean(draft.confirmation)}
+      >
+        <RecordErrorBoundary
+          key={pathname}
+          fallback={
+            <div className="empty-state page-message" role="alert">
+              <h1>This record could not be shown</h1>
+              <p>Go back and try opening it again.</p>
+              <Link
+                to="/$module"
+                params={{ module: resolved.module.manifest.name }}
+                className="button-link"
+              >
+                Return to {resolved.module.title}
+              </Link>
+            </div>
+          }
         >
-          <RecordErrorBoundary key={pathname}>
-            <Page
-              reference={resolved.reference}
-              presentation="full"
-              {...(actions ? { actions } : {})}
-              records={records}
-              onChanged={changed}
-              draft={draft.guard}
-              {...(confirm ? { confirm } : {})}
-              timelineContributions={timelineContributions}
-              embedRenderer={embedRenderer}
-              recordMentions={recordMentions}
-            />
-          </RecordErrorBoundary>
+          <Page
+            reference={resolved.reference}
+            presentation="full"
+            {...(actions ? { actions } : {})}
+            records={records}
+            onChanged={changed}
+            onUnavailable={reportUnavailable}
+            draft={draft.guard}
+            {...(confirm ? { confirm } : {})}
+            timelineContributions={timelineContributions}
+            embedRenderer={embedRenderer}
+            recordMentions={recordMentions}
+          />
+        </RecordErrorBoundary>
+        {!unavailable && (
           <ExternalLinksSection
             module={resolved.reference.module}
             recordType={resolved.reference.type}
             recordId={resolved.reference.id}
             actions={actions}
             revision={records.revision}
+            presentation="full"
           />
-          {sections.map(({ key, title, component: Section }) => (
+        )}
+        {!unavailable &&
+          sections.map(({ key, title, component: Section }) => (
             <section
               key={key}
               className="workspace-record-section"
               aria-label={title}
             >
-              <h3>{title}</h3>
-              <RecordErrorBoundary key={`${key}:${pathname}`}>
+              <h2>{title}</h2>
+              <RecordErrorBoundary
+                key={`${key}:${pathname}`}
+                fallback={<RecordSectionError />}
+              >
                 <Section
                   reference={resolved.reference}
                   presentation="full"
@@ -216,28 +245,7 @@ function ModuleRecordPage() {
               </RecordErrorBoundary>
             </section>
           ))}
-        </div>
       </div>
     </section>
   );
-}
-
-class RecordErrorBoundary extends Component<
-  { children: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false };
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-  render() {
-    return this.state.failed ? (
-      <div role="alert">
-        <h3>Unable to display this record.</h3>
-        <p>Return to the workspace and try opening it again.</p>
-      </div>
-    ) : (
-      this.props.children
-    );
-  }
 }

@@ -77,6 +77,14 @@ export function WorkspaceRecords({
   const reference = target.state === "open" ? target.reference : undefined;
   const recordKey = reference ? JSON.stringify(reference) : "invalid";
   const draft = useRecordDraftGuard(recordKey);
+  // Set by the record's own view when it has nothing to show. The sections
+  // other modules add are then left out, so nothing describes a missing record.
+  const [unavailableKey, setUnavailableKey] = useState<string>();
+  const unavailable = unavailableKey === recordKey;
+  const reportUnavailable = useCallback(
+    (value = true) => setUnavailableKey(value ? recordKey : undefined),
+    [recordKey],
+  );
   const { confirmDiscard } = draft;
   // Decide about the draft before building the URL. A URL built first carries
   // the search state from before a pending save finished, so its late commit
@@ -151,11 +159,33 @@ export function WorkspaceRecords({
   const embedRenderer = useEmbedRenderer(records);
   const recordMentions = useRecordMentionAdapter(records);
 
+  // Expanded, or on a phone, the panel covers the page. What it covers is put
+  // out of reach, so Tab and a screen reader stay in the panel. This comes
+  // before the effect below, so the page can take focus again when it closes.
   useEffect(() => {
     if (!opened) return;
+    const shell = document.querySelector<HTMLElement>(".app-shell");
+    if (!shell) return;
+    const phone = window.matchMedia("(max-width: 700px)");
+    const cover = () => {
+      shell.inert = expanded || phone.matches;
+    };
+    cover();
+    phone.addEventListener("change", cover);
+    return () => {
+      phone.removeEventListener("change", cover);
+      shell.inert = false;
+    };
+  }, [opened, expanded]);
+
+  useEffect(() => {
+    if (!opened) return;
+    // When the opener is already gone, focus is on the document: there is
+    // nothing to return to, and the page takes focus when the panel closes.
+    const focused = document.activeElement;
     returnFocus.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
+      focused instanceof HTMLElement && focused !== document.body
+        ? focused
         : null;
     const node = dialog.current;
     node?.show();
@@ -163,7 +193,7 @@ export function WorkspaceRecords({
     return () => {
       node?.close();
       if (returnFocus.current?.isConnected) returnFocus.current.focus();
-      else document.getElementById("main")?.focus();
+      else document.getElementById("main")?.focus({ preventScroll: true });
     };
   }, [opened]);
 
@@ -251,12 +281,13 @@ export function WorkspaceRecords({
         >
           <header className="workspace-record-header">
             <h2 id="workspace-record-title">
-              {contribution?.title ?? "Record unavailable"}
+              {contribution?.title ?? "Record"}
             </h2>
             <div className="workspace-record-tools">
               {contribution && contribution.fullPage !== false && reference && (
                 <button
                   type="button"
+                  className="icon-button"
                   onClick={() => void openFullPage(reference)}
                   aria-label="Open full page"
                   title="Open full page"
@@ -267,10 +298,13 @@ export function WorkspaceRecords({
               {contribution && (
                 <button
                   type="button"
+                  className="icon-button"
+                  data-panel-expand=""
                   onClick={() => void toggleExpanded()}
                   aria-label={
                     expanded ? "Collapse record panel" : "Expand record panel"
                   }
+                  title={expanded ? "Collapse" : "Expand"}
                 >
                   {expanded ? (
                     <ArrowsInSimple size={17} />
@@ -281,8 +315,10 @@ export function WorkspaceRecords({
               )}
               <button
                 type="button"
+                className="icon-button"
                 onClick={() => void close()}
                 aria-label="Close record panel"
+                title="Close"
               >
                 <X size={18} />
               </button>
@@ -293,7 +329,18 @@ export function WorkspaceRecords({
             className="workspace-record-body"
             inert={Boolean(draft.confirmation)}
           >
-            <RecordErrorBoundary key={recordKey}>
+            <RecordErrorBoundary
+              key={recordKey}
+              fallback={
+                <div className="empty-state" role="alert">
+                  <h3>This record could not be shown</h3>
+                  <p>Close the panel and try opening it again.</p>
+                  <button type="button" onClick={() => void close()}>
+                    Close panel
+                  </button>
+                </div>
+              }
+            >
               {Page && reference ? (
                 <Page
                   reference={reference}
@@ -301,6 +348,7 @@ export function WorkspaceRecords({
                   {...(actions ? { actions } : {})}
                   records={records}
                   onChanged={changed}
+                  onUnavailable={reportUnavailable}
                   draft={draft.guard}
                   {...(confirm ? { confirm } : {})}
                   timelineContributions={timelineContributions}
@@ -308,11 +356,11 @@ export function WorkspaceRecords({
                   recordMentions={recordMentions}
                 />
               ) : (
-                <div className="record-unavailable" role="status">
+                <div className="empty-state" role="status">
                   <h3>This record view is unavailable.</h3>
                   <p>
-                    The link may be incomplete, or its application is not
-                    enabled in this workspace.
+                    The link may be incomplete, or its app is not enabled in
+                    this workspace.
                   </p>
                   <button type="button" onClick={() => void close()}>
                     Return to workspace
@@ -320,7 +368,7 @@ export function WorkspaceRecords({
                 </div>
               )}
             </RecordErrorBoundary>
-            {Page && reference && (
+            {Page && reference && !unavailable && (
               <ExternalLinksSection
                 module={reference.module}
                 recordType={reference.type}
@@ -331,6 +379,7 @@ export function WorkspaceRecords({
             )}
             {Page &&
               reference &&
+              !unavailable &&
               sections.map(({ key, title, component: Section }) => (
                 <section
                   key={key}
@@ -338,7 +387,10 @@ export function WorkspaceRecords({
                   aria-label={title}
                 >
                   <h3>{title}</h3>
-                  <RecordErrorBoundary key={`${key}:${recordKey}`}>
+                  <RecordErrorBoundary
+                    key={`${key}:${recordKey}`}
+                    fallback={<RecordSectionError />}
+                  >
                     <Section
                       reference={reference}
                       {...(actions ? { actions } : {})}
@@ -358,8 +410,9 @@ export function WorkspaceRecords({
   );
 }
 
-class RecordErrorBoundary extends Component<
-  { children: ReactNode },
+/** Shows `fallback` in place of a record or section that failed to render. */
+export class RecordErrorBoundary extends Component<
+  { children: ReactNode; fallback: ReactNode },
   { failed: boolean }
 > {
   state = { failed: false };
@@ -367,13 +420,15 @@ class RecordErrorBoundary extends Component<
     return { failed: true };
   }
   render() {
-    return this.state.failed ? (
-      <div role="alert">
-        <h3>Unable to display this record.</h3>
-        <p>Close the panel and try opening it again.</p>
-      </div>
-    ) : (
-      this.props.children
-    );
+    return this.state.failed ? this.props.fallback : this.props.children;
   }
+}
+
+/** A section another module adds to a record failed; the record itself still shows. */
+export function RecordSectionError() {
+  return (
+    <p className="notice danger" role="alert">
+      This section could not be shown.
+    </p>
+  );
 }

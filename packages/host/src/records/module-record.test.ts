@@ -23,7 +23,7 @@ function createTestHost() {
     description: "Projects workspace",
     component: () => null,
     records: [
-      { type: "task", title: "Task details", component: () => null },
+      { type: "task", title: "Task", component: () => null },
       {
         type: "panel-only",
         title: "Panel only",
@@ -48,7 +48,7 @@ function createTestHost() {
     title: "CRM",
     description: "CRM workspace",
     component: () => null,
-    records: [{ type: "deal", title: "Deal details", component: () => null }],
+    records: [{ type: "deal", title: "Deal", component: () => null }],
   };
 
   return defineWebHost({ modules: [projects, crm] });
@@ -64,7 +64,7 @@ test("resolveModuleRecord returns module, contribution, and parsed reference for
 
   assert.equal(resolved.module.manifest.name, "projects");
   assert.equal(resolved.contribution.type, "task");
-  assert.equal(resolved.contribution.title, "Task details");
+  assert.equal(resolved.contribution.title, "Task");
   assert.deepEqual(resolved.reference, {
     module: "projects",
     type: "task",

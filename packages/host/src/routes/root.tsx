@@ -41,29 +41,35 @@ export const rootRoute = createRootRouteWithContext<HostRouterContext>()({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "OwnEverything · Your workspace" },
+      { title: "OwnEverything" },
     ],
     links: [{ rel: "stylesheet", href: stylesheet }],
   }),
   shellComponent: Root,
   component: Workspace,
   notFoundComponent: () => (
-    <section>
-      <p className="eyebrow">404</p>
-      <h1>Page not found</h1>
-      <p className="lede">This page is not available in your workspace.</p>
-      <Link to="/" className="text-link">
-        Return to workspace <span aria-hidden="true">→</span>
-      </Link>
+    <section className="module-page" aria-labelledby="not-found-title">
+      <div className="empty-state page-message">
+        <h1 id="not-found-title">Page not found</h1>
+        <p>
+          This page does not exist, or its app is not enabled in this
+          workspace.
+        </p>
+        <Link to="/" className="button-link primary">
+          Return to workspace
+        </Link>
+      </div>
     </section>
   ),
   errorComponent: ({ reset }) => (
-    <section>
-      <h1>Something went wrong</h1>
-      <p>Try loading this page again.</p>
-      <button onClick={reset} type="button">
-        Try again
-      </button>
+    <section className="module-page" aria-labelledby="error-title">
+      <div className="empty-state page-message" role="alert">
+        <h1 id="error-title">Something went wrong</h1>
+        <p>This page could not be shown. Try loading it again.</p>
+        <button className="primary" onClick={reset} type="button">
+          Retry
+        </button>
+      </div>
     </section>
   ),
 });
