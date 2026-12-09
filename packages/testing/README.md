@@ -86,6 +86,10 @@ test("viewers cannot create companies", skipWithoutDatabase(), async () => {
 - `skipWithoutDatabase()` returns the `{ skip }` test option: database tests
   skip when `DATABASE_URL` is unset.
 - `assertDisposableDatabase(url)` is the guard described below.
+- `@owneverything/testing/css` is a preload, not an import. A module's web
+  entry imports its stylesheet, which a bundler handles and plain Node does
+  not. A Node test that imports a web entry loads stylesheets as empty modules
+  with `node --import tsx --import @owneverything/testing/css --test`.
 
 ## Disposable databases only
 
