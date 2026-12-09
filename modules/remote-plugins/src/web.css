@@ -1,171 +1,56 @@
-.remote-plugins-page {
-  display: grid;
-  gap: 16px;
-}
-.remote-plugins-page .page-heading {
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-}
-.remote-plugins-page .page-heading > button {
-  align-self: flex-start;
-}
-.remote-plugins-page input,
-.remote-plugins-page select,
-.remote-plugins-page textarea,
-.remote-plugins-page button {
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--card);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-}
-.remote-plugins-page textarea {
-  width: 100%;
-  font-family: ui-monospace, monospace;
-}
-.remote-plugins-page label {
-  display: grid;
-  gap: 4px;
-  font-size: 12px;
-}
-.remote-plugins-page button:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-.remote-plugins-page table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12px;
-}
-.remote-plugins-page th,
-.remote-plugins-page td {
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--border);
-  text-align: left;
-}
-.remote-plugins-page pre {
-  max-height: 240px;
-  overflow: auto;
-  padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  font-size: 12px;
-}
-.remote-plugins-runtime {
-  padding: 8px 12px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-}
-.remote-plugins-runtime.is-unisolated,
-.remote-plugins-runtime.is-missing {
-  border-color: #b7791f;
-}
-.remote-plugins-card,
-.remote-plugins-panel,
-.remote-plugins-register {
-  display: grid;
-  gap: 8px;
-  padding: 12px 16px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-}
-.remote-plugins-register form,
-.remote-plugins-run-form {
-  display: grid;
-  gap: 8px;
-}
-.remote-plugins-card header,
-.remote-plugins-panel header {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 12px;
-}
-.remote-plugins-card h2,
-.remote-plugins-panel h2 {
-  margin: 0;
-  font-size: 15px;
-}
-.remote-plugins-card h3,
-.remote-plugins-panel h3 {
-  margin: 4px 0 0;
-  font-size: 13px;
-}
-.remote-plugins-card dl {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  gap: 4px 12px;
-  margin: 0;
-  font-size: 12px;
-}
-.remote-plugins-card dd {
-  margin: 0;
-  overflow-wrap: anywhere;
-}
-.remote-plugins-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.remote-plugins-version,
-.remote-plugins-usage,
-.remote-plugins-empty {
-  color: var(--muted, inherit);
-}
-.remote-plugins-status {
-  padding: 1px 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 12px;
-}
-.remote-plugins-status.is-uncertain,
-.remote-plugins-status.is-failed {
-  border-color: #b7791f;
-}
-.remote-plugins-runs tr[aria-selected="true"] {
-  background: var(--hover, rgba(127, 127, 127, 0.12));
-}
-.remote-plugins-link {
-  border: 0 !important;
-  padding: 0 !important;
-  background: none !important;
-  text-decoration: underline;
-  cursor: pointer;
-}
-@media (max-width: 640px) {
-  .remote-plugins-page .page-heading {
-    flex-direction: column;
-  }
-  .remote-plugins-runs th:nth-child(5),
-  .remote-plugins-runs td:nth-child(5) {
-    display: none;
+/*
+ * Remote Plugins: what the shared system does not cover. The frame, tables,
+ * badges, notices and forms come from the design system
+ * (docs/design-system.md).
+ */
+
+/* On a phone a long name in a view's list gives way, so the state beside it stays in view. */
+@media (max-width: 700px) {
+  .remote-plugins-page > .view-body > .list-table td:first-child {
+    max-width: 55vw;
   }
 }
 
-/*
- * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
- * cascade layer (below the design system) until this screen adopts the
- * system classes; move a rule out of this block when it does, and delete the
- * block when it is empty. See docs/design-system.md.
- */
-@layer base, legacy, system;
-@layer legacy {
-  .remote-plugins-empty {
-    margin: 0;
-    padding: 28px 16px;
-    color: var(--muted);
-    font-size: 13px;
-    line-height: 1.55;
-    text-align: center;
-  }
-  .remote-plugins-empty {
-    margin: 10px 0;
-    padding: 22px 16px;
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--r-lg);
-  }
+/* A table in the panel is read before a decision, so an action name wraps instead of truncating. */
+.remote-plugins-panel .list-table td:first-child {
+  max-width: none;
+  padding-block: 6px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.remote-plugins-panel-description {
+  margin: -8px 0 16px;
+  color: var(--muted);
+}
+/* What a runner executes ends in a long digest: it fills whole lines instead of breaking at a hyphen. */
+.remote-plugins-digest {
+  word-break: break-all;
+}
+
+/* JSON a run received or returned, and JSON an owner types. */
+.remote-plugins-code {
+  max-height: 240px;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--sidebar);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+textarea.remote-plugins-json {
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+/* The run form's button, and an error above it, sit a row below the fields. */
+.remote-plugins-run-form > .record-fields {
+  margin-bottom: 16px;
+}
+
+/* The pointer to where an app is configured sits apart from its properties. */
+.remote-plugins-panel .record-properties + .record-caption {
+  margin-top: 16px;
 }
