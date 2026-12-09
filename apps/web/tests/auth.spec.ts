@@ -13,7 +13,7 @@ test.beforeEach(async () => {
 async function login(page: Page, email = fixture.editorEmail) {
   await page.goto("/crm");
   await expect(
-    page.getByRole("heading", { name: "Welcome back." }),
+    page.getByRole("heading", { name: "Welcome back" }),
   ).toBeVisible();
   await page.getByLabel("Email", { exact: true }).fill(email);
   await page.getByLabel("Password", { exact: true }).fill(fixture.password);
@@ -44,7 +44,7 @@ test("sign in, persist linked CRM records, edit, reload and sign out", async ({
     .click();
   await page.getByRole("button", { name: "New company", exact: true }).click();
   await page.getByLabel("Name", { exact: true }).fill(company);
-  await page.getByRole("button", { name: "Save company", exact: true }).click();
+  await page.getByRole("button", { name: "Create company", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.getByLabel("Search companies", { exact: true }).fill(company);
   await expect(
@@ -64,7 +64,7 @@ test("sign in, persist linked CRM records, edit, reload and sign out", async ({
   await page
     .getByLabel("Company", { exact: true })
     .selectOption({ label: company });
-  await page.getByRole("button", { name: "Save contact", exact: true }).click();
+  await page.getByRole("button", { name: "Create contact", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page
     .getByRole("navigation", { name: "CRM navigation", exact: true })
@@ -85,7 +85,7 @@ test("sign in, persist linked CRM records, edit, reload and sign out", async ({
     .getByLabel("Contact", { exact: true })
     .selectOption({ label: `Casey ${suffix}` });
   await page.getByLabel("Value (USD)", { exact: true }).fill("1234.56");
-  await page.getByRole("button", { name: "Save deal", exact: true }).click();
+  await page.getByRole("button", { name: "Create deal", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.getByLabel("Search deals", { exact: true }).fill(deal);
   await page.reload();
@@ -132,7 +132,7 @@ test("sign in, persist linked CRM records, edit, reload and sign out", async ({
     page.getByText("Created from a won deal", { exact: false }),
   ).toBeVisible();
   await page.getByRole("button", { name: /Schedule the kickoff/ }).click();
-  const taskPanel = page.getByRole("dialog", { name: "Task details" });
+  const taskPanel = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(taskPanel).toBeVisible();
   await taskPanel.getByLabel("Status", { exact: true }).selectOption("done");
   await taskPanel
@@ -163,11 +163,58 @@ test("sign in, persist linked CRM records, edit, reload and sign out", async ({
   await page.getByLabel("Account", { exact: true }).click();
   await page.getByRole("button", { name: "Sign out", exact: true }).click();
   await expect(
-    page.getByRole("heading", { name: "Welcome back." }),
+    page.getByRole("heading", { name: "Welcome back" }),
   ).toBeVisible();
   await page.goto("/crm");
   await expect(page).toHaveURL(/\/login$/);
   expect(errors).toEqual([]);
+});
+test("a signed-in member who opens the sign-in page is offered the workspace", async ({
+  page,
+}) => {
+  await login(page);
+  await page.goto("/login?returnTo=/crm");
+  await expect(
+    page.getByRole("heading", { name: "You’re signed in" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Open workspace", exact: true }),
+  ).toHaveAttribute("href", "/crm");
+  await expect(
+    page.getByRole("button", { name: "Sign out", exact: true }),
+  ).toBeVisible();
+});
+test("a record's own page links back to its app, and a choice in the phone drawer moves focus to the page", async ({
+  page,
+}) => {
+  await login(page);
+  const response = await page.request.post("/api/actions", {
+    headers: { origin: fixture.origin },
+    data: {
+      action: "crm.company.create",
+      input: { name: `Back link ${randomUUID().slice(0, 8)}` },
+      idempotencyKey: randomUUID(),
+    },
+  });
+  const company = (await response.json()).result;
+  await page.goto(`/crm/company/${company.id}`);
+  await expect(page.getByRole("heading", { level: 1 })).toHaveCount(1);
+  const sidebar = page.locator("#context-sidebar");
+  await expect(sidebar.getByRole("link")).toHaveCount(1);
+  await sidebar.getByRole("link", { name: "Back to CRM", exact: true }).click();
+  await expect(page).toHaveURL(/\/crm(\?|$)/);
+  const companies = sidebar.getByRole("link", {
+    name: "Companies",
+    exact: true,
+  });
+  await expect(companies).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await companies.click();
+  await expect(
+    page.getByRole("heading", { name: "Companies", exact: true }),
+  ).toBeVisible();
+  await expect(sidebar).toBeHidden();
+  await expect(page.getByRole("main")).toBeFocused();
 });
 test("viewer UI and API both prevent edits", async ({ page }) => {
   await login(page, fixture.viewerEmail);
@@ -218,14 +265,14 @@ test("manual projects and tasks persist without a deal and work on mobile", asyn
   await page
     .getByLabel("Project owner", { exact: true })
     .selectOption({ label: "Browser editor" });
-  await page.getByRole("button", { name: "Save project", exact: true }).click();
+  await page.getByRole("button", { name: "Create project", exact: true }).click();
   await expect(page.getByRole("heading", { name })).toBeVisible();
   await page.getByRole("button", { name: "New task", exact: true }).click();
   await page
     .getByLabel("Task title", { exact: true })
     .fill("Prepare the launch brief");
   await page.getByLabel("Assignee", { exact: true }).selectOption("");
-  await page.getByRole("button", { name: "Save task", exact: true }).click();
+  await page.getByRole("button", { name: "Create task", exact: true }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.getByRole("button", { name: /Prepare the launch brief/ }).click();
   await expect(page.getByLabel("Assignee", { exact: true })).toHaveValue("");
@@ -239,7 +286,7 @@ test("manual projects and tasks persist without a deal and work on mobile", asyn
   await expect(
     page.getByRole("button", { name: /Prepare the launch brief/ }),
   ).toBeVisible();
-  await expect(page.locator(".project-summary")).toContainText("completed");
+  await expect(page.locator(".project-meta")).toContainText("Completed");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ colorScheme: "dark" });
   expect(
@@ -446,10 +493,10 @@ test("support tickets link companies and projects, persist edits and internal no
     .getByLabel("Add internal note", { exact: true })
     .fill("Access confirmed. Follow up at kickoff.");
   await detail
-    .getByRole("button", { name: "Save changes", exact: true })
+    .getByRole("button", { name: "Save ticket", exact: true })
     .click();
   await expect(
-    detail.getByRole("button", { name: "Save changes", exact: true }),
+    detail.getByRole("button", { name: "Save ticket", exact: true }),
   ).toBeEnabled();
   await expect(
     detail.getByLabel("Add internal note", { exact: true }),
@@ -457,7 +504,7 @@ test("support tickets link companies and projects, persist edits and internal no
   await detail.getByRole("button", { name: "Add note", exact: true }).click();
   await expect(detail.getByRole("button", { name: "Adding…" })).toBeDisabled();
   await expect(
-    detail.getByRole("button", { name: "Save changes", exact: true }),
+    detail.getByRole("button", { name: "Save ticket", exact: true }),
   ).toBeDisabled();
   releaseNote();
   await expect(
@@ -488,7 +535,7 @@ test("support tickets link companies and projects, persist edits and internal no
   ).toBeVisible();
   await detail.getByLabel("Status", { exact: true }).selectOption("resolved");
   await detail
-    .getByRole("button", { name: "Save changes", exact: true })
+    .getByRole("button", { name: "Save ticket", exact: true })
     .click();
   await expect(detail.getByLabel("Status", { exact: true })).toHaveValue(
     "resolved",
@@ -500,7 +547,9 @@ test("support tickets link companies and projects, persist edits and internal no
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
-  await detail.getByRole("button", { name: "Inbox", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Close record panel", exact: true })
+    .click();
   await page.getByRole("button", { name: "Collapse sidebar" }).click();
   await expect(
     page.getByRole("button").filter({ hasText: subject }),
@@ -527,7 +576,7 @@ test("support viewer can read tickets but cannot edit or add notes", async ({
   const detail = page.getByRole("article", { name: "Ticket details" });
   await expect(detail.getByLabel("Subject", { exact: true })).toBeDisabled();
   await expect(
-    detail.getByRole("button", { name: "Save changes", exact: true }),
+    detail.getByRole("button", { name: "Save ticket", exact: true }),
   ).toHaveCount(0);
   await expect(
     detail.getByRole("button", { name: "Add note", exact: true }),
@@ -651,12 +700,18 @@ test("owner invites a local teammate, who accepts and signs in; editor cannot ad
   await login(page, fixture.ownerEmail);
   await page.goto("/team");
   const email = `invited-${randomUUID()}@example.test`;
-  await page.getByLabel("Email", { exact: true }).fill(email);
-  await page.getByLabel("Role", { exact: true }).selectOption("viewer");
   await page
+    .getByRole("button", { name: "Invite teammate", exact: true })
+    .click();
+  const invite = page.getByRole("dialog", { name: "Invite teammate" });
+  await invite.getByLabel("Email", { exact: true }).fill(email);
+  await invite
+    .getByRole("combobox", { name: "Role", exact: true })
+    .selectOption("viewer");
+  await invite
     .getByRole("button", { name: "Create invitation", exact: true })
     .click();
-  const link = page.getByLabel("Invitation link", { exact: true });
+  const link = invite.getByLabel("Invitation link", { exact: true });
   await expect(link).toHaveValue(/\/invite#/);
   const url = await link.inputValue();
   const context = await browser.newContext(),
@@ -688,9 +743,15 @@ test("owner invites a local teammate, who accepts and signs in; editor cannot ad
       guest.getByText("Only workspace owners can manage team access."),
     ).toBeVisible();
     await page.reload();
-    const member = page.locator("form").filter({ hasText: email });
+    const member = page
+      .getByRole("table", { name: "Members" })
+      .getByRole("row")
+      .filter({ hasText: email });
     await expect(member).toBeVisible();
     await member
+      .getByRole("button", { name: "Revoke access for Invited browser teammate" })
+      .click();
+    await page
       .getByRole("button", { name: "Revoke access", exact: true })
       .click();
     await expect(member).toHaveCount(0);
@@ -715,7 +776,10 @@ test("owner previews, publishes and reverts onboarding settings without a fork",
     .getByRole("button", { name: "Project portfolio", exact: true })
     .click();
   await page.getByText("Onboarding template settings", { exact: true }).click();
-  const settings = page.locator(".onboarding-configuration");
+  const settings = page.getByRole("dialog", {
+    name: "Onboarding template",
+    exact: true,
+  });
   const name = settings.getByLabel("Project name", { exact: true });
   await expect(name).toBeEnabled();
   const first = `Welcome ${randomUUID().slice(0, 8)}`;

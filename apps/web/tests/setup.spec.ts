@@ -12,7 +12,7 @@ test("fresh installation creates its owner in the browser, then requires ordinar
   const password = "Browser-setup-password-9284";
   await page.goto("/");
   await expect(page).toHaveURL(/\/login$/);
-  await expect(page.getByRole("heading", { name: "Set up your workspace." })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Set up your workspace" })).toBeVisible();
   await expect(page.locator("body")).not.toContainText(workspaceSetupCode(config));
   await page.screenshot({ path: testInfo.outputPath("setup.png"), fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -28,7 +28,7 @@ test("fresh installation creates its owner in the browser, then requires ordinar
   await page.getByRole("button", { name: "Create owner account" }).click();
   await expect(page.getByRole("status")).toContainText("Your owner account is ready");
   await page.getByRole("link", { name: /Continue to sign in/ }).click();
-  await expect(page.getByRole("heading", { name: "Welcome back." })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Welcome back" })).toBeVisible();
   await expect(page.getByLabel("Setup code", { exact: true })).toHaveCount(0);
   await page.getByLabel("Email", { exact: true }).fill(email);
   await page.getByLabel("Password", { exact: true }).fill(password);
@@ -36,7 +36,7 @@ test("fresh installation creates its owner in the browser, then requires ordinar
   await expect(page).toHaveURL(config.baseURL + "/");
   const navigation = page.getByRole("navigation", { name: "Main navigation" });
   for (const label of [
-    "Overview",
+    "Home",
     "Projects",
     "Documents",
     "Memory",
@@ -68,7 +68,7 @@ test("fresh installation creates its owner in the browser, then requires ordinar
     ).toHaveCount(0);
   }
   await page.goto("/team");
-  await expect(page.getByRole("heading", { name: "Team access", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Members", exact: true })).toBeVisible();
   const replay = await request.post("/api/setup", {
     headers: { origin: config.baseURL },
     data: { code: workspaceSetupCode(config), email, password, name: "Again" },

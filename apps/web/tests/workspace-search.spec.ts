@@ -88,7 +88,7 @@ test("workspace search pages through module queries and opens task, ticket and d
     tasks.getByRole("button", { name: "More tasks", exact: true }),
   ).toHaveCount(0);
   await panel
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("documents.documents");
   await expect(
     panel.getByRole("region", { name: "Tasks results", exact: true }),
@@ -99,7 +99,7 @@ test("workspace search pages through module queries and opens task, ticket and d
   });
   await panel.getByText(doc.title, { exact: true }).click();
   const document = page.getByRole("dialog", {
-    name: "Document details",
+    name: "Document",
     exact: true,
   });
   await expect(
@@ -124,18 +124,18 @@ test("workspace search pages through module queries and opens task, ticket and d
     .getByRole("button", { name: "Search workspace", exact: true })
     .click();
   await panel
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("support.tickets");
   await panel.getByText(ticket.subject, { exact: true }).click();
   await expect(
-    page.getByRole("dialog", { name: "Ticket details", exact: true }),
+    page.getByRole("dialog", { name: "Ticket", exact: true }),
   ).toContainText(ticket.subject);
   await page.getByRole("button", { name: "Close record panel" }).click();
   await page
     .getByRole("button", { name: "Search workspace", exact: true })
     .click();
   await panel
-    .getByLabel("Search application", { exact: true })
+    .getByLabel("Search in", { exact: true })
     .selectOption("projects.tasks");
   const firstTitle = await panel
     .locator(".workspace-search-result strong")
@@ -144,7 +144,7 @@ test("workspace search pages through module queries and opens task, ticket and d
   await panel.locator(".workspace-search-result").first().click();
   await expect(
     page
-      .getByRole("dialog", { name: "Task details", exact: true })
+      .getByRole("dialog", { name: "Task", exact: true })
       .getByLabel("Task title", { exact: true }),
   ).toHaveValue(firstTitle);
 });
@@ -172,9 +172,11 @@ test("workspace search excludes private documents until explicitly shared and re
       name: "Documents results",
       exact: true,
     });
-    await expect(
-      results.getByText("No matches.", { exact: true }),
-    ).toBeVisible();
+    // Nothing matches in any source, so the palette says so once and lists no source.
+    await expect(panel.locator(".workspace-search-empty")).toContainText(
+      `No results for “${prefix}”`,
+    );
+    await expect(results).toHaveCount(0);
     const members = await action(page, "workspace.member.list", { limit: 100 });
     const editor = members.find(
       (member: { name: string }) => member.name === "Browser editor",
@@ -198,15 +200,17 @@ test("workspace search excludes private documents until explicitly shared and re
     await panel
       .getByLabel("Search workspace records", { exact: true })
       .fill(prefix);
-    await expect(
-      results.getByText("No matches.", { exact: true }),
-    ).toBeVisible();
+    // Nothing matches in any source, so the palette says so once and lists no source.
+    await expect(panel.locator(".workspace-search-empty")).toContainText(
+      `No results for “${prefix}”`,
+    );
+    await expect(results).toHaveCount(0);
     await reader.goto(
       `/?recordModule=documents&recordType=document&recordId=${doc.id}`,
     );
     await expect(
       reader
-        .getByRole("dialog", { name: "Document details", exact: true })
+        .getByRole("dialog", { name: "Document", exact: true })
         .getByRole("alert"),
     ).toContainText("unavailable");
     await expect(reader.getByText(doc.title, { exact: true })).toHaveCount(0);
@@ -330,7 +334,7 @@ test("inspecting a search result preserves an unsaved document without a leave-p
   const panel = await search(page, `${prefix} task`);
   await panel.getByText(`${prefix} task`, { exact: true }).click();
   await expect(
-    page.getByRole("dialog", { name: "Task details", exact: true }),
+    page.getByRole("dialog", { name: "Task", exact: true }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: "Close record panel", exact: true })

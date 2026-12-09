@@ -154,10 +154,10 @@ test("/embed inserts live Projects (list & board) and CRM (records & list) views
   );
   await expect(unknownBlock).toBeVisible();
   await expect(unknownBlock.locator(".oe-embed-fallback")).toContainText(
-    "is not registered",
+    "This embedded view is no longer available.",
   );
 
-  // 1. Insert Projects issues (list) via /embed slash command
+  // 1. Insert Projects tasks (list) via /embed slash command
   await editor.locator("p").filter({ hasText: "Intro paragraph." }).click();
   await page.keyboard.press("End");
   await page.keyboard.press("Enter");
@@ -175,7 +175,7 @@ test("/embed inserts live Projects (list & board) and CRM (records & list) views
     exact: true,
   });
   await expect(pickerDialog).toBeVisible();
-  await pickerDialog.getByRole("tab", { name: /Projects issues/ }).click();
+  await pickerDialog.getByRole("tab", { name: /Projects tasks/ }).click();
   await pickerDialog.getByLabel("Project", { exact: true }).selectOption(project.id);
   await pickerDialog.getByLabel("Layout", { exact: true }).selectOption("list");
   await pickerDialog.getByRole("button", { name: "Save embed", exact: true }).click();
@@ -195,7 +195,7 @@ test("/embed inserts live Projects (list & board) and CRM (records & list) views
     .filter({ hasText: task.title })
     .click();
   const taskDrawer = page.getByRole("dialog", {
-    name: "Task details",
+    name: "Task",
     exact: true,
   });
   await expect(taskDrawer).toBeVisible();
@@ -420,7 +420,7 @@ test("@ and [[ mention autocomplete, keyboard selection, hover peek, Side-Peek D
   // Click chip -> opens Side-Peek Drawer
   await companyChip.click();
   const companyDrawer = page.getByRole("dialog", {
-    name: "Company details",
+    name: "Company",
     exact: true,
   });
   await expect(companyDrawer).toBeVisible();
@@ -467,7 +467,7 @@ test("@ and [[ mention autocomplete, keyboard selection, hover peek, Side-Peek D
   expect(errors).toEqual([]);
 });
 
-test("Workflow 1: Turn Doc selection / checklist into Projects issues via Bubble Menu & Topbar with link-back", async ({
+test("Workflow 1: Turn Doc selection / checklist into Projects tasks via Bubble Menu & Topbar with link-back", async ({
   page,
 }) => {
   test.setTimeout(90_000);
@@ -509,29 +509,31 @@ test("Workflow 1: Turn Doc selection / checklist into Projects issues via Bubble
   });
   await expect(editor).toBeVisible();
 
-  // 1. Floating Bubble Menu entry point ("Create issues")
+  // 1. Floating Bubble Menu entry point ("Create tasks")
   await selectRangeInParagraph(page, `Bubble selection task ${suffix}`);
   const bubble = page.locator(".oe-editor-bubble");
   await expect(bubble).toBeVisible();
   await bubble
-    .getByRole("button", { name: "Create issues", exact: true })
+    .getByRole("button", { name: "Create tasks", exact: true })
     .click();
 
   const issuesDialog = page.getByRole("dialog", {
-    name: "Turn into issues",
+    name: "Turn into tasks",
     exact: true,
   });
   await expect(issuesDialog).toBeVisible();
   await expect(
-    issuesDialog.getByLabel("Issue 1 title", { exact: true }),
+    issuesDialog.getByLabel("Task 1 title", { exact: true }),
   ).toHaveValue(`Bubble selection task ${suffix}`);
-  await issuesDialog.getByRole("button", { name: "Close", exact: true }).click();
+  await issuesDialog
+    .getByRole("button", { name: "Close panel", exact: true })
+    .click();
   await expect(issuesDialog).toBeHidden();
 
-  // 2. Topbar entry point ("Turn into issues") extracts unchecked checklist items & links back
+  // 2. Topbar entry point ("Turn into tasks") extracts unchecked checklist items & links back
   await page
     .locator(".document-topbar")
-    .getByRole("button", { name: "Turn into issues", exact: true })
+    .getByRole("button", { name: "Turn into tasks", exact: true })
     .click();
   await expect(issuesDialog).toBeVisible();
   await expect(issuesDialog.getByLabel("Target project", { exact: true })).toHaveValue(
@@ -539,27 +541,27 @@ test("Workflow 1: Turn Doc selection / checklist into Projects issues via Bubble
   );
 
   const draftRows = issuesDialog
-    .getByRole("list", { name: "Extracted issue drafts", exact: true })
+    .getByRole("list", { name: "Extracted task drafts", exact: true })
     .getByRole("listitem");
   await expect(draftRows).toHaveCount(2);
   await expect(
-    issuesDialog.getByLabel("Issue 1 title", { exact: true }),
+    issuesDialog.getByLabel("Task 1 title", { exact: true }),
   ).toHaveValue(`Ship embed picker ${suffix}`);
   await expect(
-    issuesDialog.getByLabel("Issue 2 title", { exact: true }),
+    issuesDialog.getByLabel("Task 2 title", { exact: true }),
   ).toHaveValue(`Verify backlinks ${suffix}`);
 
   await issuesDialog
-    .getByRole("button", { name: "Create 2 issues", exact: true })
+    .getByRole("button", { name: "Create 2 tasks", exact: true })
     .click();
   await expect(issuesDialog.locator(".doc-workflow-status")).toContainText(
-    "Created 2 issues.",
+    "Created 2 tasks.",
   );
   await issuesDialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(issuesDialog).toBeHidden();
 
   // Clickable linked issue chips appended and saved cleanly
-  await expect(editor).toContainText("Linked issues");
+  await expect(editor).toContainText("Linked tasks");
   await expect(
     editor.locator('.oe-record-chip[data-module="projects"][data-type="task"]'),
   ).toHaveCount(2);
@@ -674,7 +676,7 @@ test("Workflow 2: Enrich CRM Record (Domain override + Autonomous Agent Research
     stageOptionId: "lead",
   });
 
-  // 1. CRM Record canvas: Phase 4 "Enrich" still works + "AI Enrich" opens EnrichConfirmDialog
+  // 1. CRM Record canvas: Phase 4 "Enrich" still works + "AI enrich" opens EnrichConfirmDialog
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/crm/company/${withDomainCo.id}`);
   const canvas = page.locator(".crm-record-canvas");
@@ -684,10 +686,12 @@ test("Workflow 2: Enrich CRM Record (Domain override + Autonomous Agent Research
     "Enrichment: pending",
   );
 
-  // On NoDomain Co: "AI Enrich" -> Domain override + Autonomous Agent Research
+  // On NoDomain Co: "AI enrich" -> Domain override + Autonomous Agent Research
   await page.goto(`/crm/company/${noDomainCo.id}`);
   await expect(canvas).toBeVisible();
-  await canvas.getByRole("button", { name: "AI Enrich", exact: true }).click();
+  await canvas
+    .getByRole("button", { name: "Enrichment options", exact: true })
+    .click();
 
   const enrichDialog = page.getByRole("dialog", {
     name: `Enrich ${noDomainCo.name}`,
@@ -703,7 +707,7 @@ test("Workflow 2: Enrich CRM Record (Domain override + Autonomous Agent Research
   await expect(pausedOption).toHaveAttribute("disabled", "");
   await expect(pausedOption).toContainText("(Paused)");
   await enrichDialog
-    .getByRole("button", { name: "Run Agent Research", exact: true })
+    .getByRole("button", { name: "Run agent research", exact: true })
     .click();
   await expect(enrichDialog).toContainText(
     "External effects await review in Approvals.",
@@ -759,8 +763,10 @@ test("Workflow 2: Enrich CRM Record (Domain override + Autonomous Agent Research
   await batchDialog
     .getByRole("button", { name: "Queue 3 records", exact: true })
     .click();
-  await expect(batchDialog.locator(".crm-save-status")).toContainText(
-    "Queued enrichment for 1 records, 2 skipped (missing domain/email).",
+  await expect(
+    batchDialog.getByRole("status").filter({ hasText: "Queued enrichment" }),
+  ).toContainText(
+    "Queued enrichment for 1 record, 2 skipped (missing domain/email).",
   );
   await batchDialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(batchDialog).toBeHidden();
@@ -838,7 +844,7 @@ test("Workflow 3: Promote Doc section to Business Memory via Bubble Menu & Topba
     .click();
 
   const memDialog = page.getByRole("dialog", {
-    name: "Promote to Business Memory",
+    name: "Promote to Memory",
     exact: true,
   });
   await expect(memDialog).toBeVisible();
@@ -1031,7 +1037,9 @@ test("Visual QA captures Phase 5 cross-module Documents embeds/mentions and CRM 
   await page.goto(`/crm/company/${company.id}`);
   const canvas = page.locator(".crm-record-canvas");
   await expect(canvas).toBeVisible();
-  await canvas.getByRole("button", { name: "AI Enrich", exact: true }).click();
+  await canvas
+    .getByRole("button", { name: "Enrichment options", exact: true })
+    .click();
   await expect(
     page.getByRole("dialog", { name: `Enrich ${company.name}`, exact: true }),
   ).toBeVisible();

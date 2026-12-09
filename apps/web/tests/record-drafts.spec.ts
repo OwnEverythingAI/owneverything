@@ -35,7 +35,7 @@ async function taskPanel(page: Page) {
   await page.goto(`/projects?projectId=${project.id}`);
   await page.getByRole("button", { name: "List", exact: true }).click();
   await page.getByRole("button", { name: task.title, exact: true }).click();
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(panel.getByLabel("Task title", { exact: true })).toHaveValue(
     task.title,
   );
@@ -113,14 +113,14 @@ test("record saves block dismissal in flight and failed saves retain their draft
   release();
   await expect(panel.getByText(/Concurrent change/)).toBeVisible();
   await panel
-    .getByRole("button", { name: "Reload latest task", exact: true })
+    .getByRole("button", { name: "Reload task", exact: true })
     .click();
   await panel.getByRole("button", { name: "Keep editing" }).click();
   await expect(panel.getByLabel("Task title", { exact: true })).toHaveValue(
     "Unsaved request",
   );
   await panel
-    .getByRole("button", { name: "Reload latest task", exact: true })
+    .getByRole("button", { name: "Reload task", exact: true })
     .click();
   await panel.getByRole("button", { name: "Discard changes" }).click();
   await expect(panel.getByLabel("Task title", { exact: true })).toHaveValue(
@@ -177,7 +177,7 @@ test("linked CRM navigation uses the same sidebar confirmation", async ({
     `/crm?recordModule=crm&recordType=contact&recordId=${contact.id}`,
   );
   const panel = page.getByRole("dialog", {
-    name: "Contact details",
+    name: "Contact",
     exact: true,
   });
   await panel.getByLabel("Name", { exact: true }).fill("Unsaved person");
@@ -193,7 +193,7 @@ test("linked CRM navigation uses the same sidebar confirmation", async ({
     .click();
   await panel.getByRole("button", { name: "Discard changes" }).click();
   await expect(
-    page.getByRole("dialog", { name: "Company details", exact: true }),
+    page.getByRole("dialog", { name: "Company", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Close record panel" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
@@ -210,7 +210,7 @@ test("saving a ticket does not clear an unsaved internal note", async ({
     `/support?recordModule=support&recordType=ticket&recordId=${ticket.id}`,
   );
   const panel = page.getByRole("dialog", {
-    name: "Ticket details",
+    name: "Ticket",
     exact: true,
   });
   await panel
@@ -220,7 +220,7 @@ test("saving a ticket does not clear an unsaved internal note", async ({
     .getByLabel("Add internal note", { exact: true })
     .fill("Keep this separate note");
   await panel
-    .getByRole("button", { name: "Save changes", exact: true })
+    .getByRole("button", { name: "Save ticket", exact: true })
     .click();
   await expect(
     panel.getByRole("heading", { name: "Saved ticket subject", exact: true }),
@@ -254,7 +254,7 @@ test("hidden message reply drafts stay protected and a reload uses the browser w
     `/?recordModule=messaging&recordType=message&recordId=${message.id}`,
   );
   const panel = page.getByRole("dialog", {
-    name: "Message details",
+    name: "Message",
     exact: true,
   });
   await panel.getByRole("button", { name: "Open thread", exact: true }).click();

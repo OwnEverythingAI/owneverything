@@ -13,7 +13,7 @@ A minimal, zero-dependency Node.js external application proving the OwnEverythin
    ```sh
    PORT=4100 pnpm --filter @example/reference-external-app start
    ```
-3. In OwnEverything `/catalog`, click **Install External App**, enter `http://127.0.0.1:4100/app.json`, inspect the requested MCP capabilities, and click **Install**.
+3. In OwnEverything `/catalog`, click **Install external app**, enter `http://127.0.0.1:4100/app.json`, click **Fetch manifest**, review the **Requested workspace actions**, and click **Install**.
 4. Copy the one-time webhook secret shown after install and restart the reference app with `WEBHOOK_SECRET=<copied-secret>`:
    ```sh
    PORT=4100 WEBHOOK_SECRET=whsec_... pnpm --filter @example/reference-external-app start

@@ -82,7 +82,7 @@ test("creation panels preserve form drafts through expansion, protect pending sa
     await route.continue();
   });
   try {
-    await panel.getByRole("button", { name: "Save deal", exact: true }).click();
+    await panel.getByRole("button", { name: "Create deal", exact: true }).click();
     await started;
     await expect(
       panel.getByRole("button", { name: "Close panel", exact: true }),
@@ -142,9 +142,12 @@ test("ticket and messaging creation use accessible panels that fit mobile and pr
   ).toBeVisible();
   await page.keyboard.press("Escape");
   await app(page, "Messages");
-  await page.getByRole("button", { name: "New channel", exact: true }).click();
+  await page
+    .getByRole("navigation", { name: "Conversations", exact: true })
+    .getByRole("button", { name: "New channel", exact: true })
+    .click();
   const channel = page.getByRole("dialog", {
-    name: "Create a channel",
+    name: "New channel",
     exact: true,
   });
   await channel

@@ -47,7 +47,7 @@ test("task panel preserves form state through expansion, restores its list, and 
     exact: true,
   });
   await opener.click();
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await expect(panel).toBeVisible();
   await expect(page).toHaveURL(new RegExp(`recordId=${task.id}`));
   await panel
@@ -111,17 +111,17 @@ test("Support opens linked project and task contributions without leaving its pa
     .filter({ hasText: ticket.subject })
     .click();
   await expect(
-    page.getByRole("dialog", { name: "Ticket details", exact: true }),
+    page.getByRole("dialog", { name: "Ticket", exact: true }),
   ).toBeVisible();
   await page
     .getByRole("button", { name: `Open project: ${project.name}`, exact: true })
     .click();
   await expect(
-    page.getByRole("dialog", { name: "Project details", exact: true }),
+    page.getByRole("dialog", { name: "Project", exact: true }),
   ).toBeVisible();
   await page.getByRole("button").filter({ hasText: task.title }).click();
   await expect(
-    page.getByRole("dialog", { name: "Task details", exact: true }),
+    page.getByRole("dialog", { name: "Task", exact: true }),
   ).toBeVisible();
   await expect(page.getByLabel("Task title", { exact: true })).toHaveValue(
     task.title,
@@ -179,7 +179,7 @@ test("task conflicts preserve a draft and viewers cannot edit a directly linked 
   });
   const address = `/projects?recordModule=projects&recordType=task&recordId=${task.id}`;
   await page.goto(address);
-  const panel = page.getByRole("dialog", { name: "Task details", exact: true });
+  const panel = page.getByRole("dialog", { name: "Task", exact: true });
   await panel.getByLabel("Task title", { exact: true }).fill("Keep my draft");
   await action(page, "projects.task.update", {
     id: task.id,
@@ -192,7 +192,7 @@ test("task conflicts preserve a draft and viewers cannot edit a directly linked 
     "Keep my draft",
   );
   await panel
-    .getByRole("button", { name: "Reload latest task", exact: true })
+    .getByRole("button", { name: "Reload task", exact: true })
     .click();
   await panel.getByRole("button", { name: "Discard changes", exact: true }).click();
   await expect(panel.getByLabel("Task title", { exact: true })).toHaveValue(
@@ -204,7 +204,7 @@ test("task conflicts preserve a draft and viewers cannot edit a directly linked 
     await login(viewer, fixture.viewerEmail);
     await viewer.goto(address);
     const readonlyPanel = viewer.getByRole("dialog", {
-      name: "Task details",
+      name: "Task",
       exact: true,
     });
     await expect(
