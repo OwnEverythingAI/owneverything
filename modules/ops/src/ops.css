@@ -1,13 +1,119 @@
 /*
- * Rules moved unchanged from the host stylesheet. They stay in the `legacy`
- * cascade layer (below the design system) until this screen adopts the
- * system classes; move a rule out of this block when it does, and delete the
- * block when it is empty. See docs/design-system.md.
+ * Ops. The shell, page frame, list tables, badges, notices, forms and empty
+ * states come from the host design system; this file adds only what is
+ * specific to alert lists, the alert record and the Home tab.
  */
-@layer base, legacy, system;
-@layer legacy {
-  .home-module-summary { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 20px 0 16px; }
-  .home-module-summary h2 { margin: 0 0 5px; font-size: 16px; }
-  .home-module-summary p { margin: 0; color: var(--muted); font-size: 12px; }
-  @media (max-width: 650px) { .home-module-summary { align-items: flex-start; flex-direction: column; } }
+
+/* ───────────────────────── Alert lists ───────────────────────── */
+
+/* A long source name truncates, and its filter gives way before the severity filter. */
+.ops-page .view-toolbar select + select {
+  min-width: 0;
+  max-width: 220px;
+}
+/*
+ * Titles are sender text of any length. The title column takes the width the
+ * other columns leave and truncates first, so the table fits before it scrolls.
+ */
+.ops-alerts th:first-child {
+  min-width: 260px;
+}
+.ops-alerts td:first-child {
+  width: 100%;
+  max-width: 0;
+}
+.ops-alerts td.ops-alerts-source {
+  max-width: 220px;
+}
+@media (max-width: 700px) {
+  /* The title gives way so severity and status stay in view. */
+  .ops-alerts th:first-child {
+    min-width: 160px;
+  }
+}
+/* The key of a source being edited: a fact above the fields, not a field. */
+.ops-source-key {
+  margin-bottom: 16px;
+}
+
+/* ───────────────────────── Alert record ───────────────────────── */
+
+.ops-alert-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+.ops-alert-heading > :is(h1, h3) {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ops-alert .notice {
+  margin: 12px 0 0;
+}
+.ops-alert .record-properties {
+  margin-top: 16px;
+}
+/* A badge or code value keeps the row height of a plain one. */
+.ops-alert .record-properties dd > :is(.badge, code) {
+  vertical-align: top;
+}
+.ops-alert .record-properties code {
+  line-height: 20px;
+}
+.ops-unset {
+  color: var(--faint);
+}
+/* Sender text, quoted as received. */
+.ops-alert-text {
+  margin: 16px 0 0;
+  padding-left: 12px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.ops-alert-text + .record-caption {
+  margin: 8px 0 0;
+}
+.ops-alert > .button-link {
+  margin-top: 16px;
+}
+/* Label names are sender-defined, so the name column fits them and may wrap. */
+.ops-alert .ops-alert-labels {
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
+  margin-top: 0;
+}
+.ops-alert-labels dt {
+  font-family: var(--font-mono);
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.ops-ticket-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+/* The ticket actions are as tall as a field. */
+.ops-ticket-actions button {
+  min-height: var(--control-h-lg);
+}
+.ops-ticket-actions + .record-caption {
+  margin-top: 8px;
+}
+
+/* ───────────────────────── Home tab ───────────────────────── */
+
+/* The summary bar matches the other Home tabs: flush with the tab strip. */
+.ops-home > .notice {
+  margin-block: 0 12px;
+}
+.ops-home-note {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: var(--text-sm);
 }

@@ -29,13 +29,30 @@ logs, metrics, dashboards or charts. Raw telemetry is future work behind the
    a `key`, `organizationId` and `secret`.
 4. Stop writes, run the normal migration procedure (`pnpm auth migrate` in a
    configured development installation), and restart.
-5. As a workspace owner, open **Ops → Add an alert source** and enter the same
-   key. Choose whether firing alerts open Support tickets automatically and the
-   minimum severity. Automatic tickets require Support to be installed.
-6. Send a test alert (below) and confirm it appears in Ops before relying on it.
+5. As a workspace owner, open **Ops → Alert sources**, choose **Add
+   source** and enter the same key. Choose whether firing alerts open Support
+   tickets automatically and the minimum severity. Automatic tickets require
+   Support to be installed.
+6. Send a test alert (below) and confirm it appears under **Firing** in Ops
+   before relying on it.
 
-Owners can disable a source at any time. Deliveries to a disabled source
-receive 403 and are not recorded.
+Owners can disable a source at any time: open it under **Alert sources** and
+clear **Accept deliveries**. Deliveries to a disabled source receive 403 and
+are not recorded.
+
+## In the workspace
+
+The Ops sidebar has three alert views, **Firing** (the default, with a count
+of firing alerts), **Resolved** and **All**, and a setup view, **Alert
+sources**. Each alert view lists the most recently seen alerts first and
+filters them by severity and source; the view and filters are part of the page
+link. Selecting an alert opens its panel with the stored fields, the sender's
+text and labels, and its linked Support tickets. A linked ticket shows its
+subject and status to members who can read it in Support, and a short
+reference otherwise.
+
+The **Firing alerts** tab on Home shows how many recorded alerts are firing,
+how many of those have no linked ticket, and the ten most recently seen.
 
 ## Webhook contract (version 1)
 
@@ -108,8 +125,10 @@ directly yet; use a small relay that maps to this schema.
 - Resolution never closes tickets. It updates the alert and emits
   `ops.alert.changed`, which a plugin can subscribe to.
 - Editors and owners can link an alert to an existing ticket or create a new
-  linked ticket from the alert panel. Support validates the ticket and any
-  company or project link; a link grants no access to the ticket.
+  linked ticket from the alert panel. To link an existing one, select
+  **Link an existing ticket**, type part of its subject and choose it.
+  Support validates the ticket and any company or project link; a link grants
+  no access to the ticket.
 
 Customer policy overrides `ops.policy.ticket`, which receives source settings
 and alert metadata and returns `{ createTicket }`. See [plugins](plugins.md).
@@ -144,8 +163,8 @@ rejects every actor other than the `ops.alerts` service.
 - One installation can configure up to 50 sources. Each delivery holds a share
   lock on its source and a row lock on its alert; this is sized for one team's
   software, not multi-tenant ingestion.
-- The Ops page shows stored alerts only. Labels state that there are no
-  dashboards or stored telemetry.
+- Ops shows stored alerts only. Each alert view and the Home tab say so: there
+  are no dashboards, charts or stored telemetry, and nothing is monitored live.
 - Without Support in the composition, Ops records alerts and reports
   "Support is not installed" when automatic tickets or linking are requested.
 

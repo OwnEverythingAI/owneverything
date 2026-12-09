@@ -1,24 +1,33 @@
 import { useEffect, useState } from "react";
-import { z } from "zod";
-import { AlertSummary } from "@owneverything/contracts";
-import type { ModulePageProps } from "@owneverything/core/web";
-import { errorText } from "./web-shared.ts";
+import { AlertPage, AlertSummary } from "@owneverything/contracts";
+import { errorText, type ModulePageProps } from "@owneverything/core/web";
+import { AlertTable, type Alert } from "./alert-table.tsx";
 
-/** Counts of stored alert records only; no live telemetry or health claims. */
+const LISTED = 10;
+
+/** Stored alert records only; no live telemetry or health claims. */
 export function OpsHome({ actions, records }: ModulePageProps) {
-  const [summary, setSummary] = useState<z.infer<typeof AlertSummary> | null>(
-    null,
-  );
+  const [data, setData] = useState<{
+    firing: number;
+    firingWithoutTicket: number;
+    rows: Alert[];
+  } | null>(null);
   const [error, setError] = useState("");
   const allowed = Boolean(actions?.permissions.includes("ops:read"));
   useEffect(() => {
     if (!actions || !allowed) return;
     let cancelled = false;
     setError("");
-    void actions
-      .execute("ops.alert.summary", {})
-      .then((value) => {
-        if (!cancelled) setSummary(AlertSummary.parse(value));
+    void Promise.all([
+      actions.execute("ops.alert.summary", {}),
+      actions.execute("ops.alert.list", { status: "firing", limit: LISTED }),
+    ])
+      .then(([summary, page]) => {
+        if (!cancelled)
+          setData({
+            ...AlertSummary.parse(summary),
+            rows: AlertPage.parse(page).rows,
+          });
       })
       .catch((cause) => {
         if (!cancelled) setError(errorText(cause));
@@ -27,39 +36,46 @@ export function OpsHome({ actions, records }: ModulePageProps) {
       cancelled = true;
     };
   }, [actions, allowed, records?.revision]);
-  return (
-    <section className="ops-home" aria-label="Firing alerts">
-      <div className="home-module-summary">
-        <div>
-          <h2>Firing alerts</h2>
-          <p>
-            Counts of alerts recorded from signed sources. This is not live
-            monitoring.
-          </p>
-        </div>
-        {allowed && (
-          <a className="button-link" href="/ops">
-            Review alerts
-          </a>
-        )}
-      </div>
-      {!allowed ? (
+  if (!allowed)
+    return (
+      <section className="ops-home" aria-label="Firing alerts">
         <p className="module-empty">
           Alert access is not available for this role.
         </p>
-      ) : error ? (
-        <p role="alert">{error}</p>
-      ) : !summary ? (
-        <p role="status" className="module-status">
-          Loading alerts…
+      </section>
+    );
+  return (
+    <section className="ops-home" aria-label="Firing alerts">
+      <div className="tab-summary">
+        <p role="status">
+          {error
+            ? ""
+            : !data
+              ? "Loading alerts…"
+              : data.firing === 0
+                ? "No recorded alerts are firing"
+                : `${data.firing.toLocaleString("en-US")} firing · ${data.firingWithoutTicket.toLocaleString("en-US")} without a linked ticket`}
         </p>
-      ) : (
-        <p className="module-empty">
-          {summary.firing === 0
-            ? "No recorded alerts are firing."
-            : `${summary.firing} recorded ${summary.firing === 1 ? "alert is" : "alerts are"} firing; ${summary.firingWithoutTicket} without a linked ticket.`}
+        <a className="button-link" href="/ops">
+          Open Ops
+        </a>
+      </div>
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
         </p>
       )}
+      {data && data.rows.length > 0 && (
+        <div className="table-scroll">
+          <AlertTable rows={data.rows} records={records} />
+        </div>
+      )}
+      <p className="ops-home-note">
+        Alerts are recorded from signed sources. This is not live monitoring.
+        {data && data.rows.length > 0 && data.firing > data.rows.length
+          ? ` The ${data.rows.length} most recently seen are listed.`
+          : ""}
+      </p>
     </section>
   );
 }
