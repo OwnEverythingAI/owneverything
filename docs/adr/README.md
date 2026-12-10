@@ -60,6 +60,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0036 | [Customer Inbox and reviewed external email](0036-customer-inbox-and-reviewed-email.md) | Mailbox capture, Gmail sync, and reviewed outbound email. |
 | 0041 | [Outbound chat replies](0041-outbound-chat-replies.md) | Human-approved Slack thread replies with reconciliation. |
 | 0042 | [Telemetry intake and Ops tickets](0042-telemetry-intake-and-ops-tickets.md) | Signed alert webhooks, deduplication, and Ops intake. |
+| 0079 | [Ops alerts route to Projects first, and sources store their own secrets](0079-ops-alerts-route-to-projects-and-stored-source-secrets.md) | Amends 0042: Projects tasks as the primary alert target, alerts kept when a target app is disabled, and per-source signing secrets stored encrypted. |
 | 0043 | [Typed automations as configuration](0043-typed-automations.md) | Event-driven rules with typed conditions and actions. |
 | 0045 | [Messaging interactions: editing, deletion and reactions](0045-messaging-interactions.md) | Versioned message edits, tombstones, and reactions (supersedes ADR 0012's immutability rule). |
 | 0046 | [Issue tracking on Projects](0046-issue-tracking-on-projects.md) | Project keys, workflows, priorities, labels, and relations. |

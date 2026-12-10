@@ -373,7 +373,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     name: "Ops",
     category: "operations",
     description:
-      "Signed alert intake and alert records linked to Support tickets.",
+      "Signed alert intake and alert records linked to Projects tasks and Support tickets.",
     starter: false,
     defaultEnabled: false,
     pluginNames: ["ops"],
