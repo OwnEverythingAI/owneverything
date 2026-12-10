@@ -28,7 +28,11 @@ import {
   serverPlugin as ops,
   storedSourceSecrets,
 } from "@owneverything/mod-ops/server";
-import { createOpsAlertHandler, signAlert } from "@owneverything/mod-ops/webhook";
+import {
+  createOpsAlertHandler,
+  OPS_ALERT_SERVICE_PERMISSIONS,
+  signAlert,
+} from "@owneverything/mod-ops/webhook";
 import { serverPlugin as projects } from "@owneverything/mod-projects/server";
 import { serverPlugin as support } from "@owneverything/mod-support/server";
 import {
@@ -55,13 +59,9 @@ const alert = (fields: object = {}) => ({
   timestamp: "2026-10-31T08:00:00Z",
   ...fields,
 });
-// The permissions the webhook adapter gives its service principal.
+// Exactly the permissions the webhook adapter gives its service principal.
 const ingestService = (organizationId: string) =>
-  servicePrincipal(
-    organizationId,
-    ["ops:ingest", "project:read", "project:write", "support:write"],
-    "ops.alerts",
-  );
+  servicePrincipal(organizationId, OPS_ALERT_SERVICE_PERMISSIONS, "ops.alerts");
 
 async function fixture(plugins: ServerPlugin[] = [ops, support]) {
   const t = await createTestPlatform({
@@ -1156,12 +1156,105 @@ test(
         await f.platform.db.execute(
           sql`update ops_sources set encrypted_secret = (select encrypted_secret from ops_sources where id = ${created.id}), secret_version = (select secret_version from ops_sources where id = ${created.id}) where id = ${other.id}`,
         );
-        assert.equal(await stored.secret("staging"), null);
+        assert.deepEqual(await stored.secret("staging"), { status: "unreadable" });
         assert.equal(
           (await sender(handle, rotated.secret, "staging")()).status,
           401,
         );
         assert.equal((await sender(handle, other.secret!, "staging")()).status, 401);
+
+        // Nor does it open in another workspace, on a source with the same key.
+        const otherOrganization = randomUUID();
+        await enableApps(f.platform, otherOrganization, ["ops"]);
+        const otherOwner = await createMember(f.platform, otherOrganization, "owner", {
+          rolePermissions,
+        });
+        const twin = AlertSourceCredential.parse(
+          await call(f.platform, otherOwner.principal)("ops.source.create", {
+            key: "production",
+            name: "Same key, other workspace",
+          }),
+        );
+        await f.platform.db.execute(
+          sql`update ops_sources set encrypted_secret = (select encrypted_secret from ops_sources where id = ${created.id}), secret_version = (select secret_version from ops_sources where id = ${created.id}) where id = ${twin.id}`,
+        );
+        const otherStore = storedSourceSecrets(f.platform.db, otherOrganization);
+        assert.deepEqual(await otherStore.secret("production"), {
+          status: "unreadable",
+        });
+        assert.equal(
+          (
+            await sender(
+              createOpsAlertHandler(f.platform.runtime, { stored: otherStore, log: () => {} }),
+              rotated.secret,
+            )()
+          ).status,
+          401,
+        );
+
+        // A sealed value kept from before a rotation does not open afterwards.
+        const kept = AlertSourceCredential.parse(
+          await f.asOwner("ops.source.create", { key: "kept", name: "Kept" }),
+        );
+        const sealedBefore = (
+          (await f.platform.db.execute(
+            sql`select encrypted_secret from ops_sources where id = ${kept.id}`,
+          )) as Array<{ encrypted_secret: string }>
+        )[0]!.encrypted_secret;
+        const keptRotated = AlertSourceCredential.parse(
+          await f.asOwner("ops.source.rotateSecret", {
+            id: kept.id,
+            expectedVersion: kept.version,
+          }),
+        );
+        assert.deepEqual(await stored.secret("kept"), {
+          status: "stored",
+          secret: keptRotated.secret,
+        });
+        await f.platform.db.execute(
+          sql`update ops_sources set encrypted_secret = ${sealedBefore} where id = ${kept.id}`,
+        );
+        assert.deepEqual(await stored.secret("kept"), { status: "unreadable" });
+        assert.equal((await sender(handle, kept.secret!, "kept")()).status, 401);
+
+        // When the encryption key changes, a stored secret stops opening. The
+        // host binding for the same key must stay retired, not come back.
+        const logged: string[] = [];
+        const guarded = createOpsAlertHandler(f.platform.runtime, {
+          stored,
+          sources: [
+            { key: "production", organizationId: f.organizationId, secret: hostSecret },
+          ],
+          log: (message) => logged.push(message),
+        });
+        await withEncryption(randomBytes(32).toString("base64"), async () => {
+          assert.deepEqual(await stored.secret("production"), { status: "unreadable" });
+          assert.equal(
+            (await sender(guarded, hostSecret)({ fingerprint: "key-changed" })).status,
+            401,
+          );
+          assert.equal(
+            (await sender(guarded, rotated.secret)({ fingerprint: "key-changed" }))
+              .status,
+            401,
+          );
+        });
+        assert.equal(logged.length, 1);
+        assert.ok(!logged[0]!.includes(hostSecret) && !logged[0]!.includes(rotated.secret!));
+        assert.ok(
+          !(await f.list()).rows.some((row) => row.fingerprint === "key-changed"),
+        );
+        // With the key restored the stored secret verifies again, and only it.
+        assert.equal(
+          (await sender(guarded, rotated.secret)({ fingerprint: "key-restored" }))
+            .status,
+          200,
+        );
+        assert.equal(
+          (await sender(guarded, hostSecret)({ fingerprint: "key-restored-host" }))
+            .status,
+          401,
+        );
 
         // No read, event, receipt or stored row carries a plaintext secret.
         const rows = await f.platform.db.execute(

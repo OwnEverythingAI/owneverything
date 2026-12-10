@@ -8,6 +8,7 @@ import {
   type DbExecutor,
 } from "@owneverything/core";
 import { sources } from "./schema.ts";
+import type { StoredAlertSecrets } from "./webhook.ts";
 
 /**
  * Resolve the AES-256-GCM key that seals alert source secrets (ADR 0079), in
@@ -80,18 +81,22 @@ export function openSourceSecret(
 /**
  * Stored signing secrets for one workspace, for the webhook adapter. It reads
  * the sealed column to verify a request and writes nothing (ADR 0023 rule 5).
- * A source without a stored secret, an unknown key, a missing encryption key
- * and a value that does not open all return null: the adapter answers each the
- * same way as a bad signature. The secret is returned to the caller only.
+ * The secret is returned to the caller only.
+ *
+ * `none` means the key is unknown or its source has no stored secret, and the
+ * adapter may then consult host configuration. `unreadable` means a sealed
+ * secret is present but did not open (the encryption key is missing or
+ * changed, or the value was moved from another row). The adapter refuses
+ * those deliveries and never consults host configuration for them.
  */
 export function storedSourceSecrets(
   db: DbExecutor,
   organizationId: string,
   encryptionKey?: string,
-) {
+): StoredAlertSecrets {
   return {
     organizationId,
-    async secret(sourceKey: string): Promise<string | null> {
+    async secret(sourceKey) {
       const [row] = await db
         .select({
           id: sources.id,
@@ -106,17 +111,20 @@ export function storedSourceSecrets(
           ),
         )
         .limit(1);
-      if (!row?.encryptedSecret) return null;
+      if (!row?.encryptedSecret) return { status: "none" };
       try {
-        return openSourceSecret(
-          row.encryptedSecret,
-          resolveOpsEncryptionKey(encryptionKey),
-          organizationId,
-          row.id,
-          row.secretVersion,
-        );
+        return {
+          status: "stored",
+          secret: openSourceSecret(
+            row.encryptedSecret,
+            resolveOpsEncryptionKey(encryptionKey),
+            organizationId,
+            row.id,
+            row.secretVersion,
+          ),
+        };
       } catch {
-        return null;
+        return { status: "unreadable" };
       }
     },
   };
