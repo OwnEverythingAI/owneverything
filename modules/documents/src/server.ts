@@ -505,7 +505,9 @@ export const serverPlugin: ServerPlugin = {
       description: "Create a shared or private space",
       permission: "documents:write",
       mutation: true,
-      riskTier: "admin",
+      riskTier: "internal_write",
+      agentInvocable: true,
+      managedAgentCallable: false,
       input: CreateDocumentSpace,
       output: DocumentSpace,
       authorize: async (_i, ctx) => {
