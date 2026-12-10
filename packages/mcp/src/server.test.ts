@@ -27,6 +27,8 @@ import {
   agentActions,
   agentToolsForPrincipal,
   createReadOnlyMcpServer,
+  invalidInputMessage,
+  leanSchema,
   readOnlyActions,
   readOnlyTools,
   toMcpToolName,
@@ -113,7 +115,8 @@ test("tools/list scopes to permitted read actions and agent-invocable mutations 
     for (const tool of tools.filter((t) => t.name !== "fixture_company_propose")) {
       const action = reads.find((a) => toMcpToolName(a.name) === tool.name)!;
       assert.equal(tool.description, action.description);
-      assert.deepEqual(tool.inputSchema, action.inputSchema);
+      // The published schema, without what a model cannot use.
+      assert.deepEqual(tool.inputSchema, leanSchema(action.inputSchema));
       assert.deepEqual(tool.annotations, {
         readOnlyHint: true,
         destructiveHint: false,
@@ -346,8 +349,12 @@ test("unmarked mutations cannot be called and unexpected errors are sanitized", 
       name: "fixture.echo",
       arguments: { text: 42 },
     });
+    // The field and what is wrong with it, so a model can correct the call.
     assert.deepEqual(invalid.content, [
-      { type: "text", text: "INVALID_INPUT: Check the submitted fields" },
+      {
+        type: "text",
+        text: "INVALID_INPUT: text: Invalid input: expected string, received number",
+      },
     ]);
     assert.equal(JSON.parse(audit.at(-1)!).outcome, "INVALID_INPUT");
     assert.equal(audit.length, 3);
@@ -464,9 +471,9 @@ test("agent-invocable mutations need a retry key and their own permission", asyn
       name: "fixture.company.propose",
       arguments: { name: "Example" },
     });
-    assert.deepEqual(bare.content, [
-      { type: "text", text: "INVALID_INPUT: Check the submitted fields" },
-    ]);
+    const [said] = bare.content as { type: string; text: string }[];
+    assert.match(said!.text, /^INVALID_INPUT: retryKey: /);
+    assert.match(said!.text, /Unrecognized key: "name"/);
     const forbidden = await session.client.callTool({
       name: "fixture.company.propose",
       arguments: { retryKey: "k-1", input: { name: "Example" } },
@@ -823,4 +830,158 @@ test("tools/call accepts both underscore and dotted tool names and rejects norma
   } finally {
     await connection.close();
   }
+});
+
+const member = (permissions: string[]): Principal => ({
+  organizationId: "org-test",
+  actor: {
+    kind: "user",
+    id: "member-test",
+    personalAi: { tokenId: "token-test", name: "Test client", authMethod: "token" },
+  },
+  permissions,
+});
+
+test("a Personal AI Connection is offered the prompts its member may use, and an agent none", async () => {
+  const audit: string[] = [];
+  const session = await connect(member(["fixture:read", "fixture:propose"]), audit);
+  try {
+    assert.ok(session.client.getServerCapabilities()?.prompts);
+    const { prompts } = await session.client.listPrompts();
+    assert.deepEqual(prompts, [
+      {
+        name: "fixture_proposeCompany",
+        title: "Propose a company",
+        description: "Proposes one shared company.",
+        arguments: [
+          {
+            name: "request",
+            description: "What you want, in your own words.",
+            required: false,
+          },
+        ],
+      },
+    ]);
+    // The underscore name a client lists and the dotted name both resolve.
+    for (const name of ["fixture_proposeCompany", "fixture.proposeCompany"]) {
+      const got = await session.client.getPrompt({
+        name,
+        arguments: { request: "  Example Ltd  " },
+      });
+      assert.deepEqual(got.messages, [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: "Propose a company in the fixture.\n\nWhat I want: Example Ltd\n\nCall fixture_company_propose and tell me its ID.",
+          },
+        },
+      ]);
+    }
+    const bare = await session.client.getPrompt({ name: "fixture_proposeCompany" });
+    assert.match(
+      (bare.messages[0]!.content as { text: string }).text,
+      /Ask me what I want before you start\./,
+    );
+    assert.deepEqual(
+      audit.map((line) => JSON.parse(line)).filter((l) => l.event === "mcp.prompt.get")
+        .map((l) => [l.prompt, l.outcome]),
+      [
+        ["fixture.proposeCompany", "ok"],
+        ["fixture.proposeCompany", "ok"],
+        ["fixture.proposeCompany", "ok"],
+      ],
+    );
+    await assert.rejects(session.client.getPrompt({ name: "fixture_missing" }));
+  } finally {
+    await session.close();
+  }
+
+  // Without the prompt's permission it is not offered, and cannot be fetched by name.
+  const reader = await connect(member(["fixture:read"]));
+  try {
+    assert.deepEqual((await reader.client.listPrompts()).prompts, []);
+    await assert.rejects(reader.client.getPrompt({ name: "fixture_proposeCompany" }));
+  } finally {
+    await reader.close();
+  }
+
+  // An Autonomous Agent has nobody to choose a prompt.
+  const worker = await connect(agent(["fixture:read", "fixture:propose"]));
+  try {
+    assert.equal(worker.client.getServerCapabilities()?.prompts, undefined);
+  } finally {
+    await worker.close();
+  }
+});
+
+test("a tool schema drops patterns that restate a format and safe-integer bounds, and nothing else", () => {
+  const uuid = "^[0-9a-f]{8}-";
+  const published = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: {
+      id: { type: "string", format: "uuid", pattern: uuid },
+      // A pattern with no format is the only statement of the rule.
+      slug: { type: "string", pattern: "^[a-z]+$" },
+      limit: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+      offset: { type: "integer", minimum: Number.MIN_SAFE_INTEGER, maximum: 50 },
+      // Properties named like keywords are fields, not keywords.
+      format: { type: "string" },
+      pattern: { type: "string", format: "date", pattern: "^\\d{4}" },
+      rows: {
+        type: "array",
+        items: { anyOf: [{ type: "string", format: "uuid", pattern: uuid }, { type: "null" }] },
+      },
+      shape: {
+        type: "object",
+        // Data under these keywords is never read as a schema.
+        default: { format: "uuid", pattern: uuid, maximum: Number.MAX_SAFE_INTEGER },
+      },
+    },
+    required: ["id"],
+    additionalProperties: false,
+  };
+  const before = structuredClone(published);
+  assert.deepEqual(leanSchema(published), {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: {
+      id: { type: "string", format: "uuid" },
+      slug: { type: "string", pattern: "^[a-z]+$" },
+      limit: { type: "integer", minimum: 1 },
+      offset: { type: "integer", maximum: 50 },
+      format: { type: "string" },
+      pattern: { type: "string", format: "date" },
+      rows: {
+        type: "array",
+        items: { anyOf: [{ type: "string", format: "uuid" }, { type: "null" }] },
+      },
+      shape: {
+        type: "object",
+        default: { format: "uuid", pattern: uuid, maximum: Number.MAX_SAFE_INTEGER },
+      },
+    },
+    required: ["id"],
+    additionalProperties: false,
+  });
+  assert.deepEqual(published, before);
+});
+
+test("rejected input names up to eight fields and never a value", () => {
+  const Input = z.strictObject({
+    name: z.string().min(1),
+    rows: z.array(z.strictObject({ id: z.uuid() })),
+  });
+  const failed = Input.safeParse({ name: "", rows: [{ id: "secret-value" }], extra: 1 });
+  assert.equal(failed.success, false);
+  const message = invalidInputMessage(failed.error!);
+  assert.match(message, /name: /);
+  assert.match(message, /rows\.0\.id: /);
+  assert.match(message, /Unrecognized key: "extra"/);
+  assert.doesNotMatch(message, /secret-value/);
+  const many = z
+    .strictObject(Object.fromEntries("abcdefghij".split("").map((k) => [k, z.string()])))
+    .safeParse({});
+  assert.match(invalidInputMessage(many.error!), /; and 2 more$/);
 });

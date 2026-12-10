@@ -274,6 +274,45 @@ must reject unregistered agents, as Documents and Messaging do through
 `FORBIDDEN`. Unmarked mutations are not exposed to agents, though their
 contracts appear in the server's `owneverything://actions` resource.
 
+### Prompts for a member's AI client
+
+A plugin can also say how its work starts
+([ADR 0074](adr/0074-agent-first-surfaces.md)). Register an `AgentPrompt`
+through the optional `prompts` registry of the install context:
+
+```ts
+import { agentPrompt } from "@owneverything/core/prompts";
+
+export const addNotesPrompt = agentPrompt({
+  name: "notes.addNotes",            // starts with the plugin's name
+  title: "Add notes",
+  description: "Saves the notes you describe or paste.",
+  permission: "notes:write",         // one the manifest declares
+  task: "Add notes in OwnEverything.",
+  how: "Check notes_note_search for one that already covers it, then save each with notes_note_create. Tell me what you saved.",
+});
+
+install({ actions, prompts }) {
+  prompts?.register("notes", addNotesPrompt);
+  …
+}
+```
+
+The MCP server offers it to members who hold the permission, on Personal AI
+Connections. Keep the definition in a file the browser can import, and pass
+`addNotesPrompt.render` to `AskAi` from `@owneverything/ui` wherever the
+module's web page creates the same thing, so the app and the server say the
+same words (see the [design system](design-system.md)).
+
+A prompt says where to start, in a sentence or two. What an action takes
+belongs in its description and input schema. Name tools as a client sees them,
+with `_` for each `.`, and only tools a Personal AI Connection can call.
+
+An action a member's AI client calls should return a bounded result by
+default: search a catalog rather than return it whole, and give a list a
+default page. When an existing action is shaped for an editor, add a smaller
+one and mark the editor's `personalAiCallable: false`.
+
 ## Upgrade checklist
 
 1. Bump all `@owneverything/*` dependencies to one platform release, plus any

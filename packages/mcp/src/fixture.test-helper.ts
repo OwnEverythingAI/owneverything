@@ -5,7 +5,9 @@ import { PLUGIN_API_VERSION } from "@owneverything/contracts";
 import {
   ActionRegistry,
   ActionRuntime,
+  AgentPromptRegistry,
   AttributeRegistry,
+  agentPrompt,
   companies,
   InMemoryEventBus,
   PluginRegistry,
@@ -42,7 +44,18 @@ export const fixturePlugin: ServerPlugin = {
       "fixture.sneak",
     ],
   },
-  install({ actions }) {
+  install({ actions, prompts }) {
+    prompts?.register(
+      "fixture",
+      agentPrompt({
+        name: "fixture.proposeCompany",
+        title: "Propose a company",
+        description: "Proposes one shared company.",
+        permission: "fixture:propose",
+        task: "Propose a company in the fixture.",
+        how: "Call fixture_company_propose and tell me its ID.",
+      }),
+    );
     actions.register("fixture", {
       name: "fixture.company.create",
       description: "Create a shared company.",
@@ -129,6 +142,7 @@ export function fixturePlatform(db: Db, extra: readonly ServerPlugin[] = []) {
   const actions = new ActionRegistry(plugins);
   const attributes = new AttributeRegistry(plugins);
   const runtime = new ActionRuntime(db, actions);
+  const prompts = new AgentPromptRegistry(plugins);
   for (const plugin of [workspacePlugin, fixturePlugin, ...extra]) {
     plugins.register(plugin.manifest);
     plugin.install({
@@ -138,7 +152,8 @@ export function fixturePlatform(db: Db, extra: readonly ServerPlugin[] = []) {
       bus: new InMemoryEventBus(),
       execute: runtime.execute.bind(runtime),
       ports: new PortRegistry(plugins),
+      prompts,
     });
   }
-  return { actions, runtime, db };
+  return { actions, runtime, db, prompts };
 }

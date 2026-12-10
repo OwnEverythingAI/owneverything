@@ -20,6 +20,7 @@
     ".": "./src/index.ts",
     "./plugins": "./src/plugins/registry.ts",
     "./web": "./src/plugins/web.ts",
+    "./prompts": "./src/plugins/prompts.ts",
     "./auth": "./src/auth/index.ts",
     "./auth/admin": "./src/auth/admin.ts",
     "./auth/team": "./src/auth/team.ts",

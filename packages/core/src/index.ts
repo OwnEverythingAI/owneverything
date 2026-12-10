@@ -11,6 +11,13 @@ export { PostgresOutboxEventBus, type OutboxOptions } from './events/postgres-ou
 export { PluginRegistry } from './plugins/registry.ts';
 export { PortRegistry } from './plugins/ports.ts';
 export {
+  AgentPromptRegistry,
+  agentPrompt,
+  agentPromptsFor,
+  type AgentPrompt,
+  type RegisteredAgentPrompt,
+} from './plugins/prompts.ts';
+export {
   ScheduledJobRegistry,
   runScheduledJobs,
   type ScheduledJob,

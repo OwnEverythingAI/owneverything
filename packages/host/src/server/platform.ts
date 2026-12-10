@@ -8,6 +8,7 @@ import {
   migrateCore,
   migrationPlan,
   readAppliedMigrations,
+  AgentPromptRegistry,
   PluginRegistry,
   PortRegistry,
   PostgresOutboxEventBus,
@@ -52,6 +53,7 @@ export function createPlatform(
   });
   const schedules = new ScheduledJobRegistry(plugins);
   const workersRegistry = new WorkerLoopRegistry(plugins);
+  const prompts = new AgentPromptRegistry(plugins);
   for (const plugin of contributions) {
     plugins.register(plugin.manifest);
     plugin.install({
@@ -64,6 +66,7 @@ export function createPlatform(
       ports,
       schedules,
       workers: workersRegistry,
+      prompts,
     });
   }
   let jobTimer: NodeJS.Timeout | undefined;
@@ -231,6 +234,7 @@ export function createPlatform(
     liveEvents,
     jobs,
     workers,
+    prompts,
     async close() {
       try {
         await liveEvents.close();

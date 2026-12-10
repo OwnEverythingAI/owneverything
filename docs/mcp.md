@@ -189,11 +189,52 @@ operator logs; most MCP clients write a server's stderr to their own log files.
 ## Errors
 
 A tool error contains the action error's code and message, for example
-`FORBIDDEN: Missing permission: member:read`. Invalid input returns
-`INVALID_INPUT: Check the submitted fields`. Any other failure returns
-`ERROR: Unable to complete the action` without internal detail, as the browser
-transport does. A call to an unmarked mutation or an unknown tool is an MCP
-protocol error.
+`FORBIDDEN: Missing permission: member:read`. Invalid input names each
+rejected field and what is wrong with it, never a value, so a model can correct
+the call: `INVALID_INPUT: conditions.0.operator: Invalid option: expected one
+of "equals"|"notEquals"`. Up to eight fields are listed. Any other failure
+returns `ERROR: Unable to complete the action` without internal detail, as the
+browser transport does. A call to an unmarked mutation or an unknown tool is an
+MCP protocol error.
+
+## Tool schemas
+
+A tool's input schema is the action's published JSON Schema with two kinds of
+detail removed ([ADR 0074](adr/0074-agent-first-surfaces.md)): a `pattern`
+that only restates the `format` beside it, such as the expression for a UUID,
+and the safe-integer bounds every JSON integer has. A model cannot use either,
+and together they were about a quarter of a default installation's tool list.
+The runtime still validates every call against the action's own schema.
+
+## Prompts
+
+On a Personal AI Connection the server also offers **prompts**: short,
+ready-made starts for common work, such as creating an automation or adding
+CRM records. A client that supports MCP prompts lists them as commands. Each
+takes one optional argument, `request`: what you want, in your own words.
+
+```json
+{ "method": "prompts/get",
+  "params": { "name": "automations_createAutomation",
+              "arguments": { "request": "When a deal is won, start onboarding." } } }
+```
+
+The result is one user message: the task, the request, and the first tools to
+call. A prompt grants nothing; the tools it names check your permissions as
+usual. You are offered a prompt when you hold its permission and its app is
+enabled. Names follow tool names, with `_` for each `.`, and the dotted name
+also resolves. Each `prompts/get` writes an `mcp.prompt.get` audit line.
+
+The web app's **Ask your AI** blocks copy exactly this text, so a client
+without prompt support loses nothing. Agent credentials are not offered
+prompts.
+
+The built-in apps register `automations.createAutomation`,
+`calendar.scheduleEvents`, `crm.addRecords`, `documents.writePage`,
+`memory.addEntries`, `memory.interview`, `projects.addTasks`,
+`projects.planProject`, `support.createTickets` and
+`support.writeCannedReplies`. A plugin adds its own through the `prompts`
+registry; see [plugins](plugins.md#prompts-for-a-members-ai-client).
 
 ## Agent-invocable mutations
 
