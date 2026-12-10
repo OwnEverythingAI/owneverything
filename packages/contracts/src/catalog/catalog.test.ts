@@ -212,30 +212,46 @@ test("Class A curated packs ship digest-pinned, license-safe deploy blueprints a
   }
 });
 
-test("no curated webhook keys deliveries on the id of the object its events update", () => {
+test("no curated webhook with several events keys deliveries on a field of the object the events are about", () => {
   // Deduplication is unique per workspace, app and delivery key. A webhook
-  // that takes that key from the linked object's id (a booking uid, a document
-  // id) accepts the first event for the object and drops every later one as a
-  // duplicate. A vendor without a per-delivery id names a field its payload
-  // does not carry, so the key falls back to a hash of the raw body.
+  // that takes that key from the object (a booking uid, a document id) accepts
+  // the first event for the object and drops every later one as a duplicate.
+  // So when a webhook declares more than one event, its delivery id must not
+  // be a path any event extracts or links by. A vendor without a per-delivery
+  // id names a field its payload does not carry, and the key falls back to a
+  // hash of the raw body. A webhook with one event cannot collide this way.
+  const objectPaths = (
+    webhook: NonNullable<
+      NonNullable<(typeof BUNDLED_INTEGRATION_PACKS)[string]["inbound"]>["webhooks"]
+    >[number],
+  ) =>
+    webhook.events.flatMap((event) => [
+      ...Object.values(event.extract).map((field) => field.path),
+      ...[...(event.updateLink?.externalId ?? "").matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)]
+        .map((match) => match[1]!)
+        .filter((expr) => !expr.startsWith("extract.")),
+    ]);
+
+  const checked: string[] = [];
   for (const pack of Object.values(BUNDLED_INTEGRATION_PACKS)) {
     for (const webhook of pack.inbound?.webhooks ?? []) {
       if (webhook.events.length < 2) continue;
-      for (const event of webhook.events) {
-        const template = event.updateLink?.externalId;
-        if (!template) continue;
-        const objectIdPaths = [...template.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)]
-          .map((match) => match[1]!)
-          .map((expr) =>
-            expr.startsWith("extract.")
-              ? event.extract[expr.slice("extract.".length)]?.path
-              : expr,
-          );
-        assert.ok(
-          !objectIdPaths.includes(webhook.deliveryIdPath),
-          `${pack.id} webhook "${webhook.id}" uses ${webhook.deliveryIdPath} both as the delivery id and as the id of the object "${event.eventSlug}" updates`,
-        );
-      }
+      checked.push(pack.id);
+      assert.ok(
+        !objectPaths(webhook).includes(webhook.deliveryIdPath),
+        `${pack.id} webhook "${webhook.id}" takes its delivery id from ${webhook.deliveryIdPath}, a field of the object its events are about`,
+      );
     }
   }
+  assert.deepEqual(checked.sort(), ["calcom", "documenso", "instantly"]);
+
+  // The guard catches the pack as first shipped.
+  const calcom = structuredClone(getBundledIntegrationPack("calcom")!);
+  const bookings = calcom.inbound!.webhooks![0]!;
+  assert.ok(objectPaths(bookings).includes("payload.uid"));
+  // Documenso's `id` is not a field of the document: its payload has no
+  // top-level `id`, so the key already falls back to the body hash.
+  const documenso = getBundledIntegrationPack("documenso")!.inbound!.webhooks![0]!;
+  assert.equal(documenso.deliveryIdPath, "id");
+  assert.ok(!objectPaths(documenso).includes("id"));
 });

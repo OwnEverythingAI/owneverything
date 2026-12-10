@@ -14,11 +14,17 @@ import {
 import { buildReferenceSurface } from "../api-surface/reference.ts";
 
 /**
- * A recipe may leave a required input for the member to fill in the editor
- * (a project to put the task in). Anything else the editor would flag is a
- * broken recipe.
+ * The required inputs each recipe leaves for the member to fill in the editor
+ * (a project to put the task in). A recipe not listed here is not expected,
+ * and anything else the editor would flag is a broken recipe.
  */
-const MEMBER_FILLS_IN = /^Required input \w+ is not mapped$/;
+const MEMBER_FILLS_IN: Record<string, readonly string[]> = {
+  "calcom:calcom-booking-prep-task": ["projectId"],
+  "documenso:documenso-signed-onboarding-task": ["projectId"],
+  "formbricks:formbricks-feedback-triage": [],
+  "instantly:instantly-interested-follow-up-task": ["projectId"],
+  "listmonk:listmonk-bounce-review-task": ["projectId"],
+};
 
 test("bundled pack automation recipes resolve against the default composition", async () => {
   // No database: the reference surface describes every action's input schema.
@@ -31,7 +37,7 @@ test("bundled pack automation recipes resolve against the default composition", 
     inputSchema: action.input,
   }));
 
-  let checked = 0;
+  const checked: string[] = [];
   for (const pack of Object.values(BUNDLED_INTEGRATION_PACKS)) {
     const appId = randomUUID();
     const events: ExternalDynamicEventSchema[] = (
@@ -66,20 +72,23 @@ test("bundled pack automation recipes resolve against the default composition", 
 
     for (const recipe of pack.starterRecipes ?? []) {
       if (recipe.kind !== "automation") continue;
-      checked += 1;
-      const where = `${pack.id} recipe "${recipe.id}"`;
+      const name = `${pack.id}:${recipe.id}`;
+      checked.push(name);
+      const expected = MEMBER_FILLS_IN[name];
+      assert.ok(expected, `${name} is not listed in MEMBER_FILLS_IN`);
       const check = checkAutomation(
         automationDraftFromStarterRecipe(recipe),
         catalog,
       );
-      assert.equal(check.event.resolved, true, `${where}: event`);
-      assert.equal(check.action.resolved, true, `${where}: action`);
+      assert.equal(check.event.resolved, true, `${name}: event`);
+      assert.equal(check.action.resolved, true, `${name}: action`);
+      // Exactly the inputs named above are unmapped, and nothing else is wrong.
       assert.deepEqual(
-        check.issues.filter((issue) => !MEMBER_FILLS_IN.test(issue)),
-        [],
-        where,
+        [...check.issues].sort(),
+        expected.map((input) => `Required input ${input} is not mapped`).sort(),
+        name,
       );
     }
   }
-  assert.ok(checked >= 4, "expected the bundled automation recipes to be checked");
+  assert.deepEqual(checked.sort(), Object.keys(MEMBER_FILLS_IN).sort());
 });
