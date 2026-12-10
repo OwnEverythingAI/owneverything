@@ -17,6 +17,14 @@ export {
   type AgentConfig,
 } from "./principal.ts";
 export {
+  HYBRID_DIRECT_ACTIONS,
+  HYBRID_META_TOOL_NAMES,
+  HYBRID_TOOL_THRESHOLD,
+  resolveHybridMode,
+  type HybridCallVia,
+  type ToolDisclosureMode,
+} from "./hybrid.ts";
+export {
   ACTIONS_RESOURCE_URI,
   agentActions,
   agentReceiptKey,
@@ -38,6 +46,7 @@ export {
   serverInstructions,
   toMcpToolName,
   type ReadOnlyPlatform,
+  type ServerInstructionsOptions,
   type ServerOptions,
 } from "./server.ts";
 export {

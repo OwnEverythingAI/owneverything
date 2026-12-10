@@ -15,8 +15,10 @@ import { rolePermissions } from "../src/server/workspace.ts";
 
 /** Budgets in characters; a token is roughly four. */
 const BUDGET = {
-  /** Every tool definition together. A client without tool search loads all of it. */
-  toolList: 285_000,
+  /** Hybrid tools/list delivered by default to a Personal AI Connection (ADR 0077). */
+  toolList: 40_000,
+  /** Full flat catalog budget when a client requests `?tools=all`. */
+  fullToolList: 320_000,
   /** One client cuts instructions at 4,096 characters; ours say the important things first. */
   instructions: 2_500,
   /** What a read tool returns when called with no arguments. */
@@ -55,9 +57,10 @@ try {
     },
     permissions: rolePermissions.owner,
   };
+  const enabledApps = await listEnabledAppIds(platform.db, organizationId);
   const server = createMcpServer(platform, principal, {
     audit: () => {},
-    enabledApps: await listEnabledAppIds(platform.db, organizationId),
+    enabledApps,
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "mcp-surface", version: "0.0.0" });
@@ -74,7 +77,26 @@ try {
   const listSize = size(tools);
   check(
     listSize <= BUDGET.toolList,
-    `the tool list is ${thousands(listSize)} characters (budget ${thousands(BUDGET.toolList)})`,
+    `the default Hybrid tool list is ${thousands(listSize)} characters (budget ${thousands(BUDGET.toolList)})`,
+  );
+
+  // Also check the full flat catalog (`toolDisclosure: "all"`) so every
+  // callable read action stays under the default-result budget.
+  const fullServer = createMcpServer(platform, principal, {
+    audit: () => {},
+    enabledApps,
+    toolDisclosure: "all",
+  });
+  const [fullClientTransport, fullServerTransport] =
+    InMemoryTransport.createLinkedPair();
+  const fullClient = new Client({ name: "mcp-surface-all", version: "0.0.0" });
+  await fullServer.connect(fullServerTransport);
+  await fullClient.connect(fullClientTransport);
+  const { tools: allTools } = await fullClient.listTools();
+  const fullListSize = size(allTools);
+  check(
+    fullListSize <= BUDGET.fullToolList,
+    `the full tool catalog is ${thousands(fullListSize)} characters (budget ${thousands(BUDGET.fullToolList)})`,
   );
 
   const { prompts } = await client.listPrompts();
@@ -87,16 +109,28 @@ try {
     );
   }
 
-  // Every read a client can make without knowing anything yet.
+  // Every read a client can make without knowing anything yet (including
+  // actions_search on the Hybrid surface and every underlying read action).
   const results: { name: string; chars: number; presented: boolean }[] = [];
   let needArguments = 0;
-  for (const tool of tools) {
+  const searchCheck = await client.callTool({ name: "actions_search", arguments: {} });
+  if (!searchCheck.isError) {
+    const searchText = (searchCheck.content as { type: string; text?: string }[])
+      .map((part) => part.text ?? "")
+      .join("");
+    results.push({ name: "actions_search", chars: searchText.length, presented: true });
+    check(
+      searchText.length <= BUDGET.presentedResult,
+      `actions_search returns ${thousands(searchText.length)} characters by default (budget ${thousands(BUDGET.presentedResult)})`,
+    );
+  }
+  for (const tool of allTools) {
     if (!tool.annotations?.readOnlyHint) continue;
     if ((tool.inputSchema.required ?? []).length) {
       needArguments += 1;
       continue;
     }
-    const result = await client.callTool({ name: tool.name, arguments: {} });
+    const result = await fullClient.callTool({ name: tool.name, arguments: {} });
     // Some reads need more than the schema can say, such as one of two fields.
     if (result.isError) {
       needArguments += 1;
@@ -124,7 +158,8 @@ try {
 
   console.log(
     [
-      `Tools: ${tools.length}, ${thousands(listSize)} characters (budget ${thousands(BUDGET.toolList)})`,
+      `Hybrid tools: ${tools.length}, ${thousands(listSize)} characters (budget ${thousands(BUDGET.toolList)})`,
+      `Full catalog: ${allTools.length}, ${thousands(fullListSize)} characters (budget ${thousands(BUDGET.fullToolList)})`,
       `Instructions: ${thousands(instructions.length)} characters (budget ${thousands(BUDGET.instructions)})`,
       `Prompts: ${prompts.length}`,
       `Reads called with no arguments: ${results.length} (${needArguments} need arguments)`,
@@ -138,6 +173,8 @@ try {
         .map((r) => `  ${thousands(r.chars).padStart(7)}  ${r.name}`),
     ].join("\n"),
   );
+  await fullClient.close();
+  await fullServer.close();
   await client.close();
   await server.close();
 } finally {

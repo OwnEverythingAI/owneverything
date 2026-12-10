@@ -13,6 +13,10 @@ import {
   type Principal,
 } from "@owneverything/core";
 import { agentPermissions } from "./principal.ts";
+import {
+  HYBRID_META_TOOL_NAMES,
+  type ToolDisclosureMode,
+} from "./hybrid.ts";
 import { createAgentMcpServer, type ReadOnlyPlatform } from "./server.ts";
 
 /** The same bound as `/api/actions` (ADR 0039). */
@@ -67,8 +71,21 @@ function isLargeDocumentToolCall(bytes: Uint8Array): boolean {
     if (!rpc.params || typeof rpc.params !== "object" || Array.isArray(rpc.params)) {
       return false;
     }
-    const name = (rpc.params as { name?: unknown }).name;
-    return typeof name === "string" && MCP_LARGE_DOCUMENT_TOOLS.has(name);
+    const params = rpc.params as { name?: unknown; arguments?: unknown };
+    const name = params.name;
+    if (typeof name !== "string") return false;
+    if (MCP_LARGE_DOCUMENT_TOOLS.has(name)) return true;
+    if (
+      (name === HYBRID_META_TOOL_NAMES.run ||
+        name === HYBRID_META_TOOL_NAMES.runDestructive) &&
+      params.arguments &&
+      typeof params.arguments === "object" &&
+      !Array.isArray(params.arguments)
+    ) {
+      const target = (params.arguments as { action?: unknown }).action;
+      return typeof target === "string" && MCP_LARGE_DOCUMENT_TOOLS.has(target);
+    }
+    return false;
   } catch {
     return false;
   }
@@ -88,6 +105,18 @@ export interface McpWorkspace {
 export interface HttpServerOptions {
   /** Receives one JSON audit line per call. Defaults to the web process's stdout. */
   audit?: (line: string) => void;
+  /** Default tool disclosure mode (ADR 0077); can be overridden per request via `?tools=all|hybrid`. */
+  toolDisclosure?: ToolDisclosureMode;
+}
+
+function parseToolDisclosureParam(url: string): ToolDisclosureMode | undefined {
+  try {
+    const raw = new URL(url).searchParams.get("tools");
+    if (raw === "auto" || raw === "hybrid" || raw === "all") return raw;
+  } catch {
+    // Ignore malformed URLs; default mode applies.
+  }
+  return undefined;
 }
 
 const noStore = { "Cache-Control": "no-store" };
@@ -272,6 +301,8 @@ export async function handleMcpHttpRequest(
       body: bytes,
     });
   }
+  const toolDisclosure =
+    parseToolDisclosureParam(request.url) ?? options.toolDisclosure;
   const handler = createMcpHandler(
     () =>
       createAgentMcpServer(workspace.platform, principal, {
@@ -281,6 +312,7 @@ export async function handleMcpHttpRequest(
           principal.actor.kind === "agent" && !!principal.actor.runId,
         enabledApps,
         db: workspace.platform.db,
+        ...(toolDisclosure ? { toolDisclosure } : {}),
         ...(workspace.externalTools
           ? { externalTools: workspace.externalTools }
           : {}),

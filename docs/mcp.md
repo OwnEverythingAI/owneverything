@@ -248,6 +248,32 @@ A few tools ask to stay loaded in such a client, through
 `memory_entry_search`, `projects_task_search`, `documents_document_search`
 and `workspace_member_list`. A client that does not know the key ignores it.
 
+## Hybrid progressive tool disclosure
+
+On a Personal AI Connection with more than 30 permitted tools, `tools/list`
+automatically uses **Hybrid mode** ([ADR 0077](adr/0077-hybrid-progressive-mcp-tools.md))
+so any MCP client receives a compact tool list (~21 tools, ~31k characters on a
+full workspace) without restricting which apps or actions the member can use:
+
+- **Everyday direct tools** (up to 16 common reads and writes across Workspace,
+  Memory, Projects, CRM, Support, and Documents, filtered by the member's live
+  role and enabled apps) are listed directly for single-call ergonomics.
+- **Safety-tiered meta-tools** unlock every other permitted workspace action,
+  customer plugin action, and enabled external integration tool on demand:
+  - `actions_search`: find permitted actions by keyword, app, or read/write kind.
+  - `actions_describe`: inspect lean unwrapped input schemas (and ADR 0076
+    `detail`/output schemas) for 1–10 actions.
+  - `actions_read`: run any permitted read-only action.
+  - `actions_run`: run any permitted non-destructive write with `{ retryKey, input }`
+    (omitted for read-only roles).
+  - `actions_run_destructive`: run destructive, admin-callable, or external-effect
+    writes (omitted when the caller has none).
+
+Direct `tools/call` by underscore or dotted action name continues to work for
+every permitted action. Autonomous Agents keep their narrow direct tool list by
+default. Over HTTP, callers may explicitly pass `?tools=all` or `?tools=hybrid`
+on `POST /api/mcp` to override the automatic threshold.
+
 ## Checking the surface
 
 `pnpm test:mcp-surface` measures what a client receives and fails when a

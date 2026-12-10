@@ -31,6 +31,21 @@ import {
   type PortRegistry,
   type Principal,
 } from "@owneverything/core";
+import {
+  buildExternalCatalogEntries,
+  buildHybridMetaTools,
+  buildNativeCatalogEntries,
+  callViaForTool,
+  describeHybridCatalog,
+  HYBRID_DIRECT_ACTIONS,
+  HYBRID_META_TOOL_NAMES,
+  HYBRID_META_TOOL_SET,
+  HybridReadArguments,
+  HybridRunArguments,
+  resolveHybridMode,
+  searchHybridCatalog,
+  type ToolDisclosureMode,
+} from "./hybrid.ts";
 
 export const SERVER_NAME = "owneverything";
 export const SERVER_VERSION = "0.5.0";
@@ -69,6 +84,17 @@ export interface ServerOptions {
   externalTools?: ExternalToolService;
   /** Optional database handle passed to `ExternalToolService` when not provided on `platform.db`. */
   db?: unknown;
+  /**
+   * Controls how `tools/list` presents permitted actions (ADR 0077).
+   * Defaults to `"auto"` (Hybrid for Personal AI Connections above threshold;
+   * direct listing for smaller fixtures and Autonomous Agents).
+   */
+  toolDisclosure?: ToolDisclosureMode;
+  /**
+   * Optional override for the action names kept directly in `tools/list` during
+   * Hybrid mode (ADR 0077). Actions marked `agent.alwaysLoad` are always kept.
+   */
+  directActions?: readonly string[];
 }
 
 const readAnnotations = {
@@ -180,6 +206,11 @@ function buildToolNameMap(
   const map = new Map<string, string>();
   for (const action of actions) {
     const mcpName = toMcpToolName(action.name);
+    if (HYBRID_META_TOOL_SET.has(mcpName)) {
+      throw new Error(
+        `MCP tool name collision: "${action.name}" normalizes to reserved meta-tool name "${mcpName}"`,
+      );
+    }
     const existing = normalizedOwners.get(mcpName);
     if (existing !== undefined && existing !== action.name) {
       throw new Error(
@@ -425,28 +456,52 @@ function errorResult(error: unknown): {
 /** The first sentence of a description, for a one-line pointer. */
 const firstSentence = (text: string) => /^.*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text;
 
+export interface ServerInstructionsOptions {
+  /** When true, instructions explain Hybrid progressive discovery (ADR 0077). */
+  hybrid?: boolean;
+  /** All app prefixes available to the caller (including actions reached via meta-tools). */
+  allApps?: readonly string[];
+  /** Total permitted action count when Hybrid mode summarizes a larger catalog. */
+  totalActions?: number;
+}
+
 /**
- * What a client is told before it sees any tool (ADR 0076): what the server
- * is, how its tools are named and which apps this caller has, where to start,
- * and how reading and changing work. A client that defers tool definitions
- * reads this to decide when to search for them, and Claude Code cuts it at
- * 4,096 characters, so the order is most useful first and it stays short.
+ * What a client is told before it sees any tool (ADR 0076, ADR 0077): what the
+ * server is, how its tools are named and which apps this caller has, where to
+ * start, and how reading and changing work. A client that defers tool
+ * definitions reads this to decide when to search for them, and Claude Code
+ * cuts it at 4,096 characters, so the order is most useful first and it stays
+ * short.
  */
 export function serverInstructions(
   tools: readonly Tool[],
   personalAi: boolean,
+  options: ServerInstructionsOptions = {},
 ): string {
-  const apps = [...new Set(tools.map((tool) => tool.name.split("_")[0]!))].sort();
-  const pinned = tools.filter(
+  const hybrid = options.hybrid === true;
+  const directDomainTools = hybrid
+    ? tools.filter((tool) => !HYBRID_META_TOOL_SET.has(tool.name))
+    : tools;
+  const apps = options.allApps?.length
+    ? [...new Set(options.allApps)].sort()
+    : [
+        ...new Set(
+          directDomainTools.map((tool) => tool.name.split("_")[0]!),
+        ),
+      ].sort();
+  const pinned = directDomainTools.filter(
     (tool) => tool._meta?.["anthropic/alwaysLoad"] === true,
   );
   const example = (suffix: string, fallback: string) =>
-    tools.find((tool) => tool.name.endsWith(suffix))?.name ?? fallback;
+    directDomainTools.find((tool) => tool.name.endsWith(suffix))?.name ??
+    fallback;
   return [
     personalAi
       ? "OwnEverything: one workspace's business records, work and shared memory. Tools act as you, with your current role and access."
       : "OwnEverything: one workspace's business records, work and shared memory. Tools run with the fixed permissions granted to this agent.",
-    `Tools are named <app>_<thing>_<verb>, such as ${example("_search", "crm_deal_search")} or ${example("_create", "projects_task_create")}. Apps available to you: ${apps.join(", ")}. To find a record, use the app's search tool, then read one in full with its get tool.`,
+    hybrid
+      ? `Apps available to you: ${apps.join(", ")}. Common tools are listed directly; all ${options.totalActions ?? directDomainTools.length} permitted workspace actions (and any enabled integration tools) are immediately available without changing settings. Use ${HYBRID_META_TOOL_NAMES.search} to find any action by keyword or app, ${HYBRID_META_TOOL_NAMES.describe} to inspect its input schema, and ${HYBRID_META_TOOL_NAMES.read}, ${HYBRID_META_TOOL_NAMES.run}, or ${HYBRID_META_TOOL_NAMES.runDestructive} to run it.`
+      : `Tools are named <app>_<thing>_<verb>, such as ${example("_search", "crm_deal_search")} or ${example("_create", "projects_task_create")}. Apps available to you: ${apps.join(", ")}. To find a record, use the app's search tool, then read one in full with its get tool.`,
     ...(pinned.length
       ? [
           `Start with:\n${pinned
@@ -519,23 +574,71 @@ export function createAgentMcpServer(
         (action) => !principal.managedAgent || action.managedAgentCallable,
       );
   const toolToAction = buildToolNameMap(callableAll);
-  const tools = isPersonalAi
-    ? personalAiToolsForPrincipal(
+  const actionByCanonicalName = new Map(
+    callableAll.map((action) => [action.name, action]),
+  );
+  const scopedActions = isPersonalAi
+    ? personalAiCallableActionsForPrincipal(
         platform.actions,
         principal,
         options.enabledApps,
       )
-    : agentToolsForPrincipal(
+    : agentCallableActionsForPrincipal(
         platform.actions,
         principal,
         options.enabledApps,
       );
+  const tools = mapToMcpTools(scopedActions);
+  const toolsByCanonicalName = new Map<string, Tool>(
+    scopedActions.map((action, index) => [action.name, tools[index]!]),
+  );
   const mutations = new Set(
     callableAll
       .filter((action) => action.mutation)
       .map((action) => action.name),
   );
-  const instructions = serverInstructions(tools, isPersonalAi);
+  const isHybrid = resolveHybridMode(
+    options.toolDisclosure,
+    isPersonalAi,
+    tools.length,
+  );
+  const configuredDirect = new Set(
+    options.directActions ?? HYBRID_DIRECT_ACTIONS,
+  );
+  const directActionNames = new Set(
+    scopedActions
+      .filter(
+        (action) =>
+          action.agent.alwaysLoad || configuredDirect.has(action.name),
+      )
+      .map((action) => action.name),
+  );
+  const directNativeTools = isHybrid
+    ? scopedActions
+        .filter((action) => directActionNames.has(action.name))
+        .map((action) => toolsByCanonicalName.get(action.name)!)
+    : tools;
+  const nativeCatalogEntries = isHybrid
+    ? buildNativeCatalogEntries(
+        scopedActions,
+        toolsByCanonicalName,
+        directActionNames,
+      )
+    : [];
+  const allNativeApps = [
+    ...new Set(scopedActions.map((action) => action.name.split(".")[0]!)),
+  ].sort();
+  const instructions = serverInstructions(
+    directNativeTools,
+    isPersonalAi,
+    isHybrid
+      ? {
+          hybrid: true,
+          allApps: allNativeApps,
+          totalActions: scopedActions.length,
+        }
+      : {},
+  );
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { instructions },
@@ -545,21 +648,22 @@ export function createAgentMcpServer(
     options.externalTools ?? platform.ports?.get(ExternalToolPort);
   const externalDb = options.db ?? platform.db;
 
-  // Tools are served from the action contract through the SDK's low-level
-  // request handlers rather than `registerTool`, which converts each schema
-  // itself and validates (and applies defaults to) arguments before the
-  // handler runs. Here the published 2020-12 schema is the tool schema, the
-  // runtime is the only validator, and every call, including a rejected one,
-  // reaches the audit log.
-  server.server.registerCapabilities({ tools: {} });
-  server.server.setRequestHandler("tools/list", async () => {
-    if (!externalTools) return { tools };
+  async function listPermittedExternalTools(): Promise<{
+    descriptors: ExternalToolDescriptor[];
+    tools: Tool[];
+    byMcpName: Map<string, Tool>;
+  }> {
+    if (!externalTools) {
+      return { descriptors: [], tools: [], byMcpName: new Map() };
+    }
     const discovered = await externalTools.listEnabledTools(
       externalDb,
       principal.organizationId,
     );
-    const listed: Tool[] = [...tools];
-    const usedNames = new Set(listed.map((tool) => tool.name));
+    const descriptors: ExternalToolDescriptor[] = [];
+    const extTools: Tool[] = [];
+    const byMcpName = new Map<string, Tool>();
+    const usedNames = new Set<string>(HYBRID_META_TOOL_SET);
     const canReadExternal = principal.permissions.includes(CONNECTION_READ);
     const canWriteExternal =
       principal.permissions.includes(CONNECTION_MANAGE) &&
@@ -592,9 +696,202 @@ export function createAgentMcpServer(
         continue;
       }
       usedNames.add(tool.mcpName);
-      listed.push(toExternalMcpTool(tool));
+      const mcpTool = toExternalMcpTool(tool);
+      descriptors.push(tool);
+      extTools.push(mcpTool);
+      byMcpName.set(tool.mcpName, mcpTool);
     }
-    return { tools: listed };
+    return { descriptors, tools: extTools, byMcpName };
+  }
+
+  async function buildFullHybridCatalog() {
+    const ext = await listPermittedExternalTools();
+    const extEntries = buildExternalCatalogEntries(
+      ext.descriptors,
+      ext.byMcpName,
+    );
+    return [...nativeCatalogEntries, ...extEntries];
+  }
+
+  function receiptKeyFor(retryKey: string): string {
+    return isPersonalAi
+      ? personalReceiptKey(
+          principal.actor.id,
+          personalAi!.tokenId,
+          retryKey,
+        )
+      : agentReceiptKey(
+          actorAgentId!,
+          retryKey,
+          options.scopeReceiptsToRun ? (runId ?? undefined) : undefined,
+        );
+  }
+
+  async function executeNativeRead(
+    actionName: string,
+    rawInput: Record<string, unknown>,
+  ): Promise<unknown> {
+    // A read is presented for a model (ADR 0076): the action's AI
+    // defaults fill what the caller left out, and a concise result
+    // replaces the action's output unless the caller asks for more.
+    const presentation = platform.actions.get(actionName).agent;
+    const { [DETAIL_ARGUMENT]: asked, ...given } = rawInput;
+    const presents = Boolean(presentation?.present);
+    if (
+      presents &&
+      asked !== undefined &&
+      asked !== "concise" &&
+      asked !== "detailed"
+    )
+      throw new ActionError(
+        "INVALID_INPUT",
+        'detail: expected "concise" or "detailed"',
+      );
+    const input = {
+      ...(presentation?.defaults as Record<string, unknown> | undefined),
+      ...(presents ? given : rawInput),
+    };
+    const raw = await platform.runtime.execute(actionName, input, principal);
+    return presentation?.present
+      ? presentation.present(raw, {
+          detail: asked === "detailed" ? "detailed" : "concise",
+          input,
+        })
+      : raw;
+  }
+
+  async function executeNativeMutation(
+    actionName: string,
+    input: unknown,
+    retryKey: string,
+  ): Promise<unknown> {
+    return platform.runtime.execute(
+      actionName,
+      input,
+      principal,
+      receiptKeyFor(retryKey),
+    );
+  }
+
+  function unknownToolError(toolName: string): ProtocolError {
+    return new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
+      isPersonalAi
+        ? `Unknown or unavailable tool: ${toolName}. Security-administration actions remain browser- or CLI-only.`
+        : `Unknown or unavailable tool: ${toolName}. This server exposes read actions and agent-invocable mutations only.`,
+    );
+  }
+
+  async function findExternalTool(
+    name: string,
+  ): Promise<ExternalToolDescriptor | undefined> {
+    if (!externalTools) return undefined;
+    const discovered = await externalTools.listEnabledTools(
+      externalDb,
+      principal.organizationId,
+    );
+    return discovered.find(
+      (tool) =>
+        (tool.mcpName === name || tool.canonicalName === name) &&
+        !toolToAction.has(tool.mcpName) &&
+        !toolToAction.has(tool.canonicalName),
+    );
+  }
+
+  async function executeExternalRead(
+    externalTool: ExternalToolDescriptor,
+    rawArgs: unknown,
+  ): Promise<
+    { ok: true; result: unknown } | { ok: false; error: string }
+  > {
+    if (!principal.permissions.includes(CONNECTION_READ)) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Permission connection:read is required to invoke external read tools",
+      );
+    }
+    if (externalTool.requiresReconfirmation === true) {
+      throw new ActionError(
+        "CONFLICT",
+        `External MCP tool "${externalTool.appSlug}.${externalTool.toolName}" definition changed upstream; a workspace owner must re-confirm it before invocation`,
+      );
+    }
+    if (
+      typeof rawArgs !== "object" ||
+      rawArgs === null ||
+      Array.isArray(rawArgs)
+    ) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        "External tool arguments must be a JSON object",
+      );
+    }
+    const execResult = await externalTools!.executeReadTool(
+      externalDb,
+      principal.organizationId,
+      {
+        appSlug: externalTool.appSlug,
+        toolName: externalTool.toolName,
+        input: rawArgs as Record<string, unknown>,
+        actor: principal.actor,
+      },
+    );
+    if (!execResult.ok) {
+      return { ok: false, error: execResult.error };
+    }
+    return { ok: true, result: execResult.result };
+  }
+
+  async function executeExternalWrite(
+    externalTool: ExternalToolDescriptor,
+    input: unknown,
+    retryKey: string,
+  ): Promise<unknown> {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        "External tool input must be a JSON object",
+      );
+    }
+    return platform.runtime.execute(
+      EXTERNAL_TOOL_INVOKE_ACTION,
+      {
+        appSlug: externalTool.appSlug,
+        toolName: externalTool.toolName,
+        input: input as Record<string, unknown>,
+      },
+      principal,
+      receiptKeyFor(retryKey),
+    );
+  }
+
+  // Tools are served from the action contract through the SDK's low-level
+  // request handlers rather than `registerTool`, which converts each schema
+  // itself and validates (and applies defaults to) arguments before the
+  // handler runs. Here the published 2020-12 schema is the tool schema, the
+  // runtime is the only validator, and every call, including a rejected one,
+  // reaches the audit log.
+  server.server.registerCapabilities({ tools: {} });
+  server.server.setRequestHandler("tools/list", async () => {
+    if (isHybrid) {
+      const catalog = await buildFullHybridCatalog();
+      const hasSafeWrites = catalog.some(
+        (entry) => entry.callVia === HYBRID_META_TOOL_NAMES.run,
+      );
+      const hasDestructiveWrites = catalog.some(
+        (entry) => entry.callVia === HYBRID_META_TOOL_NAMES.runDestructive,
+      );
+      const availableApps = [...new Set(catalog.map((e) => e.app))].sort();
+      const metaTools = buildHybridMetaTools({
+        hasSafeWrites,
+        hasDestructiveWrites,
+        availableApps,
+      });
+      return { tools: [...metaTools, ...directNativeTools] };
+    }
+    if (!externalTools) return { tools };
+    const ext = await listPermittedExternalTools();
+    return { tools: [...tools, ...ext.tools] };
   });
   server.server.setRequestHandler(
     "tools/call",
@@ -605,114 +902,46 @@ export function createAgentMcpServer(
       const inputBytes = Buffer.byteLength(JSON.stringify(args));
       let outcome = "ok";
       let auditedTool = name;
+      let via: string | undefined;
       try {
-        const actionName = toolToAction.get(name);
         let result: unknown;
-        if (actionName) {
-          auditedTool = actionName;
-          if (mutations.has(actionName)) {
-            const call = MutationArguments.parse(args);
-            const idempotencyKey = isPersonalAi
-              ? personalReceiptKey(
-                  principal.actor.id,
-                  personalAi!.tokenId,
-                  call.retryKey,
-                )
-              : agentReceiptKey(
-                  actorAgentId!,
-                  call.retryKey,
-                  options.scopeReceiptsToRun ? (runId ?? undefined) : undefined,
-                );
-            result = await platform.runtime.execute(
-              actionName,
-              call.input,
-              principal,
-              idempotencyKey,
-            );
+        if (isHybrid && name === HYBRID_META_TOOL_NAMES.search) {
+          auditedTool = "actions.search";
+          result = searchHybridCatalog(await buildFullHybridCatalog(), args);
+        } else if (isHybrid && name === HYBRID_META_TOOL_NAMES.describe) {
+          auditedTool = "actions.describe";
+          result = describeHybridCatalog(await buildFullHybridCatalog(), args);
+        } else if (isHybrid && name === HYBRID_META_TOOL_NAMES.read) {
+          via = name;
+          const call = HybridReadArguments.parse(args);
+          const actionName = toolToAction.get(call.action);
+          if (actionName) {
+            auditedTool = actionName;
+            if (mutations.has(actionName)) {
+              const target = actionByCanonicalName.get(actionName)!;
+              const runner = callViaForTool(toMcpTool(target));
+              throw new ActionError(
+                "INVALID_INPUT",
+                `${call.action} changes state; call ${runner} instead of ${HYBRID_META_TOOL_NAMES.read}`,
+              );
+            }
+            result = await executeNativeRead(actionName, call.input ?? {});
           } else {
-            // A read is presented for a model (ADR 0076): the action's AI
-            // defaults fill what the caller left out, and a concise result
-            // replaces the action's output unless the caller asks for more.
-            const presentation = platform.actions.get(actionName).agent;
-            const { [DETAIL_ARGUMENT]: asked, ...given } = args;
-            const presents = Boolean(presentation?.present);
-            if (
-              presents &&
-              asked !== undefined &&
-              asked !== "concise" &&
-              asked !== "detailed"
-            )
+            const externalTool = await findExternalTool(call.action);
+            if (!externalTool) {
+              outcome = "UNKNOWN_TOOL";
+              throw unknownToolError(call.action);
+            }
+            auditedTool = externalTool.canonicalName;
+            if (externalTool.riskTier !== "read") {
               throw new ActionError(
                 "INVALID_INPUT",
-                'detail: expected "concise" or "detailed"',
-              );
-            const input = {
-              ...(presentation?.defaults as Record<string, unknown> | undefined),
-              ...(presents ? given : args),
-            };
-            result = await platform.runtime.execute(actionName, input, principal);
-            if (presentation?.present)
-              result = presentation.present(result, {
-                detail: asked === "detailed" ? "detailed" : "concise",
-                input,
-              });
-          }
-          if (PendingApprovalOutcome.safeParse(result).success) {
-            outcome = "pending_approval";
-          }
-        } else if (externalTools) {
-          const discovered = await externalTools.listEnabledTools(
-            externalDb,
-            principal.organizationId,
-          );
-          const externalTool = discovered.find(
-            (tool) =>
-              (tool.mcpName === name || tool.canonicalName === name) &&
-              !toolToAction.has(tool.mcpName) &&
-              !toolToAction.has(tool.canonicalName),
-          );
-          if (!externalTool) {
-            outcome = "UNKNOWN_TOOL";
-            throw new ProtocolError(
-              ProtocolErrorCode.InvalidParams,
-              isPersonalAi
-                ? `Unknown or unavailable tool: ${name}. Security-administration actions remain browser- or CLI-only.`
-                : `Unknown or unavailable tool: ${name}. This server exposes read actions and agent-invocable mutations only.`,
-            );
-          }
-          auditedTool = externalTool.canonicalName;
-          if (externalTool.riskTier === "read") {
-            if (!principal.permissions.includes(CONNECTION_READ)) {
-              throw new ActionError(
-                "FORBIDDEN",
-                "Permission connection:read is required to invoke external read tools",
+                `${call.action} is an external write tool; call ${HYBRID_META_TOOL_NAMES.runDestructive} instead of ${HYBRID_META_TOOL_NAMES.read}`,
               );
             }
-            if (externalTool.requiresReconfirmation === true) {
-              throw new ActionError(
-                "CONFLICT",
-                `External MCP tool "${externalTool.appSlug}.${externalTool.toolName}" definition changed upstream; a workspace owner must re-confirm it before invocation`,
-              );
-            }
-            if (
-              typeof args !== "object" ||
-              args === null ||
-              Array.isArray(args)
-            ) {
-              throw new ActionError(
-                "INVALID_INPUT",
-                "External tool arguments must be a JSON object",
-              );
-            }
-            const execResult = await externalTools.executeReadTool(
-              externalDb,
-              principal.organizationId,
-              {
-                appSlug: externalTool.appSlug,
-                toolName: externalTool.toolName,
-                input: args as Record<string, unknown>,
-                actor: principal.actor,
-              },
+            const execResult = await executeExternalRead(
+              externalTool,
+              call.input ?? {},
             );
             if (!execResult.ok) {
               outcome = "EXTERNAL_TOOL_ERROR";
@@ -730,51 +959,125 @@ export function createAgentMcpServer(
               );
             }
             result = execResult.result;
-          } else {
-            const call = MutationArguments.parse(args);
-            if (
-              typeof call.input !== "object" ||
-              call.input === null ||
-              Array.isArray(call.input)
-            ) {
+          }
+        } else if (
+          isHybrid &&
+          (name === HYBRID_META_TOOL_NAMES.run ||
+            name === HYBRID_META_TOOL_NAMES.runDestructive)
+        ) {
+          via = name;
+          const allowDestructive =
+            name === HYBRID_META_TOOL_NAMES.runDestructive;
+          const call = HybridRunArguments.parse(args);
+          const actionName = toolToAction.get(call.action);
+          if (actionName) {
+            auditedTool = actionName;
+            if (!mutations.has(actionName)) {
               throw new ActionError(
                 "INVALID_INPUT",
-                "External tool input must be a JSON object",
+                `${call.action} is read-only; call ${HYBRID_META_TOOL_NAMES.read} instead of ${name}`,
               );
             }
-            const idempotencyKey = isPersonalAi
-              ? personalReceiptKey(
-                  principal.actor.id,
-                  personalAi!.tokenId,
-                  call.retryKey,
-                )
-              : agentReceiptKey(
-                  actorAgentId!,
-                  call.retryKey,
-                  options.scopeReceiptsToRun ? (runId ?? undefined) : undefined,
+            if (!allowDestructive) {
+              const target = actionByCanonicalName.get(actionName)!;
+              const runner = callViaForTool(toMcpTool(target));
+              if (runner === HYBRID_META_TOOL_NAMES.runDestructive) {
+                throw new ActionError(
+                  "INVALID_INPUT",
+                  `${call.action} is destructive or has external effects; call ${HYBRID_META_TOOL_NAMES.runDestructive} instead of ${HYBRID_META_TOOL_NAMES.run}`,
                 );
-            result = await platform.runtime.execute(
-              EXTERNAL_TOOL_INVOKE_ACTION,
-              {
-                appSlug: externalTool.appSlug,
-                toolName: externalTool.toolName,
-                input: call.input as Record<string, unknown>,
-              },
-              principal,
-              idempotencyKey,
+              }
+            }
+            result = await executeNativeMutation(
+              actionName,
+              call.input,
+              call.retryKey,
+            );
+            if (PendingApprovalOutcome.safeParse(result).success) {
+              outcome = "pending_approval";
+            }
+          } else {
+            const externalTool = await findExternalTool(call.action);
+            if (!externalTool) {
+              outcome = "UNKNOWN_TOOL";
+              throw unknownToolError(call.action);
+            }
+            auditedTool = externalTool.canonicalName;
+            if (externalTool.riskTier === "read") {
+              throw new ActionError(
+                "INVALID_INPUT",
+                `${call.action} is read-only; call ${HYBRID_META_TOOL_NAMES.read} instead of ${name}`,
+              );
+            }
+            if (!allowDestructive) {
+              throw new ActionError(
+                "INVALID_INPUT",
+                `${call.action} is an external write tool; call ${HYBRID_META_TOOL_NAMES.runDestructive} instead of ${HYBRID_META_TOOL_NAMES.run}`,
+              );
+            }
+            result = await executeExternalWrite(
+              externalTool,
+              call.input,
+              call.retryKey,
             );
             if (PendingApprovalOutcome.safeParse(result).success) {
               outcome = "pending_approval";
             }
           }
         } else {
-          outcome = "UNKNOWN_TOOL";
-          throw new ProtocolError(
-            ProtocolErrorCode.InvalidParams,
-            isPersonalAi
-              ? `Unknown or unavailable tool: ${name}. Security-administration actions remain browser- or CLI-only.`
-              : `Unknown or unavailable tool: ${name}. This server exposes read actions and agent-invocable mutations only.`,
-          );
+          const actionName = toolToAction.get(name);
+          if (actionName) {
+            auditedTool = actionName;
+            if (mutations.has(actionName)) {
+              const call = MutationArguments.parse(args);
+              result = await executeNativeMutation(
+                actionName,
+                call.input,
+                call.retryKey,
+              );
+            } else {
+              result = await executeNativeRead(actionName, args);
+            }
+            if (PendingApprovalOutcome.safeParse(result).success) {
+              outcome = "pending_approval";
+            }
+          } else {
+            const externalTool = await findExternalTool(name);
+            if (!externalTool) {
+              outcome = "UNKNOWN_TOOL";
+              throw unknownToolError(name);
+            }
+            auditedTool = externalTool.canonicalName;
+            if (externalTool.riskTier === "read") {
+              const execResult = await executeExternalRead(externalTool, args);
+              if (!execResult.ok) {
+                outcome = "EXTERNAL_TOOL_ERROR";
+                return server.server.projectCallToolResult(
+                  {
+                    isError: true,
+                    content: [
+                      {
+                        type: "text",
+                        text: `EXTERNAL_TOOL_ERROR: ${execResult.error}`,
+                      },
+                    ],
+                  },
+                  undefined,
+                );
+              }
+              result = execResult.result;
+            } else {
+              const call = MutationArguments.parse(args);
+              result = await executeExternalWrite(
+                externalTool,
+                call.input,
+                call.retryKey,
+              );
+              if (PendingApprovalOutcome.safeParse(result).success) {
+                outcome = "pending_approval";
+              }
+            }
+          }
         }
         const structuredContent =
           result !== null && typeof result === "object" && !Array.isArray(result)
@@ -797,6 +1100,7 @@ export function createAgentMcpServer(
         record({
           event: "mcp.tool.call",
           tool: auditedTool,
+          ...(via ? { via } : {}),
           inputBytes,
           outcome,
           durationMs: Math.round(performance.now() - started),
