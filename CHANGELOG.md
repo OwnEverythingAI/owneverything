@@ -77,6 +77,9 @@ maintainer procedure in `CONTRIBUTING.md`.
   lead was added from. It is built from Instantly's published API reference
   and tested against fixtures, not a live account. See
   [open integration packs](docs/remote-plugins.md#instantly).
+- `updateLink.whenStatusIn` in an integration pack's webhook events: the link
+  is updated only while its current status is one of those listed, so a weaker
+  event cannot overwrite a stronger status.
 
 ### Changed
 
@@ -125,7 +128,10 @@ maintainer procedure in `CONTRIBUTING.md`.
   such a tool with no review. A member invoking the tool by hand is unchanged.
   A rule already published against such a tool starts waiting for approval;
   an owner who wants it unattended sets the tool to run automatically on the
-  installed pack. See [approvals](docs/approvals.md).
+  installed pack. A request can be approved only while its rule is still
+  published, enabled and unchanged and its responsible member still has
+  access; otherwise approval is refused and the request waits to be rejected.
+  See [approvals](docs/approvals.md).
 
 ### Fixed
 
