@@ -18,6 +18,8 @@ import {
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
+import { AskAi } from "@owneverything/ui";
+import { cannedReplyExamples, writeCannedRepliesPrompt } from "./ask-ai.ts";
 import { retryKey } from "./web-data.ts";
 
 type Reply = z.infer<typeof CannedReplyRecord>;
@@ -211,19 +213,32 @@ export function CannedReplies({
             Loading canned replies…
           </p>
         ) : error && !rows.length ? null : !rows.length ? (
-          <div className="empty-state">
-            <ChatText size={20} aria-hidden="true" />
-            <h2>No canned replies yet</h2>
-            <p>
-              Save the answers you write most often, then insert them into a
-              ticket note.
-            </p>
+          <>
+            <div className="empty-state">
+              <ChatText size={20} aria-hidden="true" />
+              <h2>No canned replies yet</h2>
+              <p>
+                Save the answers you write most often, then insert them into a
+                ticket note.
+              </p>
+              {canWrite && (
+                <button onClick={() => setEditing("new")}>
+                  Write the first reply
+                </button>
+              )}
+            </div>
             {canWrite && (
-              <button onClick={() => setEditing("new")}>
-                Write the first reply
-              </button>
+              <AskAi
+                title="Ask your AI to write them"
+                description="Name the questions your desk answers most, or paste an FAQ. Your AI drafts a reply for each and saves it, and they appear here."
+                label="Which replies do you need?"
+                placeholder="Describe them in your own words"
+                examples={cannedReplyExamples}
+                prompt={writeCannedRepliesPrompt.render}
+                copiedHint="Copied. Paste it into your AI client. Saved replies appear here."
+              />
             )}
-          </div>
+          </>
         ) : (
           <ul className="support-reply-list">
             {rows.map((reply) => (
@@ -331,6 +346,16 @@ function CannedReplyForm({
         <h2 id="support-reply-title">
           {reply ? "Edit canned reply" : "New canned reply"}
         </h2>
+        {!reply && (
+          <AskAi
+            compact
+            title="Ask your AI to write it"
+            label="Describe the reply"
+            placeholder={cannedReplyExamples[0]}
+            prompt={writeCannedRepliesPrompt.render}
+            copiedHint="Copied. Paste it into your AI client. Saved replies appear in the list."
+          />
+        )}
         <fieldset className="record-fields" disabled={busy}>
           <label>
             Title

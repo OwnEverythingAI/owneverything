@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import type { ServerPlugin } from "@owneverything/core";
+import { prompts } from "./ask-ai.ts";
 import { registerCalendarActions } from "./calendars.ts";
 import { registerEventActions } from "./events.ts";
 import { registerFeedActions, type CalendarRolePermissions } from "./feeds.ts";
@@ -26,7 +27,8 @@ export function createCalendarServerPlugin(
     manifest,
     migrate: migrateCalendar,
     migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-    install({ actions, bus, schedules }) {
+    install({ actions, bus, schedules, prompts: registry }) {
+      for (const prompt of prompts) registry?.register("calendar", prompt);
       registerCalendarActions(actions, bus);
       registerEventActions(actions, bus);
       registerFeedActions(actions, bus, options.rolePermissions);

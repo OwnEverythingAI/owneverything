@@ -29,6 +29,7 @@ import {
   SlackChannelId,
   TicketRecord,
 } from "@owneverything/contracts";
+import { prompts } from "./ask-ai.ts";
 import { events, manifest, MemoryChanged } from "./index.ts";
 import { channels, entries, entryRevisions, messages, threads } from "./schema.ts";
 import { migrateMemory } from "./migrate.ts";
@@ -86,7 +87,8 @@ export function createMemoryServerPlugin(
     manifest,
     migrate: migrateMemory,
     migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-    install({ actions, bus, workers }) {
+    install({ actions, bus, workers, prompts: registry }) {
+      for (const prompt of prompts) registry?.register("memory", prompt);
       async function human(ctx: ActionContext, write = false) {
         const role = await requireWorkspaceMember(ctx);
         if (write && role === "viewer")

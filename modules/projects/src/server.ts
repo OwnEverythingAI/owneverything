@@ -1,3 +1,4 @@
+import { prompts } from "./ask-ai.ts";
 import { standardOnboardingTemplate } from "./onboarding-template.ts";
 import { installTaskCalendar } from "./task-calendar-query.ts";
 import { installTaskStats } from "./task-stats.ts";
@@ -95,6 +96,7 @@ export const serverPlugin: ServerPlugin = {
   migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
   install(context) {
     const { actions, bus, execute } = context;
+    for (const prompt of prompts) context.prompts?.register("projects", prompt);
     installOnboardingConfiguration(context);
     installTaskQueries(context);
     installBulkTasks(context);

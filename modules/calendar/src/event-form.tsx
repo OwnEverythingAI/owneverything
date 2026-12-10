@@ -7,7 +7,8 @@ import {
   WorkspaceMember,
 } from "@owneverything/contracts";
 import { errorText, type ActionClient } from "@owneverything/core/web";
-import { Avatar, Combobox } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox } from "@owneverything/ui";
+import { eventExamples, scheduleEventsPrompt } from "./ask-ai.ts";
 import {
   browserTimeZone,
   localDay,
@@ -327,6 +328,16 @@ export function EventForm({
       }}
     >
       {heading}
+      {!event && (
+        <AskAi
+          compact
+          title="Ask your AI to schedule it"
+          label="Describe the event"
+          placeholder={eventExamples[0]}
+          prompt={scheduleEventsPrompt.render}
+          copiedHint="Copied. Paste it into your AI client. The event appears on the calendar."
+        />
+      )}
       <fieldset className="record-fields" disabled={busy}>
         <label>
           Title

@@ -22,6 +22,8 @@ import {
   type ModulePageProps,
   type RecordNavigation,
 } from "@owneverything/core/web";
+import { AskAi } from "@owneverything/ui";
+import { addEntriesPrompt, entryExamples } from "./ask-ai.ts";
 import { MemoryInterviewDialog } from "./memory-interview.tsx";
 import {
   KIND_LABELS,
@@ -563,6 +565,17 @@ export function KnowledgePanel({
             </div>
           )
         )}
+        {!entries.length && !loading && !error && !hasFilters && canWrite && (
+          <AskAi
+            title="Ask your AI to fill it in"
+            description="Tell it what to remember, or paste what you already have written down. Your AI saves each fact, decision and playbook, and they appear here."
+            label="What should it remember?"
+            placeholder="Describe it in your own words"
+            examples={entryExamples}
+            prompt={addEntriesPrompt.render}
+            copiedHint="Copied. Paste it into your AI client. New entries appear here."
+          />
+        )}
       </div>
 
       {after && (
@@ -654,6 +667,14 @@ export function KnowledgePanel({
             Workspace members and authorized agents can read and update this
             entry.
           </p>
+          <AskAi
+            compact
+            title="Ask your AI to add it"
+            label="Describe what to remember"
+            placeholder={entryExamples[0]}
+            prompt={addEntriesPrompt.render}
+            copiedHint="Copied. Paste it into your AI client. The entry appears in the list."
+          />
           <fieldset className="record-fields" disabled={busy}>
             <label>
               Title

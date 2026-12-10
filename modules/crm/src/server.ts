@@ -1033,12 +1033,15 @@ function ignoredConfigurations() {
 
 export { migrateCrm } from "./migrate.ts";
 
+import { prompts } from "./ask-ai.ts";
 import { DealWon, manifest } from "./index.ts";
 import { migrateCrm } from "./migrate.ts";
 export const serverPlugin: ServerPlugin = {
   manifest,
-  install: (context) =>
-    registerCrmActions(context.actions, context.attributes, context.bus, context),
+  install: (context) => {
+    for (const prompt of prompts) context.prompts?.register("crm", prompt);
+    registerCrmActions(context.actions, context.attributes, context.bus, context);
+  },
   migrate: migrateCrm,
   migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
 };

@@ -14,6 +14,8 @@ import {
   type ConfirmAction,
   type ModulePageProps,
 } from "@owneverything/core/web";
+import { AskAi } from "@owneverything/ui";
+import { pageExamples, writePagePrompt } from "./ask-ai.ts";
 import { CreateEntry } from "./create-entry.tsx";
 import { CreateSpace } from "./create-space.tsx";
 import { DocumentEditor } from "./document-editor.tsx";
@@ -611,6 +613,22 @@ export default function Library({
                     </p>
                   </div>
                 )}
+                {!rows.length &&
+                  !busy &&
+                  listed &&
+                  access.write &&
+                  !appliedFilter.query.trim() &&
+                  !appliedFilter.folder.trim() && (
+                    <AskAi
+                      title="Ask your AI to write it"
+                      description="Say what the page is for, or paste notes to work from. Your AI drafts the page and saves it in a space, and it appears here."
+                      label="What should the page cover?"
+                      placeholder="Describe it in your own words"
+                      examples={pageExamples}
+                      prompt={writePagePrompt.render}
+                      copiedHint="Copied. Paste it into your AI client. The page appears in its space."
+                    />
+                  )}
                 {rows.map((doc) => (
                   <button
                     className="document-row"
