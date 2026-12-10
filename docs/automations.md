@@ -143,6 +143,13 @@ run on its own. Each matching event puts one request in the
 approves or rejects it; an approved call is then queued and run
 ([ADR 0078](adr/0078-automations-honour-external-tool-approval.md)).
 
+A request can be approved only while its rule may still act. Disabling,
+deleting or editing the rule (its event, conditions, action or input), or its
+responsible member leaving the workspace or losing the permission, makes its
+pending requests unapprovable; reject them. Renaming the rule, or publishing
+other rules, changes nothing, and a later event asks again under the rule as
+it is then.
+
 The action list in the editor and `automations.action.search` mark these
 tools with "Needs approval". The Run log records such a run as succeeded once
 the request is made; the call's own outcome is on the approval and the

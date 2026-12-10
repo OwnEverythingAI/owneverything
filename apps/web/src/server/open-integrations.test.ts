@@ -37,11 +37,13 @@ import {
   type AutomationDraft,
 } from "@owneverything/contracts";
 import {
+  ActionError,
   coreSchema,
   safeOutboundFetch,
   setWorkspaceAppEnabled,
   validateOutboundTarget,
 } from "@owneverything/core";
+import { setMembership } from "@owneverything/core/auth/admin";
 import { corePlugins, handleInboundHook } from "@owneverything/host/server";
 import { handleMcpHttpRequest, type McpWorkspace } from "@owneverything/mcp";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
@@ -1471,48 +1473,70 @@ if (!process.env["DATABASE_URL"]) {
           action: "ext.documenso.send_envelope",
           input: [{ property: "documentId", field: "documentId" }],
         };
-        ConfigurationRevision.parse(
-          await executeOwner("automations.configuration.publish", {
-            content: { automations: [onboardingRule, gatedRule] },
-            expectedRevision: 1,
-          }),
-        );
+        let rulesRevision = 1;
+        const publishRules = async (automations: AutomationDraft[]) => {
+          rulesRevision = ConfigurationRevision.parse(
+            await executeOwner("automations.configuration.publish", {
+              content: { automations },
+              expectedRevision: rulesRevision,
+            }),
+          ).revision;
+        };
+        await publishRules([onboardingRule, gatedRule]);
+
+        /** A signed "document completed" delivery for one document. */
+        const deliverSigned = async (documentId: string) => {
+          clearOutboundSuppressionCache();
+          const body = JSON.stringify({
+            id: `deliv-documenso-signed-${documentId}`,
+            event: "document.completed",
+            payload: {
+              id: documentId,
+              title: "Order form",
+              status: "COMPLETED",
+              recipients: [{ email: "buyer@acme.test" }],
+            },
+          });
+          const res = await handleInboundHook(
+            new Request(`${baseURL}/api/hooks/${hookToken}`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-documenso-signature": createHmac(
+                  "sha256",
+                  documensoWebhookSecret,
+                )
+                  .update(body)
+                  .digest("hex"),
+              },
+              body,
+            }),
+            hookToken,
+            hostWorkspace,
+          );
+          assert.equal(res.status, 202);
+          await t.platform.events.drain();
+        };
+        const automationRequests = async () =>
+          WorkspaceApprovalPage.parse(
+            await executeOwner("workspace.approval.list", { status: "pending" }),
+          ).rows.filter((row) => row.agentId === `automation:${gatedRule.id}`);
+        const executionsFor = async (documentId: string) =>
+          (
+            await t.platform.db
+              .select()
+              .from(externalToolExecutions)
+              .where(eq(externalToolExecutions.organizationId, org))
+          ).filter(
+            (row) =>
+              (row.input as { documentId?: string }).documentId === documentId,
+          );
 
         clearOutboundSuppressionCache();
         const sendsBeforeAutomation = mocks.documenso.sendRequests.length;
-        const secondSignedPayload = JSON.stringify({
-          id: "deliv-documenso-signed-9002",
-          event: "document.completed",
-          payload: {
-            id: "doc-9002",
-            title: "Order form",
-            status: "COMPLETED",
-            recipients: [{ email: "buyer@acme.test" }],
-          },
-        });
-        const secondHookRes = await handleInboundHook(
-          new Request(`${baseURL}/api/hooks/${hookToken}`, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              "x-documenso-signature": createHmac(
-                "sha256",
-                documensoWebhookSecret,
-              )
-                .update(secondSignedPayload)
-                .digest("hex"),
-            },
-            body: secondSignedPayload,
-          }),
-          hookToken,
-          hostWorkspace,
-        );
-        assert.equal(secondHookRes.status, 202);
-        await t.platform.events.drain();
+        await deliverSigned("doc-9002");
 
-        const automationApprovals = WorkspaceApprovalPage.parse(
-          await executeOwner("workspace.approval.list", { status: "pending" }),
-        ).rows.filter((row) => row.agentId === `automation:${gatedRule.id}`);
+        const automationApprovals = await automationRequests();
         assert.equal(automationApprovals.length, 1);
         const automationApproval = automationApprovals[0]!;
         assert.equal(automationApproval.action, "workspace.externalTool.invoke");
@@ -1551,6 +1575,62 @@ if (!process.env["DATABASE_URL"]) {
         assert.equal(gatedRuns.length, 1);
         assert.equal(gatedRuns[0]!.outcome, "succeeded");
 
+        // A request is honoured only while the rule that made it may still
+        // act. Each refusal leaves it pending, with nothing queued.
+        const approveRequest = (execute = executeOwner) =>
+          execute("workspace.approval.approve", {
+            id: automationApproval.id,
+            expectedVersion: automationApproval.version,
+          });
+        const refused = (code: string, pattern: RegExp) => (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === code &&
+          pattern.test(err.message);
+
+        // The rule is disabled.
+        await publishRules([onboardingRule, { ...gatedRule, enabled: false }]);
+        await assert.rejects(approveRequest(), refused("CONFLICT", /is disabled/));
+
+        // The rule was edited: the stored input came from the rule as it was.
+        await publishRules([
+          onboardingRule,
+          {
+            ...gatedRule,
+            input: [...gatedRule.input, { property: "title", field: "title" }],
+          },
+        ]);
+        await assert.rejects(
+          approveRequest(),
+          refused("CONFLICT", /changed after it made this request/),
+        );
+
+        // The rule was removed.
+        await publishRules([onboardingRule]);
+        await assert.rejects(approveRequest(), refused("CONFLICT", /was removed/));
+
+        // Published again exactly as it was when it asked, the rule stands.
+        await publishRules([onboardingRule, gatedRule]);
+
+        // Its responsible member is demoted, then leaves the workspace.
+        const secondOwner = await createMember(t.platform, org, "owner", {
+          rolePermissions,
+        });
+        const executeSecondOwner = call(t.platform, secondOwner.principal);
+        await setMembership(t.platform.db, org, owner.userId, "viewer");
+        await assert.rejects(
+          approveRequest(executeSecondOwner),
+          refused("FORBIDDEN", /responsible member no longer has connection:manage/),
+        );
+        await setMembership(t.platform.db, org, owner.userId, null);
+        await assert.rejects(
+          approveRequest(executeSecondOwner),
+          refused("CONFLICT", /no longer has workspace access/),
+        );
+        await setMembership(t.platform.db, org, owner.userId, "owner");
+
+        assert.equal((await automationRequests()).length, 1);
+        assert.equal((await executionsFor("doc-9002")).length, 0);
+
         // Approval queues the execution, keyed to the approval.
         const automationApproved = WorkspaceApproval.parse(
           await executeOwner("workspace.approval.approve", {
@@ -1574,6 +1654,47 @@ if (!process.env["DATABASE_URL"]) {
         assert.deepEqual(queuedAfterApproval[0]!.input, {
           documentId: "doc-9002",
         });
+
+        // 11. The owner's per-tool setting decides, not the pack's default.
+        //     Set to run automatically, the rule's call is queued at once.
+        let documensoRow = configuredDocumenso.rowVersion;
+        const setSendEnvelope = async (mode: "auto" | "deny") => {
+          documensoRow = ExternalAppView.parse(
+            await executeOwner("workspace.externalApp.configure", {
+              id: installedDocumenso.app.id,
+              expectedVersion: documensoRow,
+              toolApprovalOverrides: { "ext.documenso.send_envelope": mode },
+            }),
+          ).rowVersion;
+        };
+        await setSendEnvelope("auto");
+        await deliverSigned("doc-9003");
+        assert.equal((await automationRequests()).length, 0);
+        const autoExecutions = await executionsFor("doc-9003");
+        assert.equal(autoExecutions.length, 1);
+        assert.equal(autoExecutions[0]!.status, "queued");
+        assert.equal(autoExecutions[0]!.approvalId, null);
+
+        //     Set to deny, the call is refused: no request, nothing queued,
+        //     and the run is recorded as failed.
+        await setSendEnvelope("deny");
+        await deliverSigned("doc-9004");
+        assert.equal((await automationRequests()).length, 0);
+        assert.equal((await executionsFor("doc-9004")).length, 0);
+        const runsAfterDeny = z
+          .array(AutomationRun)
+          .parse(
+            await executeOwner("automations.run.list", {
+              automationId: gatedRule.id,
+            }),
+          );
+        const deniedRun = runsAfterDeny.find((run) => run.outcome === "failed");
+        assert.ok(deniedRun, "the denied call is a failed run");
+        assert.match(deniedRun.error ?? "", /send_envelope/);
+        assert.equal(
+          runsAfterDeny.filter((run) => run.outcome === "succeeded").length,
+          2,
+        );
       });
       } finally {
         await t.platform.db

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ConfigurationRevision } from "./configuration.ts";
 import { Id } from "./entities.ts";
+import { definePort } from "./ports.ts";
 
 /**
  * Typed automations (ADR 0043): one published event, an AND-only list of
@@ -277,3 +278,40 @@ export const AutomationActionSearch = z.object({
   /** How many actions matched; more than `actions` holds when the limit cut it. */
   total: z.number().int().nonnegative(),
 });
+
+/**
+ * A request an automation left in the Approvals Inbox (ADR 0078), as core
+ * knows it: the rule, and the retry key its call carried.
+ */
+export interface AutomationApprovalRequest {
+  readonly organizationId: string;
+  readonly automationId: string;
+  readonly retryKey: string | null;
+}
+/**
+ * Whether the rule that asked may still act. `ok` carries the rule's
+ * responsible member and that member's permissions today.
+ */
+export type AutomationApprovalStanding =
+  | {
+      readonly ok: true;
+      readonly responsibleMemberId: string;
+      readonly permissions: readonly string[];
+    }
+  | { readonly ok: false; readonly reason: string };
+export interface AutomationApprovalService {
+  standing(
+    db: unknown,
+    request: AutomationApprovalRequest,
+  ): Promise<AutomationApprovalStanding>;
+}
+/**
+ * Core asks this before it runs an approved request from an automation, so a
+ * rule that was removed, disabled or changed, or whose responsible member
+ * lost access, cannot be approved into execution. Provided by the Automations
+ * module; core refuses such an approval when nothing provides it.
+ */
+export const AutomationApprovalPort = definePort<AutomationApprovalService>(
+  "automations.approval-standing",
+  "experimental",
+);

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+  AutomationApprovalPort,
   DEFAULT_AGENT_AUTONOMY_POLICY,
   ExternalToolDescriptor,
   ExternalToolExecutionView,
@@ -12,6 +13,7 @@ import {
   PendingApprovalOutcome,
   WorkspaceApproval,
   WorkspaceExternalLink,
+  type AutomationApprovalStanding,
   type ExternalToolService,
 } from "@owneverything/contracts";
 import {
@@ -403,6 +405,33 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
   });
   const ports = new PortRegistry(plugins);
   ports.provide("stub-remote", ExternalToolPort, stubService);
+  // Stands in for the Automations module: what it says of the rule that asked.
+  plugins.register({
+    name: "stub-automations",
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: [],
+    permissions: [],
+    publishes: [],
+    subscribes: [],
+    actions: [],
+    provides: [AutomationApprovalPort.key],
+  });
+  let ruleStanding: AutomationApprovalStanding = {
+    ok: false,
+    reason: "unset",
+  };
+  const standingRequests: Array<{ automationId: string; retryKey: string | null }> =
+    [];
+  ports.provide("stub-automations", AutomationApprovalPort, {
+    async standing(_db, request) {
+      standingRequests.push({
+        automationId: request.automationId,
+        retryKey: request.retryKey,
+      });
+      return ruleStanding;
+    },
+  });
   const actions = new ActionRegistry(plugins);
   const bus = new InMemoryEventBus();
   const publishedEvents: Array<{ type: string; payload: unknown }> = [];
@@ -841,8 +870,66 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
   assert.equal(approvalStore.size, approvalsBeforeDirect);
   assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 2);
 
-  // 13. An owner approves the automation's request: the call is queued once,
-  //     keyed to the approval, with no managed agent behind it.
+  // 13. Approval asks the Automations module whether the rule that asked may
+  //     still act. A rule that was removed, disabled or changed is refused,
+  //     and the request stays pending for someone to reject.
+  const approveAutomationRequest = () =>
+    runtime.execute(
+      "workspace.approval.approve",
+      { id: automationPending.approvalId, expectedVersion: 1 },
+      ownerPrincipal,
+      randomUUID(),
+    );
+  const refusedWith = (code: string, pattern: RegExp) => (err: unknown) =>
+    err instanceof ActionError && err.code === code && pattern.test(err.message);
+  const stillPendingAndUnqueued = () => {
+    assert.equal(
+      approvalStore.get(automationPending.approvalId)?.["status"],
+      "pending",
+    );
+    assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 2);
+  };
+
+  ruleStanding = {
+    ok: false,
+    reason: "The automation that made this request was removed. Reject the request.",
+  };
+  await assert.rejects(approveAutomationRequest, refusedWith("CONFLICT", /was removed/));
+  stillPendingAndUnqueued();
+  assert.deepEqual(standingRequests.at(-1), {
+    automationId: ruleId,
+    retryKey: automationKey,
+  });
+
+  // The rule stands, but its responsible member lost the action's permission.
+  ruleStanding = {
+    ok: true,
+    responsibleMemberId: editorId,
+    permissions: [CONNECTION_READ],
+  };
+  await assert.rejects(
+    approveAutomationRequest,
+    refusedWith("FORBIDDEN", /no longer has connection:manage/),
+  );
+  stillPendingAndUnqueued();
+
+  // The member kept a permission on paper but was demoted to viewer: the
+  // action's own rule for who may call it refuses them.
+  roles.set(editorId, "viewer");
+  ruleStanding = {
+    ok: true,
+    responsibleMemberId: editorId,
+    permissions: [CONNECTION_READ, CONNECTION_MANAGE],
+  };
+  await assert.rejects(
+    approveAutomationRequest,
+    refusedWith("FORBIDDEN", /may no longer make this call/),
+  );
+  stillPendingAndUnqueued();
+  roles.set(editorId, "editor");
+
+  // 14. With the rule and its member in good standing, an owner approves the
+  //     request: the call is queued once, keyed to the approval.
   const automationResolved = WorkspaceApproval.parse(
     await runtime.execute(
       "workspace.approval.approve",

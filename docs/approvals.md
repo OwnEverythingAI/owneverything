@@ -22,6 +22,12 @@ here whoever makes it unattended:
 | An [automation](automations.md) | `automation:<rule id>`, with the reason `Automation rule: <name>` | Waits for approval ([ADR 0078](adr/0078-automations-honour-external-tool-approval.md)) |
 | A member, by hand in the browser or the CLI | not shown | Runs directly |
 
+A request from an automation can be approved only while the rule that made it
+may still act: still published and enabled, unchanged since it asked, and with
+a responsible member who is still in the workspace and still allowed to make
+the call. Otherwise approval is refused with the reason, and the request stays
+pending until someone rejects it.
+
 A member who invokes the tool by hand is present and chose that call, so it is
 not paused. An approved call is queued once and runs outside the approval's
 transaction; `workspace.externalTool.status` reports its result.

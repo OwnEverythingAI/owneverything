@@ -18,6 +18,7 @@ import {
 } from "@owneverything/core";
 import {
   AutomationActionSearch,
+  AutomationApprovalPort,
   AutomationCatalog,
   AutomationEventList,
   AutomationList,
@@ -116,6 +117,25 @@ export function automationRetryKey(
   return readable.length <= 200
     ? readable
     : `automation:${createHash("sha256").update(readable).digest("hex")}`;
+}
+
+/** The rule and revision a retry key names; null for a key too long to keep readable. */
+export function parseAutomationRetryKey(retryKey: string) {
+  const match =
+    /^automation:([0-9a-f-]{36}):([0-9a-f-]{36}):(.+)$/i.exec(retryKey);
+  return match
+    ? { automationId: match[1]!, revisionId: match[2]!, eventId: match[3]! }
+    : null;
+}
+/** What makes a rule the same rule: everything but its name and its switch. */
+function ruleDefinition(rule: AutomationsConfiguration["automations"][number]) {
+  return canonical({
+    event: rule.event,
+    conditions: rule.conditions,
+    action: rule.action,
+    input: rule.input,
+    responsibleMemberId: rule.responsibleMemberId,
+  });
 }
 
 /** Errors are stored for people to read: codes and schema paths, never stack traces or values. */
@@ -217,6 +237,64 @@ export function createAutomationsPlugin(
         const role = await workspaceRole(ctx.tx, ctx.organizationId, memberId);
         return role && grants ? grants[role] : null;
       };
+      // ADR 0078: before core runs a request a rule left in the Approvals
+      // Inbox, it asks whether that rule may still act. Only a rule that is
+      // still published, enabled and unchanged since it asked, under a
+      // responsible member who still has access, may.
+      ports?.provide(manifest.name, AutomationApprovalPort, {
+        async standing(db, { organizationId, automationId, retryKey }) {
+          const tx = db as ActionContext["tx"];
+          const refuse = (reason: string) =>
+            ({ ok: false, reason: `${reason} Reject the request.` }) as const;
+          const current = await currentConfiguration(tx, organizationId, key);
+          const rule = current
+            ? AutomationsConfiguration.parse(current.content).automations.find(
+                (a) => a.id === automationId,
+              )
+            : undefined;
+          if (!current || !rule)
+            return refuse("The automation that made this request was removed.");
+          if (!rule.enabled)
+            return refuse("The automation that made this request is disabled.");
+          const asked = retryKey ? parseAutomationRetryKey(retryKey) : null;
+          if (!asked || asked.automationId !== automationId)
+            return refuse(
+              "This request cannot be matched to the automation that made it.",
+            );
+          if (asked.revisionId !== current.id) {
+            const then = await configurationRevision(
+              tx,
+              organizationId,
+              key,
+              asked.revisionId,
+            ).catch(() => null);
+            const parsed = then
+              ? AutomationsConfiguration.safeParse(then.content)
+              : null;
+            const before = parsed?.success
+              ? parsed.data.automations.find((a) => a.id === automationId)
+              : undefined;
+            if (!before || ruleDefinition(before) !== ruleDefinition(rule))
+              return refuse(
+                "The automation changed after it made this request; a later event asks again under the current rule.",
+              );
+          }
+          const role = await workspaceRole(
+            tx,
+            organizationId,
+            rule.responsibleMemberId,
+          );
+          if (!role || !grants)
+            return refuse(
+              "The automation's responsible member no longer has workspace access.",
+            );
+          return {
+            ok: true,
+            responsibleMemberId: rule.responsibleMemberId,
+            permissions: grants[role],
+          };
+        },
+      });
       async function load(ctx: ActionContext) {
         const current = await currentConfiguration(
           ctx.tx,

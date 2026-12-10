@@ -4,6 +4,7 @@ import { z } from "zod";
 import {
   AgentAutonomyPolicy,
   ApproveWorkspaceApproval,
+  AutomationApprovalPort,
   BatchApproveWorkspaceApprovals,
   BatchApproveWorkspaceApprovalsResult,
   CountWorkspaceApprovals,
@@ -34,6 +35,7 @@ import {
 import type { DbExecutor } from "../db/index.ts";
 import { actionReceipts } from "../db/records.ts";
 import type { EventBus } from "../events/bus.ts";
+import type { PortRegistry } from "../plugins/ports.ts";
 import { managedAgents } from "./agent-schema.ts";
 import { responsibleRole } from "./agents.ts";
 import { listEnabledAppIds } from "./app-enablement.ts";
@@ -107,6 +109,7 @@ function parseCursor(cursor: string): { at: Date; id: string } {
 export function registerApprovalActions(
   actions: ActionRegistry,
   bus: EventBus,
+  ports?: PortRegistry,
 ): void {
   async function approveOne(
     tx: DbExecutor,
@@ -153,11 +156,52 @@ export function registerApprovalActions(
         })()
       : row.input;
 
-    // A request from a Personal AI Connection or an automation (ADR 0078) has
-    // no managed agent behind it: the approver answers for it.
+    // A request from a Personal AI Connection has no managed agent behind it:
+    // the approver answers for it.
     const isPersonalAiApproval =
       row.agentId.startsWith("personal-ai:") || row.agentId.startsWith("user:");
     const isAutomationApproval = row.agentId.startsWith("automation:");
+    // What the requester may still do. An agent's or a Personal AI's request
+    // keeps the permissions it was stored with.
+    let requesterPermissions: readonly string[] = row.permissions;
+    if (isAutomationApproval) {
+      // ADR 0078: a rule's request is honoured only while the rule that asked
+      // may still act. Without the Automations module nothing can say so.
+      const standing = await ports?.get(AutomationApprovalPort)?.standing(tx, {
+        organizationId: ctx.organizationId,
+        automationId: row.agentId.slice("automation:".length),
+        retryKey: row.idempotencyKey,
+      });
+      if (!standing)
+        throw new ActionError(
+          "CONFLICT",
+          "The automation that made this request can no longer be checked. Reject the request.",
+        );
+      if (!standing.ok) throw new ActionError("CONFLICT", standing.reason);
+      if (!standing.permissions.includes(action.permission))
+        throw new ActionError(
+          "FORBIDDEN",
+          `The automation's responsible member no longer has ${action.permission}. Reject the request.`,
+        );
+      // The action's own rule for who may call it, asked of that member today.
+      try {
+        await action.authorize(targetInput, {
+          organizationId: ctx.organizationId,
+          actor: { kind: "user", id: standing.responsibleMemberId },
+          permissions: [...standing.permissions],
+          tx,
+        });
+      } catch (error) {
+        if (!(error instanceof ActionError)) throw error;
+        throw new ActionError(
+          "FORBIDDEN",
+          "The automation's responsible member may no longer make this call. Reject the request.",
+        );
+      }
+      requesterPermissions = row.permissions.filter((permission) =>
+        standing.permissions.includes(permission),
+      );
+    }
     if (!isPersonalAiApproval && !isAutomationApproval) {
       const [identity] = await tx
         .select()
@@ -210,7 +254,7 @@ export function registerApprovalActions(
 
     const enabledApps = await listEnabledAppIds(tx, ctx.organizationId);
     const effectivePermissions = filterPermissionsByEnabledApps(
-      row.permissions,
+      requesterPermissions,
       enabledApps,
     );
     const agentActor: Actor = {

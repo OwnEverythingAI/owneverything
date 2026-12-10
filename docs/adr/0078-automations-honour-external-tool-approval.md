@@ -6,7 +6,8 @@
   Connections), ADR 0070 (open integration packs), ADR 0072 (approve-by-default
   tools). Changes how ADR 0043's rule that an automation's action "runs
   through the ordinary action runtime" as its responsible member applies to
-  one action, `workspace.externalTool.invoke`. No action, permission or schema
+  one action, `workspace.externalTool.invoke`. Adds one capability port,
+  `automations.approval-standing` (additive). No action, permission or schema
   changes.
 
 ## Context
@@ -60,9 +61,30 @@ execution once, keyed to the approval, exactly as for an agent's request.
   per-tool override in the installed pack. An owner who sets a tool to `auto`
   lets rules call it unreviewed, deliberately.
 - **Who may approve.** Anyone who may resolve approvals and holds the tool
-  action's own permission (ADR 0063's three checks). The approved call runs
-  with the permissions the rule's responsible member had when the rule asked,
-  limited to the apps still enabled.
+  action's own permission (ADR 0063's three checks).
+- **A request lives only as long as its rule may act.** A pending request has
+  no expiry, and its input came from an event nobody chose, so approval checks
+  the rule again. Core asks the Automations module through the
+  `automations.approval-standing` port, in the approval's transaction, and
+  refuses the approval unless all of this holds:
+  - the rule is still published and enabled;
+  - the rule is unchanged since it asked: the same event, conditions, action,
+    input mapping and responsible member as in the revision that made the
+    request (a new name, or a publication that touched other rules, changes
+    nothing);
+  - the responsible member is still in the workspace, still holds the tool
+    action's permission, and still passes that action's own authorization
+    (an editor or owner, for an external tool).
+
+  An edited rule's earlier requests are therefore dead: they were built from a
+  rule that no longer exists in that form, and a later event asks again under
+  the current rule. A rule published again exactly as it was stands again. A
+  refused request stays pending, with the reason, until someone rejects it;
+  nothing removes it automatically. When no module provides the port, core
+  refuses every automation request.
+- **What the approved call runs with.** The permissions the rule's responsible
+  member had when the rule asked, less any they have lost since, limited to the
+  apps still enabled.
 - **A person stays direct.** A member who invokes the same tool by hand, in
   the browser or the CLI, is not paused: they are present and chose that call.
   Reads are never paused.
@@ -87,8 +109,13 @@ execution once, keyed to the approval, exactly as for an agent's request.
 - The run log cannot yet show "waiting for approval" as its own outcome. That
   needs a new value in the run outcome contract and is left for a later
   change.
-- The approver answers for the call. A rule that was disabled or deleted
-  after it asked leaves a request that can still be approved or rejected.
+- A request from a rule that is gone, disabled or edited, or whose
+  responsible member lost the right, cannot be approved into execution. It
+  still sits in the inbox until rejected. Cancelling such requests when the
+  rule is published, in the same transaction, is not built.
+- Core now depends on a port that the Automations module provides. A
+  composition that replaces that module must provide the port, or its rules'
+  requests can only be rejected.
 - Only `workspace.externalTool.invoke` is affected. Other `external_effect`
   actions an automation can call run as before; whether they should also
   pause is a separate decision.
