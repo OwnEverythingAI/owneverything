@@ -18,6 +18,7 @@ import {
   TicketRecord,
 } from "@owneverything/contracts";
 import {
+  ActionError,
   actionReceipts,
   coreSchema,
   setWorkspaceAppEnabled,
@@ -681,8 +682,15 @@ test(
       assert.equal(record.ticketSkipped, "app_unavailable");
       assert.equal(record.taskSkipped, null);
 
-      // Once Support is enabled, the next firing delivery opens the ticket and clears the note.
       await enableApps(t.platform, t.organizationId, ["support"]);
+      // Identical bytes are the same delivery, so a resend replays its recorded
+      // outcome and opens nothing. A person creates the ticket from the alert,
+      // or the alert's next new delivery does.
+      const resent = await send({ fingerprint: "disabled-support" });
+      assert.equal(resent.status, 200);
+      assert.equal(await tickets(), 0);
+      assert.equal((await read(delivered.alertId)).ticketSkipped, "app_unavailable");
+      // The next new firing delivery opens the ticket and clears the note.
       const repeated = await send({
         fingerprint: "disabled-support",
         timestamp: "2026-10-31T08:05:00Z",
@@ -1297,6 +1305,196 @@ test(
           );
         });
       });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "a fault in the target app is not filed as a refusal: the delivery rolls back and is retried",
+  skipWithoutDatabase(),
+  async () => {
+    let fault: "none" | "forbidden" | "shape" = "none";
+    const faulty: ServerPlugin = {
+      manifest: {
+        name: "ops-test-faulty-projects",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["project:write"],
+        actions: [],
+        publishes: [],
+        subscribes: [],
+      },
+      install({ actions }) {
+        actions.override({
+          plugin: "ops-test-faulty-projects",
+          action: "projects.task.create",
+          async handler(_, __, next) {
+            if (fault === "forbidden")
+              throw new ActionError("FORBIDDEN", "internal detail that must not leak");
+            // A result Projects' own contract rejects, as after a schema drift.
+            if (fault === "shape") return { unexpected: true };
+            return next();
+          },
+        });
+      },
+    };
+    const f = await fixture([ops, support, projects, faulty]);
+    try {
+      const project = ProjectRecord.parse(
+        await f.asOwner("projects.project.create", { name: "Platform incidents" }),
+      );
+      await f.source({ autoTask: true, taskProjectId: project.id });
+      const secret = "disposable-alert-secret-for-fault-tests-only";
+      const send = sender(
+        createOpsAlertHandler(f.platform.runtime, {
+          sources: [{ key: "production", organizationId: f.organizationId, secret }],
+        }),
+        secret,
+      );
+      for (const kind of ["forbidden", "shape"] as const) {
+        fault = kind;
+        let caught: unknown;
+        await assert.rejects(f.ingest({ fingerprint: kind }), (error) => {
+          caught = error;
+          return true;
+        });
+        // Not an ActionError: the adapter must answer with a retryable status.
+        assert.ok(!(caught instanceof ActionError), kind);
+        assert.match(String((caught as Error).message), /could not route alert/);
+        assert.ok(!String((caught as Error).message).includes("internal detail"));
+        const response = await send({ fingerprint: kind });
+        assert.equal(response.status, 503, kind);
+        assert.ok(!(await response.text()).includes("internal detail"));
+        // Nothing was recorded, so nothing is marked as refused.
+        assert.ok(!(await f.list()).rows.some((row) => row.fingerprint === kind));
+      }
+      // An intake principal that lacks a permission is a fault too, not a refusal.
+      fault = "none";
+      await assert.rejects(
+        f.platform.runtime.execute(
+          "ops.alert.ingest",
+          { sourceKey: "production", alert: alert({ fingerprint: "no-permission" }) },
+          servicePrincipal(f.organizationId, ["ops:ingest", "project:read"], "ops.alerts"),
+          randomUUID(),
+        ),
+        /could not route alert .* FORBIDDEN/,
+      );
+      assert.ok(
+        !(await f.list()).rows.some((row) => row.fingerprint === "no-permission"),
+      );
+      // The same delivery succeeds once the fault is gone.
+      const retried = await send({ fingerprint: "forbidden" });
+      assert.equal(retried.status, 200);
+      const [recorded] = (await f.list()).rows.filter(
+        (row) => row.fingerprint === "forbidden",
+      );
+      assert.equal(recorded?.taskIds.length, 1);
+      assert.equal(recorded?.taskSkipped, null);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "sender text with a NUL or an unpaired surrogate is recorded without them",
+  skipWithoutDatabase(),
+  async () => {
+    const f = await fixture();
+    try {
+      await f.source();
+      const nul = String.fromCharCode(0);
+      const high = String.fromCharCode(0xd800);
+      const low = String.fromCharCode(0xdc00);
+      const replacement = String.fromCharCode(0xfffd);
+      const odd = {
+        name: `Rule${nul}`,
+        title: `Disk${nul} full ${high}`,
+        text: `a${nul}b${low}`,
+        labels: { service: `api${nul}`, note: `x${high}` },
+        url: "https://monitoring.example.test/alerts/2",
+      };
+      // Before this was handled, Postgres refused the row and every retry failed.
+      const direct = await f.ingest({ ...odd, fingerprint: "odd-direct" });
+      assert.equal(direct.applied, true);
+      const record = AlertRecord.parse(
+        await f.asOwner("ops.alert.get", { id: direct.alertId }),
+      );
+      assert.equal(record.name, "Rule");
+      assert.equal(record.title, `Disk full ${replacement}`);
+      assert.equal(record.summary, `ab${replacement}`);
+      assert.equal(record.service, "api");
+      assert.deepEqual(record.labels, { service: "api", note: `x${replacement}` });
+      // The same through the adapter, where JSON carries them as escapes.
+      const secret = "disposable-alert-secret-for-odd-text-tests";
+      const response = await sender(
+        createOpsAlertHandler(f.platform.runtime, {
+          sources: [{ key: "production", organizationId: f.organizationId, secret }],
+        }),
+        secret,
+      )({ ...odd, fingerprint: "odd-webhook" });
+      assert.equal(response.status, 200);
+      // A title that is nothing but a NUL falls back to the rule name.
+      const blank = await f.ingest({ fingerprint: "blank-title", title: nul });
+      assert.equal(
+        AlertRecord.parse(await f.asOwner("ops.alert.get", { id: blank.alertId }))
+          .title,
+        "HighErrorRate",
+      );
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "alert summary counts a workspace's own links, even when two workspaces share an alert ID",
+  skipWithoutDatabase(),
+  async () => {
+    const f = await fixture();
+    try {
+      await f.source();
+      const { alertId } = await f.ingest();
+      const first = AlertRecord.parse(await f.asOwner("ops.alert.get", { id: alertId }));
+      await f.asOwner("ops.alert.linkTicket", {
+        id: alertId,
+        expectedVersion: first.version,
+        ticket: { kind: "new" },
+      });
+      assert.deepEqual(await f.asOwner("ops.alert.summary", {}), {
+        firing: 1,
+        firingWithoutTicket: 0,
+        firingUnlinked: 0,
+      });
+
+      // Alert IDs are unique per workspace, not globally: the key is (workspace, id).
+      const otherOrganization = randomUUID();
+      await enableApps(f.platform, otherOrganization, ["ops", "support"]);
+      const otherOwner = await createMember(f.platform, otherOrganization, "owner", {
+        rolePermissions,
+      });
+      const asOther = call(f.platform, otherOwner.principal);
+      const otherSource = AlertSourceCredential.parse(
+        await asOther("ops.source.create", { key: "production", name: "Other" }),
+      );
+      await f.platform.db.execute(
+        sql`insert into ops_alerts (organization_id, id, source_id, fingerprint, name, severity, status, title, summary, labels, first_seen_at, last_seen_at, observed_at)
+            select ${otherOrganization}, id, ${otherSource.id}::uuid, fingerprint, name, severity, status, title, summary, labels, first_seen_at, last_seen_at, observed_at
+            from ops_alerts where organization_id = ${f.organizationId} and id = ${alertId}`,
+      );
+      // The other workspace's alert has no ticket; the first workspace's link is not its own.
+      assert.deepEqual(await asOther("ops.alert.summary", {}), {
+        firing: 1,
+        firingWithoutTicket: 1,
+        firingUnlinked: 1,
+      });
+      assert.deepEqual(
+        AlertRecord.parse(await asOther("ops.alert.get", { id: alertId })).ticketIds,
+        [],
+      );
     } finally {
       await f.close();
     }

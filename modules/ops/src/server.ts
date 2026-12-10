@@ -49,6 +49,7 @@ import {
 } from "./index.ts";
 import { alerts, alertTasks, alertTickets, sources } from "./schema.ts";
 import { migrateOps } from "./migrate.ts";
+import { plainTitle, storable } from "./text.ts";
 import {
   generateSourceSecret,
   opsEncryptionConfigured,
@@ -90,6 +91,13 @@ function ticketRequest(alert: Alert) {
   };
 }
 
+/** What a target app answers when it is not there or will not take this request. */
+const refusals: readonly ActionError["code"][] = [
+  "NOT_FOUND",
+  "INVALID_INPUT",
+  "CONFLICT",
+];
+
 const taskPriority = {
   info: "low",
   warning: "medium",
@@ -104,12 +112,7 @@ const taskPriority = {
  * plain-text title. Alert text, labels and the URL are not copied.
  */
 function taskRequest(alert: Alert, projectId: string, automatic: boolean) {
-  const title = alert.title
-    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 200)
-    .trim();
+  const title = plainTitle(alert.title);
   return {
     projectId,
     title: title || `Alert ${alert.id.slice(0, 8)}`,
@@ -304,15 +307,20 @@ export const serverPlugin: ServerPlugin = {
         );
     }
     /**
-     * Calls a target app inside a savepoint. When the target refuses, its
-     * partial writes roll back and the caller records a skip; the alert is
-     * still recorded (ADR 0079). Unexpected failures propagate so the whole
-     * delivery rolls back and the sender retries.
+     * Calls a target app inside a savepoint. A refusal (the target is gone,
+     * or will not take this request) rolls back only the target's writes and
+     * becomes a skip, so the alert is still recorded (ADR 0079). Everything
+     * else is a fault, not a refusal: a permission the intake principal
+     * lacks, a result that does not parse, a database error. Those propagate
+     * as plain errors, so the whole delivery rolls back and the sender is
+     * told to retry instead of the fault being filed as "refused".
      */
     async function attempt<T>(
       ctx: ActionContext,
+      target: "projects" | "support",
+      alertId: string,
       run: (inner: ActionContext) => Promise<T>,
-    ): Promise<{ ok: true; value: T } | { ok: false }> {
+    ): Promise<{ ok: true; value: T } | { ok: false; skip: Skip }> {
       try {
         return {
           ok: true,
@@ -321,8 +329,27 @@ export const serverPlugin: ServerPlugin = {
           ),
         };
       } catch (error) {
-        if (error instanceof ActionError || error instanceof z.ZodError)
-          return { ok: false };
+        if (error instanceof ActionError) {
+          if (refusals.includes(error.code)) {
+            // The code only: a target's message may quote what it was sent.
+            console.warn(
+              `Ops skipped automatic work in ${target} for alert ${alertId}: ${target} answered ${error.code}`,
+            );
+            return { ok: false, skip: "refused" };
+          }
+          // Disabled between the availability check and the call.
+          if (!(await available(target, ctx)))
+            return { ok: false, skip: "app_unavailable" };
+          throw new Error(
+            `Ops could not route alert ${alertId} to ${target}: ${error.code}`,
+            { cause: error },
+          );
+        }
+        if (error instanceof z.ZodError)
+          throw new Error(
+            `Ops could not route alert ${alertId} to ${target}: unexpected request or result shape`,
+            { cause: error },
+          );
         throw error;
       }
     }
@@ -615,17 +642,22 @@ export const serverPlugin: ServerPlugin = {
         const now = new Date().toISOString();
         const observedAt = iso(input.timestamp);
         const resolved = input.status === "resolved";
+        // Sender text is made storable first: see `storable`.
+        const labels = Object.fromEntries(
+          Object.entries(input.labels).map(([key, value]) => [key, storable(value)]),
+        );
+        const name = storable(input.name).trim() || "Unnamed rule";
         const fields = {
-          name: input.name,
+          name,
           severity: input.severity,
           status: input.status,
-          title: input.title,
-          summary: input.text,
-          labels: input.labels,
-          service: input.labels["service"] ?? null,
-          release: input.labels["release"] ?? null,
-          environment: input.labels["environment"] ?? null,
-          url: input.url,
+          title: storable(input.title).trim() || name,
+          summary: storable(input.text),
+          labels,
+          service: labels["service"] ?? null,
+          release: labels["release"] ?? null,
+          environment: labels["environment"] ?? null,
+          url: input.url === null ? null : storable(input.url),
           observedAt,
         };
         const match = and(
@@ -744,7 +776,7 @@ export const serverPlugin: ServerPlugin = {
               taskSkipped = "app_unavailable";
             else if (!projectId) taskSkipped = "not_configured";
             else {
-              const outcome = await attempt(ctx, async (inner) => {
+              const outcome = await attempt(ctx, "projects", row.id, async (inner) => {
                 // A task that already references this alert is adopted, not duplicated.
                 const found = z
                   .object({ rows: z.array(z.object({ id: z.uuid() })) })
@@ -775,7 +807,7 @@ export const serverPlugin: ServerPlugin = {
               if (outcome.ok) {
                 await linkTask(row, outcome.value, "automatic", ctx);
                 taskId = outcome.value;
-              } else taskSkipped = "refused";
+              } else taskSkipped = outcome.skip;
             }
           }
           const [count] = await ctx.tx
@@ -815,6 +847,8 @@ export const serverPlugin: ServerPlugin = {
             else {
               const outcome = await attempt(
                 ctx,
+                "support",
+                row.id,
                 async (inner) =>
                   TicketRecord.parse(
                     await actions.invoke(
@@ -827,7 +861,7 @@ export const serverPlugin: ServerPlugin = {
               if (outcome.ok) {
                 await link(row, outcome.value, "automatic", ctx);
                 ticketId = outcome.value;
-              } else ticketSkipped = "refused";
+              } else ticketSkipped = outcome.skip;
             }
           }
           if (
@@ -944,8 +978,11 @@ export const serverPlugin: ServerPlugin = {
         const [row] = await ctx.tx
           .select({
             firing: sql<number>`count(*)::int`,
-            firingWithoutTicket: sql<number>`count(*) filter (where not exists (select 1 from ${alertTickets} where ${alertTickets.organizationId} = ${alerts.organizationId} and ${alertTickets.alertId} = ${alerts.id}))::int`,
-            firingUnlinked: sql<number>`count(*) filter (where not exists (select 1 from ${alertTickets} where ${alertTickets.organizationId} = ${alerts.organizationId} and ${alertTickets.alertId} = ${alerts.id}) and not exists (select 1 from ${alertTasks} t where t.organization_id = "ops_alerts"."organization_id" and t.alert_id = "ops_alerts"."id"))::int`,
+            // Subqueries are aliased by hand: a column reference in a
+            // single-table select renders unqualified, and an unqualified
+            // organization_id would compare the link table with itself.
+            firingWithoutTicket: sql<number>`count(*) filter (where not exists (select 1 from ${alertTickets} k where k.organization_id = "ops_alerts"."organization_id" and k.alert_id = "ops_alerts"."id"))::int`,
+            firingUnlinked: sql<number>`count(*) filter (where not exists (select 1 from ${alertTickets} k where k.organization_id = "ops_alerts"."organization_id" and k.alert_id = "ops_alerts"."id") and not exists (select 1 from ${alertTasks} t where t.organization_id = "ops_alerts"."organization_id" and t.alert_id = "ops_alerts"."id"))::int`,
           })
           .from(alerts)
           .where(and(scope(alerts, ctx), eq(alerts.status, "firing")));

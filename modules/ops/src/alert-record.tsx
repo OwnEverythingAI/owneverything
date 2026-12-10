@@ -30,18 +30,18 @@ type Skip = z.infer<typeof AlertRouteSkip>;
 const skipText: Record<"task" | "ticket", Record<Skip, string>> = {
   task: {
     app_unavailable:
-      "No task was created automatically: Projects is not available in this workspace. The next firing delivery tries again.",
+      "No task was created automatically: Projects is not available in this workspace. Once it is enabled, create the task here. A new delivery for this alert also tries again; an identical resend does not.",
     not_configured:
-      "No task was created automatically: this alert's source names no project.",
+      "No task was created automatically: this alert's source names no project. Create the task here.",
     refused:
-      "No task was created automatically: Projects did not accept it. Check that the source's project still exists.",
+      "No task was created automatically: Projects did not accept it. Check that the source's project still exists, then create the task here.",
   },
   ticket: {
     app_unavailable:
-      "No ticket was opened automatically: Support is not available in this workspace. The next firing delivery tries again.",
+      "No ticket was opened automatically: Support is not available in this workspace. Once it is enabled, create the ticket here. A new delivery for this alert also tries again; an identical resend does not.",
     not_configured: "No ticket was opened automatically.",
     refused:
-      "No ticket was opened automatically: Support did not accept it. The next firing delivery tries again.",
+      "No ticket was opened automatically: Support did not accept it. Create the ticket here once the cause is fixed.",
   },
 };
 const localDate = () => {
