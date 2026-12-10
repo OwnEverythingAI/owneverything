@@ -52,18 +52,27 @@
   flex-basis: 100%;
   margin: 0;
 }
-/* A read-only value beside its copy button. */
+/* A read-only value beside its copy button, which lines up with the field. */
 .ops-copy-field {
   display: flex;
+  align-items: flex-end;
   gap: 8px;
+  margin-bottom: 14px;
 }
-.ops-copy-field input {
+.ops-copy-field label {
   flex: 1;
   min-width: 0;
+  margin-bottom: 0;
+}
+.ops-copy-field input {
   font-family: var(--font-mono);
 }
 .ops-copy-field button {
   flex: none;
+  min-height: var(--control-h-lg);
+}
+.ops-credential .record-caption {
+  margin: 0 0 14px;
 }
 .ops-credential .notice {
   margin: 0;

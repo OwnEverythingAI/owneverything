@@ -1009,20 +1009,30 @@ curl -sS ${url} \\
   --data-binary "$body"`;
 
 /** A read-only value with a copy control; the value stays selectable when copying is blocked. */
-function CopyField({ label, value }: { label: string; value: string }) {
+function CopyField({
+  label,
+  copyLabel,
+  value,
+}: {
+  label: string;
+  copyLabel: string;
+  value: string;
+}) {
   const [copied, setCopied] = useState<"" | "copied" | "blocked">("");
   const field = useRef<HTMLInputElement>(null);
   return (
-    <label>
-      {label}
-      <span className="ops-copy-field">
-        <input
-          ref={field}
-          readOnly
-          value={value}
-          spellCheck={false}
-          onFocus={(e) => e.target.select()}
-        />
+    <>
+      <div className="ops-copy-field">
+        <label>
+          {label}
+          <input
+            ref={field}
+            readOnly
+            value={value}
+            spellCheck={false}
+            onFocus={(e) => e.target.select()}
+          />
+        </label>
         <button
           type="button"
           onClick={async () => {
@@ -1036,16 +1046,16 @@ function CopyField({ label, value }: { label: string; value: string }) {
             }
           }}
         >
-          {copied === "copied" ? "Copied" : `Copy ${label.toLowerCase()}`}
+          {copied === "copied" ? "Copied" : copyLabel}
         </button>
-      </span>
+      </div>
       {copied === "blocked" && (
-        <small>
+        <p className="record-caption" role="status">
           Your browser blocked copying. The value is selected: copy it from the
           field.
-        </small>
+        </p>
       )}
-    </label>
+    </>
   );
 }
 
@@ -1072,10 +1082,14 @@ function SourceCredential({
         the secret.
       </p>
       <div className="record-fields">
-        <CopyField label="Webhook URL" value={url} />
+        <CopyField label="Webhook URL" copyLabel="Copy URL" value={url} />
         {issued.secret ? (
           <>
-            <CopyField label="Signing secret" value={issued.secret} />
+            <CopyField
+              label="Signing secret"
+              copyLabel="Copy secret"
+              value={issued.secret}
+            />
             <p className="notice" role="status">
               This is the only time the secret is shown. Store it in your
               monitoring tool now. If it is lost, rotate the secret.
