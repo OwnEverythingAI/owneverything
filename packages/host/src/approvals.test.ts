@@ -8,6 +8,7 @@ import {
   ApprovalsPage,
   MAX_BATCH_APPROVE,
   applyResolvedRows,
+  inputPreview,
   nextBatchApproveKey,
 } from "./approvals.tsx";
 
@@ -32,6 +33,45 @@ function sampleApproval(
     ...overrides,
   };
 }
+
+test("inputPreview shows every top-level key, so one long value cannot hide the rest", () => {
+  // A request an automation made from a third party's event payload: the
+  // first field is long and attacker-influenced.
+  const preview = inputPreview(
+    sampleApproval({
+      action: "workspace.externalTool.invoke",
+      input: {
+        appSlug: "instantly",
+        toolName: "add_lead_to_campaign",
+        input: {
+          personalization: "x".repeat(5000),
+          email: "someone-else@example.test",
+          campaignId: "01a2608e-5a92-7d29-85c8-b69200304636",
+          customVariables: { seats: 40, note: "y".repeat(500) },
+        },
+        reason: "Automation rule: Enrol new signups",
+      },
+    }),
+  );
+  assert.equal(
+    preview,
+    [
+      `personalization: "${"x".repeat(31)}…`,
+      'email: "someone-else@example.test"',
+      'campaignId: "01a2608e-5a92-7d29-85c8-b692003…',
+      `customVariables: {"seats":40,"note":"${"y".repeat(12)}…`,
+    ].join(", "),
+  );
+  assert.ok(preview.length < 200);
+
+  // Any other action: the keys of its own input.
+  assert.equal(
+    inputPreview(sampleApproval({ input: { subject: "Test ticket", priority: 2 } })),
+    'subject: "Test ticket", priority: 2',
+  );
+  // Input that is not an object keeps the plain cut.
+  assert.equal(inputPreview(sampleApproval({ input: "z".repeat(200) })).length, 161);
+});
 
 test("MAX_BATCH_APPROVE matches contract batch limit of 50", () => {
   assert.equal(MAX_BATCH_APPROVE, 50);
