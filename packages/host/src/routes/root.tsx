@@ -19,6 +19,7 @@ import { getWorkspaceStatus } from "../auth.ts";
 import { filterEnabledModules, type HostRouterContext } from "../context.ts";
 import { createWorkspaceQueryClient, useLiveSync } from "../live-sync.ts";
 import { WorkspaceRecords } from "../records/workspace-records.tsx";
+import { AiConnection } from "../shell/ai-connection.tsx";
 import { WorkspaceConfirmations } from "../shell/workspace-confirmations.tsx";
 import { WorkspaceComposer } from "../shell/workspace-composer.tsx";
 
@@ -102,19 +103,23 @@ function Workspace() {
   ) : (
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
-        <WorkspaceConfirmations>
-          <WorkspaceRecords modules={enabledModules}>
-            <LiveSyncBridge enabled={signedIn} queryClient={queryClient} />
-            <WorkspaceShell
-              modules={enabledModules}
-              signedIn={signedIn}
-              {...(workspace.user ? { userName: workspace.user.name } : {})}
-            >
-              <Outlet />
-            </WorkspaceShell>
-            {composer && <WorkspaceComposer contribution={composer} />}
-          </WorkspaceRecords>
-        </WorkspaceConfirmations>
+        <AiConnection
+          canConnect={enabledModules.some((m) => m.manifest.name === "agents")}
+        >
+          <WorkspaceConfirmations>
+            <WorkspaceRecords modules={enabledModules}>
+              <LiveSyncBridge enabled={signedIn} queryClient={queryClient} />
+              <WorkspaceShell
+                modules={enabledModules}
+                signedIn={signedIn}
+                {...(workspace.user ? { userName: workspace.user.name } : {})}
+              >
+                <Outlet />
+              </WorkspaceShell>
+              {composer && <WorkspaceComposer contribution={composer} />}
+            </WorkspaceRecords>
+          </WorkspaceConfirmations>
+        </AiConnection>
       </ToastProvider>
     </QueryClientProvider>
   );

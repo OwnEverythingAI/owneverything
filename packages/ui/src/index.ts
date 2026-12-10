@@ -1,4 +1,10 @@
 export {
+  AskAi,
+  AskAiProvider,
+  type AskAiConnection,
+  type AskAiProps,
+} from "./ask-ai.tsx";
+export {
   AutosaveIndicator,
   type AutosaveIndicatorProps,
   type SaveState,

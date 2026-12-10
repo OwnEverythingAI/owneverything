@@ -242,6 +242,7 @@ A not-found or error page is a `.module-page` holding one
 | Person or organization | `Avatar` from `@owneverything/ui` |
 | Kanban | `.board` of `.board-column` with `.column-heading` and `.task-card` |
 | Nothing to show | `.empty-state` (icon, a heading, one sentence, at most one primary action) |
+| Doing something through the member's own AI client | `AskAi` from `@owneverything/ui` ([ADR 0074](adr/0074-agent-first-surfaces.md)): a request field and **Copy prompt**. Render it in full (title, one sentence, example requests) directly after the `.empty-state` of a list a member can add to, and with `compact` as the first thing after the heading of a short create form; a form whose fields need explaining, such as a new automation, takes the full block. Pass the `render` of the module's `AgentPrompt` as `prompt`, so the app copies what the MCP server offers. Only where an AI client can do the work: never on a form whose action is browser-only. The block calls no model. The host says whether the member's AI is connected; a page passes nothing |
 | A quiet "nothing here" inside a small section | `p.module-empty` |
 | Loading or progress text | `p.module-status` with `role="status"` |
 | A keyboard key | `kbd` |

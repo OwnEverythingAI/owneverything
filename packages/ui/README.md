@@ -6,7 +6,7 @@ Part of [OwnEverything](https://github.com/OwnEverythingAI/owneverything). All `
 
 ## Exports
 
-- `@owneverything/ui`: `Avatar`, `Popover`, `Combobox`, `FilterChipBar`, `DataTable`, `SortableList`, `ToastProvider`, `useToast`, `AutosaveIndicator`, `useOptimisticMutation`, `createIdempotencyKey`, and pure helpers.
+- `@owneverything/ui`: `AskAi`, `AskAiProvider`, `Avatar`, `Popover`, `Combobox`, `FilterChipBar`, `DataTable`, `SortableList`, `ToastProvider`, `useToast`, `AutosaveIndicator`, `useOptimisticMutation`, `createIdempotencyKey`, and pure helpers.
 - `@owneverything/ui/editor`: `MarkdownEditor`, `defaultSlashCommands`, `matchSlashCommand`, `needsMarkdownSourceEditor`.
 - `@owneverything/ui/styles.css`: `.oe-*` component styles consuming host CSS design tokens (`--bg`, `--card`, `--border`, `--text`, `--muted`, `--accent`, etc.) in light and dark mode. It imports `editor/editor.css` for the editor. See the [design system reference](https://github.com/OwnEverythingAI/owneverything/blob/main/docs/design-system.md) for the tokens and shared classes.
 
