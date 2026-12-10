@@ -245,7 +245,8 @@ test("an owner adds a source, sees its secret once, and a signed delivery become
   expect(JSON.stringify(await act(page, "ops.source.list", {}))).not.toContain(secret);
 
   // The alert is listed with its automatic task, titled after the alert.
-  await views.getByRole("button", { name: "Firing", exact: true }).click();
+  // The Firing view's name carries its count.
+  await views.getByRole("button", { name: /^Firing/ }).click();
   await expect(page.getByRole("row").filter({ hasText: title })).toContainText("1 task");
   await page.getByRole("button", { name: title, exact: true }).click();
   const panel = page.getByRole("dialog", { name: "Alert", exact: true });
