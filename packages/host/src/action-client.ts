@@ -1,3 +1,24 @@
+function fallbackHttpErrorMessage(status: number, statusText: string): string {
+  if (status === 502 || status === 503 || status === 504) {
+    return `The workspace server is temporarily unavailable (HTTP ${status}). Please retry.`;
+  }
+  const suffix = statusText.trim() ? ` ${statusText.trim()}` : "";
+  return `Unable to complete the action (HTTP ${status}${suffix}).`;
+}
+
+function tryParseJsonRecord(text: string): Record<string, unknown> | null {
+  if (!text.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function executeAction(
   action: string,
   input: unknown,
@@ -9,17 +30,29 @@ export async function executeAction(
       : "/api/actions",
     {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
       body: JSON.stringify({ action, input, idempotencyKey }),
     },
   );
-  const body = await response.json();
-  if (!response.ok)
+  const rawBody = await response.text();
+  const body = tryParseJsonRecord(rawBody);
+  if (!response.ok) {
+    const message =
+      typeof body?.["error"] === "string" && body["error"].trim().length > 0
+        ? body["error"]
+        : fallbackHttpErrorMessage(response.status, response.statusText);
+    throw new ActionFailure(message, response.status);
+  }
+  if (!body) {
     throw new ActionFailure(
-      body.error ?? "Unable to complete the action",
+      "Received an unexpected non-JSON response from the server. Please retry.",
       response.status,
     );
-  return body.result;
+  }
+  return body["result"];
 }
 
 /**
@@ -27,7 +60,7 @@ export async function executeAction(
  * tell a missing record (404) or a refused read (403) from any other failure
  * with `isUnavailable` from `@owneverything/core/web`.
  */
-class ActionFailure extends Error {
+export class ActionFailure extends Error {
   readonly status: number;
   constructor(message: string, status: number) {
     super(message);
