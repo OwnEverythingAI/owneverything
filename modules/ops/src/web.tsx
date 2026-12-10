@@ -13,9 +13,12 @@ import {
   AlertSource,
   AlertSourceCredential,
   AlertSummary,
+  OpsResult,
+  ProjectRecord,
 } from "@owneverything/contracts";
 import {
   errorText,
+  formatDateTime,
   type ActionClient,
   type ModulePageProps,
   type WebModule,
@@ -28,6 +31,8 @@ import { severities, severityLabels } from "./web-shared.ts";
 
 type Source = z.infer<typeof AlertSource>;
 const PAGE = 50;
+/** The host dispatches this on the window when a record changes elsewhere. */
+const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
 
 /** Link state: the open view and the alert filters. Malformed values fall back. */
 const OpsView = z.object({
@@ -74,7 +79,7 @@ const views: Record<
     icon: Plugs,
     empty: [
       "No alert sources yet",
-      "Add one source for each tool that sends alerts. An operator sets its secret in server configuration.",
+      "Add one source for each tool that sends alerts. Each gets its own webhook address and signing secret.",
     ],
   },
 };
@@ -87,8 +92,9 @@ function OpsPage(props: ModulePageProps) {
         <div>
           <h1 id="ops-title">Ops alerts</h1>
           <p>
-            Alerts recorded from signed webhooks, with links to Support
-            tickets. No dashboards, charts or stored telemetry.
+            Alerts recorded from signed webhooks, with links to Projects
+            tasks and Support tickets. No dashboards, charts or stored
+            telemetry.
           </p>
         </div>
       </div>
@@ -254,6 +260,16 @@ function LiveOps({
     }
   }
   const refresh = () => setRevision((value) => value + 1);
+  useEffect(() => {
+    // A delivery recorded while the page is open appears without a reload.
+    const onInvalidation = (event: Event) => {
+      const detail = (event as CustomEvent<{ module?: string }>).detail;
+      if (detail?.module === "ops") setRevision((value) => value + 1);
+    };
+    window.addEventListener(LIVE_INVALIDATION_EVENT, onInvalidation);
+    return () =>
+      window.removeEventListener(LIVE_INVALIDATION_EVENT, onInvalidation);
+  }, []);
   function edit(source: Source | null) {
     // A new key per opening gives every visit a fresh form and retry key.
     setForm((previous) => ({ source, opened: previous.opened + 1 }));
@@ -338,7 +354,7 @@ function LiveOps({
       </header>
       <p className="view-description">
         {view === "sources"
-          ? "Each source is one signed endpoint. Its secret is set in server configuration, not here."
+          ? "Each source is one signed endpoint with its own secret, stored encrypted and shown once."
           : "Recorded from signed webhooks. No dashboards, charts or stored telemetry."}
       </p>
       {view !== "sources" && (
@@ -394,7 +410,9 @@ function LiveOps({
                     <th>Source</th>
                     <th className="col-secondary">Key</th>
                     <th>Status</th>
-                    <th className="col-secondary">Automatic tickets</th>
+                    <th className="col-secondary">Last delivery</th>
+                    <th className="col-secondary">Automatic tasks</th>
+                    <th className="col-optional">Automatic tickets</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -423,12 +441,30 @@ function LiveOps({
                           <span className="badge">Disabled</span>
                         )}
                       </td>
-                      {s.autoTicket ? (
+                      {s.lastDeliveryAt ? (
                         <td className="col-secondary">
-                          {severityLabels[s.ticketSeverity]} and above
+                          <time dateTime={s.lastDeliveryAt}>
+                            {formatDateTime(s.lastDeliveryAt)}
+                          </time>
+                        </td>
+                      ) : (
+                        <td className="muted col-secondary">
+                          Waiting for first delivery
+                        </td>
+                      )}
+                      {s.autoTask ? (
+                        <td className="col-secondary">
+                          {severityLabels[s.taskSeverity]} and above
                         </td>
                       ) : (
                         <td className="muted col-secondary">Off</td>
+                      )}
+                      {s.autoTicket ? (
+                        <td className="col-optional">
+                          {severityLabels[s.ticketSeverity]} and above
+                        </td>
+                      ) : (
+                        <td className="muted col-optional">Off</td>
                       )}
                     </tr>
                   ))}
@@ -552,6 +588,7 @@ function LiveOps({
       <Dialog
         ref={dialog}
         aria-label={form.source ? "Edit alert source" : "Add alert source"}
+        className="ops-source-dialog"
         aria-busy={saving}
         onCancel={(e) => {
           if (saving) e.preventDefault();
@@ -561,8 +598,10 @@ function LiveOps({
           key={form.opened}
           actions={actions}
           source={form.source}
+          sources={sources ?? []}
           busy={saving}
           setBusy={setSaving}
+          onSaved={refresh}
           onDone={(saved) => {
             dialog.current?.close();
             if (saved) refresh();
@@ -573,22 +612,119 @@ function LiveOps({
   );
 }
 
+/** What the owner needs to connect a sender, right after a secret is issued. */
+type Issued = {
+  sourceId: string;
+  name: string;
+  key: string;
+  /** Absent when the server could not store a secret, or on a replayed request. */
+  secret: string | null;
+  /** The source's last delivery when the secret was issued; a change means a new delivery. */
+  deliveredBefore: string | null;
+};
+
 function SourceForm({
   actions,
   source,
+  sources,
   busy,
   setBusy,
+  onSaved,
   onDone,
 }: {
   actions: ActionClient;
   source: Source | null;
+  /** The live source list, read for the delivery state after a secret is issued. */
+  sources: readonly Source[];
   busy: boolean;
   setBusy(busy: boolean): void;
+  /** A change was saved; the dialog stays open. */
+  onSaved(): void;
   onDone(saved: boolean): void;
 }) {
   const [error, setError] = useState("");
   const [retryKey, setRetryKey] = useState(() => crypto.randomUUID());
   const [autoTicket, setAutoTicket] = useState(source?.autoTicket ?? false);
+  const [autoTask, setAutoTask] = useState(source?.autoTask ?? false);
+  const [projects, setProjects] = useState<{ id: string; name: string }[] | null>(
+    null,
+  );
+  const [projectsUnavailable, setProjectsUnavailable] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const [issued, setIssued] = useState<Issued | null>(null);
+  const canReadProjects = actions.permissions.includes("project:read");
+  useEffect(() => {
+    if (!canReadProjects) {
+      setProjectsUnavailable(true);
+      return;
+    }
+    let cancelled = false;
+    // Projects is reached through its public action; it may be disabled.
+    void actions
+      .execute("projects.project.list", { limit: 100 })
+      .then((value) => {
+        if (!cancelled)
+          setProjects(
+            z
+              .array(ProjectRecord)
+              .parse(value)
+              .filter(
+                (project) =>
+                  project.status !== "archived" ||
+                  project.id === source?.taskProjectId,
+              )
+              .map((project) => ({ id: project.id, name: project.name })),
+          );
+      })
+      .catch(() => {
+        if (!cancelled) setProjectsUnavailable(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, canReadProjects, source?.taskProjectId]);
+  if (issued)
+    return (
+      <SourceCredential
+        issued={issued}
+        current={sources.find((s) => s.id === issued.sourceId)}
+        onDone={() => onDone(true)}
+      />
+    );
+  async function rotate() {
+    if (!source || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = AlertSourceCredential.parse(
+        await actions.execute(
+          "ops.source.rotateSecret",
+          { id: source.id, expectedVersion: source.version },
+          retryKey,
+        ),
+      );
+      setIssued({
+        sourceId: source.id,
+        name: source.name,
+        key: source.key,
+        secret: result.secret ?? null,
+        deliveredBefore: source.lastDeliveryAt,
+      });
+      onSaved();
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+  // A stored project stays selectable even when it is beyond the listed ones.
+  const projectOptions = [
+    ...(projects ?? []),
+    ...(source?.taskProjectId &&
+    !(projects ?? []).some((p) => p.id === source.taskProjectId)
+      ? [{ id: source.taskProjectId, name: "Current project" }]
+      : []),
+  ];
   return (
     <form
       onChange={() => setRetryKey(crypto.randomUUID())}
@@ -596,10 +732,22 @@ function SourceForm({
         e.preventDefault();
         if (busy) return;
         const data = new FormData(e.currentTarget);
+        const taskProjectId =
+          String(data.get("taskProjectId") ?? source?.taskProjectId ?? "") || null;
+        if (autoTask && !taskProjectId) {
+          setError("Choose a project for automatic tasks.");
+          return;
+        }
+        const name = String(data.get("name") ?? "");
         const fields = {
-          name: String(data.get("name") ?? ""),
+          name,
+          autoTask,
+          // A disabled select is not submitted; the stored value is kept.
+          taskSeverity: String(
+            data.get("taskSeverity") ?? source?.taskSeverity ?? "critical",
+          ),
+          taskProjectId,
           autoTicket,
-          // A disabled select is not submitted; the stored threshold is kept.
           ticketSeverity: String(
             data.get("ticketSeverity") ?? source?.ticketSeverity ?? "critical",
           ),
@@ -607,25 +755,34 @@ function SourceForm({
         setBusy(true);
         setError("");
         try {
-          AlertSourceCredential.parse(
-            source
-              ? await actions.execute(
-                  "ops.source.update",
-                  {
-                    ...fields,
-                    id: source.id,
-                    expectedVersion: source.version,
-                    enabled: data.get("enabled") === "on",
-                  },
-                  retryKey,
-                )
-              : await actions.execute(
-                  "ops.source.create",
-                  { ...fields, key: String(data.get("key") ?? "") },
-                  retryKey,
-                ),
+          if (source) {
+            OpsResult.parse(
+              await actions.execute(
+                "ops.source.update",
+                {
+                  ...fields,
+                  id: source.id,
+                  expectedVersion: source.version,
+                  enabled: data.get("enabled") === "on",
+                },
+                retryKey,
+              ),
+            );
+            onDone(true);
+            return;
+          }
+          const key = String(data.get("key") ?? "");
+          const created = AlertSourceCredential.parse(
+            await actions.execute("ops.source.create", { ...fields, key }, retryKey),
           );
-          onDone(true);
+          setIssued({
+            sourceId: created.id,
+            name,
+            key,
+            secret: created.secret ?? null,
+            deliveredBefore: null,
+          });
+          onSaved();
         } catch (cause) {
           setError(errorText(cause));
         } finally {
@@ -639,6 +796,26 @@ function SourceForm({
           <dt>Source key</dt>
           <dd>
             <code>{source.key}</code>
+          </dd>
+          <dt>Webhook URL</dt>
+          <dd>
+            <code>{webhookUrl(source.key)}</code>
+          </dd>
+          <dt>Signing secret</dt>
+          <dd>
+            {source.hasSecret
+              ? "Stored encrypted. It cannot be shown again."
+              : "None stored here. Deliveries verify against the server's configuration, if it names this key."}
+          </dd>
+          <dt>Last delivery</dt>
+          <dd>
+            {source.lastDeliveryAt ? (
+              <time dateTime={source.lastDeliveryAt}>
+                {formatDateTime(source.lastDeliveryAt)}
+              </time>
+            ) : (
+              "Waiting for first delivery"
+            )}
           </dd>
         </dl>
       )}
@@ -666,8 +843,8 @@ function SourceForm({
             />
             <small>
               2 to 40 lowercase letters, digits or dashes, starting with a
-              letter. It must match the key in server configuration and cannot
-              be changed later.
+              letter. It becomes the last part of the webhook URL and cannot be
+              changed later.
             </small>
           </label>
         )}
@@ -681,6 +858,51 @@ function SourceForm({
             Accept deliveries
           </label>
         )}
+        <label>
+          Project for tasks
+          <select
+            name="taskProjectId"
+            disabled={projectsUnavailable}
+            defaultValue={source?.taskProjectId ?? ""}
+            // Options arrive after the first render; the stored choice is applied then.
+            key={projectOptions.length}
+          >
+            <option value="">No project</option>
+            {projectOptions.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </select>
+          <small>
+            {projectsUnavailable
+              ? "Projects is not available to you in this workspace, so the project cannot be changed here."
+              : "Tasks created from this source's alerts go to this project."}
+          </small>
+        </label>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            name="autoTask"
+            checked={autoTask}
+            onChange={(e) => setAutoTask(e.target.checked)}
+          />
+          Create a Projects task automatically for firing alerts
+        </label>
+        <label>
+          Minimum severity for automatic tasks
+          <select
+            name="taskSeverity"
+            disabled={!autoTask}
+            defaultValue={source?.taskSeverity ?? "critical"}
+          >
+            {severities.map((s) => (
+              <option key={s} value={s}>
+                {severityLabels[s]}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="checkbox-label">
           <input
             type="checkbox"
@@ -706,9 +928,49 @@ function SourceForm({
         </label>
       </fieldset>
       <p>
-        Automatic tickets use a generic subject and an alert reference, never
-        the alert text. Resolution does not close tickets. Requires Support.
+        An automatic task takes the alert title and waits in the project's
+        triage queue. An automatic ticket uses a generic subject and an alert
+        reference, never the alert text, and requires Support. Resolution
+        closes neither.
       </p>
+      {source && (
+        <div className="ops-rotate">
+          {confirmRotate ? (
+            <>
+              <p className="notice" role="status">
+                {source.hasSecret
+                  ? "Rotating replaces the secret now. Deliveries signed with the current secret are refused until the sender has the new one."
+                  : "Generating a secret stores it here. From then on this source verifies against it alone, not against the server's configuration."}
+              </p>
+              <button
+                type="button"
+                className="quiet"
+                aria-disabled={busy}
+                onClick={() => void rotate()}
+              >
+                {source.hasSecret ? "Rotate now" : "Generate now"}
+              </button>
+              <button
+                type="button"
+                className="quiet"
+                aria-disabled={busy}
+                onClick={() => busy || setConfirmRotate(false)}
+              >
+                Keep current
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="quiet"
+              aria-disabled={busy}
+              onClick={() => busy || setConfirmRotate(true)}
+            >
+              {source.hasSecret ? "Rotate secret…" : "Generate secret…"}
+            </button>
+          )}
+        </div>
+      )}
       {error && (
         <p className="notice danger" role="alert">
           {error}
@@ -731,11 +993,134 @@ function SourceForm({
   );
 }
 
+const webhookUrl = (key: string) =>
+  `${typeof window === "undefined" ? "" : window.location.origin}/api/ops/alerts/${key}`;
+
+/** A signed delivery a person can paste into a shell to test the source. */
+const signedExample = (url: string) =>
+  `SECRET='<signing secret>'
+body='{"version":1,"name":"TestAlert","fingerprint":"test:first-delivery","severity":"info","status":"firing","title":"Test alert","timestamp":"'$(date -u +%Y-%m-%dT%H:%M:%SZ)'"}'
+ts=$(date +%s)
+sig=$(printf 'v1:%s:%s' "$ts" "$body" | openssl dgst -sha256 -hmac "$SECRET" -hex | sed 's/^.* //')
+curl -sS ${url} \\
+  -H 'content-type: application/json' \\
+  -H "x-owneverything-timestamp: $ts" \\
+  -H "x-owneverything-signature: v1=$sig" \\
+  --data-binary "$body"`;
+
+/** A read-only value with a copy control; the value stays selectable when copying is blocked. */
+function CopyField({ label, value }: { label: string; value: string }) {
+  const [copied, setCopied] = useState<"" | "copied" | "blocked">("");
+  const field = useRef<HTMLInputElement>(null);
+  return (
+    <label>
+      {label}
+      <span className="ops-copy-field">
+        <input
+          ref={field}
+          readOnly
+          value={value}
+          spellCheck={false}
+          onFocus={(e) => e.target.select()}
+        />
+        <button
+          type="button"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(value);
+              setCopied("copied");
+            } catch {
+              // No clipboard access, as on a page served without HTTPS: leave the value selected.
+              field.current?.select();
+              setCopied("blocked");
+            }
+          }}
+        >
+          {copied === "copied" ? "Copied" : `Copy ${label.toLowerCase()}`}
+        </button>
+      </span>
+      {copied === "blocked" && (
+        <small>
+          Your browser blocked copying. The value is selected: copy it from the
+          field.
+        </small>
+      )}
+    </label>
+  );
+}
+
+/** The webhook address and the secret, shown once after a source is added or its secret rotated. */
+function SourceCredential({
+  issued,
+  current,
+  onDone,
+}: {
+  issued: Issued;
+  current: Source | undefined;
+  onDone(): void;
+}) {
+  const url = webhookUrl(issued.key);
+  const delivered =
+    current?.lastDeliveryAt && current.lastDeliveryAt !== issued.deliveredBefore
+      ? current.lastDeliveryAt
+      : null;
+  return (
+    <div className="ops-credential">
+      <h2>Connect {issued.name}</h2>
+      <p>
+        Point your monitoring tool at this address and sign each request with
+        the secret.
+      </p>
+      <div className="record-fields">
+        <CopyField label="Webhook URL" value={url} />
+        {issued.secret ? (
+          <>
+            <CopyField label="Signing secret" value={issued.secret} />
+            <p className="notice" role="status">
+              This is the only time the secret is shown. Store it in your
+              monitoring tool now. If it is lost, rotate the secret.
+            </p>
+          </>
+        ) : (
+          <p className="notice" role="status">
+            No secret is shown. Either this request was already answered once,
+            or this server has no encryption key and stored none. Rotate the
+            secret from the source to get a new one.
+          </p>
+        )}
+      </div>
+      <details className="ops-example">
+        <summary>Signed request example</summary>
+        <pre>{signedExample(url)}</pre>
+        <p className="record-caption">
+          Sign the exact bytes you send. The Ops guide lists every field.
+        </p>
+      </details>
+      <p className="ops-delivery-state" role="status">
+        {delivered ? (
+          <>
+            <CheckCircle size={16} weight="fill" aria-hidden="true" /> First
+            delivery received{" "}
+            <time dateTime={delivered}>{formatDateTime(delivered)}</time>.
+          </>
+        ) : (
+          "Waiting for first delivery. This updates when an alert is recorded."
+        )}
+      </p>
+      <div className="dialog-actions">
+        <button className="primary" type="button" onClick={onDone}>
+          Done
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export const webModule = {
   manifest,
   title: "Ops",
   icon: Siren,
-  description: "Signed alerts linked to Support tickets.",
+  description: "Signed alerts linked to Projects tasks and Support tickets.",
   component: OpsPage,
   layout: "workspace",
   records: [{ type: "alert", title: "Alert", component: AlertRecordView }],

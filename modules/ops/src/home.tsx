@@ -9,7 +9,7 @@ const LISTED = 10;
 export function OpsHome({ actions, records }: ModulePageProps) {
   const [data, setData] = useState<{
     firing: number;
-    firingWithoutTicket: number;
+    firingUnlinked: number;
     rows: Alert[];
   } | null>(null);
   const [error, setError] = useState("");
@@ -54,7 +54,7 @@ export function OpsHome({ actions, records }: ModulePageProps) {
               ? "Loading alerts…"
               : data.firing === 0
                 ? "No recorded alerts are firing"
-                : `${data.firing.toLocaleString("en-US")} firing · ${data.firingWithoutTicket.toLocaleString("en-US")} without a linked ticket`}
+                : `${data.firing.toLocaleString("en-US")} firing · ${data.firingUnlinked.toLocaleString("en-US")} with no linked task or ticket`}
         </p>
         <a className="button-link" href="/ops">
           Open Ops

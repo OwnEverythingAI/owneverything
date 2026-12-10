@@ -36,6 +36,61 @@
   margin-bottom: 16px;
 }
 
+/* The address and the facts of a source: long values wrap instead of widening the dialog. */
+.ops-source-key code {
+  overflow-wrap: anywhere;
+}
+/* Rotating a secret is set apart from saving the form. */
+.ops-rotate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+.ops-rotate .notice {
+  flex-basis: 100%;
+  margin: 0;
+}
+/* A read-only value beside its copy button. */
+.ops-copy-field {
+  display: flex;
+  gap: 8px;
+}
+.ops-copy-field input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+}
+.ops-copy-field button {
+  flex: none;
+}
+.ops-credential .notice {
+  margin: 0;
+}
+.ops-example {
+  margin-top: 16px;
+}
+.ops-example summary {
+  cursor: pointer;
+}
+.ops-example pre {
+  margin: 8px 0 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  overflow-x: auto;
+}
+.ops-delivery-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 16px;
+  color: var(--muted);
+}
+
 /* ───────────────────────── Alert record ───────────────────────── */
 
 .ops-alert-heading {
