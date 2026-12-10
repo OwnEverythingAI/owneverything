@@ -67,6 +67,8 @@ export const workspacePlugin: ServerPlugin = {
       permission: "member:read",
       mutation: false,
       riskTier: "read",
+      // A member's AI client starts most work here (ADR 0076).
+      agent: { alwaysLoad: true },
       input: ListWorkspaceMembers,
       output: z.array(WorkspaceMember),
       authorize: liveMember,

@@ -193,18 +193,71 @@ function buildToolNameMap(
   return map;
 }
 
+/** The argument a presented tool takes beside the action's input (ADR 0076). */
+export const DETAIL_ARGUMENT = "detail";
+
+/**
+ * A read tool's input as an AI client sees it (ADR 0076): the action's input
+ * with the defaults the action declares for AI callers, and `detail` when the
+ * action presents a concise result.
+ */
+function presentedInput(
+  action: ReturnType<ActionRegistry["describe"]>[number],
+  schema: Tool["inputSchema"],
+): Tool["inputSchema"] {
+  const defaults = Object.entries(action.agent.defaults);
+  if (!defaults.length && !action.agent.presents) return schema;
+  const properties: Record<string, unknown> = {
+    ...(schema.properties as Record<string, unknown> | undefined),
+  };
+  for (const [key, value] of defaults)
+    properties[key] = { ...(properties[key] as object), default: value };
+  if (action.agent.presents)
+    properties[DETAIL_ARGUMENT] = {
+      type: "string",
+      enum: ["concise", "detailed"],
+      default: "concise",
+      description:
+        "concise returns what most questions need; detailed adds the remaining fields, including IDs for follow-up calls.",
+    };
+  return { ...schema, properties } as Tool["inputSchema"];
+}
+
+/**
+ * What a presented tool returns (ADR 0076). Only a tool a module has shaped
+ * for a model declares its result: that schema is small by design, where
+ * declaring every read's output would grow a default installation's tool list
+ * by about three quarters. It is declared when it is a JSON object, which
+ * every MCP revision accepts.
+ */
+function presentedOutput(
+  action: ReturnType<ActionRegistry["describe"]>[number],
+): Pick<Tool, "outputSchema"> {
+  if (!action.agent.outputSchema) return {};
+  const schema = leanSchema(action.agent.outputSchema) as { type?: unknown };
+  return schema.type === "object"
+    ? { outputSchema: schema as NonNullable<Tool["outputSchema"]> }
+    : {};
+}
+
+/** Asks a client that defers tool definitions to keep this one loaded. */
+const ALWAYS_LOAD_META = { "anthropic/alwaysLoad": true } as const;
+
 function toMcpTool(
   action: ReturnType<ActionRegistry["describe"]>[number],
 ): Tool {
   const toolName = toMcpToolName(action.name);
   const schema = leanSchema(objectSchema(action.name, action.inputSchema));
   const annotations = annotationsForAction(action);
+  const meta = action.agent.alwaysLoad ? { _meta: ALWAYS_LOAD_META } : {};
   if (!action.mutation)
     return {
       name: toolName,
       description: action.description,
-      inputSchema: schema,
+      inputSchema: presentedInput(action, schema),
+      ...presentedOutput(action),
       annotations,
+      ...meta,
     };
   const { $schema, ...input } = schema as Record<string, unknown>;
   return {
@@ -227,6 +280,7 @@ function toMcpTool(
       additionalProperties: false,
     }),
     annotations,
+    ...meta,
   };
 }
 
@@ -368,6 +422,49 @@ function errorResult(error: unknown): {
   };
 }
 
+/** The first sentence of a description, for a one-line pointer. */
+const firstSentence = (text: string) => /^.*?[.!?](?=\s|$)/.exec(text)?.[0] ?? text;
+
+/**
+ * What a client is told before it sees any tool (ADR 0076): what the server
+ * is, how its tools are named and which apps this caller has, where to start,
+ * and how reading and changing work. A client that defers tool definitions
+ * reads this to decide when to search for them, and Claude Code cuts it at
+ * 4,096 characters, so the order is most useful first and it stays short.
+ */
+export function serverInstructions(
+  tools: readonly Tool[],
+  personalAi: boolean,
+): string {
+  const apps = [...new Set(tools.map((tool) => tool.name.split("_")[0]!))].sort();
+  const pinned = tools.filter(
+    (tool) => tool._meta?.["anthropic/alwaysLoad"] === true,
+  );
+  const example = (suffix: string, fallback: string) =>
+    tools.find((tool) => tool.name.endsWith(suffix))?.name ?? fallback;
+  return [
+    personalAi
+      ? "OwnEverything: one workspace's business records, work and shared memory. Tools act as you, with your current role and access."
+      : "OwnEverything: one workspace's business records, work and shared memory. Tools run with the fixed permissions granted to this agent.",
+    `Tools are named <app>_<thing>_<verb>, such as ${example("_search", "crm_deal_search")} or ${example("_create", "projects_task_create")}. Apps available to you: ${apps.join(", ")}. To find a record, use the app's search tool, then read one in full with its get tool.`,
+    ...(pinned.length
+      ? [
+          `Start with:\n${pinned
+            .map((tool) => `- ${tool.name}: ${firstSentence(tool.description ?? "")}`)
+            .join("\n")}`,
+        ]
+      : []),
+    'Reading: a search returns one page and says when there are more. Where a tool takes detail, "concise" is the default and "detailed" adds every field, including IDs for follow-up calls.',
+    personalAi
+      ? "Changing: a tool that changes something takes { retryKey, input }. Use a new retryKey for each change and repeat it to retry safely. An update takes the record's version as expectedVersion. Team roles, secrets, credentials, budgets and app installs stay in the browser."
+      : "Changing: a tool that changes something appears only when its action is agent-invocable, and takes { retryKey, input }. Use a new retryKey for each change and repeat it to retry safely. Some changes wait for a person's approval and return a pending approval instead of a result.",
+    ...(personalAi
+      ? ["Prompts: the server's prompts are ready-made starts for common work, such as creating an automation or adding CRM records."]
+      : []),
+    `${ACTIONS_RESOURCE_URI} lists every action's contract.`,
+  ].join("\n\n");
+}
+
 /**
  * Builds an MCP server for one fixed agent principal (ADRs 0016 and 0039).
  * Read actions and mutations marked `agentInvocable` become tools; each call
@@ -438,16 +535,7 @@ export function createAgentMcpServer(
       .filter((action) => action.mutation)
       .map((action) => action.name),
   );
-  const instructions = isPersonalAi
-    ? "OwnEverything actions for one workspace through your Personal AI Connection. Tools run with your live workspace role and private resource access. " +
-      "MCP tool names replace '.' with '_' (for example, memory_entry_search calls memory.entry.search). " +
-      "Mutations take { retryKey, input }; repeat retryKey to replay safely. Approval resolution requires expectedVersion. Security-administration actions remain browser- or CLI-only. " +
-      "The server's prompts are ready-made starts for common work, such as creating an automation. " +
-      `Read ${ACTIONS_RESOURCE_URI} for the canonical action contract.`
-    : "OwnEverything actions for one workspace. Every tool runs with the fixed permissions granted to this agent. " +
-      "MCP tool names replace '.' with '_' (for example, memory_entry_search calls memory.entry.search). " +
-      "Read actions are always available; mutations appear only when an action is marked agent-invocable and take { retryKey, input }. " +
-      `Read ${ACTIONS_RESOURCE_URI} for the full canonical action contract, including mutations this server does not expose.`;
+  const instructions = serverInstructions(tools, isPersonalAi);
   const server = new McpServer(
     { name: SERVER_NAME, version: SERVER_VERSION },
     { instructions },
@@ -542,7 +630,32 @@ export function createAgentMcpServer(
               idempotencyKey,
             );
           } else {
-            result = await platform.runtime.execute(actionName, args, principal);
+            // A read is presented for a model (ADR 0076): the action's AI
+            // defaults fill what the caller left out, and a concise result
+            // replaces the action's output unless the caller asks for more.
+            const presentation = platform.actions.get(actionName).agent;
+            const { [DETAIL_ARGUMENT]: asked, ...given } = args;
+            const presents = Boolean(presentation?.present);
+            if (
+              presents &&
+              asked !== undefined &&
+              asked !== "concise" &&
+              asked !== "detailed"
+            )
+              throw new ActionError(
+                "INVALID_INPUT",
+                'detail: expected "concise" or "detailed"',
+              );
+            const input = {
+              ...(presentation?.defaults as Record<string, unknown> | undefined),
+              ...(presents ? given : args),
+            };
+            result = await platform.runtime.execute(actionName, input, principal);
+            if (presentation?.present)
+              result = presentation.present(result, {
+                detail: asked === "detailed" ? "detailed" : "concise",
+                input,
+              });
           }
           if (PendingApprovalOutcome.safeParse(result).success) {
             outcome = "pending_approval";

@@ -215,6 +215,51 @@ export const ListTickets = ListRecords.extend({
   companyId: RecordId.optional(),
   projectId: RecordId.optional(),
 });
+/**
+ * Finding tickets (ADR 0076): the same filters as the list, most recent first,
+ * a smaller page, the count of everything that matches, and each ticket's own
+ * facts with names in place of the desk policy a full record carries.
+ */
+export const SearchTickets = ListTickets.omit({ after: true, limit: true }).extend({
+  limit: z.number().int().min(1).max(100).default(20),
+  offset: z.number().int().min(0).max(5000).default(0),
+  /** Newest change first, or newest ticket first. */
+  sort: z.enum(["updated", "created"]).default("updated"),
+});
+export const TicketSearchRow = z.object({
+  id: RecordId,
+  /** `support.ticket.update` takes it as `expectedVersion`. */
+  version: z.number().int().positive(),
+  subject: z.string(),
+  description: z.string(),
+  status: TicketStatusKey,
+  statusCategory: TicketStatusCategory,
+  priority: TicketPriority,
+  queue: z.string(),
+  assigneeId: Id.nullable(),
+  /** Null when unassigned or when the assignee has left the workspace. */
+  assigneeName: z.string().nullable(),
+  companyId: RecordId.nullable(),
+  /** Null without a company, or when the caller cannot read companies. */
+  companyName: z.string().nullable(),
+  projectId: RecordId.nullable(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+  /** The SLA state at request time; `none` without a policy or once resolved. */
+  slaState: TicketSlaState,
+  firstResponseDueAt: instant,
+  resolutionDueAt: instant,
+  firstRespondedAt: instant,
+  resolvedAt: instant,
+  mergedIntoId: RecordId.nullable(),
+});
+export const TicketSearchPage = z.object({
+  rows: z.array(TicketSearchRow),
+  /** Every ticket that matches, not only this page. */
+  total: z.number().int().nonnegative(),
+  /** Pass as `offset` for the next page; null on the last one. */
+  nextOffset: z.number().int().nonnegative().nullable(),
+});
 export const AddTicketNote = z.strictObject({
   ticketId: RecordId,
   body: z.string().trim().min(1).max(10000),

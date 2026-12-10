@@ -56,6 +56,8 @@ export {
   personalAiCallableActions,
   personalAiCallableActionsForPrincipal,
   type ActionContext,
+  type AgentDetail,
+  type AgentPresentation,
   type Principal,
   type ActionOverride,
 } from './actions/registry.ts';

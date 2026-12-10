@@ -58,6 +58,8 @@ jobs:
         run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" pnpm test:plugin-packages
       - name: Prove managed agent state and credential recovery through backup and restore
         run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" pnpm test:agent-management
+      - name: Check what an AI client receives from the MCP server against budgets
+        run: PATH="$GITHUB_WORKSPACE/.tmp/pg-clients:$PATH" pnpm test:mcp-surface
       - name: Build the production web app
         run: pnpm build
       - name: Prove the operating loop end to end against the production server, then export and restore

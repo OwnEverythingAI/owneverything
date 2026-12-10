@@ -54,6 +54,7 @@ import { installMerging } from "./merge.ts";
 import { installCannedReplies } from "./canned-replies.ts";
 import { installDashboard } from "./dashboard.ts";
 import { installTicketStats } from "./ticket-stats.ts";
+import { installTicketSearch } from "./ticket-search.ts";
 
 /** Records a ticket mutation touched (ADR 0060): the ticket and its company. */
 const ticketTouches = (
@@ -77,6 +78,7 @@ export const serverPlugin: ServerPlugin = {
     installCannedReplies(context);
     installDashboard(context);
     installTicketStats(context);
+    installTicketSearch(context);
     const publish = eventPublisher(bus);
     const hasProjects = () => Boolean(actions.plugins.get("projects"));
     async function links(
@@ -517,10 +519,12 @@ export const serverPlugin: ServerPlugin = {
     actions.register("support", {
       name: "support.ticket.list",
       description:
-        "List tickets by ID with server-side search and filters, including status category and stored SLA state; use after to paginate.",
+        "List tickets by ID with server-side search and filters, including status category and stored SLA state; use after to paginate. Each row is a full record with its desk policy; to find tickets, support.ticket.search returns smaller rows, newest first.",
       permission: "support:read",
       mutation: false,
       riskTier: "read",
+      // One way to find tickets on the Personal AI surface (ADR 0076).
+      personalAiCallable: false,
       input: ListTickets,
       output: z.array(TicketRecord),
       handler: async (input, ctx) => {

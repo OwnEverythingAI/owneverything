@@ -29,6 +29,7 @@ import {
   createReadOnlyMcpServer,
   invalidInputMessage,
   leanSchema,
+  serverInstructions,
   readOnlyActions,
   readOnlyTools,
   toMcpToolName,
@@ -984,4 +985,93 @@ test("rejected input names up to eight fields and never a value", () => {
     .strictObject(Object.fromEntries("abcdefghij".split("").map((k) => [k, z.string()])))
     .safeParse({});
   assert.match(invalidInputMessage(many.error!), /; and 2 more$/);
+});
+
+test("a read is presented for a model: the tool advertises AI defaults, detail and its result; the action's contract is unchanged", async () => {
+  const session = await connect(member(["fixture:read", "fixture:propose", "fixture:items"]));
+  try {
+    const { tools } = await session.client.listTools();
+    const tool = tools.find((t) => t.name === "fixture_item_search")!;
+    const properties = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
+    // The tool advertises the default an AI caller gets, not the action's own.
+    assert.equal(properties["limit"]!["default"], 2);
+    assert.deepEqual(properties["detail"]!["enum"], ["concise", "detailed"]);
+    assert.equal(properties["detail"]!["default"], "concise");
+    assert.deepEqual(tool._meta, { "anthropic/alwaysLoad": true });
+    // What it returns is declared: the presented result, with detailed-only fields optional.
+    const output = tool.outputSchema as {
+      type: string;
+      properties: { rows: { items: { required: string[]; properties: object } } };
+    };
+    assert.equal(output.type, "object");
+    assert.deepEqual(output.properties.rows.items.required, ["id", "name"]);
+    assert.deepEqual(Object.keys(output.properties.rows.items.properties).sort(), [
+      "id",
+      "name",
+      "note",
+      "ownerId",
+    ]);
+    // Only a tool shaped for a model declares its result: declaring every
+    // read's output would grow the tool list by about three quarters.
+    assert.equal(tools.find((t) => t.name === "fixture_echo")!.outputSchema, undefined);
+    assert.equal(tools.find((t) => t.name === "fixture_company_propose")!.outputSchema, undefined);
+    assert.equal(tools.find((t) => t.name === "fixture_echo")!._meta, undefined);
+
+    const wrong = await session.client.callTool({
+      name: "fixture_item_search",
+      arguments: { detail: "everything" },
+    });
+    assert.equal(wrong.isError, true);
+    assert.deepEqual(wrong.content, [
+      { type: "text", text: 'INVALID_INPUT: detail: expected "concise" or "detailed"' },
+    ]);
+
+    // The action's own contract is as it was: its default page and no detail field.
+    const described = session.platform.actions
+      .describe()
+      .find((a) => a.name === "fixture.item.search")!;
+    assert.equal(
+      (described.inputSchema as { properties: Record<string, { default?: number }> })
+        .properties["limit"]!.default,
+      5,
+    );
+    assert.equal(
+      (described.inputSchema as { properties: Record<string, unknown> }).properties["detail"],
+      undefined,
+    );
+  } finally {
+    await session.close();
+  }
+});
+
+test("the instructions name the caller's apps and the tools to start with, most useful first", async () => {
+  const session = await connect(member(["fixture:read", "fixture:propose", "fixture:items"]));
+  try {
+    const text = session.client.getInstructions()!;
+    const { tools } = await session.client.listTools();
+    assert.equal(text, serverInstructions(tools, true));
+    const [what, naming, start] = text.split("\n\n");
+    assert.match(what!, /^OwnEverything: .* Tools act as you/);
+    assert.match(naming!, /Apps available to you: fixture\./);
+    assert.match(naming!, /such as fixture_item_search or /);
+    assert.equal(start, "Start with:\n- fixture_item_search: Find fixture items.");
+    assert.match(text, /\{ retryKey, input \}/);
+    assert.match(text, /expectedVersion/);
+    assert.match(text, /prompts are ready-made starts/);
+    // Claude Code cuts server instructions at 4,096 characters.
+    assert.ok(text.length < 2000, String(text.length));
+  } finally {
+    await session.close();
+  }
+
+  const worker = await connect(agent(["fixture:read", "fixture:propose"]));
+  try {
+    const text = worker.client.getInstructions()!;
+    assert.match(text, /fixed permissions granted to this agent/);
+    assert.match(text, /pending approval/);
+    assert.doesNotMatch(text, /Start with:/);
+    assert.doesNotMatch(text, /Prompts:/);
+  } finally {
+    await worker.close();
+  }
 });

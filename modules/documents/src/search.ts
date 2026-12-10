@@ -19,6 +19,8 @@ export function registerDocumentSearch(actions: ActionRegistry) {
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
+    // A member's AI client starts most work here (ADR 0076).
+    agent: { alwaysLoad: true },
     input: SearchDocuments,
     output: DocumentSearchPage,
     authorize: async (_input, ctx) => {

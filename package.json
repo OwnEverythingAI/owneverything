@@ -31,6 +31,7 @@
     "package:installation": "node scripts/package-installation.mjs",
     "test:plugin-packages": "node tests/plugin-packages/run.mjs",
     "test:operating-loop": "node tests/operating-loop/run.mjs",
+    "test:mcp-surface": "node tests/mcp-surface/run.mjs",
     "test:e2e:setup": "pnpm --filter @owneverything/web test:e2e:setup",
     "preview:seed": "pnpm --filter @owneverything/web exec tsx scripts/seed-preview.ts",
     "test:package-tarballs": "node scripts/verify-package-tarballs.mjs",
