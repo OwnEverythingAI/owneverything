@@ -23,6 +23,7 @@ import {
   type ActionContext,
   type ActionRegistry,
 } from "@owneverything/core";
+import { dealSearchForAgents } from "./agent-view.ts";
 import { companyProfiles, contactProfiles, deals } from "./schema.ts";
 import {
   buildFilterCondition,
@@ -307,11 +308,12 @@ export function registerCrmQueries(actions: ActionRegistry) {
   actions.register("crm", {
     name: "crm.deal.search",
     description:
-      "Search deal names with server-side stage, owner, company, close-date, value, and custom attribute filters, sorting, and ID/offset pagination. Related company/contact names participate only when their read permissions are granted.",
+      "Search deal names with server-side stage, owner, company, close-date, value, and custom attribute filters, sorting, and ID/offset pagination. Related company/contact names participate only when their read permissions are granted. A null nextCursor and nextOffset mean there are no more.",
     permission: "deal:read",
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
+    agent: dealSearchForAgents,
     input: SearchDeals,
     output: DealSearchPage,
     authorize: authorized,

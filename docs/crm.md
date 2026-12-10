@@ -111,7 +111,13 @@ new fields keep their stored values on update.
 
 `crm.deal.search` filters on the server by stage, owner (`mine`, `unassigned`
 or a member), company, close-date range and value range. A value range needs a
-currency, because amounts in different currencies are never compared.
+currency, because amounts in different currencies are never compared. Over MCP
+the same action is presented for a model
+([ADR 0076](adr/0076-tools-presented-for-a-model.md)): 20 deals unless `limit`
+is passed, and concise rows (name, company, contact and owner names, stage,
+value, close date, `id` and `version`) unless `detail: "detailed"` is. It is
+the one way a member's AI client finds deals; `crm.deal.list` stays in the
+browser.
 `crm.deal.summary` totals the matching deals per stage and per currency, and
 `crm.deal.forecast` sums open deals per owner and per expected close month
 (plus `earlier` and `undated`) as value and weighted value. Totals are decimal

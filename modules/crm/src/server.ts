@@ -1000,10 +1000,12 @@ export function registerCrmActions(
   registry.register("crm", {
     name: "crm.deal.list",
     description:
-      "List deals ordered by ID; pass the final ID as after to continue.",
+      "List deals ordered by ID; pass the final ID as after to continue. A member's AI client uses crm.deal.search, which filters and names the company, contact and owner.",
     permission: "deal:read",
     mutation: false,
     riskTier: "read",
+    // One way to find deals on the Personal AI surface (ADR 0076).
+    personalAiCallable: false,
     input: ListRecords,
     output: z.array(DealRecord),
     handler: async (input, ctx) => {

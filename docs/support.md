@@ -129,6 +129,20 @@ tabs; the status filter lists every configured status. On `support.ticket.list`
 and bulk edits, `status` filters or sets by exact workflow key and
 `statusCategory` filters by workflow category.
 
+**Finding tickets.** `support.ticket.search` takes the list's filters (words
+in the subject or description, status, status category, priority, queue,
+assignment, SLA state, company, project) and returns the most recently changed
+tickets first, or the newest with `sort: "created"`: 20 unless you pass
+`limit`, the `total` that match, and `nextOffset` for the next page. A row is
+the ticket's own facts with the assignee's and company's names and the SLA
+state at request time, without the desk policy and SLA calendar a full record
+carries; read those with `support.ticket.get`. The company's name is null for
+a caller who cannot read companies. Over MCP the tool returns concise rows
+unless it is called with `detail: "detailed"`, and it is the one way a
+member's AI client finds tickets ([ADR 0076](adr/0076-tools-presented-for-a-model.md)).
+Paging is by offset, so a ticket that changes between pages can appear twice
+or be skipped; use `support.ticket.list` to walk every ticket once.
+
 **SLAs.** The calendar is one opening window per weekday in an IANA time zone.
 Daylight-saving changes follow the zone; **holidays are not supported**. The
 first SLA policy matching the queue (or any queue) and priority (or any)

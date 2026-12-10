@@ -69,6 +69,7 @@ export const manifest: PluginManifest = {
     "support.ticket.bulkUpdate",
     "support.ticket.get",
     "support.ticket.list",
+    "support.ticket.search",
     "support.ticket.recordReply",
     "support.ticket.merge",
     "support.ticket.unmerge",
