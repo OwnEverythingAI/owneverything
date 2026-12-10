@@ -57,8 +57,38 @@ maintainer procedure in `CONTRIBUTING.md`.
   notification opens the rule. Autonomous Agents still cannot publish. See
   [automations](docs/automations.md#build-one-with-your-ai).
 
+- **Tools presented for a model** (ADR 0076). A read action can declare an
+  `agent` presentation: `defaults` an AI caller gets when it leaves a field
+  out, a `present` function that returns a concise result unless the caller
+  passes `detail: "detailed"`, and the `output` schema of that result, which
+  the tool declares as `outputSchema` and returns as structured content. The
+  action's contract for the browser, the CLI and plugins does not change.
+  `AgentPresentation` and `AgentDetail` are in `@owneverything/core`.
+- `support.ticket.search`: tickets by the list's filters, most recently
+  changed first, 20 by default, with the assignee's and company's names, the
+  SLA state, the `total` that match and `nextOffset`. See
+  [support](docs/support.md).
+- `pnpm test:mcp-surface` checks what an AI client receives against budgets:
+  the tool list, the instructions, each prompt, and what every read returns by
+  default on the populated preview. See [MCP](docs/mcp.md#checking-the-surface).
+
 ### Changed
 
+- Over MCP, `crm.deal.search` returns 20 concise rows by default in place of
+  50 full ones, and takes `detail` (ADR 0076). On the populated preview the
+  default result goes from about 36,000 characters to 6,000. Pass `limit` and
+  `detail: "detailed"` for what it returned before. Through `/api/actions` it
+  is unchanged.
+- `support.ticket.list` and `crm.deal.list` are no longer offered through a
+  Personal AI Connection, which finds tickets with `support.ticket.search`
+  (about 7,000 characters by default on the preview, where the list returned
+  85,000) and deals with `crm.deal.search` (ADR 0076). The browser, agent
+  credentials and their contracts are unchanged.
+- The MCP server's instructions are generated for the caller: its apps, the
+  tools to start with, and how reading and changing work (ADR 0076).
+  `memory.entry.search`, `projects.task.search`, `documents.document.search`
+  and `workspace.member.list` ask a client that defers tool definitions to
+  keep them loaded.
 - Over MCP, input that fails validation now names each rejected field and
   what is wrong with it, in place of `INVALID_INPUT: Check the submitted
   fields` (ADR 0074). A client that matched that sentence should match the
