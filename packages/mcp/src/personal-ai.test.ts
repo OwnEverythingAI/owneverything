@@ -442,9 +442,10 @@ test(
       const withClient = async <T>(
         secret: string,
         fn: (client: Client) => Promise<T>,
+        targetUrl: URL = endpoint,
       ): Promise<T> => {
         const client = new Client({ name: "personal-test", version: "1.0.0" });
-        const transport = new StreamableHTTPClientTransport(endpoint, {
+        const transport = new StreamableHTTPClientTransport(targetUrl, {
           requestInit: { headers: { authorization: `Bearer ${secret}` } },
         });
         await client.connect(transport);
@@ -456,13 +457,17 @@ test(
         }
       };
 
-      // Owner session: operational equivalence + annotations + security-admin blocked + edit-before-approve.
+      // Owner session: Hybrid progressive disclosure + operational equivalence + security-admin blocked + edit-before-approve.
       await withClient(ownerTok.secret, async (client) => {
         const { tools } = await client.listTools();
-        const names = tools.map((t) => t.name);
+        const hybridNames = tools.map((t) => t.name);
+        assert.ok(hybridNames.includes("actions_search"));
+        assert.ok(hybridNames.includes("actions_describe"));
+        assert.ok(hybridNames.includes("actions_read"));
+        assert.ok(hybridNames.includes("actions_run"));
+        assert.ok(hybridNames.includes("actions_run_destructive"));
 
-        // Included operational tools:
-        for (const expected of [
+        const expectedTools = [
           "crm_company_create",
           "crm_company_externalSend",
           "crm_company_delete",
@@ -473,12 +478,25 @@ test(
           "workspace_approval_approve",
           "workspace_approval_reject",
           "workspace_audit_list",
-        ]) {
+        ];
+        const describedExpected = JSON.parse(
+          textOf(
+            await client.callTool({
+              name: "actions_describe",
+              arguments: { actions: expectedTools },
+            }),
+          ),
+        ) as { actions: Array<{ name: string }>; notFound?: string[] };
+        const names = describedExpected.actions.map((a) => a.name);
+
+        // Included operational tools:
+        for (const expected of expectedTools) {
           assert.ok(names.includes(expected), `expected tool ${expected}`);
         }
+        assert.equal(describedExpected.notFound, undefined);
 
         // Excluded security-admin tools:
-        for (const blocked of [
+        const blockedTools = [
           "team_member_update",
           "team_invitation_create",
           "workspace_connection_create",
@@ -489,21 +507,40 @@ test(
           "workspace_personalToken_revoke",
           "workspace_app_enable",
           "agents_budget_configure",
-        ]) {
-          assert.ok(!names.includes(blocked), `did not expect admin tool ${blocked}`);
+        ];
+        const describedBlocked = JSON.parse(
+          textOf(
+            await client.callTool({
+              name: "actions_describe",
+              arguments: { actions: blockedTools },
+            }),
+          ),
+        ) as { actions: Array<{ name: string }>; notFound?: string[] };
+        assert.deepEqual(describedBlocked.actions, []);
+        assert.deepEqual(describedBlocked.notFound, blockedTools);
+        for (const blocked of blockedTools) {
+          assert.ok(!hybridNames.includes(blocked), `did not expect admin tool ${blocked}`);
         }
 
-        // Verify explicit destructiveHint & openWorldHint annotations.
-        const approveTool = tools.find((t) => t.name === "workspace_approval_approve")!;
-        assert.deepEqual(approveTool.annotations, {
-          readOnlyHint: false,
-          destructiveHint: true,
-          idempotentHint: true,
-          openWorldHint: true,
-        });
-        const deleteTool = tools.find((t) => t.name === "crm_company_delete")!;
-        assert.equal(deleteTool.annotations?.destructiveHint, true);
-        assert.equal(deleteTool.annotations?.openWorldHint, false);
+        // Verify explicit destructiveHint & openWorldHint annotations via `?tools=all`.
+        const allEndpoint = new URL(`${endpoint.href}?tools=all`);
+        await withClient(
+          ownerTok.secret,
+          async (allClient) => {
+            const { tools: allTools } = await allClient.listTools();
+            const approveTool = allTools.find((t) => t.name === "workspace_approval_approve")!;
+            assert.deepEqual(approveTool.annotations, {
+              readOnlyHint: false,
+              destructiveHint: true,
+              idempotentHint: true,
+              openWorldHint: true,
+            });
+            const deleteTool = allTools.find((t) => t.name === "crm_company_delete")!;
+            assert.equal(deleteTool.annotations?.destructiveHint, true);
+            assert.equal(deleteTool.annotations?.openWorldHint, false);
+          },
+          allEndpoint,
+        );
 
         // Calling a security-admin tool over MCP fails with ProtocolError (-32602).
         await assert.rejects(

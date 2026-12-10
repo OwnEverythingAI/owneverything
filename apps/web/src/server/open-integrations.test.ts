@@ -1052,7 +1052,18 @@ if (!process.env["DATABASE_URL"]) {
         let pendingApprovalId = "";
         try {
           const listed = await client.listTools();
-          const toolNames = listed.tools.map((tool) => tool.name);
+          const listedNames = listed.tools.map((tool) => tool.name);
+          assert.ok(listedNames.includes("actions_search"));
+          const extSearch = await client.callTool({
+            name: "actions_search",
+            arguments: { app: "ext" },
+          });
+          assert.equal(extSearch.isError, undefined);
+          const extSearchBody = JSON.parse(
+            (extSearch.content as { type: string; text?: string }[])[0]?.text ??
+              "{}",
+          ) as { actions: Array<{ name: string }> };
+          const toolNames = extSearchBody.actions.map((tool) => tool.name);
           assert.ok(toolNames.includes("ext_posthog_run_query"));
           assert.ok(toolNames.includes("ext_documenso_send_envelope"));
           assert.ok(toolNames.includes("ext_listmonk_send_campaign"));

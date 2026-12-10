@@ -375,9 +375,23 @@ test(
       assert.equal(mcpLoaded.body.length, DOCUMENT_BODY_MAX_LENGTH);
       assert.equal(mcpLoaded.version, 2);
 
-      // Personal AI can invoke documents_document_move
+      // Personal AI can discover and invoke documents_document_move in Hybrid mode
       const { tools } = await client.listTools();
-      assert.ok(tools.some((tool) => tool.name === "documents_document_move"));
+      assert.ok(tools.some((tool) => tool.name === "actions_search"));
+      const moveSearch = await client.callTool({
+        name: "actions_search",
+        arguments: { query: "document move" },
+      });
+      assert.equal(moveSearch.isError, undefined);
+      const moveSearchBody = JSON.parse(
+        (moveSearch.content as { type: string; text?: string }[])[0]?.text ??
+          "{}",
+      ) as { actions: Array<{ name: string }> };
+      assert.ok(
+        moveSearchBody.actions.some(
+          (tool) => tool.name === "documents_document_move",
+        ),
+      );
     } finally {
       await client.close();
       await transport.close();
