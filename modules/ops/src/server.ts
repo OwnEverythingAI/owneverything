@@ -1007,7 +1007,7 @@ export const serverPlugin: ServerPlugin = {
     actions.register("ops", {
       name: "ops.alert.linkTask",
       description:
-        "Link an alert to an existing Projects task, or create one titled with the alert title in the given project or the source's project. Uses Projects' own actions and validation; linking grants no task access.",
+        "Link an alert to an existing Projects task, or create one titled with the alert title in the given project (default: the source's project). Needs project:write.",
       permission: "ops:write",
       mutation: true,
       riskTier: "internal_write",

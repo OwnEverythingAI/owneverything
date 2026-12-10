@@ -14,7 +14,9 @@ logs, metrics, dashboards or charts. Raw telemetry is future work behind the
 
 ## Connect a monitoring tool
 
-A workspace owner does this in the browser. No server access is needed.
+A workspace owner does this in the browser. No server access is needed. Ops
+is a catalog app: enable it under **Catalog** first if it is not in the
+sidebar.
 
 1. Open **Ops → Alert sources** and choose **Add source**.
 2. Give it a name and a source key, such as `production`: 2–40 characters of
