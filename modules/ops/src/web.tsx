@@ -11,8 +11,8 @@ import {
   AlertPage,
   AlertSeverity,
   AlertSource,
+  AlertSourceCredential,
   AlertSummary,
-  OpsResult,
 } from "@owneverything/contracts";
 import {
   errorText,
@@ -607,7 +607,7 @@ function SourceForm({
         setBusy(true);
         setError("");
         try {
-          OpsResult.parse(
+          AlertSourceCredential.parse(
             source
               ? await actions.execute(
                   "ops.source.update",

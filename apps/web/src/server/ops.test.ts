@@ -1,25 +1,35 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq, like, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   AlertPage,
   AlertRecord,
   AlertSource,
+  AlertSourceCredential,
   IngestAlertResult,
+  LinkedAlertTask,
   OpsResult,
   PLUGIN_API_VERSION,
+  ProjectRecord,
+  TaskRecord,
+  TaskSearchResult,
   TicketRecord,
 } from "@owneverything/contracts";
 import {
   actionReceipts,
   coreSchema,
+  setWorkspaceAppEnabled,
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
-import { serverPlugin as ops } from "@owneverything/mod-ops/server";
+import {
+  serverPlugin as ops,
+  storedSourceSecrets,
+} from "@owneverything/mod-ops/server";
 import { createOpsAlertHandler, signAlert } from "@owneverything/mod-ops/webhook";
+import { serverPlugin as projects } from "@owneverything/mod-projects/server";
 import { serverPlugin as support } from "@owneverything/mod-support/server";
 import {
   call,
@@ -45,8 +55,13 @@ const alert = (fields: object = {}) => ({
   timestamp: "2026-10-31T08:00:00Z",
   ...fields,
 });
+// The permissions the webhook adapter gives its service principal.
 const ingestService = (organizationId: string) =>
-  servicePrincipal(organizationId, ["ops:ingest", "support:write"], "ops.alerts");
+  servicePrincipal(
+    organizationId,
+    ["ops:ingest", "project:read", "project:write", "support:write"],
+    "ops.alerts",
+  );
 
 async function fixture(plugins: ServerPlugin[] = [ops, support]) {
   const t = await createTestPlatform({
@@ -69,7 +84,7 @@ async function fixture(plugins: ServerPlugin[] = [ops, support]) {
       .execute("ops.alert.ingest", { sourceKey, alert: alert(fields) }, service, key)
       .then((value) => IngestAlertResult.parse(value));
   const source = async (fields: object = {}) =>
-    OpsResult.parse(
+    AlertSourceCredential.parse(
       await asOwner("ops.source.create", {
         key: "production",
         name: "Production monitoring",
@@ -133,7 +148,7 @@ test(
       // A resolution for a fingerprint never seen is acknowledged without a record.
       assert.deepEqual(
         await f.ingest({ fingerprint: "never-seen", status: "resolved" }),
-        { alertId: null, applied: false, change: null, ticketId: null },
+        { alertId: null, applied: false, change: null, ticketId: null, taskId: null },
       );
       const events = await f.platform.db
         .select()
@@ -389,7 +404,7 @@ test(
       assert.equal(tickets[0]?.status, "open");
       assert.deepEqual(
         await f.asOwner("ops.alert.summary", {}),
-        { firing: 2, firingWithoutTicket: 1 },
+        { firing: 2, firingWithoutTicket: 1, firingUnlinked: 1 },
       );
     } finally {
       await f.close();
@@ -587,59 +602,96 @@ test(
   },
 );
 
+const today = () => new Date().toISOString().slice(0, 10);
+const alertReference = (id: string | null) => ({ module: "ops", type: "alert", id });
+
+/** Sends one signed delivery through the webhook adapter, as a monitoring tool would. */
+function sender(
+  handle: ReturnType<typeof createOpsAlertHandler>,
+  secret: string,
+  sourceKey = "production",
+) {
+  return (fields: object = {}) => {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const payload = JSON.stringify(alert(fields));
+    return handle(
+      new Request(`https://example.test/api/ops/alerts/${sourceKey}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-owneverything-timestamp": timestamp,
+          "x-owneverything-signature": signAlert(secret, timestamp, payload),
+        },
+        body: payload,
+      }),
+      sourceKey,
+    );
+  };
+}
+
+// ADR 0042 rule 8, restated by ADR 0079: a target app that is missing or
+// disabled never costs the alert. Before ADR 0079 this delivery was rejected
+// with 403 and nothing was recorded.
 test(
-  "ops.alert.ingest and createOpsAlertHandler reject auto-ticket when support is disabled without writing tickets",
+  "ingest records the alert and skips the ticket or task while the target app is disabled",
   skipWithoutDatabase(),
   async () => {
     const t = await createTestPlatform({
-      plugins: [ops, support],
+      plugins: [ops, support, projects],
       enableApps: ["ops"],
     });
     try {
       const owner = await createMember(t.platform, t.organizationId, "owner", {
         rolePermissions,
       });
-      await call(t.platform, owner.principal)("ops.source.create", {
-        key: "production",
-        name: "Production monitoring",
-        autoTicket: true,
-        ticketSeverity: "critical",
-      });
-      const secret = "disposable-alert-secret-for-disabled-support-test";
-      const handle = createOpsAlertHandler(t.platform.runtime, {
-        sources: [{ key: "production", organizationId: t.organizationId, secret }],
-      });
-      const timestamp = String(Math.floor(Date.now() / 1000));
-      const payload = JSON.stringify(alert({ fingerprint: "disabled-support" }));
-      const response = await handle(
-        new Request("https://example.test/api/ops/alerts/production", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-owneverything-timestamp": timestamp,
-            "x-owneverything-signature": signAlert(secret, timestamp, payload),
-          },
-          body: payload,
+      const asOwner = call(t.platform, owner.principal);
+      const source = AlertSourceCredential.parse(
+        await asOwner("ops.source.create", {
+          key: "production",
+          name: "Production monitoring",
+          autoTicket: true,
+          ticketSeverity: "critical",
         }),
-        "production",
       );
-      assert.equal(response.status, 403);
-      assert.deepEqual(await response.json(), {
-        error: "Alert source is not accepting deliveries",
-      });
-
-      const [ticketRow] = (await t.platform.db.execute(
-        sql`select count(*)::int as n from support_tickets where organization_id = ${t.organizationId}`,
-      )) as Array<{ n: number }>;
-      assert.equal(ticketRow?.n, 0);
-      assert.equal(
-        AlertPage.parse(
-          await call(t.platform, owner.principal)("ops.alert.list", {}),
-        ).rows.length,
-        0,
+      const secret = "disposable-alert-secret-for-disabled-support-test";
+      const send = sender(
+        createOpsAlertHandler(t.platform.runtime, {
+          sources: [{ key: "production", organizationId: t.organizationId, secret }],
+        }),
+        secret,
       );
+      const response = await send({ fingerprint: "disabled-support" });
+      assert.equal(response.status, 200);
+      const delivered = (await response.json()) as { applied: boolean; alertId: string };
+      assert.equal(delivered.applied, true);
 
+      const tickets = async () =>
+        (
+          (await t.platform.db.execute(
+            sql`select count(*)::int as n from support_tickets where organization_id = ${t.organizationId}`,
+          )) as Array<{ n: number }>
+        )[0]?.n;
+      assert.equal(await tickets(), 0);
+      const read = async (id: string | null) =>
+        AlertRecord.parse(await asOwner("ops.alert.get", { id }));
+      let record = await read(delivered.alertId);
+      assert.equal(record.status, "firing");
+      assert.deepEqual(record.ticketIds, []);
+      // The skip is stored on the alert for a person to see.
+      assert.equal(record.ticketSkipped, "app_unavailable");
+      assert.equal(record.taskSkipped, null);
+
+      // Once Support is enabled, the next firing delivery opens the ticket and clears the note.
       await enableApps(t.platform, t.organizationId, ["support"]);
+      const repeated = await send({
+        fingerprint: "disabled-support",
+        timestamp: "2026-10-31T08:05:00Z",
+      });
+      assert.equal(repeated.status, 200);
+      assert.equal(await tickets(), 1);
+      record = await read(delivered.alertId);
+      assert.equal(record.ticketIds.length, 1);
+      assert.equal(record.ticketSkipped, null);
       const ingested = IngestAlertResult.parse(
         await t.platform.runtime.execute(
           "ops.alert.ingest",
@@ -653,12 +705,507 @@ test(
       );
       assert.equal(ingested.applied, true);
       assert.ok(ingested.ticketId);
-      const [afterEnableRow] = (await t.platform.db.execute(
-        sql`select count(*)::int as n from support_tickets where organization_id = ${t.organizationId}`,
-      )) as Array<{ n: number }>;
-      assert.equal(afterEnableRow?.n, 1);
+      assert.equal(await tickets(), 2);
+
+      // The same holds for Projects: disabled after the source was configured.
+      const project = ProjectRecord.parse(
+        await asOwner("projects.project.create", { name: "Platform incidents" }),
+      );
+      await asOwner("ops.source.update", {
+        id: source.id,
+        expectedVersion: source.version,
+        autoTicket: false,
+        autoTask: true,
+        taskSeverity: "critical",
+        taskProjectId: project.id,
+      });
+      await setWorkspaceAppEnabled(t.platform.db, t.organizationId, "projects", false);
+      const skipped = await send({ fingerprint: "disabled-projects" });
+      assert.equal(skipped.status, 200);
+      const skippedId = ((await skipped.json()) as { alertId: string }).alertId;
+      record = await read(skippedId);
+      assert.deepEqual(record.taskIds, []);
+      assert.equal(record.taskSkipped, "app_unavailable");
+      await setWorkspaceAppEnabled(t.platform.db, t.organizationId, "projects", true);
+      assert.equal(
+        (
+          await send({
+            fingerprint: "disabled-projects",
+            timestamp: "2026-10-31T08:05:00Z",
+          })
+        ).status,
+        200,
+      );
+      record = await read(skippedId);
+      assert.equal(record.taskIds.length, 1);
+      assert.equal(record.taskSkipped, null);
+
+      // A project that no longer exists is a refusal by Projects, not a lost alert.
+      await t.platform.db.execute(
+        sql`update ops_sources set task_project_id = ${randomUUID()} where organization_id = ${t.organizationId} and id = ${source.id}`,
+      );
+      const refused = await send({ fingerprint: "missing-project" });
+      assert.equal(refused.status, 200);
+      record = await read(((await refused.json()) as { alertId: string }).alertId);
+      assert.deepEqual(record.taskIds, []);
+      assert.equal(record.taskSkipped, "refused");
     } finally {
       await t.close();
+    }
+  },
+);
+
+test(
+  "the task policy opens one Projects task titled with the alert title, as the intake service",
+  skipWithoutDatabase(),
+  async () => {
+    const f = await fixture([ops, support, projects]);
+    try {
+      const project = ProjectRecord.parse(
+        await f.asOwner("projects.project.create", { name: "Platform incidents" }),
+      );
+      await expectActionError(
+        f.source({ key: "no-project", autoTask: true }),
+        "INVALID_INPUT",
+        /Choose a project/,
+      );
+      await expectActionError(
+        f.source({ key: "bad-project", autoTask: true, taskProjectId: randomUUID() }),
+        "INVALID_INPUT",
+        /Project is not available/,
+      );
+      await f.source({
+        autoTask: true,
+        taskSeverity: "error",
+        taskProjectId: project.id,
+      });
+      const [listed] = z
+        .array(AlertSource)
+        .parse(await f.asOwner("ops.source.list", {}));
+      assert.equal(listed?.autoTask, true);
+      assert.equal(listed?.taskSeverity, "error");
+      assert.equal(listed?.taskProjectId, project.id);
+      assert.equal(listed?.lastDeliveryAt, null);
+
+      const warning = await f.ingest({ fingerprint: "disk", severity: "warning" });
+      assert.equal(warning.taskId, null);
+
+      // Sender text is untrusted: control characters never reach the task title.
+      const opened = await f.ingest({
+        title: "Error rate\u0007 above\n‮threshold",
+      });
+      assert.ok(opened.taskId);
+      assert.equal(opened.ticketId, null);
+      const task = TaskRecord.parse(
+        await f.asOwner("projects.task.get", { id: opened.taskId }),
+      );
+      assert.equal(task.title, "Error rate above threshold");
+      assert.equal(task.projectId, project.id);
+      assert.equal(task.priority, "urgent");
+      assert.equal(task.triageState, "pending");
+      assert.deepEqual(task.references, [alertReference(opened.alertId)]);
+      // Only the title is copied: the sender's text, labels and URL stay in Ops.
+      assert.ok(!JSON.stringify(task).includes("Private sender text"));
+      assert.ok(!JSON.stringify(task).includes("monitoring.example.test"));
+      // Projects records the service as the author of the task.
+      const activity = z
+        .array(z.object({ actor: z.object({ kind: z.string(), id: z.string() }) }))
+        .parse(await f.asOwner("projects.task.activity", { taskId: task.id }));
+      assert.deepEqual(activity.at(-1)?.actor, { kind: "service", id: "ops.alerts" });
+      let record = AlertRecord.parse(
+        await f.asOwner("ops.alert.get", { id: opened.alertId }),
+      );
+      assert.deepEqual(record.taskIds, [task.id]);
+      assert.equal(record.taskSkipped, null);
+
+      // Repeats, resolution and reopening find the linked task and never open a second.
+      await f.ingest({ timestamp: "2026-10-31T08:01:00Z" });
+      await f.ingest({ status: "resolved", timestamp: "2026-10-31T08:02:00Z" });
+      const reopened = await f.ingest({ timestamp: "2026-10-31T08:03:00Z" });
+      assert.equal(reopened.change, "reopened");
+      assert.equal(reopened.taskId, null);
+      const referencing = async (alertId: string | null) =>
+        TaskSearchResult.parse(
+          await f.asOwner("projects.task.search", {
+            reference: alertReference(alertId),
+            includeCompleted: true,
+            today: today(),
+          }),
+        ).rows;
+      assert.equal((await referencing(opened.alertId)).length, 1);
+      assert.deepEqual(await f.asOwner("ops.alert.summary", {}), {
+        firing: 2,
+        firingWithoutTicket: 2,
+        firingUnlinked: 1,
+      });
+
+      // A task that already references the alert is adopted instead of duplicated.
+      const quiet = await f.ingest({ fingerprint: "queue", severity: "warning" });
+      const byHand = TaskRecord.parse(
+        await f.asOwner("projects.task.create", {
+          projectId: project.id,
+          title: "Investigate the queue",
+          references: [alertReference(quiet.alertId)],
+        }),
+      );
+      const escalated = await f.ingest({
+        fingerprint: "queue",
+        severity: "critical",
+        timestamp: "2026-10-31T08:05:00Z",
+      });
+      assert.equal(escalated.taskId, byHand.id);
+      assert.equal((await referencing(quiet.alertId)).length, 1);
+      record = AlertRecord.parse(
+        await f.asOwner("ops.alert.get", { id: quiet.alertId }),
+      );
+      assert.deepEqual(record.taskIds, [byHand.id]);
+
+      // Events and receipts stay metadata only.
+      const published = await f.platform.db
+        .select()
+        .from(coreSchema.outbox)
+        .where(eq(coreSchema.outbox.organizationId, f.organizationId));
+      const stored = JSON.stringify([
+        published.filter((e) => /^(ops|projects)\./.test(e.type)),
+        await f.platform.db
+          .select()
+          .from(actionReceipts)
+          .where(
+            and(
+              eq(actionReceipts.organizationId, f.organizationId),
+              eq(actionReceipts.action, "ops.alert.ingest"),
+            ),
+          ),
+      ]);
+      assert.ok(!stored.includes("Error rate"));
+      assert.ok(!stored.includes("Private sender text"));
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "people create or link a Projects task from an alert through Projects' public actions",
+  skipWithoutDatabase(),
+  async () => {
+    const f = await fixture([ops, support, projects]);
+    try {
+      const project = ProjectRecord.parse(
+        await f.asOwner("projects.project.create", { name: "Platform incidents" }),
+      );
+      const source = await f.source();
+      const { alertId } = await f.ingest();
+      const asEditor = call(f.platform, f.editor.principal);
+      const read = async () =>
+        AlertRecord.parse(await asEditor("ops.alert.get", { id: alertId }));
+      const first = await read();
+      await expectActionError(
+        call(f.platform, f.viewer.principal)("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: first.version,
+          task: { kind: "new", projectId: project.id },
+        }),
+        "FORBIDDEN",
+      );
+      // Neither the request nor the source names a project.
+      await expectActionError(
+        asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: first.version,
+          task: { kind: "new" },
+        }),
+        "INVALID_INPUT",
+        /Choose a project/,
+      );
+      await expectActionError(
+        asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: first.version,
+          task: { kind: "existing", taskId: randomUUID() },
+        }),
+        "NOT_FOUND",
+      );
+      const created = LinkedAlertTask.parse(
+        await asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: first.version,
+          task: { kind: "new", projectId: project.id },
+        }),
+      );
+      const task = TaskRecord.parse(
+        await asEditor("projects.task.get", { id: created.taskId }),
+      );
+      assert.equal(task.title, "Error rate above threshold");
+      assert.equal(task.priority, "urgent");
+      // A person decided to create it, so it does not wait in triage.
+      assert.equal(task.triageState, null);
+      assert.deepEqual(task.references, [alertReference(alertId)]);
+      await expectActionError(
+        asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: first.version,
+          task: { kind: "new", projectId: project.id },
+        }),
+        "CONFLICT",
+      );
+
+      // An existing task gains the alert among its linked records.
+      const existing = TaskRecord.parse(
+        await asEditor("projects.task.create", {
+          projectId: project.id,
+          title: "Follow up with the on-call engineer",
+        }),
+      );
+      const linked = LinkedAlertTask.parse(
+        await asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: created.version,
+          task: { kind: "existing", taskId: existing.id },
+        }),
+      );
+      assert.equal(linked.taskId, existing.id);
+      assert.deepEqual(
+        TaskRecord.parse(await asEditor("projects.task.get", { id: existing.id }))
+          .references,
+        [alertReference(alertId)],
+      );
+      await expectActionError(
+        asEditor("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: linked.version,
+          task: { kind: "existing", taskId: existing.id },
+        }),
+        "CONFLICT",
+        /already linked/,
+      );
+      assert.deepEqual(
+        [...(await read()).taskIds].sort(),
+        [created.taskId, existing.id].sort(),
+      );
+
+      // With a project on the source, "new" needs no project of its own.
+      await f.asOwner("ops.source.update", {
+        id: source.id,
+        expectedVersion: source.version,
+        taskProjectId: project.id,
+      });
+      const next = await f.ingest({ fingerprint: "second" });
+      const second = AlertRecord.parse(
+        await asEditor("ops.alert.get", { id: next.alertId }),
+      );
+      const defaulted = LinkedAlertTask.parse(
+        await asEditor("ops.alert.linkTask", {
+          id: second.id,
+          expectedVersion: second.version,
+          task: { kind: "new" },
+        }),
+      );
+      assert.equal(
+        TaskRecord.parse(await asEditor("projects.task.get", { id: defaulted.taskId }))
+          .projectId,
+        project.id,
+      );
+    } finally {
+      await f.close();
+    }
+    // Ops still composes without Projects, and says so.
+    const bare = await fixture([ops]);
+    try {
+      await expectActionError(
+        bare.source({ autoTask: true, taskProjectId: randomUUID() }),
+        "INVALID_INPUT",
+        /Projects is not installed/,
+      );
+      await bare.source();
+      const { alertId } = await bare.ingest();
+      await expectActionError(
+        bare.asOwner("ops.alert.linkTask", {
+          id: alertId,
+          expectedVersion: 1,
+          task: { kind: "new", projectId: randomUUID() },
+        }),
+        "INVALID_INPUT",
+        /Projects is not installed/,
+      );
+    } finally {
+      await bare.close();
+    }
+  },
+);
+
+const encryptionEnv = [
+  "OWNEVERYTHING_OPS_ENCRYPTION_KEY",
+  "OWNEVERYTHING_APP_ENCRYPTION_KEY",
+  "OWNEVERYTHING_AUTH_SECRET",
+] as const;
+/** Runs with exactly this encryption environment, then restores the previous one. */
+async function withEncryption(key: string | null, run: () => Promise<void>) {
+  const before = encryptionEnv.map((name) => process.env[name]);
+  for (const name of encryptionEnv) delete process.env[name];
+  if (key) process.env["OWNEVERYTHING_OPS_ENCRYPTION_KEY"] = key;
+  try {
+    await run();
+  } finally {
+    encryptionEnv.forEach((name, index) => {
+      if (before[index] === undefined) delete process.env[name];
+      else process.env[name] = before[index];
+    });
+  }
+}
+
+test(
+  "a source's signing secret is generated, sealed, shown once, verified and rotated",
+  skipWithoutDatabase(),
+  async () => {
+    const f = await fixture();
+    try {
+      await withEncryption(randomBytes(32).toString("base64"), async () => {
+        const createKey = randomUUID();
+        const input = { key: "production", name: "Production monitoring" };
+        const created = AlertSourceCredential.parse(
+          await f.asOwner("ops.source.create", input, createKey),
+        );
+        const secret = created.secret!;
+        assert.match(secret, /^oeops_[A-Za-z0-9_-]{43}$/);
+        // A replay of the same request never returns the secret again.
+        assert.deepEqual(
+          await f.asOwner("ops.source.create", input, createKey),
+          { id: created.id, version: created.version },
+        );
+        const sources = async () =>
+          z.array(AlertSource).parse(await f.asOwner("ops.source.list", {}));
+        let [listed] = await sources();
+        assert.equal(listed?.hasSecret, true);
+        assert.equal(listed?.lastDeliveryAt, null);
+
+        const stored = storedSourceSecrets(f.platform.db, f.organizationId);
+        const handle = createOpsAlertHandler(f.platform.runtime, { stored });
+        assert.equal((await sender(handle, secret)()).status, 200);
+        [listed] = await sources();
+        assert.ok(listed?.lastDeliveryAt);
+        assert.equal(
+          (await sender(handle, "a-wrong-secret-that-is-long-enough-to-sign")()).status,
+          401,
+        );
+        // An unregistered key is indistinguishable from a bad signature.
+        assert.equal((await sender(handle, secret, "unknown")()).status, 401);
+
+        // A key in both places verifies against the stored secret only.
+        const hostSecret = "host-configured-secret-for-the-same-source-key";
+        const both = createOpsAlertHandler(f.platform.runtime, {
+          stored,
+          sources: [
+            { key: "production", organizationId: f.organizationId, secret: hostSecret },
+            { key: "legacy", organizationId: f.organizationId, secret: hostSecret },
+          ],
+        });
+        assert.equal((await sender(both, hostSecret)()).status, 401);
+        assert.equal(
+          (await sender(both, secret)({ fingerprint: "both" })).status,
+          200,
+        );
+
+        // Another workspace's adapter cannot verify with this workspace's secret.
+        const elsewhere = createOpsAlertHandler(f.platform.runtime, {
+          stored: storedSourceSecrets(f.platform.db, randomUUID()),
+        });
+        assert.equal((await sender(elsewhere, secret)()).status, 401);
+
+        await expectActionError(
+          call(f.platform, {
+            ...f.editor.principal,
+            permissions: [...f.editor.principal.permissions, "ops:configure"],
+          })("ops.source.rotateSecret", {
+            id: created.id,
+            expectedVersion: created.version,
+          }),
+          "FORBIDDEN",
+          /owner/,
+        );
+        const rotated = AlertSourceCredential.parse(
+          await f.asOwner("ops.source.rotateSecret", {
+            id: created.id,
+            expectedVersion: created.version,
+          }),
+        );
+        assert.ok(rotated.secret && rotated.secret !== secret);
+        assert.equal(rotated.version, created.version + 1);
+        await expectActionError(
+          f.asOwner("ops.source.rotateSecret", {
+            id: created.id,
+            expectedVersion: created.version,
+          }),
+          "CONFLICT",
+        );
+        // The replaced secret stops verifying at once.
+        assert.equal(
+          (await sender(handle, secret)({ fingerprint: "after-rotation" })).status,
+          401,
+        );
+        assert.equal(
+          (await sender(handle, rotated.secret)({ fingerprint: "after-rotation" }))
+            .status,
+          200,
+        );
+
+        // The sealed value is bound to its source: copied onto another row it does not open.
+        const other = AlertSourceCredential.parse(
+          await f.asOwner("ops.source.create", { key: "staging", name: "Staging" }),
+        );
+        await f.platform.db.execute(
+          sql`update ops_sources set encrypted_secret = (select encrypted_secret from ops_sources where id = ${created.id}), secret_version = (select secret_version from ops_sources where id = ${created.id}) where id = ${other.id}`,
+        );
+        assert.equal(await stored.secret("staging"), null);
+        assert.equal(
+          (await sender(handle, rotated.secret, "staging")()).status,
+          401,
+        );
+        assert.equal((await sender(handle, other.secret!, "staging")()).status, 401);
+
+        // No read, event, receipt or stored row carries a plaintext secret.
+        const rows = await f.platform.db.execute(
+          sql`select * from ops_sources where organization_id = ${f.organizationId}`,
+        );
+        const everything = JSON.stringify([
+          await sources(),
+          rows,
+          await f.platform.db
+            .select()
+            .from(coreSchema.outbox)
+            .where(eq(coreSchema.outbox.organizationId, f.organizationId)),
+          await f.platform.db
+            .select()
+            .from(actionReceipts)
+            .where(eq(actionReceipts.organizationId, f.organizationId)),
+        ]);
+        for (const value of [secret, rotated.secret, other.secret!])
+          assert.ok(!everything.includes(value));
+        assert.ok(!JSON.stringify(await sources()).includes("encrypted"));
+
+        // A source with no stored secret keeps verifying against host configuration.
+        await withEncryption(null, async () => {
+          const legacy = AlertSourceCredential.parse(
+            await f.asOwner("ops.source.create", { key: "legacy", name: "Legacy" }),
+          );
+          assert.equal(legacy.secret, undefined);
+          assert.equal(
+            (await sources()).find((s) => s.key === "legacy")?.hasSecret,
+            false,
+          );
+          assert.equal((await sender(both, hostSecret, "legacy")()).status, 200);
+          await expectActionError(
+            f.asOwner("ops.source.rotateSecret", {
+              id: legacy.id,
+              expectedVersion: legacy.version,
+            }),
+            "INVALID_INPUT",
+            /Secret storage is not configured/,
+          );
+        });
+      });
+    } finally {
+      await f.close();
     }
   },
 );

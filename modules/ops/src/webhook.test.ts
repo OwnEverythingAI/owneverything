@@ -83,7 +83,7 @@ test("signatures cover the exact bytes, the timestamp window and the bound sourc
   assert.deepEqual(principal, {
     organizationId: "workspace-a",
     actor: { kind: "service", id: "ops.alerts" },
-    permissions: ["ops:ingest", "support:write"],
+    permissions: ["ops:ingest", "project:read", "project:write", "support:write"],
   });
   assert.match(String(retryKey), /^ops:production:[a-f0-9]{64}$/);
 
@@ -215,4 +215,88 @@ test("acknowledges only after the action commits and maps failures without leaki
     assert.ok(!text.includes("hunter2"));
     assert.ok(!text.includes("Private sender text"));
   }
+});
+
+test("a stored secret verifies its source and takes precedence over a host binding", async () => {
+  const storedSecret = "oeops_stored-secret-for-unit-tests-0123456789abcdef";
+  const lookups: string[] = [];
+  const stored = {
+    organizationId: "workspace-stored",
+    async secret(sourceKey: string) {
+      lookups.push(sourceKey);
+      return sourceKey === "production" || sourceKey === "selfserve"
+        ? storedSecret
+        : null;
+    },
+  };
+  const body = JSON.stringify(alert);
+  const { calls, runtime } = recorder();
+
+  // Stored secrets alone are a complete configuration.
+  const selfServe = createOpsAlertHandler(runtime, { stored }, () => now);
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "selfserve")).status,
+    200,
+  );
+  assert.equal(
+    (calls[0]![2] as { organizationId: string }).organizationId,
+    "workspace-stored",
+  );
+  assert.equal((await selfServe(request(body), "selfserve")).status, 401);
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "unknown")).status,
+    401,
+  );
+  // A malformed key or signature is refused before any lookup.
+  lookups.length = 0;
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "Not A Key")).status,
+    401,
+  );
+  assert.equal(
+    (await selfServe(request(body, { signature: "v1=nothex" }), "selfserve")).status,
+    401,
+  );
+  assert.deepEqual(lookups, []);
+
+  // "production" is in both places: only the stored secret verifies it.
+  const both = createOpsAlertHandler(runtime, { ...config, stored }, () => now);
+  assert.equal((await both(request(body), "production")).status, 401);
+  assert.equal(
+    (await both(request(body, { key: storedSecret }), "production")).status,
+    200,
+  );
+  // "staging" has no stored secret, so its host binding still applies.
+  assert.equal(
+    (
+      await both(
+        request(body, { key: "another-disposable-alert-secret-for-tests" }),
+        "staging",
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (calls.at(-1)![2] as { organizationId: string }).organizationId,
+    "workspace-b",
+  );
+
+  // A store that cannot be read is retryable and echoes nothing.
+  const failing = createOpsAlertHandler(
+    runtime,
+    {
+      stored: {
+        organizationId: "workspace-stored",
+        secret: async () => {
+          throw new Error("database password=hunter2 unavailable");
+        },
+      },
+    },
+    () => now,
+  );
+  const unavailable = await failing(request(body), "production");
+  assert.equal(unavailable.status, 503);
+  assert.ok(!(await unavailable.text()).includes("hunter2"));
+  // Neither host bindings nor stored secrets is not a configuration.
+  assert.throws(() => createOpsAlertHandler(runtime, {} as never));
 });

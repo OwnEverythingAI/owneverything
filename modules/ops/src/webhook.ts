@@ -29,6 +29,24 @@ export const OpsAlertWebhookConfig = z.strictObject({
     ),
 });
 
+/**
+ * Signing secrets stored with the sources of one workspace (ADR 0079), as
+ * `storedSourceSecrets` from `@owneverything/mod-ops/server` provides them.
+ * `secret` resolves to null for a key with no stored secret.
+ */
+export interface StoredAlertSecrets {
+  organizationId: string;
+  secret(sourceKey: string): Promise<string | null>;
+}
+/**
+ * At least one of the two. A key with a stored secret verifies against it
+ * alone; a host binding applies only to a key that has no stored secret, so
+ * rotating in the workspace always retires the secret it replaces.
+ */
+export type OpsAlertHandlerConfig =
+  | (z.input<typeof OpsAlertWebhookConfig> & { stored?: StoredAlertSecrets })
+  | { sources?: undefined; stored: StoredAlertSecrets };
+
 /** The signature a sender computes: HMAC-SHA256 over `v1:<timestamp>:` followed by the exact body bytes. */
 export function signAlert(secret: string, timestamp: string, body: Uint8Array | string) {
   return `v1=${createHmac("sha256", secret).update(`v1:${timestamp}:`).update(body).digest("hex")}`;
@@ -52,25 +70,46 @@ function issues(error: z.ZodError) {
  */
 export function createOpsAlertHandler(
   runtime: Pick<ActionRuntime, "execute">,
-  configuration: z.input<typeof OpsAlertWebhookConfig>,
+  configuration: OpsAlertHandlerConfig,
   now = () => Date.now(),
 ) {
-  const config = OpsAlertWebhookConfig.parse(configuration);
-  const bindings = new Map(config.sources.map((s) => [s.key, s]));
+  const { stored, ...hostConfiguration } = configuration;
+  const bindings = new Map<string, z.infer<typeof OpsAlertSourceBinding>>();
+  // Host bindings are optional only when stored secrets are available.
+  if (hostConfiguration.sources || !stored)
+    for (const source of OpsAlertWebhookConfig.parse(hostConfiguration).sources)
+      bindings.set(source.key, source);
   return async (request: Request, sourceKey: string): Promise<Response> => {
     if (request.method !== "POST") return reply(405, { error: "POST required" });
-    const binding = bindings.get(sourceKey);
     const timestamp = request.headers.get("x-owneverything-timestamp") ?? "";
     const signature = request.headers.get("x-owneverything-signature") ?? "";
     // Unknown sources are indistinguishable from bad signatures.
     if (
-      !binding ||
       !/^\d{10}$/.test(timestamp) ||
       Math.abs(now() / 1000 - Number(timestamp)) >
         ALERT_SIGNATURE_WINDOW_SECONDS ||
-      !/^v1=[a-f0-9]{64}$/.test(signature)
+      !/^v1=[a-f0-9]{64}$/.test(signature) ||
+      !AlertSourceKey.safeParse(sourceKey).success
     )
       return reply(401, { error: "Invalid alert signature" });
+    let binding: { key: string; organizationId: string; secret: string } | undefined;
+    if (stored) {
+      let secret: string | null;
+      try {
+        secret = await stored.secret(sourceKey);
+      } catch {
+        // The store could not be read: retryable, and nothing about it is echoed.
+        return reply(503, { error: "Alert could not be recorded; retry" });
+      }
+      if (secret)
+        binding = {
+          key: sourceKey,
+          organizationId: stored.organizationId,
+          secret,
+        };
+    }
+    binding ??= bindings.get(sourceKey);
+    if (!binding) return reply(401, { error: "Invalid alert signature" });
     if (!request.headers.get("content-type")?.startsWith("application/json"))
       return reply(415, { error: "JSON required" });
     const declared = Number(request.headers.get("content-length") ?? "0");
@@ -115,8 +154,15 @@ export function createOpsAlertHandler(
     const principal = {
       organizationId: binding.organizationId,
       actor: { kind: "service" as const, id: OPS_ALERT_SERVICE },
-      // support:write lets the source's policy open a ticket through Support's public action.
-      permissions: ["ops:ingest", "support:write"],
+      // The source's policy opens a task or a ticket through Projects' and
+      // Support's public actions; project:read finds a task that already
+      // references the alert.
+      permissions: [
+        "ops:ingest",
+        "project:read",
+        "project:write",
+        "support:write",
+      ],
     };
     // Identical bytes are one delivery, however often the sender retries or re-signs them.
     const key = `ops:${binding.key}:${createHash("sha256").update(raw).digest("hex")}`;
