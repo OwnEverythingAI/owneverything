@@ -1242,7 +1242,7 @@ test(
             401,
           );
           assert.equal(
-            (await sender(guarded, rotated.secret)({ fingerprint: "key-changed" }))
+            (await sender(guarded, rotated.secret!)({ fingerprint: "key-changed" }))
               .status,
             401,
           );
