@@ -210,3 +210,31 @@ test("Class A curated packs ship digest-pinned, license-safe deploy blueprints a
     assert.equal(effectiveHttpToolRiskTier(tool, umami.trustTier), "read");
   }
 });
+
+test("no curated webhook keys deliveries on the id of the object its events update", () => {
+  // Deduplication is unique per workspace, app and delivery key. A webhook
+  // that takes that key from the linked object's id (a booking uid, a document
+  // id) accepts the first event for the object and drops every later one as a
+  // duplicate. A vendor without a per-delivery id names a field its payload
+  // does not carry, so the key falls back to a hash of the raw body.
+  for (const pack of Object.values(BUNDLED_INTEGRATION_PACKS)) {
+    for (const webhook of pack.inbound?.webhooks ?? []) {
+      if (webhook.events.length < 2) continue;
+      for (const event of webhook.events) {
+        const template = event.updateLink?.externalId;
+        if (!template) continue;
+        const objectIdPaths = [...template.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)]
+          .map((match) => match[1]!)
+          .map((expr) =>
+            expr.startsWith("extract.")
+              ? event.extract[expr.slice("extract.".length)]?.path
+              : expr,
+          );
+        assert.ok(
+          !objectIdPaths.includes(webhook.deliveryIdPath),
+          `${pack.id} webhook "${webhook.id}" uses ${webhook.deliveryIdPath} both as the delivery id and as the id of the object "${event.eventSlug}" updates`,
+        );
+      }
+    }
+  }
+});

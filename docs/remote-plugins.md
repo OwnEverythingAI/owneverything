@@ -284,3 +284,34 @@ In v0.5, external HTTP services can also connect using the **Standard External A
 - **Scoped `/api/mcp` callback & runtime gating**: Each webhook delivery provisions a short-lived `oe_run_` credential scoped strictly to `manifest.requestedActions`, enabled workspace apps, the responsible owner's role, and the app's `autonomyPolicy`. Disabling the external app or disabling `remote-plugins` in `/catalog` immediately blocks active credentials at `POST /api/mcp`.
 
 See `examples/reference-external-app/` for a minimal standalone Node.js reference service and `apps/web/src/server/external-apps.test.ts` for the full integration test suite.
+
+## Open integration packs (`app.json` v2)
+
+An open integration pack is an `app.json` with `schemaVersion: 2`
+([ADR 0070](adr/0070-open-integration-packs.md),
+[ADR 0072](adr/0072-open-integration-packs-stage1-refinements.md)). It
+declares a connection, outbound HTTP or MCP tools, inbound webhooks on
+`POST /api/hooks/<hookToken>`, record links and starter recipes. The curated
+packs are bundled in `packages/contracts/src/catalog/packs/`; the schema is
+`OpenIntegrationPackV2` in `@owneverything/contracts`. An installed pack keeps
+the manifest it was installed with. A workspace is offered a changed bundled
+pack only when its `version` changes, so a pack fix raises the version.
+
+### Inbound webhook delivery ids
+
+A delivery is accepted once per workspace, app and delivery key. The key is
+the `deliveryIdHeader` when the request carries it, otherwise the value at
+`deliveryIdPath` in the body, otherwise the SHA-256 of the raw body.
+
+`deliveryIdPath` must name an id of the **delivery**, never of the object the
+event is about. A webhook keyed on a booking or document id accepts the first
+event for that object and answers every later one, such as its cancellation,
+as a duplicate. When the vendor sends no per-delivery id, name a field the
+payload does not carry (the curated packs use `_none`). The key is then the
+hash of the body: two different events never share it, and the same bytes
+delivered again do.
+
+A webhook event's `updateLink` changes the status of an external link that
+already exists, matched on external type and external id. It never creates
+one. A tool's `link.externalId` and the webhook's `updateLink.externalId` must
+therefore resolve to the same value.

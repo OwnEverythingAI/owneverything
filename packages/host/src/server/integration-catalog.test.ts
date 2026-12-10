@@ -321,7 +321,7 @@ test("diffExternalAppManifests computes structured version, baseUrl, tool, webho
 
   const diff = diffExternalAppManifests(installed, candidate);
   assert.equal(diff.hasChanges, true);
-  assert.deepEqual(diff.versionChanged, { from: "1.0.0", to: "1.1.0" });
+  assert.deepEqual(diff.versionChanged, { from: installed.version, to: "1.1.0" });
   assert.deepEqual(diff.baseUrlChanged, {
     from: "https://app.documenso.com",
     to: "https://eu.documenso.com",
@@ -561,7 +561,7 @@ test("handleExternalApps supports owner-only listCatalog, inspectCatalogEntry, a
   assert.equal(diffBody.result.entry.version, "1.3.0");
   assert.equal(diffBody.result.diff.hasChanges, true);
   assert.deepEqual(diffBody.result.diff.versionChanged, {
-    from: "1.0.0",
+    from: documenso.version,
     to: "1.3.0",
   });
   assert.deepEqual(diffBody.result.diff.addedActions, ["crm.deal.update"]);

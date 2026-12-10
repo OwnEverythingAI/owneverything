@@ -61,6 +61,7 @@ export {
   automationDraftFromStarterRecipe,
   buildAutomationExecutionCall,
   buildCatalog,
+  checkAutomation,
   events,
   manifest,
   parseExternalToolAction,

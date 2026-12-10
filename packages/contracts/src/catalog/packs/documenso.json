@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "documenso",
   "name": "Documenso",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source e-signatures for sending contracts from deals and tracking live signature status.",
   "category": "revenue",
   "trustTier": "curated",
@@ -261,15 +261,15 @@
       "id": "documenso-signed-onboarding-task",
       "kind": "automation",
       "name": "Create onboarding task when contract is signed",
-      "description": "When ext.documenso.document_signed fires, create a customer onboarding task in Projects.",
+      "description": "When ext.documenso.document_signed fires, create a customer onboarding task in Projects with the document's title as its description. Choose the project before publishing.",
       "enabledByDefault": false,
       "config": {
-        "triggerEvent": "ext.documenso.document_signed",
+        "event": "ext.documenso.document_signed",
         "action": "projects.task.create",
-        "template": {
-          "title": "Onboard customer: {{event.title}}",
-          "description": "Documenso contract {{event.documentId}} signed by {{event.recipientEmail}}."
-        }
+        "input": [
+          { "property": "title", "value": "Start onboarding: contract signed" },
+          { "property": "description", "field": "title" }
+        ]
       }
     }
   ],

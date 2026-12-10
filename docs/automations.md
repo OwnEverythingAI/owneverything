@@ -47,7 +47,12 @@ fixed or removed; the editor names it.
 
 A **Starter recipes** view appears when an enabled integration pack ships
 automation templates. A recipe opens in the editor, or is added disabled when
-it is complete.
+it is complete. A pack author writes a recipe's `config` with the same keys as
+a rule: `event`, `action`, `input`, and optionally `conditions` and `name`.
+Other keys are not read. A recipe can leave a required input that depends on
+the workspace, such as the project a task goes in, for the member to choose in
+the editor. Every bundled pack's recipes are tested against the actions of
+the default composition.
 
 ## Build one with your AI
 

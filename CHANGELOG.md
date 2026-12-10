@@ -112,6 +112,16 @@ maintainer procedure in `CONTRIBUTING.md`.
   are for owners; a member without access is told their role does not include
   it.
 
+### Fixed
+
+- The starter recipes of the Cal.com, Documenso, Formbricks and Listmonk packs
+  opened as blank drafts, because they were written with keys the Automations
+  app does not read. They now pre-fill the event, the action and its inputs.
+  The Cal.com pack also dropped the cancellation of a booking it had already
+  seen as a duplicate delivery. The four packs are version 1.0.1; a workspace
+  that installed one is offered the update in the catalog. The tests in
+  `packages/contracts` now run under `pnpm test`.
+
 ## [0.5.1] - 2026-12-09
 
 ### Changed

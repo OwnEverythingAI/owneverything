@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "formbricks",
   "name": "Formbricks",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source surveys and customer feedback intake with Standard Webhooks delivery and triage recipes.",
   "category": "support",
   "trustTier": "curated",
@@ -209,15 +209,15 @@
       "id": "formbricks-feedback-triage",
       "kind": "automation",
       "name": "Create Support ticket on completed feedback survey",
-      "description": "When ext.formbricks.response_finished fires, open a Support triage ticket for customer feedback.",
+      "description": "When ext.formbricks.response_finished fires, open a Support ticket with the response summary as its description.",
       "enabledByDefault": false,
       "config": {
-        "triggerEvent": "ext.formbricks.response_finished",
+        "event": "ext.formbricks.response_finished",
         "action": "support.ticket.create",
-        "template": {
-          "subject": "Survey feedback ({{event.surveyId}})",
-          "description": "Formbricks response {{event.responseId}} from {{event.personEmail}}: {{event.summary}}"
-        }
+        "input": [
+          { "property": "subject", "value": "Survey feedback to review" },
+          { "property": "description", "field": "summary" }
+        ]
       }
     }
   ],

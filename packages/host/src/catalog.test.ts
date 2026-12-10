@@ -475,20 +475,24 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
     ["calcom", "posthog", "n8n"],
   );
 
+  // The bundled pack's own version, so a pack release does not edit this test.
+  const bundledVersion = BUNDLED_INTEGRATION_CATALOG.entries.find(
+    (entry) => entry.id === "documenso",
+  )!.version;
   const availableFromCatalog = resolveCatalogVersionAvailable(
     { slug: "documenso", version: "0.9.0", catalogVersionAvailable: null },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
-  assert.equal(availableFromCatalog, "1.0.0");
+  assert.equal(availableFromCatalog, bundledVersion);
 
   const upToDate = resolveCatalogVersionAvailable(
-    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: null },
+    { slug: "documenso", version: bundledVersion, catalogVersionAvailable: null },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
   assert.equal(upToDate, null);
 
   const explicitUpdate = resolveCatalogVersionAvailable(
-    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: "1.2.0" },
+    { slug: "documenso", version: bundledVersion, catalogVersionAvailable: "1.2.0" },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
   assert.equal(explicitUpdate, "1.2.0");

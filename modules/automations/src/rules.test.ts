@@ -12,6 +12,7 @@ import {
   type Principal,
 } from "@owneverything/core";
 import {
+  BUNDLED_INTEGRATION_PACKS,
   ExternalToolPort,
   defineEvent,
   type ExternalDynamicEventSchema,
@@ -754,4 +755,50 @@ test("createAutomationsPlugin resolves ExternalToolPort dynamically and dispatch
     (executed[2]!.input as { outcome: string }).outcome,
     "succeeded",
   );
+});
+
+test("every bundled pack's automation recipes parse with the runtime's schema and use an event and fields the pack declares", () => {
+  let recipes = 0;
+  for (const pack of Object.values(BUNDLED_INTEGRATION_PACKS)) {
+    const declared = new Map<string, Set<string>>();
+    for (const webhook of pack.inbound?.webhooks ?? [])
+      for (const event of webhook.events)
+        declared.set(
+          `ext.${pack.id}.${event.eventSlug}`,
+          new Set(Object.keys(event.extract)),
+        );
+    const tools = new Set(
+      (pack.outbound?.httpTools ?? []).map((t) => `ext.${pack.id}.${t.name}`),
+    );
+    for (const recipe of pack.starterRecipes ?? []) {
+      if (recipe.kind !== "automation") continue;
+      recipes += 1;
+      const where = `${pack.id} recipe "${recipe.id}"`;
+      // A recipe written with keys the runtime does not read has no `event`
+      // or `action` and is refused here, instead of opening as a blank draft.
+      const draft = automationDraftFromStarterRecipe(recipe);
+      assert.deepEqual(
+        starterRecipeDraftForEditor(recipe, draft.id),
+        draft,
+        `${where} must open in the editor as the same draft`,
+      );
+      const fields = declared.get(draft.event);
+      assert.ok(fields, `${where} names an event the pack does not declare: ${draft.event}`);
+      for (const condition of draft.conditions)
+        assert.ok(
+          fields.has(condition.field),
+          `${where} compares ${condition.field}, which ${draft.event} does not carry`,
+        );
+      assert.ok(draft.input.length > 0, `${where} must map at least one input`);
+      for (const mapping of draft.input)
+        if ("field" in mapping)
+          assert.ok(
+            fields.has(mapping.field),
+            `${where} maps ${mapping.field}, which ${draft.event} does not carry`,
+          );
+      if (draft.action.startsWith("ext."))
+        assert.ok(tools.has(draft.action), `${where} calls a tool the pack does not declare: ${draft.action}`);
+    }
+  }
+  assert.ok(recipes >= 4, "expected the bundled automation recipes to be checked");
 });

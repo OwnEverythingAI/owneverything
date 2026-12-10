@@ -19,11 +19,11 @@ const DEFAULT_CATALOG_BASE_URL = "https://integrations.owneverything.org/packs";
  * stays 100% browser-safe with zero `node:*` imports.
  */
 const BUNDLED_PACK_SHA256 = {
-  documenso: "ed696d9e01685f502d090073bf6fd2aa8a8e6d04d3bd2f80df0a55fba127afd6",
-  calcom: "d41624a897b2ade7c20c6b72a7c8b49e38c2ed94518e918c704d58984b4a27ae",
-  listmonk: "cae3b83e90b090bb1e2946508f0f176754cc92e589cecdaaa187cd29f6cef184",
+  documenso: "6f01e15e5802814776b0796f24ecfb7b0cbb45c56372051b3314746d676dbd29",
+  calcom: "aa971dfad59069ff9d396b8be71baf11b5585fab068f8d0aca5bc97fe4993d0f",
+  listmonk: "5a694b80c890c83b06808fdfbe9844b6516acec33a0a9b22bbc334a42014211f",
   posthog: "3ad58f0bf76c3c77e568de5ac9c48cf8bbc2075438e138a96b2528f6887e3566",
-  formbricks: "467476837da658471826552f37af9b25b5b08bbe0e1bd7ba897587fd13a11086",
+  formbricks: "546dcfd50d2a6f7e787db1a63675cd3d73e1275d19d29c0b2b2abe97a5639ced",
   n8n: "0824f9ca037fab041864ee7b9c0b3127ad87efc592c4160c0dddce361fb432b9",
   umami: "3a429dbdd77cdbaa54a3b68eac4f1462b1afa31262c02dfe21fd6f97b0b19d14",
 } as const;
