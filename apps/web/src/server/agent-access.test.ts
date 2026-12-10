@@ -8,7 +8,9 @@ import {
   MessageRecord,
 } from "@owneverything/contracts";
 import {
+  agentCallableActionsForPrincipal,
   managedAgents,
+  personalAiCallableActionsForPrincipal,
   setManagedAgentAccess,
   setWorkspaceAppEnabled,
   type Principal,
@@ -501,6 +503,95 @@ test(
       await assert.rejects(
         call(agent, "projects.project.get", { id: project.id }),
         /responsible/,
+      );
+    } finally {
+      await p.close();
+    }
+  },
+);
+
+test(
+  "documents.space.create allows Personal AI Connections for members, blocks viewers with FORBIDDEN, and excludes autonomous agents",
+  { skip },
+  async () => {
+    const p = createPlatform(url!, [documents]);
+    try {
+      await p.migrate();
+      const organizationId = randomUUID();
+      async function seed(role: "owner" | "editor" | "viewer") {
+        const id = randomUUID();
+        const now = new Date();
+        await p.db.insert(user).values({
+          id,
+          name: `Member ${role}`,
+          email: `${id}@example.test`,
+          createdAt: now,
+          updatedAt: now,
+        });
+        await setMembership(p.db, organizationId, id, role);
+        return {
+          organizationId,
+          actor: {
+            kind: "user" as const,
+            id,
+            personalAi: {
+              tokenId: `tok-${role}`,
+              name: "Personal AI",
+              authMethod: "oauth" as const,
+            },
+          },
+          permissions: rolePermissions[role],
+        } satisfies Principal;
+      }
+
+      const editor = await seed("editor");
+      const viewer = await seed("viewer");
+      const created = DocumentSpace.parse(
+        await p.runtime.execute(
+          "documents.space.create",
+          { name: "Team Wiki", visibility: "workspace" },
+          editor,
+          randomUUID(),
+        ),
+      );
+      assert.equal(created.name, "Team Wiki");
+      assert.equal(created.ownerId, editor.actor.id);
+
+      // Even if a caller carries documents:write permission, viewer membership is rejected by authorize.
+      await assert.rejects(
+        p.runtime.execute(
+          "documents.space.create",
+          { name: "Blocked Space", visibility: "workspace" },
+          { ...viewer, permissions: [...viewer.permissions, "documents:write"] },
+          randomUUID(),
+        ),
+        /Read-only membership/,
+      );
+
+      // Autonomous managed agents cannot see or execute documents.space.create.
+      const managedAgent: Principal = {
+        organizationId,
+        actor: { kind: "agent", id: `agent:${randomUUID()}` },
+        permissions: rolePermissions.owner,
+        managedAgent: true,
+      };
+      assert.ok(
+        personalAiCallableActionsForPrincipal(p.actions, editor).some(
+          (a) => a.name === "documents.space.create",
+        ),
+      );
+      assert.ok(
+        !agentCallableActionsForPrincipal(p.actions, managedAgent).some(
+          (a) => a.name === "documents.space.create",
+        ),
+      );
+      await assert.rejects(
+        p.runtime.execute(
+          "documents.space.create",
+          { name: "Agent Space", visibility: "workspace" },
+          managedAgent,
+          randomUUID(),
+        ),
       );
     } finally {
       await p.close();

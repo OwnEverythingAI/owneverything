@@ -36239,6 +36239,7 @@
       "permission": "documents:read"
     },
     "documents.space.create": {
+      "agentInvocable": true,
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,

@@ -75,6 +75,8 @@ const rolePermissions: RolePermissions = {
     "connection:manage",
     "customer:read",
     "customer:write",
+    "documents:read",
+    "documents:write",
     "inbox:read",
     "inbox:write",
     "demo:write",
@@ -84,14 +86,17 @@ const rolePermissions: RolePermissions = {
     "personal-token:self",
     "customer:read",
     "customer:write",
+    "documents:read",
+    "documents:write",
     "inbox:read",
     "inbox:write",
     "demo:write",
     "demo:ext",
   ],
-  viewer: [
+    "viewer": [
     "personal-token:self",
     "customer:read",
+    "documents:read",
     "inbox:read",
   ],
 };
@@ -226,7 +231,46 @@ function composeTestPlatform() {
       });
     },
   };
-  for (const p of [workspacePlugin, teamPlugin, demo, opsPlugin, inboxStub]) {
+  const documentsStub: ServerPlugin = {
+    manifest: {
+      name: "documents",
+      version: "0.5.0",
+      apiVersion: `^${PLUGIN_API_VERSION}`,
+      entities: [],
+      permissions: ["documents:read", "documents:write"],
+      publishes: [],
+      subscribes: [],
+      actions: ["documents.space.create"],
+    },
+    install({ actions: reg }) {
+      reg.register("documents", {
+        name: "documents.space.create",
+        description: "Create a shared or private space",
+        permission: "documents:write",
+        mutation: true,
+        riskTier: "internal_write",
+        agentInvocable: true,
+        managedAgentCallable: false,
+        input: z.strictObject({
+          name: z.string().min(1).max(120),
+          visibility: z.enum(["workspace", "private"]),
+        }),
+        output: z.object({
+          id: z.string(),
+          name: z.string(),
+          visibility: z.enum(["workspace", "private"]),
+          ownerId: z.string(),
+        }),
+        handler: async (input, ctx) => ({
+          id: randomUUID(),
+          name: input.name,
+          visibility: input.visibility,
+          ownerId: ctx.actor.id,
+        }),
+      });
+    },
+  };
+  for (const p of [workspacePlugin, teamPlugin, demo, opsPlugin, inboxStub, documentsStub]) {
     plugins.register(p.manifest);
     p.install({
       actions,
@@ -286,6 +330,7 @@ test(
     const { actions, runtime } = composeTestPlatform();
     const organizationId = `mcp-personal-${randomUUID()}`;
     await setWorkspaceAppEnabled(db, organizationId, "crm", true);
+    await setWorkspaceAppEnabled(db, organizationId, "documents", true);
     await setWorkspaceAppEnabled(db, organizationId, "agents", true);
     await setWorkspaceAppEnabled(db, organizationId, "inbox", true);
 
@@ -324,6 +369,16 @@ test(
       owner.principal,
       randomUUID(),
     );
+    const agentCred = (await runtime.execute(
+      "workspace.agentCredential.issue",
+      {
+        agentId: "agent:worker",
+        permissions: ["documents:write", "customer:write"],
+        expiresAt: null,
+      },
+      owner.principal,
+      randomUUID(),
+    )) as { id: string; secret: string };
     const pendingApproval = PendingApprovalOutcome.parse(
       await runtime.execute(
         "crm.company.externalSend",
@@ -411,6 +466,7 @@ test(
           "crm_company_create",
           "crm_company_externalSend",
           "crm_company_delete",
+          "documents_space_create",
           "agents_run_trigger",
           "inbox_mailbox_sync",
           "workspace_approval_list",
@@ -478,6 +534,25 @@ test(
         assert.equal(sendBody.actor.kind, "user");
         assert.equal(sendBody.actor.id, owner.userId);
         assert.equal(sendBody.actor.personalAi?.tokenId, ownerTok.id);
+
+        // Owner can create a document space directly via Personal AI MCP.
+        const spaceRes = await client.callTool({
+          name: "documents_space_create",
+          arguments: {
+            retryKey: "doc-space-owner-1",
+            input: { name: "Engineering Handbook", visibility: "workspace" },
+          },
+        });
+        assert.equal(spaceRes.isError, undefined);
+        const createdSpace = JSON.parse(textOf(spaceRes)) as {
+          id: string;
+          name: string;
+          visibility: string;
+          ownerId: string;
+        };
+        assert.equal(createdSpace.name, "Engineering Handbook");
+        assert.equal(createdSpace.visibility, "workspace");
+        assert.equal(createdSpace.ownerId, owner.userId);
 
         // Owner triggers an autonomous agent and syncs a mailbox directly.
         const trigRes = await client.callTool({
@@ -550,17 +625,51 @@ test(
         });
       });
 
-      // Editor & Viewer scoping + live role demotion.
+      // Editor & Viewer scoping + autonomous agent exclusion + live role demotion.
       await withClient(editorTok.secret, async (client) => {
         const { tools } = await client.listTools();
         const names = tools.map((t) => t.name);
         assert.ok(names.includes("crm_company_create"));
+        assert.ok(names.includes("documents_space_create"));
         assert.ok(!names.includes("workspace_approval_approve"));
         assert.ok(!names.includes("agents_run_trigger"));
+
+        const privSpaceRes = await client.callTool({
+          name: "documents_space_create",
+          arguments: {
+            retryKey: "doc-space-editor-1",
+            input: { name: "Scratch Notes", visibility: "private" },
+          },
+        });
+        assert.equal(privSpaceRes.isError, undefined);
       });
       await withClient(viewerTok.secret, async (client) => {
         const { tools } = await client.listTools();
         assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));
+        assert.ok(!tools.some((t) => t.name === "documents_space_create"));
+        const viewerRes = await client.callTool({
+          name: "documents_space_create",
+          arguments: {
+            retryKey: "doc-space-viewer-1",
+            input: { name: "Forbidden Space", visibility: "workspace" },
+          },
+        });
+        assert.equal(viewerRes.isError, true);
+        assert.match(textOf(viewerRes), /FORBIDDEN/i);
+      });
+      await withClient(agentCred.secret, async (client) => {
+        const { tools } = await client.listTools();
+        assert.ok(!tools.some((t) => t.name === "documents_space_create"));
+        await assert.rejects(
+          client.callTool({
+            name: "documents_space_create",
+            arguments: {
+              retryKey: "doc-space-agent-1",
+              input: { name: "Agent Space", visibility: "workspace" },
+            },
+          }),
+          /Unknown or unavailable tool/,
+        );
       });
 
       // Demote editor to viewer live -> next MCP request strips write tools!
@@ -568,6 +677,7 @@ test(
       await withClient(editorTok.secret, async (client) => {
         const { tools } = await client.listTools();
         assert.ok(!tools.some((t) => t.name === "crm_company_create"));
+        assert.ok(!tools.some((t) => t.name === "documents_space_create"));
       });
 
       // Remove viewer membership -> next HTTP request returns 401.
