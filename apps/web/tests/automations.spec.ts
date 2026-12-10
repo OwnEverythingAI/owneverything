@@ -56,6 +56,20 @@ async function publishNoRules(page: Page) {
   );
 }
 
+/**
+ * A rule published through a connection notifies the member. An unread
+ * notification changes the rail's Notifications link for every later test, so
+ * this one starts and ends with none of its own.
+ */
+async function acknowledgeAutomationNotices(page: Page) {
+  await action(
+    page,
+    "workspace.notification.acknowledgeAll",
+    { source: "automations" },
+    true,
+  );
+}
+
 /** The member's AI client: MCP over HTTP with a personal token, and no browser session. */
 async function aiClient(page: Page, name: string) {
   const token = await action(
@@ -142,6 +156,7 @@ test("a member's AI client publishes a rule over MCP; the open page shows it and
 }) => {
   await login(page);
   await publishNoRules(page);
+  await acknowledgeAutomationNotices(page);
   await page.goto("/automations");
   await expect(
     page.getByRole("heading", { name: "No automations yet" }),
@@ -223,7 +238,9 @@ test("a member's AI client publishes a rule over MCP; the open page shows it and
     const notifications = await action(page, "workspace.notification.list", {
       source: "automations",
     });
-    const rows = notifications.notifications ?? notifications.rows ?? notifications;
+    const rows: { title: string; record: unknown }[] = notifications.rows;
+    // Exactly the one this test caused: earlier runs' notices were acknowledged.
+    expect(rows).toHaveLength(1);
     const told = rows.find(
       (n: { title: string }) => n.title === "Browser test client published an automation",
     );
@@ -256,6 +273,7 @@ test("a member's AI client publishes a rule over MCP; the open page shows it and
   } finally {
     await client.close();
     await publishNoRules(page);
+    await acknowledgeAutomationNotices(page);
   }
 });
 
