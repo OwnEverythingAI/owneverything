@@ -56,8 +56,12 @@ export const IngestAlertResult = z.strictObject({
   applied: z.boolean(),
   change: AlertChange.nullable(),
   ticketId: z.uuid().nullable(),
-  /** The Projects task this delivery created or adopted (ADR 0079). */
-  taskId: z.uuid().nullable(),
+  /**
+   * The Projects task this delivery created or adopted (ADR 0079). Like every
+   * output field ADR 0079 added, it has a default, so a plugin that overrides
+   * the action and returns the earlier shape still passes output validation.
+   */
+  taskId: z.uuid().nullable().default(null),
 });
 /**
  * Why a firing alert's automatic task or ticket was not created (ADR 0079).
@@ -103,13 +107,13 @@ export const AlertSource = z
     enabled: z.boolean(),
     autoTicket: z.boolean(),
     ticketSeverity: AlertSeverity,
-    autoTask: z.boolean(),
-    taskSeverity: AlertSeverity,
-    taskProjectId: z.uuid().nullable(),
+    autoTask: z.boolean().default(false),
+    taskSeverity: AlertSeverity.default("critical"),
+    taskProjectId: z.uuid().nullable().default(null),
     /** True when a signing secret is stored, encrypted, for this source. The secret itself is never returned. */
-    hasSecret: z.boolean(),
+    hasSecret: z.boolean().default(false),
     /** When this source last delivered an alert that was recorded; null before the first. */
-    lastDeliveryAt: z.iso.datetime().nullable(),
+    lastDeliveryAt: z.iso.datetime().nullable().default(null),
     version: z.number().int().positive(),
   })
   .strip();
@@ -151,11 +155,11 @@ export const AlertRecord = z
     version: z.number().int().positive(),
     ticketIds: z.array(z.uuid()),
     /** Linked Projects tasks, oldest link first (ADR 0079). */
-    taskIds: z.array(z.uuid()),
+    taskIds: z.array(z.uuid()).default([]),
     /** Set while the latest firing delivery could not create its automatic task. */
-    taskSkipped: AlertRouteSkip.nullable(),
+    taskSkipped: AlertRouteSkip.nullable().default(null),
     /** Set while the latest firing delivery could not open its automatic ticket. */
-    ticketSkipped: AlertRouteSkip.nullable(),
+    ticketSkipped: AlertRouteSkip.nullable().default(null),
   })
   .strip();
 export const ListAlerts = z.strictObject({
@@ -174,7 +178,7 @@ export const AlertSummary = z.strictObject({
   firing: z.number().int().nonnegative(),
   firingWithoutTicket: z.number().int().nonnegative(),
   /** Firing alerts with neither a linked task nor a linked ticket. */
-  firingUnlinked: z.number().int().nonnegative(),
+  firingUnlinked: z.number().int().nonnegative().default(0),
 });
 export const LinkAlertTicket = z.strictObject({
   id: z.uuid(),
