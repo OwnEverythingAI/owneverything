@@ -19,6 +19,7 @@ import {
 import { errorText, formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
 import {
+  AskAi,
   Avatar,
   createIdempotencyKey,
   DataTable,
@@ -54,6 +55,7 @@ import {
   type Entity,
   recordCount,
 } from "./web-data.ts";
+import { addRecordsPrompt, recordExamples } from "./ask-ai.ts";
 import { RecordFields } from "./record-fields.tsx";
 import { useCrmQuery, type AnyCrmTableRow } from "./use-crm-query.ts";
 import { stageTone, usePipeline } from "./use-pipeline.ts";
@@ -1904,49 +1906,62 @@ export function LiveCrmPage({
                 !page.error &&
                 !page.rows.length &&
                 page.canRead && (
-                  <div className="empty-state">
-                    {entity === "company" ? (
-                      <Buildings size={20} aria-hidden />
-                    ) : entity === "contact" ? (
-                      <AddressBook size={20} aria-hidden />
-                    ) : entity === "deal" ? (
-                      <Handshake size={20} aria-hidden />
-                    ) : (
-                      <Cube size={20} aria-hidden />
-                    )}
-                    <h2>
-                      {filtered
-                        ? "No records match these filters"
-                        : `No ${pageTitle.toLowerCase()} yet`}
-                    </h2>
-                    <p>
-                      {filtered
-                        ? "Change the search or filters to see more records."
-                        : isBuiltin
-                          ? emptyHints[entity as Entity]
-                          : "Create your first record or import a CSV."}
-                    </p>
-                    {/* One next step. A custom object with no attributes yet starts with its
-                        fields; the table's own Add attribute needs a row. */}
-                    {!filtered &&
-                      (activeCustomObject &&
-                      canPublish &&
-                      objectAttrDefs.length === 0 ? (
-                        <button
-                          type="button"
-                          className="primary"
-                          onClick={() => setAddAttrOpen(true)}
-                        >
-                          Add attribute
-                        </button>
+                  <div className="crm-empty">
+                    <div className="empty-state">
+                      {entity === "company" ? (
+                        <Buildings size={20} aria-hidden />
+                      ) : entity === "contact" ? (
+                        <AddressBook size={20} aria-hidden />
+                      ) : entity === "deal" ? (
+                        <Handshake size={20} aria-hidden />
                       ) : (
-                        canWrite &&
-                        (isBuiltin || activeCustomObject) && (
-                          <button className="primary" onClick={() => open(null)}>
-                            Create your first {singularLabel}
+                        <Cube size={20} aria-hidden />
+                      )}
+                      <h2>
+                        {filtered
+                          ? "No records match these filters"
+                          : `No ${pageTitle.toLowerCase()} yet`}
+                      </h2>
+                      <p>
+                        {filtered
+                          ? "Change the search or filters to see more records."
+                          : isBuiltin
+                            ? emptyHints[entity as Entity]
+                            : "Create your first record or import a CSV."}
+                      </p>
+                      {/* One next step. A custom object with no attributes yet starts with its
+                          fields; the table's own Add attribute needs a row. */}
+                      {!filtered &&
+                        (activeCustomObject &&
+                        canPublish &&
+                        objectAttrDefs.length === 0 ? (
+                          <button
+                            type="button"
+                            className="primary"
+                            onClick={() => setAddAttrOpen(true)}
+                          >
+                            Add attribute
                           </button>
-                        )
-                      ))}
+                        ) : (
+                          canWrite &&
+                          (isBuiltin || activeCustomObject) && (
+                            <button className="primary" onClick={() => open(null)}>
+                              Create your first {singularLabel}
+                            </button>
+                          )
+                        ))}
+                    </div>
+                    {!filtered && canWrite && isBuiltin && (
+                      <AskAi
+                        title="Ask your AI to add them"
+                        description={`Describe the ${pageTitle.toLowerCase()}, or paste a list or an email. Your AI checks for duplicates and adds each one, and they appear here.`}
+                        label="What should it add?"
+                        placeholder="Describe them in your own words"
+                        examples={recordExamples[entity as Entity]}
+                        prompt={addRecordsPrompt.render}
+                        copiedHint="Copied. Paste it into your AI client. New records appear here."
+                      />
+                    )}
                   </div>
                 )}
               </div>
@@ -2000,6 +2015,16 @@ export function LiveCrmPage({
             <h2 id="crm-record-title">
               {selected ? "Edit" : "New"} {entity}
             </h2>
+            {!selected && (
+              <AskAi
+                compact
+                title="Ask your AI to add it"
+                label={`Describe the ${entity}`}
+                placeholder={recordExamples[entity as Entity][0]}
+                prompt={addRecordsPrompt.render}
+                copiedHint="Copied. Paste it into your AI client. The record appears in the list."
+              />
+            )}
             <RecordFields
               actions={actions}
               entity={entity as Entity}

@@ -49,6 +49,39 @@ A **Starter recipes** view appears when an enabled integration pack ships
 automation templates. A recipe opens in the editor, or is added disabled when
 it is complete.
 
+## Build one with your AI
+
+The first way to make a rule is to describe it
+([ADR 0074](adr/0074-agent-first-surfaces.md),
+[ADR 0075](adr/0075-personal-ai-publishes-automations.md)). **New
+automation**, and the page while it has no rules, open with **Ask your AI to
+build it**: say what should happen, choose **Copy prompt** and paste it into an
+AI client connected through a [Personal AI Connection](mcp.md). A client that
+lists MCP prompts offers the same text as `automations_createAutomation`. The
+block says whether you have a connection and links to **Connect your AI** when
+you do not. It calls no model and sends nothing anywhere.
+
+The client then works with three tools:
+
+1. `automations.event.list` returns the events and the fields each carries.
+2. `automations.action.search` finds the action by words from its name or
+   description, such as `create task`, with its input properties.
+3. `automations.automation.create` publishes the rule. The server assigns its
+   ID. An invalid rule is refused with every problem named.
+
+`automations.automation.list` returns the published rules and the current
+revision; `automations.automation.update` and `automations.automation.delete`
+take that revision as `expectedRevision`. `update` changes only the fields
+sent, so `{ id, expectedRevision, enabled: false }` turns a rule off.
+
+A rule published this way runs with **your** permissions, like one you publish
+yourself, and appears in the open page without a reload. You get a
+notification naming the connection and the rule, which opens the rule
+read-only; Publication history holds the revision to revert to. To look before
+a rule runs, ask for it disabled and enable it from its row.
+
+Autonomous Agents cannot publish automations.
+
 ## What a rule can contain
 
 - **Event:** one event type that a composed plugin declares in `publishes` and
@@ -83,8 +116,10 @@ run explaining why, and the action is not called. Re-publish the rule under a
 member who has access to restore it.
 
 Publishing, previewing and reverting require `configuration:publish` and live
-membership. Agents, services and automations cannot publish. Viewing rules,
-the catalog and the run log requires `automations:read`.
+membership. A member publishes in the browser, or one rule at a time through
+their own Personal AI Connection (ADR 0075). Autonomous Agents, services and
+automations cannot publish. Viewing rules, the catalog and the run log requires
+`automations:read`.
 
 The action runs through the ordinary action runtime as
 `{ kind: "user", id: <member>, automation: { id, revisionId } }`, so its retry
@@ -155,13 +190,24 @@ app passes `contractEvents` from `apps/web/src/server/events.ts`.
 
 | Action | Permission | Purpose |
 | --- | --- | --- |
-| `automations.configuration.get` | `automations:read` | Current rules, history, run counts, members |
-| `automations.catalog` | `automations:read` | Selectable events and actions with their fields |
+| `automations.configuration.get` | `automations:read` | Current rules, history, run counts, members, for the editor |
+| `automations.catalog` | `automations:read` | Every selectable event and action with its fields, for the editor. Not offered to an AI client |
+| `automations.event.list` | `automations:read` | The events and their fields |
+| `automations.action.search` | `automations:read` | Actions matching `query`, changes before reads; `limit` 1 to 50, default 10; `total` counts every match |
+| `automations.automation.list` | `automations:read` | Published rules with the responsible member's name, runs and failures in the current revision, and `revision` |
+| `automations.automation.create` | `configuration:publish` | Publish one new rule; `enabled` defaults to true |
+| `automations.automation.update` | `configuration:publish` | Change the fields sent on one rule and publish |
+| `automations.automation.delete` | `configuration:publish` | Remove one rule and publish |
 | `automations.run.list` | `automations:read` | Recent runs, newest first |
 | `automations.configuration.preview` | `configuration:publish` | Validate without publishing |
 | `automations.configuration.publish` | `configuration:publish` | Publish a revision |
 | `automations.configuration.revert` | `configuration:publish` | Republish an earlier revision |
 | `automations.dispatch.match`, `automations.run.record` | `automations:run` | Worker only |
+
+Through a Personal AI Connection the callable actions are `event.list`,
+`action.search`, `automation.list`, `automation.create`, `automation.update`,
+`automation.delete` and `run.list`. The `configuration.*` actions and
+`catalog` are the editor's and stay in the browser.
 
 ## Limits
 

@@ -140,3 +140,21 @@
 .automations-checks .automations-unresolved svg {
   color: var(--danger);
 }
+
+/* Between the AI block and the fields of a new rule: the other way to make one. */
+.automations-by-hand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 16px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.automations-by-hand::before,
+.automations-by-hand::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}

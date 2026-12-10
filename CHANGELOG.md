@@ -30,9 +30,48 @@ maintainer procedure in `CONTRIBUTING.md`.
   [approvals](docs/approvals.md).
 - `resolveLinkedMember`, `signTimestampedHmac` and `verifyTimestampedHmac` in
   `@owneverything/core`.
+- **Ask your AI** (ADR 0074). Where a member creates something their AI
+  client can also create, the app now leads with a request field and **Copy
+  prompt**: in full under an empty list, and as one line above a short create
+  form. It is in Automations, CRM (companies, contacts, deals), Projects
+  (projects and tasks), Support (tickets and canned replies), Documents
+  (pages), Memory (entries) and Calendar (events). The block calls no model;
+  it copies a prompt for the member's own client and says whether one is
+  connected. `AskAi` and `AskAiProvider` are in `@owneverything/ui`.
+- **MCP prompts** (ADR 0074). On a Personal AI Connection the server offers
+  the same prompts, which a client lists as commands, each with one optional
+  `request` argument: `automations.createAutomation`,
+  `calendar.scheduleEvents`, `crm.addRecords`, `documents.writePage`,
+  `memory.addEntries`, `memory.interview`, `projects.addTasks`,
+  `projects.planProject`, `support.createTickets` and
+  `support.writeCannedReplies`. A plugin registers its own through the
+  optional `prompts` registry of the install context; `agentPrompt`,
+  `AgentPromptRegistry` and `agentPromptsFor` are in `@owneverything/core`,
+  and `@owneverything/core/prompts` is the entry a browser can import too.
+  See [MCP](docs/mcp.md#prompts).
+- **A member's AI client publishes automations** (ADR 0075), one rule at a
+  time, with the member's permissions: `automations.event.list`,
+  `automations.action.search`, `automations.automation.list`,
+  `automations.automation.create`, `automations.automation.update` and
+  `automations.automation.delete`. The member is notified in the app, and the
+  notification opens the rule. Autonomous Agents still cannot publish. See
+  [automations](docs/automations.md#build-one-with-your-ai).
 
 ### Changed
 
+- Over MCP, input that fails validation now names each rejected field and
+  what is wrong with it, in place of `INVALID_INPUT: Check the submitted
+  fields` (ADR 0074). A client that matched that sentence should match the
+  `INVALID_INPUT:` prefix.
+- MCP tool schemas no longer carry a `pattern` that restates a `format`, or
+  safe-integer bounds (ADR 0074). On a default installation the tool list is
+  about a fifth smaller. Validation is unchanged.
+- `automations.catalog`, `automations.configuration.get` and
+  `automations.configuration.preview` are no longer offered through a Personal
+  AI Connection (ADR 0075). The catalog of a default installation is about
+  186,000 characters, more than a client can read; `automations.event.list`,
+  `automations.action.search` and `automations.automation.list` replace them
+  there. The browser and their contracts are unchanged.
 - Team approvals (ADR 0063). Editors whose role map grants `approval:read` and
   `approval:manage` can review, edit and resolve the Approvals Inbox beside
   owners, in the web app, through a Personal AI Connection and from Slack.

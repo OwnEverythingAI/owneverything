@@ -21,11 +21,13 @@ import {
   EXTERNAL_TOOL_INVOKE_ACTION,
   agentCallableActions,
   agentCallableActionsForPrincipal,
+  agentPromptsFor,
   personalAiCallableActions,
   personalAiCallableActionsForPrincipal,
   resolveExternalToolAutonomyDecision,
   type ActionRegistry,
   type ActionRuntime,
+  type AgentPromptRegistry,
   type PortRegistry,
   type Principal,
 } from "@owneverything/core";
@@ -34,6 +36,8 @@ export const SERVER_NAME = "owneverything";
 export const SERVER_VERSION = "0.5.0";
 /** The full action contract, including mutations this server cannot call. */
 export const ACTIONS_RESOURCE_URI = "owneverything://actions";
+/** Every prompt's one argument: what the member wants, in their words. */
+export const PROMPT_REQUEST = "request";
 
 /** What the server needs from a composed platform; `createPlatform` returns a superset. */
 export interface ReadOnlyPlatform {
@@ -41,6 +45,8 @@ export interface ReadOnlyPlatform {
   runtime: ActionRuntime;
   db?: unknown;
   ports?: PortRegistry;
+  /** Requests a member's AI client can start from (ADR 0074). */
+  prompts?: AgentPromptRegistry;
 }
 
 export interface ServerOptions {
@@ -123,6 +129,32 @@ export const MutationArguments = z.strictObject({
   input: z.unknown(),
 });
 
+/** Schema keywords whose values are data, not schemas. */
+const SCHEMA_DATA = new Set(["default", "const", "enum", "examples"]);
+
+/**
+ * A tool's input schema without what a model cannot use (ADR 0074): a
+ * `pattern` that only restates the `format` beside it, such as the expression
+ * for a UUID or a date, and the safe-integer bounds every JSON integer already
+ * has. Together they are about a quarter of a default installation's tool
+ * list. The runtime still validates every call with the action's own schema.
+ */
+export function leanSchema<T>(schema: T): T {
+  if (Array.isArray(schema)) return schema.map(leanSchema) as T;
+  if (typeof schema !== "object" || schema === null) return schema;
+  const source = schema as Record<string, unknown>;
+  const restated =
+    typeof source["format"] === "string" && typeof source["pattern"] === "string";
+  const lean: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key === "pattern" && restated) continue;
+    if (key === "maximum" && value === Number.MAX_SAFE_INTEGER) continue;
+    if (key === "minimum" && value === Number.MIN_SAFE_INTEGER) continue;
+    lean[key] = SCHEMA_DATA.has(key) ? value : leanSchema(value);
+  }
+  return lean as T;
+}
+
 function objectSchema(name: string, schema: unknown) {
   const inputSchema = schema as Tool["inputSchema"];
   if (inputSchema.type !== "object")
@@ -165,7 +197,7 @@ function toMcpTool(
   action: ReturnType<ActionRegistry["describe"]>[number],
 ): Tool {
   const toolName = toMcpToolName(action.name);
-  const schema = objectSchema(action.name, action.inputSchema);
+  const schema = leanSchema(objectSchema(action.name, action.inputSchema));
   const annotations = annotationsForAction(action);
   if (!action.mutation)
     return {
@@ -304,16 +336,28 @@ export function personalReceiptKey(
   return `mcp:user:${shortHash(userId)}:${shortHash(tokenId)}:${retryKey}`;
 }
 
+/** Which fields were rejected and why, by path. At most eight, without values. */
+export function invalidInputMessage(error: z.ZodError): string {
+  const issues = error.issues.slice(0, 8).map((issue) => {
+    const path = issue.path.join(".");
+    return path ? `${path}: ${issue.message}` : issue.message;
+  });
+  const more = error.issues.length - issues.length;
+  return `${issues.join("; ")}${more > 0 ? `; and ${more} more` : ""}`;
+}
+
 function errorResult(error: unknown): {
   outcome: string;
   result: CallToolResult;
 } {
-  // Mirrors the browser transport: action errors are safe to show, anything else is sanitized.
+  // Action errors are safe to show and anything unexpected is sanitized, as in
+  // the browser. Rejected input names each field and what is wrong with it,
+  // never a value: a model cannot see the form, so it corrects itself from this.
   const [code, message] =
     error instanceof ActionError
       ? [error.code, error.message]
       : error instanceof z.ZodError
-        ? ["INVALID_INPUT", "Check the submitted fields"]
+        ? ["INVALID_INPUT", invalidInputMessage(error)]
         : ["ERROR", "Unable to complete the action"];
   return {
     outcome: code,
@@ -396,6 +440,7 @@ export function createAgentMcpServer(
     ? "OwnEverything actions for one workspace through your Personal AI Connection. Tools run with your live workspace role and private resource access. " +
       "MCP tool names replace '.' with '_' (for example, memory_entry_search calls memory.entry.search). " +
       "Mutations take { retryKey, input }; repeat retryKey to replay safely. Approval resolution requires expectedVersion. Security-administration actions remain browser- or CLI-only. " +
+      "The server's prompts are ready-made starts for common work, such as creating an automation. " +
       `Read ${ACTIONS_RESOURCE_URI} for the canonical action contract.`
     : "OwnEverything actions for one workspace. Every tool runs with the fixed permissions granted to this agent. " +
       "MCP tool names replace '.' with '_' (for example, memory_entry_search calls memory.entry.search). " +
@@ -644,6 +689,59 @@ export function createAgentMcpServer(
       }
     },
   );
+
+  // Prompts are for a member's own client, which lists them as commands. An
+  // Autonomous Agent has nobody to choose one.
+  if (isPersonalAi) {
+    const offered = agentPromptsFor(
+      platform.prompts?.list() ?? [],
+      principal.permissions,
+      options.enabledApps,
+    );
+    server.server.registerCapabilities({ prompts: {} });
+    server.server.setRequestHandler("prompts/list", async () => ({
+      prompts: offered.map((prompt) => ({
+        name: toMcpToolName(prompt.name),
+        title: prompt.title,
+        description: prompt.description,
+        arguments: [
+          {
+            name: PROMPT_REQUEST,
+            description: "What you want, in your own words.",
+            required: false,
+          },
+        ],
+      })),
+    }));
+    server.server.setRequestHandler("prompts/get", async (request) => {
+      const name = request.params.name;
+      const prompt = offered.find(
+        (p) => p.name === name || toMcpToolName(p.name) === name,
+      );
+      record({
+        event: "mcp.prompt.get",
+        prompt: prompt?.name ?? name,
+        outcome: prompt ? "ok" : "UNKNOWN_PROMPT",
+      });
+      if (!prompt)
+        throw new ProtocolError(
+          ProtocolErrorCode.InvalidParams,
+          `Unknown prompt: ${name}`,
+        );
+      return {
+        description: prompt.description,
+        messages: [
+          {
+            role: "user" as const,
+            content: {
+              type: "text" as const,
+              text: prompt.render(request.params.arguments?.[PROMPT_REQUEST] ?? ""),
+            },
+          },
+        ],
+      };
+    });
+  }
 
   server.registerResource(
     "actions",

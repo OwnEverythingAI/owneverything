@@ -26,6 +26,8 @@ export function WorkspaceDialog({
     if (!element) return;
     // The panel controls come first, so the browser opens a dialog with focus
     // on them. Typing should reach the form: focus moves to its first field.
+    // A compact "Ask your AI" line above a short form is passed over, so the
+    // form's own first field still takes what a member types.
     const observer = new MutationObserver(() => {
       if (
         !element.open ||
@@ -34,7 +36,7 @@ export function WorkspaceDialog({
         return;
       element
         .querySelector<HTMLElement>(
-          '.workspace-dialog-body :is(input:not([type="hidden"]), select, textarea, .oe-combobox-trigger):not(:disabled)',
+          '.workspace-dialog-body :is(input:not([type="hidden"]), select, textarea, .oe-combobox-trigger):not(:disabled):not(.oe-ask-ai-compact *)',
         )
         ?.focus();
     });

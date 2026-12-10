@@ -27,11 +27,14 @@ import {
 import {
   errorText,
   formatDateTime,
+  isUnavailable,
   type ActionClient,
   type ModulePageProps,
+  type RecordPageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { Avatar, Combobox, type ComboboxOption } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox, type ComboboxOption } from "@owneverything/ui";
+import { automationExamples, createAutomationPrompt } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import {
   automationDraftFromStarterRecipe,
@@ -143,6 +146,24 @@ const idleOnly = (busy: boolean) => (run: () => void) => ({
   },
 });
 
+/** The window event the host dispatches when a record changed elsewhere. */
+const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
+/** The agent-first way to make a rule: a prompt for the member's own AI client. */
+function AskAiForAutomation({ catalog }: { catalog: Catalog }) {
+  const examples = useMemo(() => automationExamples(catalog), [catalog]);
+  return (
+    <AskAi
+      title="Ask your AI to build it"
+      description="Say what should happen. Your AI chooses the event and the action and publishes the rule, which then appears here and runs with your permissions."
+      label="What should it do?"
+      placeholder="Describe it in your own words"
+      examples={examples}
+      prompt={createAutomationPrompt.render}
+      copiedHint="Copied. Paste it into your AI client. The automation appears here once it is published."
+    />
+  );
+}
+
 function AutomationsPage({
   actions,
   Dialog = "dialog",
@@ -215,6 +236,17 @@ function AutomationsPage({
     };
   }, [actions, canListExternalApps, revision]);
 
+  // A rule published elsewhere, such as by the member's AI client, shows up
+  // without a reload.
+  useEffect(() => {
+    const onInvalidation = (event: Event) => {
+      const detail = (event as CustomEvent<{ module?: string }>).detail;
+      if (detail?.module === manifest.name) setRevision((v) => v + 1);
+    };
+    window.addEventListener(LIVE_INVALIDATION_EVENT, onInvalidation);
+    return () => window.removeEventListener(LIVE_INVALIDATION_EVENT, onInvalidation);
+  }, []);
+
   if (!actions)
     return (
       <section className="module-page" aria-labelledby="automations-title">
@@ -280,6 +312,19 @@ function AutomationsPage({
   function inspect(target: NonNullable<typeof viewing>) {
     setViewing(target);
     dialog.current?.showModal();
+  }
+  /** Checks a draft with every published rule, as publishing would. */
+  function validate(draft: AutomationDraft) {
+    if (!actions) return;
+    void perform(async () => {
+      setPreview(
+        AutomationPreview.parse(
+          await actions.execute("automations.configuration.preview", {
+            automations: withEdit(draft),
+          }),
+        ),
+      );
+    }, "Checking…");
   }
 
   const memberName = (id: string) => state?.members.find((m) => m.id === id)?.name;
@@ -424,6 +469,18 @@ function AutomationsPage({
           })}
         </tbody>
       </table>
+    ) : canPublish && catalog ? (
+      <>
+        <div className="empty-state">
+          <Lightning size={20} aria-hidden="true" />
+          <h2>No automations yet</h2>
+          <p>
+            An automation runs one action when an event happens. Describe the
+            first one to your AI, or use New automation to set it up by hand.
+          </p>
+        </div>
+        <AskAiForAutomation catalog={catalog} />
+      </>
     ) : (
       <div className="empty-state">
         <Lightning size={20} aria-hidden="true" />
@@ -770,6 +827,12 @@ function AutomationsPage({
           <AutomationForm
             draft={editing}
             note={recipeNote}
+            askAi={
+              // A blank new rule: not a published one or a recipe.
+              !editingRule && !recipeNote ? (
+                <AskAiForAutomation catalog={catalog} />
+              ) : null
+            }
             catalog={catalog}
             preview={preview}
             stat={stat(editing.id)}
@@ -784,16 +847,7 @@ function AutomationsPage({
               setEditing(next);
               setPreview(null);
             }}
-            onPreview={() =>
-              void perform(async () => {
-                const result = AutomationPreview.parse(
-                  await actions.execute("automations.configuration.preview", {
-                    automations: withEdit(editing),
-                  }),
-                );
-                setPreview(result);
-              }, "Checking…")
-            }
+            onPreview={() => validate(editing)}
             onPublish={() =>
               void perform(async () => {
                 await publish(withEdit(editing));
@@ -884,19 +938,24 @@ function RuleWarnings({ stat, orphaned }: { stat: Stat | undefined; orphaned: bo
   );
 }
 
-/** A published rule, read-only, for members who cannot publish. */
+/** A published rule, read-only: in the dialog for members who cannot publish, and as a record. */
 function RuleDetails({
   rule,
   responsible,
   stat,
+  Title = "h2",
 }: {
   rule: Published;
   responsible: string | undefined;
   stat: Stat | undefined;
+  /** The dialog's title is its `h2`; a record panel already has a title above. */
+  Title?: "h1" | "h2" | "h3";
 }) {
   return (
     <>
-      <h2 id="automations-dialog-title">{rule.name}</h2>
+      <Title id={Title === "h2" ? "automations-dialog-title" : undefined}>
+        {rule.name}
+      </Title>
       <RuleWarnings stat={stat} orphaned={!responsible} />
       <dl className="record-properties">
         <dt>Status</dt>
@@ -1006,6 +1065,7 @@ function RunDetails({
 function AutomationForm({
   draft,
   note,
+  askAi,
   catalog,
   preview,
   stat,
@@ -1021,6 +1081,8 @@ function AutomationForm({
   draft: AutomationDraft;
   /** The description of the starter recipe the draft came from, if any. */
   note: string;
+  /** The agent-first way to make this rule, offered above the fields of a blank one. */
+  askAi: ReactNode;
   catalog: Catalog;
   preview: z.infer<typeof AutomationPreview> | null;
   /** Runs of the published automation in the current revision, if any. */
@@ -1096,6 +1158,8 @@ function AutomationForm({
         Changes apply to events that happen after you publish.
       </p>
       <RuleWarnings stat={stat} orphaned={orphaned} />
+      {askAi}
+      {askAi && <p className="automations-by-hand">Or set it up by hand</p>}
       <fieldset className="record-fields">
         <label>
           Name
@@ -1474,6 +1538,78 @@ function AutomationForm({
   );
 }
 
+/**
+ * One published automation in the host's record panel, read-only. The
+ * notification a member gets when their AI client publishes a rule opens here.
+ */
+function AutomationRecord({
+  reference,
+  actions,
+  records,
+  presentation,
+  onUnavailable,
+}: RecordPageProps) {
+  const [state, setState] = useState<State | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!actions) return;
+    let cancelled = false;
+    actions
+      .execute("automations.configuration.get", {})
+      .then((raw) => {
+        if (cancelled) return;
+        const loaded = AutomationsState.parse(raw);
+        setState(loaded);
+        setError("");
+        onUnavailable?.(
+          !loaded.content.automations.some((a) => a.id === reference.id),
+        );
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        setError(errorText(cause));
+        if (isUnavailable(cause)) onUnavailable?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, reference.id, records.revision, onUnavailable]);
+  if (error)
+    return (
+      <p className="notice danger" role="alert">
+        <span>{error}</span>
+      </p>
+    );
+  if (!state)
+    return (
+      <p className="module-status" role="status">
+        Loading automation…
+      </p>
+    );
+  const rule = state.content.automations.find((a) => a.id === reference.id);
+  if (!rule)
+    return (
+      <p className="notice" role="status">
+        This automation is no longer published. Publication history in
+        Automations lists the earlier revisions.
+      </p>
+    );
+  return (
+    <div className="automations-page">
+      <RuleDetails
+        rule={rule}
+        responsible={
+          state.members.find((m) => m.id === rule.responsibleMemberId)?.name
+        }
+        stat={state.stats.find(
+          (s) => s.automationId === rule.id && s.revisionId === state.current?.id,
+        )}
+        Title={presentation === "full" ? "h1" : "h3"}
+      />
+    </div>
+  );
+}
+
 export const webModule = {
   manifest,
   title: "Automations",
@@ -1481,4 +1617,12 @@ export const webModule = {
   description: "Rules that run one action when an event happens.",
   component: AutomationsPage,
   layout: "workspace",
+  records: [
+    {
+      type: "automation",
+      title: "Automation",
+      component: AutomationRecord,
+      fullPage: false,
+    },
+  ],
 } satisfies WebModule;

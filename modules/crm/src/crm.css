@@ -208,6 +208,11 @@
   grid-area: table;
   align-self: start;
 }
+/* The empty message and the "Ask your AI" block under it take the table's place together. */
+.crm-list-grid .crm-empty {
+  grid-area: table;
+  align-self: start;
+}
 .crm-list-grid .oe-table th:first-child,
 .crm-list-grid .oe-table td:first-child {
   padding-left: var(--gutter);

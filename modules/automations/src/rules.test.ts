@@ -672,6 +672,44 @@ test("createAutomationsPlugin resolves ExternalToolPort dynamically and dispatch
     result.actions.map((a) => a.name),
     ["ext.listmonk.add_subscriber"],
   );
+  // An AI client reads the two small parts; the whole catalog is the editor's.
+  assert.deepEqual(
+    await actions.get("automations.event.list").handler({}, ctx),
+    { events: result.events },
+  );
+  assert.deepEqual(
+    await actions
+      .get("automations.action.search")
+      .handler({ query: "subscriber", limit: 10 }, ctx),
+    { actions: result.actions, total: 1 },
+  );
+  const callable = new Map(
+    actions.describe().map((a) => [a.name, a.personalAiCallable]),
+  );
+  for (const name of [
+    "automations.catalog",
+    "automations.configuration.get",
+    "automations.configuration.preview",
+    "automations.configuration.publish",
+    "automations.configuration.revert",
+  ])
+    assert.equal(callable.get(name), false, name);
+  for (const name of [
+    "automations.event.list",
+    "automations.action.search",
+    "automations.automation.list",
+    "automations.automation.create",
+    "automations.automation.update",
+    "automations.automation.delete",
+    "automations.run.list",
+  ])
+    assert.equal(callable.get(name), true, name);
+  // An Autonomous Agent still cannot publish a rule.
+  assert.equal(
+    actions.describe().find((a) => a.name === "automations.automation.create")
+      ?.agentInvocable,
+    false,
+  );
 
   // 2. ext.* event on the EventBus dispatches ext.listmonk.add_subscriber through workspace.externalTool.invoke
   await bus.publish({

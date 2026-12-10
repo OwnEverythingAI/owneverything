@@ -28,6 +28,7 @@ import {
   ProjectRecord,
   SupportProject,
 } from "@owneverything/contracts";
+import { prompts } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import { migrateSupport } from "./migrate.ts";
 import { tickets, notes } from "./schema.ts";
@@ -69,6 +70,7 @@ export const serverPlugin: ServerPlugin = {
   migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
   install(context) {
     const { actions, bus } = context;
+    for (const prompt of prompts) context.prompts?.register("support", prompt);
     installBulkTickets(context);
     installDeskConfiguration(context);
     installMerging(context);

@@ -2,6 +2,7 @@ import { Brain } from "@phosphor-icons/react/Brain";
 import { useEffect, useRef, useState } from "react";
 import type { MemoryEntry } from "@owneverything/contracts";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
+import { interviewPrompt } from "./ask-ai.ts";
 import { KIND_LABELS } from "./web-shared.ts";
 
 export interface InterviewQuestion {
@@ -118,8 +119,8 @@ export function buildInterviewEntries(
   return out;
 }
 
-const EXTERNAL_INTERVIEW_PROMPT =
-  "Interview me one question at a time about our business, offerings, pricing, target customers, and operating playbooks. As we go, save each confirmed fact, decision, and playbook into OwnEverything shared memory.";
+/** The same text the server offers as the `memory.interview` MCP prompt. */
+const EXTERNAL_INTERVIEW_PROMPT = interviewPrompt.render("");
 
 export function MemoryInterviewDialog({
   open,

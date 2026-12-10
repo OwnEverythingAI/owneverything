@@ -45,6 +45,7 @@ import {
   TicketRecord,
   WorkspaceCompany,
 } from "@owneverything/contracts";
+import { prompts } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import { migrateDocuments } from "./migrate.ts";
 import { document, member, space } from "./access.ts";
@@ -66,7 +67,8 @@ export const serverPlugin: ServerPlugin = {
   manifest,
   migrate: migrateDocuments,
   migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-  install({ actions, bus }) {
+  install({ actions, bus, prompts: registry }) {
+    for (const prompt of prompts) registry?.register("documents", prompt);
     registerDocumentSearch(actions);
     registerDocumentStats(actions);
     registerComments({ actions, bus });

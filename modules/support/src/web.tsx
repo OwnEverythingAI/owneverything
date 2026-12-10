@@ -18,6 +18,8 @@ import {
   type WebModule,
 } from "@owneverything/core/web";
 import { SupportDashboard, TicketRecord } from "@owneverything/contracts";
+import { AskAi } from "@owneverything/ui";
+import { createTicketsPrompt, ticketExamples } from "./ask-ai.ts";
 import {
   type Ticket,
   type Options,
@@ -802,6 +804,23 @@ function SupportWorkspace({
                 )}
               </div>
             )}
+            {!rows.length &&
+              !loading &&
+              !error &&
+              !filtered &&
+              !category &&
+              current === "all" &&
+              canWrite && (
+                <AskAi
+                  title="Ask your AI to file them"
+                  description="Describe the request, or paste an email or a list. Your AI files a ticket for each one; the desk's rules set priority, queue and assignee, and the tickets appear here."
+                  label="What needs a ticket?"
+                  placeholder="Describe it in your own words"
+                  examples={ticketExamples}
+                  prompt={createTicketsPrompt.render}
+                  copiedHint="Copied. Paste it into your AI client. New tickets appear here."
+                />
+              )}
           </div>
           <div className="view-footer">
             <span>
@@ -959,6 +978,14 @@ function CreateTicket({
   return (
     <form onSubmit={(e) => void submit(e)}>
       <h2>New ticket</h2>
+      <AskAi
+        compact
+        title="Ask your AI to file it"
+        label="Describe the request"
+        placeholder={ticketExamples[0]}
+        prompt={createTicketsPrompt.render}
+        copiedHint="Copied. Paste it into your AI client. The ticket appears in the list."
+      />
       <p>
         Templates, routing and assignment rules set the priority, queue and
         assignee. The queue's SLA policy sets the due times.

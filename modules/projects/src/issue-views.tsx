@@ -18,7 +18,8 @@ import {
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { Avatar, Combobox, Popover } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox, Popover } from "@owneverything/ui";
+import { addTasksPrompt, taskExamples } from "./ask-ai.ts";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { Kanban } from "@phosphor-icons/react/Kanban";
 import { List } from "@phosphor-icons/react/List";
@@ -1547,29 +1548,42 @@ export function IssueTracker({
             </p>
           ) : (
             !failed && (
-              <div className="empty-state">
-                <ListChecks size={20} aria-hidden="true" />
-                <h2>{filtered ? "No tasks match these filters" : emptyTitle}</h2>
-                <p>
-                  {filtered
-                    ? "Change the search or filters to see more tasks."
-                    : "Tasks show up here as they are added."}
-                </p>
-                {filtered && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      change({
-                        ...view,
-                        viewId: undefined,
-                        filters: TaskQueryFilters.parse({ includeCompleted: true }),
-                      })
-                    }
-                  >
-                    Clear filters
-                  </button>
+              <>
+                <div className="empty-state">
+                  <ListChecks size={20} aria-hidden="true" />
+                  <h2>{filtered ? "No tasks match these filters" : emptyTitle}</h2>
+                  <p>
+                    {filtered
+                      ? "Change the search or filters to see more tasks."
+                      : "Tasks show up here as they are added."}
+                  </p>
+                  {filtered && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        change({
+                          ...view,
+                          viewId: undefined,
+                          filters: TaskQueryFilters.parse({ includeCompleted: true }),
+                        })
+                      }
+                    >
+                      Clear filters
+                    </button>
+                  )}
+                </div>
+                {!filtered && canWrite && (
+                  <AskAi
+                    title="Ask your AI to add tasks"
+                    description="Describe the work, or paste notes or a list. Your AI adds a task for each item, and they appear here."
+                    label="What needs doing?"
+                    placeholder="Describe it in your own words"
+                    examples={taskExamples}
+                    prompt={addTasksPrompt.render}
+                    copiedHint="Copied. Paste it into your AI client. New tasks appear here."
+                  />
                 )}
-              </div>
+              </>
             )
           )}
         </div>

@@ -711,9 +711,191 @@ select.oe-filter-chip-value {
   background: var(--hover);
 }
 
+/*
+ * AskAi: the agent-first way to do something. A tint and an accent hairline
+ * set it apart from the form or list it sits beside, on a page or in a dialog.
+ */
+.oe-ask-ai {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
+  border-radius: var(--r-lg);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  text-align: left;
+}
+.oe-ask-ai-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-md, 14px);
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+.oe-ask-ai-title svg {
+  flex: none;
+  color: var(--accent);
+}
+.oe-ask-ai-description {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-base, 13px);
+  line-height: 1.5;
+}
+/* The request's label sits on its field; a dialog's own label spacing does not apply. */
+.oe-ask-ai .oe-ask-ai-request {
+  display: block;
+  margin: 4px 0 -2px;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  font-weight: 500;
+}
+.oe-ask-ai textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 56px;
+}
+.oe-ask-ai-examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+/* An example is a sentence, so its chip wraps rather than truncating. */
+.oe-ask-ai-examples button {
+  justify-content: flex-start;
+  height: auto;
+  min-height: var(--control-h-sm, 24px);
+  padding: 3px 10px;
+  border-color: var(--border);
+  border-radius: var(--r-xl, 12px);
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+  font-weight: 400;
+  text-align: left;
+  white-space: normal;
+}
+.oe-ask-ai-examples button:hover {
+  color: var(--text);
+}
+.oe-ask-ai-examples button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.oe-ask-ai-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 4px;
+}
+.oe-ask-ai-connection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 6px;
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+}
+.oe-ask-ai-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+}
+.oe-ask-ai-status {
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-sm, 12px);
+}
+.oe-ask-ai-status:empty {
+  display: none;
+}
+.oe-ask-ai-prompt summary {
+  color: var(--muted);
+  font-size: var(--text-sm, 12px);
+}
+.oe-ask-ai-prompt pre,
+.oe-ask-ai-fallback {
+  max-height: 240px;
+  margin: 4px 0 4px;
+  padding: 10px 12px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--card);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm, 12px);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Under an empty list the block reads as the page's next step: centred, a reading column wide. */
+.empty-state + .oe-ask-ai {
+  width: min(560px, calc(100% - 2 * var(--gutter, 24px)));
+  margin: 0 auto 48px;
+}
+.empty-state:has(+ .oe-ask-ai) {
+  padding-bottom: 20px;
+}
+/* Above a form's fields it stands a row apart from them. */
+form > .oe-ask-ai {
+  margin-bottom: 16px;
+}
+
+/*
+ * The compact block opens a short form: a title, then the request and its
+ * button on one line. It is lighter than the full block so the form below it
+ * still reads as the form.
+ */
+.oe-ask-ai-compact {
+  gap: 6px;
+  padding: 10px 12px;
+}
+.oe-ask-ai-compact .oe-ask-ai-title {
+  gap: 6px;
+  font-size: var(--text-base, 13px);
+}
+.oe-ask-ai-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.oe-ask-ai-line textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--control-h-lg, 32px);
+  /* One line until the member writes more; it then grows by dragging. */
+  height: var(--control-h-lg, 32px);
+}
+.oe-ask-ai-line button {
+  flex: none;
+  min-height: var(--control-h-lg, 32px);
+}
+/* On a phone the button takes its own line under the field, which is two lines tall for a request that wraps. */
+@media (max-width: 480px) {
+  .oe-ask-ai-line {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .oe-ask-ai-line textarea {
+    height: 60px;
+  }
+}
+
 /* Smaller text makes phone browsers zoom into a focused field. */
 @media (max-width: 700px) {
   .oe-combobox-search,
+  .oe-ask-ai textarea,
   /* A picker that stands as a field reads at the size of the fields around it. */
   :is(.record-fields, .record-edit-form, .property-list) .oe-combobox-trigger {
     font-size: var(--text-lg, 16px);

@@ -176,3 +176,104 @@ export const AutomationsState = z.object({
   stats: z.array(AutomationStats),
   members: z.array(z.object({ id: z.string(), name: z.string() })),
 });
+
+/**
+ * One automation at a time (ADR 0075). The whole-list `publish` suits an
+ * editor that already holds every rule. A caller that adds or changes one,
+ * such as a member's AI client, names only that rule; the server publishes the
+ * revision.
+ */
+const EventName = z
+  .string()
+  .min(1)
+  .max(200)
+  .describe("An event type from automations.event.list, such as crm.deal.won.");
+const ActionName = z
+  .string()
+  .min(1)
+  .max(200)
+  .describe("An action name from automations.action.search, such as projects.task.create.");
+const Conditions = z
+  .array(AutomationCondition)
+  .max(10)
+  .describe(
+    "Optional. The action runs only when every condition matches. Each compares one top-level field of the event.",
+  );
+const InputMappings = z
+  .array(AutomationInputMapping)
+  .max(30)
+  .describe(
+    "Builds the action's input. Each entry sets one top-level property from an event field ({property, field}) or to a fixed value ({property, value}). Set every required property.",
+  );
+const ExpectedRevision = z
+  .number()
+  .int()
+  .positive()
+  .describe("The revision that automations.automation.list returned.");
+
+export const CreateAutomation = z.strictObject({
+  name: automationFields.name,
+  enabled: z.boolean().default(true),
+  event: EventName,
+  conditions: Conditions.default([]),
+  action: ActionName,
+  input: InputMappings.default([]),
+});
+export type CreateAutomation = z.infer<typeof CreateAutomation>;
+/** Only the fields named change. */
+export const UpdateAutomation = z.strictObject({
+  id: z.uuid(),
+  expectedRevision: ExpectedRevision,
+  name: automationFields.name.optional(),
+  enabled: z.boolean().optional(),
+  event: EventName.optional(),
+  conditions: Conditions.optional(),
+  action: ActionName.optional(),
+  input: InputMappings.optional(),
+});
+export type UpdateAutomation = z.infer<typeof UpdateAutomation>;
+export const DeleteAutomation = z.strictObject({
+  id: z.uuid(),
+  expectedRevision: ExpectedRevision,
+});
+/** The rule as published and the revision that now holds it. */
+export const PublishedAutomation = z.object({
+  revision: z.number().int().positive(),
+  automation: Automation,
+});
+export type PublishedAutomation = z.infer<typeof PublishedAutomation>;
+export const DeletedAutomation = z.object({
+  revision: z.number().int().positive(),
+});
+/** Published automations with who answers for each and how it ran in this revision. */
+export const AutomationList = z.object({
+  /** Null until something is published. Pass it as `expectedRevision`. */
+  revision: z.number().int().positive().nullable(),
+  automations: z.array(
+    Automation.extend({
+      /** Null when the responsible member has left the workspace. */
+      responsibleMemberName: z.string().nullable(),
+      runs: z.number().int().nonnegative(),
+      failures: z.number().int().nonnegative(),
+      lastError: z.string().nullable(),
+    }),
+  ),
+});
+export type AutomationList = z.infer<typeof AutomationList>;
+export const AutomationEventList = z.object({
+  events: AutomationCatalog.shape.events,
+});
+export const SearchAutomationActions = z.strictObject({
+  query: z
+    .string()
+    .trim()
+    .min(1)
+    .max(100)
+    .describe('Words from the action you want, such as "create task" or "ticket".'),
+  limit: z.number().int().min(1).max(50).default(10),
+});
+export const AutomationActionSearch = z.object({
+  actions: AutomationCatalog.shape.actions,
+  /** How many actions matched; more than `actions` holds when the limit cut it. */
+  total: z.number().int().nonnegative(),
+});

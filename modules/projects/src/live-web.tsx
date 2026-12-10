@@ -19,6 +19,13 @@ import {
   WorkspaceMember,
 } from "@owneverything/contracts";
 import { z } from "zod";
+import { AskAi } from "@owneverything/ui";
+import {
+  addTasksPrompt,
+  planProjectPrompt,
+  projectExamples,
+  taskExamples,
+} from "./ask-ai.ts";
 import {
   defaultWorkflow,
   priorityNames,
@@ -211,6 +218,16 @@ export function QuickCreateTaskDialog({
         }}
       >
         <h2 id="quick-create-task-title">New task</h2>
+        {canWrite && (
+          <AskAi
+            compact
+            title="Ask your AI to add it"
+            label="Describe the task"
+            placeholder={taskExamples[0]}
+            prompt={addTasksPrompt.render}
+            copiedHint="Copied. Paste it into your AI client. New tasks appear in the project."
+          />
+        )}
         {createdBanner && (
           <p className="notice success" role="status">
             {createdBanner}
@@ -926,6 +943,17 @@ export function LiveProjectsPage({
               </button>
             )}
           </div>
+          {canWrite && (
+            <AskAi
+              title="Ask your AI to plan it"
+              description="Give it a goal, a brief or your notes. Your AI creates the project with its first tasks, and it appears here."
+              label="What is the project?"
+              placeholder="Describe it in your own words"
+              examples={projectExamples}
+              prompt={planProjectPrompt.render}
+              copiedHint="Copied. Paste it into your AI client. The project appears here."
+            />
+          )}
         </div>
       ) : (
         <IssueTracker
@@ -980,6 +1008,16 @@ export function LiveProjectsPage({
             {canWrite ? (editing.record ? "Edit" : "New") : "View"}{" "}
             {editing.kind}
           </h2>
+          {canWrite && !editing.record && editing.kind === "project" && (
+            <AskAi
+              compact
+              title="Ask your AI to plan it"
+              label="Describe the project"
+              placeholder={projectExamples[0]}
+              prompt={planProjectPrompt.render}
+              copiedHint="Copied. Paste it into your AI client. The project appears in Projects."
+            />
+          )}
           <fieldset className="record-fields" disabled={saving || !canWrite}>
             <label>
               {editing.kind === "project" ? "Project name" : "Task title"}

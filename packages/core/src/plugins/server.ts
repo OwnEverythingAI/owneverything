@@ -5,6 +5,7 @@ import type { Db } from "../db/index.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { ActionRuntime } from "../actions/runtime.ts";
 import type { PortRegistry } from "./ports.ts";
+import type { AgentPromptRegistry } from "./prompts.ts";
 import type { ScheduledJobRegistry } from "./schedules.ts";
 import type { WorkerLoopRegistry } from "./workers.ts";
 
@@ -30,6 +31,11 @@ export interface ServerPlugin {
      * (`pnpm worker` and embedded mode). Optional so hand-built install contexts keep working.
      */
     workers?: WorkerLoopRegistry;
+    /**
+     * Requests a member's AI client can start from (ADR 0074), offered as MCP
+     * prompts. Optional so hand-built install contexts keep working.
+     */
+    prompts?: AgentPromptRegistry;
   }): void;
   /** Owned, append-only migrations; composition order is explicit. */
   migrate?(db: Db): Promise<void>;

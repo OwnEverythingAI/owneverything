@@ -5,6 +5,8 @@ import {
   DocumentRecord,
 } from "@owneverything/contracts";
 import type { ActionClient } from "@owneverything/core/web";
+import { AskAi } from "@owneverything/ui";
+import { pageExamples, writePagePrompt } from "./ask-ai.ts";
 import { type Run, fields, fileContent } from "./web-shared.ts";
 import { PageEditor } from "./page-editor.tsx";
 import { Links } from "./links.tsx";
@@ -76,6 +78,14 @@ export function CreateEntry({
           });
         }}
       >
+        <AskAi
+          compact
+          title="Ask your AI to write it"
+          label="Describe the page"
+          placeholder={pageExamples[0]}
+          prompt={writePagePrompt.render}
+          copiedHint="Copied. Paste it into your AI client. The page appears in its space."
+        />
         <fieldset className="record-fields" disabled={busy}>
           <div className="document-form-row">
             <label>
