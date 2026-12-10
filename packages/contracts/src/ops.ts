@@ -65,10 +65,11 @@ export const IngestAlertResult = z.strictObject({
 });
 /**
  * Why a firing alert's automatic task or ticket was not created (ADR 0079).
- * The alert is recorded either way; the next firing delivery tries again.
+ * The alert is recorded either way; its next new firing delivery tries again.
  * `app_unavailable`: the target app is not installed or is disabled.
  * `not_configured`: the source names no project. `refused`: the target app
- * rejected the request, for example because the project no longer exists.
+ * answered that the request cannot be taken, for example because the project
+ * no longer exists. A fault in the target is never a skip: it fails the delivery.
  */
 export const AlertRouteSkip = z.enum([
   "app_unavailable",

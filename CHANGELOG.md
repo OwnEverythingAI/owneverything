@@ -13,7 +13,7 @@ maintainer procedure in `CONTRIBUTING.md`.
 
 ### Added
 
-- Ops alerts become Projects tasks, and owners connect a monitoring tool without server access (ADR 0079): a source names a project and a severity for automatic tasks, `ops.alert.linkTask` creates or links a task by hand, `ops.source.create` and `ops.source.rotateSecret` return a signing secret once and store it encrypted, and an alert is recorded even when Projects or Support is disabled. See [Ops](docs/ops.md).
+- Ops alerts become Projects tasks, and owners connect a monitoring tool without server access (ADR 0079): a source names a project and a severity for automatic tasks, `ops.alert.linkTask` creates or links a task by hand, `ops.source.create` and `ops.source.rotateSecret` return a signing secret once and store it encrypted, and an alert is recorded even when Projects or Support is disabled. The new output fields have defaults, so a plugin that overrides an Ops action and returns the earlier shape still validates. See [Ops](docs/ops.md).
 - `POST /api/internal/tick`, the scale-to-zero replacement for a polling
   worker (ADR 0063). A scheduler signs each request with
   `OWNEVERYTHING_TICK_SECRET`; one tick runs due scheduled jobs, delivers the

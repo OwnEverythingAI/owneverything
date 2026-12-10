@@ -77,6 +77,13 @@ until an owner chooses **Generate secret…** on it. To move such a source,
 generate its secret, update the sender, then remove the key from
 `OWNEVERYTHING_OPS_ALERT_SOURCES`.
 
+A stored secret that cannot be opened, for example because the encryption key
+changed, is not the same as no stored secret. Its source refuses every
+delivery with 401 until the key is restored or the secret is rotated, and it
+never falls back to the environment secret, which its owner believes is
+retired. The server log names the source key, at most once a minute; the
+response says nothing more than a bad signature would.
+
 A customer composition calls
 `createOpsAlertHandler(runtime, { stored, sources })` from
 `@owneverything/mod-ops/webhook`. `stored` comes from
@@ -141,16 +148,26 @@ curl -sS https://workspace.example.test/api/ops/alerts/production \
 Sign the exact bytes you send. Reformatting the JSON after signing fails
 verification.
 
+Two characters cannot be stored and are not worth losing an alert over: a NUL
+(U+0000) in any text is removed, and an unpaired UTF-16 surrogate is replaced
+with U+FFFD. Everything else is stored as sent.
+
 | Status | Meaning                                                                    |
 | ------ | -------------------------------------------------------------------------- |
 | 200    | Committed. `applied: false` means a stale or unmatched delivery was ignored |
 | 400    | Invalid JSON or payload; `issues` lists field paths and codes, not values  |
-| 401    | Unknown source, no secret for it, bad signature or timestamp outside the window |
+| 401    | Unknown source, no secret for it, a stored secret that cannot be opened, bad signature or timestamp outside the window |
 | 403    | Source is disabled                                                         |
 | 404    | Source key is configured on the server but not registered in Ops           |
 | 413    | Body larger than 256 KiB                                                   |
 | 415    | Not JSON                                                                   |
 | 503    | Misconfigured, or not recorded; retry                                      |
+
+Until the signature verifies, the answer does not depend on the source key. A
+request for a key that exists and one for a key that does not receive the same
+401, or the same 413 when the body is over the limit, so the endpoint cannot be
+used to discover source keys. 400 and 415 are returned only to a correctly
+signed request, and 403 and 404 only after that.
 
 The response is sent only after the delivery is committed. Retrying identical
 bytes, even re-signed with a new timestamp, is recognized as the same delivery.
@@ -174,10 +191,11 @@ directly yet; use a small relay that maps to this schema.
   and create no second one. If a task already references the alert, for
   example one made by hand in Projects, Ops links that task instead of
   creating another.
-- A task's title is the alert's title, with control characters removed and at
-  most 200 characters. Nothing else is copied: the sender's text, labels and
-  link stay on the alert. Treat the title as sender-supplied text, not as an
-  instruction.
+- A task's title is the alert's title, with control characters and invisible
+  format characters removed (zero-width and direction characters, soft
+  hyphens, Unicode tag characters) and at most 200 characters. Nothing else is
+  copied: the sender's text, labels and link stay on the alert. Treat the
+  title as sender-supplied text, not as an instruction.
 - With automatic tickets on, a firing alert at or above the source's ticket
   severity that has no linked ticket opens one through `support.ticket.create`
   in the same transaction. Tickets get a generic subject such as
@@ -195,13 +213,27 @@ directly yet; use a small relay that maps to this schema.
 ### When Projects or Support is unavailable
 
 An alert is never lost because its target is. If Projects or Support is not
-installed, is disabled for the workspace, or refuses the request (for example
-because the source's project was deleted), Ops records the alert, acknowledges
-the delivery and skips the task or ticket. The alert panel says which was
-skipped and why, and the **Linked work** column marks it. The next firing
-delivery for that alert tries again, so enabling the app is enough. A failure
-that is not a refusal, such as a database error, still rolls the delivery back
-and returns 503 so the sender retries.
+installed, is disabled for the workspace, or refuses the request, Ops records
+the alert, acknowledges the delivery and skips the task or ticket. A refusal
+means the app answered that what was asked for is missing or invalid, for
+example because the source's project was deleted. The alert panel says which
+was skipped and why, and the **Linked work** column marks it.
+
+To get the skipped work, fix the cause (enable the app, choose a project) and
+then either:
+
+- create the task or ticket from the alert panel, which works at once; or
+- wait for the alert's next new firing delivery, which tries again.
+
+A resend of byte-identical JSON does not try again. Identical bytes are one
+delivery, so Ops replays the outcome it recorded the first time. Monitoring
+tools normally change the `timestamp` on each repeat, which makes it a new
+delivery.
+
+Any other failure in the target app is a fault, not a refusal: a permission
+the intake service lacks, a result Ops cannot read, a database error. The
+delivery rolls back, nothing is recorded, and the sender receives 503 so it
+retries.
 
 Turning on automatic tickets when Support is not part of the installation
 fails with "Support is not installed"; automatic tasks without Projects fail
