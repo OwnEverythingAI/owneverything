@@ -137,3 +137,76 @@ test(
     }
   },
 );
+
+test(
+  "a presented read returns concise rows on the AI default page unless the caller asks for more, and the action is unchanged",
+  { skip },
+  async () => {
+    const platform = fixturePlatform(db);
+    const organizationId = `mcp-${randomUUID()}`;
+    const { principal } = agentPrincipal(platform.actions, {
+      organizationId,
+      agentId: "agent-finder",
+      permissions: ["fixture:items"],
+    });
+    const server = createReadOnlyMcpServer(platform, principal, { audit: () => {} });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "integration", version: "0.0.0" });
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      const concise = await client.callTool({
+        name: "fixture_item_search",
+        arguments: {},
+      });
+      const expected = {
+        rows: [
+          { id: "item-1", name: "Item 1" },
+          { id: "item-2", name: "Item 2" },
+        ],
+        more: true,
+      };
+      assert.equal(concise.isError, undefined);
+      // The same value twice: as text for a model, and structured for code.
+      assert.deepEqual(concise.structuredContent, expected);
+      assert.deepEqual(concise.content, [
+        { type: "text", text: JSON.stringify(expected) },
+      ]);
+
+      const detailed = await client.callTool({
+        name: "fixture_item_search",
+        arguments: { detail: "detailed", limit: 3, prefix: "x" },
+      });
+      const rows = (detailed.structuredContent as { rows: Record<string, string>[] })
+        .rows;
+      assert.equal(rows.length, 3);
+      assert.deepEqual(rows[0], {
+        id: "x-1",
+        name: "Item 1",
+        ownerId: "member-1",
+        note: "x".repeat(40),
+      });
+
+      // The action as the browser and plugins call it: its own default page,
+      // its full rows, and no detail field.
+      const direct = (await platform.runtime.execute(
+        "fixture.item.search",
+        {},
+        principal,
+      )) as { rows: Record<string, string>[] };
+      assert.equal(direct.rows.length, 5);
+      assert.ok(direct.rows[0]!["note"]);
+      await assert.rejects(
+        platform.runtime.execute(
+          "fixture.item.search",
+          { detail: "concise" },
+          principal,
+        ),
+      );
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  },
+);

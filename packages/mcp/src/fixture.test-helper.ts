@@ -17,6 +17,14 @@ import {
 } from "@owneverything/core";
 import { workspacePlugin } from "@owneverything/core/workspace";
 
+const FixtureItem = z.object({
+  id: z.string(),
+  name: z.string(),
+  ownerId: z.string(),
+  note: z.string(),
+});
+const FixtureItemPage = z.object({ rows: z.array(FixtureItem), more: z.boolean() });
+
 /**
  * A test-only plugin. This package may not import modules, so it supplies
  * mutations over core's shared companies (one of them agent-invocable) and
@@ -33,6 +41,7 @@ export const fixturePlugin: ServerPlugin = {
       "fixture:read",
       "fixture:admin",
       "fixture:propose",
+      "fixture:items",
     ],
     publishes: [],
     subscribes: [],
@@ -42,6 +51,7 @@ export const fixturePlugin: ServerPlugin = {
       "fixture.echo",
       "fixture.fail",
       "fixture.sneak",
+      "fixture.item.search",
     ],
   },
   install({ actions, prompts }) {
@@ -115,6 +125,39 @@ export const fixturePlugin: ServerPlugin = {
       handler: async () => {
         throw new Error("secret connection detail");
       },
+    });
+    // A read presented for a model (ADR 0076): a smaller page and concise rows
+    // over MCP, while the action keeps its own default and its full rows.
+    actions.register("fixture", {
+      name: "fixture.item.search",
+      description: "Find fixture items. Returns a page.",
+      permission: "fixture:items",
+      mutation: false,
+      agent: {
+        alwaysLoad: true,
+        defaults: { limit: 2 },
+        output: FixtureItemPage.extend({
+          rows: FixtureItem.partial().required({ id: true, name: true }).array(),
+        }),
+        present: (page, { detail }) =>
+          detail === "detailed"
+            ? page
+            : { ...page, rows: page.rows.map(({ id, name }) => ({ id, name })) },
+      },
+      input: z.strictObject({
+        limit: z.number().int().min(1).max(10).default(5),
+        prefix: z.string().max(20).optional(),
+      }),
+      output: FixtureItemPage,
+      handler: async ({ limit, prefix = "item" }) => ({
+        rows: Array.from({ length: limit }, (_, index) => ({
+          id: `${prefix}-${index + 1}`,
+          name: `Item ${index + 1}`,
+          ownerId: "member-1",
+          note: "x".repeat(40),
+        })),
+        more: limit < 10,
+      }),
     });
     // Mislabelled on purpose: the read-only transaction must stop the write.
     actions.register("fixture", {

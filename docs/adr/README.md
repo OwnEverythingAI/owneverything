@@ -103,3 +103,4 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0070 | [Open integration packs (`app.json` v2), federated external tools, and webhooks](0070-open-integration-packs.md) | External app packs, SSRF-safe outbound tools, and inbound webhooks. |
 | 0072 | [Open integration pack Stage 1 refinements](0072-open-integration-packs-stage1-refinements.md) | Discriminated v2 schema, approve-by-default tools, and MCP pinning. |
 | 0075 | [A Personal AI Connection publishes automations, one at a time](0075-personal-ai-publishes-automations.md) | Single-rule `automations.automation.*` actions for a member's AI client, with a notification to the member. |
+| 0076 | [Tools presented for a model: AI defaults, concise results and finders](0076-tools-presented-for-a-model.md) | An action's `agent` presentation (defaults, concise results, output schema), `support.ticket.search`, generated server instructions and a surface budget check. |

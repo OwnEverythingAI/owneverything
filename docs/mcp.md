@@ -206,6 +206,65 @@ and the safe-integer bounds every JSON integer has. A model cannot use either,
 and together they were about a quarter of a default installation's tool list.
 The runtime still validates every call against the action's own schema.
 
+## Tools presented for a model
+
+A tool is not always the action exactly as the browser calls it
+([ADR 0076](adr/0076-tools-presented-for-a-model.md)). A read action may
+declare how it is presented to an AI client:
+
+- **Defaults for AI callers.** `crm_deal_search` returns 20 deals unless you
+  pass `limit`, where the action's own default is 50. The tool's schema shows
+  the default you get.
+- **`detail`.** A presented tool takes `detail`: `"concise"` (the default) or
+  `"detailed"`. A concise row holds what most questions need, with names in
+  place of IDs and null fields left out, and always the record's `id` and
+  `version`, so it can be changed without another read. A detailed row is the
+  action's own.
+- **A declared result.** A presented tool declares an `outputSchema` and
+  returns the same value as text and as structured content. Other tools declare
+  none: doing so for every read would add about three quarters to the tool
+  list.
+
+`support_ticket_search` and `crm_deal_search` are presented this way. Both
+return a page and say when there is more (`nextOffset`, and for deals
+`nextCursor`); the ticket search also returns the `total` that match. On a
+Personal AI Connection they are the one way to find tickets and deals:
+`support.ticket.list` and `crm.deal.list` stay in the browser.
+
+The action behind a presented tool is unchanged for every other caller, so a
+result over MCP can differ from the same action through `/api/actions`.
+`owneverything://actions` lists each action's presentation beside its
+contract.
+
+## Instructions and tools to start with
+
+The server's instructions are generated for the caller: what the server is,
+how tools are named (`<app>_<thing>_<verb>`), which apps the caller has, the
+tools to start with, and how reading and changing work. A client that defers
+tool definitions reads them to decide when to search for a tool.
+
+A few tools ask to stay loaded in such a client, through
+`_meta["anthropic/alwaysLoad"]`, and are named under "Start with":
+`memory_entry_search`, `projects_task_search`, `documents_document_search`
+and `workspace_member_list`. A client that does not know the key ignores it.
+
+## Checking the surface
+
+`pnpm test:mcp-surface` measures what a client receives and fails when a
+budget is exceeded: the tool list, the instructions, each prompt, and what
+every read returns when called with no arguments. It seeds the fictional
+[populated preview](populated-preview.md) into a database it creates on a
+disposable PostgreSQL server and drops afterwards, connects in process as the
+preview's owner, and calls no model:
+
+```sh
+DATABASE_URL=postgres://owneverything:owneverything@localhost:<port>/owneverything_test pnpm test:mcp-surface
+```
+
+The budgets are in `apps/web/scripts/mcp-surface.ts`. Treat one as a ratchet:
+lower it when the surface shrinks, and raise it only with the reason in the
+same change.
+
 ## Prompts
 
 On a Personal AI Connection the server also offers **prompts**: short,

@@ -471,6 +471,8 @@ export function installEntries(
     permission: "memory:read",
     mutation: false,
     riskTier: "read",
+    // A member's AI client starts most work here (ADR 0076).
+    agent: { alwaysLoad: true },
     input: SearchMemoryEntries,
     output: SearchMemoryEntriesResult,
     authorize: async (_, ctx) => {

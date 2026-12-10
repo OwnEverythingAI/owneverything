@@ -313,6 +313,47 @@ default: search a catalog rather than return it whole, and give a list a
 default page. When an existing action is shaped for an editor, add a smaller
 one and mark the editor's `personalAiCallable: false`.
 
+### Presenting a read for a model
+
+Often the action is right and only its tool is too large. A read action can
+say how it is presented to an AI client without changing its contract
+([ADR 0076](adr/0076-tools-presented-for-a-model.md)):
+
+```ts
+actions.register("notes", {
+  name: "notes.note.search",
+  …
+  agent: {
+    // What an AI caller gets when it leaves the field out.
+    defaults: { limit: 20 },
+    // What it receives: concise unless it asks for detailed.
+    present: (page, { detail }) =>
+      detail === "detailed"
+        ? page
+        : { ...page, rows: page.rows.map(({ id, version, title }) => ({ id, version, title })) },
+    // Everything `present` returns; detailed-only fields are optional.
+    output: NoteSearchPage.extend({
+      rows: NoteSearchRow.partial().required({ id: true, version: true, title: true }).array(),
+    }),
+  },
+  input: SearchNotes,
+  output: NoteSearchPage,
+  handler: …,
+});
+```
+
+- `present` runs after the action, outside its transaction, so it works from
+  the output alone. A name a model needs must already be in the output; adding
+  it there is additive.
+- Keep `id` and `version` in a concise row, so a record can be changed without
+  another read, and return a page that says when there is more.
+- `agent.alwaysLoad: true` asks a client that defers tool definitions to keep
+  this one. Reserve it for the tool a session in your app usually opens with.
+- The browser, the CLI, plugins and `/api/actions` see the action as before.
+
+`pnpm test:mcp-surface` fails when a presented tool returns more than 10,000
+characters by default, or any read more than 25,000.
+
 ## Upgrade checklist
 
 1. Bump all `@owneverything/*` dependencies to one platform release, plus any

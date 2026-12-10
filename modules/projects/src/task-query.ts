@@ -47,6 +47,8 @@ export function installTaskQueries({
     permission: "project:read",
     mutation: false,
     riskTier: "read",
+    // A member's AI client starts most work here (ADR 0076).
+    agent: { alwaysLoad: true },
     input: SearchTasks,
     output: TaskSearchResult,
     authorize: authorizeTaskQuery,

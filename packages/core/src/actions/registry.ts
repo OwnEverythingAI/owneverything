@@ -64,6 +64,40 @@ export interface ActionContext extends Principal {
    */
   approvedBy?: string;
 }
+/** How much of a result an AI client asks for (ADR 0076). */
+export type AgentDetail = "concise" | "detailed";
+
+/**
+ * How a read action is presented to an AI client over MCP (ADR 0076). The
+ * action's own contract, which the browser, the CLI and plugins call, does not
+ * change: these only shape the tool a model sees.
+ */
+export interface AgentPresentation<I, O> {
+  /**
+   * Input a caller that leaves the field out gets instead of the action's own
+   * default, such as a smaller page. The tool's schema advertises it.
+   */
+  defaults?: Partial<I>;
+  /**
+   * What the caller receives in place of the action's output: the same facts
+   * without what a model does not need. `detail` is `"concise"` unless the
+   * caller asks for `"detailed"`. It runs after the action, outside its
+   * transaction, so derive it from the output alone.
+   */
+  present?(output: O, options: { detail: AgentDetail; input: unknown }): unknown;
+  /**
+   * Describes everything `present` returns; a field only a detailed result
+   * holds is optional. Required with `present`.
+   */
+  output?: z.ZodType;
+  /**
+   * One of the few tools a client should hold from the start. A client that
+   * defers tool definitions keeps this one loaded. Use it sparingly: every
+   * always-loaded tool is paid for in every conversation.
+   */
+  alwaysLoad?: boolean;
+}
+
 export interface ActionDefinition<I, O> {
   name: string;
   description: string;
@@ -102,6 +136,8 @@ export interface ActionDefinition<I, O> {
    * replay returns the result without them. Each must be optional in `output`.
    */
   secretResultFields?: readonly string[];
+  /** How the action is presented to an AI client over MCP (ADR 0076). */
+  agent?: AgentPresentation<NoInfer<I>, NoInfer<O>>;
   input: z.ZodType<I>;
   output: z.ZodType<O>;
   /**
@@ -130,6 +166,7 @@ export interface RegisteredAction {
   managedAgentCallable: boolean;
   personalAiCallable: boolean;
   secretResultFields: readonly string[];
+  agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
   output: z.ZodType;
   preValidate?(input: unknown): Promise<void>;
@@ -183,6 +220,32 @@ export class ActionRegistry {
             `${definition.name}: secret result field ${field} must be an optional output field`,
           );
     }
+    const presentation = definition.agent;
+    if (presentation) {
+      const shape =
+        definition.input instanceof z.ZodObject
+          ? (definition.input.shape as Record<string, z.ZodType>)
+          : null;
+      const shaped = presentation.defaults || presentation.present;
+      if (shaped && definition.mutation)
+        throw new Error(
+          `${definition.name}: agent defaults and presentation apply to read actions`,
+        );
+      if (Boolean(presentation.present) !== Boolean(presentation.output))
+        throw new Error(
+          `${definition.name}: agent.present and agent.output are declared together`,
+        );
+      for (const key of Object.keys(presentation.defaults ?? {}))
+        if (!shape?.[key])
+          throw new Error(
+            `${definition.name}: agent default ${key} is not an input field`,
+          );
+      // The tool takes `detail` beside the action's input when it presents.
+      if (presentation.present && (!shape || shape["detail"]))
+        throw new Error(
+          `${definition.name}: an action that presents needs an object input without a detail field`,
+        );
+    }
     const riskTier =
       definition.riskTier ?? (definition.mutation ? "internal_write" : "read");
     const agentInvocable = definition.agentInvocable ?? !definition.mutation;
@@ -190,9 +253,10 @@ export class ActionRegistry {
       agentInvocable && (definition.managedAgentCallable ?? true);
     const personalAiCallable =
       definition.personalAiCallable ?? riskTier !== "admin";
-    const { preValidate, touches, ...rest } = definition;
+    const { preValidate, touches, agent, ...rest } = definition;
     this.#actions.set(definition.name, {
       ...rest,
+      ...(agent ? { agent: agent as AgentPresentation<unknown, unknown> } : {}),
       plugin,
       riskTier,
       agentInvocable,
@@ -252,6 +316,16 @@ export class ActionRegistry {
       // normalization) are implementation details of the parsed value.
       inputSchema: z.toJSONSchema(a.input, { io: "input" }),
       outputSchema: z.toJSONSchema(a.output, { unrepresentable: "any" }),
+      // How an AI client sees the action over MCP (ADR 0076). Not part of the
+      // action's contract: the API snapshot leaves it out.
+      agent: {
+        defaults: { ...(a.agent?.defaults as Record<string, unknown> | undefined) },
+        presents: Boolean(a.agent?.present),
+        outputSchema: a.agent?.output
+          ? z.toJSONSchema(a.agent.output, { unrepresentable: "any" })
+          : null,
+        alwaysLoad: a.agent?.alwaysLoad === true,
+      },
       override: this.#overrides.get(a.name)?.plugin ?? null,
     }));
   }
