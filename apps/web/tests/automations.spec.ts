@@ -240,16 +240,16 @@ test("a member's AI client publishes a rule over MCP; the open page shows it and
     });
     const rows: { title: string; record: unknown }[] = notifications.rows;
     // Exactly the one this test caused: earlier runs' notices were acknowledged.
-    expect(rows).toHaveLength(1);
-    const told = rows.find(
-      (n: { title: string }) => n.title === "Browser test client published an automation",
-    );
-    expect(told, JSON.stringify(rows)).toBeTruthy();
-    expect(told.record).toEqual({
-      module: "automations",
-      type: "automation",
-      id: published.value.automation.id,
-    });
+    expect(rows).toEqual([
+      expect.objectContaining({
+        title: "Browser test client published an automation",
+        record: {
+          module: "automations",
+          type: "automation",
+          id: published.value.automation.id,
+        },
+      }),
+    ]);
     await page.goto(
       `/automations?recordModule=automations&recordType=automation&recordId=${published.value.automation.id}`,
     );
