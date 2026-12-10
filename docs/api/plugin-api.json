@@ -538,13 +538,16 @@
       "actions": [
         "ops.alert.get",
         "ops.alert.ingest",
+        "ops.alert.linkTask",
         "ops.alert.linkTicket",
         "ops.alert.list",
         "ops.alert.stats",
         "ops.alert.summary",
+        "ops.policy.task",
         "ops.policy.ticket",
         "ops.source.create",
         "ops.source.list",
+        "ops.source.rotateSecret",
         "ops.source.update"
       ],
       "entities": [],
@@ -48746,6 +48749,31 @@
           "summary": {
             "type": "string"
           },
+          "taskIds": {
+            "default": [],
+            "items": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "taskSkipped": {
+            "anyOf": [
+              {
+                "enum": [
+                  "app_unavailable",
+                  "not_configured",
+                  "refused"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "ticketIds": {
             "items": {
               "format": "uuid",
@@ -48753,6 +48781,22 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "ticketSkipped": {
+            "anyOf": [
+              {
+                "enum": [
+                  "app_unavailable",
+                  "not_configured",
+                  "refused"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "title": {
             "type": "string"
@@ -48786,7 +48830,10 @@
           "sourceId",
           "status",
           "summary",
+          "taskIds",
+          "taskSkipped",
           "ticketIds",
+          "ticketSkipped",
           "title",
           "url",
           "version"
@@ -48932,6 +48979,19 @@
               }
             ]
           },
+          "taskId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "ticketId": {
             "anyOf": [
               {
@@ -48949,11 +49009,114 @@
           "alertId",
           "applied",
           "change",
+          "taskId",
           "ticketId"
         ],
         "type": "object"
       },
       "permission": "ops:ingest"
+    },
+    "ops.alert.linkTask": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "task": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "existing",
+                    "type": "string"
+                  },
+                  "taskId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "taskId"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "new",
+                    "type": "string"
+                  },
+                  "projectId": {
+                    "anyOf": [
+                      {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "default": null
+                  }
+                },
+                "required": [
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id",
+          "task"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "taskId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "taskId",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "ops:write"
     },
     "ops.alert.linkTicket": {
       "input": {
@@ -49212,6 +49375,31 @@
                 "summary": {
                   "type": "string"
                 },
+                "taskIds": {
+                  "default": [],
+                  "items": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "taskSkipped": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "app_unavailable",
+                        "not_configured",
+                        "refused"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
                 "ticketIds": {
                   "items": {
                     "format": "uuid",
@@ -49219,6 +49407,22 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "ticketSkipped": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "app_unavailable",
+                        "not_configured",
+                        "refused"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
                 },
                 "title": {
                   "type": "string"
@@ -49252,7 +49456,10 @@
                 "sourceId",
                 "status",
                 "summary",
+                "taskIds",
+                "taskSkipped",
                 "ticketIds",
+                "ticketSkipped",
                 "title",
                 "url",
                 "version"
@@ -49482,6 +49689,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "firingUnlinked": {
+            "default": 0,
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
           "firingWithoutTicket": {
             "maximum": 9007199254740991,
             "minimum": 0,
@@ -49490,11 +49703,145 @@
         },
         "required": [
           "firing",
+          "firingUnlinked",
           "firingWithoutTicket"
         ],
         "type": "object"
       },
       "permission": "ops:read"
+    },
+    "ops.policy.task": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "alert": {
+            "additionalProperties": false,
+            "properties": {
+              "change": {
+                "enum": [
+                  "opened",
+                  "repeated",
+                  "resolved",
+                  "reopened",
+                  "linked"
+                ],
+                "type": "string"
+              },
+              "id": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              "labels": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "propertyNames": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "linkedTasks": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "severity": {
+                "enum": [
+                  "info",
+                  "warning",
+                  "error",
+                  "critical"
+                ],
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "firing",
+                  "resolved"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "change",
+              "id",
+              "labels",
+              "linkedTasks",
+              "severity",
+              "status"
+            ],
+            "type": "object"
+          },
+          "source": {
+            "additionalProperties": false,
+            "properties": {
+              "autoTask": {
+                "type": "boolean"
+              },
+              "id": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              "key": {
+                "pattern": "^[a-z][a-z0-9-]{1,39}$",
+                "type": "string"
+              },
+              "taskProjectId": {
+                "anyOf": [
+                  {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "taskSeverity": {
+                "enum": [
+                  "info",
+                  "warning",
+                  "error",
+                  "critical"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "autoTask",
+              "id",
+              "key",
+              "taskProjectId",
+              "taskSeverity"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "alert",
+          "source"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "createTask": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "createTask"
+        ],
+        "type": "object"
+      },
+      "permission": "ops:ingest"
     },
     "ops.policy.ticket": {
       "input": {
@@ -49621,6 +49968,10 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "autoTask": {
+            "default": false,
+            "type": "boolean"
+          },
           "autoTicket": {
             "default": false,
             "type": "boolean"
@@ -49632,6 +49983,29 @@
           "name": {
             "maxLength": 100,
             "minLength": 1,
+            "type": "string"
+          },
+          "taskProjectId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "taskSeverity": {
+            "default": "critical",
+            "enum": [
+              "info",
+              "warning",
+              "error",
+              "critical"
+            ],
             "type": "string"
           },
           "ticketSeverity": {
@@ -49661,6 +50035,9 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "secret": {
+            "type": "string"
+          },
           "version": {
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
@@ -49688,10 +50065,18 @@
         "items": {
           "additionalProperties": false,
           "properties": {
+            "autoTask": {
+              "default": false,
+              "type": "boolean"
+            },
             "autoTicket": {
               "type": "boolean"
             },
             "enabled": {
+              "type": "boolean"
+            },
+            "hasSecret": {
+              "default": false,
               "type": "boolean"
             },
             "id": {
@@ -49703,7 +50088,43 @@
               "pattern": "^[a-z][a-z0-9-]{1,39}$",
               "type": "string"
             },
+            "lastDeliveryAt": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
             "name": {
+              "type": "string"
+            },
+            "taskProjectId": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "taskSeverity": {
+              "default": "critical",
+              "enum": [
+                "info",
+                "warning",
+                "error",
+                "critical"
+              ],
               "type": "string"
             },
             "ticketSeverity": {
@@ -49722,11 +50143,16 @@
             }
           },
           "required": [
+            "autoTask",
             "autoTicket",
             "enabled",
+            "hasSecret",
             "id",
             "key",
+            "lastDeliveryAt",
             "name",
+            "taskProjectId",
+            "taskSeverity",
             "ticketSeverity",
             "version"
           ],
@@ -49736,11 +50162,63 @@
       },
       "permission": "ops:read"
     },
+    "ops.source.rotateSecret": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "ops:configure"
+    },
     "ops.source.update": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "autoTask": {
+            "type": "boolean"
+          },
           "autoTicket": {
             "type": "boolean"
           },
@@ -49760,6 +50238,27 @@
           "name": {
             "maxLength": 100,
             "minLength": 1,
+            "type": "string"
+          },
+          "taskProjectId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "taskSeverity": {
+            "enum": [
+              "info",
+              "warning",
+              "error",
+              "critical"
+            ],
             "type": "string"
           },
           "ticketSeverity": {
