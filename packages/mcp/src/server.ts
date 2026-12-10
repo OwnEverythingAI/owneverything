@@ -418,7 +418,9 @@ export function createAgentMcpServer(
 
   const callableAll = isPersonalAi
     ? personalAiCallableActions(platform.actions)
-    : agentActions(platform.actions);
+    : agentActions(platform.actions).filter(
+        (action) => !principal.managedAgent || action.managedAgentCallable,
+      );
   const toolToAction = buildToolNameMap(callableAll);
   const tools = isPersonalAi
     ? personalAiToolsForPrincipal(
