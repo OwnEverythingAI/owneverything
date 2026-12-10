@@ -22,6 +22,7 @@ const EXPECTED_PACK_IDS = [
   "formbricks",
   "n8n",
   "umami",
+  "instantly",
 ] as const;
 
 const DEPLOYABLE_PACK_IDS = [
@@ -31,7 +32,7 @@ const DEPLOYABLE_PACK_IDS = [
   "umami",
 ] as const;
 
-test("all 7 curated starter packs parse cleanly as OpenIntegrationPackV2 and ExternalAppManifest", () => {
+test("all 8 curated starter packs parse cleanly as OpenIntegrationPackV2 and ExternalAppManifest", () => {
   assert.deepEqual(
     Object.keys(BUNDLED_INTEGRATION_PACKS).sort(),
     [...EXPECTED_PACK_IDS].sort(),

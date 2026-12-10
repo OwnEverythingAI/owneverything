@@ -708,7 +708,16 @@ if (!process.env["DATABASE_URL"]) {
 
       assert.deepEqual(
         Object.keys(BUNDLED_INTEGRATION_PACKS).sort(),
-        ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+        [
+          "calcom",
+          "documenso",
+          "formbricks",
+          "instantly",
+          "listmonk",
+          "n8n",
+          "posthog",
+          "umami",
+        ],
       );
 
       const n8nPinnedHash = createHash("sha256")

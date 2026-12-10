@@ -1,0 +1,544 @@
+{
+  "schemaVersion": 2,
+  "id": "instantly",
+  "name": "Instantly",
+  "version": "1.0.0",
+  "description": "Cold outbound email: read campaigns and leads, add a CRM contact to a campaign after approval, and show replies, interest, bounces and unsubscribes on the contact.",
+  "category": "revenue",
+  "trustTier": "curated",
+  "ssoSupport": "api_key_only",
+  "instance": {
+    "defaultBaseUrl": "https://api.instantly.ai",
+    "baseUrlEditable": false
+  },
+  "connection": {
+    "kind": "api_key",
+    "authInjection": {
+      "kind": "header",
+      "headerName": "Authorization",
+      "prefix": "Bearer ",
+      "secretKey": "apiKey"
+    },
+    "fields": [
+      {
+        "key": "apiKey",
+        "label": "API key",
+        "type": "secret",
+        "required": true,
+        "description": "Instantly API v2 key whose scopes cover reading campaigns and reading and changing leads (campaigns:read and leads:all). Create it in Instantly under Settings, Integrations, API Keys."
+      },
+      {
+        "key": "webhookSecret",
+        "label": "Webhook secret",
+        "type": "secret",
+        "required": false,
+        "description": "A long random value you choose. Instantly does not sign webhooks, so add it to each Instantly webhook as the custom header X-Instantly-Webhook-Secret. Deliveries without it are refused."
+      }
+    ]
+  },
+  "outbound": {
+    "httpTools": [
+      {
+        "name": "list_campaigns",
+        "description": "List Instantly campaigns, newest first, with their id, name and status (0 draft, 1 active, 2 paused, 3 completed, 4 running subsequences). Each campaign carries its full sequence, so keep limit small.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "search": {
+              "type": "string",
+              "description": "Optional text to match against the campaign name."
+            },
+            "status": {
+              "type": "integer",
+              "description": "Optional status filter: 0 draft, 1 active, 2 paused, 3 completed, 4 running subsequences."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Number of campaigns to return (1 to 100). Results over 64 KiB are refused; 5 is a safe value."
+            },
+            "startingAfter": {
+              "type": "string",
+              "description": "Cursor from a previous call's nextStartingAfter."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v2/campaigns",
+          "query": {
+            "search": "{{input.search}}",
+            "status": "{{input.status}}",
+            "limit": "{{input.limit}}",
+            "starting_after": "{{input.startingAfter}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "campaigns": "items",
+            "nextStartingAfter": "next_starting_after"
+          },
+          "maxBytes": 65536
+        }
+      },
+      {
+        "name": "get_campaign_analytics",
+        "description": "Get analytics for one Instantly campaign or for all of them: leads, contacted, opens, replies, clicks, bounces, unsubscribes, completed and opportunities. Returns one entry per campaign.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "campaignId": {
+              "type": "string",
+              "description": "Optional campaign id. Leave out for every campaign."
+            },
+            "startDate": {
+              "type": "string",
+              "description": "Optional start of the range, as YYYY-MM-DD."
+            },
+            "endDate": {
+              "type": "string",
+              "description": "Optional end of the range, as YYYY-MM-DD."
+            }
+          }
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v2/campaigns/analytics",
+          "query": {
+            "id": "{{input.campaignId}}",
+            "start_date": "{{input.startDate}}",
+            "end_date": "{{input.endDate}}"
+          }
+        },
+        "response": {
+          "maxBytes": 65536
+        }
+      },
+      {
+        "name": "list_leads",
+        "description": "List Instantly leads, optionally in one campaign, matching a search, or with given email addresses. Use it to find a lead's id from an email. Each lead has status (1 active, 2 paused, 3 completed, -1 bounced, -2 unsubscribed, -3 skipped) and lt_interest_status (1 interested, 2 meeting booked, 3 meeting completed, 4 won, 0 out of office, -1 not interested, -2 wrong person, -3 lost, -4 no show).",
+        "riskTier": "read",
+        "verifiedRead": true,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "campaignId": {
+              "type": "string",
+              "description": "Optional campaign id to list leads from."
+            },
+            "emails": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "Optional email addresses; only leads with one of them are returned."
+            },
+            "search": {
+              "type": "string",
+              "description": "Optional text matched against the lead's email, name, company and job title."
+            },
+            "filter": {
+              "type": "string",
+              "description": "Optional Instantly filter, for example FILTER_VAL_CONTACTED, FILTER_VAL_ACTIVE, FILTER_VAL_BOUNCED, FILTER_VAL_UNSUBSCRIBED, FILTER_VAL_REPLIED or FILTER_LEAD_INTERESTED."
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "description": "Number of leads to return (1 to 100). Results over 64 KiB are refused; 25 is a safe value."
+            },
+            "startingAfter": {
+              "type": "string",
+              "description": "Cursor from a previous call's nextStartingAfter."
+            }
+          }
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/v2/leads/list",
+          "body": {
+            "campaign": "{{input.campaignId}}",
+            "contacts": "{{input.emails}}",
+            "search": "{{input.search}}",
+            "filter": "{{input.filter}}",
+            "limit": "{{input.limit}}",
+            "starting_after": "{{input.startingAfter}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "leads": "items",
+            "nextStartingAfter": "next_starting_after"
+          },
+          "maxBytes": 65536
+        }
+      },
+      {
+        "name": "get_lead",
+        "description": "Get one Instantly lead by id with its sending status (1 active, 2 paused, 3 completed, -1 bounced, -2 unsubscribed, -3 skipped), interest status (1 interested, 2 meeting booked, 3 meeting completed, 4 won, 0 out of office, -1 not interested, -2 wrong person, -3 lost, -4 no show), open, reply and click counts and custom variables.",
+        "riskTier": "read",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "leadId": {
+              "type": "string",
+              "description": "Instantly lead id, from list_leads or add_lead_to_campaign."
+            }
+          },
+          "required": ["leadId"]
+        },
+        "request": {
+          "method": "GET",
+          "path": "/api/v2/leads/{{input.leadId}}"
+        },
+        "response": {
+          "pick": {
+            "id": "id",
+            "email": "email",
+            "firstName": "first_name",
+            "lastName": "last_name",
+            "companyName": "company_name",
+            "campaignId": "campaign",
+            "status": "status",
+            "interestStatus": "lt_interest_status",
+            "emailOpenCount": "email_open_count",
+            "emailReplyCount": "email_reply_count",
+            "emailClickCount": "email_click_count",
+            "lastContactedAt": "timestamp_last_contact",
+            "lastReplyAt": "timestamp_last_reply",
+            "customVariables": "payload"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "add_lead_to_campaign",
+        "description": "Add one person to an Instantly campaign, which starts cold outbound email to them. Custom variables personalize the sequence. Pass contactId to show the lead on that CRM contact; webhook events then update the card by the same email address, so pass the address in lower case. A lead already in the campaign is not added twice.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "campaignId": {
+              "type": "string",
+              "description": "Instantly campaign id, from list_campaigns."
+            },
+            "email": {
+              "type": "string",
+              "description": "The lead's email address, in lower case."
+            },
+            "firstName": { "type": "string", "description": "Optional first name." },
+            "lastName": { "type": "string", "description": "Optional last name." },
+            "companyName": { "type": "string", "description": "Optional company name." },
+            "jobTitle": { "type": "string", "description": "Optional job title." },
+            "website": { "type": "string", "description": "Optional website." },
+            "phone": { "type": "string", "description": "Optional phone number." },
+            "personalization": {
+              "type": "string",
+              "description": "Optional personalization line for this lead, used where the sequence inserts it."
+            },
+            "customVariables": {
+              "type": "object",
+              "description": "Optional custom variables for the sequence. Each value is a string, number, boolean or null.",
+              "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+            },
+            "skipIfInWorkspace": {
+              "type": "boolean",
+              "description": "Optional. When true, do nothing if this address is already a lead anywhere in the Instantly workspace."
+            },
+            "idempotencyKey": {
+              "type": "string",
+              "description": "Optional key, 1 to 128 characters. Repeating a call with the same key and lead does not add a duplicate."
+            },
+            "contactId": {
+              "type": "string",
+              "description": "Optional CRM contact id to show this lead on."
+            }
+          },
+          "required": ["campaignId", "email"]
+        },
+        "request": {
+          "method": "POST",
+          "path": "/api/v2/leads/add",
+          "body": {
+            "campaign_id": "{{input.campaignId}}",
+            "skip_if_in_workspace": "{{input.skipIfInWorkspace}}",
+            "idempotency_key": "{{input.idempotencyKey}}",
+            "leads": [
+              {
+                "email": "{{input.email}}",
+                "first_name": "{{input.firstName}}",
+                "last_name": "{{input.lastName}}",
+                "company_name": "{{input.companyName}}",
+                "job_title": "{{input.jobTitle}}",
+                "website": "{{input.website}}",
+                "phone": "{{input.phone}}",
+                "personalization": "{{input.personalization}}",
+                "custom_variables": "{{input.customVariables}}"
+              }
+            ]
+          }
+        },
+        "response": {
+          "pick": {
+            "status": "status",
+            "leadId": "created_leads[0].id",
+            "leadsUploaded": "leads_uploaded",
+            "duplicatedLeads": "duplicated_leads",
+            "skippedCount": "skipped_count",
+            "inBlocklist": "in_blocklist",
+            "invalidEmailCount": "invalid_email_count",
+            "remainingInPlan": "remaining_in_plan"
+          },
+          "maxBytes": 16384
+        },
+        "link": {
+          "module": "crm",
+          "recordType": "contact",
+          "recordId": "{{input.contactId}}",
+          "externalType": "lead",
+          "externalId": "{{input.email}}",
+          "title": "Instantly lead {{input.email}}",
+          "status": "Submitted",
+          "badgeTone": "neutral"
+        }
+      },
+      {
+        "name": "update_lead",
+        "description": "Update one Instantly lead by id: its name, company, job title, website, phone, personalization line, interest status or custom variables. Send at least one field besides leadId. The email address and the campaign cannot be changed here.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "leadId": {
+              "type": "string",
+              "description": "Instantly lead id, from list_leads or add_lead_to_campaign."
+            },
+            "firstName": { "type": "string", "description": "Optional first name." },
+            "lastName": { "type": "string", "description": "Optional last name." },
+            "companyName": { "type": "string", "description": "Optional company name." },
+            "jobTitle": { "type": "string", "description": "Optional job title." },
+            "website": { "type": "string", "description": "Optional website." },
+            "phone": { "type": "string", "description": "Optional phone number." },
+            "personalization": {
+              "type": "string",
+              "description": "Optional personalization line for this lead."
+            },
+            "interestStatus": {
+              "type": "integer",
+              "description": "Optional interest status: 1 interested, 2 meeting booked, 3 meeting completed, 4 won, 0 out of office, -1 not interested, -2 wrong person, -3 lost, -4 no show."
+            },
+            "customVariables": {
+              "type": "object",
+              "description": "Optional custom variables. Each value is a string, number, boolean or null.",
+              "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+            }
+          },
+          "required": ["leadId"]
+        },
+        "request": {
+          "method": "PATCH",
+          "path": "/api/v2/leads/{{input.leadId}}",
+          "body": {
+            "first_name": "{{input.firstName}}",
+            "last_name": "{{input.lastName}}",
+            "company_name": "{{input.companyName}}",
+            "job_title": "{{input.jobTitle}}",
+            "website": "{{input.website}}",
+            "phone": "{{input.phone}}",
+            "personalization": "{{input.personalization}}",
+            "lt_interest_status": "{{input.interestStatus}}",
+            "custom_variables": "{{input.customVariables}}"
+          }
+        },
+        "response": {
+          "pick": {
+            "id": "id",
+            "email": "email",
+            "campaignId": "campaign",
+            "status": "status",
+            "interestStatus": "lt_interest_status",
+            "customVariables": "payload"
+          },
+          "maxBytes": 32768
+        }
+      },
+      {
+        "name": "remove_lead",
+        "description": "Delete one lead from Instantly by id, which takes the person out of its campaign. This cannot be undone. Pass the lead's email and contactId to mark the card on that CRM contact as removed.",
+        "riskTier": "external_effect",
+        "defaultApproval": "always_approve",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "leadId": {
+              "type": "string",
+              "description": "Instantly lead id, from list_leads or add_lead_to_campaign."
+            },
+            "email": {
+              "type": "string",
+              "description": "Optional. The lead's email address, in lower case, to find the card on the CRM contact."
+            },
+            "contactId": {
+              "type": "string",
+              "description": "Optional CRM contact id whose card to mark as removed."
+            }
+          },
+          "required": ["leadId"]
+        },
+        "request": {
+          "method": "DELETE",
+          "path": "/api/v2/leads/{{input.leadId}}"
+        },
+        "response": {
+          "pick": {
+            "id": "id",
+            "email": "email",
+            "campaignId": "campaign"
+          },
+          "maxBytes": 32768
+        },
+        "link": {
+          "module": "crm",
+          "recordType": "contact",
+          "recordId": "{{input.contactId}}",
+          "externalType": "lead",
+          "externalId": "{{input.email}}",
+          "title": "Instantly lead {{input.email}}",
+          "status": "Removed",
+          "badgeTone": "neutral"
+        }
+      }
+    ]
+  },
+  "inbound": {
+    "webhooks": [
+      {
+        "id": "instantly-events",
+        "verifier": {
+          "kind": "header_secret",
+          "headerName": "X-Instantly-Webhook-Secret",
+          "secretKey": "webhookSecret"
+        },
+        "deliveryIdPath": "_none",
+        "eventTypePath": "event_type",
+        "events": [
+          {
+            "externalEvent": "reply_received",
+            "eventSlug": "reply_received",
+            "description": "A lead replied to a campaign email. Automatic replies are a different Instantly event and are not included.",
+            "extract": {
+              "leadEmail": { "path": "lead_email", "type": "string" },
+              "campaignId": { "path": "campaign_id", "type": "string" },
+              "campaignName": { "path": "campaign_name", "type": "string" },
+              "emailAccount": { "path": "email_account", "type": "string" },
+              "occurredAt": { "path": "timestamp", "type": "string" },
+              "replySubject": { "path": "reply_subject", "type": "string" },
+              "replySnippet": { "path": "reply_text_snippet", "type": "string" },
+              "uniboxUrl": { "path": "unibox_url", "type": "string" },
+              "step": { "path": "step", "type": "number" },
+              "isFirst": { "path": "is_first", "type": "boolean" }
+            },
+            "updateLink": {
+              "externalType": "lead",
+              "externalId": "{{extract.leadEmail}}",
+              "status": "Replied",
+              "badgeTone": "info",
+              "deepLinkUrl": "{{extract.uniboxUrl}}"
+            }
+          },
+          {
+            "externalEvent": "lead_interested",
+            "eventSlug": "lead_interested",
+            "description": "A lead was marked as interested in Instantly.",
+            "extract": {
+              "leadEmail": { "path": "lead_email", "type": "string" },
+              "campaignId": { "path": "campaign_id", "type": "string" },
+              "campaignName": { "path": "campaign_name", "type": "string" },
+              "emailAccount": { "path": "email_account", "type": "string" },
+              "occurredAt": { "path": "timestamp", "type": "string" }
+            },
+            "updateLink": {
+              "externalType": "lead",
+              "externalId": "{{extract.leadEmail}}",
+              "status": "Interested",
+              "badgeTone": "success"
+            }
+          },
+          {
+            "externalEvent": "email_bounced",
+            "eventSlug": "email_bounced",
+            "description": "A campaign email to a lead bounced. bounceType is hard, soft or unknown when Instantly classified the bounce.",
+            "extract": {
+              "leadEmail": { "path": "lead_email", "type": "string" },
+              "campaignId": { "path": "campaign_id", "type": "string" },
+              "campaignName": { "path": "campaign_name", "type": "string" },
+              "emailAccount": { "path": "email_account", "type": "string" },
+              "occurredAt": { "path": "timestamp", "type": "string" },
+              "bounceType": { "path": "bounce_type", "type": "string" },
+              "bounceReason": { "path": "bounce_reason", "type": "string" }
+            },
+            "updateLink": {
+              "externalType": "lead",
+              "externalId": "{{extract.leadEmail}}",
+              "status": "Bounced",
+              "badgeTone": "danger"
+            }
+          },
+          {
+            "externalEvent": "lead_unsubscribed",
+            "eventSlug": "lead_unsubscribed",
+            "description": "A lead unsubscribed from campaign email.",
+            "extract": {
+              "leadEmail": { "path": "lead_email", "type": "string" },
+              "campaignId": { "path": "campaign_id", "type": "string" },
+              "campaignName": { "path": "campaign_name", "type": "string" },
+              "emailAccount": { "path": "email_account", "type": "string" },
+              "occurredAt": { "path": "timestamp", "type": "string" }
+            },
+            "updateLink": {
+              "externalType": "lead",
+              "externalId": "{{extract.leadEmail}}",
+              "status": "Unsubscribed",
+              "badgeTone": "warning"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "ui": {
+    "navLink": {
+      "label": "Instantly",
+      "urlTemplate": "https://app.instantly.ai"
+    },
+    "recordCards": [
+      {
+        "targetModule": "crm",
+        "targetType": "contact",
+        "externalType": "lead",
+        "title": "Instantly outreach"
+      }
+    ]
+  },
+  "starterRecipes": [
+    {
+      "id": "instantly-interested-follow-up-task",
+      "kind": "automation",
+      "name": "Create a follow-up task when a lead is marked interested",
+      "description": "When ext.instantly.lead_interested fires, create a high-priority Projects task to follow up, with the lead's email as its description. Choose the project before publishing.",
+      "enabledByDefault": false,
+      "config": {
+        "event": "ext.instantly.lead_interested",
+        "action": "projects.task.create",
+        "input": [
+          { "property": "title", "value": "Follow up with an interested lead" },
+          { "property": "description", "field": "leadEmail" },
+          { "property": "priority", "value": "high" }
+        ]
+      }
+    }
+  ]
+}

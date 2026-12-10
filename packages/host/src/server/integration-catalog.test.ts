@@ -32,10 +32,19 @@ function sha256(content: string): string {
 test("loadIntegrationCatalog returns bundled fallback when no URL is configured", async () => {
   const result = await loadIntegrationCatalog({ catalogUrl: null });
   assert.equal(result.source, "bundled");
-  assert.equal(result.catalog.entries.length, 7);
+  assert.equal(result.catalog.entries.length, 8);
   assert.deepEqual(
     result.catalog.entries.map((e) => e.id).sort(),
-    ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+    [
+      "calcom",
+      "documenso",
+      "formbricks",
+      "instantly",
+      "listmonk",
+      "n8n",
+      "posthog",
+      "umami",
+    ],
   );
   assert.equal(result.fallbackReason, undefined);
 });
@@ -475,7 +484,7 @@ test("handleExternalApps supports owner-only listCatalog, inspectCatalogEntry, a
     result: { source: string; entries: { id: string }[] };
   };
   assert.equal(listBody.result.source, "bundled");
-  assert.equal(listBody.result.entries.length, 7);
+  assert.equal(listBody.result.entries.length, 8);
 
   // inspectCatalogEntry loads and SHA-256-verifies bundled pack
   const inspectRes = await handleExternalApps(

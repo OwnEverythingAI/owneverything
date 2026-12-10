@@ -71,6 +71,12 @@ maintainer procedure in `CONTRIBUTING.md`.
 - `pnpm test:mcp-surface` checks what an AI client receives against budgets:
   the tool list, the instructions, each prompt, and what every read returns by
   default on the populated preview. See [MCP](docs/mcp.md#checking-the-surface).
+- A curated **Instantly** integration pack for cold outbound email: read
+  campaigns, analytics and leads; add, update or remove a lead after approval;
+  and show replies, interest, bounces and unsubscribes on the CRM contact the
+  lead was added from. It is built from Instantly's published API reference
+  and tested against fixtures, not a live account. See
+  [open integration packs](docs/remote-plugins.md#instantly).
 
 ### Changed
 

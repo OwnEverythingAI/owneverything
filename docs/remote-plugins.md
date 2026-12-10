@@ -315,3 +315,48 @@ A webhook event's `updateLink` changes the status of an external link that
 already exists, matched on external type and external id. It never creates
 one. A tool's `link.externalId` and the webhook's `updateLink.externalId` must
 therefore resolve to the same value.
+
+### Instantly
+
+The curated `instantly` pack connects [Instantly](https://instantly.ai) cold
+outbound email through its API v2. It was written from Instantly's published
+API reference (<https://developer.instantly.ai>) and is tested against
+fixtures built from that reference, not against a live account.
+
+| Tool | Request | Approval |
+| --- | --- | --- |
+| `list_campaigns` | `GET /api/v2/campaigns` | none (read) |
+| `get_campaign_analytics` | `GET /api/v2/campaigns/analytics` | none (read) |
+| `list_leads` | `POST /api/v2/leads/list` | none (curated `verifiedRead`) |
+| `get_lead` | `GET /api/v2/leads/{id}` | none (read) |
+| `add_lead_to_campaign` | `POST /api/v2/leads/add` | always |
+| `update_lead` | `PATCH /api/v2/leads/{id}` | always |
+| `remove_lead` | `DELETE /api/v2/leads/{id}` | always |
+
+To connect it:
+
+1. Create an API v2 key in Instantly (**Settings > Integrations > API Keys**)
+   whose scopes cover reading campaigns and reading and changing leads, and
+   enter it as **API key**. It is sent as `Authorization: Bearer <key>` to
+   `https://api.instantly.ai` only; the base URL cannot be changed.
+2. Choose a long random **Webhook secret**. Instantly does not sign webhook
+   payloads, so the pack checks a shared secret in a header instead.
+3. Enable the events you want (`reply_received`, `lead_interested`,
+   `email_bounced`, `lead_unsubscribed`) and copy the pack's hook URL.
+4. Create one Instantly webhook per event with `POST /api/v2/webhooks`:
+   `target_hook_url` is the hook URL, `event_type` the event, and `headers` is
+   `{ "X-Instantly-Webhook-Secret": "<your secret>" }`. A delivery without
+   that header is answered 401.
+
+`add_lead_to_campaign` with a `contactId` puts a card on that CRM contact. The
+card is keyed on the lead's **email address**, which is the only lead
+identifier a webhook payload carries, so each event sets the status of the
+card with the same address: Replied, Interested, Bounced or Unsubscribed. Pass
+the address in lower case; a different spelling is a different key. A lead
+added to Instantly some other way has no card, and its events are still
+published as `ext.instantly.<event>` for automations.
+
+Instantly's payloads carry no event id, so a delivery is identified by the
+hash of its body (see above). The pack declares no health check, because the
+health probe sends no credentials and every Instantly endpoint needs the key.
+
