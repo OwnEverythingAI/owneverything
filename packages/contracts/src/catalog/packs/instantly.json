@@ -32,7 +32,7 @@
         "label": "Webhook secret",
         "type": "secret",
         "required": false,
-        "description": "A long random value you choose. Instantly does not sign webhooks, so add it to each Instantly webhook as the custom header X-Instantly-Webhook-Secret. Deliveries without it are refused."
+        "description": "A long random value you choose. Instantly's published reference describes no webhook signature, so add this to each Instantly webhook as the custom header X-Instantly-Webhook-Secret. Deliveries without it are refused."
       }
     ]
   },
@@ -214,7 +214,7 @@
       },
       {
         "name": "add_lead_to_campaign",
-        "description": "Add one person to an Instantly campaign, which starts cold outbound email to them. Custom variables personalize the sequence. Pass contactId to show the lead on that CRM contact; webhook events then update the card by the same email address, so pass the address in lower case. A lead already in the campaign is not added twice.",
+        "description": "Add one person to an Instantly campaign, which starts cold outbound email to them. Custom variables personalize the sequence. A lead already in the campaign is not added twice. Pass contactId to put a card on that CRM contact. The card is written whenever Instantly accepts the request, even when it adds no lead (blocklisted, invalid, skipped or already there): read leadsUploaded in the result, which the card's title repeats. Webhook events update the card by exact email address, so pass the address in lower case; another capitalisation never matches.",
         "riskTier": "external_effect",
         "defaultApproval": "always_approve",
         "inputSchema": {
@@ -299,7 +299,7 @@
           "recordId": "{{input.contactId}}",
           "externalType": "lead",
           "externalId": "{{input.email}}",
-          "title": "Instantly lead {{input.email}}",
+          "title": "Instantly lead {{input.email}}: {{response.leads_uploaded}} added, {{response.duplicated_leads}} already in campaign",
           "status": "Submitted",
           "badgeTone": "neutral"
         }
@@ -367,7 +367,7 @@
       },
       {
         "name": "remove_lead",
-        "description": "Delete one lead from Instantly by id, which takes the person out of its campaign. This cannot be undone. Pass the lead's email and contactId to mark the card on that CRM contact as removed.",
+        "description": "Delete one lead from Instantly by id, which takes the person out of its campaign. This cannot be undone. Pass contactId to mark that CRM contact's card as removed. The card is keyed on the email address Instantly returns for the deleted lead, not on anything you pass; it is written on the contact you name, so name the contact the lead was added from.",
         "riskTier": "external_effect",
         "defaultApproval": "always_approve",
         "inputSchema": {
@@ -376,10 +376,6 @@
             "leadId": {
               "type": "string",
               "description": "Instantly lead id, from list_leads or add_lead_to_campaign."
-            },
-            "email": {
-              "type": "string",
-              "description": "Optional. The lead's email address, in lower case, to find the card on the CRM contact."
             },
             "contactId": {
               "type": "string",
@@ -405,8 +401,8 @@
           "recordType": "contact",
           "recordId": "{{input.contactId}}",
           "externalType": "lead",
-          "externalId": "{{input.email}}",
-          "title": "Instantly lead {{input.email}}",
+          "externalId": "{{response.email}}",
+          "title": "Instantly lead {{response.email}}",
           "status": "Removed",
           "badgeTone": "neutral"
         }
@@ -428,7 +424,7 @@
           {
             "externalEvent": "reply_received",
             "eventSlug": "reply_received",
-            "description": "A lead replied to a campaign email. Automatic replies are a different Instantly event and are not included.",
+            "description": "A lead replied to a campaign email. Automatic replies are a different Instantly event and are not included. The card moves to Replied only from Submitted, so a reply never hides Interested, Bounced or Unsubscribed.",
             "extract": {
               "leadEmail": { "path": "lead_email", "type": "string" },
               "campaignId": { "path": "campaign_id", "type": "string" },
@@ -446,7 +442,8 @@
               "externalId": "{{extract.leadEmail}}",
               "status": "Replied",
               "badgeTone": "info",
-              "deepLinkUrl": "{{extract.uniboxUrl}}"
+              "deepLinkUrl": "{{extract.uniboxUrl}}",
+              "whenStatusIn": ["Submitted"]
             }
           },
           {
@@ -464,7 +461,8 @@
               "externalType": "lead",
               "externalId": "{{extract.leadEmail}}",
               "status": "Interested",
-              "badgeTone": "success"
+              "badgeTone": "success",
+              "whenStatusIn": ["Submitted", "Replied"]
             }
           },
           {
@@ -484,7 +482,8 @@
               "externalType": "lead",
               "externalId": "{{extract.leadEmail}}",
               "status": "Bounced",
-              "badgeTone": "danger"
+              "badgeTone": "danger",
+              "whenStatusIn": ["Submitted", "Replied", "Interested"]
             }
           },
           {

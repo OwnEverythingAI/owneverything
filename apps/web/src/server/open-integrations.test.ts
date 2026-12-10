@@ -1703,4 +1703,120 @@ if (!process.env["DATABASE_URL"]) {
       }
     },
   );
+
+  test(
+    "INT-4.4 Instantly webhooks move a contact's card up its status ladder only, matched on the exact email (Postgres)",
+    skipWithoutDatabase(),
+    async () => {
+      const org = `open-int-instantly-${randomUUID()}`;
+      currentOrg = org;
+      const owner = await createMember(t.platform, org, "owner", {
+        rolePermissions,
+      });
+      const executeOwner = call(t.platform, owner.principal);
+      const webhookSecret = `instantly_whsec_${randomUUID()}`;
+      const contactId = randomUUID();
+      const leadEmail = "grace@example.test";
+
+      // No base URL: the pack is locked to Instantly's own, and nothing here
+      // calls it.
+      const installed = ExternalAppInstallResult.parse(
+        await executeOwner("workspace.externalApp.install", {
+          manifest: BUNDLED_INTEGRATION_PACKS["instantly"],
+          enabled: true,
+          trustTier: "curated",
+          secrets: { apiKey: `instantly_key_${randomUUID()}`, webhookSecret },
+          enabledWebhookEvents: [
+            "reply_received",
+            "lead_interested",
+            "email_bounced",
+            "lead_unsubscribed",
+          ],
+        }),
+      );
+      assert.equal(installed.app.baseUrl, "https://api.instantly.ai");
+      const hookToken = installed.app.inboundHookPath!.slice(
+        "/api/hooks/".length,
+      );
+
+      // The card `add_lead_to_campaign` leaves on the contact.
+      await executeOwner("workspace.externalLink.upsert", {
+        externalAppId: installed.app.id,
+        module: "crm",
+        recordType: "contact",
+        recordId: contactId,
+        externalType: "lead",
+        externalId: leadEmail,
+        title: `Instantly lead ${leadEmail}`,
+        status: "Submitted",
+      });
+      const cardStatus = async () =>
+        z
+          .array(WorkspaceExternalLink)
+          .parse(
+            await executeOwner("workspace.externalLink.list", {
+              module: "crm",
+              recordType: "contact",
+              recordId: contactId,
+            }),
+          )
+          .map((link) => link.status);
+
+      const hostWorkspace = {
+        config: { organizationId: org, baseURL },
+        platform: t.platform,
+      } as unknown as Parameters<typeof handleInboundHook>[2];
+      let second = 0;
+      const deliver = async (
+        eventType: string,
+        email = leadEmail,
+        secret = webhookSecret,
+      ) => {
+        clearOutboundSuppressionCache();
+        second += 1;
+        const res = await handleInboundHook(
+          new Request(`${baseURL}/api/hooks/${hookToken}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-instantly-webhook-secret": secret,
+            },
+            body: JSON.stringify({
+              timestamp: `2026-12-10T10:00:${String(second).padStart(2, "0")}.000Z`,
+              event_type: eventType,
+              workspace: randomUUID(),
+              campaign_id: randomUUID(),
+              campaign_name: "Q4 founders outreach",
+              lead_email: email,
+            }),
+          }),
+          hookToken,
+          hostWorkspace,
+        );
+        return res.status;
+      };
+
+      assert.equal(await deliver("reply_received", leadEmail, "wrong"), 401);
+      assert.deepEqual(await cardStatus(), ["Submitted"]);
+
+      // Another capitalisation is accepted and published, and finds no card.
+      assert.equal(await deliver("reply_received", "Grace@Example.test"), 202);
+      assert.deepEqual(await cardStatus(), ["Submitted"]);
+
+      assert.equal(await deliver("reply_received"), 202);
+      assert.deepEqual(await cardStatus(), ["Replied"]);
+      assert.equal(await deliver("lead_interested"), 202);
+      assert.deepEqual(await cardStatus(), ["Interested"]);
+      // A later reply does not pull the card back.
+      assert.equal(await deliver("reply_received"), 202);
+      assert.deepEqual(await cardStatus(), ["Interested"]);
+      assert.equal(await deliver("lead_unsubscribed"), 202);
+      assert.deepEqual(await cardStatus(), ["Unsubscribed"]);
+      // Nothing replaces the do-not-contact signal.
+      for (const event of ["reply_received", "lead_interested", "email_bounced"]) {
+        assert.equal(await deliver(event), 202);
+        assert.deepEqual(await cardStatus(), ["Unsubscribed"]);
+      }
+    },
+  );
 }

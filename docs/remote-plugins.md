@@ -324,7 +324,19 @@ delivered again do.
 A webhook event's `updateLink` changes the status of an external link that
 already exists, matched on external type and external id. It never creates
 one. A tool's `link.externalId` and the webhook's `updateLink.externalId` must
-therefore resolve to the same value.
+therefore resolve to the same value. The two are trimmed and then compared
+exactly: nothing is lower-cased, so `Ada@Example.com` and `ada@example.com`
+are different keys.
+
+`updateLink.whenStatusIn` lists the statuses a link must currently have for
+the update to apply. Use it so a weaker event cannot overwrite a stronger
+status, such as a reply after an unsubscribe. Without it the update always
+applies. The event is published either way.
+
+A tool's `link` is written on any successful response. It cannot be made
+conditional on what the response says, but its `title` and `status` can quote
+the response (`{{response.<path>}}`), so a card can report what the vendor
+did.
 
 ### Instantly
 
@@ -349,8 +361,9 @@ To connect it:
    whose scopes cover reading campaigns and reading and changing leads, and
    enter it as **API key**. It is sent as `Authorization: Bearer <key>` to
    `https://api.instantly.ai` only; the base URL cannot be changed.
-2. Choose a long random **Webhook secret**. Instantly does not sign webhook
-   payloads, so the pack checks a shared secret in a header instead.
+2. Choose a long random **Webhook secret**. Instantly's published reference
+   describes no webhook signature, so the pack checks a shared secret in a
+   header instead.
 3. Enable the events you want (`reply_received`, `lead_interested`,
    `email_bounced`, `lead_unsubscribed`) and copy the pack's hook URL.
 4. Create one Instantly webhook per event with `POST /api/v2/webhooks`:
@@ -361,12 +374,27 @@ To connect it:
 `add_lead_to_campaign` with a `contactId` puts a card on that CRM contact. The
 card is keyed on the lead's **email address**, which is the only lead
 identifier a webhook payload carries, so each event sets the status of the
-card with the same address: Replied, Interested, Bounced or Unsubscribed. Pass
-the address in lower case; a different spelling is a different key. A lead
-added to Instantly some other way has no card, and its events are still
-published as `ext.instantly.<event>` for automations.
+card with the same address. A lead added to Instantly some other way has no
+card, and its events are still published as `ext.instantly.<event>` for
+automations.
 
-Instantly's payloads carry no event id, so a delivery is identified by the
-hash of its body (see above). The pack declares no health check, because the
+- **The address must match exactly.** It is trimmed but not lower-cased on
+  either side. Pass it in lower case; an event for `Ada@Example.com` does not
+  find a card made for `ada@example.com`.
+- **The card moves up one ladder only:** Submitted, Replied, Interested,
+  Bounced, Unsubscribed. A reply sets Replied only from Submitted, so a later
+  reply never hides Interested, and nothing replaces Unsubscribed. Every event
+  is still published.
+- **The card records the request, not the outcome.** Instantly answers
+  success when it adds no lead (blocklisted, invalid, skipped or already in
+  the campaign). The card is written anyway; its title repeats the counts
+  Instantly reported ("1 added, 0 already in campaign"), and the tool result
+  carries `leadsUploaded`.
+- **`remove_lead`** marks a card Removed on the contact you name, keyed on the
+  email Instantly returns for the deleted lead. Name the contact the lead was
+  added from: a different contact gets a new Removed card.
+
+The published payload has no event or delivery id, so a delivery is
+identified by the hash of its body (see above). The pack declares no health check, because the
 health probe sends no credentials and every Instantly endpoint needs the key.
 

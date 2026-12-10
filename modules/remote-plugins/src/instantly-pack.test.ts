@@ -14,6 +14,7 @@ import {
   CAMPAIGN_ID,
   LEAD_EMAIL,
   LEAD_ID,
+  addLeadsAlreadyThereResponse,
   addLeadsResponse,
   campaignAnalyticsResponse,
   emailBouncedWebhook,
@@ -317,12 +318,31 @@ test("Instantly: write tools send the documented requests, and adding a lead lin
     recordId: CONTACT_ID,
     externalType: "lead",
     externalId: LEAD_EMAIL,
-    title: `Instantly lead ${LEAD_EMAIL}`,
+    title: `Instantly lead ${LEAD_EMAIL}: 1 added, 0 already in campaign`,
     status: "Submitted",
     badgeTone: "neutral",
     deepLinkUrl: null,
     metadata: { appSlug: "instantly", toolName: "add_lead_to_campaign" },
   });
+
+  // Instantly answers 200 when it adds nothing. The card is still written,
+  // and says so: a link cannot be made conditional on the response.
+  routes["POST /api/v2/leads/add"] = addLeadsAlreadyThereResponse;
+  const alreadyThere = await call("add_lead_to_campaign", {
+    campaignId: CAMPAIGN_ID,
+    email: LEAD_EMAIL,
+    contactId: CONTACT_ID,
+  });
+  routes["POST /api/v2/leads/add"] = addLeadsResponse;
+  assert.equal(
+    (alreadyThere.result as { leadsUploaded: number }).leadsUploaded,
+    0,
+  );
+  assert.equal(alreadyThere.externalLink?.status, "Submitted");
+  assert.equal(
+    alreadyThere.externalLink?.title,
+    `Instantly lead ${LEAD_EMAIL}: 0 added, 1 already in campaign`,
+  );
 
   // Without a contact there is nothing to link to.
   const unlinked = await call("add_lead_to_campaign", {
@@ -350,9 +370,10 @@ test("Instantly: write tools send the documented requests, and adding a lead lin
   });
   assert.equal(updated.externalLink, null);
 
+  // The card is keyed on the email Instantly returns for the deleted lead,
+  // not on anything the caller passes.
   const removed = await call("remove_lead", {
     leadId: LEAD_ID,
-    email: LEAD_EMAIL,
     contactId: CONTACT_ID,
   });
   assert.equal(removed.request.method, "DELETE");
@@ -363,8 +384,13 @@ test("Instantly: write tools send the documented requests, and adding a lead lin
     email: LEAD_EMAIL,
     campaignId: CAMPAIGN_ID,
   });
-  assert.equal(removed.externalLink?.externalId, LEAD_EMAIL);
+  assert.equal(removed.externalLink?.externalId, leadResponse.email);
+  assert.equal(removed.externalLink?.recordId, CONTACT_ID);
   assert.equal(removed.externalLink?.status, "Removed");
+  assert.equal(
+    (await call("remove_lead", { leadId: LEAD_ID })).externalLink,
+    null,
+  );
 });
 
 /** Installs the pack and gives the contact the link the add-lead tool makes. */
@@ -462,7 +488,82 @@ test("Instantly: each webhook event updates the link the add-lead tool created a
   );
   // The card stays on the contact it was created on.
   assert.equal(link.recordId, CONTACT_ID);
-  assert.equal(link.title, `Instantly lead ${LEAD_EMAIL}`);
+  assert.equal(
+    link.title,
+    `Instantly lead ${LEAD_EMAIL}: 1 added, 0 already in campaign`,
+  );
+});
+
+test("Instantly: a weaker event never overwrites a stronger status, and is still published", async () => {
+  const at = (timestamp: string) => ({ timestamp });
+
+  // Reply, interested, then a second reply: the card stays Interested.
+  const interested = await replayWithLinkedLead();
+  await interested.deliver(replyReceivedWebhook);
+  await interested.deliver(leadInterestedWebhook);
+  const laterReply = await interested.deliver({
+    ...replyReceivedWebhook,
+    ...at("2026-12-09T18:00:00.000Z"),
+  });
+  assert.equal(laterReply.body["status"], "accepted");
+  assert.equal(interested.link.status, "Interested");
+  assert.equal(interested.link.badgeTone, "success");
+  assert.equal(interested.published.length, 3);
+
+  // After a bounce, a reply or an interest mark leaves the card Bounced; an
+  // unsubscribe still replaces it.
+  const bounced = await replayWithLinkedLead();
+  await bounced.deliver(emailBouncedWebhook);
+  await bounced.deliver({ ...replyReceivedWebhook, ...at("2026-12-10T09:00:00.000Z") });
+  await bounced.deliver({ ...leadInterestedWebhook, ...at("2026-12-10T09:01:00.000Z") });
+  assert.equal(bounced.link.status, "Bounced");
+  assert.equal(bounced.link.deepLinkUrl, null);
+  await bounced.deliver(leadUnsubscribedWebhook);
+  assert.equal(bounced.link.status, "Unsubscribed");
+
+  // Nothing replaces Unsubscribed: the do-not-contact signal stays.
+  const unsubscribed = await replayWithLinkedLead();
+  await unsubscribed.deliver(leadUnsubscribedWebhook);
+  await unsubscribed.deliver({ ...replyReceivedWebhook, ...at("2026-12-11T08:00:00.000Z") });
+  await unsubscribed.deliver({ ...leadInterestedWebhook, ...at("2026-12-11T08:01:00.000Z") });
+  await unsubscribed.deliver({ ...emailBouncedWebhook, ...at("2026-12-11T08:02:00.000Z") });
+  assert.equal(unsubscribed.link.status, "Unsubscribed");
+  assert.equal(unsubscribed.link.badgeTone, "warning");
+  assert.deepEqual(
+    unsubscribed.published.map((p) => p.event.type),
+    [
+      "ext.instantly.lead_unsubscribed",
+      "ext.instantly.reply_received",
+      "ext.instantly.lead_interested",
+      "ext.instantly.email_bounced",
+    ],
+  );
+});
+
+test("Instantly: the card is matched on the exact email address, so another capitalisation updates nothing", async () => {
+  const { deliver, link, published } = await replayWithLinkedLead();
+  assert.equal(link.externalId, LEAD_EMAIL);
+
+  // The link key is trimmed but never lower-cased, on either side.
+  const otherCase = await deliver({
+    ...replyReceivedWebhook,
+    lead_email: "Grace@Example.test",
+  });
+  assert.equal(otherCase.status, 202);
+  assert.equal(otherCase.body["status"], "accepted");
+  assert.deepEqual(
+    (published[0]!.event.payload as { leadEmail: string }).leadEmail,
+    "Grace@Example.test",
+  );
+  assert.equal(link.status, "Submitted", "the event is published; the card is not found");
+
+  const padded = await deliver({
+    ...replyReceivedWebhook,
+    timestamp: "2026-12-09T16:21:00.000Z",
+    lead_email: ` ${LEAD_EMAIL} `,
+  });
+  assert.equal(padded.body["status"], "accepted");
+  assert.equal(link.status, "Replied", "surrounding space is trimmed");
 });
 
 test("Instantly: a delivery without the right secret header is refused", async () => {
@@ -484,21 +585,33 @@ test("Instantly: a delivery without the right secret header is refused", async (
   assert.equal(link.status, "Submitted");
 });
 
-test("Instantly: with no event id, different events are kept apart and the same bytes are one delivery", async () => {
+test("Instantly: with no event id, different events are both applied and the same bytes are one delivery", async () => {
   const { deliver, link, published } = await replayWithLinkedLead();
 
-  // Two different events about one lead in the same instant.
+  // Two different events about one lead in the same instant: both are
+  // accepted, both are published, and both reach the card.
   const sameInstant = "2026-12-09T16:20:00.000Z";
   const reply = await deliver({ ...replyReceivedWebhook, timestamp: sameInstant });
+  assert.equal(reply.status, 202);
+  assert.equal(reply.body["status"], "accepted");
+  assert.equal(link.status, "Replied");
   const interested = await deliver({
     ...leadInterestedWebhook,
     timestamp: sameInstant,
   });
-  assert.equal(reply.body["status"], "accepted");
+  assert.equal(interested.status, 202);
   assert.equal(interested.body["status"], "accepted");
+  assert.equal(link.status, "Interested");
   assert.notEqual(reply.body["deliveryKey"], interested.body["deliveryKey"]);
+  assert.deepEqual(
+    published.map((p) => [p.event.type, p.event.aggregateId]),
+    [
+      ["ext.instantly.reply_received", reply.body["deliveryKey"]],
+      ["ext.instantly.lead_interested", interested.body["deliveryKey"]],
+    ],
+  );
 
-  // A second reply from the same lead is a new event.
+  // A second reply from the same lead is a new event, not a duplicate.
   const secondReply = await deliver({
     ...replyReceivedWebhook,
     timestamp: "2026-12-09T17:45:10.000Z",
@@ -507,9 +620,13 @@ test("Instantly: with no event id, different events are kept apart and the same 
   });
   assert.equal(secondReply.body["status"], "accepted");
   assert.equal(published.length, 3);
-  assert.equal(link.status, "Replied");
+  assert.equal(
+    (published[2]!.event.payload as { replySnippet: string }).replySnippet,
+    "Thursday at 10 works.",
+  );
 
-  // The same payload delivered again is dropped.
+  // The same payload delivered again is dropped: nothing published, nothing
+  // applied.
   const redelivered = await deliver({
     ...leadInterestedWebhook,
     timestamp: sameInstant,
@@ -520,7 +637,7 @@ test("Instantly: with no event id, different events are kept apart and the same 
     deliveryKey: interested.body["deliveryKey"],
   });
   assert.equal(published.length, 3);
-  assert.equal(link.status, "Replied", "a duplicate changes nothing");
+  assert.equal(link.status, "Interested");
 
   // The pack names a field Instantly does not send, so the key is always the
   // hash of the raw body.

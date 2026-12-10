@@ -27,7 +27,7 @@ const BUNDLED_PACK_SHA256 = {
   formbricks: "546dcfd50d2a6f7e787db1a63675cd3d73e1275d19d29c0b2b2abe97a5639ced",
   n8n: "0824f9ca037fab041864ee7b9c0b3127ad87efc592c4160c0dddce361fb432b9",
   umami: "3a429dbdd77cdbaa54a3b68eac4f1462b1afa31262c02dfe21fd6f97b0b19d14",
-  instantly: "1c92ebb060e1343f61214d9ca79dc0793677049518c52d72e25926beed52768b",
+  instantly: "7728c1ac5c623bc3388ee82bd27f4203a37f0e180172afb5fb81e51171c1ce3f",
 } as const;
 
 type BundledPackId = keyof typeof BUNDLED_PACK_SHA256;

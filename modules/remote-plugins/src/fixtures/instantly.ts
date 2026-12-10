@@ -2,8 +2,11 @@
  * Instantly API v2 and webhook fixtures for `instantly-pack.test.ts`.
  *
  * Every shape here is written from Instantly's published documentation, and
- * the page is cited beside each fixture. The values are invented. Nothing was
- * recorded from, or checked against, a live Instantly account.
+ * the page is cited beside each fixture. Each API page embeds the endpoint's
+ * OpenAPI schema; append `.md` to the URL to read it as text. The request
+ * fields the pack sends are listed with the page that defines them. The
+ * values are invented. Nothing was recorded from, or checked against, a live
+ * Instantly account.
  */
 
 export const CAMPAIGN_ID = "01a2608e-5a92-7d29-85c8-b69200304636";
@@ -13,6 +16,8 @@ const WORKSPACE_ID = "01a2608e-10f7-79a8-91fe-b58f6ddb4bef";
 
 /**
  * `GET /api/v2/campaigns` answers `{ items, next_starting_after }`.
+ * Query parameters the pack sends: `search`, `status`, `limit`,
+ * `starting_after`.
  * https://developer.instantly.ai/api-reference/campaign/list-campaign
  */
 export const listCampaignsResponse = {
@@ -31,7 +36,7 @@ export const listCampaignsResponse = {
 
 /**
  * `GET /api/v2/campaigns/analytics` answers a top-level array, one entry per
- * campaign.
+ * campaign. Query parameters the pack sends: `id`, `start_date`, `end_date`.
  * https://developer.instantly.ai/api-reference/campaign/get-campaigns-analytics
  */
 export const campaignAnalyticsResponse = [
@@ -59,6 +64,13 @@ export const campaignAnalyticsResponse = [
  * The Lead object: `status` is the sending status and `lt_interest_status`
  * the interest status; custom variables come back in `payload`.
  * https://developer.instantly.ai/api-reference/lead/get-lead
+ *
+ * `PATCH /api/v2/leads/{id}` and `DELETE /api/v2/leads/{id}` answer the same
+ * object. Body fields the pack sends to PATCH: `first_name`, `last_name`,
+ * `company_name`, `job_title`, `website`, `phone`, `personalization`,
+ * `lt_interest_status`, `custom_variables`. DELETE takes no body.
+ * https://developer.instantly.ai/api-reference/lead/patch-lead
+ * https://developer.instantly.ai/api-reference/lead/delete-lead
  */
 export const leadResponse = {
   id: LEAD_ID,
@@ -85,6 +97,8 @@ export const leadResponse = {
 /**
  * `POST /api/v2/leads/list` answers `{ items, next_starting_after }` with
  * Lead objects. It is a POST because its filters do not fit a query string.
+ * Body fields the pack sends: `campaign`, `contacts`, `search`, `filter`,
+ * `limit`, `starting_after`.
  * https://developer.instantly.ai/api-reference/lead/list-leads
  */
 export const listLeadsResponse = {
@@ -94,6 +108,10 @@ export const listLeadsResponse = {
 
 /**
  * `POST /api/v2/leads/add` answers counts and a `created_leads` summary.
+ * Body fields the pack sends: `campaign_id`, `skip_if_in_workspace`,
+ * `idempotency_key`, and `leads[]` with `email`, `first_name`, `last_name`,
+ * `company_name`, `job_title`, `website`, `phone`, `personalization` and
+ * `custom_variables`.
  * https://developer.instantly.ai/api-reference/lead/add-leads-in-bulk-to-a-campaign-or-list
  */
 export const addLeadsResponse = {
@@ -111,12 +129,21 @@ export const addLeadsResponse = {
   created_leads: [{ index: 0, id: LEAD_ID, email: LEAD_EMAIL }],
 };
 
+/** The same call when the lead is already in the campaign: nothing is added. */
+export const addLeadsAlreadyThereResponse = {
+  ...addLeadsResponse,
+  leads_uploaded: 0,
+  duplicated_leads: 1,
+  created_leads: [],
+};
+
 /**
  * Webhook payloads. Every event carries `timestamp`, `event_type`,
  * `workspace`, `campaign_id` and `campaign_name`; an event about a lead adds
  * `lead_email`, and may add `email_account`, the step fields, the reply
- * fields and the bounce fields. There is no event or delivery id, and no
- * signature. A lead's own data may be merged in as extra top-level keys.
+ * fields and the bounce fields. The page describes no event or delivery id
+ * and no signature. A lead's own data may be merged in as extra top-level
+ * keys.
  * https://developer.instantly.ai/webhook-events
  */
 const webhookBase = {
