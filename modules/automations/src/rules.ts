@@ -173,6 +173,42 @@ export function buildCatalog(
   };
 }
 
+/**
+ * The catalog's actions that hold every word of a query in their name or
+ * description, in any letter case. Actions that change something come before
+ * reads. Then the name decides: a word that is a whole part of the dotted name
+ * counts twice a word found inside one, so "task create" finds
+ * `projects.task.create` before `crm.deal.createTask`. Ties go by name.
+ * `total` counts every match; `actions` holds at most `limit` of them.
+ */
+export function searchCatalogActions(
+  actions: AutomationCatalog["actions"],
+  query: string,
+  limit: number,
+): { actions: AutomationCatalog["actions"]; total: number } {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const nameScore = (name: string) => {
+    const lower = name.toLowerCase();
+    const parts = new Set(lower.split("."));
+    return words.reduce(
+      (score, word) => score + (parts.has(word) ? 2 : lower.includes(word) ? 1 : 0),
+      0,
+    );
+  };
+  const matches = actions
+    .filter((a) => {
+      const text = `${a.name} ${a.description}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    })
+    .sort(
+      (a, b) =>
+        Number(b.mutation) - Number(a.mutation) ||
+        nameScore(b.name) - nameScore(a.name) ||
+        a.name.localeCompare(b.name),
+    );
+  return { actions: matches.slice(0, limit), total: matches.length };
+}
+
 /** Parses `ext.<appSlug>.<toolName>` into its integration pack slug and tool name. */
 export function parseExternalToolAction(
   action: string,

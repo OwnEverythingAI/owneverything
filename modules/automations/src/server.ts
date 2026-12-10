@@ -6,6 +6,7 @@ import {
   ActionError,
   configurationHistory,
   configurationRevision,
+  createNotifications,
   currentConfiguration,
   publishConfiguration,
   requireWorkspaceMember,
@@ -16,20 +17,31 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import {
+  AutomationActionSearch,
   AutomationCatalog,
+  AutomationEventList,
+  AutomationList,
   ConfigurationRevision,
   AutomationPreview,
   AutomationRun,
   AutomationsConfiguration,
   AutomationsDraft,
   AutomationsState,
+  CreateAutomation,
+  DeleteAutomation,
+  DeletedAutomation,
   ExternalToolPort,
   PublishAutomations,
+  PublishedAutomation,
   RevertAutomations,
+  SearchAutomationActions,
+  UpdateAutomation,
   automationsConfigurationKey as key,
+  type AutomationDraft,
   type EventDefinition,
   type EventEnvelope,
 } from "@owneverything/contracts";
+import { createAutomationPrompt } from "./ask-ai.ts";
 import { manifest, events, serviceId } from "./index.ts";
 import { runs } from "./schema.ts";
 import { migrateAutomations } from "./migrate.ts";
@@ -42,6 +54,7 @@ import {
   mapInput,
   matches,
   parseExternalToolAction,
+  searchCatalogActions,
 } from "./rules.ts";
 
 export {
@@ -135,7 +148,8 @@ export function createAutomationsPlugin(
     manifest,
     migrate: migrateAutomations,
     migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-    install({ actions, bus, configurations, execute, ports }) {
+    install({ actions, bus, configurations, execute, ports, prompts }) {
+      prompts?.register("automations", createAutomationPrompt);
       // Built on first use, after every plugin in the composition is installed.
       let memo: AutomationCatalog | undefined;
       const staticCatalog = () =>
@@ -309,14 +323,81 @@ export function createAutomationsPlugin(
         );
       }
 
+      /**
+       * Publish a revision that differs from the current one in a single rule
+       * (ADR 0075). Every issue with that rule is named, so a caller that
+       * cannot see the editor can correct it.
+       */
+      async function publishOne(
+        ctx: ActionContext,
+        automations: AutomationDraft[],
+        expectedRevision: number | null,
+        changed: { id: string; verb: "published" | "changed" | "removed"; name: string },
+      ) {
+        const result = await preview(ctx, { automations });
+        const own = result.automations.find((a) => a.id === changed.id);
+        if (own?.issues.length)
+          throw new ActionError(
+            "INVALID_INPUT",
+            `The automation is not valid: ${own.issues.join("; ")}`,
+          );
+        if (!result.valid)
+          throw new ActionError(
+            "CONFLICT",
+            `Another automation blocks publishing until it is fixed or removed: ${result.automations
+              .flatMap((a) => a.issues.map((i) => `${a.name}: ${i}`))
+              .slice(0, 5)
+              .join("; ")}`,
+          );
+        const revision = await publishConfiguration(
+          ctx,
+          bus,
+          key,
+          SCHEMA_VERSION,
+          result.content,
+          expectedRevision,
+        );
+        // A rule keeps running as this member after the AI session ends, so
+        // the member is told where they will see it without that client.
+        if (ctx.actor.kind === "user" && ctx.actor.personalAi)
+          await createNotifications(actions, ctx, {
+            recipientIds: [ctx.actor.id],
+            source: "automations",
+            kind: `automation.${changed.verb}`,
+            title: `${ctx.actor.personalAi.name} ${changed.verb} an automation`.slice(0, 120),
+            summary:
+              changed.verb === "removed"
+                ? `“${changed.name}” no longer runs.`.slice(0, 280)
+                : `“${changed.name}” runs with your permissions. Review it in Automations.`.slice(0, 280),
+            record: { module: "automations", type: "automation", id: changed.id },
+            dedupKey: `automation:${changed.id}:${revision.id}`,
+          });
+        return { revision, content: result.content };
+      }
+      const draftsOf = (content: AutomationsConfiguration): AutomationDraft[] =>
+        content.automations.map(({ responsibleMemberId: _, ...draft }) => draft);
+      /** The published rule a single-rule change names, at the revision its caller read. */
+      async function loadOne(ctx: ActionContext, id: string, expectedRevision: number) {
+        const { current, content } = await load(ctx);
+        if ((current?.revision ?? null) !== expectedRevision)
+          throw new ActionError(
+            "CONFLICT",
+            "Automations changed since you read them. Call automations.automation.list and try again.",
+          );
+        const rule = content.automations.find((a) => a.id === id);
+        if (!rule) throw new ActionError("NOT_FOUND", "No published automation has that ID");
+        return { content, rule };
+      }
+
       actions.register("automations", {
         name: "automations.configuration.get",
         description:
-          "Read the published automations, revision history, run counts and responsible members.",
+          "Read the published automations, revision history, run counts and responsible members, for the editor. An AI client reads automations.automation.list instead.",
         permission: "automations:read",
         mutation: false,
         riskTier: "read",
         agentInvocable: false,
+        personalAiCallable: false,
         input: z.strictObject({ before: z.number().int().positive().optional() }),
         output: AutomationsState,
         authorize: async (_, ctx) => void (await human(ctx)),
@@ -358,11 +439,13 @@ export function createAutomationsPlugin(
       actions.register("automations", {
         name: "automations.catalog",
         description:
-          "List the typed events and public actions an automation may use in this installation.",
+          "List every typed event and public action an automation may use in this installation, for the editor. The list is large; an AI client reads automations.event.list and automations.action.search instead.",
         permission: "automations:read",
         mutation: false,
         riskTier: "read",
         agentInvocable: false,
+        // Several hundred actions with their inputs: more than an AI client can read (ADR 0074).
+        personalAiCallable: false,
         input: z.strictObject({}),
         output: AutomationCatalog,
         authorize: async (_, ctx) => void (await human(ctx)),
@@ -401,11 +484,12 @@ export function createAutomationsPlugin(
       actions.register("automations", {
         name: "automations.configuration.preview",
         description:
-          "Validate unpublished automations: which events, actions and fields resolve and who is responsible. Publishes nothing.",
+          "Validate a whole unpublished list of automations for the editor: which events, actions and fields resolve and who is responsible. Publishes nothing.",
         permission: "configuration:publish",
         mutation: false,
         riskTier: "read",
         agentInvocable: false,
+        personalAiCallable: false,
         input: AutomationsDraft,
         output: AutomationPreview,
         authorize: async (_, ctx) => void (await human(ctx)),
@@ -457,6 +541,185 @@ export function createAutomationsPlugin(
             expectedRevision,
             "That revision is not compatible with this installation",
           );
+        },
+      });
+      actions.register("automations", {
+        name: "automations.event.list",
+        description:
+          "List the events an automation can react to, each with the fields its conditions and input can read. Start here to build an automation, then find the action with automations.action.search.",
+        permission: "automations:read",
+        mutation: false,
+        riskTier: "read",
+        agentInvocable: false,
+        input: z.strictObject({}),
+        output: AutomationEventList,
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async (_input, ctx) => ({
+          events: (await catalogForOrg(ctx.tx, ctx.organizationId)).events,
+        }),
+      });
+      actions.register("automations", {
+        name: "automations.action.search",
+        description:
+          "Find the actions an automation can run, by words from their name or description, with each action's input properties. Actions that change something come first.",
+        permission: "automations:read",
+        mutation: false,
+        riskTier: "read",
+        agentInvocable: false,
+        input: SearchAutomationActions,
+        output: AutomationActionSearch,
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async ({ query, limit }, ctx) =>
+          searchCatalogActions(
+            (await catalogForOrg(ctx.tx, ctx.organizationId)).actions,
+            query,
+            limit,
+          ),
+      });
+      actions.register("automations", {
+        name: "automations.automation.list",
+        description:
+          "List the published automations with who each runs as and its runs and failures in the current revision. Returns the revision to pass when changing or removing one.",
+        permission: "automations:read",
+        mutation: false,
+        riskTier: "read",
+        agentInvocable: false,
+        input: z.strictObject({}),
+        output: AutomationList,
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async (_input, ctx) => {
+          const { current, content } = await load(ctx);
+          const names = new Map(
+            (
+              await workspaceMemberNames(ctx.tx, ctx.organizationId, [
+                ...new Set(content.automations.map((a) => a.responsibleMemberId)),
+              ])
+            ).map((m) => [m.id, m.name]),
+          );
+          const stats = current
+            ? await ctx.tx
+                .select({
+                  automationId: runs.automationId,
+                  runs: sql<number>`count(*)::int`,
+                  failures: sql<number>`(count(*) filter (where ${runs.outcome} = 'failed'))::int`,
+                  lastError: sql<
+                    string | null
+                  >`(array_agg(${runs.error} order by ${runs.updatedAt} desc) filter (where ${runs.outcome} = 'failed'))[1]`,
+                })
+                .from(runs)
+                .where(
+                  and(
+                    eq(runs.organizationId, ctx.organizationId),
+                    eq(runs.revisionId, current.id),
+                  ),
+                )
+                .groupBy(runs.automationId)
+            : [];
+          const ran = new Map(stats.map((s) => [s.automationId, s]));
+          return {
+            revision: current?.revision ?? null,
+            automations: content.automations.map((a) => ({
+              ...a,
+              responsibleMemberName: names.get(a.responsibleMemberId) ?? null,
+              runs: ran.get(a.id)?.runs ?? 0,
+              failures: ran.get(a.id)?.failures ?? 0,
+              lastError: ran.get(a.id)?.lastError ?? null,
+            })),
+          };
+        },
+      });
+      actions.register("automations", {
+        name: "automations.automation.create",
+        description:
+          "Publish one new automation: when its event happens and every condition matches, it runs its action with your current permissions. One event and one action; no branching, chaining, schedules or text templates. Choose the event with automations.event.list and the action with automations.action.search. An invalid rule is refused with every problem named.",
+        permission: "configuration:publish",
+        mutation: true,
+        riskTier: "admin",
+        agentInvocable: false,
+        // A member's own AI client may publish a rule; an Autonomous Agent may not (ADR 0075).
+        personalAiCallable: true,
+        input: CreateAutomation,
+        output: PublishedAutomation,
+        touches: (_input, output) => [
+          { module: "automations", type: "automation", id: output.automation.id },
+        ],
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async (input, ctx) => {
+          const { current, content } = await load(ctx);
+          if (content.automations.length >= 50)
+            throw new ActionError(
+              "INVALID_INPUT",
+              "A workspace holds at most 50 automations. Remove one first.",
+            );
+          const id = randomUUID();
+          const published = await publishOne(
+            ctx,
+            [...draftsOf(content), { id, ...input }],
+            current?.revision ?? null,
+            { id, verb: "published", name: input.name },
+          );
+          return {
+            revision: published.revision.revision,
+            automation: published.content.automations.find((a) => a.id === id)!,
+          };
+        },
+      });
+      actions.register("automations", {
+        name: "automations.automation.update",
+        description:
+          "Change one published automation and publish the result. Only the fields you send change; send enabled false to turn it off. A changed rule runs with your current permissions from then on.",
+        permission: "configuration:publish",
+        mutation: true,
+        riskTier: "admin",
+        agentInvocable: false,
+        personalAiCallable: true,
+        input: UpdateAutomation,
+        output: PublishedAutomation,
+        touches: (input) => [
+          { module: "automations", type: "automation", id: input.id },
+        ],
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async ({ id, expectedRevision, ...changes }, ctx) => {
+          const { content, rule } = await loadOne(ctx, id, expectedRevision);
+          const set = Object.fromEntries(
+            Object.entries(changes).filter(([, value]) => value !== undefined),
+          );
+          const published = await publishOne(
+            ctx,
+            draftsOf(content).map((a) => (a.id === id ? { ...a, ...set } : a)),
+            expectedRevision,
+            { id, verb: "changed", name: changes.name ?? rule.name },
+          );
+          return {
+            revision: published.revision.revision,
+            automation: published.content.automations.find((a) => a.id === id)!,
+          };
+        },
+      });
+      actions.register("automations", {
+        name: "automations.automation.delete",
+        description:
+          "Remove one published automation and publish the result. Its past runs stay in the run log, and an earlier revision can be restored from Publication history in the Automations app.",
+        permission: "configuration:publish",
+        mutation: true,
+        riskTier: "admin",
+        agentInvocable: false,
+        personalAiCallable: true,
+        input: DeleteAutomation,
+        output: DeletedAutomation,
+        touches: (input) => [
+          { module: "automations", type: "automation", id: input.id },
+        ],
+        authorize: async (_, ctx) => void (await human(ctx)),
+        handler: async ({ id, expectedRevision }, ctx) => {
+          const { content, rule } = await loadOne(ctx, id, expectedRevision);
+          const published = await publishOne(
+            ctx,
+            draftsOf(content).filter((a) => a.id !== id),
+            expectedRevision,
+            { id, verb: "removed", name: rule.name },
+          );
+          return { revision: published.revision.revision };
         },
       });
       actions.register("automations", {

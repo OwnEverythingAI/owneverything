@@ -4,10 +4,15 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  AutomationActionSearch,
+  AutomationEventList,
+  AutomationList,
   AutomationPreview,
   AutomationRun,
   AutomationsState,
   ConfigurationRevision,
+  DeletedAutomation,
+  PublishedAutomation,
   defineEvent,
   type Actor,
   type AutomationDraft,
@@ -18,6 +23,7 @@ import {
   coreSchema,
   requireWorkspaceMember,
   type ActionContext,
+  type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
 import { memberships } from "@owneverything/core/auth";
@@ -366,6 +372,249 @@ test(
       await p.db
         .delete(coreSchema.configurationRevisions)
         .where(inArray(coreSchema.configurationRevisions.organizationId, [org, otherOrg]));
+      await fixture.close();
+    }
+  },
+);
+
+test(
+  "one automation at a time: a member's AI client publishes, changes and removes a rule, and the member is told",
+  skipWithoutDatabase(),
+  async () => {
+    const fixture = await createTestPlatform({
+      plugins,
+      enableApps: ["automations"],
+    });
+    const { platform: p, organizationId: org } = fixture;
+    try {
+      const owner = await createMember(p, org, "owner", { rolePermissions });
+      const editor = await createMember(p, org, "editor", { rolePermissions });
+      const asOwner = call(p, owner.principal);
+      // The owner acting through a Personal AI Connection (ADR 0062).
+      const ai: Principal = {
+        ...owner.principal,
+        actor: {
+          kind: "user",
+          id: owner.userId,
+          personalAi: { tokenId: randomUUID(), name: "Desk client", authMethod: "token" },
+        },
+      };
+      const asAi = call(p, ai);
+      const list = async (principal = ai) =>
+        AutomationList.parse(
+          await call(p, principal)("automations.automation.list", {}),
+        );
+      const notices = () =>
+        p.db
+          .select({
+            kind: coreSchema.workspaceNotifications.kind,
+            title: coreSchema.workspaceNotifications.title,
+            summary: coreSchema.workspaceNotifications.summary,
+            recipientId: coreSchema.workspaceNotifications.recipientId,
+            recordModule: coreSchema.workspaceNotifications.recordModule,
+            recordType: coreSchema.workspaceNotifications.recordType,
+            recordId: coreSchema.workspaceNotifications.recordId,
+            actor: coreSchema.workspaceNotifications.actor,
+          })
+          .from(coreSchema.workspaceNotifications)
+          .where(
+            and(
+              eq(coreSchema.workspaceNotifications.organizationId, org),
+              eq(coreSchema.workspaceNotifications.source, "automations"),
+            ),
+          )
+          .orderBy(coreSchema.workspaceNotifications.createdAt);
+
+      // What a client reads to build a rule is small and specific.
+      const offered = AutomationEventList.parse(await asAi("automations.event.list", {}));
+      assert.deepEqual(
+        offered.events.find((e) => e.type === Happened.type)?.fields.map((f) => f.name),
+        ["amount", "status"],
+      );
+      const found = AutomationActionSearch.parse(
+        await asAi("automations.action.search", { query: "record note" }),
+      );
+      assert.equal(found.actions[0]?.name, "demo.note.create");
+      assert.equal(found.total, found.actions.length);
+      assert.deepEqual(
+        found.actions[0]?.properties.filter((p) => p.required).map((p) => p.name),
+        ["title"],
+      );
+      assert.deepEqual(await list(), { revision: null, automations: [] });
+
+      // The editor's whole-list shapes stay in the browser.
+      for (const [name, input] of [
+        ["automations.catalog", {}],
+        ["automations.configuration.get", {}],
+        ["automations.configuration.preview", { automations: [] }],
+        [
+          "automations.configuration.publish",
+          { content: { automations: [] }, expectedRevision: null },
+        ],
+      ] as const)
+        await expectActionError(
+          asAi(name, input),
+          "FORBIDDEN",
+          /cannot be called through a Personal AI Connection/,
+        );
+
+      // An invalid rule is refused with every problem named, and nothing is published.
+      await expectActionError(
+        asAi("automations.automation.create", {
+          name: "Bad",
+          event: Happened.type,
+          conditions: [{ field: "nope", operator: "equals", value: 1 }],
+          action: "demo.note.create",
+          input: [{ property: "amount", field: "amount" }],
+        }),
+        "INVALID_INPUT",
+        /has no field nope.*Required input title is not mapped/,
+      );
+      assert.equal((await list()).revision, null);
+
+      // A valid one is published as the member, enabled unless asked otherwise.
+      const key = randomUUID();
+      const input = {
+        name: "Note big wins",
+        event: Happened.type,
+        conditions: [{ field: "amount", operator: "greaterThan", value: 100 }],
+        action: "demo.note.create",
+        input: [
+          { property: "title", value: "Big win" },
+          { property: "amount", field: "amount" },
+        ],
+      };
+      const created = PublishedAutomation.parse(
+        await asAi("automations.automation.create", input, key),
+      );
+      assert.equal(created.revision, 1);
+      assert.equal(created.automation.enabled, true);
+      assert.equal(created.automation.responsibleMemberId, owner.userId);
+      // A retry with the same key returns the same rule and publishes nothing more.
+      assert.deepEqual(
+        PublishedAutomation.parse(
+          await asAi("automations.automation.create", input, key),
+        ),
+        created,
+      );
+      const id = created.automation.id;
+      const [listed] = (await list()).automations;
+      assert.equal((await list()).revision, 1);
+      assert.equal(listed?.id, id);
+      assert.equal(listed?.responsibleMemberName, "Test owner");
+      assert.deepEqual(
+        [listed?.runs, listed?.failures, listed?.lastError],
+        [0, 0, null],
+      );
+
+      // It runs like any published rule, as the member.
+      const before = calls.length;
+      await asOwner("demo.thing.emit", { status: "won", amount: 500 });
+      await drainEvents(p);
+      const ran = calls.slice(before).filter((c) => c.organizationId === org);
+      assert.equal(ran.length, 1);
+      assert.deepEqual(ran[0]!.input, { title: "Big win", amount: 500 });
+      assert.equal((await list()).automations[0]?.runs, 1);
+
+      // A change names the revision the caller read, and only what it sends changes.
+      await expectActionError(
+        asAi("automations.automation.update", { id, expectedRevision: 7, enabled: false }),
+        "CONFLICT",
+        /automations\.automation\.list/,
+      );
+      await expectActionError(
+        asAi("automations.automation.update", {
+          id: randomUUID(),
+          expectedRevision: 1,
+          enabled: false,
+        }),
+        "NOT_FOUND",
+      );
+      const paused = PublishedAutomation.parse(
+        await asAi("automations.automation.update", {
+          id,
+          expectedRevision: 1,
+          enabled: false,
+        }),
+      );
+      assert.equal(paused.revision, 2);
+      assert.deepEqual(paused.automation, { ...created.automation, enabled: false });
+      const renamed = PublishedAutomation.parse(
+        await asAi("automations.automation.update", {
+          id,
+          expectedRevision: 2,
+          name: "Note wins over 100",
+          enabled: true,
+        }),
+      );
+      assert.deepEqual(renamed.automation, {
+        ...created.automation,
+        name: "Note wins over 100",
+      });
+      // A change that breaks the rule is refused and the published rule stands.
+      await expectActionError(
+        asAi("automations.automation.update", {
+          id,
+          expectedRevision: 3,
+          action: "demo.missing",
+        }),
+        "INVALID_INPUT",
+        /demo\.missing is not available/,
+      );
+      assert.equal((await list()).revision, 3);
+
+      // Removal publishes a revision without it.
+      const removed = DeletedAutomation.parse(
+        await asAi("automations.automation.delete", { id, expectedRevision: 3 }),
+      );
+      assert.equal(removed.revision, 4);
+      assert.deepEqual(await list(), { revision: 4, automations: [] });
+
+      // Each publication through the connection told the member, naming the client.
+      assert.deepEqual(
+        (await notices()).map((n) => [n.kind, n.title, n.recipientId]),
+        [
+          ["automation.published", "Desk client published an automation", owner.userId],
+          ["automation.changed", "Desk client changed an automation", owner.userId],
+          ["automation.changed", "Desk client changed an automation", owner.userId],
+          ["automation.removed", "Desk client removed an automation", owner.userId],
+        ],
+      );
+      assert.match((await notices())[0]!.summary ?? "", /“Note big wins” runs with your permissions/);
+      const [first] = await notices();
+      assert.deepEqual(
+        [first!.recordModule, first!.recordType, first!.recordId],
+        ["automations", "automation", id],
+      );
+      // The audit copy names the connection that acted.
+      assert.deepEqual(first!.actor, ai.actor);
+
+      // The same action from the browser needs no notice: the member is there.
+      const inBrowser = PublishedAutomation.parse(
+        await asOwner("automations.automation.create", { ...input, enabled: false }),
+      );
+      assert.equal(inBrowser.automation.enabled, false);
+      assert.equal((await notices()).length, 4);
+
+      // Publication authority is unchanged: no permission, no agent, no service.
+      await expectActionError(
+        call(p, editor.principal)("automations.automation.create", input),
+        "FORBIDDEN",
+      );
+      for (const principal of [
+        agentPrincipal(org, rolePermissions.owner),
+        servicePrincipal(org, rolePermissions.owner),
+      ])
+        await expectActionError(
+          call(p, principal)("automations.automation.create", input),
+          "FORBIDDEN",
+        );
+      // A member without publication authority still reads the list.
+      assert.equal((await list(editor.principal)).automations.length, 1);
+    } finally {
+      await p.db
+        .delete(coreSchema.configurationRevisions)
+        .where(eq(coreSchema.configurationRevisions.organizationId, org));
       await fixture.close();
     }
   },

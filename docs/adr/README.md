@@ -87,6 +87,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0069 | [Cross-module live embeds, record mention chips, and in-app AI workflows](0069-cross-module-embeds-mentions-ai.md) | Live cross-module embeds, `@` record mentions, and in-app AI helpers. |
 | 0071 | [Design system: tokens, cascade layers, and two page frames](0071-design-system-cascade-layers.md) | Unified visual tokens, CSS cascade layers, and page layouts. |
 | 0073 | [One app frame, and stylesheets owned by their screens](0073-one-app-frame-and-owned-stylesheets.md) | Every built-in app on the workspace frame, module-owned stylesheets, and the `legacy` layer retired. |
+| 0074 | [Agent-first surfaces: Ask your AI, MCP prompts, and tools an AI client can read](0074-agent-first-surfaces.md) | Plugin-declared MCP prompts, the `AskAi` block that copies them, bounded tool results, lean tool schemas and field-level input errors. |
 
 ## AI, Agents, MCP & Open Integration Packs
 
@@ -101,3 +102,4 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0064 | [Underscore-normalized MCP tool names with dotted call compatibility](0064-mcp-safe-tool-names.md) | Client-safe `[A-Za-z0-9_-]` MCP tool names with canonical audit logs. |
 | 0070 | [Open integration packs (`app.json` v2), federated external tools, and webhooks](0070-open-integration-packs.md) | External app packs, SSRF-safe outbound tools, and inbound webhooks. |
 | 0072 | [Open integration pack Stage 1 refinements](0072-open-integration-packs-stage1-refinements.md) | Discriminated v2 schema, approve-by-default tools, and MCP pinning. |
+| 0075 | [A Personal AI Connection publishes automations, one at a time](0075-personal-ai-publishes-automations.md) | Single-rule `automations.automation.*` actions for a member's AI client, with a notification to the member. |
