@@ -244,6 +244,12 @@ export class ActionRuntime {
       principal.actor.kind === "user" && principal.actor.personalAi
         ? principal.actor
         : null;
+    // A typed automation acts as its responsible member (ADR 0043). An
+    // external tool it invokes keeps the tool's approval setting (ADR 0078).
+    const automationActor =
+      principal.actor.kind === "user" && principal.actor.automation
+        ? principal.actor
+        : null;
     const isAgent = agentActor !== null;
     const isRunCompletion =
       Boolean(agentActor?.runId) && name === "agents.run.complete";
@@ -364,7 +370,10 @@ export class ActionRuntime {
           committedTouched = [];
           let decision: AutonomyDecision | null = null;
           let txExternalTool = preExternalTool;
-          if (externalToolInput && (isAgent || personalAiActor)) {
+          if (
+            externalToolInput &&
+            (isAgent || personalAiActor || automationActor)
+          ) {
             const externalToolService = this.ports?.get(ExternalToolPort);
             if (externalToolService) {
               txExternalTool = await externalToolService.findTool(
@@ -415,7 +424,7 @@ export class ActionRuntime {
               );
           }
           const personalAiNeedsApproval = Boolean(
-            personalAiActor &&
+            (personalAiActor || automationActor) &&
               isExternalToolInvoke &&
               txExternalTool?.defaultApproval === "always_approve",
           );
@@ -506,7 +515,9 @@ export class ActionRuntime {
             ? personalAiActor.personalAi?.tokenId
               ? `personal-ai:${personalAiActor.personalAi.tokenId}`
               : `user:${personalAiActor.id}`
-            : principal.actor.id;
+            : automationActor
+              ? `automation:${automationActor.automation!.id}`
+              : principal.actor.id;
           const runId =
             principal.actor.kind === "agent"
               ? (principal.actor.runId ?? null)
@@ -520,7 +531,9 @@ export class ActionRuntime {
             invokeReason ??
             (personalAiActor && canonicalExternalTool
               ? `Personal AI (${personalAiActor.personalAi!.name}) requested always-approve tool ${canonicalExternalTool}`
-              : null);
+              : automationActor && canonicalExternalTool
+                ? `An automation requested always-approve tool ${canonicalExternalTool}`
+                : null);
           await tx.insert(workspaceApprovals).values({
             organizationId: principal.organizationId,
             id: approvalId,

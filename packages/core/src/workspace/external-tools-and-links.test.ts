@@ -178,7 +178,7 @@ test("resolveExternalToolAutonomyDecision honors agent tool overrides, action de
   );
 });
 
-test("workspace external tool actions enforce RBAC, reconfirmation conflict, always_approve for agents and Personal AI, and approval resolution", async () => {
+test("workspace external tool actions enforce RBAC, reconfirmation conflict, always_approve for agents, Personal AI and automations, and approval resolution", async () => {
   const organizationId = randomUUID();
   const ownerId = randomUUID();
   const editorId = randomUUID();
@@ -727,6 +727,140 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
   assert.ok(
     publishedEvents.some((e) => e.type === "workspace.approval.resolved"),
   );
+
+  // 10. ADR 0078: an automation acts as its responsible member with an
+  //     automation marker. A defaultApproval="auto" tool still runs directly.
+  const ruleId = randomUUID();
+  const automationEditor: Principal = {
+    organizationId,
+    actor: {
+      kind: "user",
+      id: editorId,
+      automation: { id: ruleId, revisionId: randomUUID() },
+    },
+    permissions: [CONNECTION_READ, CONNECTION_MANAGE],
+  };
+  const enqueuedBeforeAutomation = enqueuedCalls.length;
+  const automationAuto = InvokeExternalToolResult.parse(
+    await runtime.execute(
+      EXTERNAL_TOOL_INVOKE_ACTION,
+      {
+        appSlug: "documenso",
+        toolName: "create_draft",
+        input: { title: "Draft from a rule" },
+        reason: "Automation rule: Draft a renewal",
+      },
+      automationEditor,
+      `automation:${ruleId}:rev:event-1`,
+    ),
+  );
+  assert.equal(automationAuto.status, "queued");
+  assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 1);
+
+  // 11. The same automation calling a defaultApproval="always_approve" tool
+  //     pauses in workspace_approvals and queues nothing.
+  const automationKey = `automation:${ruleId}:rev:event-2`;
+  const automationInput = {
+    appSlug: "documenso",
+    toolName: "send_envelope",
+    input: { envelopeId: "env_rule_1" },
+    reason: "Automation rule: Send the renewal",
+  };
+  const automationPending = PendingApprovalOutcome.parse(
+    await runtime.execute(
+      EXTERNAL_TOOL_INVOKE_ACTION,
+      automationInput,
+      automationEditor,
+      automationKey,
+    ),
+  );
+  assert.equal(automationPending.status, "pending_approval");
+  assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 1);
+  const storedAutomationApproval = approvalStore.get(
+    automationPending.approvalId,
+  );
+  assert.equal(storedAutomationApproval?.["agentId"], `automation:${ruleId}`);
+  assert.equal(storedAutomationApproval?.["runId"], null);
+  assert.equal(
+    storedAutomationApproval?.["reason"],
+    "Automation rule: Send the renewal",
+  );
+  assert.equal(storedAutomationApproval?.["status"], "pending");
+
+  // A redelivered event reuses the retry key and gets the same request back.
+  const automationReplay = PendingApprovalOutcome.parse(
+    await runtime.execute(
+      EXTERNAL_TOOL_INVOKE_ACTION,
+      automationInput,
+      automationEditor,
+      automationKey,
+    ),
+  );
+  assert.equal(automationReplay.approvalId, automationPending.approvalId);
+  assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 1);
+
+  // A rule whose responsible member is a viewer is refused before any
+  // approval is created.
+  const approvalsBeforeViewerRule = approvalStore.size;
+  await assert.rejects(
+    () =>
+      runtime.execute(
+        EXTERNAL_TOOL_INVOKE_ACTION,
+        automationInput,
+        {
+          organizationId,
+          actor: {
+            kind: "user",
+            id: viewerId,
+            automation: { id: randomUUID(), revisionId: randomUUID() },
+          },
+          permissions: [CONNECTION_READ, CONNECTION_MANAGE],
+        },
+        randomUUID(),
+      ),
+    (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+  );
+  assert.equal(approvalStore.size, approvalsBeforeViewerRule);
+
+  // 12. The same member invoking the same tool by hand, in the browser or
+  //     the CLI, stays direct: no marker, no approval.
+  const approvalsBeforeDirect = approvalStore.size;
+  const directByHand = InvokeExternalToolResult.parse(
+    await runtime.execute(
+      EXTERNAL_TOOL_INVOKE_ACTION,
+      {
+        appSlug: "documenso",
+        toolName: "send_envelope",
+        input: { envelopeId: "env_by_hand" },
+      },
+      editorPrincipal,
+      randomUUID(),
+    ),
+  );
+  assert.equal(directByHand.status, "queued");
+  assert.equal(approvalStore.size, approvalsBeforeDirect);
+  assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 2);
+
+  // 13. An owner approves the automation's request: the call is queued once,
+  //     keyed to the approval, with no managed agent behind it.
+  const automationResolved = WorkspaceApproval.parse(
+    await runtime.execute(
+      "workspace.approval.approve",
+      { id: automationPending.approvalId, expectedVersion: 1 },
+      ownerPrincipal,
+      randomUUID(),
+    ),
+  );
+  assert.equal(automationResolved.status, "approved");
+  assert.equal(automationResolved.agentId, `automation:${ruleId}`);
+  assert.equal(enqueuedCalls.length, enqueuedBeforeAutomation + 3);
+  const approvedCall = enqueuedCalls.at(-1)!;
+  assert.equal(
+    approvedCall.idempotencyKey,
+    `approval:${automationPending.approvalId}`,
+  );
+  assert.equal(approvedCall.approvalId, automationPending.approvalId);
+  assert.deepEqual(approvedCall.input, { envelopeId: "env_rule_1" });
 });
 
 // Postgres integration tests for workspace_external_links. Run only when DATABASE_URL is set.

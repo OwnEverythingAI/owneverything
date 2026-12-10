@@ -132,6 +132,23 @@ receipt, any record that stores the actor, and events it publishes name both
 the rule and the member. Events published by an automation's action never
 trigger another automation.
 
+### External tools that need approval
+
+A rule can call an external tool of an installed integration pack as
+`ext.<app>.<tool>`. When the tool is approve-by-default (`always_approve`, set
+by the pack or by an owner on the installed pack), the rule's call does not
+run on its own. Each matching event puts one request in the
+[Approvals Inbox](approvals.md), named `automation:<rule id>` with the reason
+`Automation rule: <name>`. A person reviews the exact input, may edit it, and
+approves or rejects it; an approved call is then queued and run
+([ADR 0078](adr/0078-automations-honour-external-tool-approval.md)).
+
+The action list in the editor and `automations.action.search` mark these
+tools with "Needs approval". The Run log records such a run as succeeded once
+the request is made; the call's own outcome is on the approval and the
+external tool execution. To let a rule call a tool unreviewed, an owner sets
+that tool to run automatically on the installed pack.
+
 ## Running, retries and failures
 
 The module subscribes through the event bus. The outbox worker (`pnpm worker`)

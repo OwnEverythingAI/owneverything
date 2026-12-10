@@ -153,9 +153,12 @@ export function registerApprovalActions(
         })()
       : row.input;
 
+    // A request from a Personal AI Connection or an automation (ADR 0078) has
+    // no managed agent behind it: the approver answers for it.
     const isPersonalAiApproval =
       row.agentId.startsWith("personal-ai:") || row.agentId.startsWith("user:");
-    if (!isPersonalAiApproval) {
+    const isAutomationApproval = row.agentId.startsWith("automation:");
+    if (!isPersonalAiApproval && !isAutomationApproval) {
       const [identity] = await tx
         .select()
         .from(managedAgents)

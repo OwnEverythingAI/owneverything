@@ -297,6 +297,16 @@ packs are bundled in `packages/contracts/src/catalog/packs/`; the schema is
 the manifest it was installed with. A workspace is offered a changed bundled
 pack only when its `version` changes, so a pack fix raises the version.
 
+### Tools that need approval
+
+A pack marks a high-impact tool `defaultApproval: "always_approve"`, and an
+owner can change the setting per tool after installing. A call to such a tool
+from an Autonomous Agent, a member's Personal AI Connection or an
+[automation](automations.md#external-tools-that-need-approval) waits in the
+[Approvals Inbox](approvals.md#external-tools-that-always-need-approval) and
+runs after a person approves it. A member who invokes the tool by hand, in the
+browser or the CLI, runs it directly.
+
 ### Inbound webhook delivery ids
 
 A delivery is accepted once per workspace, app and delivery key. The key is

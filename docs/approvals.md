@@ -8,6 +8,24 @@ or rejects it. This page covers who may do that and how the Slack path works
 ([ADR 0062](adr/0062-personal-ai-connections-and-operational-authority.md),
 [ADR 0063](adr/0063-bridge-first-slack-notifications-and-scale-to-zero-control-plane.md)).
 
+## External tools that always need approval
+
+An integration pack can mark an external tool `always_approve`
+([ADR 0072](adr/0072-open-integration-packs-stage1-refinements.md)); an owner
+can change that per tool on the installed pack. A call to such a tool waits
+here whoever makes it unattended:
+
+| Caller | Shown in the inbox as | What happens |
+| --- | --- | --- |
+| An Autonomous Agent | the agent's ID | Waits for approval |
+| A member's Personal AI Connection | `personal-ai:<connection>` | Waits for approval |
+| An [automation](automations.md) | `automation:<rule id>`, with the reason `Automation rule: <name>` | Waits for approval ([ADR 0078](adr/0078-automations-honour-external-tool-approval.md)) |
+| A member, by hand in the browser or the CLI | not shown | Runs directly |
+
+A member who invokes the tool by hand is present and chose that call, so it is
+not paused. An approved call is queued once and runs outside the approval's
+transaction; `workspace.externalTool.status` reports its result.
+
 ## Who can review and resolve
 
 - **Owners** always can.

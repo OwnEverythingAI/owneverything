@@ -135,7 +135,8 @@ async function authorizeExternalToolInvoke(_input: unknown, ctx: ActionContext) 
     if (
       ctx.approvedBy &&
       (ctx.actor.id.startsWith("personal-ai:") ||
-        ctx.actor.id.startsWith("user:"))
+        ctx.actor.id.startsWith("user:") ||
+        ctx.actor.id.startsWith("automation:"))
     ) {
       const approverRole = await workspaceRole(
         ctx.tx,

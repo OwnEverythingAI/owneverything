@@ -21,6 +21,7 @@ import {
   type IntegrationStarterRecipe,
 } from "@owneverything/contracts";
 import {
+  EXTERNAL_TOOL_APPROVAL_NOTE,
   EXTERNAL_TOOL_INVOKE_ACTION,
   automationDraftFromStarterRecipe,
   buildAutomationExecutionCall,
@@ -336,6 +337,17 @@ test("buildCatalog merges dynamic ext.* events and enabled external tools cleanl
     (a) => a.name === "ext.n8n.trigger_sync",
   )!;
   assert.deepEqual(n8nAction.properties, []);
+
+  // An approve-by-default tool says so where a rule's action is chosen (ADR 0078).
+  const gated = buildCatalog([], [], [], {
+    externalTools: [
+      { ...listmonkAddSubscriberTool, defaultApproval: "always_approve" },
+    ],
+  }).actions[0]!;
+  assert.equal(
+    gated.description,
+    `Add a subscriber to a Listmonk mailing list ${EXTERNAL_TOOL_APPROVAL_NOTE}`,
+  );
 });
 
 test("checkAutomation accepts ext.* trigger rules targeting both core and external tool actions", () => {

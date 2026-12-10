@@ -1459,6 +1459,121 @@ if (!process.env["DATABASE_URL"]) {
             await executeOwner("projects.task.list", { projectId: project.id }),
           );
         assert.equal(tasksAfterIgnored.length, 1);
+
+        // 10. ADR 0078: an Automation that invokes an always_approve external tool pauses in
+        //     the Approvals Inbox like an agent's call, and runs only after approval.
+        const gatedRule: AutomationDraft = {
+          id: randomUUID(),
+          name: "Send the countersigned copy",
+          enabled: true,
+          event: "ext.documenso.document_signed",
+          conditions: [],
+          action: "ext.documenso.send_envelope",
+          input: [{ property: "documentId", field: "documentId" }],
+        };
+        ConfigurationRevision.parse(
+          await executeOwner("automations.configuration.publish", {
+            content: { automations: [onboardingRule, gatedRule] },
+            expectedRevision: 1,
+          }),
+        );
+
+        clearOutboundSuppressionCache();
+        const sendsBeforeAutomation = mocks.documenso.sendRequests.length;
+        const secondSignedPayload = JSON.stringify({
+          id: "deliv-documenso-signed-9002",
+          event: "document.completed",
+          payload: {
+            id: "doc-9002",
+            title: "Order form",
+            status: "COMPLETED",
+            recipients: [{ email: "buyer@acme.test" }],
+          },
+        });
+        const secondHookRes = await handleInboundHook(
+          new Request(`${baseURL}/api/hooks/${hookToken}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-documenso-signature": createHmac(
+                "sha256",
+                documensoWebhookSecret,
+              )
+                .update(secondSignedPayload)
+                .digest("hex"),
+            },
+            body: secondSignedPayload,
+          }),
+          hookToken,
+          hostWorkspace,
+        );
+        assert.equal(secondHookRes.status, 202);
+        await t.platform.events.drain();
+
+        const automationApprovals = WorkspaceApprovalPage.parse(
+          await executeOwner("workspace.approval.list", { status: "pending" }),
+        ).rows.filter((row) => row.agentId === `automation:${gatedRule.id}`);
+        assert.equal(automationApprovals.length, 1);
+        const automationApproval = automationApprovals[0]!;
+        assert.equal(automationApproval.action, "workspace.externalTool.invoke");
+        assert.equal(
+          automationApproval.reason,
+          "Automation rule: Send the countersigned copy",
+        );
+        assert.deepEqual(automationApproval.input, {
+          appSlug: "documenso",
+          toolName: "send_envelope",
+          input: { documentId: "doc-9002" },
+          reason: "Automation rule: Send the countersigned copy",
+        });
+
+        // Nothing was queued or sent while the request waits.
+        const queuedBeforeApproval = await t.platform.db
+          .select()
+          .from(externalToolExecutions)
+          .where(
+            and(
+              eq(externalToolExecutions.organizationId, org),
+              eq(externalToolExecutions.status, "queued"),
+            ),
+          );
+        assert.equal(queuedBeforeApproval.length, 0);
+        assert.equal(mocks.documenso.sendRequests.length, sendsBeforeAutomation);
+
+        // The run log records that the rule asked; the call is in the inbox.
+        const gatedRuns = z
+          .array(AutomationRun)
+          .parse(
+            await executeOwner("automations.run.list", {
+              automationId: gatedRule.id,
+            }),
+          );
+        assert.equal(gatedRuns.length, 1);
+        assert.equal(gatedRuns[0]!.outcome, "succeeded");
+
+        // Approval queues the execution, keyed to the approval.
+        const automationApproved = WorkspaceApproval.parse(
+          await executeOwner("workspace.approval.approve", {
+            id: automationApproval.id,
+            expectedVersion: automationApproval.version,
+          }),
+        );
+        assert.equal(automationApproved.status, "approved");
+        const queuedAfterApproval = await t.platform.db
+          .select()
+          .from(externalToolExecutions)
+          .where(
+            and(
+              eq(externalToolExecutions.organizationId, org),
+              eq(externalToolExecutions.approvalId, automationApproval.id),
+            ),
+          );
+        assert.equal(queuedAfterApproval.length, 1);
+        assert.equal(queuedAfterApproval[0]!.status, "queued");
+        assert.equal(queuedAfterApproval[0]!.toolName, "send_envelope");
+        assert.deepEqual(queuedAfterApproval[0]!.input, {
+          documentId: "doc-9002",
+        });
       });
       } finally {
         await t.platform.db

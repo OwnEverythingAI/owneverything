@@ -135,7 +135,8 @@ function approvalDisplayLabel(
 }
 
 function approvalActorLabel(agentId: string): string {
-  return agentId.startsWith("personal-ai:") ? "Personal AI" : "Agent";
+  if (agentId.startsWith("personal-ai:")) return "Personal AI";
+  return agentId.startsWith("automation:") ? "Automation" : "Agent";
 }
 
 /** One line of a request's input for the list; the review panel shows all of it. */

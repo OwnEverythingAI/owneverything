@@ -117,6 +117,15 @@ maintainer procedure in `CONTRIBUTING.md`.
   whatever a role map grants. The Approvals screen no longer says approvals
   are for owners; a member without access is told their role does not include
   it.
+- An automation that calls an approve-by-default external tool of an
+  integration pack no longer runs the call on its own (ADR 0078). Each
+  matching event puts a request in the Approvals Inbox, named
+  `automation:<rule id>`, and the call runs after a person approves it, as for
+  an Autonomous Agent or a Personal AI Connection. Until now a rule called
+  such a tool with no review. A member invoking the tool by hand is unchanged.
+  A rule already published against such a tool starts waiting for approval;
+  an owner who wants it unattended sets the tool to run automatically on the
+  installed pack. See [approvals](docs/approvals.md).
 
 ### Fixed
 
