@@ -5,7 +5,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   workspaceExternalLinks,
   type Db,
@@ -634,6 +634,8 @@ interface ResolvedLinkUpdate {
   readonly status?: string;
   readonly badgeTone?: ExternalWebhookLinkUpdateSpec["badgeTone"];
   readonly deepLinkUrl?: string;
+  /** Statuses the link must currently be in for the update to apply. */
+  readonly whenStatusIn?: readonly string[];
 }
 
 function resolveWebhookLinkUpdate(
@@ -680,6 +682,7 @@ function resolveWebhookLinkUpdate(
       : {}),
     ...(spec.badgeTone ? { badgeTone: spec.badgeTone } : {}),
     ...(deepLinkUrl ? { deepLinkUrl } : {}),
+    ...(spec.whenStatusIn ? { whenStatusIn: spec.whenStatusIn } : {}),
   };
 }
 
@@ -1123,6 +1126,14 @@ export function createExternalInboundWebhookService(
                   linkUpdate.externalType,
                 ),
                 eq(workspaceExternalLinks.externalId, linkUpdate.externalId),
+                // A conditional update leaves a link in any other status alone.
+                ...(linkUpdate.whenStatusIn
+                  ? [
+                      inArray(workspaceExternalLinks.status, [
+                        ...linkUpdate.whenStatusIn,
+                      ]),
+                    ]
+                  : []),
               ),
             );
         }

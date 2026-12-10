@@ -579,6 +579,16 @@ export const ExternalWebhookLinkUpdateSpec = z.strictObject({
   status: z.string().trim().max(100).optional(),
   badgeTone: ExternalLinkBadgeTone.optional(),
   deepLinkUrl: z.string().trim().max(500).optional(),
+  /**
+   * Apply the update only while the link's current status is one of these, so
+   * a weaker event cannot overwrite a stronger status. Without it the update
+   * always applies. The event is published either way.
+   */
+  whenStatusIn: z
+    .array(z.string().trim().min(1).max(100))
+    .min(1)
+    .max(20)
+    .optional(),
 });
 export type ExternalWebhookLinkUpdateSpec = z.infer<
   typeof ExternalWebhookLinkUpdateSpec

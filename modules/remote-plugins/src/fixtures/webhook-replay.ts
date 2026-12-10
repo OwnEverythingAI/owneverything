@@ -50,6 +50,10 @@ export interface ReplayLink {
 
 function sqlStringParams(node: unknown, out: string[] = []): string[] {
   if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const item of node) sqlStringParams(item, out);
+    return out;
+  }
   const record = node as Record<string, unknown>;
   if (typeof record["value"] === "string") out.push(record["value"]);
   if (Array.isArray(record["queryChunks"]))
@@ -165,11 +169,24 @@ export function createWebhookReplay(
             async where(clause: unknown) {
               const params = new Set(sqlStringParams(clause));
               for (const link of links) {
+                // Any further value in the clause is an allowed current
+                // status (`whenStatusIn`).
+                const allowed = [...params].filter(
+                  (value) =>
+                    ![
+                      link.organizationId,
+                      link.externalAppId,
+                      link.externalType,
+                      link.externalId,
+                    ].includes(value),
+                );
                 if (
                   params.has(link.organizationId) &&
                   params.has(link.externalAppId) &&
                   params.has(link.externalType) &&
-                  params.has(link.externalId)
+                  params.has(link.externalId) &&
+                  (allowed.length === 0 ||
+                    (link.status !== null && allowed.includes(link.status)))
                 ) {
                   const { title, status, badgeTone, deepLinkUrl } = fields;
                   if (title !== undefined) link.title = title;
