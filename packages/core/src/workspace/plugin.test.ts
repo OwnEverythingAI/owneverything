@@ -99,6 +99,12 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
       ["workspace.externalLink.list", "connection:read", false],
       ["workspace.externalLink.upsert", "connection:manage", true],
       ["workspace.externalLink.delete", "connection:manage", true],
+      ["workspace.notificationDelivery.enqueue", "notification:deliver", true],
+      ["workspace.notificationDelivery.pending", "notification:deliver", false],
+      ["workspace.notificationDelivery.claim", "notification:deliver", true],
+      ["workspace.notificationDelivery.authorize", "notification:deliver", false],
+      ["workspace.notificationDelivery.finish", "notification:deliver", true],
+      ["workspace.notificationDelivery.list", "approval:read", false],
     ],
   );
   for (const permission of [
@@ -110,6 +116,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
     "agent:manage",
     "notification:read",
     "notification:create",
+    "notification:deliver",
     "audit:read",
     "record-activity:read",
     "audit:retain",

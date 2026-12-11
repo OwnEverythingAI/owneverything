@@ -6,6 +6,7 @@ import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   ActionError,
   agentMayBeNamedOnBriefs,
+  createNotifications,
   isManagedAgent,
   requireAgentBriefAccess,
   requireWorkspaceMember,
@@ -294,6 +295,55 @@ export function createMemoryServerPlugin(
             })
             .where(and(scope(threads, ctx), eq(threads.channelId, c.id)));
           return changed(row!, "channel", ctx);
+        },
+      });
+      actions.register("memory", {
+        name: "memory.source.attention",
+        description:
+          "Trusted adapter only: tell a selected channel's capture owner to check the channel, because a member left it and the Slack app's bot user could not be identified. Capture, briefs and approvals are not changed.",
+        permission: "memory:capture",
+        mutation: true,
+        riskTier: "admin",
+        input: z.strictObject({
+          teamId: SlackTeamId,
+          channelId: SlackChannelId,
+        }),
+        output: z.strictObject({ notified: z.number().int().nonnegative() }),
+        authorize: async (_, ctx) => {
+          if (ctx.actor.kind !== "service" || ctx.actor.id !== "memory.slack")
+            throw new ActionError(
+              "FORBIDDEN",
+              "Slack capture service required",
+            );
+        },
+        handler: async (input, ctx) => {
+          const rows = await ctx.tx
+            .select()
+            .from(channels)
+            .where(
+              and(
+                scope(channels, ctx),
+                eq(channels.teamId, input.teamId),
+                eq(channels.channelId, input.channelId),
+                eq(channels.enabled, true),
+              ),
+            );
+          let notified = 0;
+          for (const c of rows) {
+            const name = c.name.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 80);
+            const result = await createNotifications(actions, ctx, {
+              source: manifest.name,
+              kind: "capture-attention",
+              recipientIds: [c.ownerId],
+              title: "Check a Slack capture channel",
+              summary: `A member left ${name || "a selected channel"} and the Slack app's bot could not be identified. If the bot was removed, pause the channel: edits and deletions no longer arrive. Ask an operator to set the bot user ID.`,
+              record: { module: manifest.name, type: "channel", id: c.id },
+              // One a day per channel, however many people leave it.
+              dedupKey: `capture-attention:${c.id}:${new Date().toISOString().slice(0, 10)}`,
+            });
+            notified += result.created;
+          }
+          return { notified };
         },
       });
       actions.register("memory", {

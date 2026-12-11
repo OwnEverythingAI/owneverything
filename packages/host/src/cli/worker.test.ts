@@ -129,7 +129,8 @@ test(
       assert.ok(Array.isArray(parsedNoOrg.failures));
       assert.equal(parsedNoOrg.organizationId, null);
       assert.equal(parsedNoOrg.embeddedWorker, true);
-      assert.equal(parsedNoOrg.workers.length, 2);
+      // Core's own delivery loop (ADR 0063) plus the two test loops.
+      assert.equal(parsedNoOrg.workers.length, 3);
 
       const onceNoOrg = await captureLogs(() => runWorkerCli(host, ["once"]));
       const parsedOnceNoOrg = JSON.parse(onceNoOrg.join("\n"));
@@ -150,6 +151,8 @@ test(
           ready: w.ready,
         })),
         [
+          // Core is always enabled; without a delivery adapter its loop is unconfigured.
+          { plugin: "workspace", enabled: true, ready: false },
           { plugin: "inbox", enabled: false, ready: false },
           { plugin: "agents", enabled: true, ready: false },
         ],
@@ -165,6 +168,7 @@ test(
           status: w.status,
         })),
         [
+          { plugin: "workspace", status: "skipped_unconfigured" },
           { plugin: "inbox", status: "skipped_disabled" },
           { plugin: "agents", status: "skipped_unconfigured" },
         ],

@@ -37,11 +37,12 @@ maintainer procedure in `CONTRIBUTING.md`.
   linked the clicking Slack account, with that member's current permissions
   and the approval version the card was posted for, and replace the card with
   the outcome. `slackApprovalCard` in `@owneverything/host/server` builds the
-  card; nothing in the default composition posts cards yet. Composition roots
+  card. Composition roots
   can register Slack message shortcut handlers on the same endpoint. See
   [approvals](docs/approvals.md).
 - `resolveLinkedMember`, `signTimestampedHmac` and `verifyTimestampedHmac` in
   `@owneverything/core`.
+- Slack approval cards are now posted (ADR 0063): a pending approval is queued for the `notifications.delivery` port and a worker loop resolves outbound credentials from an active OAuth-backed Slack connection (`OAuthBrokerPort`) or an optional manually configured `botToken` on a local workspace connection, posting to a shared approval channel and/or linked approvers; an unconfirmed post is recorded as uncertain and never retried. **Approvals → Slack** lets an owner configure the Slack connection and shared approval channel, and `POST /api/slack/events` now needs only `OWNEVERYTHING_SLACK_SIGNING_SECRET` (the team, app and bot user IDs are optional restrictions). See [approvals](docs/approvals.md#what-posts-the-card).
 - **Ask your AI** (ADR 0074). Where a member creates something their AI
   client can also create, the app now leads with a request field and **Copy
   prompt**: in full under an empty list, and as one line above a short create

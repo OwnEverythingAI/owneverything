@@ -125,3 +125,30 @@ textarea.approvals-json {
   font-family: var(--font-mono);
   font-size: var(--text-sm);
 }
+/* Approve from Slack: a saved connection with its one action, and the note under a form. */
+.approvals-slack-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+}
+.approvals-slack-row > .record-properties {
+  flex: 1;
+  min-width: 0;
+}
+.approvals-slack-note {
+  margin: 12px 0 0;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+.approvals-slack-note code {
+  overflow-wrap: anywhere;
+}
+.approvals-slack-link + .approvals-slack-link {
+  border-top: 1px solid var(--border);
+}
+.approvals-slack-link > .notice {
+  margin: 0 0 12px;
+}

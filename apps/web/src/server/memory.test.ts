@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  NotificationPage,
   MemoryChannel,
   MemoryEntry,
   MemoryEntryRevision,
@@ -977,6 +978,71 @@ test(
         viewer,
       )) as { rows: Array<{ kind: string }> };
       assert.ok(auditPage.rows.length >= 4);
+    } finally {
+      await f.p.close();
+    }
+  },
+);
+
+test(
+  "a departure nobody can attribute to the bot tells the capture owner once a day and changes nothing else",
+  { skip },
+  async () => {
+    const f = await setup([...corePlugins]);
+    try {
+      const attention = (channelId = "C123", actor = f.service) =>
+        f.call(
+          "memory.source.attention",
+          { teamId: "T123", channelId },
+          actor,
+        );
+      // Slack reported a member leaving the selected channel, and the event
+      // did not identify the app's bot (see modules/memory/src/slack.test.ts).
+      assert.deepEqual(await attention(), { notified: 1 });
+      // More people leave the same day: the owner is not told again.
+      assert.deepEqual(await attention(), { notified: 0 });
+      assert.deepEqual(await attention(), { notified: 0 });
+      // A channel nobody selected concerns nobody.
+      assert.deepEqual(await attention("C999"), { notified: 0 });
+
+      const inbox = NotificationPage.parse(
+        await f.p.runtime.execute(
+          "workspace.notification.list",
+          {},
+          { ...f.owner, permissions: ["notification:read"] },
+        ),
+      );
+      assert.equal(inbox.rows.length, 1);
+      const [notice] = inbox.rows;
+      assert.equal(notice?.source, "memory");
+      assert.equal(notice?.kind, "capture-attention");
+      assert.equal(notice?.title, "Check a Slack capture channel");
+      assert.match(notice?.summary ?? "", /Customer discussion/);
+      assert.match(notice?.summary ?? "", /bot user ID/);
+      assert.deepEqual(notice?.record, {
+        module: "memory",
+        type: "channel",
+        id: f.channel.id,
+      });
+
+      // Capture is untouched: the channel stays connected and still captures.
+      assert.equal(
+        z.array(MemoryChannel).parse(await f.call("memory.channel.list", {}))[0]
+          ?.enabled,
+        true,
+      );
+      await f.capture();
+      assert.equal((await f.getThread()).channelId, f.channel.id);
+
+      // Only the Slack capture adapter may raise it.
+      await assert.rejects(attention("C123", f.owner), /memory:capture/);
+      await assert.rejects(
+        attention("C123", {
+          ...f.service,
+          actor: { kind: "service", id: "another-service" },
+        }),
+        /Slack capture service required/,
+      );
     } finally {
       await f.p.close();
     }

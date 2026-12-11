@@ -1,4 +1,5 @@
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { memberships } from "../auth/schema.ts";
 import type { DbExecutor } from "../db/index.ts";
 import { workspaceConnections } from "./connection-schema.ts";
 import { workspaceRole, type WorkspaceRole } from "./members.ts";
@@ -32,10 +33,9 @@ export type LinkedMemberResolution =
  * Resolves an external chat account to the workspace member who linked it
  * (ADR 0063). The link is that member's own active `member`-scoped connection
  * for the provider, whose `externalAccountId` is the external user ID and
- * whose `metadata.teamId` is the external team ID. A member can only create a
- * link for themselves, so claiming someone else's external account never
- * grants more than the claimant already has; two members claiming the same
- * account resolves to `ambiguous` and fails closed.
+ * whose `metadata.teamId` is the external team ID (for example recorded by an
+ * OAuth callback). Two members claiming the same account resolves to
+ * `ambiguous` and fails closed.
  *
  * The role is read from current membership on every call. Callers build the
  * principal from that role and the host's role map; nothing is cached.
@@ -67,4 +67,78 @@ export async function resolveLinkedMember(
   const role = await workspaceRole(db, organizationId, userId);
   if (!role) return { status: "not_member" };
   return { status: "linked", userId, role };
+}
+
+/** A current member and the one external account they linked in a team. */
+export interface LinkedExternalAccount {
+  userId: string;
+  /** The member's role right now. */
+  role: WorkspaceRole;
+  /** The external user ID the member linked, for example a Slack member ID. */
+  externalUserId: string;
+}
+
+/**
+ * The reverse of `resolveLinkedMember`: every external account in one team
+ * that resolves to exactly one current member, for addressing a member where
+ * they linked an account (ADR 0063). It applies the same rules: only active
+ * member-scoped connections count, an account claimed by more than one member
+ * is left out, and so is a link whose owner is no longer a member.
+ */
+export async function linkedExternalAccounts(
+  db: DbExecutor,
+  organizationId: string,
+  team: { provider: string; teamId: string },
+): Promise<LinkedExternalAccount[]> {
+  const links = await db
+    .selectDistinct({
+      userId: workspaceConnections.ownerUserId,
+      externalUserId: workspaceConnections.externalAccountId,
+    })
+    .from(workspaceConnections)
+    .where(
+      and(
+        eq(workspaceConnections.organizationId, organizationId),
+        eq(workspaceConnections.provider, team.provider),
+        eq(workspaceConnections.scope, "member"),
+        eq(workspaceConnections.status, "active"),
+        isNotNull(workspaceConnections.externalAccountId),
+        isNotNull(workspaceConnections.ownerUserId),
+        sql`${workspaceConnections.metadataJson} ->> 'teamId' = ${team.teamId}`,
+      ),
+    );
+  const claimants = new Map<string, Set<string>>();
+  for (const link of links) {
+    const owners = claimants.get(link.externalUserId!) ?? new Set<string>();
+    owners.add(link.userId!);
+    claimants.set(link.externalUserId!, owners);
+  }
+  const unique = [...claimants]
+    .filter(([, owners]) => owners.size === 1)
+    .map(([externalUserId, owners]) => ({
+      externalUserId,
+      userId: [...owners][0]!,
+    }));
+  if (!unique.length) return [];
+  const roles = new Map(
+    (
+      await db
+        .select({ userId: memberships.userId, role: memberships.role })
+        .from(memberships)
+        .where(
+          and(
+            eq(memberships.organizationId, organizationId),
+            inArray(memberships.userId, [
+              ...new Set(unique.map((link) => link.userId)),
+            ]),
+          ),
+        )
+    ).map((row) => [row.userId, row.role]),
+  );
+  return unique
+    .flatMap((link) => {
+      const role = roles.get(link.userId);
+      return role ? [{ ...link, role }] : [];
+    })
+    .sort((a, b) => a.externalUserId.localeCompare(b.externalUserId));
 }
