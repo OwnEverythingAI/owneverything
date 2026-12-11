@@ -135,14 +135,31 @@ function approvalDisplayLabel(
 }
 
 function approvalActorLabel(agentId: string): string {
-  return agentId.startsWith("personal-ai:") ? "Personal AI" : "Agent";
+  if (agentId.startsWith("personal-ai:")) return "Personal AI";
+  return agentId.startsWith("automation:") ? "Automation" : "Agent";
 }
 
-/** One line of a request's input for the list; the review panel shows all of it. */
-function inputPreview(row: WorkspaceApproval): string {
-  const text =
-    JSON.stringify(parseExternalToolApproval(row)?.toolInput ?? row.input) ?? "";
-  return text.length > 160 ? `${text.slice(0, 160)}…` : text;
+const clip = (text: string, max: number) =>
+  text.length > max ? `${text.slice(0, max)}…` : text;
+
+/**
+ * One line of a request's input for the list: every top-level key, each with
+ * its value cut short. Input can come from a third party's event payload, so
+ * one long value must not push the other keys out of view. The review panel
+ * shows all of it.
+ */
+export function inputPreview(
+  row: Pick<WorkspaceApproval, "action" | "input" | "reason">,
+): string {
+  const input = parseExternalToolApproval(row)?.toolInput ?? row.input;
+  if (!input || typeof input !== "object" || Array.isArray(input))
+    return clip(JSON.stringify(input) ?? "", 160);
+  return Object.entries(input as Record<string, unknown>)
+    .map(
+      ([key, value]) =>
+        `${clip(key, 40)}: ${clip(JSON.stringify(value) ?? "null", 32)}`,
+    )
+    .join(", ");
 }
 
 const VIEWS = [
@@ -710,7 +727,9 @@ function LiveApprovals({
                         {RISK_LABELS[row.riskTier]}
                       </span>
                     </td>
-                    <td className="approvals-input">{inputPreview(row)}</td>
+                    <td className="approvals-input" title={inputPreview(row)}>
+                      {inputPreview(row)}
+                    </td>
                     <td className="approvals-agent" title={row.agentId}>
                       {row.agentId}
                     </td>

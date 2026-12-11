@@ -71,6 +71,15 @@ maintainer procedure in `CONTRIBUTING.md`.
 - `pnpm test:mcp-surface` checks what an AI client receives against budgets:
   the tool list, the instructions, each prompt, and what every read returns by
   default on the populated preview. See [MCP](docs/mcp.md#checking-the-surface).
+- A curated **Instantly** integration pack for cold outbound email: read
+  campaigns, analytics and leads; add, update or remove a lead after approval;
+  and show replies, interest, bounces and unsubscribes on the CRM contact the
+  lead was added from. It is built from Instantly's published API reference
+  and tested against fixtures, not a live account. See
+  [open integration packs](docs/remote-plugins.md#instantly).
+- `updateLink.whenStatusIn` in an integration pack's webhook events: the link
+  is updated only while its current status is one of those listed, so a weaker
+  event cannot overwrite a stronger status.
 
 ### Changed
 
@@ -111,6 +120,28 @@ maintainer procedure in `CONTRIBUTING.md`.
   whatever a role map grants. The Approvals screen no longer says approvals
   are for owners; a member without access is told their role does not include
   it.
+- An automation that calls an approve-by-default external tool of an
+  integration pack no longer runs the call on its own (ADR 0078). Each
+  matching event puts a request in the Approvals Inbox, named
+  `automation:<rule id>`, and the call runs after a person approves it, as for
+  an Autonomous Agent or a Personal AI Connection. Until now a rule called
+  such a tool with no review. A member invoking the tool by hand is unchanged.
+  A rule already published against such a tool starts waiting for approval;
+  an owner who wants it unattended sets the tool to run automatically on the
+  installed pack. A request can be approved only while its rule is still
+  published, enabled and unchanged and its responsible member still has
+  access; otherwise approval is refused and the request waits to be rejected.
+  See [approvals](docs/approvals.md).
+
+### Fixed
+
+- The starter recipes of the Cal.com, Documenso, Formbricks and Listmonk packs
+  opened as blank drafts, because they were written with keys the Automations
+  app does not read. They now pre-fill the event, the action and its inputs.
+  The Cal.com pack also dropped the cancellation of a booking it had already
+  seen as a duplicate delivery. The four packs are version 1.0.1; a workspace
+  that installed one is offered the update in the catalog. The tests in
+  `packages/contracts` now run under `pnpm test`.
 
 ## [0.5.1] - 2026-12-09
 

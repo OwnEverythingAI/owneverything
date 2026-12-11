@@ -284,3 +284,117 @@ In v0.5, external HTTP services can also connect using the **Standard External A
 - **Scoped `/api/mcp` callback & runtime gating**: Each webhook delivery provisions a short-lived `oe_run_` credential scoped strictly to `manifest.requestedActions`, enabled workspace apps, the responsible owner's role, and the app's `autonomyPolicy`. Disabling the external app or disabling `remote-plugins` in `/catalog` immediately blocks active credentials at `POST /api/mcp`.
 
 See `examples/reference-external-app/` for a minimal standalone Node.js reference service and `apps/web/src/server/external-apps.test.ts` for the full integration test suite.
+
+## Open integration packs (`app.json` v2)
+
+An open integration pack is an `app.json` with `schemaVersion: 2`
+([ADR 0070](adr/0070-open-integration-packs.md),
+[ADR 0072](adr/0072-open-integration-packs-stage1-refinements.md)). It
+declares a connection, outbound HTTP or MCP tools, inbound webhooks on
+`POST /api/hooks/<hookToken>`, record links and starter recipes. The curated
+packs are bundled in `packages/contracts/src/catalog/packs/`; the schema is
+`OpenIntegrationPackV2` in `@owneverything/contracts`. An installed pack keeps
+the manifest it was installed with. A workspace is offered a changed bundled
+pack only when its `version` changes, so a pack fix raises the version.
+
+### Tools that need approval
+
+A pack marks a high-impact tool `defaultApproval: "always_approve"`, and an
+owner can change the setting per tool after installing. A call to such a tool
+from an Autonomous Agent, a member's Personal AI Connection or an
+[automation](automations.md#external-tools-that-need-approval) waits in the
+[Approvals Inbox](approvals.md#external-tools-that-always-need-approval) and
+runs after a person approves it. A member who invokes the tool by hand, in the
+browser or the CLI, runs it directly.
+
+### Inbound webhook delivery ids
+
+A delivery is accepted once per workspace, app and delivery key. The key is
+the `deliveryIdHeader` when the request carries it, otherwise the value at
+`deliveryIdPath` in the body, otherwise the SHA-256 of the raw body.
+
+`deliveryIdPath` must name an id of the **delivery**, never of the object the
+event is about. A webhook keyed on a booking or document id accepts the first
+event for that object and answers every later one, such as its cancellation,
+as a duplicate. When the vendor sends no per-delivery id, name a field the
+payload does not carry (the curated packs use `_none`). The key is then the
+hash of the body: two different events never share it, and the same bytes
+delivered again do.
+
+A webhook event's `updateLink` changes the status of an external link that
+already exists, matched on external type and external id. It never creates
+one. A tool's `link.externalId` and the webhook's `updateLink.externalId` must
+therefore resolve to the same value. The two are trimmed and then compared
+exactly: nothing is lower-cased, so `Ada@Example.com` and `ada@example.com`
+are different keys.
+
+`updateLink.whenStatusIn` lists the statuses a link must currently have for
+the update to apply. Use it so a weaker event cannot overwrite a stronger
+status, such as a reply after an unsubscribe. Without it the update always
+applies. The event is published either way.
+
+A tool's `link` is written on any successful response. It cannot be made
+conditional on what the response says, but its `title` and `status` can quote
+the response (`{{response.<path>}}`), so a card can report what the vendor
+did.
+
+### Instantly
+
+The curated `instantly` pack connects [Instantly](https://instantly.ai) cold
+outbound email through its API v2. It was written from Instantly's published
+API reference (<https://developer.instantly.ai>) and is tested against
+fixtures built from that reference, not against a live account.
+
+| Tool | Request | Approval |
+| --- | --- | --- |
+| `list_campaigns` | `GET /api/v2/campaigns` | none (read) |
+| `get_campaign_analytics` | `GET /api/v2/campaigns/analytics` | none (read) |
+| `list_leads` | `POST /api/v2/leads/list` | none (curated `verifiedRead`) |
+| `get_lead` | `GET /api/v2/leads/{id}` | none (read) |
+| `add_lead_to_campaign` | `POST /api/v2/leads/add` | always |
+| `update_lead` | `PATCH /api/v2/leads/{id}` | always |
+| `remove_lead` | `DELETE /api/v2/leads/{id}` | always |
+
+To connect it:
+
+1. Create an API v2 key in Instantly (**Settings > Integrations > API Keys**)
+   whose scopes cover reading campaigns and reading and changing leads, and
+   enter it as **API key**. It is sent as `Authorization: Bearer <key>` to
+   `https://api.instantly.ai` only; the base URL cannot be changed.
+2. Choose a long random **Webhook secret**. Instantly's published reference
+   describes no webhook signature, so the pack checks a shared secret in a
+   header instead.
+3. Enable the events you want (`reply_received`, `lead_interested`,
+   `email_bounced`, `lead_unsubscribed`) and copy the pack's hook URL.
+4. Create one Instantly webhook per event with `POST /api/v2/webhooks`:
+   `target_hook_url` is the hook URL, `event_type` the event, and `headers` is
+   `{ "X-Instantly-Webhook-Secret": "<your secret>" }`. A delivery without
+   that header is answered 401.
+
+`add_lead_to_campaign` with a `contactId` puts a card on that CRM contact. The
+card is keyed on the lead's **email address**, which is the only lead
+identifier a webhook payload carries, so each event sets the status of the
+card with the same address. A lead added to Instantly some other way has no
+card, and its events are still published as `ext.instantly.<event>` for
+automations.
+
+- **The address must match exactly.** It is trimmed but not lower-cased on
+  either side. Pass it in lower case; an event for `Ada@Example.com` does not
+  find a card made for `ada@example.com`.
+- **The card moves up one ladder only:** Submitted, Replied, Interested,
+  Bounced, Unsubscribed. A reply sets Replied only from Submitted, so a later
+  reply never hides Interested, and nothing replaces Unsubscribed. Every event
+  is still published.
+- **The card records the request, not the outcome.** Instantly answers
+  success when it adds no lead (blocklisted, invalid, skipped or already in
+  the campaign). The card is written anyway; its title repeats the counts
+  Instantly reported ("1 added, 0 already in campaign"), and the tool result
+  carries `leadsUploaded`.
+- **`remove_lead`** marks a card Removed on the contact you name, keyed on the
+  email Instantly returns for the deleted lead. Name the contact the lead was
+  added from: a different contact gets a new Removed card.
+
+The published payload has no event or delivery id, so a delivery is
+identified by the hash of its body (see above). The pack declares no health check, because the
+health probe sends no credentials and every Instantly endpoint needs the key.
+

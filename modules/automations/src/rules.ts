@@ -29,6 +29,9 @@ export interface DynamicAutomationCatalogInput {
 
 export const EXTERNAL_TOOL_INVOKE_ACTION = "workspace.externalTool.invoke";
 const EXTERNAL_TOOL_PERMISSION = "connection:manage";
+/** Shown with an external tool whose calls an automation cannot make unreviewed. */
+export const EXTERNAL_TOOL_APPROVAL_NOTE =
+  "Needs approval: each call from an automation waits in the Approvals Inbox.";
 const EXTERNAL_ACTION_PATTERN =
   /^ext\.([a-z][a-z0-9-]{1,62})\.([a-zA-Z0-9_-]{1,120})$/;
 
@@ -158,7 +161,11 @@ export function buildCatalog(
     if (!properties) continue;
     actions.set(name, {
       name,
-      description: tool.description,
+      // A rule's call to an approve-by-default tool waits for a person (ADR 0078).
+      description:
+        tool.defaultApproval === "always_approve"
+          ? `${tool.description} ${EXTERNAL_TOOL_APPROVAL_NOTE}`
+          : tool.description,
       permission: EXTERNAL_TOOL_PERMISSION,
       mutation: true,
       properties,

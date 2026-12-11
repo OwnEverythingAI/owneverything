@@ -435,10 +435,19 @@ test("external app catalog helpers filter and build install/configure payloads w
 
 test("curated integrations library helpers format SSO badges, tool counts, filters, and update badges", () => {
   const entries = defaultCuratedCatalogEntries();
-  assert.equal(entries.length, 7);
+  assert.equal(entries.length, 8);
   assert.deepEqual(
     entries.map((e) => e.id).sort(),
-    ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+    [
+      "calcom",
+      "documenso",
+      "formbricks",
+      "instantly",
+      "listmonk",
+      "n8n",
+      "posthog",
+      "umami",
+    ],
   );
 
   assert.deepEqual(formatSsoSupportBadge("oidc_free"), {
@@ -458,11 +467,11 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
   assert.equal(curatedPackToolSummary("n8n").label, "2 tools + MCP");
   assert.equal(curatedPackToolSummary("listmonk").httpToolCount, 4);
 
-  assert.equal(filterCuratedCatalogEntries(entries, "", "all").length, 7);
+  assert.equal(filterCuratedCatalogEntries(entries, "", "all").length, 8);
   assert.equal(filterCuratedCatalogEntries(entries, "", "starter").length, 0);
   assert.deepEqual(
     filterCuratedCatalogEntries(entries, "", "revenue").map((e) => e.id),
-    ["documenso", "calcom"],
+    ["documenso", "calcom", "instantly"],
   );
   assert.deepEqual(
     filterCuratedCatalogEntries(entries, "oidc included", "all").map(
@@ -475,20 +484,24 @@ test("curated integrations library helpers format SSO badges, tool counts, filte
     ["calcom", "posthog", "n8n"],
   );
 
+  // The bundled pack's own version, so a pack release does not edit this test.
+  const bundledVersion = BUNDLED_INTEGRATION_CATALOG.entries.find(
+    (entry) => entry.id === "documenso",
+  )!.version;
   const availableFromCatalog = resolveCatalogVersionAvailable(
     { slug: "documenso", version: "0.9.0", catalogVersionAvailable: null },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
-  assert.equal(availableFromCatalog, "1.0.0");
+  assert.equal(availableFromCatalog, bundledVersion);
 
   const upToDate = resolveCatalogVersionAvailable(
-    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: null },
+    { slug: "documenso", version: bundledVersion, catalogVersionAvailable: null },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
   assert.equal(upToDate, null);
 
   const explicitUpdate = resolveCatalogVersionAvailable(
-    { slug: "documenso", version: "1.0.0", catalogVersionAvailable: "1.2.0" },
+    { slug: "documenso", version: bundledVersion, catalogVersionAvailable: "1.2.0" },
     BUNDLED_INTEGRATION_CATALOG.entries,
   );
   assert.equal(explicitUpdate, "1.2.0");

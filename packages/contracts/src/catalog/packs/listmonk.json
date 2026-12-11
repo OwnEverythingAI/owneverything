@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "listmonk",
   "name": "Listmonk",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Self-hosted newsletter and mailing list manager for subscriber sync and human-reviewed campaign launches.",
   "category": "communication",
   "trustTier": "curated",
@@ -253,15 +253,15 @@
       "id": "listmonk-bounce-review-task",
       "kind": "automation",
       "name": "Create follow-up task when newsletter subscriber bounces",
-      "description": "When ext.listmonk.subscriber_bounced fires, create a task to verify the customer email address.",
+      "description": "When ext.listmonk.subscriber_bounced fires, create a Projects task to verify the address, with the bounced email as its description. Choose the project before publishing.",
       "enabledByDefault": false,
       "config": {
-        "triggerEvent": "ext.listmonk.subscriber_bounced",
+        "event": "ext.listmonk.subscriber_bounced",
         "action": "projects.task.create",
-        "template": {
-          "title": "Verify bounced subscriber: {{event.email}}",
-          "description": "Listmonk recorded a {{event.bounceType}} bounce on campaign {{event.campaignId}}."
-        }
+        "input": [
+          { "property": "title", "value": "Verify a bounced subscriber address" },
+          { "property": "description", "field": "email" }
+        ]
       }
     }
   ],

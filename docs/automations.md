@@ -47,7 +47,12 @@ fixed or removed; the editor names it.
 
 A **Starter recipes** view appears when an enabled integration pack ships
 automation templates. A recipe opens in the editor, or is added disabled when
-it is complete.
+it is complete. A pack author writes a recipe's `config` with the same keys as
+a rule: `event`, `action`, `input`, and optionally `conditions` and `name`.
+Other keys are not read. A recipe can leave a required input that depends on
+the workspace, such as the project a task goes in, for the member to choose in
+the editor. Every bundled pack's recipes are tested against the actions of
+the default composition.
 
 ## Build one with your AI
 
@@ -126,6 +131,30 @@ The action runs through the ordinary action runtime as
 receipt, any record that stores the actor, and events it publishes name both
 the rule and the member. Events published by an automation's action never
 trigger another automation.
+
+### External tools that need approval
+
+A rule can call an external tool of an installed integration pack as
+`ext.<app>.<tool>`. When the tool is approve-by-default (`always_approve`, set
+by the pack or by an owner on the installed pack), the rule's call does not
+run on its own. Each matching event puts one request in the
+[Approvals Inbox](approvals.md), named `automation:<rule id>` with the reason
+`Automation rule: <name>`. A person reviews the exact input, may edit it, and
+approves or rejects it; an approved call is then queued and run
+([ADR 0078](adr/0078-automations-honour-external-tool-approval.md)).
+
+A request can be approved only while its rule may still act. Disabling,
+deleting or editing the rule (its event, conditions, action or input), or its
+responsible member leaving the workspace or losing the permission, makes its
+pending requests unapprovable; reject them. Renaming the rule, or publishing
+other rules, changes nothing, and a later event asks again under the rule as
+it is then.
+
+The action list in the editor and `automations.action.search` mark these
+tools with "Needs approval". The Run log records such a run as succeeded once
+the request is made; the call's own outcome is on the approval and the
+external tool execution. To let a rule call a tool unreviewed, an owner sets
+that tool to run automatically on the installed pack.
 
 ## Running, retries and failures
 

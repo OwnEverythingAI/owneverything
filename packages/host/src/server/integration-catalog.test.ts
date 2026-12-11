@@ -32,10 +32,19 @@ function sha256(content: string): string {
 test("loadIntegrationCatalog returns bundled fallback when no URL is configured", async () => {
   const result = await loadIntegrationCatalog({ catalogUrl: null });
   assert.equal(result.source, "bundled");
-  assert.equal(result.catalog.entries.length, 7);
+  assert.equal(result.catalog.entries.length, 8);
   assert.deepEqual(
     result.catalog.entries.map((e) => e.id).sort(),
-    ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+    [
+      "calcom",
+      "documenso",
+      "formbricks",
+      "instantly",
+      "listmonk",
+      "n8n",
+      "posthog",
+      "umami",
+    ],
   );
   assert.equal(result.fallbackReason, undefined);
 });
@@ -321,7 +330,7 @@ test("diffExternalAppManifests computes structured version, baseUrl, tool, webho
 
   const diff = diffExternalAppManifests(installed, candidate);
   assert.equal(diff.hasChanges, true);
-  assert.deepEqual(diff.versionChanged, { from: "1.0.0", to: "1.1.0" });
+  assert.deepEqual(diff.versionChanged, { from: installed.version, to: "1.1.0" });
   assert.deepEqual(diff.baseUrlChanged, {
     from: "https://app.documenso.com",
     to: "https://eu.documenso.com",
@@ -475,7 +484,7 @@ test("handleExternalApps supports owner-only listCatalog, inspectCatalogEntry, a
     result: { source: string; entries: { id: string }[] };
   };
   assert.equal(listBody.result.source, "bundled");
-  assert.equal(listBody.result.entries.length, 7);
+  assert.equal(listBody.result.entries.length, 8);
 
   // inspectCatalogEntry loads and SHA-256-verifies bundled pack
   const inspectRes = await handleExternalApps(
@@ -561,7 +570,7 @@ test("handleExternalApps supports owner-only listCatalog, inspectCatalogEntry, a
   assert.equal(diffBody.result.entry.version, "1.3.0");
   assert.equal(diffBody.result.diff.hasChanges, true);
   assert.deepEqual(diffBody.result.diff.versionChanged, {
-    from: "1.0.0",
+    from: documenso.version,
     to: "1.3.0",
   });
   assert.deepEqual(diffBody.result.diff.addedActions, ["crm.deal.update"]);

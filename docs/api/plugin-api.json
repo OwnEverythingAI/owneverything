@@ -129,7 +129,9 @@
         "automations:run",
         "configuration:publish"
       ],
-      "provides": [],
+      "provides": [
+        "automations.approval-standing"
+      ],
       "publishes": [
         "automations.configuration.published"
       ],
@@ -90164,6 +90166,16 @@
                                       "title": {
                                         "maxLength": 300,
                                         "type": "string"
+                                      },
+                                      "whenStatusIn": {
+                                        "items": {
+                                          "maxLength": 100,
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        "maxItems": 20,
+                                        "minItems": 1,
+                                        "type": "array"
                                       }
                                     },
                                     "required": [
@@ -92200,6 +92212,16 @@
                                       "title": {
                                         "maxLength": 300,
                                         "type": "string"
+                                      },
+                                      "whenStatusIn": {
+                                        "items": {
+                                          "maxLength": 100,
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        "maxItems": 20,
+                                        "minItems": 1,
+                                        "type": "array"
                                       }
                                     },
                                     "required": [
@@ -94118,6 +94140,16 @@
                                       "title": {
                                         "maxLength": 300,
                                         "type": "string"
+                                      },
+                                      "whenStatusIn": {
+                                        "items": {
+                                          "maxLength": 100,
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        "maxItems": 20,
+                                        "minItems": 1,
+                                        "type": "array"
                                       }
                                     },
                                     "required": [
@@ -96224,6 +96256,16 @@
                                           "title": {
                                             "maxLength": 300,
                                             "type": "string"
+                                          },
+                                          "whenStatusIn": {
+                                            "items": {
+                                              "maxLength": 100,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            "maxItems": 20,
+                                            "minItems": 1,
+                                            "type": "array"
                                           }
                                         },
                                         "required": [
@@ -98145,6 +98187,16 @@
                                             "title": {
                                               "maxLength": 300,
                                               "type": "string"
+                                            },
+                                            "whenStatusIn": {
+                                              "items": {
+                                                "maxLength": 100,
+                                                "minLength": 1,
+                                                "type": "string"
+                                              },
+                                              "maxItems": 20,
+                                              "minItems": 1,
+                                              "type": "array"
                                             }
                                           },
                                           "required": [
@@ -100094,6 +100146,16 @@
                                       "title": {
                                         "maxLength": 300,
                                         "type": "string"
+                                      },
+                                      "whenStatusIn": {
+                                        "items": {
+                                          "maxLength": 100,
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        "maxItems": 20,
+                                        "minItems": 1,
+                                        "type": "array"
                                       }
                                     },
                                     "required": [
@@ -102012,6 +102074,16 @@
                                       "title": {
                                         "maxLength": 300,
                                         "type": "string"
+                                      },
+                                      "whenStatusIn": {
+                                        "items": {
+                                          "maxLength": 100,
+                                          "minLength": 1,
+                                          "type": "string"
+                                        },
+                                        "maxItems": 20,
+                                        "minItems": 1,
+                                        "type": "array"
                                       }
                                     },
                                     "required": [
@@ -103933,6 +104005,16 @@
                                           "title": {
                                             "maxLength": 300,
                                             "type": "string"
+                                          },
+                                          "whenStatusIn": {
+                                            "items": {
+                                              "maxLength": 100,
+                                              "minLength": 1,
+                                              "type": "string"
+                                            },
+                                            "maxItems": 20,
+                                            "minItems": 1,
+                                            "type": "array"
                                           }
                                         },
                                         "required": [

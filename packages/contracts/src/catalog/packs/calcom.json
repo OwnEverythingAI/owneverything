@@ -2,7 +2,7 @@
   "schemaVersion": 2,
   "id": "calcom",
   "name": "Cal.com",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source scheduling for viewing customer bookings, managing event types, and linking meetings to CRM contacts.",
   "category": "revenue",
   "trustTier": "curated",
@@ -168,7 +168,7 @@
           "headerName": "x-cal-signature-256",
           "secretKey": "webhookSecret"
         },
-        "deliveryIdPath": "payload.uid",
+        "deliveryIdPath": "_none",
         "eventTypePath": "triggerEvent",
         "events": [
           {
@@ -250,18 +250,18 @@
   },
   "starterRecipes": [
     {
-      "id": "calcom-booking-crm-note",
+      "id": "calcom-booking-prep-task",
       "kind": "automation",
-      "name": "Log CRM activity when Cal.com booking is created",
-      "description": "When ext.calcom.booking_created fires, log a scheduled call activity in CRM.",
+      "name": "Create a preparation task when a Cal.com booking is created",
+      "description": "When ext.calcom.booking_created fires, create a Projects task named after the booking, with the attendee's email as its description. Choose the project before publishing.",
       "enabledByDefault": false,
       "config": {
-        "triggerEvent": "ext.calcom.booking_created",
-        "action": "crm.activity.create",
-        "template": {
-          "title": "Scheduled call: {{event.title}}",
-          "description": "Cal.com booking {{event.bookingUid}} with {{event.attendeeEmail}} at {{event.startTime}}."
-        }
+        "event": "ext.calcom.booking_created",
+        "action": "projects.task.create",
+        "input": [
+          { "property": "title", "field": "title" },
+          { "property": "description", "field": "attendeeEmail" }
+        ]
       }
     }
   ]

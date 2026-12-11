@@ -92,7 +92,7 @@ export const workspacePlugin: ServerPlugin = {
     registerAgentIdentityActions(actions, bus);
     registerAuditActions({ actions, bus, configurations, schedules });
     registerAppCatalogActions(actions, bus);
-    registerApprovalActions(actions, bus);
+    registerApprovalActions(actions, bus, ports);
     registerConnectionActions(actions, bus);
     registerExternalAppActions(actions, bus, ports);
     registerExternalLinkActions(actions);

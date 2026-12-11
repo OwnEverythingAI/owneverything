@@ -72,6 +72,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0066 | [Linear-grade issue tracking](0066-linear-grade-issue-tracking.md) | Cycles, milestones, triage, comments, and optimistic issue canvas. |
 | 0067 | [Notion-grade documents](0067-notion-grade-documents.md) | Nested page tree, 500k auto-save, rich blocks, images, and inline comments. |
 | 0068 | [Attio-grade CRM](0068-attio-grade-crm.md) | Zero-DDL custom objects/attributes, lists, timeline, CSV I/O, and enrichment. |
+| 0078 | [An automation's call to an approve-by-default external tool waits for approval](0078-automations-honour-external-tool-approval.md) | A rule that invokes an `always_approve` external tool pauses in the Approvals Inbox, like an agent. |
 
 ## UI Shell, Design System & Cross-Module UX
 

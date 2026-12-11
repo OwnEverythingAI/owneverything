@@ -37,11 +37,13 @@ import {
   type AutomationDraft,
 } from "@owneverything/contracts";
 import {
+  ActionError,
   coreSchema,
   safeOutboundFetch,
   setWorkspaceAppEnabled,
   validateOutboundTarget,
 } from "@owneverything/core";
+import { setMembership } from "@owneverything/core/auth/admin";
 import { corePlugins, handleInboundHook } from "@owneverything/host/server";
 import { handleMcpHttpRequest, type McpWorkspace } from "@owneverything/mcp";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
@@ -708,7 +710,16 @@ if (!process.env["DATABASE_URL"]) {
 
       assert.deepEqual(
         Object.keys(BUNDLED_INTEGRATION_PACKS).sort(),
-        ["calcom", "documenso", "formbricks", "listmonk", "n8n", "posthog", "umami"],
+        [
+          "calcom",
+          "documenso",
+          "formbricks",
+          "instantly",
+          "listmonk",
+          "n8n",
+          "posthog",
+          "umami",
+        ],
       );
 
       const n8nPinnedHash = createHash("sha256")
@@ -1450,11 +1461,361 @@ if (!process.env["DATABASE_URL"]) {
             await executeOwner("projects.task.list", { projectId: project.id }),
           );
         assert.equal(tasksAfterIgnored.length, 1);
+
+        // 10. ADR 0078: an Automation that invokes an always_approve external tool pauses in
+        //     the Approvals Inbox like an agent's call, and runs only after approval.
+        const gatedRule: AutomationDraft = {
+          id: randomUUID(),
+          name: "Send the countersigned copy",
+          enabled: true,
+          event: "ext.documenso.document_signed",
+          conditions: [],
+          action: "ext.documenso.send_envelope",
+          input: [{ property: "documentId", field: "documentId" }],
+        };
+        let rulesRevision = 1;
+        const publishRules = async (automations: AutomationDraft[]) => {
+          rulesRevision = ConfigurationRevision.parse(
+            await executeOwner("automations.configuration.publish", {
+              content: { automations },
+              expectedRevision: rulesRevision,
+            }),
+          ).revision;
+        };
+        await publishRules([onboardingRule, gatedRule]);
+
+        /** A signed "document completed" delivery for one document. */
+        const deliverSigned = async (documentId: string) => {
+          clearOutboundSuppressionCache();
+          const body = JSON.stringify({
+            id: `deliv-documenso-signed-${documentId}`,
+            event: "document.completed",
+            payload: {
+              id: documentId,
+              title: "Order form",
+              status: "COMPLETED",
+              recipients: [{ email: "buyer@acme.test" }],
+            },
+          });
+          const res = await handleInboundHook(
+            new Request(`${baseURL}/api/hooks/${hookToken}`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-documenso-signature": createHmac(
+                  "sha256",
+                  documensoWebhookSecret,
+                )
+                  .update(body)
+                  .digest("hex"),
+              },
+              body,
+            }),
+            hookToken,
+            hostWorkspace,
+          );
+          assert.equal(res.status, 202);
+          await t.platform.events.drain();
+        };
+        const automationRequests = async () =>
+          WorkspaceApprovalPage.parse(
+            await executeOwner("workspace.approval.list", { status: "pending" }),
+          ).rows.filter((row) => row.agentId === `automation:${gatedRule.id}`);
+        const executionsFor = async (documentId: string) =>
+          (
+            await t.platform.db
+              .select()
+              .from(externalToolExecutions)
+              .where(eq(externalToolExecutions.organizationId, org))
+          ).filter(
+            (row) =>
+              (row.input as { documentId?: string }).documentId === documentId,
+          );
+
+        clearOutboundSuppressionCache();
+        const sendsBeforeAutomation = mocks.documenso.sendRequests.length;
+        await deliverSigned("doc-9002");
+
+        const automationApprovals = await automationRequests();
+        assert.equal(automationApprovals.length, 1);
+        const automationApproval = automationApprovals[0]!;
+        assert.equal(automationApproval.action, "workspace.externalTool.invoke");
+        assert.equal(
+          automationApproval.reason,
+          "Automation rule: Send the countersigned copy",
+        );
+        assert.deepEqual(automationApproval.input, {
+          appSlug: "documenso",
+          toolName: "send_envelope",
+          input: { documentId: "doc-9002" },
+          reason: "Automation rule: Send the countersigned copy",
+        });
+
+        // Nothing was queued or sent while the request waits.
+        const queuedBeforeApproval = await t.platform.db
+          .select()
+          .from(externalToolExecutions)
+          .where(
+            and(
+              eq(externalToolExecutions.organizationId, org),
+              eq(externalToolExecutions.status, "queued"),
+            ),
+          );
+        assert.equal(queuedBeforeApproval.length, 0);
+        assert.equal(mocks.documenso.sendRequests.length, sendsBeforeAutomation);
+
+        // The run log records that the rule asked; the call is in the inbox.
+        const gatedRuns = z
+          .array(AutomationRun)
+          .parse(
+            await executeOwner("automations.run.list", {
+              automationId: gatedRule.id,
+            }),
+          );
+        assert.equal(gatedRuns.length, 1);
+        assert.equal(gatedRuns[0]!.outcome, "succeeded");
+
+        // A request is honoured only while the rule that made it may still
+        // act. Each refusal leaves it pending, with nothing queued.
+        const approveRequest = (execute = executeOwner) =>
+          execute("workspace.approval.approve", {
+            id: automationApproval.id,
+            expectedVersion: automationApproval.version,
+          });
+        const refused = (code: string, pattern: RegExp) => (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === code &&
+          pattern.test(err.message);
+
+        // The rule is disabled.
+        await publishRules([onboardingRule, { ...gatedRule, enabled: false }]);
+        await assert.rejects(approveRequest(), refused("CONFLICT", /is disabled/));
+
+        // The rule was edited: the stored input came from the rule as it was.
+        await publishRules([
+          onboardingRule,
+          {
+            ...gatedRule,
+            input: [...gatedRule.input, { property: "title", field: "title" }],
+          },
+        ]);
+        await assert.rejects(
+          approveRequest(),
+          refused("CONFLICT", /changed after it made this request/),
+        );
+
+        // The rule was removed.
+        await publishRules([onboardingRule]);
+        await assert.rejects(approveRequest(), refused("CONFLICT", /was removed/));
+
+        // Published again exactly as it was when it asked, the rule stands.
+        await publishRules([onboardingRule, gatedRule]);
+
+        // Its responsible member is demoted, then leaves the workspace.
+        const secondOwner = await createMember(t.platform, org, "owner", {
+          rolePermissions,
+        });
+        const executeSecondOwner = call(t.platform, secondOwner.principal);
+        await setMembership(t.platform.db, org, owner.userId, "viewer");
+        await assert.rejects(
+          approveRequest(executeSecondOwner),
+          refused("FORBIDDEN", /responsible member no longer has connection:manage/),
+        );
+        await setMembership(t.platform.db, org, owner.userId, null);
+        await assert.rejects(
+          approveRequest(executeSecondOwner),
+          refused("CONFLICT", /no longer has workspace access/),
+        );
+        await setMembership(t.platform.db, org, owner.userId, "owner");
+
+        assert.equal((await automationRequests()).length, 1);
+        assert.equal((await executionsFor("doc-9002")).length, 0);
+
+        // Approval queues the execution, keyed to the approval.
+        const automationApproved = WorkspaceApproval.parse(
+          await executeOwner("workspace.approval.approve", {
+            id: automationApproval.id,
+            expectedVersion: automationApproval.version,
+          }),
+        );
+        assert.equal(automationApproved.status, "approved");
+        const queuedAfterApproval = await t.platform.db
+          .select()
+          .from(externalToolExecutions)
+          .where(
+            and(
+              eq(externalToolExecutions.organizationId, org),
+              eq(externalToolExecutions.approvalId, automationApproval.id),
+            ),
+          );
+        assert.equal(queuedAfterApproval.length, 1);
+        assert.equal(queuedAfterApproval[0]!.status, "queued");
+        assert.equal(queuedAfterApproval[0]!.toolName, "send_envelope");
+        assert.deepEqual(queuedAfterApproval[0]!.input, {
+          documentId: "doc-9002",
+        });
+
+        // 11. The owner's per-tool setting decides, not the pack's default.
+        //     Set to run automatically, the rule's call is queued at once.
+        let documensoRow = configuredDocumenso.rowVersion;
+        const setSendEnvelope = async (mode: "auto" | "deny") => {
+          documensoRow = ExternalAppView.parse(
+            await executeOwner("workspace.externalApp.configure", {
+              id: installedDocumenso.app.id,
+              expectedVersion: documensoRow,
+              toolApprovalOverrides: { "ext.documenso.send_envelope": mode },
+            }),
+          ).rowVersion;
+        };
+        await setSendEnvelope("auto");
+        await deliverSigned("doc-9003");
+        assert.equal((await automationRequests()).length, 0);
+        const autoExecutions = await executionsFor("doc-9003");
+        assert.equal(autoExecutions.length, 1);
+        assert.equal(autoExecutions[0]!.status, "queued");
+        assert.equal(autoExecutions[0]!.approvalId, null);
+
+        //     Set to deny, the call is refused: no request, nothing queued,
+        //     and the run is recorded as failed.
+        await setSendEnvelope("deny");
+        await deliverSigned("doc-9004");
+        assert.equal((await automationRequests()).length, 0);
+        assert.equal((await executionsFor("doc-9004")).length, 0);
+        const runsAfterDeny = z
+          .array(AutomationRun)
+          .parse(
+            await executeOwner("automations.run.list", {
+              automationId: gatedRule.id,
+            }),
+          );
+        const deniedRun = runsAfterDeny.find((run) => run.outcome === "failed");
+        assert.ok(deniedRun, "the denied call is a failed run");
+        assert.match(deniedRun.error ?? "", /send_envelope/);
+        assert.equal(
+          runsAfterDeny.filter((run) => run.outcome === "succeeded").length,
+          2,
+        );
       });
       } finally {
         await t.platform.db
           .delete(coreSchema.configurationRevisions)
           .where(eq(coreSchema.configurationRevisions.organizationId, org));
+      }
+    },
+  );
+
+  test(
+    "INT-4.4 Instantly webhooks move a contact's card up its status ladder only, matched on the exact email (Postgres)",
+    skipWithoutDatabase(),
+    async () => {
+      const org = `open-int-instantly-${randomUUID()}`;
+      currentOrg = org;
+      const owner = await createMember(t.platform, org, "owner", {
+        rolePermissions,
+      });
+      const executeOwner = call(t.platform, owner.principal);
+      const webhookSecret = `instantly_whsec_${randomUUID()}`;
+      const contactId = randomUUID();
+      const leadEmail = "grace@example.test";
+
+      // No base URL: the pack is locked to Instantly's own, and nothing here
+      // calls it.
+      const installed = ExternalAppInstallResult.parse(
+        await executeOwner("workspace.externalApp.install", {
+          manifest: BUNDLED_INTEGRATION_PACKS["instantly"],
+          enabled: true,
+          trustTier: "curated",
+          secrets: { apiKey: `instantly_key_${randomUUID()}`, webhookSecret },
+          enabledWebhookEvents: [
+            "reply_received",
+            "lead_interested",
+            "email_bounced",
+            "lead_unsubscribed",
+          ],
+        }),
+      );
+      assert.equal(installed.app.baseUrl, "https://api.instantly.ai");
+      const hookToken = installed.app.inboundHookPath!.slice(
+        "/api/hooks/".length,
+      );
+
+      // The card `add_lead_to_campaign` leaves on the contact.
+      await executeOwner("workspace.externalLink.upsert", {
+        externalAppId: installed.app.id,
+        module: "crm",
+        recordType: "contact",
+        recordId: contactId,
+        externalType: "lead",
+        externalId: leadEmail,
+        title: `Instantly lead ${leadEmail}`,
+        status: "Submitted",
+      });
+      const cardStatus = async () =>
+        z
+          .array(WorkspaceExternalLink)
+          .parse(
+            await executeOwner("workspace.externalLink.list", {
+              module: "crm",
+              recordType: "contact",
+              recordId: contactId,
+            }),
+          )
+          .map((link) => link.status);
+
+      const hostWorkspace = {
+        config: { organizationId: org, baseURL },
+        platform: t.platform,
+      } as unknown as Parameters<typeof handleInboundHook>[2];
+      let second = 0;
+      const deliver = async (
+        eventType: string,
+        email = leadEmail,
+        secret = webhookSecret,
+      ) => {
+        clearOutboundSuppressionCache();
+        second += 1;
+        const res = await handleInboundHook(
+          new Request(`${baseURL}/api/hooks/${hookToken}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-instantly-webhook-secret": secret,
+            },
+            body: JSON.stringify({
+              timestamp: `2026-12-10T10:00:${String(second).padStart(2, "0")}.000Z`,
+              event_type: eventType,
+              workspace: randomUUID(),
+              campaign_id: randomUUID(),
+              campaign_name: "Q4 founders outreach",
+              lead_email: email,
+            }),
+          }),
+          hookToken,
+          hostWorkspace,
+        );
+        return res.status;
+      };
+
+      assert.equal(await deliver("reply_received", leadEmail, "wrong"), 401);
+      assert.deepEqual(await cardStatus(), ["Submitted"]);
+
+      // Another capitalisation is accepted and published, and finds no card.
+      assert.equal(await deliver("reply_received", "Grace@Example.test"), 202);
+      assert.deepEqual(await cardStatus(), ["Submitted"]);
+
+      assert.equal(await deliver("reply_received"), 202);
+      assert.deepEqual(await cardStatus(), ["Replied"]);
+      assert.equal(await deliver("lead_interested"), 202);
+      assert.deepEqual(await cardStatus(), ["Interested"]);
+      // A later reply does not pull the card back.
+      assert.equal(await deliver("reply_received"), 202);
+      assert.deepEqual(await cardStatus(), ["Interested"]);
+      assert.equal(await deliver("lead_unsubscribed"), 202);
+      assert.deepEqual(await cardStatus(), ["Unsubscribed"]);
+      // Nothing replaces the do-not-contact signal.
+      for (const event of ["reply_received", "lead_interested", "email_bounced"]) {
+        assert.equal(await deliver(event), 202);
+        assert.deepEqual(await cardStatus(), ["Unsubscribed"]);
       }
     },
   );
