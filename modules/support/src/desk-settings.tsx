@@ -12,6 +12,7 @@ import {
 } from "@owneverything/contracts";
 import { statusName, workflowFor, type Desk } from "./desk-model.ts";
 import { retryKey } from "./web-data.ts";
+import { EmailChannelSetup } from "./email-setup.tsx";
 
 type Preview = z.infer<typeof SupportDeskPreview>;
 type History = z.infer<typeof SupportDeskHistory>;
@@ -298,6 +299,7 @@ export function DeskSettings({
             </button>
           </div>
         </section>
+        <EmailChannelSetup actions={actions} />
         {history && history.history.length > 0 && (
           <section className="module-section" aria-label="Revision history">
             <div className="module-section-heading">

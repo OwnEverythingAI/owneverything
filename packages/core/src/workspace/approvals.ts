@@ -3,6 +3,7 @@ import { and, desc, eq, lt, or } from "drizzle-orm";
 import { z } from "zod";
 import {
   AgentAutonomyPolicy,
+  ApprovalSummary,
   ApproveWorkspaceApproval,
   AutomationApprovalPort,
   BatchApproveWorkspaceApprovals,
@@ -38,7 +39,7 @@ import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { managedAgents } from "./agent-schema.ts";
 import { responsibleRole } from "./agents.ts";
-import { listEnabledAppIds } from "./app-enablement.ts";
+import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
 import { workspaceRole } from "./members.ts";
 
@@ -111,6 +112,51 @@ export function registerApprovalActions(
   bus: EventBus,
   ports?: PortRegistry,
 ): void {
+  /** Whether the requested action describes itself to a reviewer (ADR 0080). */
+  function describesItself(actionName: string): boolean {
+    try {
+      return Boolean(actions.get(actionName).approvalSummary);
+    } catch {
+      return false;
+    }
+  }
+  /** A pending request that must be read before it is approved says so in every view. */
+  const shown = (row: ApprovalRow): ApprovalView => ({
+    ...view(row),
+    ...(row.status === "pending" && describesItself(row.action)
+      ? { reviewIndividually: true }
+      : {}),
+  });
+  /**
+   * What the requested action says approving will do (ADR 0080). Only for a
+   * pending request, and only for a reviewer who holds the action's own
+   * permission, because the summary can quote the records it acts on. When it
+   * cannot be built the reviewer is told so (`summaryUnavailable`) rather than
+   * shown nothing. It runs in a savepoint, so a failed query inside it cannot
+   * leave the reviewer's transaction aborted.
+   */
+  async function summarize(
+    row: ApprovalRow,
+    ctx: ActionContext,
+  ): Promise<Pick<ApprovalView, "summary" | "summaryUnavailable">> {
+    if (row.status !== "pending" || !describesItself(row.action)) return {};
+    const action = actions.get(row.action);
+    if (
+      !ctx.permissions.includes(action.permission) ||
+      !(await isAppEnabled(ctx.tx, ctx.organizationId, action.plugin))
+    )
+      return {};
+    try {
+      const summary = await ctx.tx.transaction(async (savepoint) =>
+        ApprovalSummary.nullable().parse(
+          await action.approvalSummary!(row.input, { ...ctx, tx: savepoint }),
+        ),
+      );
+      return summary ? { summary } : { summaryUnavailable: true };
+    } catch {
+      return { summaryUnavailable: true };
+    }
+  }
   async function approveOne(
     tx: DbExecutor,
     ctx: ActionContext,
@@ -404,7 +450,7 @@ export function registerApprovalActions(
         .limit(input.limit + 1);
       const page = rows.slice(0, input.limit);
       return {
-        rows: page.map(view),
+        rows: page.map(shown),
         nextAfter: rows.length > input.limit ? cursorOf(page.at(-1)!) : null,
       };
     },
@@ -433,7 +479,7 @@ export function registerApprovalActions(
         );
       if (!row)
         throw new ActionError("NOT_FOUND", "Approval request not found");
-      return view(row);
+      return { ...shown(row), ...(await summarize(row, ctx)) };
     },
   });
 
@@ -607,6 +653,22 @@ export function registerApprovalActions(
       let failedCount = 0;
       for (const id of input.ids) {
         try {
+          // A request whose action describes itself is approved only after
+          // its summary was read, which a batch never does.
+          const [held] = await ctx.tx
+            .select({ action: workspaceApprovals.action })
+            .from(workspaceApprovals)
+            .where(
+              and(
+                eq(workspaceApprovals.organizationId, ctx.organizationId),
+                eq(workspaceApprovals.id, id),
+              ),
+            );
+          if (held && describesItself(held.action))
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Review this request individually: open it to see what approving will do",
+            );
           const approval = await ctx.tx.transaction(async (sp) =>
             approveOne(sp, ctx, id, undefined, input.note),
           );

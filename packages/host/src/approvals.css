@@ -106,6 +106,15 @@ td.approvals-input {
   font-size: var(--text-sm);
   line-height: 1.5;
 }
+/* Text a customer will receive: plain, wrapped, never laid out as code. */
+.approvals-payload pre.approvals-excerpt {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+}
+.approvals-payload .record-properties {
+  margin-bottom: 8px;
+}
 .approvals-payload + .notice {
   margin: 16px 0 0;
 }

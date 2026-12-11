@@ -1,7 +1,8 @@
 # Support
 
-Support is a small workspace ticket inbox: create a ticket, link a company and
-optional project, track its status, assign an owner, and keep internal notes.
+Support is a workspace helpdesk: create a ticket or let a customer's email open
+one, link a company and optional project, track its status, assign an owner,
+reply to the customer by email and keep internal notes.
 It uses the same authenticated actions and Postgres deployment as CRM and Projects.
 The unconfigured web app shows a clearly labeled, read-only fictional preview.
 
@@ -22,8 +23,10 @@ implicitly.
 - Edit status (from the queue's workflow; by default open, in progress, waiting,
   resolved and closed), priority, queue, assignee, description and links.
   Reopening is an ordinary status edit or a recorded customer reply.
-- Add internal notes. These never send email or notify customers. Author identity
-  comes from the authenticated principal, not the submitted note.
+- Reply to the customer by email from the ticket once the
+  [email channel](#email-channel-adr-0080) is set up.
+- Add internal notes. A note is never sent and never notifies a customer. Author
+  identity comes from the authenticated principal, not the submitted note.
 - Search subject/description and combine status, priority, assignment, queue and
   company filters on the server. Lists use explicit pagination. Notes are
   displayed chronologically; API cursors use stable IDs.
@@ -98,9 +101,9 @@ messages, rerun intake routing or introduce background processing.
 retry receipts. `bulk-tickets.spec.ts` covers review, expansion, lost responses,
 conflicts and viewer controls; the inbox browser test verifies the 50-row cap.
 
-Queues are short text labels, not separately administered teams. No email
-sending from Support, customer portal, unread tracking, attachments, automatic
-escalation, deletion or per-ticket ACL is included.
+Queues are short text labels, not separately administered teams. No customer
+portal, unread tracking, attachments, automatic escalation, deletion or
+per-ticket ACL is included.
 
 ## Desk policies (ADR 0053)
 
@@ -156,11 +159,14 @@ changes. Lists show **Due in …**, **Breached**, **Paused**, **Met** or
 gives the due time in your time zone. **Due within 1h** means a target falls
 due within one wall-clock hour.
 
-First response is recorded, not inferred: choose **Record first response**
-on the ticket after replying elsewhere (for example in Inbox), or call
-`support.ticket.recordReply` with `direction: "agent"`. **Record customer
-reply** (`direction: "customer"`) applies the reopen rule. Neither sends
-anything. Inbox does not yet report sent replies to Support.
+First response is recorded, not inferred. A reply sent through the
+[email channel](#email-channel-adr-0080) records it when the mail provider
+accepts the message, and a customer's email applies the reopen rule. For a
+reply made somewhere else (by phone, or in Inbox), choose **Record first
+response** on the ticket or call `support.ticket.recordReply` with
+`direction: "agent"`; **Record customer reply** (`direction: "customer"`)
+applies the reopen rule. Neither button sends anything. Inbox does not report
+its sent replies to Support.
 
 The worker records breaches. `support.sla.sweep` runs about once a minute in
 the processes that already deliver the outbox (the embedded web worker, or
@@ -216,6 +222,186 @@ every selected queue and stay atomic. Keyboard shortcuts follow Projects:
 and `?` lists them. Shortcuts never fire while typing in a field, and members
 who cannot edit tickets get only the ones that move and open.
 
+## Email channel (ADR 0080)
+
+Support can hold the email conversation with the customer itself
+([ADR 0080](adr/0080-support-email-channel.md)). Customers write to one inbox.
+A message opens a ticket, or joins the ticket it answers and reopens it under
+the queue's workflow. Members and agents reply from the ticket. The transport
+is the provider-neutral `email.outbound` port
+([connections](connections.md#domain-shaped-capability-ports)); AgentMail is
+the first adapter.
+
+Bodies are plain text. An HTML-only message keeps its short preview, text
+beyond 50,000 characters is cut, and the ticket marks both; attachments and
+the HTML stay in the mail provider. There is one inbox per workspace and one
+recipient per reply.
+
+### Turn it on
+
+A workspace owner does this in the browser. No environment variable and no
+restart are needed.
+
+1. In AgentMail, create the inbox customers will write to and an API key.
+2. In the app catalog, choose **Support** and fill in **Email inbox** (with
+   AgentMail the inbox ID, which is its address) and **Email provider API
+   key**.
+3. Open **Support → Desk settings → Email channel** and copy the **Inbound
+   webhook URL** (`https://your-workspace.example/api/support/email/agentmail`).
+   In AgentMail, add a webhook for the `message.received` event with that
+   URL.
+4. Paste the webhook's signing secret (it starts with `whsec_`) into **Email
+   webhook signing secret** in the catalog.
+
+The signing secret is checked for its format when you paste it. The panel
+shows **No mail received yet** once nothing is missing and **Receiving mail**
+after the first verified delivery, with the time of the last one: send a test
+email to the inbox, and if no ticket appears the URL or the secret is wrong
+(the provider's delivery log shows a 401 for a wrong secret). Secrets are stored
+encrypted with the app encryption key (`OWNEVERYTHING_APP_ENCRYPTION_KEY`, or
+derived from `OWNEVERYTHING_AUTH_SECRET`) and are never shown again or
+returned by any action. The webhook URL must be reachable from the internet.
+An installation in another AgentMail region sets
+`OWNEVERYTHING_AGENTMAIL_API_URL`, for example `https://api.agentmail.eu`.
+
+### The conversation
+
+A ticket's **Conversation** shows the customer's messages, the desk's replies
+and its internal notes, oldest first. Under it, **Reply by email** takes a
+recipient (the ticket's requester email by default) and plain text, and
+**Internal note** is the note form. A canned reply can be inserted into
+either.
+
+A reply is saved as a draft first, and the saved version is what is sent:
+
+- **Save draft** stores it. **Send reply** saves it and queues that version.
+  Nothing is sent inside the request; the timeline says **Queued to send**.
+- A worker claims the queued reply, checks again that the sender may still
+  send, calls the provider, and records **Sent** with the provider's message
+  ID. The first-response target is met at that moment.
+- **Cancel send** works until the worker has claimed the reply. A claimed send
+  cannot be recalled.
+- If the ticket was merged, the email settings changed or the sender lost
+  access before the call, the reply is **Not sent** with the reason. So is a
+  reply the provider refused outright, for example for a wrong API key.
+  **Edit and send again** starts over from it.
+- A timeout, a lost response, a provider failure or an interrupted worker
+  leaves the reply **Uncertain**. It is never sent again automatically. A
+  member with `support:manage` checks the provider's sent mail and records
+  **It was sent**, with the provider's message ID, or **It was not sent**.
+  Do not assume an error means the customer received nothing.
+
+A managed agent may draft freely. Its `support.reply.send` is held in the
+[Approvals Inbox](approvals.md) under the default autonomy policy and is
+queued only when a member who holds `support:send` approves it. The approval
+names the reply's version, so a draft edited after the request must be asked
+for again. The Approvals Inbox shows what that version is: the ticket and a
+button to open it, the recipient, the sending inbox, the message being
+answered and the first 1,500 characters of the text, with a warning for
+anything that would make approving fail. A reply that answers a message is
+threaded by the provider, which sets its subject from that message; a reply
+that starts a conversation shows its own subject. A reviewer who does not
+hold `support:send` sees none of it. Such a request is opened and approved on
+its own: it has no checkbox and **Approve selected** refuses it. A member,
+including through a Personal AI Connection, sends directly.
+
+Saving a draft fixes its subject and the message it answers along with its
+text and recipient, so mail that arrives afterwards cannot change what is
+sent or approved. An agent edits, cancels and asks to send only the replies
+it drafted, and not after a member has edited them. Cancelling a queued send
+needs a member who holds `support:send`.
+
+### Inbound mail
+
+`POST /api/support/email/agentmail` bounds the request at 1 MiB, verifies the
+Svix signature over the exact bytes with the workspace's signing secret and a
+five-minute window, and only then parses it. It answers 401 for a missing or
+wrong signature and 503 until the inbox and signing secret are set. It accepts
+`message.received` and acknowledges every other event type without acting, so
+subscribe the webhook to that event alone; spam, blocked and unauthenticated
+mail arrive as other types and open nothing. Mail for another inbox and mail
+from the desk's own address are dropped. A redelivered message is recorded
+once.
+
+A message joins the newest ticket message whose `Message-ID` it names in
+`In-Reply-To` or `References`; failing that, the newest message in the same
+provider thread. A reply to a merged ticket lands on the ticket that was
+kept. A match applies the recorded customer-reply rule and sends the assignee
+a `customer-reply` notification. Anything else creates a ticket through
+`support.ticket.create` with the sender as `requesterEmail` and `channel:
+"email"`, so template, routing and assignment policies run as usual, and
+links the company and contact when exactly one contact has that address. A
+closed ticket keeps a late reply and notifies the assignee but stays closed:
+the reply rule reopens pending and resolved tickets only.
+
+A delivery dropped for the wrong inbox is not remembered. If the inbox
+setting was mistyped, correct it and resend the event from the provider.
+
+### What a sender can and cannot do
+
+Mail headers and the sender address are whatever the sender wrote.
+
+- Someone who knows a `Message-ID` from a conversation, or shares its
+  provider thread, can add a message to that ticket. It reopens a pending or
+  resolved ticket, resumes its SLA clocks and notifies the assignee.
+- They cannot redirect the conversation. A message that joins a ticket from
+  an address other than its requester is kept, because a colleague or an
+  alias may be answering, and is marked **Not the requester** in the
+  conversation, in `support.message.list` (`senderMismatch`) and in the
+  notification. It never changes the ticket's requester, the default
+  recipient of the next reply or the message that reply answers.
+- A new ticket is linked to a company and contact on the sender address
+  alone. Treat the link as a hint, not as proof of who wrote.
+- AgentMail keeps mail it could not authenticate out of `message.received`
+  and reports it as other event types, which Support ignores. Subscribe the
+  webhook to `message.received` only. A sender address can still be spoofed
+  in ways provider authentication does not catch.
+
+### Actions, events and composition
+
+`support.reply.save`, `.cancel` (`support:write`) and `.send`
+(`support:send`) are callable by agents; `.send` is an external effect.
+`support.reply.reconcile` (`support:manage`) is for people in the browser.
+`support.message.list` (`support:read`) returns the newest page of a
+conversation, oldest first, with `total` and `nextOffset`; over MCP it
+returns ten concise messages unless called with `detail: "detailed"`
+([ADR 0076](adr/0076-tools-presented-for-a-model.md)). `support.email.status`
+says what is still missing and never returns a secret. Reply mutations return
+the reply's ID, version and status, never its text. A member's AI client in
+Hybrid mode ([ADR 0077](adr/0077-hybrid-progressive-mcp-tools.md)) finds these
+with `actions_search` (try `app: "support"`, `query: "reply"`) and runs
+`support.message.list` through `actions_read`, `support.reply.save` through
+`actions_run`, and `support.reply.send` and `.cancel` through
+`actions_run_destructive`.
+`support.message.received` and `support.message.changed` carry IDs, status
+and version only.
+
+`support.email.ingest` and the worker's `support.email.pending/claim/
+authorize/finish` need the service-only `support:mail`; never grant it to a
+browser role. The reference role map grants `support:send` to owners and
+editors and `support:manage` to owners.
+
+A customer host composes
+`createSupportServerPlugin({ rolePermissions })` with the same trusted role
+map its browser principals use, an adapter such as `agentMailPlugin()` from
+`@owneverything/mod-support/agentmail`, and mounts
+`createAgentMailWebhookHandler` on a public route. The plain `serverPlugin`
+export records mail and saves drafts but cannot send, because the worker
+cannot check a sender's current grants without the map. Replies are sent by
+the unified worker (embedded in the web process by default, or `pnpm worker`).
+A replacement adapter provides `email.outbound`, must throw on any outcome it
+cannot confirm, and normalizes its own webhook into `InboundEmail`.
+
+Before restoring a backup, stop the worker and reconcile restored queued or
+uncertain replies against the provider: an old database cannot know which
+sends happened after its snapshot.
+
+`support-email.test.ts` covers the settings round trip, the queued lifecycle,
+the pre-call authority check, uncertain sends, agent approval, deduplication
+and thread matching. `agentmail.test.ts` runs the adapter against a local
+HTTP server and the webhook against recorded payload shapes; no test calls
+AgentMail.
+
 ## Customer overrides
 
 The three policy actions are independent and use shared schemas exported from
@@ -261,7 +447,9 @@ Plugins are trusted server code. Keep network calls out of handlers. Subscribe t
 `support.ticket.create/update/get/list` and `support.note.create/list` are the
 business surface, with `support.ticket.recordReply`, `.merge`, `.unmerge`,
 `.relate`, `.unrelate`, `.relations`, `support.dashboard.get` and
-`support.cannedReply.list/create/update/render` (ADR 0053). Desk configuration
+`support.cannedReply.list/create/update/render` (ADR 0053), and the
+[email channel](#email-channel-adr-0080)'s `support.reply.*` and
+`support.message.list` (ADR 0080). Desk configuration
 uses `support.desk.get` (`support:read`) and
 `support.desk.history/revision.get/preview/publish/revert`
 (`configuration:publish`). `support.sla.sweep` needs the service-only
@@ -271,8 +459,8 @@ and assignee choices come from core's `workspace.company.list` and
 (ADR 0014). All are discoverable through the operator action CLI
 (`pnpm crm describe`).
 
-Owners/editors have `support:read` and `support:write`; viewers have read access
-only. Hosts explicitly extend the existing role map. Mutation calls require a
+Owners/editors have `support:read`, `support:write` and `support:send`;
+owners also have `support:manage`; viewers have read access only. Hosts explicitly extend the existing role map. Mutation calls require a
 retry key, and ticket updates require the expected version. A conflict asks the
 user to refresh rather than overwriting another person's work. Receipts, notes,
 and intake snapshots retain content; choose a retention policy before real use.
@@ -337,4 +525,11 @@ Never run database integration tests concurrently with the browser fixture setup
 
 ## Connected email
 
-The optional [Inbox module](inbox.md) captures customer mail and can create a reviewed, linked Support ticket using these public actions. Mailbox access remains explicit and separate from ticket access. Reply approval and delivery belong to Inbox; Support internal notes still never send email.
+Support's own [email channel](#email-channel-adr-0080) is a shared support
+address: every Support member sees its conversation on the ticket.
+
+The optional [Inbox module](inbox.md) is separate. It connects a member's own
+Gmail mailbox, private until shared, and can create a reviewed, linked Support
+ticket through these public actions. Replies written in Inbox are approved and
+delivered by Inbox from that mailbox, and mailbox access stays explicit and
+separate from ticket access. Support's internal notes never send email.

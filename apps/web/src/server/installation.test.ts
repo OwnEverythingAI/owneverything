@@ -73,6 +73,8 @@ test(
         "remote-plugins.plugin.changed",
         "remote-plugins.run.changed",
         "support.cannedReply.changed",
+        "support.message.changed",
+        "support.message.received",
         "support.relation.changed",
         "support.sla.breached",
         "support.ticket.merged",

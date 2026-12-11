@@ -74,6 +74,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0067 | [Notion-grade documents](0067-notion-grade-documents.md) | Nested page tree, 500k auto-save, rich blocks, images, and inline comments. |
 | 0068 | [Attio-grade CRM](0068-attio-grade-crm.md) | Zero-DDL custom objects/attributes, lists, timeline, CSV I/O, and enrichment. |
 | 0078 | [An automation's call to an approve-by-default external tool waits for approval](0078-automations-honour-external-tool-approval.md) | A rule that invokes an `always_approve` external tool pauses in the Approvals Inbox, like an agent. |
+| 0080 | [Support's email channel on a provider-neutral mail port](0080-support-email-channel.md) | Email replies and inbound mail on tickets, the `email.outbound` port, AgentMail, and queued sends with reconciliation. |
 
 ## UI Shell, Design System & Cross-Module UX
 

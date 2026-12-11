@@ -54,6 +54,8 @@ const baseRolePermissions: RolePermissions = {
     "project:write",
     "support:read",
     "support:write",
+    "support:send",
+    "support:manage",
   ],
   editor: [
     "connection:read",
@@ -93,6 +95,7 @@ const baseRolePermissions: RolePermissions = {
     "project:write",
     "support:read",
     "support:write",
+    "support:send",
   ],
   viewer: [
     "connection:read",

@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   defineEvent,
   PLUGIN_API_VERSION,
+  TicketMessageStatus,
   TicketPriority,
   type PluginManifest,
 } from "@owneverything/contracts";
@@ -34,12 +35,35 @@ export const SupportCannedReplyChanged = defineEvent(
   "support.cannedReply.changed",
   z.object({ id: z.uuid(), version: z.number().int() }),
 );
+/** Metadata only: never the sender, recipient, subject or text (ADR 0080). */
+export const SupportMessageReceived = defineEvent(
+  "support.message.received",
+  z.object({
+    id: z.uuid(),
+    ticketId: z.uuid(),
+    /** True when the message opened the ticket rather than joining one. */
+    opened: z.boolean(),
+    /** True when it joined a ticket from an address other than the ticket's requester. */
+    senderMismatch: z.boolean(),
+  }),
+);
+export const SupportMessageChanged = defineEvent(
+  "support.message.changed",
+  z.object({
+    id: z.uuid(),
+    ticketId: z.uuid(),
+    status: TicketMessageStatus,
+    version: z.number().int(),
+  }),
+);
 export const events = [
   SupportSlaBreached,
   SupportTicketMerged,
   SupportTicketUnmerged,
   SupportRelationChanged,
   SupportCannedReplyChanged,
+  SupportMessageReceived,
+  SupportMessageChanged,
 ];
 
 export const manifest: PluginManifest = {
@@ -47,12 +71,15 @@ export const manifest: PluginManifest = {
   version: "0.5.0",
   apiVersion: `^${PLUGIN_API_VERSION}`,
   description:
-    "Customer support tickets, internal notes, configurable intake, queue workflows, SLAs, canned replies and merging.",
+    "Customer support tickets, an email conversation with the customer, internal notes, configurable intake, queue workflows, SLAs, canned replies and merging.",
   entities: ["customer", "person"],
   permissions: [
     "support:read",
     "support:write",
+    "support:send",
+    "support:manage",
     "support:sla",
+    "support:mail",
     "configuration:publish",
   ],
   publishes: [
@@ -95,5 +122,16 @@ export const manifest: PluginManifest = {
     "support.cannedReply.create",
     "support.cannedReply.update",
     "support.cannedReply.render",
+    "support.reply.save",
+    "support.reply.send",
+    "support.reply.cancel",
+    "support.reply.reconcile",
+    "support.message.list",
+    "support.email.status",
+    "support.email.ingest",
+    "support.email.pending",
+    "support.email.claim",
+    "support.email.authorize",
+    "support.email.finish",
   ],
 };

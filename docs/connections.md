@@ -29,5 +29,8 @@ New integration contracts in `@owneverything/contracts` follow domain boundaries
 | `scm.client` | `ScmClient` | Source-control outbound calls (GitHub, GitLab, Gitea; supersedes `github.client` for new adapters) |
 | `payments.provider` | `PaymentsProvider` | Customer lookup, invoices, and payment links (Stripe, Braintree, etc.) |
 | `inbox.mail` | `InboxProvider` | Mailbox sync and reviewed reply sends |
+| `email.outbound` | `EmailOutbound` | One message (plain text with optional HTML) from a shared sending identity; Support replies use it, AgentMail is the first adapter ([ADR 0080](adr/0080-support-email-channel.md)) |
 | `calendar.provider` | `CalendarProvider` | External calendar busy-time synchronization |
 | `ops.telemetry-store` | `OpsTelemetryStore` | External raw logs/traces/metrics store |
+
+`email.outbound` takes its credential per call. The key belongs to a workspace, so it is stored as a sealed Support app setting (`workspace.app.configure`) and read with `readAppSecrets` when a reply is sent or a webhook arrives, not injected from the environment at start. See [Support](support.md#email-channel-adr-0080).

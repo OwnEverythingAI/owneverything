@@ -41,6 +41,7 @@ import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth
 import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.register'
 import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.token'
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
+import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -207,6 +208,12 @@ const ApiOpsAlertsSourceRoute = ApiOpsAlertsSourceRouteImport.update({
   path: '/api/ops/alerts/$source',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSupportEmailAgentmailRoute =
+  ApiSupportEmailAgentmailRouteImport.update({
+    id: '/api/support/email/agentmail',
+    path: '/api/support/email/agentmail',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -241,6 +248,7 @@ export interface FileRoutesByFullPath {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -275,6 +283,7 @@ export interface FileRoutesByTo {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -310,6 +319,7 @@ export interface FileRoutesById {
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
+  '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -346,6 +356,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/support/email/agentmail'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -380,6 +391,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/support/email/agentmail'
   id:
     | '__root__'
     | '/'
@@ -414,6 +426,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
+    | '/api/support/email/agentmail'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -444,6 +457,7 @@ export interface RootRouteChildren {
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
+  ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -672,6 +686,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiOpsAlertsSourceRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/support/email/agentmail': {
+      id: '/api/support/email/agentmail'
+      path: '/api/support/email/agentmail'
+      fullPath: '/api/support/email/agentmail'
+      preLoaderRoute: typeof ApiSupportEmailAgentmailRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -746,6 +767,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
+  ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

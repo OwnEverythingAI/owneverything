@@ -1,5 +1,5 @@
 import "./approvals.css";
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { FunnelSimple } from "@phosphor-icons/react/FunnelSimple";
 import { Hourglass } from "@phosphor-icons/react/Hourglass";
@@ -187,10 +187,73 @@ async function countPending(actions: ActionClient) {
   return { value: value.pending, more: value.more };
 }
 
+/**
+ * What the requested action says approving will do (ADR 0080): the record, a
+ * few facts and the start of any text that leaves the workspace. Everything
+ * is rendered as plain text.
+ */
+function ApprovalSummaryView({
+  summary,
+  records,
+}: {
+  summary: NonNullable<WorkspaceApproval["summary"]>;
+  records: ModulePageProps["records"];
+}) {
+  const record = summary.record;
+  return (
+    <section className="approvals-payload" aria-label="What approving will do">
+      <h3>What approving will do</h3>
+      {summary.warning && (
+        <p className="notice warn" role="note">
+          {summary.warning}
+        </p>
+      )}
+      <dl className="record-properties">
+        {summary.fields.map((field) => (
+          <Fragment key={field.label}>
+            <dt>{field.label}</dt>
+            <dd>{field.value}</dd>
+          </Fragment>
+        ))}
+      </dl>
+      {summary.excerpt !== null && (
+        <>
+          <pre tabIndex={0} className="approvals-excerpt">
+            {summary.excerpt}
+          </pre>
+          {summary.excerptCut && (
+            <p className="record-caption">
+              This is the start of the text. Open the record to read all of it.
+            </p>
+          )}
+        </>
+      )}
+      {record &&
+        (records ? (
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => records.open(record)}
+          >
+            Open the {record.type}
+          </button>
+        ) : (
+          <a
+            className="text-link"
+            href={`/${record.module}/${record.type}/${record.id}`}
+          >
+            Open the {record.type}
+          </a>
+        ))}
+    </section>
+  );
+}
+
 function LiveApprovals({
   actions,
   viewState,
   navigation,
+  records,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
   const canManage = actions.permissions.includes("approval:manage");
@@ -206,6 +269,12 @@ function LiveApprovals({
   const [rows, setRows] = useState<WorkspaceApproval[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  // Whether the opened request was read again, and whether the reviewer said
+  // they checked it another way when what it will do could not be shown.
+  const [details, setDetails] = useState<"loading" | "loaded" | "failed">(
+    "loading",
+  );
+  const [acknowledged, setAcknowledged] = useState(false);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -468,6 +537,8 @@ function LiveApprovals({
     setDialogError(null);
     setEditedInputJson(JSON.stringify(row.input, null, 2));
     setInspecting(row);
+    setDetails("loading");
+    setAcknowledged(false);
     try {
       const fresh = WorkspaceApproval.parse(
         await actions.execute("workspace.approval.get", { id: row.id }),
@@ -475,9 +546,11 @@ function LiveApprovals({
       if (inspectEpoch.current !== token) return;
       setEditedInputJson(JSON.stringify(fresh.input, null, 2));
       setInspecting(fresh);
+      setDetails("loaded");
     } catch {
       if (inspectEpoch.current !== token) return;
-      // Keep the already loaded row visible if refresh fails.
+      // Keep the already loaded row visible, and say that it is all there is.
+      setDetails("failed");
     }
   }
 
@@ -507,9 +580,24 @@ function LiveApprovals({
   const hasFilters = Boolean(riskTier || agentId);
   // Every row of the Pending view is pending, so the column would only repeat itself.
   const showStatus = status !== "pending";
+  // A request whose action describes itself is read before it is approved,
+  // so it is never part of a batch.
+  const batchRows = pendingRows.filter((row) => !row.reviewIndividually);
   const selectable = canManage && pendingRows.length > 0;
   const allPendingSelected =
-    pendingRows.length > 0 && pendingRows.every((row) => selected.has(row.id));
+    batchRows.length > 0 && batchRows.every((row) => selected.has(row.id));
+  // What the opened request will do is unknown: its description could not be
+  // built, or the request could not be read again.
+  const unseen = Boolean(
+    inspecting?.status === "pending" &&
+      (details === "failed" ||
+        (details === "loaded" &&
+          inspecting.reviewIndividually &&
+          !inspecting.summary)),
+  );
+  const approveBlocked =
+    (details === "loading" && Boolean(inspecting?.reviewIndividually)) ||
+    (unseen && !acknowledged);
   const external = inspecting ? parseExternalToolApproval(inspecting) : null;
   const reason = external ? external.reason : inspecting?.reason;
   const resolver = inspecting?.resolvedBy
@@ -655,11 +743,11 @@ function LiveApprovals({
                       type="checkbox"
                       aria-label="Select all pending"
                       checked={allPendingSelected}
-                      disabled={loading || pending}
+                      disabled={loading || pending || !batchRows.length}
                       onChange={(event) =>
                         setSelected(
                           event.target.checked
-                            ? new Set(pendingRows.map((row) => row.id))
+                            ? new Set(batchRows.map((row) => row.id))
                             : new Set(),
                         )
                       }
@@ -684,7 +772,15 @@ function LiveApprovals({
                   >
                     {selectable && (
                       <td className="select-col">
-                        {row.status === "pending" && (
+                        {row.status === "pending" && row.reviewIndividually && (
+                          <span
+                            className="sr-only"
+                            title="Open this request to approve it"
+                          >
+                            Reviewed individually
+                          </span>
+                        )}
+                        {row.status === "pending" && !row.reviewIndividually && (
                           <label>
                             <input
                               type="checkbox"
@@ -941,6 +1037,12 @@ function LiveApprovals({
                 <code>{inspecting.id}</code>
               </dd>
             </dl>
+            {inspecting.summary && (
+              <ApprovalSummaryView
+                summary={inspecting.summary}
+                records={records}
+              />
+            )}
             <section className="approvals-payload">
               <h3>
                 {external
@@ -971,6 +1073,25 @@ function LiveApprovals({
               <p role="alert" className="notice danger">
                 {dialogError}
               </p>
+            )}
+            {canManage && unseen && (
+              <div className="notice warn" role="note">
+                <p>
+                  {details === "failed"
+                    ? "This request could not be read again, so what approving will do is not shown and what you see may be out of date."
+                    : "What approving this request will do could not be shown."}{" "}
+                  Check the record it names before you approve.
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={acknowledged}
+                    disabled={pending}
+                    onChange={(event) => setAcknowledged(event.target.checked)}
+                  />{" "}
+                  I checked this request another way
+                </label>
+              </div>
             )}
             {canManage &&
               inspecting.status === "pending" &&
@@ -1012,7 +1133,7 @@ function LiveApprovals({
                     <button
                       type="button"
                       className="primary"
-                      disabled={pending}
+                      disabled={pending || approveBlocked}
                       onClick={() => void approve(true)}
                     >
                       {pending ? "Approving…" : "Approve with edited input"}
@@ -1088,7 +1209,7 @@ function LiveApprovals({
                   <button
                     type="button"
                     className="primary"
-                    disabled={pending}
+                    disabled={pending || approveBlocked}
                     onClick={() => void approve(false)}
                   >
                     Approve

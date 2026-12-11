@@ -13,6 +13,17 @@ maintainer procedure in `CONTRIBUTING.md`.
 
 ### Added
 
+- **Support email channel** (ADR 0080). A customer's email opens a ticket or
+  joins the one it answers, and members and agents reply from the ticket's new
+  conversation view. Sends are queued, rechecked and recorded as ADR 0036
+  requires, an agent's send waits in the Approvals Inbox, and a workspace owner
+  turns the channel on from Support's app settings with no environment variable.
+  Adds the experimental `email.outbound` port with an optional AgentMail
+  adapter, `verifyStandardWebhook` in `@owneverything/core`, the
+  `support:send` and `support:manage` permissions (add them to a customer role
+  map), Support migration `0003`, and `approvalSummary` so an action can
+  describe a held request to its reviewer.
+  See [Support](docs/support.md#email-channel-adr-0080).
 - Ops alerts become Projects tasks, and owners connect a monitoring tool without server access (ADR 0079): a source names a project and a severity for automatic tasks, `ops.alert.linkTask` creates or links a task by hand, `ops.source.create` and `ops.source.rotateSecret` return a signing secret once and store it encrypted, and an alert is recorded even when Projects or Support is disabled. The new output fields have defaults, so a plugin that overrides an Ops action and returns the earlier shape still validates. See [Ops](docs/ops.md).
 - `POST /api/internal/tick`, the scale-to-zero replacement for a polling
   worker (ADR 0063). A scheduler signs each request with

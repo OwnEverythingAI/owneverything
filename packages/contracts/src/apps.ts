@@ -219,7 +219,14 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     starter: false,
     defaultEnabled: false,
     pluginNames: ["support"],
-    permissions: ["support:read", "support:write", "support:sla"],
+    permissions: [
+      "support:read",
+      "support:write",
+      "support:send",
+      "support:manage",
+      "support:sla",
+      "support:mail",
+    ],
     fields: [
       {
         key: "defaultSlaHours",
@@ -240,6 +247,28 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         label: "Webhook signing secret",
         type: "secret",
         description: "Secret used to sign outbound support webhook payloads.",
+      },
+      {
+        key: "emailInbox",
+        label: "Email inbox",
+        type: "string",
+        description:
+          "The mail provider inbox or sending address Support sends from and receives on.",
+        placeholder: "support@example.com",
+      },
+      {
+        key: "emailApiKey",
+        label: "Email provider API key",
+        type: "secret",
+        description:
+          "The mail provider API key Support sends replies with. Stored encrypted.",
+      },
+      {
+        key: "emailWebhookSecret",
+        label: "Email webhook signing secret",
+        type: "secret",
+        description:
+          "The signing secret of the mail provider webhook that delivers inbound mail.",
       },
     ],
   },

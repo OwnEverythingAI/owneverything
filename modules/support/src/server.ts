@@ -10,6 +10,7 @@ import {
   type ActionContext,
   type ServerPlugin,
 } from "@owneverything/core";
+import { EmailOutboundPort } from "@owneverything/contracts";
 import {
   AddTicketNote,
   ListTicketNotes,
@@ -55,6 +56,11 @@ import { installCannedReplies } from "./canned-replies.ts";
 import { installDashboard } from "./dashboard.ts";
 import { installTicketStats } from "./ticket-stats.ts";
 import { installTicketSearch } from "./ticket-search.ts";
+import { installMessages } from "./messages.ts";
+import { installEmailWorkerActions } from "./email-worker-actions.ts";
+import { runSupportEmailOnce } from "./email-worker.ts";
+import type { SupportEmailConfig } from "./email.ts";
+export type { SupportEmailConfig, SupportRolePermissions } from "./email.ts";
 
 /** Records a ticket mutation touched (ADR 0060): the ticket and its company. */
 const ticketTouches = (
@@ -65,7 +71,14 @@ const ticketTouches = (
   ticket.companyId ? { module: "crm", type: "company", id: ticket.companyId } : null,
 ];
 
-export const serverPlugin: ServerPlugin = {
+/**
+ * Support with its email channel (ADR 0080). Pass the installation's role map
+ * so the reply worker can recheck a sender's current grants; without it
+ * everything works except sending.
+ */
+export const createSupportServerPlugin = (
+  config: SupportEmailConfig = {},
+): ServerPlugin => ({
   manifest,
   migrate: migrateSupport,
   migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
@@ -79,6 +92,25 @@ export const serverPlugin: ServerPlugin = {
     installDashboard(context);
     installTicketStats(context);
     installTicketSearch(context);
+    installEmailWorkerActions(context, config, installMessages(context, config));
+    context.workers?.register(manifest.name, {
+      id: "email-replies",
+      description: "Send queued Support email replies.",
+      idleIntervalMs: 2000,
+      busyIntervalMs: 250,
+      readiness({ ports }) {
+        if (!config.rolePermissions)
+          return {
+            ready: false,
+            reason: "Support was composed without the installation role map",
+          };
+        if (!ports.get(EmailOutboundPort))
+          return { ready: false, reason: "No email adapter is composed" };
+        return { ready: true };
+      },
+      runOnce: ({ runtime, db, ports, organizationId, signal }) =>
+        runSupportEmailOnce({ runtime, db, ports }, organizationId, { signal }),
+    });
     const publish = eventPublisher(bus);
     const hasProjects = () => Boolean(actions.plugins.get("projects"));
     async function links(
@@ -271,6 +303,8 @@ export const serverPlugin: ServerPlugin = {
             subject: input.subject,
             companyId: input.companyId,
             projectId: input.projectId,
+            requesterEmail: input.requesterEmail?.toLowerCase() ?? null,
+            channel: input.channel ?? "internal",
             description: template.description,
             priority: template.priority,
             queue: route.queue,
@@ -399,6 +433,16 @@ export const serverPlugin: ServerPlugin = {
             ...(fields.queue !== undefined ? { queue: fields.queue } : {}),
             ...(fields.assigneeId !== undefined
               ? { assigneeId: fields.assigneeId }
+              : {}),
+            ...(fields.requesterEmail !== undefined
+              ? {
+                  requesterEmail: fields.requesterEmail?.toLowerCase() ?? null,
+                  // A contact matched on the old address no longer applies.
+                  ...(fields.requesterEmail?.toLowerCase() !==
+                  current.requesterEmail
+                    ? { requesterContactId: null }
+                    : {}),
+                }
               : {}),
             status: status.key,
             statusCategory: status.category,
@@ -650,4 +694,7 @@ export const serverPlugin: ServerPlugin = {
               .parse(await actions.invoke("projects.project.list", input, ctx)),
     });
   },
-};
+});
+
+/** Support without a role map: the email channel records mail but cannot send. */
+export const serverPlugin: ServerPlugin = createSupportServerPlugin();
