@@ -24,6 +24,7 @@ import { formatMinor } from "./money.ts";
 import { manifest } from "./index.ts";
 import { initialDeals } from "./demo-data.ts";
 import { fallbackPipeline, stageTone } from "./use-pipeline.ts";
+import { Owen } from "@owneverything/ui";
 
 const LazyLiveCrmPage = lazy(() =>
   import("./live-web.tsx").then((m) => ({ default: m.LiveCrmPage })),
@@ -49,7 +50,7 @@ const LazyCrmListPicker = lazy(() =>
 
 function CrmRecordsEmbedPage(props: WebEmbedRenderProps) {
   return (
-    <Suspense fallback={<p role="status">Loading CRM records…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM records…</p>}>
       <LazyCrmRecordsEmbed {...props} />
     </Suspense>
   );
@@ -57,7 +58,7 @@ function CrmRecordsEmbedPage(props: WebEmbedRenderProps) {
 
 function CrmRecordsPickerPage(props: WebEmbedPickerProps) {
   return (
-    <Suspense fallback={<p role="status">Loading CRM options…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM options…</p>}>
       <LazyCrmRecordsPicker {...props} />
     </Suspense>
   );
@@ -65,7 +66,7 @@ function CrmRecordsPickerPage(props: WebEmbedPickerProps) {
 
 function CrmListEmbedPage(props: WebEmbedRenderProps) {
   return (
-    <Suspense fallback={<p role="status">Loading CRM list…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM list…</p>}>
       <LazyCrmListEmbed {...props} />
     </Suspense>
   );
@@ -73,7 +74,7 @@ function CrmListEmbedPage(props: WebEmbedRenderProps) {
 
 function CrmListPickerPage(props: WebEmbedPickerProps) {
   return (
-    <Suspense fallback={<p role="status">Loading CRM list options…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM list options…</p>}>
       <LazyCrmListPicker {...props} />
     </Suspense>
   );
@@ -119,7 +120,7 @@ function validateCrmListEmbedConfig(
 
 function CrmRecordPage(props: RecordPageProps) {
   return (
-    <Suspense fallback={<p className="module-status" role="status">Loading record…</p>}>
+    <Suspense fallback={<p className="module-status" role="status"><Owen state="spin" className="oe-owen-inline" />Loading record…</p>}>
       <LazyCrmRecordView {...props} />
     </Suspense>
   );
@@ -127,7 +128,7 @@ function CrmRecordPage(props: RecordPageProps) {
 
 function CrmHomePage(props: ModulePageProps) {
   return (
-    <Suspense fallback={<p className="module-status" role="status">Loading CRM next steps…</p>}>
+    <Suspense fallback={<p className="module-status" role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM next steps…</p>}>
       <LazyCrmHome {...props} />
     </Suspense>
   );
@@ -136,7 +137,7 @@ function CrmHomePage(props: ModulePageProps) {
 const stages = ["Discovery", "Qualified", "Proposal", "Negotiation", "Won"];
 function CrmPage(props: ModulePageProps) {
   return props.actions ? (
-    <Suspense fallback={<p className="module-status crm-page-status" role="status">Loading CRM…</p>}>
+    <Suspense fallback={<p className="module-status crm-page-status" role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM…</p>}>
       <LazyLiveCrmPage {...props} actions={props.actions} />
     </Suspense>
   ) : (

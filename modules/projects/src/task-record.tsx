@@ -27,7 +27,7 @@ import {
   isUnavailable,
 } from "@owneverything/core/web";
 import type { ActionClient, RecordPageProps } from "@owneverything/core/web";
-import { Combobox, createIdempotencyKey } from "@owneverything/ui";
+import { Combobox, createIdempotencyKey, Owen } from "@owneverything/ui";
 import { MarkdownEditor } from "@owneverything/ui/editor";
 import { ListChecks } from "@phosphor-icons/react/ListChecks";
 import { initialTasks } from "./demo-data.ts";
@@ -325,6 +325,7 @@ function LiveTaskRecord({
   if (loading)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading task…
       </p>
     );
@@ -356,6 +357,7 @@ function LiveTaskRecord({
   if (!workflow)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading workflow…
       </p>
     );

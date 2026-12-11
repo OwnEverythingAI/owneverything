@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { z } from "zod";
 import { TaskCalendarResult, TaskQueryFilters } from "@owneverything/contracts";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { CaretLeft } from "@phosphor-icons/react/CaretLeft";
 import { CaretRight } from "@phosphor-icons/react/CaretRight";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
@@ -122,6 +122,7 @@ export function TaskCalendar({
   if (!mounted)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading deadline calendar…
       </p>
     );
@@ -356,6 +357,7 @@ export function TaskCalendar({
             })}
             {agenda.loading && (
               <p className="module-status" role="status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading day tasks…
               </p>
             )}

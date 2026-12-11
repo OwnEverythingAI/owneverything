@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { authRequest } from "../auth.ts";
 import { useHostContext } from "../context.ts";
+import { BrandMark } from "../shell/brand-mark.tsx";
 import "./auth.css";
 
 /** Mount at `/invite`: `createFileRoute("/invite")({ ...inviteRoute })`. */
@@ -52,7 +53,7 @@ function Invite() {
       <div className="auth-panel">
         <div className="auth-brand">
           <span className="brand-mark" aria-hidden="true">
-            O
+            <BrandMark />
           </span>
           OwnEverything
         </div>

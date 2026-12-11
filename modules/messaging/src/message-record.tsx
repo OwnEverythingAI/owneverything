@@ -10,6 +10,7 @@ import {
 import { Composer, type DraftStore } from "./composer.tsx";
 import { AUDIENCE, ReadOnlyNotice } from "./conversation.tsx";
 import { MessageCard, Timeline } from "./timeline.tsx";
+import { Owen } from "@owneverything/ui";
 
 export function MessageRecordView(props: RecordPageProps) {
   return props.actions ? (
@@ -105,6 +106,7 @@ function LiveMessage({
   if (!context)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading message…
       </p>
     );

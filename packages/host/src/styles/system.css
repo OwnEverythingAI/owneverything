@@ -51,18 +51,24 @@
   border-right: 1px solid var(--border);
   color: var(--muted);
 }
+/* The ink tile from the logo kit; it holds up on either theme's rail. */
 .brand-mark {
   display: grid;
+  flex: none;
   place-items: center;
   width: 26px;
   height: 26px;
   margin-top: 1px;
   border-radius: var(--r-md);
-  background: var(--text);
-  color: var(--bg);
-  font-size: var(--text-md);
-  font-weight: 700;
-  line-height: 1;
+  background: var(--brand-ink);
+  color: var(--brand-cream);
+}
+.brand-mark > svg {
+  width: 18px;
+  height: auto;
+}
+.brand-mark-accent {
+  fill: var(--brand-periwinkle);
 }
 /*
  * The scroll box is wider than the rail, so the label beside a link is not
@@ -1156,6 +1162,19 @@ select {
 .empty-state > :is(button, .button-link),
 .empty-state > p:has(> button) {
   margin-top: 12px;
+}
+/* Owen placed by hand in an empty state is not an icon tile. */
+.empty-state > svg.oe-owen {
+  margin: 0 0 12px;
+  color: var(--text);
+}
+.empty-state > svg.oe-owen-asleep {
+  color: var(--muted);
+}
+/* On a filled button his eyes and beak show the button's colour. */
+:is(button, .button-link).primary {
+  --owen-eye: var(--primary);
+  --owen-beak: var(--primary);
 }
 /* Not found and error pages: an empty state whose title is the page's h1. */
 .page-message > h1 {

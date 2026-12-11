@@ -18,7 +18,7 @@ import {
   type WebModule,
 } from "@owneverything/core/web";
 import { SupportDashboard, TicketRecord } from "@owneverything/contracts";
-import { AskAi } from "@owneverything/ui";
+import { AskAi, Owen } from "@owneverything/ui";
 import { createTicketsPrompt, ticketExamples } from "./ask-ai.ts";
 import {
   type Ticket,
@@ -551,6 +551,7 @@ function SupportWorkspace({
               ) : (
                 !deskError && (
                   <p role="status" className="module-status">
+                    <Owen state="spin" className="oe-owen-inline" />
                     Loading desk settings…
                   </p>
                 )
@@ -744,6 +745,7 @@ function SupportWorkspace({
           <div className="view-body" aria-busy={loading}>
             {loading && !rows.length && (
               <p role="status" className="module-status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading tickets…
               </p>
             )}

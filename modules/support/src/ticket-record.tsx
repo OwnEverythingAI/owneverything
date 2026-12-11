@@ -16,6 +16,7 @@ import {
   demoTickets,
   initialOptions,
 } from "./web-data.ts";
+import { Owen } from "@owneverything/ui";
 
 export function TicketRecordView({
   reference,
@@ -76,6 +77,7 @@ export function TicketRecordView({
   if (loading)
     return (
       <p role="status" className="module-status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading ticket…
       </p>
     );

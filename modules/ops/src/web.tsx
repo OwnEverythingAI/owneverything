@@ -25,6 +25,7 @@ import { AlertRecordView } from "./alert-record.tsx";
 import { AlertTable, type Alert } from "./alert-table.tsx";
 import { OpsHome } from "./home.tsx";
 import { severities, severityLabels } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 type Source = z.infer<typeof AlertSource>;
 const PAGE = 50;
@@ -437,6 +438,7 @@ function LiveOps({
             )}
             {!sources && !sourceError && (
               <p role="status" className="module-status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading alert sources…
               </p>
             )}
@@ -475,6 +477,7 @@ function LiveOps({
             )}
             {!shown && !error && (
               <p role="status" className="module-status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading alerts…
               </p>
             )}

@@ -901,3 +901,168 @@ form > .oe-ask-ai {
     font-size: var(--text-lg, 16px);
   }
 }
+
+/* Owen: his head takes the text colour and his eyes show the surface behind. */
+.oe-owen {
+  box-sizing: content-box;
+  flex: none;
+  overflow: visible;
+  padding: 0;
+  border-radius: 0;
+  background: none;
+}
+.oe-owen-ring {
+  stroke: var(--owen-eye, var(--bg, #ffffff));
+}
+.oe-owen-dot {
+  fill: var(--owen-eye, var(--bg, #ffffff));
+}
+.oe-owen-beak {
+  fill: var(--owen-beak, var(--owen-eye, var(--bg, #ffffff)));
+  stroke: var(--owen-beak, var(--owen-eye, var(--bg, #ffffff)));
+}
+.oe-owen-track {
+  opacity: 0.28;
+}
+.oe-owen :is(.oe-owen-eye, .oe-owen-arc) {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+.oe-owen-idle .oe-owen-eye {
+  animation: oe-owen-blink 2.8s cubic-bezier(0.2, 0, 0, 1) infinite;
+}
+.oe-owen-spin .oe-owen-arc {
+  animation: oe-owen-spin 0.9s linear infinite;
+}
+.oe-owen-spin .oe-owen-arc-r {
+  animation-direction: reverse;
+}
+.oe-owen-scan .oe-owen-pupil {
+  animation: oe-owen-scan 2.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+.oe-owen-pulse .oe-owen-eye {
+  animation: oe-owen-pulse 1.2s ease-in-out infinite;
+}
+.oe-owen-pulse .oe-owen-eye-r {
+  animation-delay: -0.6s;
+}
+.oe-owen-progress .oe-owen-fill {
+  transition: stroke-dashoffset 240ms var(--ease, ease);
+}
+/* Wink and startle play once and come to rest with both eyes open. */
+.oe-owen-wink .oe-owen-eye-r {
+  animation: oe-owen-wink 1.1s cubic-bezier(0.2, 0, 0, 1) 1;
+}
+.oe-owen-asleep .oe-owen-face {
+  animation: oe-owen-breathe 2.4s ease-in-out infinite alternate;
+}
+.oe-owen-startled .oe-owen-face {
+  animation: oe-owen-startle 1.1s ease-in-out 1;
+}
+@keyframes oe-owen-blink {
+  0%,
+  88%,
+  100% {
+    transform: scaleY(1);
+  }
+  93% {
+    transform: scaleY(0.08);
+  }
+}
+@keyframes oe-owen-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes oe-owen-scan {
+  0%,
+  12% {
+    transform: translateX(-3.5px);
+  }
+  44%,
+  62% {
+    transform: translateX(3.5px);
+  }
+  92%,
+  100% {
+    transform: translateX(-3.5px);
+  }
+}
+@keyframes oe-owen-pulse {
+  0%,
+  100% {
+    opacity: 0.3;
+    transform: scale(0.84);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes oe-owen-wink {
+  0%,
+  100% {
+    transform: scaleY(1);
+  }
+  25%,
+  70% {
+    transform: scaleY(0.08);
+  }
+}
+@keyframes oe-owen-breathe {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(1.4px);
+  }
+}
+@keyframes oe-owen-startle {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  12%,
+  44%,
+  76% {
+    transform: translateX(-2px);
+  }
+  28%,
+  60% {
+    transform: translateX(2px);
+  }
+}
+@keyframes oe-owen-soft {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.45;
+  }
+}
+/* With motion reduced Owen stays still; the two waiting states fade instead. */
+@media (prefers-reduced-motion: reduce) {
+  .oe-owen :is(.oe-owen-eye, .oe-owen-arc, .oe-owen-pupil, .oe-owen-face) {
+    animation: none;
+  }
+  .oe-owen-spin .oe-owen-arc,
+  .oe-owen-pulse .oe-owen-eye {
+    animation: oe-owen-soft 1.8s ease-in-out infinite alternate;
+  }
+  .oe-owen-progress .oe-owen-fill {
+    transition: none;
+  }
+}
+
+/* Owen at the start of a line of text, such as "Loading tickets…". */
+.oe-owen-inline {
+  margin-inline-end: 7px;
+  vertical-align: -4px;
+}
+
+/* A table that is still loading shows Owen beside the words. */
+.oe-table-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}

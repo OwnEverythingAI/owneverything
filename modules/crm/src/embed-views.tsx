@@ -23,6 +23,7 @@ import {
   type Entity,
 } from "./web-data.ts";
 import "./crm.css";
+import { Owen } from "@owneverything/ui";
 
 export const CrmRecordsEmbedConfigSchema = z.object({
   entity: z.enum(["company", "contact", "deal"]).default("deal"),
@@ -470,7 +471,7 @@ export function CrmListEmbed({
     );
   }
   if (loading && !list) {
-    return <p role="status">Loading CRM list…</p>;
+    return <p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM list…</p>;
   }
   if (error) {
     return <p role="alert">{error}</p>;
@@ -624,7 +625,7 @@ export function CrmListPicker({
   }, [actions]);
 
   if (loading) {
-    return <p role="status">Loading CRM lists…</p>;
+    return <p role="status"><Owen state="spin" className="oe-owen-inline" />Loading CRM lists…</p>;
   }
   if (lists.length === 0) {
     return (

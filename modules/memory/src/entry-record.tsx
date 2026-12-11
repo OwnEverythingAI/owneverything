@@ -19,6 +19,7 @@ import {
   parseTagsInput,
   scopeText,
 } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 const ACTOR_LABELS: Record<MemoryEntry["createdByKind"], string> = {
   user: "User",
@@ -271,6 +272,7 @@ export function EntryRecord({
   if (loading && !entry) {
     return (
       <p role="status" className="module-status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading knowledge entry…
       </p>
     );

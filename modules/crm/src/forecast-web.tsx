@@ -3,6 +3,7 @@ import type { z } from "zod";
 import { DealForecast } from "@owneverything/contracts";
 import { errorText, type ActionClient } from "@owneverything/core/web";
 import { formatMinor } from "./money.ts";
+import { Owen } from "@owneverything/ui";
 
 const thisMonth = () => {
   const now = new Date();
@@ -77,6 +78,7 @@ export function ForecastSummary({ actions, revision }: { actions: ActionClient; 
       )}
       {!data && !error && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading forecast…
         </p>
       )}

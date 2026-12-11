@@ -14,6 +14,7 @@ import { useMutation } from "./web-actions.ts";
 import { providerLabel } from "./web-connections.tsx";
 import { microUsd, usdText, type RunnerKind } from "./web-format.ts";
 import { RunnerOptions } from "./web-templates.tsx";
+import { Owen } from "@owneverything/ui";
 
 type Profile = z.infer<typeof AgentProfile>;
 type Connection = z.infer<typeof AgentConnection>;
@@ -310,6 +311,7 @@ export function AgentProfileEditor({
       </div>
       {loading && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading runner, triggers and limits…
         </p>
       )}

@@ -14,7 +14,7 @@ import {
   type ActionClient,
   type RecordPageProps,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { EventForm } from "./event-form.tsx";
 import { Markdown } from "./markdown.tsx";
 import {
@@ -162,6 +162,7 @@ function LiveEventRecord({
   if (loading && !event)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading event…
       </p>
     );

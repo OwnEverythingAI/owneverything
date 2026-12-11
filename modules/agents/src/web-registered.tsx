@@ -20,7 +20,7 @@ import {
   type ConfirmAction,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { listAgents, listAll, useMutation } from "./web-actions.ts";
 import {
   MCP_MEMORY_INTERVIEW_PROMPT,
@@ -253,6 +253,7 @@ export function RegisteredAgentsView({
         </header>
         <div className="view-body reading">
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading agent…
           </p>
         </div>
@@ -315,6 +316,7 @@ export function RegisteredAgentsView({
         )}
         {identities === null && !error && (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading agents…
           </p>
         )}

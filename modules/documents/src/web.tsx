@@ -8,6 +8,7 @@ import { manifest } from "./index.ts";
 import { documentSearch } from "./search-web.ts";
 import { DocumentRecordView } from "./document-record.tsx";
 import { LinkedDocumentsSection } from "./backlinks-list.tsx";
+import { Owen } from "@owneverything/ui";
 
 const Library = lazy(() => import("./library.tsx"));
 function Documents({
@@ -20,6 +21,7 @@ function Documents({
     <Suspense
       fallback={
         <p className="module-status document-library-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading document library…
         </p>
       }

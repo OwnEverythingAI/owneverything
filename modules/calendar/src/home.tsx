@@ -13,6 +13,7 @@ import {
   whenLabel,
   type Occurrence,
 } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 /** How many upcoming events the Home view lists after today's. */
 const UPCOMING = 20;
@@ -56,6 +57,7 @@ export function CalendarHome({ actions, records }: ModulePageProps) {
   if (!items)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading calendar…
       </p>
     );

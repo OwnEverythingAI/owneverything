@@ -6,6 +6,7 @@ import {
 } from "@owneverything/contracts";
 import { formatDateTime } from "@owneverything/core/web";
 import type { RecordPageProps } from "@owneverything/core/web";
+import { Owen } from "@owneverything/ui";
 
 export function ConfigurationRecordView({
   actions,
@@ -51,6 +52,7 @@ export function ConfigurationRecordView({
   if (!revision)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading published revision…
       </p>
     );

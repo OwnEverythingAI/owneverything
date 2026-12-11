@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { authRequest } from "../auth.ts";
 import { useHostContext } from "../context.ts";
+import { BrandMark } from "../shell/brand-mark.tsx";
 import { SetupForm } from "./setup-form.tsx";
 import "./auth.css";
 
@@ -54,7 +55,7 @@ function Login() {
       <div className="auth-panel">
         <div className="auth-brand">
           <span className="brand-mark" aria-hidden="true">
-            O
+            <BrandMark />
           </span>
           OwnEverything
         </div>

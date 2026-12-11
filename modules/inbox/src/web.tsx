@@ -13,7 +13,7 @@ import {
   type WebModule,
 } from "@owneverything/core/web";
 import { InboxSetup, InboxThread } from "@owneverything/contracts";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { manifest } from "./index.ts";
 import { InboxRecord } from "./web-record.tsx";
 import { MailboxSettings } from "./web-settings.tsx";
@@ -305,6 +305,7 @@ function InboxPage({
   );
   const loadingMailboxes = !setup && !error && (
     <p className="module-status" role="status">
+      <Owen state="spin" className="oe-owen-inline" />
       Loading mailboxes…
     </p>
   );
@@ -516,6 +517,7 @@ function InboxPage({
             )}
             {setup && !rows.length && loading && (
               <p className="module-status" role="status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading conversations…
               </p>
             )}

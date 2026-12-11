@@ -22,7 +22,7 @@ import {
   type ModulePageProps,
   type RecordNavigation,
 } from "@owneverything/core/web";
-import { AskAi } from "@owneverything/ui";
+import { AskAi, Owen } from "@owneverything/ui";
 import { addEntriesPrompt, entryExamples } from "./ask-ai.ts";
 import { MemoryInterviewDialog } from "./memory-interview.tsx";
 import {
@@ -412,6 +412,7 @@ export function KnowledgePanel({
       )}
       {loading && entries.length === 0 && (
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading entries…
         </p>
       )}

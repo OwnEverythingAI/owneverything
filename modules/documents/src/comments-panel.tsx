@@ -11,7 +11,7 @@ import {
   type ActionClient,
   type ConfirmAction,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import type { SelectionAnchor } from "@owneverything/ui/editor";
 import { X } from "@phosphor-icons/react/X";
 
@@ -477,6 +477,7 @@ export function CommentsPanel({
       )}
       {!threads ? (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading comments…
         </p>
       ) : !threads.length ? (

@@ -12,6 +12,7 @@ import { GearSix } from "@phosphor-icons/react/GearSix";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { actorName } from "./workflow-web.ts";
+import { Owen } from "@owneverything/ui";
 
 type Template = z.infer<typeof OnboardingTemplateConfiguration>;
 type Revision = z.infer<typeof ConfigurationRevision>;
@@ -169,6 +170,7 @@ export function OnboardingConfigurationEditor({
         )}
         {!ready && !error && (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading template…
           </p>
         )}

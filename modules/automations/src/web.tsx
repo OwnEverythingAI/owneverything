@@ -33,7 +33,7 @@ import {
   type RecordPageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { AskAi, Avatar, Combobox, type ComboboxOption } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox, type ComboboxOption, Owen } from "@owneverything/ui";
 import { automationExamples, createAutomationPrompt } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import {
@@ -1583,6 +1583,7 @@ function AutomationRecord({
   if (!state)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading automation…
       </p>
     );

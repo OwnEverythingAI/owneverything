@@ -14,6 +14,7 @@ import {
   type Desk,
 } from "./desk-model.ts";
 import { StatusLabel } from "./desk-web.tsx";
+import { Owen } from "@owneverything/ui";
 
 type Dashboard = z.infer<typeof SupportDashboard>;
 const slaLabels = {
@@ -97,6 +98,7 @@ export function QueueDashboard({
           </p>
         ) : !data ? (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading queue counts…
           </p>
         ) : (

@@ -4,6 +4,7 @@ import { errorText, type RecordPageProps } from "@owneverything/core/web";
 import { InboxResult, InboxThreadDetail } from "@owneverything/contracts";
 import { CannedReplyPicker, missingText } from "./canned-replies-web.tsx";
 import { retryKey } from "./web-data.ts";
+import { Owen } from "@owneverything/ui";
 
 type Detail = z.infer<typeof InboxThreadDetail>;
 /** The bare address from a `Name <address>` header value. */
@@ -84,6 +85,7 @@ export function InboxCannedReplies({
       {!detail ? (
         !error && (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading conversation…
           </p>
         )

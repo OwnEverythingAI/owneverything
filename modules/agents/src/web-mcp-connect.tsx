@@ -26,6 +26,7 @@ import {
   resolvePresetPermissions,
   type McpAccessPreset,
 } from "./mcp-connect-model.ts";
+import { Owen } from "@owneverything/ui";
 
 type Identity = z.infer<typeof AgentIdentity>;
 type Credential = z.infer<typeof AgentCredential>;
@@ -542,6 +543,7 @@ export function McpConnectView({
                 </div>
               ) : loading ? (
                 <p className="module-status" role="status">
+                  <Owen state="spin" className="oe-owen-inline" />
                   Loading connections…
                 </p>
               ) : (

@@ -11,7 +11,7 @@ import {
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { formatMinor, formatMinorCompact } from "./money.ts";
 import {
   familyOf,
@@ -396,7 +396,7 @@ function BoardColumn({
           </li>
         ))}
       </ul>
-      {column.loading && <p role="status" className="record-caption">Loading…</p>}
+      {column.loading && <p role="status" className="record-caption"><Owen state="spin" className="oe-owen-inline" />Loading…</p>}
       {!column.loading && !column.rows.length && <p className="crm-column-empty">No deals</p>}
       {column.cursor && (
         <button

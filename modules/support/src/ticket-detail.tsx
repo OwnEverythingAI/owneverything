@@ -21,7 +21,7 @@ import {
   TicketRecord,
   TicketRelations,
 } from "@owneverything/contracts";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import {
   type Ticket,
   type Note,
@@ -471,6 +471,7 @@ export function TicketDetail({
         </div>
         {notesLoading ? (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading notes…
           </p>
         ) : (

@@ -10,7 +10,7 @@ import {
   type ActionClient,
   type RecordPageProps,
 } from "@owneverything/core/web";
-import { Combobox, type ComboboxOption } from "@owneverything/ui";
+import { Combobox, type ComboboxOption, Owen } from "@owneverything/ui";
 import { kindLabels, Moment, StateBadge } from "./web-shared.tsx";
 
 type Detail = z.infer<typeof GitHubItemDetail>;
@@ -96,6 +96,7 @@ export function GitHubItemRecord({
   if (loading && !item)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading GitHub record…
       </p>
     );

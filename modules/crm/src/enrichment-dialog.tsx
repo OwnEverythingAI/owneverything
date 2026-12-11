@@ -6,7 +6,7 @@ import {
   CrmEnrichmentJob,
 } from "@owneverything/contracts";
 import { errorText, type ActionClient, type ModulePageProps } from "@owneverything/core/web";
-import { createIdempotencyKey } from "@owneverything/ui";
+import { createIdempotencyKey, Owen } from "@owneverything/ui";
 import { recordCount } from "./web-data.ts";
 
 export const MAX_ENRICH_BATCH = 50;
@@ -368,7 +368,7 @@ export function EnrichConfirmDialog({
               aria-label="Agent research"
             >
               <h3>Agent research</h3>
-              {agentsLoading && <p className="record-caption">Loading agent profiles…</p>}
+              {agentsLoading && <p className="record-caption"><Owen state="spin" className="oe-owen-inline" />Loading agent profiles…</p>}
               {!agentsLoading && agentsNotice && (
                 <p className="record-caption" role="status">
                   {agentsNotice}

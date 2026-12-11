@@ -11,6 +11,7 @@ import {
 } from "@owneverything/core/web";
 import { MessageCard, type Viewer } from "./message-card.tsx";
 import { mergeMessages, type Message } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 export { MessageCard } from "./message-card.tsx";
 
@@ -315,6 +316,7 @@ export function Timeline({
             </div>
           ) : (
             <p className="module-status" role="status">
+              <Owen state="spin" className="oe-owen-inline" />
               Loading messages…
             </p>
           ))}

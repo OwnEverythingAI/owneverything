@@ -7,7 +7,7 @@ import type {
   ModulePageProps,
   RecordPageProps,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { z } from "zod";
 import {
   ProjectRecord,
@@ -53,7 +53,7 @@ const LazyProjectsEmbedPicker = lazy(() =>
 
 function ProjectsIssuesEmbedPage(props: WebEmbedRenderProps) {
   return (
-    <Suspense fallback={<p role="status">Loading Projects tasks…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading Projects tasks…</p>}>
       <LazyProjectsIssuesEmbed {...props} />
     </Suspense>
   );
@@ -61,7 +61,7 @@ function ProjectsIssuesEmbedPage(props: WebEmbedRenderProps) {
 
 function ProjectsEmbedPickerPage(props: WebEmbedPickerProps) {
   return (
-    <Suspense fallback={<p role="status">Loading embed options…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading embed options…</p>}>
       <LazyProjectsEmbedPicker {...props} />
     </Suspense>
   );
@@ -94,7 +94,7 @@ function validateIssuesEmbedConfig(
 
 function TaskRecordPage(props: RecordPageProps) {
   return (
-    <Suspense fallback={<p role="status">Loading task…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading task…</p>}>
       <LazyTaskRecordView {...props} />
     </Suspense>
   );
@@ -119,7 +119,7 @@ const ownerName = (initials: string) => [...initials].join(" ");
 
 function ProjectsPage(props: ModulePageProps) {
   return props.actions ? (
-    <Suspense fallback={<p role="status">Loading projects…</p>}>
+    <Suspense fallback={<p role="status"><Owen state="spin" className="oe-owen-inline" />Loading projects…</p>}>
       <ProjectWorkspace {...props} actions={props.actions} />
     </Suspense>
   ) : (

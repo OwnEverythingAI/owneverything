@@ -25,7 +25,7 @@ import {
   type ModulePageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 
 export const approvalsManifest: PluginManifest = {
   name: "approvals",
@@ -737,6 +737,7 @@ function LiveApprovals({
         )}
         {loading && rows.length === 0 && (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading approvals…
           </p>
         )}
@@ -760,12 +761,12 @@ function LiveApprovals({
               </>
             ) : status === "pending" ? (
               <>
-                <CheckCircle size={20} aria-hidden />
+                <Owen size={40} />
                 <h2>No pending approvals</h2>
                 <p>
-                  When an agent tries an action its autonomy policy marks for
-                  review, it waits here until someone with approval access
-                  approves or rejects it.
+                  Owen is keeping watch. When an agent tries an action its
+                  autonomy policy marks for review, it waits here until someone
+                  with approval access approves or rejects it.
                 </p>
                 <a className="button-link" href="/agents">
                   Review agent policies

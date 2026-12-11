@@ -27,6 +27,7 @@ import {
   filterEnabledModules,
   useHostContext,
 } from "./context.ts";
+import { Owen } from "@owneverything/ui";
 
 /**
  * The unified in-app notification list (ADR 0054). Core owns the store and the
@@ -589,6 +590,7 @@ function LiveInbox({
   const isEmpty = !rows.length && !loading && !error;
   const loadingStatus = loading && !rows.length && (
     <p role="status" className="module-status">
+      <Owen state="spin" className="oe-owen-inline" />
       Loading notifications…
     </p>
   );
@@ -753,7 +755,7 @@ function LiveInbox({
                 {filtered ? (
                   <FunnelSimple size={20} aria-hidden />
                 ) : (
-                  <Bell size={20} aria-hidden />
+                  <Owen state="asleep" size={40} />
                 )}
                 <h2>{emptyTitle}</h2>
                 <p>{emptyText}</p>

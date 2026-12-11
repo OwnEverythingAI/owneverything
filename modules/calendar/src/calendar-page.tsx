@@ -47,6 +47,7 @@ import {
   type Occurrence,
   type View,
 } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 /** One hour of the week timeline; calendar.css reads it as `--calendar-hour`. */
 const HOUR_PX = 44;
@@ -384,6 +385,7 @@ function LiveCalendar({
     </p>
   ) : (
     <p className="module-status" role="status">
+      <Owen state="spin" className="oe-owen-inline" />
       Loading calendar…
     </p>
   );

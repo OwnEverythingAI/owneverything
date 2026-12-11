@@ -10,7 +10,7 @@ import {
 } from "@owneverything/contracts";
 import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { OnboardingConfigurationEditor } from "./configuration-web.tsx";
 import { Progress } from "./issue-views.tsx";
 import { localDate } from "./use-task-query.ts";
@@ -396,6 +396,7 @@ export function ProjectPortfolio({
         )}
         {!rows.length && loading && (
           <p className="module-status projects-view-notice" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading projects…
           </p>
         )}

@@ -14,7 +14,7 @@ import {
   type ActionClient,
   type ConfirmAction,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { CalendarX } from "@phosphor-icons/react/CalendarX";
 import { Eye } from "@phosphor-icons/react/Eye";
 import { Lock } from "@phosphor-icons/react/Lock";
@@ -405,6 +405,7 @@ function Subscription({
       {feed === undefined ? (
         !error && (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading subscription link…
           </p>
         )
@@ -631,6 +632,7 @@ function Sharing({
         </p>
       ) : (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading sharing…
         </p>
       )}

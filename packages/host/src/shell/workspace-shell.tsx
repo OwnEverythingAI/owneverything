@@ -34,6 +34,7 @@ import { HOST_MODULE_NAMES } from "../context.ts";
 import { LIVE_INVALIDATION_EVENT, type InvalidationHint } from "../live-sync.ts";
 import { sanitizeExternalDeepLinkUrl } from "../records/external-links-section.tsx";
 import { useActionClient } from "../use-action-client.ts";
+import { BrandMark } from "./brand-mark.tsx";
 import { WorkspaceSearch } from "../search/workspace-search.tsx";
 
 type Theme = "system" | "light" | "dark";
@@ -472,7 +473,7 @@ export function WorkspaceShell({
     >
       <div className="app-rail">
         <Link to="/" className="brand-mark" aria-label="OwnEverything home">
-          O
+          <BrandMark />
         </Link>
         <nav aria-label="Main navigation">
           <Link

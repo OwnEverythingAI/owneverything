@@ -87,6 +87,7 @@ import {
 } from "./catalog-model.ts";
 import { useHostContext, type WorkspaceStatus } from "./context.ts";
 import { WorkspaceDialog } from "./shell/workspace-dialog.tsx";
+import { Owen } from "@owneverything/ui";
 
 export {
   APP_CATEGORY_LABELS,
@@ -2141,6 +2142,7 @@ export function CatalogContent({
               )}
               {loading && (
                 <span role="status" className="view-header-meta">
+                  <Owen state="spin" className="oe-owen-inline" />
                   Loading…
                 </span>
               )}
@@ -2164,7 +2166,7 @@ export function CatalogContent({
               <h1 id="catalog-title" ref={titleRef} tabIndex={-1}>
                 App Catalog
               </h1>
-              {loading && <p role="status">Loading…</p>}
+              {loading && <p role="status"><Owen state="spin" className="oe-owen-inline" />Loading…</p>}
             </div>
             <div className="toolbar-actions">
               {search}
@@ -3363,6 +3365,7 @@ export function CatalogContent({
             <h3>Recent webhook deliveries</h3>
             {loadingDeliveries ? (
               <p role="status" className="module-status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading deliveries…
               </p>
             ) : deliveries.length === 0 ? (

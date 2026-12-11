@@ -13,7 +13,7 @@ import type {
   WebEmbedPickerProps,
   WebEmbedRenderProps,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { OverdueMark, PriorityIcon } from "./priority-icon.tsx";
 import { localDate } from "./use-task-query.ts";
 import {
@@ -174,6 +174,7 @@ export function ProjectsIssuesEmbed({
   if (loading && rows.length === 0) {
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading tasks…
       </p>
     );

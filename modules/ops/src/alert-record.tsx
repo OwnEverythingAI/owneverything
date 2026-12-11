@@ -14,7 +14,7 @@ import {
   isUnavailable,
   type RecordPageProps,
 } from "@owneverything/core/web";
-import { Combobox } from "@owneverything/ui";
+import { Combobox, Owen } from "@owneverything/ui";
 import { SeverityBadge, StatusBadge, type Alert } from "./alert-table.tsx";
 
 type Ticket = z.infer<typeof TicketRecord>;
@@ -153,6 +153,7 @@ export function AlertRecordView({
   if (!alert && loading)
     return (
       <p role="status" className="module-status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading alert…
       </p>
     );

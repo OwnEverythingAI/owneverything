@@ -10,6 +10,7 @@ import {
 import { listAgents, useMutation } from "./web-actions.ts";
 import { RUNNER_LABEL, count, money, plural } from "./web-format.ts";
 import { Moment } from "./web-parts.tsx";
+import { Owen } from "@owneverything/ui";
 
 type Run = z.infer<typeof AgentRun>;
 type Dialog = NonNullable<ModulePageProps["Dialog"]>;
@@ -196,6 +197,7 @@ export function AgentRunHistory({
       )}
       {runs === null && !error && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading runs…
         </p>
       )}
@@ -272,6 +274,7 @@ export function AgentRunsView({
         )}
         {runs === null && !error && (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading runs…
           </p>
         )}

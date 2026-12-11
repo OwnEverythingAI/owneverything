@@ -19,7 +19,7 @@ import {
   WorkspaceMember,
 } from "@owneverything/contracts";
 import { z } from "zod";
-import { AskAi } from "@owneverything/ui";
+import { AskAi, Owen } from "@owneverything/ui";
 import {
   addTasksPrompt,
   planProjectPrompt,
@@ -920,6 +920,7 @@ export function LiveProjectsPage({
       )}
       {loading && !project ? (
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading projects…
         </p>
       ) : error && !project ? null : !project ? (

@@ -13,6 +13,7 @@ import {
   useLiveRevision,
   type Item,
 } from "./web-shared.tsx";
+import { Owen } from "@owneverything/ui";
 
 /** How many open pull requests Home lists; the GitHub page has them all. */
 const HOME_ROWS = 10;
@@ -90,6 +91,7 @@ export function LinkedGitHubSection({
   if (!rows)
     return (
       <p className="record-caption" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading linked GitHub records…
       </p>
     );
@@ -182,6 +184,7 @@ export function GitHubHome({ actions, records }: ModulePageProps) {
   if (!data)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading GitHub…
       </p>
     );

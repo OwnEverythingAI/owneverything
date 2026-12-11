@@ -7,6 +7,7 @@ import {
 } from "@owneverything/core/web";
 import type { z } from "zod";
 import type { Options, Ticket } from "./web-data.ts";
+import { Owen } from "@owneverything/ui";
 
 type Row = z.infer<typeof TaskSearchRow>;
 const today = () => {
@@ -86,6 +87,7 @@ export function LinkedTasks({
       </div>
       {loading ? (
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading linked tasks…
         </p>
       ) : rows.length ? (

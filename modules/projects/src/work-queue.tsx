@@ -7,7 +7,7 @@ import {
 } from "@owneverything/contracts";
 import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
-import { Avatar, Popover } from "@owneverything/ui";
+import { Avatar, Popover, Owen } from "@owneverything/ui";
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { ListChecks } from "@phosphor-icons/react/ListChecks";
@@ -753,6 +753,7 @@ function LiveWorkQueue({
         !queue.error &&
         (queue.loading ? (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading work…
           </p>
         ) : (

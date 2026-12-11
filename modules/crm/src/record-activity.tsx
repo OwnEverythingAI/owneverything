@@ -20,6 +20,7 @@ import { LookupSelect } from "./lookup-select.tsx";
 import { Markdown } from "./markdown.tsx";
 import { useMembers } from "./use-members.ts";
 import { sentenceCase } from "./web-data.ts";
+import { Owen } from "@owneverything/ui";
 
 type Entry = z.infer<typeof TimelinePage>["entries"][number];
 type Activity = z.infer<typeof ActivityRecord>;
@@ -289,7 +290,7 @@ export function RecordActivity({
           ),
         )}
       </ol>
-      {loading && !unifiedRows.length && <p role="status" className="module-status">Loading activity…</p>}
+      {loading && !unifiedRows.length && <p role="status" className="module-status"><Owen state="spin" className="oe-owen-inline" />Loading activity…</p>}
       {!loading && !unifiedRows.length && !error && (
         <p className="record-caption">No activity yet.</p>
       )}

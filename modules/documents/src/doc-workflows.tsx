@@ -15,7 +15,7 @@ import type {
   ModulePageProps,
   RecordNavigation,
 } from "@owneverything/core/web";
-import { createIdempotencyKey, useToast } from "@owneverything/ui";
+import { createIdempotencyKey, useToast, Owen } from "@owneverything/ui";
 import type { Doc } from "./web-shared.ts";
 
 const workflowMarked = new Marked();
@@ -512,6 +512,7 @@ export function DocToIssuesDialog({
 
       {loading && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading projects…
         </p>
       )}

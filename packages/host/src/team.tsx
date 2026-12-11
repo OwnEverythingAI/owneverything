@@ -15,7 +15,7 @@ import {
   type ModulePageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 
 type Member = z.infer<typeof TeamMember>;
 type Invite = z.infer<typeof Invitation>;
@@ -300,6 +300,7 @@ function TeamAdmin({
       <div className="view-body" aria-busy={busy}>
         {!members && !error && (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading team…
           </p>
         )}

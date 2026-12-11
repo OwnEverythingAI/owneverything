@@ -16,6 +16,7 @@ import {
   type VisibilityState,
 } from "@tanstack/react-table";
 import { useMemo, useState, type ReactNode } from "react";
+import { Owen } from "./owen.tsx";
 import { Popover } from "./popover.tsx";
 
 export type DataTableAggregation = "count" | "sum" | "avg" | "min" | "max";
@@ -475,7 +476,10 @@ export function DataTable<TData>({
                   colSpan={table.getVisibleLeafColumns().length}
                   className="oe-table-empty"
                 >
-                  Loading…
+                  <span className="oe-table-loading">
+                    <Owen state="spin" />
+                    Loading…
+                  </span>
                 </td>
               </tr>
             ) : rows.length === 0 ? (

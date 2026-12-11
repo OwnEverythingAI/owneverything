@@ -13,6 +13,8 @@ import { Route as IndexRouteImport } from './routes/index'
 import { Route as ModuleRouteImport } from './routes/$module'
 import { Route as InviteRouteImport } from './routes/invite'
 import { Route as LoginRouteImport } from './routes/login'
+import { Route as OttoRouteImport } from './routes/otto'
+import { Route as OwenRouteImport } from './routes/owen'
 import { Route as DotwellKnownJwksDotjsonRouteImport } from './routes/[.]well-known.jwks[.]json'
 import { Route as DotwellKnownOauthAuthorizationServerRouteImport } from './routes/[.]well-known.oauth-authorization-server'
 import { Route as DotwellKnownOauthProtectedResourceRouteImport } from './routes/[.]well-known.oauth-protected-resource'
@@ -60,6 +62,16 @@ const InviteRoute = InviteRouteImport.update({
 const LoginRoute = LoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OttoRoute = OttoRouteImport.update({
+  id: '/otto',
+  path: '/otto',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OwenRoute = OwenRouteImport.update({
+  id: '/owen',
+  path: '/owen',
   getParentRoute: () => rootRouteImport,
 } as any)
 const DotwellKnownJwksDotjsonRoute = DotwellKnownJwksDotjsonRouteImport.update({
@@ -213,6 +225,8 @@ export interface FileRoutesByFullPath {
   '/$module': typeof ModuleRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/otto': typeof OttoRoute
+  '/owen': typeof OwenRoute
   '/.well-known/jwks.json': typeof DotwellKnownJwksDotjsonRoute
   '/.well-known/oauth-authorization-server': typeof DotwellKnownOauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof DotwellKnownOauthProtectedResourceRouteWithChildren
@@ -247,6 +261,8 @@ export interface FileRoutesByTo {
   '/$module': typeof ModuleRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/otto': typeof OttoRoute
+  '/owen': typeof OwenRoute
   '/.well-known/jwks.json': typeof DotwellKnownJwksDotjsonRoute
   '/.well-known/oauth-authorization-server': typeof DotwellKnownOauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof DotwellKnownOauthProtectedResourceRouteWithChildren
@@ -282,6 +298,8 @@ export interface FileRoutesById {
   '/$module': typeof ModuleRoute
   '/invite': typeof InviteRoute
   '/login': typeof LoginRoute
+  '/otto': typeof OttoRoute
+  '/owen': typeof OwenRoute
   '/.well-known/jwks.json': typeof DotwellKnownJwksDotjsonRoute
   '/.well-known/oauth-authorization-server': typeof DotwellKnownOauthAuthorizationServerRoute
   '/.well-known/oauth-protected-resource': typeof DotwellKnownOauthProtectedResourceRouteWithChildren
@@ -318,6 +336,8 @@ export interface FileRouteTypes {
     | '/$module'
     | '/invite'
     | '/login'
+    | '/otto'
+    | '/owen'
     | '/.well-known/jwks.json'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
@@ -352,6 +372,8 @@ export interface FileRouteTypes {
     | '/$module'
     | '/invite'
     | '/login'
+    | '/otto'
+    | '/owen'
     | '/.well-known/jwks.json'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
@@ -386,6 +408,8 @@ export interface FileRouteTypes {
     | '/$module'
     | '/invite'
     | '/login'
+    | '/otto'
+    | '/owen'
     | '/.well-known/jwks.json'
     | '/.well-known/oauth-authorization-server'
     | '/.well-known/oauth-protected-resource'
@@ -421,6 +445,8 @@ export interface RootRouteChildren {
   ModuleRoute: typeof ModuleRoute
   InviteRoute: typeof InviteRoute
   LoginRoute: typeof LoginRoute
+  OttoRoute: typeof OttoRoute
+  OwenRoute: typeof OwenRoute
   DotwellKnownJwksDotjsonRoute: typeof DotwellKnownJwksDotjsonRoute
   DotwellKnownOauthAuthorizationServerRoute: typeof DotwellKnownOauthAuthorizationServerRoute
   DotwellKnownOauthProtectedResourceRoute: typeof DotwellKnownOauthProtectedResourceRouteWithChildren
@@ -474,6 +500,20 @@ declare module '@tanstack/react-router' {
       path: '/login'
       fullPath: '/login'
       preLoaderRoute: typeof LoginRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/otto': {
+      id: '/otto'
+      path: '/otto'
+      fullPath: '/otto'
+      preLoaderRoute: typeof OttoRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/owen': {
+      id: '/owen'
+      path: '/owen'
+      fullPath: '/owen'
+      preLoaderRoute: typeof OwenRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/.well-known/jwks.json': {
@@ -721,6 +761,8 @@ const rootRouteChildren: RootRouteChildren = {
   ModuleRoute: ModuleRoute,
   InviteRoute: InviteRoute,
   LoginRoute: LoginRoute,
+  OttoRoute: OttoRoute,
+  OwenRoute: OwenRoute,
   DotwellKnownJwksDotjsonRoute: DotwellKnownJwksDotjsonRoute,
   DotwellKnownOauthAuthorizationServerRoute:
     DotwellKnownOauthAuthorizationServerRoute,

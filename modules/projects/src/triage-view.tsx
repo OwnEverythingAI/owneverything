@@ -13,6 +13,7 @@ import {
   Combobox,
   filterComboboxOptions,
   Popover,
+  Owen,
 } from "@owneverything/ui";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { DotsThree } from "@phosphor-icons/react/DotsThree";
@@ -263,6 +264,7 @@ export function TriageView({
         )}
         {loading && !rows.length ? (
           <p role="status" className="module-status projects-view-notice">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading triage queue…
           </p>
         ) : error && !rows.length ? null : !rows.length ? (

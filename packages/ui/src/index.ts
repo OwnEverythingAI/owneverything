@@ -45,6 +45,7 @@ export {
   useOptimisticMutation,
   type OptimisticMutationOptions,
 } from "./optimistic-mutation.ts";
+export { Owen, type OwenProps, type OwenState } from "./owen.tsx";
 export {
   Popover,
   resolvePopoverPortalRoot,

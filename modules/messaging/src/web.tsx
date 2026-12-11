@@ -23,7 +23,7 @@ import {
   type ModulePageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { Avatar, Combobox } from "@owneverything/ui";
+import { Avatar, Combobox, Owen } from "@owneverything/ui";
 import { manifest } from "./index.ts";
 import { Dialog } from "./controls.tsx";
 import type { DraftStore } from "./composer.tsx";
@@ -587,6 +587,7 @@ function MessagingWorkspace({
         ) : !listed ? (
           !error && (
             <p className="module-status" role="status">
+              <Owen state="spin" className="oe-owen-inline" />
               Loading conversations…
             </p>
           )

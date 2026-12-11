@@ -18,7 +18,7 @@ import {
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { AskAi, Avatar, Combobox, Popover } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox, Popover, Owen } from "@owneverything/ui";
 import { addTasksPrompt, taskExamples } from "./ask-ai.ts";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { Kanban } from "@phosphor-icons/react/Kanban";
@@ -1544,6 +1544,7 @@ export function IssueTracker({
             )
           ) : loading ? (
             <p role="status" className="module-status projects-view-notice">
+              <Owen state="spin" className="oe-owen-inline" />
               Loading tasks…
             </p>
           ) : (

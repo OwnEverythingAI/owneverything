@@ -18,7 +18,7 @@ import {
   type ActionClient,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { AskAi } from "@owneverything/ui";
+import { AskAi, Owen } from "@owneverything/ui";
 import { cannedReplyExamples, writeCannedRepliesPrompt } from "./ask-ai.ts";
 import { retryKey } from "./web-data.ts";
 
@@ -210,6 +210,7 @@ export function CannedReplies({
         )}
         {loading ? (
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading canned replies…
           </p>
         ) : error && !rows.length ? null : !rows.length ? (

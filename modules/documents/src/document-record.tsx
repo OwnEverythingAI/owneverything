@@ -5,6 +5,7 @@ import { isUnavailable, type RecordPageProps } from "@owneverything/core/web";
 import { BacklinkList } from "./backlinks-list.tsx";
 import { PageEditor } from "./page-editor.tsx";
 import { download, type Doc } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 export function DocumentRecordView({
   reference,
@@ -49,6 +50,7 @@ export function DocumentRecordView({
     if (!error)
       return (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading document…
         </p>
       );

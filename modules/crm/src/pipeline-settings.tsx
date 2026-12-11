@@ -14,6 +14,7 @@ import {
 import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { Trash } from "@phosphor-icons/react/Trash";
 import type { Pipeline } from "./use-pipeline.ts";
+import { Owen } from "@owneverything/ui";
 
 type State = z.infer<typeof CrmConfigurationState>;
 type Preview = z.infer<typeof CrmPipelinePreview>;
@@ -86,6 +87,7 @@ export function PipelineSettings({
           </p>
         ) : (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading pipeline…
           </p>
         )}

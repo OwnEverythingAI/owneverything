@@ -14,6 +14,7 @@ import { ArrowUp } from "@phosphor-icons/react/ArrowUp";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { Trash } from "@phosphor-icons/react/Trash";
 import { categoryNames, type StatusCategory, type Workflow } from "./workflow-web.ts";
+import { Owen } from "@owneverything/ui";
 
 type Draft = {
   statuses: { key: string; name: string; category: StatusCategory; added: boolean }[];
@@ -174,6 +175,7 @@ export function WorkflowEditor({
           {!draft ? (
             busy && (
               <p className="module-status" role="status">
+                <Owen state="spin" className="oe-owen-inline" />
                 Loading workflow…
               </p>
             )

@@ -8,6 +8,7 @@ import type {
   EditorBubbleAction,
   SelectionAnchor,
 } from "@owneverything/ui/editor";
+import { Owen } from "@owneverything/ui";
 
 const Editor = lazy(() =>
   import("./page-editor-content.tsx").then((module) => ({
@@ -33,7 +34,7 @@ export interface PageEditorProps {
 
 export function PageEditor(props: PageEditorProps) {
   return (
-    <Suspense fallback={<p>Loading page…</p>}>
+    <Suspense fallback={<p><Owen state="spin" className="oe-owen-inline" />Loading page…</p>}>
       <Editor {...props} />
     </Suspense>
   );

@@ -9,7 +9,7 @@ import {
 } from "@tanstack/react-router";
 import { useMemo, useState, type ReactNode } from "react";
 import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
-import { ToastProvider } from "@owneverything/ui";
+import { Owen, ToastProvider } from "@owneverything/ui";
 import "@owneverything/ui/styles.css";
 import type { WebModule } from "@owneverything/core/web";
 import { WorkspaceShell, themeScript } from "../shell/workspace-shell.tsx";
@@ -44,13 +44,19 @@ export const rootRoute = createRootRouteWithContext<HostRouterContext>()({
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "OwnEverything" },
     ],
-    links: [{ rel: "stylesheet", href: stylesheet }],
+    links: [
+      { rel: "stylesheet", href: stylesheet },
+      { rel: "icon", href: "/favicon.ico", sizes: "48x48" },
+      { rel: "icon", href: "/favicon.svg", type: "image/svg+xml" },
+      { rel: "apple-touch-icon", href: "/apple-touch-icon.png" },
+    ],
   }),
   shellComponent: Root,
   component: Workspace,
   notFoundComponent: () => (
     <section className="module-page" aria-labelledby="not-found-title">
       <div className="empty-state page-message">
+        <Owen state="scan" size={48} />
         <h1 id="not-found-title">Page not found</h1>
         <p>
           This page does not exist, or its app is not enabled in this
@@ -65,6 +71,7 @@ export const rootRoute = createRootRouteWithContext<HostRouterContext>()({
   errorComponent: ({ reset }) => (
     <section className="module-page" aria-labelledby="error-title">
       <div className="empty-state page-message" role="alert">
+        <Owen state="startled" size={48} />
         <h1 id="error-title">Something went wrong</h1>
         <p>This page could not be shown. Try loading it again.</p>
         <button className="primary" onClick={reset} type="button">

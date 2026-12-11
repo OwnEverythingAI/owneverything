@@ -14,7 +14,7 @@ import {
   type ConfirmAction,
   type ModulePageProps,
 } from "@owneverything/core/web";
-import { AskAi } from "@owneverything/ui";
+import { AskAi, Owen } from "@owneverything/ui";
 import { pageExamples, writePagePrompt } from "./ask-ai.ts";
 import { CreateEntry } from "./create-entry.tsx";
 import { CreateSpace } from "./create-space.tsx";
@@ -591,6 +591,7 @@ export default function Library({
               <div className="view-body document-library" ref={libraryRef}>
                 {!rows.length && busy && (
                   <p className="module-status document-library-status" role="status">
+                    <Owen state="spin" className="oe-owen-inline" />
                     Loading documents…
                   </p>
                 )}
@@ -690,6 +691,7 @@ export default function Library({
         </>
       ) : spacesState === "loading" ? (
         <p className="module-status document-library-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading document spaces…
         </p>
       ) : spacesState === "failed" ? (

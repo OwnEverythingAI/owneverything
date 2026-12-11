@@ -2,6 +2,7 @@ import { lazy, Suspense, useState } from "react";
 import { needsSourceEditor } from "./markdown-content.ts";
 import type { PageEditorProps } from "./page-editor.tsx";
 import "./page-editor.css";
+import { Owen } from "@owneverything/ui";
 
 // Loading the document engine should not slow down CRM, Projects, or the shell.
 const RichTextEditor = lazy(() =>
@@ -48,7 +49,7 @@ export function PageEditor(props: PageEditorProps) {
         </>
       ) : (
         <Suspense
-          fallback={<p className="page-editor-loading">Loading editor…</p>}
+          fallback={<p className="page-editor-loading"><Owen state="spin" className="oe-owen-inline" />Loading editor…</p>}
         >
           <RichTextEditor {...props} />
         </Suspense>

@@ -6,6 +6,7 @@ import type {
   RecordNavigation,
   RecordPageProps,
 } from "@owneverything/core/web";
+import { Owen } from "@owneverything/ui";
 
 type Backlink = z.infer<typeof DocumentBacklinkPage>["rows"][number];
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -66,7 +67,7 @@ export function BacklinkList({
     };
   }, [actions, key, refresh, records?.revision]);
   if (error) return <p role="alert">{error}</p>;
-  if (!rows) return <p role="status">Loading linked documents…</p>;
+  if (!rows) return <p role="status"><Owen state="spin" className="oe-owen-inline" />Loading linked documents…</p>;
   if (!rows.length) return <p className="record-caption">{empty}</p>;
   return (
     <div className="document-backlinks">
@@ -153,7 +154,7 @@ export function LinkedDocumentsSection({ reference, actions, records }: RecordPa
     };
   }, [actions, allowed, reference.module, reference.type, reference.id]);
   if (!actions || !allowed) return null;
-  if (!ids) return <p role="status">Loading linked documents…</p>;
+  if (!ids) return <p role="status"><Owen state="spin" className="oe-owen-inline" />Loading linked documents…</p>;
   return (
     <BacklinkList
       target={{ module: reference.module, type: reference.type, ids }}

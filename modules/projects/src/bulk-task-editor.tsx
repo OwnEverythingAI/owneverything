@@ -11,6 +11,7 @@ import {
 import { formatDay } from "@owneverything/core/web";
 import type { ActionClient, ModulePageProps } from "@owneverything/core/web";
 import { defaultWorkflow, priorityNames, useWorkflow } from "./workflow-web.ts";
+import { Owen } from "@owneverything/ui";
 
 type Row = z.infer<typeof TaskSearchRow>;
 type Member = z.infer<typeof WorkspaceMember>;
@@ -336,7 +337,7 @@ export function BulkTaskEditor({
               </label>
             )}
             {membersBusy && (
-              <p className="record-caption">Loading members…</p>
+              <p className="record-caption"><Owen state="spin" className="oe-owen-inline" />Loading members…</p>
             )}
             {memberError && (
               <p role="alert" className="form-error">

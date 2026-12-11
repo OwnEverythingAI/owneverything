@@ -28,6 +28,7 @@ import {
   useLiveRevision,
   type Item,
 } from "./web-shared.tsx";
+import { Owen } from "@owneverything/ui";
 
 type Repository = z.infer<typeof GitHubRepository>;
 const PAGE = 50;
@@ -331,6 +332,7 @@ function LiveGitHub({
           )}
           {loading && (
             <p className="module-status" role="status">
+              <Owen state="spin" className="oe-owen-inline" />
               Loading GitHub activity…
             </p>
           )}
@@ -427,6 +429,7 @@ function LiveGitHub({
           )}
           {!repos && !reposError && (
             <p className="module-status" role="status">
+              <Owen state="spin" className="oe-owen-inline" />
               Loading repositories…
             </p>
           )}
@@ -550,6 +553,7 @@ function ReviewRequests({ actions }: { actions: ActionClient }) {
     <div className="view-body reading narrow">
       {value === null ? (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading your GitHub login…
         </p>
       ) : (

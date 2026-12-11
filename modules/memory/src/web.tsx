@@ -24,6 +24,7 @@ import {
 import { manifest } from "./index.ts";
 import { memoryEntrySearch } from "./search-web.ts";
 import { KIND_LABELS, KIND_TITLES, SCOPE_LABELS } from "./web-shared.ts";
+import { Owen } from "@owneverything/ui";
 
 // Views and record panels load when they are first shown.
 const LazyEntryRecord = lazy(() =>
@@ -46,6 +47,7 @@ function EntryRecordPage(props: RecordPageProps) {
     <Suspense
       fallback={
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading knowledge entry…
         </p>
       }
@@ -229,6 +231,7 @@ function MemoryWorkspace({
       <Suspense
         fallback={
           <p role="status" className="module-status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading memory…
           </p>
         }

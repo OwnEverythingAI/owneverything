@@ -8,6 +8,7 @@ import {
 import { errorText, type ActionClient } from "@owneverything/core/web";
 import { useMutation } from "./web-actions.ts";
 import { RUNNER_LABEL, type RunnerKind } from "./web-format.ts";
+import { Owen } from "@owneverything/ui";
 
 export type Template = z.infer<typeof AgentRoleTemplate>;
 type Identity = z.infer<typeof AgentIdentity>;
@@ -59,6 +60,7 @@ export function RoleTemplatesSection({
       )}
       {templates === null && !loadError && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading role templates…
         </p>
       )}

@@ -30,7 +30,7 @@ import {
   type WebModule,
   type WebRecordSection,
 } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 
 /**
  * The audit surface (ADR 0060). Core owns receipts, failed attempts and
@@ -888,6 +888,7 @@ function LiveActivity({
       )}
       {page.loading && page.rows.length === 0 && (
         <p className="module-status" role="status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading activity…
         </p>
       )}

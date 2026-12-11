@@ -25,6 +25,7 @@ import {
 } from "./web-controls.tsx";
 import { count, money, monthText, sentence } from "./web-format.ts";
 import { Moment } from "./web-parts.tsx";
+import { Owen } from "@owneverything/ui";
 type Operations = z.infer<typeof AgentOperations>;
 /** Browser memory only: credentials are never written to browser storage. */
 export function AgentOperationsView({
@@ -131,6 +132,7 @@ export function AgentOperationsView({
           </p>
         ) : !overview ? (
           <p className="module-status" role="status">
+            <Owen state="spin" className="oe-owen-inline" />
             Loading agent operations…
           </p>
         ) : !overview.configured ? (

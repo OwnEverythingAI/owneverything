@@ -20,6 +20,7 @@ import {
 } from "./issue-views.tsx";
 import { localDate } from "./use-task-query.ts";
 import { defaultWorkflow, sentenceCase, stateBadge } from "./workflow-web.ts";
+import { Owen } from "@owneverything/ui";
 
 type Cycle = z.infer<typeof ProjectCycle>;
 type Member = z.infer<typeof WorkspaceMember>;
@@ -298,6 +299,7 @@ export function CyclesView({
 
       {loading && !cycles.length ? (
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading cycles…
         </p>
       ) : error && !cycles.length ? null : !cycles.length ? (

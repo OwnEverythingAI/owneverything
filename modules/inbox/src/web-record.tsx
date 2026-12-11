@@ -16,7 +16,7 @@ import {
   InboxThreadDetail,
   ReplyContent,
 } from "@owneverything/contracts";
-import { Avatar, Combobox } from "@owneverything/ui";
+import { Avatar, Combobox, Owen } from "@owneverything/ui";
 import { options, Option, threadStatus, useMutation } from "./web-utils.ts";
 type Reply = z.infer<typeof InboxReply>;
 /**
@@ -249,6 +249,7 @@ export function InboxRecord(props: RecordPageProps) {
   if (!detail)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading conversation…
       </p>
     );

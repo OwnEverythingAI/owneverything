@@ -46,6 +46,12 @@
   --hue-green: #4fa37c;
   --hue-red: #d8604d;
 
+  /* Brand marks and Owen's beak, which sits on his head. The values are the logo kit's. */
+  --brand-ink: #100f0d;
+  --brand-cream: #f7f2e6;
+  --brand-periwinkle: #aab9ff;
+  --owen-beak: #aab9ff;
+
   /* Type */
   --font-sans: "Inter Variable", Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
@@ -117,6 +123,7 @@
   --hue-amber: #d9a441;
   --hue-green: #5db58b;
   --hue-red: #e2705d;
+  --owen-beak: #3550c8;
   --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
   --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 8px 24px rgb(0 0 0 / 0.5);
   --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px rgb(0 0 0 / 0.6);
@@ -157,6 +164,7 @@
     --hue-amber: #d9a441;
     --hue-green: #5db58b;
     --hue-red: #e2705d;
+    --owen-beak: #3550c8;
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.3);
     --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 8px 24px rgb(0 0 0 / 0.5);
     --shadow-modal: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px rgb(0 0 0 / 0.6);

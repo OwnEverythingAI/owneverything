@@ -24,6 +24,7 @@ import {
   stateBadge,
   useWorkflow,
 } from "./workflow-web.ts";
+import { Owen } from "@owneverything/ui";
 
 type Milestone = z.infer<typeof ProjectMilestone>;
 type Project = z.infer<typeof ProjectRecord>;
@@ -288,6 +289,7 @@ export function MilestonesView({
         </div>
       ) : loading && !milestones.length ? (
         <p role="status" className="module-status">
+          <Owen state="spin" className="oe-owen-inline" />
           Loading milestones…
         </p>
       ) : error && !milestones.length ? null : !milestones.length ? (

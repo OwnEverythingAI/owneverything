@@ -8,7 +8,7 @@ import {
 } from "@owneverything/contracts";
 import { formatDay, isUnavailable } from "@owneverything/core/web";
 import type { RecordPageProps } from "@owneverything/core/web";
-import { Avatar } from "@owneverything/ui";
+import { Avatar, Owen } from "@owneverything/ui";
 import { Folder } from "@phosphor-icons/react/Folder";
 import {
   defaultWorkflow,
@@ -91,6 +91,7 @@ export function ProjectRecordView({
   if (loading && !project)
     return (
       <p className="module-status" role="status">
+        <Owen state="spin" className="oe-owen-inline" />
         Loading project…
       </p>
     );
