@@ -1,8 +1,8 @@
 # OwnEverything
 
-**Your business software. Your code. Your data. Your AI team.**
+**The open-source, AI-native business framework.**
 
-An open-source, self-hostable **AI Business OS** built to replace fragmented SMB SaaS sprawl with one unified workspace you own. Run it in two containers (`app` + `postgres`), unlock applications at runtime with zero rebuilds, connect external AI assistants over scoped HTTP MCP, and keep every human and agent action auditable in one Postgres 17 database.
+Frontier models keep leaping ahead, so OwnEverything gives your business the deterministic layer underneath: one Postgres 17 schema (CRM, projects, support, docs, and structured Business Memory), typed MCP actions, delegated agent permissions, an Approvals Inbox, and an audit trail. Run it out of the box in two containers (`app` + `postgres`) with Claude, Codex, Gemini, or any HTTP MCP client, unlock applications at runtime with zero rebuilds, and extend it without forking.
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/OwnEverythingAI/owneverything)
 
