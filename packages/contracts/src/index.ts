@@ -41,6 +41,7 @@ export * from "./external-links.ts";
 export * from "./github.ts";
 export * from "./calendar.ts";
 export * from "./notifications.ts";
+export * from "./notification-delivery.ts";
 export * from "./stats.ts";
 export * from "./reports.ts";
 export * from "./audit.ts";

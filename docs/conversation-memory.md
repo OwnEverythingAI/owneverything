@@ -33,16 +33,46 @@ environment variables alongside the existing authenticated workspace/database:
 
 ```sh
 OWNEVERYTHING_ORGANIZATION_ID=your-local-workspace
+OWNEVERYTHING_SLACK_SIGNING_SECRET=your-app-signing-secret
+# Optional restrictions; recommended when you run your own Slack app.
 OWNEVERYTHING_SLACK_TEAM_ID=T0123456789
 OWNEVERYTHING_SLACK_APP_ID=A0123456789
 OWNEVERYTHING_SLACK_BOT_USER_ID=U0123456789
-OWNEVERYTHING_SLACK_SIGNING_SECRET=your-app-signing-secret
 ```
 
-The signing secret stays outside source control and the database. Missing or
-invalid configuration returns 503; configuring a channel in the UI does not
-prove that Slack is connected. This release supports one operator-configured
-Slack installation per reference deployment, with no browser OAuth flow.
+Only the signing secret is required. Every request is authenticated against
+the exact bytes received with Slack's `v0` signature and a five-minute replay
+window before anything is parsed, so the secret alone decides who may deliver
+events. `OWNEVERYTHING_SLACK_TEAM_ID` and `OWNEVERYTHING_SLACK_APP_ID`, when
+set, also restrict the endpoint to that Slack team and app and answer 403 to
+any other, the same way `POST /api/slack/interactions` treats them
+([approvals](approvals.md#slack-approval-cards)). Set them when the endpoint
+receives Slack's requests directly. A workspace whose Slack webhooks are
+verified by a managed-hosting control plane and forwarded re-signed with this
+workspace's own secret can run with the secret alone.
+
+`OWNEVERYTHING_SLACK_BOT_USER_ID` names the app's own bot user. Capture uses
+it to notice that the bot left a selected channel, after which no correction
+or deletion would arrive, and to never capture the bot's own posts. When it is
+not set, the bot is read from the `authorizations` Slack includes in each
+signed event. If an event names no bot installation for its team (a user
+installation listed instead, or an organization-wide install whose team
+differs), a `member_left_channel` changes nothing: capture and approved
+briefs stay as they are, because the member who left may be a person. If it
+was the bot, Slack stops sending that channel's edits and deletions while the
+channel still shows as connected, so the channel's capture owner gets a
+notification in the app (**Check a Slack capture channel**, at most once a day
+per channel) and the server logs a warning naming the channel. Set
+`OWNEVERYTHING_SLACK_BOT_USER_ID` when you see either, so that removing the
+bot pauses the channel. Until then, pause a channel by hand after removing the
+bot from it. Bot posts are dropped by their `bot_id` in every case.
+
+The signing secret stays outside source control and the database. A missing
+or short signing secret, a missing organization ID, or a malformed team, app
+or bot user ID returns 503; a blank variable is treated as unset. Configuring
+a channel in the UI does not prove that Slack is connected. This release
+supports one operator-configured Slack installation per reference deployment,
+with no browser OAuth flow.
 
 1. Create/install a Slack app in the workspace whose shared channels you want to
    capture. Enable Events API subscriptions with your public HTTPS URL followed
@@ -203,14 +233,15 @@ handling. Each claim holds a 60-second lease; the Slack call times out after
 status and version only), mutation results or receipts.
 
 Custom hosts mount `createSlackCaptureHandler(runtime, config)` in a server-only
-POST route and inject configuration. The adapter does not read environment
-variables. All persistence uses normal actions; Support is optional unless an
+POST route and inject configuration: `organizationId` and `signingSecret` are
+required, `teamId`, `appId` and `botUserId` are optional. The adapter does not
+read environment variables. All persistence uses normal actions; Support is optional unless an
 approval requests a ticket. Memory emits `memory.changed` with record ID, version
 and kind through the transactional event bus. Subscriber retries must be safe.
 
 The webhook bounds request bodies to 256 KiB, verifies exact signed bytes and
-the five-minute replay window, binds team/app IDs, and stores human message text
-up to 40,000 characters. Files and bot messages are omitted. It acknowledges only
+the five-minute replay window, binds the team and app IDs when they are
+configured, and stores human message text up to 40,000 characters. Files and bot messages are omitted. It acknowledges only
 after the database action commits; failures return a sanitized retryable 503.
 Watch HTTP errors and confirm delivery in Slack. Slack's retry window is finite;
 there is no delivery reconciliation or completeness guarantee. Channel ID changes

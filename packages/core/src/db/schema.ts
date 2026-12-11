@@ -5,6 +5,7 @@ import { workspaceApprovals } from "../workspace/approval-schema.ts";
 import { workspaceConnections } from "../workspace/connection-schema.ts";
 import { workspaceExternalLinks } from "../workspace/external-links-schema.ts";
 import { notificationPreferences, workspaceNotifications } from "../workspace/notification-schema.ts";
+import { workspaceNotificationDeliveries } from "../workspace/notification-delivery-schema.ts";
 import { configurationRevisions } from "../configuration/schema.ts";
 import { companies, contacts, actionReceipts, actionFailures } from "./records.ts";
 import { authSchema, memberships, invitations, workspaceSetup } from "../auth/schema.ts";
@@ -60,6 +61,7 @@ export const coreSchema = {
   workspaceExternalLinks,
   workspaceNotifications,
   notificationPreferences,
+  workspaceNotificationDeliveries,
   managedAgents,
   managedAgentGrants,
   agentCredentials,

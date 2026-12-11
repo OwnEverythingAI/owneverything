@@ -8,6 +8,7 @@ import { nangoOAuthBrokerPlugin } from "@owneverything/core";
 import {
   corePlugins,
   createPlatform as createHostPlatform,
+  slackApprovalDeliveryPlugin,
 } from "@owneverything/host/server";
 import { serverPlugin as crm } from "@owneverything/mod-crm/server";
 import { serverPlugin as projects } from "@owneverything/mod-projects/server";
@@ -71,6 +72,7 @@ const agentGatewayUrl =
 const localArtifactsEnv =
   process.env["OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS"]?.trim();
 const agentMailApiUrl = process.env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
+const approvalsInboxUrl = safePublicUrl(rawPublicUrl, "/approvals");
 const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
 const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
 
@@ -99,6 +101,14 @@ export const defaultPlugins: readonly ServerPlugin[] = [
       });
       return parsed.success ? parsed.data : undefined;
     })(),
+  ),
+  // Slack approval cards (ADR 0063). The bot token is resolved from the
+  // workspace's active Slack connection via OAuthBrokerPort or a local
+  // botToken secret at send time, never from the environment.
+  slackApprovalDeliveryPlugin(
+    approvalsInboxUrl
+      ? { rolePermissions, inboxUrl: approvalsInboxUrl }
+      : undefined,
   ),
   ops,
   github,

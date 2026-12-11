@@ -151,7 +151,8 @@ export async function enableApps(
  * calendar subscription feed route (`calendar:serve`), the Support SLA
  * sweep (`support:sla`), Support's reply worker and inbound mail webhook
  * (`support:mail`), the Calendar reminder sweep (`calendar:remind`),
- * notification producers (`notification:create`, ADR 0054) and the audit retention job
+ * notification producers (`notification:create`, ADR 0054), the out-of-app
+ * delivery worker (`notification:deliver`, ADR 0063) and the audit retention job
  * (`audit:retain`, ADR 0060).
  */
 export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
@@ -173,6 +174,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "support:mail",
   "calendar:remind",
   "notification:create",
+  "notification:deliver",
   "audit:retain",
 ];
 

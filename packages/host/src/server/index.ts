@@ -58,6 +58,16 @@ export {
   type SlackMessage,
 } from "./slack-approvals.ts";
 export {
+  SLACK_API_URL,
+  SLACK_BOT_TOKEN_SECRET,
+  SLACK_OAUTH_ACCESS_TOKEN_SECRET,
+  SlackDeliveryUncertain,
+  approverRolesOf,
+  slackApprovalDelivery,
+  slackApprovalDeliveryPlugin,
+  type SlackApprovalDeliveryConfig,
+} from "./slack-approval-delivery.ts";
+export {
   MAX_SLACK_INTERACTION_BYTES,
   handleSlackInteraction,
   type SlackInteractionsOptions,

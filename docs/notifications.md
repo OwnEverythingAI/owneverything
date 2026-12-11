@@ -30,8 +30,11 @@ depending on each other. See [ADR 0054](adr/0054-unified-notifications.md).
    notifications and the badge; their notifications are still stored, and
    unmuting shows them again.
 
-Notifications are in-app only. Nothing makes a sound, sends email or push, or
-asks for desktop notification permission.
+The notifications in this list are in-app only. Nothing makes a sound, sends
+email or push, or asks for desktop notification permission. Pending approvals
+are the one thing delivered out of the app: when a workspace owner has
+connected a Slack app, they are also posted to Slack as approval cards
+([approvals](approvals.md#slack-approval-cards)).
 
 A notification is a pointer, not a copy. It stores a short title, an optional
 one-line summary and a record reference. Opening it goes through the target
@@ -49,6 +52,7 @@ the module's unavailable state and only the stored title remains.
 | Ops | `critical-alert` | A critical alert opens or fires again | Current workspace owners |
 | Documents | `comment-mention` | A comment mentions you | Mentioned members who can read the document, never the author |
 | Calendar | `reminder` | An occurrence's reminder falls due (checked once a minute) | The organizer and member attendees who have not declined |
+| Memory | `capture-attention` | A member left a selected Slack channel and the app's bot could not be identified (at most once a day per channel) | The channel's capture owner |
 
 Mark all read in a Messaging conversation and deleting a message or document
 comment also clear the matching notifications. Calendar reminders come from a
@@ -117,8 +121,30 @@ declared permission and a `count(actions)` function. Dispatch
 `BADGE_REFRESH_EVENT` from `@owneverything/core/web` on `window` after a change
 that affects a count.
 
+## Out-of-app delivery
+
+[ADR 0063](adr/0063-bridge-first-slack-notifications-and-scale-to-zero-control-plane.md)
+names the port for alerts that leave the app `notifications.delivery`. Core
+defines it, queues deliveries in `workspace_notification_deliveries` and runs
+the `workspace:notification-delivery` worker loop; an adapter plugin posts.
+It carries pending approval alerts (`approval-requested`), resolving outbound
+credentials from `OAuthBrokerPort` (for OAuth2 workspace connections) or a
+local connection secret such as `botToken`. There is one adapter (Slack). The
+rows in the unified notification list above are not delivered through it. See
+[approvals](approvals.md#what-posts-the-card) for recipients, credentials and
+the delivery outcomes.
+
+| Action | Permission | Purpose |
+| --- | --- | --- |
+| `workspace.notificationDelivery.list` | `approval:read` | Owners and editors with approval access read deliveries and their outcomes. |
+| `workspace.notificationDelivery.enqueue`, `.pending`, `.claim`, `.authorize`, `.finish` | `notification:deliver` | The delivery worker only. Never add `notification:deliver` to a browser role. |
+
+Every change publishes `workspace.notificationDelivery.changed` with the
+delivery ID, kind, subject ID, status and version only.
+
 ## Not yet implemented
 
-Email and push delivery (a future `notifications.channel` port), per-kind
-muting, digests, snoozing, retention of acknowledged rows, real-time delivery
-and notifications for agents.
+Out-of-app delivery of mentions, critical alerts and the other notifications
+in this list, email and push delivery, per-kind muting, digests, snoozing,
+retention of acknowledged rows and of delivery rows, real-time delivery and
+notifications for agents.

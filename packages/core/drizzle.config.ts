@@ -9,6 +9,7 @@ export default defineConfig({
     "./src/workspace/approval-schema.ts",
     "./src/workspace/connection-schema.ts",
     "./src/workspace/notification-schema.ts",
+    "./src/workspace/notification-delivery-schema.ts",
     "./src/workspace/personal-token-schema.ts",
     "./src/db/records.ts",
     "./src/auth/schema.ts",

@@ -146,8 +146,14 @@ test(
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
         "support:email-replies",
+        "workspace:notification-delivery",
       ],
     );
+    // No valid public URL, so no Slack adapter: the core delivery loop is
+    // always enabled and reports itself unconfigured.
+    const delivery = statuses.find((s) => s.id === "notification-delivery");
+    assert.equal(delivery?.enabled, true);
+    assert.equal(delivery?.ready, false);
     const agentRuns = statuses.find((s) => s.plugin === "agents" && s.id === "agent-runs");
     const agentHeartbeats = statuses.find((s) => s.plugin === "agents" && s.id === "agent-heartbeats");
     const inbox = statuses.find((s) => s.plugin === "inbox");

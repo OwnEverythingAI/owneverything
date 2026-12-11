@@ -3,6 +3,7 @@ import { z } from "zod";
 import {
   ListWorkspaceCompanies,
   ListWorkspaceMembers,
+  NotificationDeliveryPort,
   WorkspaceCompany,
   WorkspaceMember,
 } from "@owneverything/contracts";
@@ -15,6 +16,11 @@ import { requireWorkspaceMember } from "./members.ts";
 import { registerAgentCredentialActions } from "./credentials.ts";
 import { registerPersonalTokenActions } from "./personal-tokens.ts";
 import { registerNotificationActions } from "./notifications.ts";
+import {
+  notificationDeliveryPrincipal,
+  registerNotificationDeliveryActions,
+  runNotificationDeliveryOnce,
+} from "./notification-deliveries.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
@@ -36,7 +42,7 @@ async function liveMember(_input: unknown, ctx: ActionContext) {
  */
 export const workspacePlugin: ServerPlugin = {
   manifest: workspaceManifest,
-  install({ actions, bus, configurations, schedules, ports }) {
+  install({ actions, bus, configurations, schedules, ports, execute, workers }) {
     actions.register("workspace", {
       name: "workspace.company.list",
       description:
@@ -96,5 +102,46 @@ export const workspacePlugin: ServerPlugin = {
     registerConnectionActions(actions, bus);
     registerExternalAppActions(actions, bus, ports);
     registerExternalLinkActions(actions);
+
+    // Out-of-app alerts for pending approvals (ADR 0063). The subscriber only
+    // queues; the worker loop below makes the provider call. Without a
+    // `notifications.delivery` adapter nothing is queued.
+    registerNotificationDeliveryActions(actions, bus, ports);
+    bus.subscribe<{ approvalId: string }>(
+      "workspace.approval.requested",
+      async (event) => {
+        if (!ports.get(NotificationDeliveryPort)) return;
+        await execute(
+          "workspace.notificationDelivery.enqueue",
+          { kind: "approval-requested", subjectId: event.payload.approvalId },
+          notificationDeliveryPrincipal(event.organizationId),
+          // One key per event: a redelivered event replays its recorded result.
+          `notification-delivery:${event.id}`,
+        );
+      },
+    );
+    workers?.register(workspaceManifest.name, {
+      id: "notification-delivery",
+      description:
+        "Deliver queued out-of-app alerts, such as approval cards, through the notifications.delivery adapter.",
+      // A card a few seconds late is fine; an idle workspace is polled gently.
+      idleIntervalMs: 5000,
+      busyIntervalMs: 250,
+      readiness({ ports }) {
+        return ports.get(NotificationDeliveryPort)
+          ? { ready: true }
+          : {
+              ready: false,
+              reason: "No notifications.delivery adapter is installed",
+            };
+      },
+      runOnce({ db, runtime, ports, organizationId, signal }) {
+        return runNotificationDeliveryOnce(
+          { db, runtime, ports },
+          organizationId,
+          { signal },
+        );
+      },
+    });
   },
 };

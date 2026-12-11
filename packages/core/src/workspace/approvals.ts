@@ -57,7 +57,7 @@ type ApprovalView = z.infer<typeof WorkspaceApproval>;
  * when the role map grants them the permission. Viewers, agents and services
  * never do, whatever a role map says.
  */
-async function liveApprover(_input: unknown, ctx: ActionContext) {
+export async function liveApprover(_input: unknown, ctx: ActionContext) {
   const role =
     ctx.actor.kind === "user"
       ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)

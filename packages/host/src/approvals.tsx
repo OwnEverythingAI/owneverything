@@ -4,6 +4,7 @@ import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { FunnelSimple } from "@phosphor-icons/react/FunnelSimple";
 import { Hourglass } from "@phosphor-icons/react/Hourglass";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
+import { SlackLogo } from "@phosphor-icons/react/SlackLogo";
 import { Tray } from "@phosphor-icons/react/Tray";
 import { XCircle } from "@phosphor-icons/react/XCircle";
 import {
@@ -26,6 +27,7 @@ import {
   type WebModule,
 } from "@owneverything/core/web";
 import { Avatar } from "@owneverything/ui";
+import { SlackApprovalSettings } from "./approvals-slack.tsx";
 
 export const approvalsManifest: PluginManifest = {
   name: "approvals",
@@ -249,16 +251,21 @@ function ApprovalSummaryView({
   );
 }
 
+/** The settings view beside the request lists: linking Slack (ADR 0063). */
+const SLACK_VIEW = "slack";
+
 function LiveApprovals({
   actions,
   viewState,
   navigation,
   records,
+  confirm,
   Dialog = "dialog",
 }: ModulePageProps & { actions: ActionClient }) {
   const canManage = actions.permissions.includes("approval:manage");
   const [localView, setLocalView] = useState<unknown>("pending");
   const requested = viewState ? viewState.value["view"] : localView;
+  const slackView = requested === SLACK_VIEW;
   const [status, , title] =
     VIEWS.find(([value]) => value === requested) ?? VIEWS[0];
   const [riskTier, setRiskTier] = useState<RiskFilter>("");
@@ -569,7 +576,7 @@ function LiveApprovals({
     setDialogError(null);
   }
 
-  function show(view: StatusFilter) {
+  function show(view: StatusFilter | typeof SLACK_VIEW) {
     setNotice("");
     if (viewState) viewState.replace(view === "pending" ? {} : { view });
     else setLocalView(view);
@@ -605,29 +612,62 @@ function LiveApprovals({
     : undefined;
 
   const nav = (
-    <nav className="side-nav-group" aria-label="Approvals views">
-      <p className="side-nav-label">Requests</p>
-      {VIEWS.map(([value, label, , Icon]) => (
+    <nav aria-label="Approvals views">
+      <div className="side-nav-group">
+        <p className="side-nav-label">Requests</p>
+        {VIEWS.map(([value, label, , Icon]) => (
+          <button
+            key={value}
+            type="button"
+            className="side-nav-item"
+            aria-current={!slackView && status === value ? "page" : undefined}
+            disabled={pending}
+            onClick={() => show(value)}
+          >
+            <Icon size={16} aria-hidden />
+            <span>{label}</span>
+            {value === "pending" && pendingCount && pendingCount.value > 0 && (
+              <span className="side-nav-count">
+                {pendingCount.value}
+                {pendingCount.more ? "+" : ""}
+              </span>
+            )}
+          </button>
+        ))}
+      </div>
+      <div className="side-nav-group">
+        <p className="side-nav-label">Settings</p>
         <button
-          key={value}
           type="button"
           className="side-nav-item"
-          aria-current={status === value ? "page" : undefined}
+          aria-current={slackView ? "page" : undefined}
           disabled={pending}
-          onClick={() => show(value)}
+          onClick={() => show(SLACK_VIEW)}
         >
-          <Icon size={16} aria-hidden />
-          <span>{label}</span>
-          {value === "pending" && pendingCount && pendingCount.value > 0 && (
-            <span className="side-nav-count">
-              {pendingCount.value}
-              {pendingCount.more ? "+" : ""}
-            </span>
-          )}
+          <SlackLogo size={16} aria-hidden />
+          <span>Slack</span>
         </button>
-      ))}
+      </div>
     </nav>
   );
+
+  if (slackView)
+    return (
+      <section className="module-page approvals-page" aria-label="Approvals">
+        {navigation?.render(nav)}
+        <header className="view-header">
+          <div className="view-header-title">
+            <h1>Approve from Slack</h1>
+          </div>
+        </header>
+        <div className="view-body reading narrow">
+          <SlackApprovalSettings
+            actions={actions}
+            {...(confirm ? { confirm } : {})}
+          />
+        </div>
+      </section>
+    );
 
   return (
     <section className="module-page approvals-page" aria-label="Approvals">

@@ -186,10 +186,21 @@ export {
 } from "./workspace/external-links.ts";
 export { APPROVAL_READ, APPROVAL_MANAGE } from "./workspace/approvals.ts";
 export {
+  linkedExternalAccounts,
   resolveLinkedMember,
   type ExternalChatIdentity,
+  type LinkedExternalAccount,
   type LinkedMemberResolution,
 } from "./workspace/linked-members.ts";
+export {
+  APPROVAL_CHANNEL_METADATA_KEY,
+  MAX_RATE_LIMITED_ATTEMPTS,
+  NOTIFICATION_DELIVER,
+  NOTIFICATION_DELIVERY_SERVICE,
+  resolveDeliveryCredentials,
+  runNotificationDeliveryOnce,
+} from "./workspace/notification-deliveries.ts";
+export { workspaceNotificationDeliveries } from "./workspace/notification-delivery-schema.ts";
 export {
   CONNECTION_READ,
   CONNECTION_MANAGE,

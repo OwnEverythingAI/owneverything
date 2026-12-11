@@ -82,6 +82,7 @@ export const manifest: PluginManifest = {
     "memory.channel.setEnabled",
     "memory.message.capture",
     "memory.source.disconnect",
+    "memory.source.attention",
     "memory.thread.list",
     "memory.thread.get",
     "memory.message.list",

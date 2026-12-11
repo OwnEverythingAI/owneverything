@@ -8,7 +8,9 @@ import { PLUGIN_API_VERSION, type PluginManifest } from "@owneverything/contract
  * (ADR 0039) and workspace-registered agent identities with explicit grants
  * (ADR 0058), both administered with `agent:manage`, and unified in-app
  * notifications (ADR 0054): `notification:read` for every member's own inbox
- * and the service-only `notification:create` for trusted producers. It owns
+ * and the service-only `notification:create` for trusted producers. It queues
+ * out-of-app alert deliveries for the `notifications.delivery` port with the
+ * service-only `notification:deliver` (ADR 0063). It owns
  * the audit surface (ADR 0060): `audit:read` for owners, `record-activity:read`
  * for record activity every role may see, `configuration:publish` for the
  * retention configuration and the service-only `audit:retain` job.
@@ -28,6 +30,7 @@ export const workspaceManifest: PluginManifest = {
     "agent:manage",
     "notification:read",
     "notification:create",
+    "notification:deliver",
     "audit:read",
     "record-activity:read",
     "audit:retain",
@@ -43,6 +46,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.agentCredential.changed",
     "workspace.personalToken.changed",
     "workspace.notification.changed",
+    "workspace.notificationDelivery.changed",
     "workspace.agent.changed",
     "workspace.configuration.published",
     "workspace.app.enabled",
@@ -53,7 +57,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.connection.changed",
     "workspace.external_tool.completed",
   ],
-  subscribes: [],
+  subscribes: ["workspace.approval.requested"],
   actions: [
     "workspace.company.list",
     "workspace.member.list",
@@ -91,6 +95,12 @@ export const workspaceManifest: PluginManifest = {
     "workspace.notification.acknowledgeAll",
     "workspace.notification.preference.get",
     "workspace.notification.preference.set",
+    "workspace.notificationDelivery.enqueue",
+    "workspace.notificationDelivery.pending",
+    "workspace.notificationDelivery.claim",
+    "workspace.notificationDelivery.authorize",
+    "workspace.notificationDelivery.finish",
+    "workspace.notificationDelivery.list",
     "workspace.agent.list",
     "workspace.agent.get",
     "workspace.agent.register",
