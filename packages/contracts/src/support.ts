@@ -5,6 +5,7 @@ import {
   ConfigurationReference,
   ConfigurationRevision,
 } from "./configuration.ts";
+import { EmailAddress, EmailProviderId, InboundEmail } from "./email.ts";
 
 /** A status key from the ticket's queue workflow (ADR 0053). */
 export const TicketStatusKey = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/);
@@ -28,6 +29,8 @@ const ticketDescription = z.string().max(10000);
 const description = ticketDescription.default("");
 const queue = z.string().trim().min(1).max(80);
 export const SupportQueue = queue;
+/** How a ticket arrived: made in the workspace, or opened by a customer's email (ADR 0080). */
+export const TicketChannel = z.enum(["internal", "email"]);
 export const TicketRequest = z.strictObject({
   subject,
   description,
@@ -35,6 +38,10 @@ export const TicketRequest = z.strictObject({
   projectId: RecordId.nullable().default(null),
   /** A requested assignee. When omitted or null, configured assignment rules apply (ADR 0053). */
   assigneeId: Id.nullable().optional(),
+  /** The customer's address. Email replies go there unless a reply names another recipient (ADR 0080). */
+  requesterEmail: EmailAddress.nullable().optional(),
+  /** Defaults to `internal`. Inbound email sets `email`. */
+  channel: TicketChannel.optional(),
 });
 export const TicketTemplate = z.strictObject({
   key: z.string().regex(/^[a-z][a-z0-9.-]{0,99}$/),
@@ -61,7 +68,10 @@ export const TicketPolicy = z.strictObject({
   /** The desk configuration revision in effect at creation; null when none was published (ADR 0015). */
   configuration: ConfigurationReference.nullable().optional(),
 });
-export const TicketFields = TicketRequest.omit({ assigneeId: true }).extend({
+export const TicketFields = TicketRequest.omit({
+  assigneeId: true,
+  channel: true,
+}).extend({
   /** A status in the queue's workflow. */
   status: TicketStatusKey,
   priority: TicketPriority,
@@ -80,6 +90,7 @@ export const UpdateTicket = z.strictObject({
   priority: TicketPriority.optional(),
   queue: queue.optional(),
   assigneeId: Id.nullable().optional(),
+  requesterEmail: EmailAddress.nullable().optional(),
 });
 export const BulkTicketChanges = z
   .strictObject({
@@ -194,6 +205,11 @@ export const TicketRecord = TicketFields.extend({
   sla: TicketSla,
   /** Set while this ticket is merged into another (ADR 0053). */
   mergedIntoId: RecordId.nullable(),
+  /** Stored in lower case. Null until someone names the customer's address. */
+  requesterEmail: z.string().nullable().default(null),
+  /** The core contact whose email matched an inbound message; a soft reference. */
+  requesterContactId: RecordId.nullable().default(null),
+  channel: TicketChannel.default("internal"),
 }).strip();
 export const TicketSlaState = z.enum([
   "breached",
@@ -539,3 +555,125 @@ export const RenderedCannedReply = z.strictObject({
   /** Placeholders left in the text because no value was available. */
   missing: z.array(CannedReplyPlaceholder),
 });
+
+/* ---- Email channel: conversation, replies and inbound mail (ADR 0080) ---- */
+export const TicketMessageDirection = z.enum(["inbound", "outbound"]);
+/**
+ * `received` is an inbound message. A reply moves draft → queued → sending →
+ * sent. `uncertain` means the provider call may or may not have delivered; a
+ * person reconciles it and it is never retried (ADR 0036).
+ */
+export const TicketMessageStatus = z.enum([
+  "received",
+  "draft",
+  "queued",
+  "sending",
+  "sent",
+  "uncertain",
+  "cancelled",
+]);
+const expectedVersion = z.number().int().positive();
+export const SaveTicketReply = z.strictObject({
+  ticketId: RecordId,
+  /** Omit to start a draft. With `expectedVersion`, edits a draft or a cancelled reply. */
+  id: RecordId.optional(),
+  expectedVersion: expectedVersion.optional(),
+  /** Defaults to the ticket's requester email. */
+  to: EmailAddress.optional(),
+  /** Plain text. */
+  body: z.string().trim().min(1).max(20000),
+});
+export const TicketReplyChange = z.strictObject({
+  id: RecordId,
+  expectedVersion,
+});
+export const ReconcileTicketReply = TicketReplyChange.extend({
+  /** What the provider's own record shows. */
+  sent: z.boolean(),
+  /** The provider's message ID when `sent` is true. */
+  providerMessageId: z.string().trim().min(1).max(998).nullable(),
+  confirmed: z.literal(true),
+});
+/** What a reply mutation returns: never the text, so receipts hold none. */
+export const TicketReplyResult = z
+  .object({
+    id: RecordId,
+    ticketId: RecordId,
+    status: TicketMessageStatus,
+    version: expectedVersion,
+    to: z.string(),
+  })
+  .strip();
+export const TicketMessage = z
+  .object({
+    id: RecordId,
+    ticketId: RecordId,
+    direction: TicketMessageDirection,
+    status: TicketMessageStatus,
+    /** The sender as received, or the sending inbox once a reply is queued. */
+    from: z.string(),
+    to: z.string(),
+    subject: z.string(),
+    body: z.string(),
+    /**
+     * An inbound message that joined this ticket from an address other than
+     * its requester. It is kept, and never changes who replies go to.
+     */
+    senderMismatch: z.boolean().default(false),
+    /** The inbound text was cut, or the provider left the body out. */
+    truncated: z.boolean(),
+    hasAttachments: z.boolean(),
+    /** `support.reply.send`, `.cancel` and `.reconcile` take it as `expectedVersion`. */
+    version: expectedVersion,
+    createdBy: Actor,
+    /** The member who sent the reply or approved an agent's send. */
+    approvedBy: z.string().nullable(),
+    approvedAt: z.iso.datetime().nullable(),
+    /** When the provider accepted a reply, or when an inbound message was sent. */
+    sentAt: z.iso.datetime().nullable(),
+    providerMessageId: z.string().nullable(),
+    /** Why a reply was cancelled or is uncertain. Fixed wording, never provider text. */
+    error: z.string().nullable(),
+    createdAt: z.iso.datetime(),
+    updatedAt: z.iso.datetime(),
+  })
+  .strip();
+export const ListTicketMessages = z.strictObject({
+  ticketId: RecordId,
+  limit: z.number().int().min(1).max(200).default(100),
+  /** Counted back from the newest message. */
+  offset: z.number().int().min(0).max(5000).default(0),
+});
+export const TicketMessagePage = z.object({
+  /** The newest `limit` messages after `offset`, oldest first. */
+  rows: z.array(TicketMessage),
+  total: z.number().int().nonnegative(),
+  /** Pass as `offset` for older messages; null when there are none. */
+  nextOffset: z.number().int().nonnegative().nullable(),
+});
+export const SupportEmailStatus = z.object({
+  /** The installed mail adapter, or null when none is composed. */
+  provider: EmailProviderId.nullable(),
+  /** The configured inbox. */
+  inbox: z.string().nullable(),
+  /** Labels of the app settings still to fill in. Never their values. */
+  missing: z.array(z.string()),
+  /** When the last verified inbound message was recorded; null when none has been. */
+  lastInboundAt: z.iso.datetime().nullable(),
+  /** The worker can check a sender's current role, so approved replies are sent. */
+  sendAuthority: z.boolean(),
+  ready: z.boolean(),
+});
+/** Only the host's verified inbound webhook calls this (ADR 0080). */
+export const IngestSupportEmail = z.strictObject({ message: InboundEmail });
+export const IngestSupportEmailResult = z.object({
+  outcome: z.enum(["created", "appended", "duplicate", "ignored"]),
+  ticketId: RecordId.nullable(),
+  messageId: RecordId.nullable(),
+});
+/** The Support app settings (`workspace.app.configure`) the email channel reads. */
+export const SUPPORT_EMAIL_SETTINGS = {
+  inbox: "emailInbox",
+  apiKey: "emailApiKey",
+  webhookSecret: "emailWebhookSecret",
+} as const;

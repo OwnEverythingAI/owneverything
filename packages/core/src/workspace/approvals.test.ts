@@ -1,7 +1,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   AgentIdentity,
@@ -1026,5 +1026,213 @@ test(
     // Clean up in-memory test helper unused imports check: InMemoryEventBus imported? Let's keep file clean.
     void InMemoryEventBus;
     void workspaceManifest;
+  },
+);
+
+test(
+  "an action's approval summary is shown to a permitted reviewer, says when it is unavailable, and keeps the request out of a batch",
+  { skip },
+  async () => {
+    const plugins = new PluginRegistry();
+    const actions = new ActionRegistry(plugins);
+    const bus = new PostgresOutboxEventBus(db);
+    const runtime = new ActionRuntime(db, actions, bus);
+    const Letter = z.strictObject({
+      text: z.string().min(1).max(200),
+      mode: z.enum(["ok", "throw", "sql", "none"]).default("ok"),
+    });
+    const letters: ServerPlugin = {
+      manifest: {
+        name: "letters",
+        version: "0.5.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["letters:send"],
+        publishes: [],
+        subscribes: [],
+        actions: ["letters.letter.send", "letters.note.send"],
+      },
+      install({ actions: registry }) {
+        registry.register("letters", {
+          name: "letters.letter.send",
+          description: "Send a letter",
+          permission: "letters:send",
+          mutation: true,
+          riskTier: "external_effect",
+          agentInvocable: true,
+          input: Letter,
+          output: z.strictObject({ sent: z.literal(true) }),
+          approvalSummary: async (input, ctx) => {
+            if (input.mode === "throw")
+              throw new ActionError("NOT_FOUND", "The letter is gone");
+            // A failing query must not poison the reviewer's transaction.
+            if (input.mode === "sql")
+              await ctx.tx.execute(sql`select * from no_such_table_for_letters`);
+            if (input.mode === "none") return null;
+            return {
+              record: null,
+              fields: [{ label: "To", value: "A customer" }],
+              excerpt: input.text,
+              excerptCut: false,
+              warning: null,
+            };
+          },
+          handler: async () => ({ sent: true as const }),
+        });
+        // The same kind of action without a description of itself.
+        registry.register("letters", {
+          name: "letters.note.send",
+          description: "Send a note",
+          permission: "letters:send",
+          mutation: true,
+          riskTier: "external_effect",
+          agentInvocable: true,
+          input: z.strictObject({ text: z.string() }),
+          output: z.strictObject({ sent: z.literal(true) }),
+          handler: async () => ({ sent: true as const }),
+        });
+      },
+    };
+    for (const plugin of [workspacePlugin, letters]) {
+      plugins.register(plugin.manifest);
+      plugin.install({
+        configurations: new ConfigurationRegistry(),
+        actions,
+        attributes: new AttributeRegistry(plugins),
+        bus,
+        execute: runtime.execute.bind(runtime),
+        ports: new PortRegistry(plugins),
+      });
+    }
+    const organizationId = randomUUID();
+    const owner = await seedMember(organizationId, "owner", [
+      "agent:manage",
+      "letters:send",
+      APPROVAL_READ,
+      APPROVAL_MANAGE,
+    ]);
+    const outsider = await seedMember(organizationId, "owner", [
+      APPROVAL_READ,
+      APPROVAL_MANAGE,
+    ]);
+    const agentId = `agent:letters-${randomUUID().slice(0, 8)}`;
+    await runtime.execute(
+      "workspace.agent.register",
+      {
+        agentId,
+        name: "Letter writer",
+        description: "Asks to send letters",
+        responsibleUserId: owner.actor.id,
+      },
+      owner,
+      randomUUID(),
+    );
+    const agent: Principal = {
+      organizationId,
+      actor: { kind: "agent", id: agentId, runId: "run-letters" },
+      permissions: ["letters:send"],
+    };
+    const hold = async (action: string, input: unknown) =>
+      PendingApprovalOutcome.parse(
+        await runtime.execute(action, input, agent, randomUUID()),
+      ).approvalId;
+    const get = async (id: string, as: Principal = owner) =>
+      WorkspaceApproval.parse(
+        await runtime.execute("workspace.approval.get", { id }, as),
+      );
+    const ok = await hold("letters.letter.send", { text: "Dear customer" });
+    const plain = await hold("letters.note.send", { text: "A note" });
+
+    // The reviewer who could send the letter sees what approving will do.
+    const reviewed = await get(ok);
+    assert.equal(reviewed.reviewIndividually, true);
+    assert.equal(reviewed.summaryUnavailable, undefined);
+    assert.deepEqual(reviewed.summary, {
+      record: null,
+      fields: [{ label: "To", value: "A customer" }],
+      excerpt: "Dear customer",
+      excerptCut: false,
+      warning: null,
+    });
+    // A reviewer without the action's permission is shown nothing, and is not
+    // told that something is missing: they could not approve it either.
+    const hidden = await get(ok, outsider);
+    assert.equal(hidden.summary, undefined);
+    assert.equal(hidden.summaryUnavailable, undefined);
+    assert.equal(hidden.reviewIndividually, true);
+    // An action that does not describe itself is unchanged.
+    const unchanged = await get(plain);
+    assert.equal(unchanged.summary, undefined);
+    assert.equal(unchanged.reviewIndividually, undefined);
+    // The list says which requests are read one at a time, and never carries a summary.
+    const page = WorkspaceApprovalPage.parse(
+      await runtime.execute("workspace.approval.list", { status: "pending" }, owner),
+    );
+    assert.deepEqual(
+      page.rows.map((row) => [row.id, row.reviewIndividually, row.summary]).sort(),
+      [
+        [ok, true, undefined],
+        [plain, undefined, undefined],
+      ].sort(),
+    );
+    // An agent cannot read approvals at all, with or without the permission.
+    for (const permissions of [["letters:send"], ["letters:send", APPROVAL_READ]])
+      await assert.rejects(
+        runtime.execute("workspace.approval.get", { id: ok }, { ...agent, permissions }),
+        (error) => error instanceof ActionError && error.code === "FORBIDDEN",
+      );
+
+    // A summary that throws, fails a query or has nothing to say is reported
+    // as unavailable, never as absent.
+    for (const mode of ["throw", "sql", "none"] as const) {
+      const id = await hold("letters.letter.send", { text: "Dear customer", mode });
+      const view = await get(id);
+      assert.equal(view.summary, undefined, mode);
+      assert.equal(view.summaryUnavailable, true, mode);
+      assert.equal(view.reviewIndividually, true, mode);
+      // The failed query ran in a savepoint: the reviewer's own transaction
+      // keeps working afterwards.
+      await db.transaction(async (tx) => {
+        const again = WorkspaceApproval.parse(
+          await actions.invoke("workspace.approval.get", { id }, { ...owner, tx }),
+        );
+        assert.equal(again.summaryUnavailable, true, mode);
+        const [row] = await tx
+          .select({ id: workspaceApprovals.id })
+          .from(workspaceApprovals)
+          .where(eq(workspaceApprovals.id, id));
+        assert.equal(row?.id, id);
+      });
+    }
+
+    // A batch refuses the request that must be read, and approves the other.
+    const batch = BatchApproveWorkspaceApprovalsResult.parse(
+      await runtime.execute(
+        "workspace.approval.batchApprove",
+        { ids: [ok, plain] },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(batch.approvedCount, 1);
+    assert.equal(batch.failedCount, 1);
+    const refused = batch.results.find((result) => result.id === ok)!;
+    assert.equal(refused.ok, false);
+    assert.equal(!refused.ok && refused.code, "INVALID_INPUT");
+    assert.match(
+      !refused.ok ? refused.message : "",
+      /Review this request individually/,
+    );
+    assert.equal(batch.results.find((result) => result.id === plain)!.ok, true);
+    assert.equal((await get(ok)).status, "pending");
+    // Opened and approved on its own, it runs.
+    const approved = WorkspaceApproval.parse(
+      await runtime.execute("workspace.approval.approve", { id: ok }, owner, randomUUID()),
+    );
+    assert.equal(approved.status, "approved");
+    // A resolved request carries no summary and no flag.
+    const resolved = await get(ok);
+    assert.equal(resolved.summary, undefined);
+    assert.equal(resolved.reviewIndividually, undefined);
   },
 );

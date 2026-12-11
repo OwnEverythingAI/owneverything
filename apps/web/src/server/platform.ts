@@ -11,7 +11,8 @@ import {
 } from "@owneverything/host/server";
 import { serverPlugin as crm } from "@owneverything/mod-crm/server";
 import { serverPlugin as projects } from "@owneverything/mod-projects/server";
-import { serverPlugin as support } from "@owneverything/mod-support/server";
+import { createSupportServerPlugin } from "@owneverything/mod-support/server";
+import { agentMailPlugin } from "@owneverything/mod-support/agentmail";
 import { serverPlugin as documents } from "@owneverything/mod-documents/server";
 import { serverPlugin as messaging } from "@owneverything/mod-messaging/server";
 import { createMemoryServerPlugin } from "@owneverything/mod-memory/server";
@@ -69,6 +70,7 @@ const agentGatewayUrl =
   (!rawPublicUrl ? `http://127.0.0.1:${localPort}/api/mcp` : undefined);
 const localArtifactsEnv =
   process.env["OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS"]?.trim();
+const agentMailApiUrl = process.env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
 const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
 const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
 
@@ -80,7 +82,11 @@ export const defaultPlugins: readonly ServerPlugin[] = [
   ...corePlugins,
   crm,
   projects,
-  support,
+  // The role map lets the reply worker recheck a sender's grants (ADR 0080).
+  createSupportServerPlugin({ rolePermissions }),
+  // Support's mail transport. Keys are workspace settings, not environment;
+  // the optional URL only selects another AgentMail region.
+  agentMailPlugin(agentMailApiUrl ? { baseUrl: agentMailApiUrl } : {}),
   documents,
   messaging,
   createMemoryServerPlugin({ rolePermissions }),

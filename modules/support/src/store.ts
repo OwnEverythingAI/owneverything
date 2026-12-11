@@ -134,7 +134,7 @@ export async function notifyAssignee(
   actions: ActionRegistry,
   ctx: ActionContext,
   ticket: { id: string; subject: string; assigneeId: string | null },
-  kind: "assigned" | "sla-breach",
+  kind: "assigned" | "sla-breach" | "customer-reply",
   title: string,
   dedupKey: string,
 ) {

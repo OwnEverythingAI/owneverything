@@ -231,6 +231,10 @@ return a page and say when there is more (`nextOffset`, and for deals
 Personal AI Connection they are the one way to find tickets and deals:
 `support.ticket.list` and `crm.deal.list` stay in the browser.
 
+`support_message_list` is presented too: ten messages of a ticket's email
+conversation, each with the first 800 characters of its text and `bodyCut`
+when there is more ([ADR 0080](adr/0080-support-email-channel.md)).
+
 The action behind a presented tool is unchanged for every other caller, so a
 result over MCP can differ from the same action through `/api/actions`.
 `owneverything://actions` lists each action's presentation beside its

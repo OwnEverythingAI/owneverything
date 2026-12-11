@@ -21,7 +21,6 @@ import {
   TicketRecord,
   TicketRelations,
 } from "@owneverything/contracts";
-import { Avatar } from "@owneverything/ui";
 import {
   type Ticket,
   type Note,
@@ -41,6 +40,7 @@ import { duration, StatusLabel, useNow } from "./desk-web.tsx";
 import { MergeDialog, TicketPicker } from "./merge-dialog.tsx";
 import { CannedReplyPicker, missingText } from "./canned-replies-web.tsx";
 import { LinkedTasks } from "./linked-tasks.tsx";
+import { Conversation } from "./conversation.tsx";
 
 export function TicketDetail({
   ticket,
@@ -88,12 +88,13 @@ export function TicketDetail({
   const [noting, setNoting] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [reply, setReply] = useState({ dirty: false, pending: false });
   useEffect(() => {
     draft?.report({
-      dirty: dirty || body.length > 0,
-      pending: saving || noting,
+      dirty: dirty || body.length > 0 || reply.dirty,
+      pending: saving || noting || reply.pending,
     });
-  }, [draft, dirty, body, saving, noting]);
+  }, [draft, dirty, body, saving, noting, reply]);
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
   const notePending = useRef<{ fingerprint: string; key: string } | null>(null);
   useEffect(() => {
@@ -205,6 +206,54 @@ export function TicketDetail({
     }
   }
   const disabled = !canWrite || saving || noting;
+  const noteForm = (
+    <form onSubmit={(e) => void addNote(e)}>
+      <fieldset className="record-fields">
+        <label>
+          Add internal note
+          <textarea
+            aria-label="Add internal note"
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            required
+            rows={4}
+            maxLength={10000}
+            disabled={noting || saving}
+            placeholder="Context for the next person"
+          />
+        </label>
+        {actions && (
+          <CannedReplyPicker
+            actions={actions}
+            ticketId={ticket.id}
+            disabled={noting || saving}
+            insertLabel="Insert into note"
+            onInsert={(text, missing) => {
+              setBody((old) => (old ? `${old}\n\n${text}` : text));
+              setHint(missingText(missing));
+            }}
+          />
+        )}
+        {hint && <p className="record-caption">{hint}</p>}
+      </fieldset>
+      {/* Beside the button that raised it, not at the top of the panel. */}
+      {noteError && (
+        <p role="alert" className="notice danger">
+          {noteError}
+        </p>
+      )}
+      <div className="support-form-actions">
+        <span className="record-caption">
+          Internal only. Nothing is sent to the customer.
+        </span>
+        <button
+          disabled={noting || saving || notesLoading || !body.trim()}
+        >
+          {noting ? "Adding…" : "Add note"}
+        </button>
+      </div>
+    </form>
+  );
   const linkedProject = options.projects.find((entry) => entry.id === project);
   // The panel already has a title above the subject; the page does not.
   const [Title, Heading] = full
@@ -465,104 +514,17 @@ export function TicketDetail({
           }}
         />
       )}
-      <section className="support-section" aria-label="Internal notes">
-        <div className="support-section-head">
-          <Heading>Internal notes</Heading>
-        </div>
-        {notesLoading ? (
-          <p role="status" className="module-status">
-            Loading notes…
-          </p>
-        ) : (
-          !notes.length && (
-            <p className="module-empty">
-              {canWrite
-                ? "No notes yet. Keep decisions and next steps here."
-                : "No notes yet."}
-            </p>
-          )
-        )}
-        {notes.length > 0 && (
-          <ol className="support-notes">
-            {[...notes]
-              .sort(
-                (a, b) =>
-                  a.createdAt.localeCompare(b.createdAt) ||
-                  a.id.localeCompare(b.id),
-              )
-              .map((note) => {
-                const author = options.members.find(
-                  (m) => m.id === note.author.id,
-                )?.name;
-                return (
-                  <li key={note.id}>
-                    <div className="support-note-meta">
-                      <strong>
-                        <Avatar name={author} size={18} />
-                        {author ??
-                          (note.author.kind === "user"
-                            ? "Former member"
-                            : "Automation")}
-                      </strong>
-                      <time dateTime={note.createdAt}>
-                        {formatDateTime(note.createdAt)}
-                      </time>
-                    </div>
-                    <p>{note.body}</p>
-                  </li>
-                );
-              })}
-          </ol>
-        )}
-        {canWrite && (
-          <form onSubmit={(e) => void addNote(e)}>
-            <fieldset className="record-fields">
-              <label>
-                Add internal note
-                <textarea
-                  aria-label="Add internal note"
-                  value={body}
-                  onChange={(e) => setBody(e.target.value)}
-                  required
-                  rows={4}
-                  maxLength={10000}
-                  disabled={noting || saving}
-                  placeholder="Context for the next person"
-                />
-              </label>
-              {actions && (
-                <CannedReplyPicker
-                  actions={actions}
-                  ticketId={ticket.id}
-                  disabled={noting || saving}
-                  insertLabel="Insert into note"
-                  onInsert={(text, missing) => {
-                    setBody((old) => (old ? `${old}\n\n${text}` : text));
-                    setHint(missingText(missing));
-                  }}
-                />
-              )}
-              {hint && <p className="record-caption">{hint}</p>}
-            </fieldset>
-            {/* Beside the button that raised it, not at the top of the panel. */}
-            {noteError && (
-              <p role="alert" className="notice danger">
-                {noteError}
-              </p>
-            )}
-            <div className="support-form-actions">
-              <span className="record-caption">
-                Internal only. Nothing is sent to the customer.
-              </span>
-              <button
-                disabled={noting || saving || notesLoading || !body.trim()}
-              >
-                {noting ? "Adding…" : "Add note"}
-              </button>
-            </div>
-          </form>
-        )}
-      </section>
+      <Conversation
+        ticket={ticket}
+        actions={actions}
+        options={options}
+        canWrite={canWrite}
+        notes={notes}
+        notesLoading={notesLoading}
+        noteForm={noteForm}
+        Heading={Heading}
+        onDraft={setReply}
+      />
     </article>
   );
 }

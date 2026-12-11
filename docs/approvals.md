@@ -59,6 +59,30 @@ checks `approvedBy`: Inbox refuses an approver who cannot use the mailbox the
 reply would be sent from. A plugin whose approved actions touch
 access-controlled records should do the same.
 
+### Seeing what a request will do
+
+A request stores the action and its input, and an input is often just a
+record ID. An action can describe the request for its reviewer
+([ADR 0080](adr/0080-support-email-channel.md)): the review panel then shows
+**What approving will do**, with the record and a button to open it, a few
+facts, the start of any text that leaves the workspace, and a warning when
+approving would fail. `support.reply.send` does this for an email reply. The
+summary is read when the request is opened, only for a reviewer who holds the
+action's own permission, and is never in the list or on a Slack card. A plugin
+adds one with `approvalSummary` on its action definition.
+
+Such a request is approved one at a time. It has no checkbox in the list
+(`reviewIndividually`), and `workspace.approval.batchApprove` answers it with
+"Review this request individually" while approving the rest. When the summary
+cannot be built, or the request cannot be read again, the panel says so
+(`summaryUnavailable`) and **Approve** stays disabled until the reviewer
+confirms having checked the request another way.
+
+A member's Personal AI Connection that holds the action's permission reads
+the same summary through `workspace.approval.get`. That is intended: it acts
+as the member, who can read the same record through the app's own tools. An
+Autonomous Agent cannot read approvals at all.
+
 ### Edit before approving
 
 **Edit input before approving** in the review panel, or `input` on

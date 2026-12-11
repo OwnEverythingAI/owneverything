@@ -6,6 +6,7 @@ import {
   DEFAULT_AGENT_AUTONOMY_POLICY,
   appIdForPlugin,
   type Actor,
+  type ApprovalSummary,
   type RecordReference,
 } from "@owneverything/contracts";
 import { PluginRegistry } from "../plugins/registry.ts";
@@ -150,6 +151,17 @@ export interface ActionDefinition<I, O> {
     input: NoInfer<I>,
     output: NoInfer<O>,
   ): readonly (RecordReference | null | undefined)[];
+  /**
+   * What approving a held request for this action will do, for the person
+   * reviewing it (ADR 0080): the record, a few plain-text facts and a bounded
+   * excerpt of anything that leaves the workspace. `workspace.approval.get`
+   * calls it in a read-only transaction, as the reviewer, and only when the
+   * reviewer holds this action's permission. Read state; change nothing.
+   */
+  approvalSummary?(
+    input: NoInfer<I>,
+    context: ActionContext,
+  ): Promise<ApprovalSummary | null>;
   preValidate?(input: I): Promise<void> | void;
   validate?(input: I): void;
   authorize?(input: NoInfer<I>, context: ActionContext): Promise<void>;
@@ -174,6 +186,10 @@ export interface RegisteredAction {
   authorize(input: unknown, context: ActionContext): Promise<void>;
   handler(input: unknown, context: ActionContext): Promise<unknown>;
   touches?(input: unknown, output: unknown): readonly (RecordReference | null | undefined)[];
+  approvalSummary?(
+    input: unknown,
+    context: ActionContext,
+  ): Promise<ApprovalSummary | null>;
 }
 export interface ActionOverride {
   plugin: string;
@@ -253,7 +269,8 @@ export class ActionRegistry {
       agentInvocable && (definition.managedAgentCallable ?? true);
     const personalAiCallable =
       definition.personalAiCallable ?? riskTier !== "admin";
-    const { preValidate, touches, agent, ...rest } = definition;
+    const { preValidate, touches, agent, approvalSummary, ...rest } =
+      definition;
     this.#actions.set(definition.name, {
       ...rest,
       ...(agent ? { agent: agent as AgentPresentation<unknown, unknown> } : {}),
@@ -279,6 +296,12 @@ export class ActionRegistry {
         ? {
             touches: (input: unknown, output: unknown) =>
               touches(input as I, output as O),
+          }
+        : {}),
+      ...(approvalSummary
+        ? {
+            approvalSummary: (input: unknown, context: ActionContext) =>
+              approvalSummary(definition.input.parse(input), context),
           }
         : {}),
     });

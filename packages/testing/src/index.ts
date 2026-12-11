@@ -149,7 +149,8 @@ export async function enableApps(
  * automations worker (`automations:run`), the remote plugin worker and
  * run credentials (`remote-plugins:run`, `remote-plugins:report`), the
  * calendar subscription feed route (`calendar:serve`), the Support SLA
- * sweep (`support:sla`), the Calendar reminder sweep (`calendar:remind`),
+ * sweep (`support:sla`), Support's reply worker and inbound mail webhook
+ * (`support:mail`), the Calendar reminder sweep (`calendar:remind`),
  * notification producers (`notification:create`, ADR 0054) and the audit retention job
  * (`audit:retain`, ADR 0060).
  */
@@ -169,6 +170,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "remote-plugins:report",
   "calendar:serve",
   "support:sla",
+  "support:mail",
   "calendar:remind",
   "notification:create",
   "audit:retain",
@@ -201,7 +203,7 @@ export function defaultRolePermissions(
       ![
         "team:manage", "configuration:publish",
         "agents:manage", "agent:manage", "app:manage", "approval:read", "approval:manage", "memory:configure",
-        "inbox:manage", "ops:configure", "github:configure", "remote-plugins:manage",
+        "inbox:manage", "support:manage", "ops:configure", "github:configure", "remote-plugins:manage",
         "remote-plugins:read", "audit:read",
       ].includes(permission),
   );

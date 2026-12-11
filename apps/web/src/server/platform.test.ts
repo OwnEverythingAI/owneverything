@@ -122,6 +122,7 @@ test(
           OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS: "",
           OWNEVERYTHING_NANGO_URL: "",
           OWNEVERYTHING_NANGO_SECRET_KEY: "",
+          OWNEVERYTHING_AGENTMAIL_API_URL: "",
           OWNEVERYTHING_PUBLIC_URL: "not-a-valid-url",
         },
       },
@@ -144,6 +145,7 @@ test(
         "remote-plugins:external-app-webhooks",
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
+        "support:email-replies",
       ],
     );
     const agentRuns = statuses.find((s) => s.plugin === "agents" && s.id === "agent-runs");
@@ -158,6 +160,10 @@ test(
     assert.equal(inbox?.ready, false);
     assert.equal(remote?.enabled, false);
     assert.equal(remote?.ready, false);
+    // Support is a catalog app: its reply worker stays off until it is enabled.
+    const support = statuses.find((s) => s.plugin === "support");
+    assert.equal(support?.enabled, false);
+    assert.equal(support?.ready, false);
   },
 );
 

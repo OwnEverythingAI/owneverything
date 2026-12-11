@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { defineEvent } from "./events.ts";
+import { RecordReference } from "./records.ts";
 
 /**
  * Risk tiers governing agent autonomy and human approval interception (F18).
@@ -57,6 +58,29 @@ export type PendingApprovalOutcome = z.infer<typeof PendingApprovalOutcome>;
 export const ApprovalStatus = z.enum(["pending", "approved", "rejected"]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
 
+/**
+ * What approving a held request will do, described by the action that was
+ * requested (ADR 0080). It is read when the approval is opened, from the
+ * records as they are now, and shown only to a reviewer who holds the
+ * action's own permission. Every value is plain text.
+ */
+export const ApprovalSummary = z.object({
+  /** The record to open for the full context. */
+  record: RecordReference.nullable(),
+  fields: z
+    .array(
+      z.object({ label: z.string().max(60), value: z.string().max(500) }),
+    )
+    .max(12),
+  /** The start of any text that will leave the workspace. */
+  excerpt: z.string().max(2000).nullable(),
+  /** True when the text is longer than the excerpt. */
+  excerptCut: z.boolean(),
+  /** Why approving would fail or surprise, such as a draft edited since the request. */
+  warning: z.string().max(300).nullable(),
+});
+export type ApprovalSummary = z.infer<typeof ApprovalSummary>;
+
 export const WorkspaceApproval = z.object({
   id: z.uuid(),
   agentId: z.string(),
@@ -74,6 +98,20 @@ export const WorkspaceApproval = z.object({
   executionReceiptKey: z.string().nullable(),
   originalInput: z.unknown().nullable().optional(),
   editedBy: z.string().nullable().optional(),
+  /** Present on `workspace.approval.get` for a pending request whose action describes itself. */
+  summary: ApprovalSummary.nullable().optional(),
+  /**
+   * True for a pending request whose action describes itself. Such a request
+   * is approved one at a time, after its summary was read: batch approval
+   * refuses it.
+   */
+  reviewIndividually: z.boolean().optional(),
+  /**
+   * True on `workspace.approval.get` when the action describes itself, the
+   * reviewer may see the description, and it could not be built. The reviewer
+   * must check the request another way before approving.
+   */
+  summaryUnavailable: z.boolean().optional(),
 });
 export type WorkspaceApproval = z.infer<typeof WorkspaceApproval>;
 
