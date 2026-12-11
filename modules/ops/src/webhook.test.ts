@@ -4,7 +4,9 @@ import { ActionError } from "@owneverything/core";
 import {
   createOpsAlertHandler,
   MAX_ALERT_BODY_BYTES,
+  OPS_ALERT_SERVICE_PERMISSIONS,
   signAlert,
+  type StoredAlertSecret,
 } from "./webhook.ts";
 
 const secret = "disposable-alert-secret-for-unit-tests-only";
@@ -83,8 +85,12 @@ test("signatures cover the exact bytes, the timestamp window and the bound sourc
   assert.deepEqual(principal, {
     organizationId: "workspace-a",
     actor: { kind: "service", id: "ops.alerts" },
-    permissions: ["ops:ingest", "support:write"],
+    permissions: ["ops:ingest", "project:read", "project:write", "support:write"],
   });
+  assert.deepEqual(
+    (principal as { permissions: string[] }).permissions,
+    [...OPS_ALERT_SERVICE_PERMISSIONS],
+  );
   assert.match(String(retryKey), /^ops:production:[a-f0-9]{64}$/);
 
   // A semantically identical body with different bytes fails the original signature.
@@ -215,4 +221,207 @@ test("acknowledges only after the action commits and maps failures without leaki
     assert.ok(!text.includes("hunter2"));
     assert.ok(!text.includes("Private sender text"));
   }
+});
+
+test("a stored secret verifies its source and takes precedence over a host binding", async () => {
+  const storedSecret = "oeops_stored-secret-for-unit-tests-0123456789abcdef";
+  const lookups: string[] = [];
+  const stored = {
+    organizationId: "workspace-stored",
+    async secret(sourceKey: string): Promise<StoredAlertSecret> {
+      lookups.push(sourceKey);
+      return sourceKey === "production" || sourceKey === "selfserve"
+        ? { status: "stored", secret: storedSecret }
+        : { status: "none" };
+    },
+  };
+  const body = JSON.stringify(alert);
+  const { calls, runtime } = recorder();
+
+  // Stored secrets alone are a complete configuration.
+  const selfServe = createOpsAlertHandler(runtime, { stored }, () => now);
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "selfserve")).status,
+    200,
+  );
+  assert.equal(
+    (calls[0]![2] as { organizationId: string }).organizationId,
+    "workspace-stored",
+  );
+  assert.equal((await selfServe(request(body), "selfserve")).status, 401);
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "unknown")).status,
+    401,
+  );
+  // A malformed key or signature is refused before any lookup.
+  lookups.length = 0;
+  assert.equal(
+    (await selfServe(request(body, { key: storedSecret }), "Not A Key")).status,
+    401,
+  );
+  assert.equal(
+    (await selfServe(request(body, { signature: "v1=nothex" }), "selfserve")).status,
+    401,
+  );
+  assert.deepEqual(lookups, []);
+
+  // "production" is in both places: only the stored secret verifies it.
+  const both = createOpsAlertHandler(runtime, { ...config, stored }, () => now);
+  assert.equal((await both(request(body), "production")).status, 401);
+  assert.equal(
+    (await both(request(body, { key: storedSecret }), "production")).status,
+    200,
+  );
+  // "staging" has no stored secret, so its host binding still applies.
+  assert.equal(
+    (
+      await both(
+        request(body, { key: "another-disposable-alert-secret-for-tests" }),
+        "staging",
+      )
+    ).status,
+    200,
+  );
+  assert.equal(
+    (calls.at(-1)![2] as { organizationId: string }).organizationId,
+    "workspace-b",
+  );
+
+  // A store that cannot be read is retryable and echoes nothing.
+  const failing = createOpsAlertHandler(
+    runtime,
+    {
+      stored: {
+        organizationId: "workspace-stored",
+        secret: async () => {
+          throw new Error("database password=hunter2 unavailable");
+        },
+      },
+    },
+    () => now,
+  );
+  const unavailable = await failing(request(body), "production");
+  assert.equal(unavailable.status, 503);
+  assert.ok(!(await unavailable.text()).includes("hunter2"));
+  // Neither host bindings nor stored secrets is not a configuration.
+  assert.throws(() => createOpsAlertHandler(runtime, {} as never));
+});
+
+test("a stored secret that cannot be opened never falls back to the host binding", async () => {
+  const body = JSON.stringify(alert);
+  const { calls, runtime } = recorder();
+  const logged: string[] = [];
+  let clock = now;
+  // "production" has a host binding and a stored secret that no longer opens,
+  // as after a rotation followed by a change of encryption key.
+  const handle = createOpsAlertHandler(
+    runtime,
+    {
+      ...config,
+      stored: {
+        organizationId: "workspace-a",
+        secret: async (sourceKey) =>
+          sourceKey === "production" ? { status: "unreadable" } : { status: "none" },
+      },
+      log: (message) => logged.push(message),
+    },
+    () => clock,
+  );
+  // The host secret the owner believes is retired does not verify.
+  const refused = await handle(request(body), "production");
+  assert.equal(refused.status, 401);
+  // It answers exactly as an unknown key does.
+  const unknown = await handle(request(body), "unknown");
+  assert.equal(unknown.status, 401);
+  assert.equal(await refused.text(), await unknown.text());
+  assert.equal(calls.length, 0);
+  // The operator is told once per interval, without any secret.
+  assert.equal((await handle(request(body), "production")).status, 401);
+  assert.equal(logged.length, 1);
+  assert.match(logged[0]!, /"production".*cannot be opened/);
+  assert.ok(!logged[0]!.includes(secret));
+  clock += 61_000;
+  assert.equal(
+    (await handle(request(body, { timestamp: "1800000061" }), "production")).status,
+    401,
+  );
+  assert.equal(logged.length, 2);
+  // A key with no stored secret keeps its host binding.
+  assert.equal(
+    (
+      await handle(
+        request(body, {
+          key: "another-disposable-alert-secret-for-tests",
+          timestamp: "1800000061",
+        }),
+        "staging",
+      )
+    ).status,
+    200,
+  );
+});
+
+test("until the signature verifies, a known key answers exactly as an unknown one", async () => {
+  const { calls, runtime } = recorder();
+  const storedSecret = "oeops_stored-secret-for-unit-tests-0123456789abcdef";
+  const handle = createOpsAlertHandler(
+    runtime,
+    {
+      ...config,
+      stored: {
+        organizationId: "workspace-stored",
+        secret: async (sourceKey) =>
+          sourceKey === "selfserve"
+            ? { status: "stored", secret: storedSecret }
+            : { status: "none" },
+      },
+    },
+    () => now,
+  );
+  const guess = `v1=${"0".repeat(64)}`;
+  const probes: Record<string, () => Request> = {
+    "wrong content type": () =>
+      request(JSON.stringify(alert), { signature: guess, contentType: "text/plain" }),
+    "empty body": () => request("", { signature: guess }),
+    "not JSON": () => request("{not json", { signature: guess }),
+    "invalid payload": () =>
+      request(JSON.stringify({ ...alert, severity: "nope" }), { signature: guess }),
+    "no body at all": () =>
+      new Request("https://example.test/api/ops/alerts/production", {
+        method: "POST",
+        headers: {
+          "x-owneverything-timestamp": "1800000000",
+          "x-owneverything-signature": guess,
+        },
+      }),
+    oversized: () =>
+      request(JSON.stringify({ ...alert, text: "x".repeat(MAX_ALERT_BODY_BYTES) }), {
+        signature: guess,
+      }),
+  };
+  for (const [name, probe] of Object.entries(probes)) {
+    const answers: string[] = [];
+    // A host-bound key, a key with a stored secret, and a key nobody registered.
+    for (const sourceKey of ["production", "selfserve", "unknown"]) {
+      const response = await handle(probe(), sourceKey);
+      answers.push(`${response.status} ${await response.text()}`);
+    }
+    assert.equal(new Set(answers).size, 1, `${name}: ${answers.join(" | ")}`);
+    assert.match(answers[0]!, name === "oversized" ? /^413 / : /^401 /, name);
+  }
+  assert.equal(calls.length, 0);
+  // Once the signature verifies, the request is judged on its content.
+  assert.equal(
+    (
+      await handle(
+        request(JSON.stringify(alert), { key: storedSecret, contentType: "text/plain" }),
+        "selfserve",
+      )
+    ).status,
+    415,
+  );
+  assert.equal(
+    (await handle(request("{not json", { key: storedSecret }), "selfserve")).status,
+    400,
+  );
 });

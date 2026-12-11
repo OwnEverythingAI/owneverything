@@ -56,7 +56,26 @@ export const IngestAlertResult = z.strictObject({
   applied: z.boolean(),
   change: AlertChange.nullable(),
   ticketId: z.uuid().nullable(),
+  /**
+   * The Projects task this delivery created or adopted (ADR 0079). Like every
+   * output field ADR 0079 added, it has a default, so a plugin that overrides
+   * the action and returns the earlier shape still passes output validation.
+   */
+  taskId: z.uuid().nullable().default(null),
 });
+/**
+ * Why a firing alert's automatic task or ticket was not created (ADR 0079).
+ * The alert is recorded either way; its next new firing delivery tries again.
+ * `app_unavailable`: the target app is not installed or is disabled.
+ * `not_configured`: the source names no project. `refused`: the target app
+ * answered that the request cannot be taken, for example because the project
+ * no longer exists. A fault in the target is never a skip: it fails the delivery.
+ */
+export const AlertRouteSkip = z.enum([
+  "app_unavailable",
+  "not_configured",
+  "refused",
+]);
 
 const sourceName = z.string().trim().min(1).max(100);
 export const AlertSourceInput = z.strictObject({
@@ -64,6 +83,11 @@ export const AlertSourceInput = z.strictObject({
   name: sourceName,
   autoTicket: z.boolean().default(false),
   ticketSeverity: AlertSeverity.default("critical"),
+  /** Open a Projects task for firing alerts at or above `taskSeverity` (ADR 0079). */
+  autoTask: z.boolean().default(false),
+  taskSeverity: AlertSeverity.default("critical"),
+  /** The project that receives this source's tasks. Required by `autoTask`. */
+  taskProjectId: z.uuid().nullable().default(null),
 });
 export const UpdateAlertSource = z.strictObject({
   id: z.uuid(),
@@ -72,6 +96,9 @@ export const UpdateAlertSource = z.strictObject({
   enabled: z.boolean().optional(),
   autoTicket: z.boolean().optional(),
   ticketSeverity: AlertSeverity.optional(),
+  autoTask: z.boolean().optional(),
+  taskSeverity: AlertSeverity.optional(),
+  taskProjectId: z.uuid().nullable().optional(),
 });
 export const AlertSource = z
   .object({
@@ -81,9 +108,30 @@ export const AlertSource = z
     enabled: z.boolean(),
     autoTicket: z.boolean(),
     ticketSeverity: AlertSeverity,
+    autoTask: z.boolean().default(false),
+    taskSeverity: AlertSeverity.default("critical"),
+    taskProjectId: z.uuid().nullable().default(null),
+    /** True when a signing secret is stored, encrypted, for this source. The secret itself is never returned. */
+    hasSecret: z.boolean().default(false),
+    /** When this source last delivered an alert that was recorded; null before the first. */
+    lastDeliveryAt: z.iso.datetime().nullable().default(null),
     version: z.number().int().positive(),
   })
   .strip();
+/**
+ * Result of creating a source or rotating its secret. `secret` is the signing
+ * secret, returned once to this caller and never stored in a retry receipt;
+ * a replayed request returns the result without it.
+ */
+export const AlertSourceCredential = z.strictObject({
+  id: z.uuid(),
+  version: z.number().int().positive(),
+  secret: z.string().optional(),
+});
+export const RotateAlertSourceSecret = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+});
 
 export const AlertRecord = z
   .object({
@@ -107,6 +155,12 @@ export const AlertRecord = z
     deliveryCount: z.number().int().positive(),
     version: z.number().int().positive(),
     ticketIds: z.array(z.uuid()),
+    /** Linked Projects tasks, oldest link first (ADR 0079). */
+    taskIds: z.array(z.uuid()).default([]),
+    /** Set while the latest firing delivery could not create its automatic task. */
+    taskSkipped: AlertRouteSkip.nullable().default(null),
+    /** Set while the latest firing delivery could not open its automatic ticket. */
+    ticketSkipped: AlertRouteSkip.nullable().default(null),
   })
   .strip();
 export const ListAlerts = z.strictObject({
@@ -124,6 +178,8 @@ export const AlertPage = z.strictObject({
 export const AlertSummary = z.strictObject({
   firing: z.number().int().nonnegative(),
   firingWithoutTicket: z.number().int().nonnegative(),
+  /** Firing alerts with neither a linked task nor a linked ticket. */
+  firingUnlinked: z.number().int().nonnegative().default(0),
 });
 export const LinkAlertTicket = z.strictObject({
   id: z.uuid(),
@@ -137,10 +193,26 @@ export const LinkAlertTicket = z.strictObject({
     }),
   ]),
 });
+/**
+ * Link an alert to a Projects task (ADR 0079). A new task takes the alert's
+ * title; `projectId` defaults to the project named by the alert's source.
+ */
+export const LinkAlertTask = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  task: z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("existing"), taskId: z.uuid() }),
+    z.strictObject({
+      kind: z.literal("new"),
+      projectId: z.uuid().nullable().default(null),
+    }),
+  ]),
+});
 export const OpsResult = z.strictObject({
   id: z.uuid(),
   version: z.number().int().positive(),
 });
+export const LinkedAlertTask = OpsResult.extend({ taskId: z.uuid() });
 
 /** Input to the overridable `ops.policy.ticket` decision. Metadata only, no payload text. */
 export const AlertTicketPolicyInput = z.strictObject({
@@ -161,6 +233,27 @@ export const AlertTicketPolicyInput = z.strictObject({
 });
 export const AlertTicketDecision = z.strictObject({
   createTicket: z.boolean(),
+});
+/** Input to the overridable `ops.policy.task` decision. Metadata only, no payload text. */
+export const AlertTaskPolicyInput = z.strictObject({
+  source: z.strictObject({
+    id: z.uuid(),
+    key: AlertSourceKey,
+    autoTask: z.boolean(),
+    taskSeverity: AlertSeverity,
+    taskProjectId: z.uuid().nullable(),
+  }),
+  alert: z.strictObject({
+    id: z.uuid(),
+    severity: AlertSeverity,
+    status: AlertStatus,
+    change: AlertChange,
+    labels: z.record(z.string(), z.string()),
+    linkedTasks: z.number().int().nonnegative(),
+  }),
+});
+export const AlertTaskDecision = z.strictObject({
+  createTask: z.boolean(),
 });
 
 /**

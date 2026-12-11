@@ -151,7 +151,7 @@ panel for users granted `configuration:publish` explicitly in the host role map.
 The template enables CRM only. Built-in modules are added the same way as in
 the [reference app](../../apps/web/README.md#module-composition). For example,
 to add Ops alerts ([guide](../../docs/ops.md)), which composes with or without
-Support:
+Projects and Support:
 
 1. Add `"@owneverything/mod-ops": "workspace:*"` (or the exact platform
    version) to `package.json`.
@@ -163,8 +163,9 @@ Support:
    `src/composition/web.ts`; add `"ops"` and its `events` export to
    `src/composition/installation.ts` and `scripts/api-snapshot.ts`.
 4. Add a server route such as `src/routes/api.ops.alerts.$source.ts` that calls
-   `createOpsAlertHandler` from `@owneverything/mod-ops/webhook` with your
-   source bindings, as `apps/web/src/server/ops.ts` does.
+   `createOpsAlertHandler` from `@owneverything/mod-ops/webhook` with
+   `storedSourceSecrets` from `@owneverything/mod-ops/server` and any source
+   bindings of your own, as `apps/web/src/server/ops.ts` does.
 
 GitHub intake ([guide](../../docs/github.md)) composes the same way, with or
 without Projects and Support:

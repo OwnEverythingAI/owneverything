@@ -4,8 +4,13 @@ import { Fragment, useEffect, useState } from "react";
 import { z } from "zod";
 import {
   AlertRecord,
+  type AlertRouteSkip,
   AlertSource,
+  LinkedAlertTask,
   OpsResult,
+  ProjectRecord,
+  TaskRecord,
+  TaskSearchResult,
   TicketRecord,
 } from "@owneverything/contracts";
 import {
@@ -18,6 +23,31 @@ import { Combobox } from "@owneverything/ui";
 import { SeverityBadge, StatusBadge, type Alert } from "./alert-table.tsx";
 
 type Ticket = z.infer<typeof TicketRecord>;
+type Task = z.infer<typeof TaskRecord>;
+type Skip = z.infer<typeof AlertRouteSkip>;
+
+/** Why the latest firing delivery created no automatic task or ticket. */
+const skipText: Record<"task" | "ticket", Record<Skip, string>> = {
+  task: {
+    app_unavailable:
+      "No task was created automatically: Projects is not available in this workspace. Once it is enabled, create the task here. A new delivery for this alert also tries again; an identical resend does not.",
+    not_configured:
+      "No task was created automatically: this alert's source names no project. Create the task here.",
+    refused:
+      "No task was created automatically: Projects did not accept it. Check that the source's project still exists, then create the task here.",
+  },
+  ticket: {
+    app_unavailable:
+      "No ticket was opened automatically: Support is not available in this workspace. Once it is enabled, create the ticket here. A new delivery for this alert also tries again; an identical resend does not.",
+    not_configured: "No ticket was opened automatically.",
+    refused:
+      "No ticket was opened automatically: Support did not accept it. Create the ticket here once the cause is fixed.",
+  },
+};
+const localDate = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+};
 
 /** Labels the alert already shows as Service, Release and Environment. */
 const recognized = ["service", "release", "environment"];
@@ -39,6 +69,15 @@ export function AlertRecordView({
 }: RecordPageProps) {
   const [loaded, setLoaded] = useState<Alert | null>(null);
   const [sourceName, setSourceName] = useState<Record<string, string>>({});
+  const [sourceProject, setSourceProject] = useState<Record<string, string | null>>({});
+  const [linkedTasks, setLinkedTasks] = useState<Record<string, Task>>({});
+  const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
+  const [foundTasks, setFoundTasks] = useState<
+    { id: string; identifier: string; title: string }[]
+  >([]);
+  const [taskQuery, setTaskQuery] = useState("");
+  const [taskUnavailable, setTaskUnavailable] = useState(false);
+  const [taskError, setTaskError] = useState("");
   const [tickets, setTickets] = useState<Ticket[]>([]);
   const [linked, setLinked] = useState<Record<string, Ticket>>({});
   const [ticketError, setTicketError] = useState("");
@@ -51,6 +90,10 @@ export function AlertRecordView({
   const canWrite = Boolean(actions?.permissions.includes("ops:write"));
   const canCreate = Boolean(actions?.permissions.includes("support:write"));
   const canLink = Boolean(actions?.permissions.includes("support:read"));
+  const canReadTasks = Boolean(actions?.permissions.includes("project:read"));
+  // Creating or linking a task writes to Projects as well as to the alert.
+  const canTask =
+    canWrite && canReadTasks && Boolean(actions?.permissions.includes("project:write"));
   // A reload keeps the alert on screen; another record never shows this one.
   const alert = loaded?.id === reference.id ? loaded : null;
   useEffect(() => {
@@ -92,12 +135,92 @@ export function AlertRecordView({
         if (cancelled) return;
         const sources = z.array(AlertSource).parse(value);
         setSourceName(Object.fromEntries(sources.map((s) => [s.id, s.name])));
+        setSourceProject(
+          Object.fromEntries(sources.map((s) => [s.id, s.taskProjectId])),
+        );
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [actions]);
+  const linkedTaskIds = alert?.taskIds.join(",") ?? "";
+  useEffect(() => {
+    if (!actions || !canReadTasks || !linkedTaskIds) return;
+    let cancelled = false;
+    // Each linked task is read by ID. One that cannot be read (Projects is
+    // unavailable, or the task is gone) keeps its plain reference.
+    for (const id of linkedTaskIds.split(","))
+      void actions
+        .execute("projects.task.get", { id })
+        .then((value) => {
+          const task = TaskRecord.nullable().parse(value);
+          if (task && !cancelled)
+            setLinkedTasks((known) => ({ ...known, [id]: task }));
+        })
+        .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, canReadTasks, linkedTaskIds, reload]);
+  useEffect(() => {
+    if (!actions || !canTask) return;
+    let cancelled = false;
+    setTaskUnavailable(false);
+    // Projects is reached through its public actions; it may be disabled.
+    void actions
+      .execute("projects.project.list", { limit: 100 })
+      .then((value) => {
+        if (!cancelled)
+          setProjects(
+            z
+              .array(ProjectRecord)
+              .parse(value)
+              .filter((project) => project.status !== "archived")
+              .map((project) => ({ id: project.id, name: project.name })),
+          );
+      })
+      .catch(() => {
+        if (!cancelled) setTaskUnavailable(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, canTask, reload]);
+  useEffect(() => {
+    if (!actions || !canTask) return;
+    let cancelled = false;
+    const query = taskQuery.trim();
+    // Projects does the searching, so a task beyond the first page can be found.
+    const timer = setTimeout(
+      () =>
+        void actions
+          .execute("projects.task.search", {
+            query,
+            today: localDate(),
+            sort: "number",
+            limit: 20,
+          })
+          .then((value) => {
+            if (!cancelled)
+              setFoundTasks(
+                TaskSearchResult.parse(value).rows.map((task) => ({
+                  id: task.id,
+                  identifier: task.identifier,
+                  title: task.title,
+                })),
+              );
+          })
+          .catch(() => {
+            if (!cancelled) setFoundTasks([]);
+          }),
+      query ? 200 : 0,
+    );
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [actions, canTask, reload, taskQuery]);
   const linkedIds = alert?.ticketIds.join(",") ?? "";
   useEffect(() => {
     if (!actions || !canLink || !linkedIds) return;
@@ -203,6 +326,29 @@ export function AlertRecordView({
       setBusy(false);
     }
   }
+  async function linkTask(
+    task: { kind: "existing"; taskId: string } | { kind: "new"; projectId?: string },
+  ) {
+    if (!actions || !alert || busy || loading) return;
+    setBusy(true);
+    setTaskError("");
+    try {
+      LinkedAlertTask.parse(
+        await actions.execute(
+          "ops.alert.linkTask",
+          { id: alert.id, expectedVersion: alert.version, task },
+          // Deterministic per version and choice, so a lost response can be retried safely.
+          `ops-task:${alert.id}:${alert.version}:${task.kind === "existing" ? task.taskId : `new:${task.projectId ?? "source"}`}`,
+        ),
+      );
+      setReload((value) => value + 1);
+      onChanged();
+    } catch (cause) {
+      setTaskError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
   // The full page has no other heading; the panel already has a title above.
   const [Title, Heading] =
     presentation === "full" ? (["h1", "h2"] as const) : (["h3", "h4"] as const);
@@ -210,6 +356,11 @@ export function AlertRecordView({
     ([key]) => !recognized.includes(key),
   );
   const available = tickets.filter((t) => !alert.ticketIds.includes(t.id));
+  const availableTasks = foundTasks.filter((t) => !alert.taskIds.includes(t.id));
+  // The project its source names, when that project can still be chosen.
+  const defaultProject = projects.find(
+    (project) => project.id === sourceProject[alert.sourceId],
+  );
   // The loaded version must be current before another link is sent. Waiting
   // buttons are aria-disabled, not disabled, so the pressed one keeps focus.
   const waiting = busy || loading;
@@ -286,7 +437,8 @@ export function AlertRecordView({
         <>
           <blockquote className="ops-alert-text">{alert.summary}</blockquote>
           <p className="record-caption">
-            Sender text, shown as received. It is never copied into tickets.
+            Sender text, shown as received. A task takes only the alert title;
+            a ticket takes none of it.
           </p>
         </>
       )}
@@ -314,6 +466,113 @@ export function AlertRecordView({
           </dl>
         </section>
       )}
+      <section className="task-relations" aria-label="Tasks">
+        <Heading>Tasks</Heading>
+        {alert.taskIds.length ? (
+          <ul>
+            {alert.taskIds.map((id) => (
+              <li key={id}>
+                <button
+                  type="button"
+                  className="record-related-link"
+                  onClick={() =>
+                    records.open({ module: "projects", type: "task", id })
+                  }
+                >
+                  {linkedTasks[id] ? (
+                    <>
+                      <span className="task-identifier">
+                        {linkedTasks[id].identifier}
+                      </span>{" "}
+                      <span>{linkedTasks[id].title}</span>{" "}
+                      <small>{statusLabel(linkedTasks[id].status)}</small>
+                    </>
+                  ) : (
+                    <>
+                      Task{" "}
+                      <span className="task-identifier">{id.slice(0, 8)}</span>
+                    </>
+                  )}
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="record-caption">No linked task.</p>
+        )}
+        {alert.taskSkipped && (
+          <p className="notice" role="status">
+            {skipText.task[alert.taskSkipped]}
+          </p>
+        )}
+        {canTask && !taskUnavailable && (
+          <div className="ops-ticket-actions">
+            {defaultProject ? (
+              <button
+                className={alert.taskIds.length ? "quiet" : "primary"}
+                aria-disabled={waiting}
+                title={`Creates a task in ${defaultProject.name}`}
+                onClick={() => void linkTask({ kind: "new" })}
+              >
+                Create task
+              </button>
+            ) : (
+              <Combobox
+                ariaLabel="Create task in a project"
+                searchPlaceholder="Search projects…"
+                emptyText="No matching project."
+                disabled={waiting}
+                options={projects.map((p) => ({ value: p.id, label: p.name }))}
+                value={null}
+                onChange={(id) => {
+                  if (typeof id === "string")
+                    void linkTask({ kind: "new", projectId: id });
+                }}
+                renderTrigger={() => (
+                  <button
+                    type="button"
+                    className={alert.taskIds.length ? "quiet" : "primary"}
+                    aria-disabled={waiting}
+                  >
+                    Create task
+                  </button>
+                )}
+              />
+            )}
+            <Combobox
+              ariaLabel="Link an existing task"
+              searchPlaceholder="Search tasks…"
+              emptyText="No matching task."
+              disabled={waiting}
+              options={availableTasks.map((t) => ({
+                value: t.id,
+                label: `${t.identifier} ${t.title}`,
+              }))}
+              value={null}
+              onChange={(id) => {
+                if (typeof id === "string")
+                  void linkTask({ kind: "existing", taskId: id });
+              }}
+              onQueryChange={setTaskQuery}
+              renderTrigger={() => (
+                <button type="button" className="quiet" aria-disabled={waiting}>
+                  Link an existing task
+                </button>
+              )}
+            />
+          </div>
+        )}
+        {canTask && taskUnavailable && (
+          <p className="record-caption">
+            Projects is unavailable in this workspace.
+          </p>
+        )}
+        {taskError && (
+          <p className="notice danger" role="alert">
+            {taskError}
+          </p>
+        )}
+      </section>
       <section className="task-relations" aria-label="Support tickets">
         <Heading>Support tickets</Heading>
         {alert.ticketIds.length ? (
@@ -344,6 +603,11 @@ export function AlertRecordView({
           </ul>
         ) : (
           <p className="record-caption">No linked ticket.</p>
+        )}
+        {alert.ticketSkipped && (
+          <p className="notice" role="status">
+            {skipText.ticket[alert.ticketSkipped]}
+          </p>
         )}
         {canWrite && (canCreate || (canLink && !ticketError)) && (
           <div className="ops-ticket-actions">
