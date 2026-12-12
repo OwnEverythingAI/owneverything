@@ -87,6 +87,16 @@ impl SidecarSupervisor {
         }
     }
 
+    pub fn resolve_bundled_script_path(res: &Path) -> Option<PathBuf> {
+        let candidates = [
+            res.join("sidecar").join("index.mjs"),
+            res.join("index.mjs"),
+            res.join("sidecar").join("index.ts"),
+            res.join("index.ts"),
+        ];
+        candidates.into_iter().find(|p| p.exists())
+    }
+
     pub fn resolve_script_path(resource_dir: Option<&Path>) -> PathBuf {
         #[cfg(debug_assertions)]
         {
@@ -102,15 +112,10 @@ impl SidecarSupervisor {
             if dev_path.exists() {
                 return dev_path;
             }
-            if let Some(res) = resource_dir {
-                let bundled = res.join("sidecar").join("index.ts");
-                if bundled.exists() {
-                    return bundled;
-                }
-                let flat = res.join("index.ts");
-                if flat.exists() {
-                    return flat;
-                }
+            if let Some(res) = resource_dir
+                && let Some(found) = Self::resolve_bundled_script_path(res)
+            {
+                return found;
             }
             dev_path
         }
@@ -118,17 +123,12 @@ impl SidecarSupervisor {
         #[cfg(not(debug_assertions))]
         {
             if let Some(res) = resource_dir {
-                let bundled = res.join("sidecar").join("index.ts");
-                if bundled.exists() {
-                    return bundled;
+                if let Some(found) = Self::resolve_bundled_script_path(res) {
+                    return found;
                 }
-                let flat = res.join("index.ts");
-                if flat.exists() {
-                    return flat;
-                }
-                return bundled;
+                return res.join("sidecar").join("index.mjs");
             }
-            PathBuf::from("sidecar").join("index.ts")
+            PathBuf::from("sidecar").join("index.mjs")
         }
     }
 
@@ -212,6 +212,16 @@ impl SidecarSupervisor {
     }
 
     pub async fn send_command(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.send_command_with_timeout(method, params, Duration::from_secs(60))
+            .await
+    }
+
+    pub async fn send_command_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.ensure_started().await?;
 
         let id = format!("cmd-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -244,17 +254,25 @@ impl SidecarSupervisor {
             }
         }
 
-        tokio::time::timeout(Duration::from_secs(60), rx)
+        tokio::time::timeout(timeout, rx)
             .await
             .map_err(|_| format!("Sidecar command '{method}' timed out"))?
             .map_err(|_| "Sidecar response channel closed".to_string())?
+    }
+
+    pub async fn is_running(&self) -> bool {
+        self.process.lock().await.is_some()
     }
 
     pub async fn shutdown(&self) {
         let has_proc = self.process.lock().await.is_some();
         if has_proc {
             let _ = self
-                .send_command("shutdown", serde_json::json!({}))
+                .send_command_with_timeout(
+                    "shutdown",
+                    serde_json::json!({}),
+                    Duration::from_secs(10),
+                )
                 .await;
             *self.process.lock().await = None;
         }
@@ -263,7 +281,8 @@ impl SidecarSupervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::SidecarWorkspacePayload;
+    use super::{SidecarSupervisor, SidecarWorkspacePayload};
+    use std::fs;
 
     #[test]
     fn debug_redacts_workspace_token() {
@@ -276,5 +295,28 @@ mod tests {
         let formatted = format!("{payload:?}");
         assert!(!formatted.contains("oe_user_top_secret_123"));
         assert!(formatted.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn bundled_script_resolution_prefers_mjs_over_ts() {
+        let base = std::env::temp_dir().join(format!("oe-sidecar-res-{}", std::process::id()));
+        let sidecar_dir = base.join("sidecar");
+        fs::create_dir_all(&sidecar_dir).unwrap();
+        let ts_path = sidecar_dir.join("index.ts");
+        let mjs_path = sidecar_dir.join("index.mjs");
+
+        fs::write(&ts_path, "// ts").unwrap();
+        assert_eq!(
+            SidecarSupervisor::resolve_bundled_script_path(&base),
+            Some(ts_path.clone())
+        );
+
+        fs::write(&mjs_path, "// mjs").unwrap();
+        assert_eq!(
+            SidecarSupervisor::resolve_bundled_script_path(&base),
+            Some(mjs_path)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

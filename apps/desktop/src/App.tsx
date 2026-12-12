@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { LocalOnboarding } from "./LocalOnboarding.tsx";
+import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
 import type {
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   CliProbeResult,
+  LocalModeStatus,
+  MigrateLocalToCloudResponse,
   PairedRunSummary,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
@@ -11,7 +15,7 @@ import type {
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
-type CockpitTab = "approvals" | "automations" | "settings";
+type CockpitTab = "approvals" | "automations" | "local" | "settings";
 
 export function App() {
   const inTauri = isTauriRuntime();
@@ -23,28 +27,35 @@ export function App() {
   const [runs, setRuns] = useState<PairedRunSummary[]>([]);
   const [grantedFolders, setGrantedFolders] = useState<string[]>([]);
   const [cliProbes, setCliProbes] = useState<CliProbeResult[]>([]);
+  const [localStatus, setLocalStatus] = useState<LocalModeStatus | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [migrationBanner, setMigrationBanner] = useState<string | null>(null);
 
   const [showPairForm, setShowPairForm] = useState<boolean>(false);
+  const [showMoveToCloud, setShowMoveToCloud] = useState<boolean>(false);
   const [pairName, setPairName] = useState<string>("");
   const [pairUrl, setPairUrl] = useState<string>("https://workspace.example.com");
   const [pairToken, setPairToken] = useState<string>("");
 
   const filterWorkspaceId =
-    selectedWorkspaceId === "all" ? undefined : selectedWorkspaceId;
+    selectedWorkspaceId === "all" || selectedWorkspaceId === "local"
+      ? undefined
+      : selectedWorkspaceId;
 
   const refreshData = useCallback(async () => {
     if (!inTauri) return;
     setBusy(true);
     setError(null);
     try {
-      const [wsList, folders] = await Promise.all([
+      const [wsList, folders, local] = await Promise.all([
         desktopIpc.listWorkspaces(),
         desktopIpc.listGrantedFolders(),
+        desktopIpc.getLocalModeStatus().catch(() => null),
       ]);
       setWorkspaces(wsList);
       setGrantedFolders(folders);
+      setLocalStatus(local);
 
       if (wsList.length > 0) {
         const [approvalRows, automationRows, runRows] = await Promise.all([
@@ -225,6 +236,63 @@ export function App() {
     }
   }
 
+  async function handleStartLocal() {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await desktopIpc.startLocalMode();
+      setLocalStatus(next);
+      setSelectedWorkspaceId("local");
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to start Local Mode",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleStopLocal() {
+    setBusy(true);
+    setError(null);
+    try {
+      const next = await desktopIpc.stopLocalMode();
+      setLocalStatus(next);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to stop Local Mode",
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleOpenLocalWindow() {
+    setError(null);
+    try {
+      await desktopIpc.openLocalWorkspaceWindow();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to open Local Workspace window",
+      );
+    }
+  }
+
+  async function handleMigrationCompleted(result: MigrateLocalToCloudResponse) {
+    setMigrationBanner(
+      `Migrated Local Workspace to ${result.workspaceUrl} (${result.organizationId}) and switched Desktop to Paired Mode.`,
+    );
+    setSelectedWorkspaceId(result.workspaceId);
+    setActiveTab("approvals");
+    await refreshData();
+  }
+
+  const localIsRunning = Boolean(
+    localStatus?.pgRunning && localStatus?.nodeRunning,
+  );
+
   return (
     <div className="cockpit-shell">
       <aside className="workspace-rail">
@@ -284,12 +352,81 @@ export function App() {
             onClick={() => setSelectedWorkspaceId("all")}
           >
             <div className="workspace-card-top">
-              <span className="workspace-name">All Paired Workspaces</span>
-              <span className="badge">{workspaces.length}</span>
+              <span className="workspace-name">All Workspaces</span>
+              <span className="badge">
+                {workspaces.length + (localStatus?.initialized ? 1 : 0)}
+              </span>
             </div>
             <span className="workspace-url">
               Unified Approvals &amp; Local Runner
             </span>
+          </div>
+
+          <div
+            className={`workspace-card ${selectedWorkspaceId === "local" ? "active" : ""}`}
+            onClick={() => {
+              setSelectedWorkspaceId("local");
+              setActiveTab("local");
+            }}
+          >
+            <div className="workspace-card-top">
+              <span className="workspace-name">Local Workspace</span>
+              <span
+                className={`status-dot ${localIsRunning ? "connected" : ""}`}
+                title={localIsRunning ? "Local PG 17 + Node running" : "Stopped"}
+              />
+            </div>
+            <span className="workspace-url">
+              {localStatus?.localOrigin ?? "Embedded PG 17 (127.0.0.1)"}
+            </span>
+            <div className="workspace-meta">
+              <span>mode: local</span>
+              <span>{localIsRunning ? "Running" : "Stopped"}</span>
+            </div>
+            <div
+              className="actions-inline"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {localIsRunning ? (
+                <>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={!inTauri || busy}
+                    onClick={() => void handleOpenLocalWindow()}
+                  >
+                    Open Web App
+                  </button>
+                  <button
+                    type="button"
+                    className="small"
+                    disabled={!inTauri || busy}
+                    onClick={() => void handleStopLocal()}
+                  >
+                    Stop
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="small primary"
+                  disabled={!inTauri || busy}
+                  onClick={() => void handleStartLocal()}
+                >
+                  Start Local
+                </button>
+              )}
+              {localStatus?.initialized && (
+                <button
+                  type="button"
+                  className="small"
+                  disabled={!inTauri || busy}
+                  onClick={() => setShowMoveToCloud(true)}
+                >
+                  Move to Cloud
+                </button>
+              )}
+            </div>
           </div>
 
           {workspaces.map((ws) => (
@@ -358,6 +495,13 @@ export function App() {
             </button>
             <button
               type="button"
+              className={`tab-btn ${activeTab === "local" ? "active" : ""}`}
+              onClick={() => setActiveTab("local")}
+            >
+              Local Workspace
+            </button>
+            <button
+              type="button"
               className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
               onClick={() => setActiveTab("settings")}
             >
@@ -365,6 +509,14 @@ export function App() {
             </button>
           </div>
           <div className="actions-inline">
+            {selectedWorkspaceId === "local" && localIsRunning && (
+              <button
+                type="button"
+                onClick={() => void handleOpenLocalWindow()}
+              >
+                Open Local Web App
+              </button>
+            )}
             {activeWorkspace && (
               <button
                 type="button"
@@ -395,6 +547,21 @@ export function App() {
           )}
 
           {error && <div className="banner error">{error}</div>}
+          {migrationBanner && <div className="banner">{migrationBanner}</div>}
+
+          {(activeTab === "local" ||
+            (activeTab === "approvals" && workspaces.length === 0)) && (
+            <LocalOnboarding
+              inTauri={inTauri}
+              busy={busy}
+              status={localStatus}
+              onStartLocal={handleStartLocal}
+              onStopLocal={handleStopLocal}
+              onOpenLocalWindow={handleOpenLocalWindow}
+              onOpenPairForm={() => setShowPairForm(true)}
+              onOpenMoveToCloud={() => setShowMoveToCloud(true)}
+            />
+          )}
 
           {activeTab === "approvals" && (
             <div className="card">
@@ -632,6 +799,13 @@ export function App() {
           )}
         </section>
       </main>
+
+      <MoveToCloudModal
+        open={showMoveToCloud}
+        inTauri={inTauri}
+        onClose={() => setShowMoveToCloud(false)}
+        onCompleted={handleMigrationCompleted}
+      />
     </div>
   );
 }

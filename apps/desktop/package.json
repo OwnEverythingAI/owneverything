@@ -6,12 +6,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
-    "build": "vite build",
+    "build": "tsc -p tsconfig.json && vite build && pnpm run build:sidecar",
+    "build:sidecar": "esbuild sidecar/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist-sidecar/index.mjs --banner:js=\"import { createRequire as __oeCreateRequire } from 'node:module'; const require = __oeCreateRequire(import.meta.url);\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test 'sidecar/*.test.ts' 'src/*.test.ts'"
+    "test": "node --import tsx --test 'sidecar/*.test.ts' 'src/*.test.ts' 'scripts/*.test.mjs'"
   },
   "dependencies": {
     "@owneverything/contracts": "workspace:*",
+    "@owneverything/host": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "zod": "^4.0.0"

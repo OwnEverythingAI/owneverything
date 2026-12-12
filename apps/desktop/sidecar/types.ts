@@ -5,6 +5,8 @@ import type {
   ScheduledJobRun,
   WorkspaceApproval,
 } from "@owneverything/contracts";
+import type { MigrateLocalToCloudParams } from "./cloud-migration.ts";
+import type { StartLocalWorkspaceParams } from "./local-runtime.ts";
 
 export const DESKTOP_CLI_PRESETS = [
   "claude",
@@ -165,6 +167,26 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "start_local_workspace";
+      readonly params: StartLocalWorkspaceParams;
+    }
+  | {
+      readonly id: string;
+      readonly method: "stop_local_workspace";
+      readonly params: Record<string, never>;
+    }
+  | {
+      readonly id: string;
+      readonly method: "get_local_status";
+      readonly params: Record<string, never>;
+    }
+  | {
+      readonly id: string;
+      readonly method: "migrate_local_to_cloud";
+      readonly params: MigrateLocalToCloudParams;
+    }
+  | {
+      readonly id: string;
       readonly method: "shutdown";
       readonly params: Record<string, never>;
     };
@@ -208,4 +230,12 @@ export type SidecarOutboundMessage =
       readonly type: "event";
       readonly event: "sync_state";
       readonly payload: WorkspaceSyncState;
+    }
+  | {
+      readonly type: "event";
+      readonly event: "migration_progress";
+      readonly payload: {
+        readonly step: string;
+        readonly message: string;
+      };
     };

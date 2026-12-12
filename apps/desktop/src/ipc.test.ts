@@ -51,9 +51,28 @@ describe("Cockpit IPC isolation boundary", () => {
       await desktopIpc.listWorkspaces();
       const picked = await desktopIpc.pickDirectory();
       assert.equal(picked, "/Users/example/work");
+      await desktopIpc.getLocalModeStatus();
+      await desktopIpc.startLocalMode();
+      await desktopIpc.stopLocalMode();
+      await desktopIpc.openLocalWorkspaceWindow();
+      await desktopIpc.migrateLocalToCloud({
+        cloudApiUrl: "https://api.example.com",
+        workspaceId: "ws_123",
+        cloudAuthToken: "session_token",
+        ownerEmail: "owner@example.com",
+        ownerPassword: "password123456",
+      });
       assert.deepEqual(
         recorded.map((r) => r.cmd),
-        ["desktop_list_workspaces", "plugin:dialog|open"],
+        [
+          "desktop_list_workspaces",
+          "plugin:dialog|open",
+          "desktop_get_local_mode_status",
+          "desktop_start_local_mode",
+          "desktop_stop_local_mode",
+          "desktop_open_local_workspace_window",
+          "desktop_migrate_local_to_cloud",
+        ],
       );
     } finally {
       globalObj.window = prevWindow;

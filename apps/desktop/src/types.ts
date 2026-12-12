@@ -80,3 +80,38 @@ export interface WorkspaceSyncStateEvent {
   readonly lastSyncAt: string | null;
   readonly lastError: string | null;
 }
+
+export type DesktopMode = "local" | "paired";
+
+export interface LocalModeStatus {
+  readonly mode: DesktopMode;
+  readonly initialized: boolean;
+  readonly pgRunning: boolean;
+  readonly pgPort: number | null;
+  readonly localOrigin: string | null;
+  readonly mcpUrl: string | null;
+  readonly nodeRunning: boolean;
+  readonly hasLocalKeys: boolean;
+  readonly dataDir: string;
+}
+
+export interface MigrateLocalToCloudInput {
+  readonly cloudApiUrl: string;
+  readonly workspaceId: string;
+  readonly cloudAuthToken: string;
+  readonly ownerEmail: string;
+  readonly ownerPassword: string;
+  readonly workspaceName?: string;
+}
+
+export interface MigrateLocalToCloudResponse {
+  readonly ok: true;
+  readonly workspaceId: string;
+  readonly workspaceUrl: string;
+  readonly organizationId: string;
+}
+
+export interface MigrationProgressEvent {
+  readonly step: string;
+  readonly message: string;
+}
