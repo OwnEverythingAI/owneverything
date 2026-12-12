@@ -1,4 +1,3 @@
-import path from "node:path";
 import { z } from "zod";
 import {
   PLUGIN_API_VERSION,
@@ -43,14 +42,6 @@ const CloudSandboxErrorBodySchema = z.object({
   error: z.string().optional(),
   code: z.string().optional(),
 });
-
-function isHostWorkingDirUnsupported(workingDir: string): boolean {
-  return (
-    workingDir.includes("..") ||
-    path.posix.isAbsolute(workingDir) ||
-    path.win32.isAbsolute(workingDir)
-  );
-}
 
 function scrubToken(message: string, token: string): string {
   return scrubSecrets(message, [token]);
@@ -123,13 +114,9 @@ export function createCloudScriptRunner(
   }
 
   const outboundOptions: OutboundUrlOptions & { fetcher?: typeof fetch } = {
-    ...(config.allowLoopbackHttp !== undefined
-      ? { allowLoopbackHttp: config.allowLoopbackHttp }
-      : {}),
-    ...(config.allowPrivateNetwork !== undefined
-      ? { allowPrivateNetwork: config.allowPrivateNetwork }
-      : {}),
-    ...(config.allowHttp !== undefined ? { allowHttp: config.allowHttp } : {}),
+    allowLoopbackHttp: config.allowLoopbackHttp ?? false,
+    allowPrivateNetwork: config.allowPrivateNetwork ?? false,
+    allowHttp: config.allowHttp ?? false,
     ...(config.useEnvAllowedPrivateHosts !== undefined
       ? { useEnvAllowedPrivateHosts: config.useEnvAllowedPrivateHosts }
       : {}),
@@ -151,10 +138,7 @@ export function createCloudScriptRunner(
           "Multi-step local pipelines are not supported in cloud sandboxes",
         );
       }
-      if (
-        scriptConfig.workingDir !== undefined &&
-        isHostWorkingDirUnsupported(scriptConfig.workingDir)
-      ) {
+      if (scriptConfig.workingDir?.trim()) {
         throw new Error("Host workingDir is not supported in cloud sandboxes");
       }
 
@@ -261,9 +245,9 @@ export function createCloudScriptRunner(
 
       return {
         exitCode: parsed.data.exitCode,
-        stdout: parsed.data.stdout,
+        stdout: scrubToken(parsed.data.stdout, token),
         ...(parsed.data.stderr !== undefined
-          ? { stderr: parsed.data.stderr }
+          ? { stderr: scrubToken(parsed.data.stderr, token) }
           : {}),
       };
     },

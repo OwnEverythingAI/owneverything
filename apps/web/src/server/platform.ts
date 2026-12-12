@@ -116,7 +116,10 @@ const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
 const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
 const sandboxUrl = process.env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
 const sandboxToken = process.env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
-const isProd = process.env["NODE_ENV"] === "production";
+const allowInsecureSandboxHttp =
+  process.env["OWNEVERYTHING_SANDBOX_ALLOW_INSECURE_HTTP"] === "1" ||
+  process.env["NODE_ENV"] === "development" ||
+  process.env["NODE_ENV"] === "test";
 
 /**
  * One list for web, CLI and worker; customer hosts append their policy plugins here.
@@ -216,9 +219,9 @@ export const defaultPlugins: readonly ServerPlugin[] = [
   createCloudScriptRunnerPlugin({
     ...(sandboxUrl ? { endpointUrl: sandboxUrl } : {}),
     ...(sandboxToken ? { token: sandboxToken } : {}),
-    allowLoopbackHttp: !isProd,
-    allowPrivateNetwork: !isProd,
-    allowHttp: !isProd,
+    allowLoopbackHttp: allowInsecureSandboxHttp,
+    allowPrivateNetwork: allowInsecureSandboxHttp,
+    allowHttp: allowInsecureSandboxHttp,
     useEnvAllowedPrivateHosts: true,
   }),
 ];

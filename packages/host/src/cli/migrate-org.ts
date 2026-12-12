@@ -13,7 +13,7 @@ import {
 } from "@owneverything/core";
 
 export interface EncryptionKeyBundle {
-  agentEncryptionKey: string;
+  agentEncryptionKey?: string;
   appEncryptionKey?: string;
   connectionEncryptionKey?: string;
   inboxEncryptionKey?: string;
@@ -44,6 +44,7 @@ const WORKSPACE_CONNECTIONS_HKDF_INFO = "owneverything:workspace-connections:v1"
 const INBOX_ENCRYPTION_HKDF_INFO = "owneverything:inbox:encryption-v1";
 
 type OptionalKeyField =
+  | "agentEncryptionKey"
   | "appEncryptionKey"
   | "connectionEncryptionKey"
   | "inboxEncryptionKey"
@@ -51,12 +52,29 @@ type OptionalKeyField =
   | "remotePluginsEncryptionKey";
 
 const OPTIONAL_KEY_LABELS: ReadonlyArray<[OptionalKeyField, string]> = [
+  ["agentEncryptionKey", "Agent encryption"],
   ["appEncryptionKey", "App encryption"],
   ["connectionEncryptionKey", "Connection encryption"],
   ["inboxEncryptionKey", "Inbox encryption"],
   ["opsEncryptionKey", "Alert source encryption"],
   ["remotePluginsEncryptionKey", "External app encryption"],
 ];
+
+const ENCRYPTED_COLUMN_PATTERN = /^(?:encrypted_.*|.*_encrypted)$/;
+
+const KNOWN_ENCRYPTED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["workspace_apps", new Set(["encrypted_secrets"])],
+  ["workspace_connections", new Set(["encrypted_secrets"])],
+  ["agents_connections", new Set(["encrypted_key"])],
+  ["agents_profiles", new Set(["encrypted_webhook_secret"])],
+  [
+    "inbox_mailboxes",
+    new Set(["credential", "webhook_secret_encrypted", "api_key_encrypted"]),
+  ],
+  ["inbox_oauth_states", new Set(["verifier"])],
+  ["ops_sources", new Set(["encrypted_secret"])],
+  ["remote_external_apps", new Set(["encrypted_secrets"])],
+]);
 
 function quotePgIdent(identifier: string): string {
   if (!identifier || identifier.includes("\0")) {
@@ -78,7 +96,6 @@ function deriveHkdfKey(ikm: Buffer, info: string): Buffer {
 }
 
 function validateKeyBundle(bundle: EncryptionKeyBundle, role: string): void {
-  parseEncryptionKey(bundle.agentEncryptionKey, `${role} agent encryption`);
   for (const [field, label] of OPTIONAL_KEY_LABELS) {
     const value = bundle[field];
     if (value !== undefined) {
@@ -120,9 +137,10 @@ function resolveInboxBundleKey(bundle: EncryptionKeyBundle): Buffer {
       INBOX_ENCRYPTION_HKDF_INFO,
     );
   }
-  if (bundle.authSecret && bundle.authSecret.trim().length > 0) {
+  const authSecret = bundle.authSecret?.trim();
+  if (authSecret) {
     return deriveHkdfKey(
-      Buffer.from(bundle.authSecret, "utf8"),
+      Buffer.from(authSecret, "utf8"),
       INBOX_ENCRYPTION_HKDF_INFO,
     );
   }
@@ -137,6 +155,8 @@ interface PendingSecretUpdate {
   pkColumn: string;
   pkValue: string;
   pkIsUuid: boolean;
+  versionColumn?: string;
+  expectedVersion?: number;
   updates: Record<string, string>;
 }
 
@@ -285,6 +305,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_secrets" IS NOT NULL
       ORDER BY "app_id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(sourceKeys, ["appEncryptionKey"], WORKSPACE_APPS_HKDF_INFO, "Source App");
@@ -305,6 +326,8 @@ async function remapInTransaction(
           pkColumn: "app_id",
           pkValue: appId,
           pkIsUuid: isUuidCol("workspace_apps", "app_id"),
+          versionColumn: "version",
+          expectedVersion: version,
           updates: { encrypted_secrets: reencrypted },
         });
         recordSecretCount("workspace_apps", 1);
@@ -320,6 +343,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_secrets" IS NOT NULL
       ORDER BY "id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(
@@ -350,6 +374,8 @@ async function remapInTransaction(
           pkColumn: "id",
           pkValue: id,
           pkIsUuid: isUuidCol("workspace_connections", "id"),
+          versionColumn: "secret_version",
+          expectedVersion: secretVersion,
           updates: { encrypted_secrets: reencrypted },
         });
         recordSecretCount("workspace_connections", 1);
@@ -365,6 +391,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_key" IS NOT NULL
       ORDER BY "id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(sourceKeys, ["agentEncryptionKey"], undefined, "Source Agent");
@@ -385,6 +412,8 @@ async function remapInTransaction(
           pkColumn: "id",
           pkValue: id,
           pkIsUuid: isUuidCol("agents_connections", "id"),
+          versionColumn: "version",
+          expectedVersion: version,
           updates: { encrypted_key: reencrypted },
         });
         recordSecretCount("agents_connections", 1);
@@ -400,6 +429,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_webhook_secret" IS NOT NULL
       ORDER BY "agent_id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(
@@ -430,6 +460,8 @@ async function remapInTransaction(
           pkColumn: "agent_id",
           pkValue: agentId,
           pkIsUuid: isUuidCol("agents_profiles", "agent_id"),
+          versionColumn: "version",
+          expectedVersion: version,
           updates: { encrypted_webhook_secret: reencrypted },
         });
         recordSecretCount("agents_profiles", 1);
@@ -437,7 +469,7 @@ async function remapInTransaction(
     }
   }
 
-  // 2e. inbox_mailboxes (handles pre-PR-OE-3 schemas gracefully via column introspection)
+  // 2e. inbox_mailboxes (handles optional columns gracefully via column introspection)
   if (hasCols("inbox_mailboxes", ["organization_id", "id", "credential_version"])) {
     const mailboxSecretCols = [
       "credential",
@@ -460,6 +492,7 @@ async function remapInTransaction(
         WHERE "organization_id" = ${sourceOrganizationId}
           AND (${notNullSql})
         ORDER BY "id"
+        FOR UPDATE
       `);
       if (rows.length > 0) {
         const srcKey = resolveInboxBundleKey(sourceKeys);
@@ -489,6 +522,8 @@ async function remapInTransaction(
               pkColumn: "id",
               pkValue: id,
               pkIsUuid: isUuidCol("inbox_mailboxes", "id"),
+              versionColumn: "credential_version",
+              expectedVersion: credentialVersion,
               updates,
             });
             recordSecretCount("inbox_mailboxes", rowSecrets);
@@ -511,6 +546,7 @@ async function remapInTransaction(
         AND "verifier" IS NOT NULL
         AND "verifier" <> ''
       ORDER BY "id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveInboxBundleKey(sourceKeys);
@@ -545,6 +581,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_secret" IS NOT NULL
       ORDER BY "id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(
@@ -575,6 +612,8 @@ async function remapInTransaction(
           pkColumn: "id",
           pkValue: id,
           pkIsUuid: isUuidCol("ops_sources", "id"),
+          versionColumn: "secret_version",
+          expectedVersion: secretVersion,
           updates: { encrypted_secret: reencrypted },
         });
         recordSecretCount("ops_sources", 1);
@@ -590,6 +629,7 @@ async function remapInTransaction(
       WHERE "organization_id" = ${sourceOrganizationId}
         AND "encrypted_secrets" IS NOT NULL
       ORDER BY "id"
+      FOR UPDATE
     `);
     if (rows.length > 0) {
       const srcKey = resolveBundleKey(
@@ -621,9 +661,35 @@ async function remapInTransaction(
           pkColumn: "id",
           pkValue: id,
           pkIsUuid: isUuidCol("remote_external_apps", "id"),
+          versionColumn: "secrets_version",
+          expectedVersion: secretsVersion,
           updates: { encrypted_secrets: reencrypted },
         });
         recordSecretCount("remote_external_apps", 1);
+      }
+    }
+  }
+
+  // Guard against unrecognized encrypted columns in future or custom modules before mutating rows.
+  for (const [tableName, cols] of tableColumns.entries()) {
+    if (!cols.has("organization_id")) continue;
+    const knownCols = KNOWN_ENCRYPTED_COLUMNS.get(tableName);
+    for (const colName of cols.keys()) {
+      if (!ENCRYPTED_COLUMN_PATTERN.test(colName) || knownCols?.has(colName)) {
+        continue;
+      }
+      const unmigrated = await tx.execute(sql`
+        SELECT 1
+        FROM "public".${sql.identifier(tableName)}
+        WHERE "organization_id" = ${sourceOrganizationId}
+          AND ${sql.identifier(colName)} IS NOT NULL
+        LIMIT 1
+      `);
+      if (unmigrated.length > 0) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          `Unsupported non-null encrypted column "${tableName}.${colName}" cannot be safely re-encrypted during organization remap`,
+        );
       }
     }
   }
@@ -634,20 +700,24 @@ async function remapInTransaction(
     .map(([tableName]) => tableName)
     .sort();
 
-  // Fail fast with conflict if any table already has rows for targetOrganizationId.
-  for (const tableName of orgTables) {
-    const existing = await tx.execute(
-      sql`SELECT 1 FROM "public".${sql.identifier(tableName)} WHERE "organization_id" = ${targetOrganizationId} LIMIT 1`,
-    );
-    if (existing.length > 0) {
-      throw new ActionError(
-        "CONFLICT",
-        `Target organization "${targetOrganizationId}" already exists in "${tableName}"`,
+  const assertTargetOrganizationEmpty = async () => {
+    for (const tableName of orgTables) {
+      const existing = await tx.execute(
+        sql`SELECT 1 FROM "public".${sql.identifier(tableName)} WHERE "organization_id" = ${targetOrganizationId} LIMIT 1`,
       );
+      if (existing.length > 0) {
+        throw new ActionError(
+          "CONFLICT",
+          `Target organization "${targetOrganizationId}" already exists in "${tableName}"`,
+        );
+      }
     }
-  }
+  };
 
-  // 3. Introspect & temporarily drop all public foreign key constraints (Neon neondb_owner safe).
+  // Fail fast with conflict if any table already has rows for targetOrganizationId.
+  await assertTargetOrganizationEmpty();
+
+  // 3. Introspect & temporarily drop all public foreign key constraints (managed Postgres non-superuser role safe).
   const fkRows = await tx.execute(sql`
     SELECT
       c.conname AS constraint_name,
@@ -677,6 +747,16 @@ async function remapInTransaction(
     );
   }
 
+  // Lock all organization-scoped tables in deterministic order and re-verify target org emptiness before mutating.
+  for (const tableName of orgTables) {
+    await tx.execute(
+      sql.raw(
+        `LOCK TABLE "public".${quotePgIdent(tableName)} IN SHARE ROW EXCLUSIVE MODE`,
+      ),
+    );
+  }
+  await assertTargetOrganizationEmpty();
+
   // 4. Dynamic organization_id remap across ALL public tables.
   const rowsRemapped: Record<string, number> = {};
   const tablesUpdated: string[] = [];
@@ -692,7 +772,7 @@ async function remapInTransaction(
     }
   }
 
-  // 5. Apply re-encrypted ciphertexts under targetOrganizationId.
+  // 5. Apply re-encrypted ciphertexts under targetOrganizationId with optimistic version guard.
   for (const item of pendingUpdates) {
     const assignments = Object.entries(item.updates).map(
       ([col, val]) => sql`${sql.identifier(col)} = ${val}`,
@@ -700,22 +780,63 @@ async function remapInTransaction(
     const pkMatch = item.pkIsUuid
       ? sql`${sql.identifier(item.pkColumn)} = ${item.pkValue}::uuid`
       : sql`${sql.identifier(item.pkColumn)} = ${item.pkValue}`;
-    await tx.execute(
-      sql`UPDATE "public".${sql.identifier(item.table)} SET ${sql.join(assignments, sql`, `)} WHERE "organization_id" = ${targetOrganizationId} AND ${pkMatch}`,
+    const versionMatch =
+      item.versionColumn !== undefined && item.expectedVersion !== undefined
+        ? sql` AND ${sql.identifier(item.versionColumn)} = ${item.expectedVersion}`
+        : sql``;
+    const updated = await tx.execute(
+      sql`UPDATE "public".${sql.identifier(item.table)} SET ${sql.join(assignments, sql`, `)} WHERE "organization_id" = ${targetOrganizationId} AND ${pkMatch}${versionMatch} RETURNING 1`,
     );
+    if (updated.length !== 1) {
+      throw new ActionError(
+        "CONFLICT",
+        `Concurrent modification detected while re-encrypting "${item.table}" row "${item.pkValue}"`,
+      );
+    }
   }
 
   // 6. Clear ephemeral auth & OAuth state if requested (default true).
   if (clearEphemeralAuthState) {
-    for (const authTable of ["auth_session", "auth_verification", "auth_rate_limit"]) {
-      if (tableColumns.has(authTable)) {
-        await tx.execute(sql`DELETE FROM "public".${sql.identifier(authTable)}`);
-      }
-    }
     if (hasCols("inbox_oauth_states", ["organization_id"])) {
       await tx.execute(
         sql`DELETE FROM "public"."inbox_oauth_states" WHERE "organization_id" = ${targetOrganizationId}`,
       );
+    }
+
+    let otherOrgsExist = false;
+    for (const orgDirectoryTable of ["workspace_setup", "memberships"]) {
+      if (hasCols(orgDirectoryTable, ["organization_id"])) {
+        const others = await tx.execute(
+          sql`SELECT 1 FROM "public".${sql.identifier(orgDirectoryTable)} WHERE "organization_id" <> ${targetOrganizationId} LIMIT 1`,
+        );
+        if (others.length > 0) {
+          otherOrgsExist = true;
+          break;
+        }
+      }
+    }
+
+    if (tableColumns.has("auth_session")) {
+      if (otherOrgsExist && hasCols("memberships", ["organization_id", "user_id"])) {
+        await tx.execute(sql`
+          DELETE FROM "public"."auth_session"
+          WHERE "user_id" IN (
+            SELECT "user_id"
+            FROM "public"."memberships"
+            WHERE "organization_id" = ${targetOrganizationId}
+          )
+        `);
+      } else {
+        await tx.execute(sql`DELETE FROM "public"."auth_session"`);
+      }
+    }
+
+    if (!otherOrgsExist) {
+      for (const authTable of ["auth_verification", "auth_rate_limit"]) {
+        if (tableColumns.has(authTable)) {
+          await tx.execute(sql`DELETE FROM "public".${sql.identifier(authTable)}`);
+        }
+      }
     }
   }
 
@@ -762,14 +883,22 @@ export async function remapOrganizationAndReencryptSecrets(
   validateKeyBundle(options.sourceKeys, "Source");
   validateKeyBundle(options.targetKeys, "Target");
 
+  const txConfig = { isolationLevel: "read committed" } as const;
+
   if (typeof dbOrUrl === "string") {
     const connection = createDb(dbOrUrl);
     try {
-      return await connection.db.transaction((tx) => remapInTransaction(tx, options));
+      return await connection.db.transaction(
+        (tx) => remapInTransaction(tx, options),
+        txConfig,
+      );
     } finally {
       await connection.close();
     }
   }
 
-  return await dbOrUrl.transaction((tx) => remapInTransaction(tx, options));
+  return await dbOrUrl.transaction(
+    (tx) => remapInTransaction(tx, options),
+    txConfig,
+  );
 }

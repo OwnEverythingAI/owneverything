@@ -87,7 +87,6 @@ test("createCloudScriptRunner maps ScheduledScriptConfig to POST /v1/sandboxes/e
         scriptConfig: {
           commandId: "node",
           args: ["-e", "console.log('hi')"],
-          workingDir: "workspace",
           timeoutMs: 15_000,
         },
         prompt: "Check alerts",
@@ -202,7 +201,14 @@ test("createCloudScriptRunner rejects unsupported local script features and inva
     { message: "Multi-step local pipelines are not supported in cloud sandboxes" },
   );
 
-  for (const badDir of ["/etc", "../secrets", "sub/../../etc", "C:\\Windows"]) {
+  for (const badDir of [
+    "workspace",
+    "./scripts",
+    "/etc",
+    "../secrets",
+    "sub/../../etc",
+    "C:\\Windows",
+  ]) {
     await assert.rejects(
       () =>
         runner.run({
@@ -354,14 +360,68 @@ test("createCloudScriptRunner scrubs bearer token on 402/500 responses and trans
   );
 });
 
-test("createCloudScriptRunner enforces outbound SSRF policy and timeout abort", async () => {
+test("createCloudScriptRunner scrubs bearer token from stdout and stderr on 200 responses", async () => {
+  const token = "oec_sbx_echoed_output_token_77777";
+  await withMockSandboxServer(
+    (_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          exitCode: 0,
+          stdout: `ok token=${token} auth=Bearer ${token}`,
+          stderr: `warn: Bearer ${token} (${token})`,
+        }),
+      );
+    },
+    async (endpointUrl) => {
+      const runner = createCloudScriptRunner({
+        endpointUrl,
+        token,
+        allowLoopbackHttp: true,
+        allowPrivateNetwork: true,
+        allowHttp: true,
+      });
+
+      const out = await runner.run({
+        organizationId: "org_1",
+        scheduleId: "sched_1",
+        scheduleRunId: "run_1",
+        scriptConfig: { commandId: "node", timeoutMs: 5_000 },
+        prompt: "",
+      });
+
+      assert.equal(out.exitCode, 0);
+      assert.equal(out.stdout.includes(token), false);
+      assert.match(out.stdout, /\[REDACTED\]/);
+      assert.equal(out.stderr?.includes(token), false);
+      assert.match(out.stderr ?? "", /\[REDACTED\]/);
+    },
+  );
+});
+
+test("createCloudScriptRunner enforces fail-closed SSRF defaults and timeout abort", async () => {
   const token = "oec_sbx_ssrf_token_12345";
+  const defaultHttpRunner = createCloudScriptRunner({
+    endpointUrl: "http://sandbox.example.com/v1/sandboxes/exec",
+    token,
+    resolveDns: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+
+  await assert.rejects(
+    () =>
+      defaultHttpRunner.run({
+        organizationId: "org_1",
+        scheduleId: "sched_1",
+        scheduleRunId: "run_1",
+        scriptConfig: { commandId: "node", timeoutMs: 5_000 },
+        prompt: "",
+      }),
+    /HTTPS is required/,
+  );
+
   const blockedLoopback = createCloudScriptRunner({
     endpointUrl: "http://127.0.0.1:19999/v1/sandboxes/exec",
     token,
-    allowLoopbackHttp: false,
-    allowPrivateNetwork: false,
-    allowHttp: false,
   });
 
   await assert.rejects(

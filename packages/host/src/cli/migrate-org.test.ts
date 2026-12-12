@@ -379,7 +379,7 @@ test(
           'Anthropic',
           'anthropic',
           '[{"id":"claude-sonnet","inputMicroUsdPerMillion":3000000,"outputMicroUsdPerMillion":15000000}]'::jsonb,
-          ${sealSecret(agentApiKey, parseEncryptionKey(sourceKeys.agentEncryptionKey), [sourceOrg, agentConnId, 4])},
+          ${sealSecret(agentApiKey, parseEncryptionKey(sourceKeys.agentEncryptionKey!), [sourceOrg, agentConnId, 4])},
           4,
           'validated',
           ${nowIso},
@@ -394,7 +394,7 @@ test(
           ${sourceOrg},
           'agent:coder',
           'webhook',
-          ${sealSecret(agentWebhookSecret, parseEncryptionKey(sourceKeys.agentEncryptionKey), [sourceOrg, "agent:coder", 2])},
+          ${sealSecret(agentWebhookSecret, parseEncryptionKey(sourceKeys.agentEncryptionKey!), [sourceOrg, "agent:coder", 2])},
           2,
           ${nowIso},
           ${nowIso}
@@ -601,7 +601,7 @@ test(
         sql`SELECT "encrypted_key", "version" FROM "public"."agents_connections" WHERE "organization_id" = ${targetOrg} AND "id" = ${agentConnId}::uuid`,
       );
       assert.equal(
-        openSecret(String(agentConnRow!["encrypted_key"]), parseEncryptionKey(targetKeys.agentEncryptionKey), [targetOrg, agentConnId, 4]),
+        openSecret(String(agentConnRow!["encrypted_key"]), parseEncryptionKey(targetKeys.agentEncryptionKey!), [targetOrg, agentConnId, 4]),
         agentApiKey,
       );
 
@@ -609,7 +609,7 @@ test(
         sql`SELECT "encrypted_webhook_secret", "version" FROM "public"."agents_profiles" WHERE "organization_id" = ${targetOrg} AND "agent_id" = 'agent:coder'`,
       );
       assert.equal(
-        openSecret(String(profileRow!["encrypted_webhook_secret"]), parseEncryptionKey(targetKeys.agentEncryptionKey), [targetOrg, "agent:coder", 2]),
+        openSecret(String(profileRow!["encrypted_webhook_secret"]), parseEncryptionKey(targetKeys.agentEncryptionKey!), [targetOrg, "agent:coder", 2]),
         agentWebhookSecret,
       );
 
@@ -870,6 +870,175 @@ test(
       assert.equal(
         Number((await conn.db.execute(sql`SELECT count(*)::int AS cnt FROM "public"."auth_session"`))[0]!["cnt"]),
         1,
+      );
+    } finally {
+      await conn.close();
+    }
+  },
+);
+
+test(
+  "remapOrganizationAndReencryptSecrets supports optional agentEncryptionKey fallback, inbox authSecret.trim() parity, multi-org session scoping, and rejects unknown encrypted columns",
+  { skip },
+  async () => {
+    const conn = createDb(url!);
+    try {
+      await applyAllMigrations(conn.db);
+      await truncateAllPublicTables(conn.db);
+
+      const sourceOrg = "local";
+      const targetOrg = "org_hardened_999";
+      const otherOrg = "org_other_keep";
+      const nowIso = "2026-12-12T12:00:00.000Z";
+      const targetUserId = randomUUID();
+      const otherUserId = randomUUID();
+      const mailboxId = randomUUID();
+
+      // Seed two coexisting orgs and their distinct sessions/users
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_user" ("id", "name", "email", "email_verified", "created_at", "updated_at")
+        VALUES
+          (${targetUserId}, 'Migrating Owner', 'migrating@example.com', true, ${nowIso}, ${nowIso}),
+          (${otherUserId}, 'Other Owner', 'other@example.com', true, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_session" ("policy_version", "id", "token", "user_id", "expires_at", "created_at", "updated_at")
+        VALUES
+          ('1', ${randomUUID()}, 'target_user_session', ${targetUserId}, ${nowIso}, ${nowIso}, ${nowIso}),
+          ('1', ${randomUUID()}, 'other_user_session', ${otherUserId}, ${nowIso}, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_verification" ("id", "identifier", "value", "expires_at", "created_at", "updated_at")
+        VALUES (${randomUUID()}, 'other@example.com', '654321', ${nowIso}, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_rate_limit" ("id", "key", "count", "last_request")
+        VALUES (${randomUUID()}, 'rl:other:127.0.0.1', 2, ${Date.now()})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."memberships" ("organization_id", "user_id", "role")
+        VALUES
+          (${sourceOrg}, ${targetUserId}, 'owner'),
+          (${otherOrg}, ${otherUserId}, 'owner')
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."workspace_setup" ("organization_id", "completed_at")
+        VALUES (${sourceOrg}, ${nowIso}), (${otherOrg}, ${nowIso})
+      `);
+
+      // Auth secret with leading/trailing whitespace: platform.ts trims authSecret before HKDF for Inbox
+      const paddedSourceAuthSecret = "  trimmed-inbox-auth-secret-32chars  ";
+      const paddedTargetAuthSecret = "  trimmed-target-auth-secret-32chars  ";
+      const srcInboxKey = hkdfKey(paddedSourceAuthSecret.trim(), "owneverything:inbox:encryption-v1");
+      const dstInboxKey = hkdfKey(paddedTargetAuthSecret.trim(), "owneverything:inbox:encryption-v1");
+      // agents_profiles fallback uses untrimmed authSecret via resolveAppEncryptionKey()
+      const srcAppHkdfKey = hkdfKey(paddedSourceAuthSecret, "owneverything:workspace-apps:v1");
+      const dstAppKey = makeKey(0x71);
+
+      await conn.db.execute(sql`
+        INSERT INTO "public"."inbox_mailboxes" (
+          "organization_id", "id", "owner_id", "name",
+          "credential_version", "webhook_secret_encrypted",
+          "capture_since", "cursor", "next_sync_at"
+        )
+        VALUES (
+          ${sourceOrg}, ${mailboxId}, ${targetUserId}, 'Trimmed Inbox',
+          1, ${sealSecret("whsec_trimmed_parity", srcInboxKey, [sourceOrg, mailboxId, 1])},
+          ${nowIso}, '{"historyId":null,"pageToken":null,"phase":"full","baseline":null}'::jsonb, ${nowIso}
+        )
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."agents_profiles" (
+          "organization_id", "agent_id", "runner_kind",
+          "encrypted_webhook_secret", "version", "created_at", "updated_at"
+        )
+        VALUES (
+          ${sourceOrg}, 'agent:fallback', 'webhook',
+          ${sealSecret("whsec_profile_fallback", srcAppHkdfKey, [sourceOrg, "agent:fallback", 1])},
+          1, ${nowIso}, ${nowIso}
+        )
+      `);
+
+      // Guard test: unknown encrypted column on a future module table with non-null row fails closed
+      await conn.db.execute(sql.raw(`
+        CREATE TABLE IF NOT EXISTS "public"."future_module_secrets" (
+          "organization_id" text NOT NULL,
+          "id" text NOT NULL,
+          "encrypted_payload" text,
+          PRIMARY KEY ("organization_id", "id")
+        )
+      `));
+      try {
+        await conn.db.execute(sql`
+          INSERT INTO "public"."future_module_secrets" ("organization_id", "id", "encrypted_payload")
+          VALUES (${sourceOrg}, 'fut_1', 'some-sealed-payload')
+        `);
+        await assert.rejects(
+          () =>
+            remapOrganizationAndReencryptSecrets(conn.db, {
+              sourceOrganizationId: sourceOrg,
+              targetOrganizationId: targetOrg,
+              sourceKeys: { authSecret: paddedSourceAuthSecret },
+              targetKeys: { appEncryptionKey: dstAppKey, authSecret: paddedTargetAuthSecret },
+            }),
+          /future_module_secrets\.encrypted_payload/,
+        );
+
+        // Remove non-null value so unknown column has only NULL rows and migration proceeds
+        await conn.db.execute(sql`
+          DELETE FROM "public"."future_module_secrets" WHERE "organization_id" = ${sourceOrg}
+        `);
+      } finally {
+        await conn.db.execute(sql.raw(`DROP TABLE IF EXISTS "public"."future_module_secrets"`));
+      }
+
+      // Migrate with agentEncryptionKey completely omitted (testing optional agentEncryptionKey + fallbacks)
+      const report = await withBogusProcessEnvKeys(() =>
+        remapOrganizationAndReencryptSecrets(conn.db, {
+          sourceOrganizationId: sourceOrg,
+          targetOrganizationId: targetOrg,
+          sourceKeys: { authSecret: paddedSourceAuthSecret },
+          targetKeys: { appEncryptionKey: dstAppKey, authSecret: paddedTargetAuthSecret },
+        }),
+      );
+
+      assert.equal(report.secretsReencrypted["inbox_mailboxes"], 1);
+      assert.equal(report.secretsReencrypted["agents_profiles"], 1);
+
+      // Verify Inbox authSecret.trim() parity (targetKeys has appEncryptionKey so resolveInboxBundleKey uses appEncryptionKey;
+      // also test authSecret-only target separately below). Here verify agents_profiles used dstAppKey:
+      const [profileRow] = await conn.db.execute(
+        sql`SELECT "encrypted_webhook_secret" FROM "public"."agents_profiles" WHERE "organization_id" = ${targetOrg} AND "agent_id" = 'agent:fallback'`,
+      );
+      assert.equal(
+        openSecret(String(profileRow!["encrypted_webhook_secret"]), parseEncryptionKey(dstAppKey), [targetOrg, "agent:fallback", 1]),
+        "whsec_profile_fallback",
+      );
+
+      // Multi-org session isolation: targetUserId's session deleted, otherUserId's session & global verification/rate_limit preserved!
+      const sessions = await conn.db.execute(
+        sql`SELECT "token", "user_id" FROM "public"."auth_session"`,
+      );
+      assert.equal(sessions.length, 1);
+      assert.equal(String(sessions[0]!["token"]), "other_user_session");
+      assert.equal(String(sessions[0]!["user_id"]), otherUserId);
+      assert.equal(Number((await conn.db.execute(sql`SELECT count(*)::int AS cnt FROM "public"."auth_verification"`))[0]!["cnt"]), 1);
+      assert.equal(Number((await conn.db.execute(sql`SELECT count(*)::int AS cnt FROM "public"."auth_rate_limit"`))[0]!["cnt"]), 1);
+
+      // Verify target authSecret.trim() parity when targetKeys has ONLY authSecret
+      const finalOrg = "org_hardened_trimmed_target";
+      await remapOrganizationAndReencryptSecrets(conn.db, {
+        sourceOrganizationId: targetOrg,
+        targetOrganizationId: finalOrg,
+        sourceKeys: { appEncryptionKey: dstAppKey },
+        targetKeys: { authSecret: paddedTargetAuthSecret },
+      });
+      const [mbFinal] = await conn.db.execute(
+        sql`SELECT "webhook_secret_encrypted" FROM "public"."inbox_mailboxes" WHERE "organization_id" = ${finalOrg} AND "id" = ${mailboxId}::uuid`,
+      );
+      assert.equal(
+        openSecret(String(mbFinal!["webhook_secret_encrypted"]), dstInboxKey, [finalOrg, mailboxId, 1]),
+        "whsec_trimmed_parity",
       );
     } finally {
       await conn.close();
