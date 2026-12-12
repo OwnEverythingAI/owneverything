@@ -285,9 +285,9 @@ function InboxPage({
           <p role="status" className="notice warn">
             <Warning size={16} aria-hidden="true" />
             <span>
-              Google mail is not configured on this server. Mailboxes cannot
-              connect or sync until an operator sets the Google OAuth client
-              and the Inbox encryption key.
+              {setup.webhookConfigured
+                ? "Google mail is not configured on this server. You can connect AgentMail, Resend, or Cloudflare webhook mailboxes in Connections, or set the Google OAuth client for Gmail."
+                : "Google mail is not configured on this server. Mailboxes cannot connect or sync until an operator sets the Google OAuth client and the Inbox encryption key."}
             </span>
           </p>
         )}
@@ -327,6 +327,9 @@ function InboxPage({
               )}
           {!connections && mailbox && (
             <>
+              {mailbox.provider !== "gmail" && (
+                <span className="badge">{mailbox.provider}</span>
+              )}
               {!mailbox.connected ? (
                 <span className="badge">Not connected</span>
               ) : (
@@ -351,6 +354,7 @@ function InboxPage({
           </button>
           {!connections &&
             mailbox &&
+            mailbox.provider === "gmail" &&
             actions.permissions.includes("inbox:write") && (
               <button
                 className="quiet"
@@ -469,6 +473,14 @@ function InboxPage({
                           }
                         >
                           <span>{t.subject || "(No subject)"}</span>
+                          {(t.routeTag || t.matchedAlias) && (
+                            <span
+                              className="badge"
+                              title={t.matchedAlias ?? undefined}
+                            >
+                              {t.routeTag ?? t.matchedAlias}
+                            </span>
+                          )}
                           {t.snippet && (
                             <span className="inbox-snippet">{t.snippet}</span>
                           )}

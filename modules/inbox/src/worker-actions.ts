@@ -9,7 +9,15 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import { InboxSyncPage } from "@owneverything/contracts";
-import { active, changed, conflict, mailbox, now, worker } from "./access.ts";
+import {
+  active,
+  canSendFromMailbox,
+  changed,
+  conflict,
+  mailbox,
+  now,
+  worker,
+} from "./access.ts";
 import { mailboxes, messages, replies, threads, tombstones } from "./schema.ts";
 export const Claim = z.object({
   id: z.uuid(),
@@ -21,6 +29,7 @@ const finishInput = Claim.extend({
   ok: z.boolean(),
   blocked: z.boolean().default(false),
   providerId: z.string().min(1).max(200).optional(),
+  error: z.string().max(500).optional(),
 });
 export function installWorkerActions(
   { actions, bus }: Parameters<ServerPlugin["install"]>[0],
@@ -51,6 +60,7 @@ export function installWorkerActions(
       : null;
     return (
       (await runnable(m, c)) &&
+      canSendFromMailbox(m) &&
       r.credentialVersion === m.credentialVersion &&
       !!r.approvedBy &&
       (m.ownerId === r.approvedBy || m.memberIds.includes(r.approvedBy)) &&
@@ -81,7 +91,9 @@ export function installWorkerActions(
           continue;
         }
         if (!(await runnable(m, c))) continue;
-        if (m.syncRequested || m.nextSyncAt <= now()) return true;
+        if (m.provider === "gmail" && (m.syncRequested || m.nextSyncAt <= now()))
+          return true;
+        if (!canSendFromMailbox(m)) continue;
         const [q] = await c.tx
           .select({ id: replies.id })
           .from(replies)
@@ -123,7 +135,7 @@ export function installWorkerActions(
             .set({
               status: "uncertain",
               error:
-                "Worker interrupted; inspect Google Sent before reconciling",
+                "Worker interrupted; inspect Sent mail before reconciling",
               version: sql`${replies.version}+1`,
             })
             .where(
@@ -180,7 +192,12 @@ export function installWorkerActions(
             );
           await changed(bus, c, r.id, "reply-cancelled", r.version + 1);
         }
-        if (!send && !m.syncRequested && m.nextSyncAt > now()) continue;
+        if (
+          !send &&
+          (m.provider !== "gmail" ||
+            (!m.syncRequested && m.nextSyncAt > now()))
+        )
+          continue;
         const token = randomUUID();
         await c.tx
           .update(mailboxes)
@@ -268,6 +285,7 @@ export function installWorkerActions(
       if (m.leaseExpiresAt! < now()) throw conflict();
       if (
         i.replyId ||
+        m.provider !== "gmail" ||
         m.credentialVersion !== i.credentialVersion ||
         !(await runnable(m, c))
       )
@@ -532,9 +550,10 @@ export function installWorkerActions(
             providerId: i.providerId ?? null,
             error: i.ok
               ? null
-              : i.blocked
-                ? "Send stopped before provider submission because authority changed."
-                : "Send outcome uncertain. Check Google Sent before reconciling; no automatic retry.",
+              : i.error ??
+                (i.blocked
+                  ? "Send stopped before provider submission because authority changed."
+                  : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
             version: r.version + 1,
           })
           .where(
@@ -557,7 +576,7 @@ export function installWorkerActions(
           leaseToken: null,
           leaseExpiresAt: null,
           nextSyncAt: new Date(Date.now() + 60000).toISOString(),
-          syncRequested: i.ok && !!i.replyId,
+          syncRequested: i.ok && !!i.replyId && m.provider === "gmail",
           error: i.ok
             ? null
             : "Provider operation failed. Check the connection or reconcile the reply.",

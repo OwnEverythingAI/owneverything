@@ -42,6 +42,7 @@ import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.
 import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.token'
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
 import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
+import { Route as ApiInboxEmailProviderMailboxIdRouteImport } from './routes/api.inbox.email.$provider.$mailboxId'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -214,6 +215,12 @@ const ApiSupportEmailAgentmailRoute =
     path: '/api/support/email/agentmail',
     getParentRoute: () => rootRouteImport,
   } as any)
+const ApiInboxEmailProviderMailboxIdRoute =
+  ApiInboxEmailProviderMailboxIdRouteImport.update({
+    id: '/api/inbox/email/$provider/$mailboxId',
+    path: '/api/inbox/email/$provider/$mailboxId',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -249,6 +256,7 @@ export interface FileRoutesByFullPath {
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -284,6 +292,7 @@ export interface FileRoutesByTo {
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -320,6 +329,7 @@ export interface FileRoutesById {
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -357,6 +367,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -392,6 +403,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/api/inbox/email/$provider/$mailboxId'
   id:
     | '__root__'
     | '/'
@@ -427,6 +439,7 @@ export interface FileRouteTypes {
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -458,6 +471,7 @@ export interface RootRouteChildren {
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
+  ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -693,6 +707,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSupportEmailAgentmailRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/inbox/email/$provider/$mailboxId': {
+      id: '/api/inbox/email/$provider/$mailboxId'
+      path: '/api/inbox/email/$provider/$mailboxId'
+      fullPath: '/api/inbox/email/$provider/$mailboxId'
+      preLoaderRoute: typeof ApiInboxEmailProviderMailboxIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -768,6 +789,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
+  ApiInboxEmailProviderMailboxIdRoute: ApiInboxEmailProviderMailboxIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

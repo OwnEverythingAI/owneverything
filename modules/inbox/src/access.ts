@@ -174,6 +174,14 @@ export async function replyForActor(
   if (lock) r = await get();
   return { ...pair, r };
 }
+export const hasMailboxCredentials = (m: typeof mailboxes.$inferSelect) =>
+  m.provider === "gmail"
+    ? !!m.credential
+    : !!m.webhookSecretEncrypted || !!m.apiKeyEncrypted;
+
+export const canSendFromMailbox = (m: typeof mailboxes.$inferSelect) =>
+  m.provider === "gmail" ? !!m.credential : !!m.apiKeyEncrypted;
+
 export async function active(
   m: typeof mailboxes.$inferSelect,
   c: ActionContext,
@@ -181,7 +189,7 @@ export async function active(
   const role = await workspaceRole(c.tx, c.organizationId, m.ownerId);
   return (
     m.enabled &&
-    !!m.credential &&
+    hasMailboxCredentials(m) &&
     !!m.email &&
     (role === "owner" || role === "editor")
   );
@@ -192,7 +200,10 @@ export const mailboxRecord = (
 ) =>
   MailboxRecord.parse({
     ...m,
-    connected: !!m.credential,
+    aliases: m.aliasesJson ?? [],
+    hasWebhookSecret: !!m.webhookSecretEncrypted,
+    hasApiKey: !!m.apiKeyEncrypted,
+    connected: hasMailboxCredentials(m),
     canManage: m.ownerId === userId,
   });
 export async function changed(

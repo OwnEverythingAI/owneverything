@@ -22,7 +22,12 @@
     "./server": "./src/server.ts",
     "./worker": "./src/worker.ts",
     "./gmail": "./src/gmail.ts",
-    "./oauth": "./src/oauth.ts"
+    "./oauth": "./src/oauth.ts",
+    "./inbound-email": "./src/inbound-email.ts",
+    "./resend": "./src/resend.ts",
+    "./routing": "./src/routing.ts",
+    "./credentials": "./src/credentials.ts",
+    "./schema": "./src/schema.ts"
   },
   "files": [
     "src",

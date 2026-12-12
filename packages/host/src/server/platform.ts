@@ -44,6 +44,7 @@ const WORKER_STEP_ACTIONS = new Set([
   "workspace.notificationDelivery.claim",
   "workspace.notificationDelivery.finish",
   "crm.enrichment.apply",
+  "inbox.email.ingest",
   "inbox.worker.claim",
   "inbox.worker.sync",
   "inbox.worker.finish",

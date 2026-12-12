@@ -10,6 +10,7 @@ import {
 import {
   active,
   actorMailboxUserId,
+  canSendFromMailbox,
   changed,
   conflict,
   now,
@@ -17,6 +18,7 @@ import {
   replyForActor,
   threadForActor,
 } from "./access.ts";
+import { isMailboxOwnedAddress } from "./routing.ts";
 import { messages, replies } from "./schema.ts";
 export function installReplies({
   actions,
@@ -44,7 +46,30 @@ export function installReplies({
       }
     },
     handler: async (i, c) => {
-      const { t } = await threadForActor(i.threadId, c, true, true);
+      const { t, m } = await threadForActor(i.threadId, c, true, true);
+      let validatedFromAddress: string | null | undefined;
+      if (i.fromAddress !== undefined) {
+        if (i.fromAddress === null) {
+          validatedFromAddress = null;
+        } else {
+          const normalized = i.fromAddress.trim().toLowerCase();
+          if (
+            !isMailboxOwnedAddress(
+              m.email,
+              m.aliasesJson ?? [],
+              normalized,
+              t.matchedAlias,
+            )
+          ) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Choose the mailbox address or an active alias on this mailbox",
+            );
+          }
+          validatedFromAddress = normalized;
+        }
+      }
+
       let id = i.id,
         version = 1;
       if (id) {
@@ -59,6 +84,9 @@ export function installReplies({
           .update(replies)
           .set({
             to: i.to,
+            ...(validatedFromAddress !== undefined
+              ? { fromAddress: validatedFromAddress }
+              : {}),
             body: i.body,
             status: "draft",
             approvedAt: null,
@@ -92,12 +120,25 @@ export function installReplies({
             "INVALID_INPUT",
             "No retained incoming message to reply to",
           );
+        const defaultFrom =
+          validatedFromAddress !== undefined
+            ? validatedFromAddress
+            : t.matchedAlias &&
+                isMailboxOwnedAddress(
+                  m.email,
+                  m.aliasesJson ?? [],
+                  t.matchedAlias,
+                  t.matchedAlias,
+                )
+              ? t.matchedAlias.toLowerCase()
+              : null;
         await c.tx.insert(replies).values({
           organizationId: c.organizationId,
           id,
           mailboxId: t.mailboxId,
           threadId: t.id,
           to: i.to,
+          fromAddress: defaultFrom,
           body: i.body,
           subject: last.subject,
           inReplyTo: last.internetMessageId,
@@ -121,14 +162,28 @@ export function installReplies({
       await replyForActor(i.id, c);
     },
     handler: async (i, c) => {
-      const { r, m } = await replyForActor(i.id, c, true);
+      const { t, r, m } = await replyForActor(i.id, c, true);
       if (r.version !== i.expectedVersion || r.status !== "draft")
         throw conflict();
-      if (!(await active(m, c)))
+      if (!(await active(m, c)) || !canSendFromMailbox(m))
         throw new ActionError(
           "INVALID_INPUT",
           "Connect and enable the mailbox before sending",
         );
+      if (
+        r.fromAddress &&
+        !isMailboxOwnedAddress(
+          m.email,
+          m.aliasesJson ?? [],
+          r.fromAddress,
+          t.matchedAlias,
+        )
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "The reply sender address is not active on this mailbox",
+        );
+      }
       const approverId = await actorMailboxUserId(c, true);
       await c.tx
         .update(replies)

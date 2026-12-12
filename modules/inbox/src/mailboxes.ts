@@ -6,14 +6,19 @@ import {
   ActionError,
   isWorkspaceMember,
   workspaceRole,
+  type ActionContext,
   type ServerPlugin,
 } from "@owneverything/core";
 import {
+  ConfigureWebhookMailbox,
   InboxChange,
   InboxId,
   InboxResult,
   InboxSetup,
   InboxProviderPort,
+  MailboxAliasRule,
+  UpdateMailboxAliases,
+  type EmailOutbound,
 } from "@owneverything/contracts";
 import {
   access,
@@ -26,13 +31,41 @@ import {
   unavailable,
 } from "./access.ts";
 import { mailboxes, oauthStates, replies } from "./schema.ts";
-import { credentialKey, sealCredential } from "./credentials.ts";
+import {
+  credentialKey,
+  openCredential,
+  sealCredential,
+} from "./credentials.ts";
+import { enforceMailboxAliasLimit } from "./routing.ts";
 export interface InboxConfig {
   rolePermissions?: InboxRolePermissions;
   encryptionKey?: string;
   googleClientId?: string;
   callbackUrl?: string;
+  resendOutbound?: EmailOutbound;
 }
+
+async function validateAliases(
+  c: ActionContext,
+  ownerId: string,
+  memberIds: readonly string[],
+  aliases: readonly MailboxAliasRule[],
+) {
+  enforceMailboxAliasLimit(aliases.length);
+  for (const rule of aliases) {
+    if (
+      rule.assigneeId &&
+      (!(ownerId === rule.assigneeId || memberIds.includes(rule.assigneeId)) ||
+        !(await isWorkspaceMember(c.tx, c.organizationId, rule.assigneeId)))
+    ) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        "Alias rule assignee must be a current member with mailbox access",
+      );
+    }
+  }
+}
+
 export function installMailboxes(
   { actions, bus, ports }: Parameters<ServerPlugin["install"]>[0],
   config: InboxConfig,
@@ -76,6 +109,7 @@ export function installMailboxes(
         .orderBy(mailboxes.name);
       return {
         configured: configured(),
+        webhookConfigured: Boolean(key),
         mailboxes: rows
           .filter(
             (m) => m.ownerId === c.actor.id || m.memberIds.includes(c.actor.id),
@@ -117,9 +151,225 @@ export function installMailboxes(
     },
   });
   actions.register("inbox", {
+    name: "inbox.mailbox.configureWebhook",
+    description:
+      "Create or update a provider-neutral webhook-backed mailbox (AgentMail, Resend, or Cloudflare) with sealed credentials and alias routing rules.",
+    permission: "inbox:manage",
+    mutation: true,
+    riskTier: "admin",
+    input: ConfigureWebhookMailbox,
+    output: InboxResult,
+    authorize: async (i, c) => {
+      if (i.id) {
+        await access(i.id, c, true, false, true);
+      } else if ((await human(c, true)) !== "owner") {
+        throw new ActionError("FORBIDDEN", "Workspace owner required");
+      }
+    },
+    handler: async (i, c) => {
+      if (!key) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Inbox encryption is not configured",
+        );
+      }
+      if (i.aliases !== undefined) {
+        enforceMailboxAliasLimit(i.aliases.length);
+      }
+      if (i.memberIds !== undefined) {
+        for (const id of i.memberIds) {
+          if (!(await isWorkspaceMember(c.tx, c.organizationId, id))) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Choose current workspace members",
+            );
+          }
+        }
+      }
+
+      if (i.id) {
+        if (!i.expectedVersion) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "expectedVersion is required when updating an existing mailbox",
+          );
+        }
+        const m = await access(i.id, c, true, true, true);
+        if (m.version !== i.expectedVersion) throw conflict();
+        if (m.leaseToken) {
+          throw new ActionError(
+            "CONFLICT",
+            "Wait for the current mailbox operation before reconfiguring",
+          );
+        }
+        const nextMemberIds =
+          i.memberIds !== undefined ? [...new Set(i.memberIds)] : m.memberIds;
+        if (i.aliases !== undefined) {
+          await validateAliases(c, m.ownerId, nextMemberIds, i.aliases);
+        }
+        const rotateSecrets =
+          i.apiKey !== undefined || i.webhookSecret !== undefined;
+        const nextCredVersion = rotateSecrets
+          ? m.credentialVersion + 1
+          : m.credentialVersion;
+
+        let nextApiKeyEncrypted = m.apiKeyEncrypted;
+        if (i.apiKey !== undefined) {
+          nextApiKeyEncrypted = sealCredential(
+            i.apiKey,
+            key,
+            c.organizationId,
+            m.id,
+            nextCredVersion,
+          );
+        } else if (rotateSecrets && m.apiKeyEncrypted) {
+          const existing = openCredential(
+            m.apiKeyEncrypted,
+            key,
+            c.organizationId,
+            m.id,
+            m.credentialVersion,
+          );
+          nextApiKeyEncrypted = sealCredential(
+            existing,
+            key,
+            c.organizationId,
+            m.id,
+            nextCredVersion,
+          );
+        }
+
+        let nextWebhookSecretEncrypted = m.webhookSecretEncrypted;
+        if (i.webhookSecret !== undefined) {
+          nextWebhookSecretEncrypted = sealCredential(
+            i.webhookSecret,
+            key,
+            c.organizationId,
+            m.id,
+            nextCredVersion,
+          );
+        } else if (rotateSecrets && m.webhookSecretEncrypted) {
+          const existing = openCredential(
+            m.webhookSecretEncrypted,
+            key,
+            c.organizationId,
+            m.id,
+            m.credentialVersion,
+          );
+          nextWebhookSecretEncrypted = sealCredential(
+            existing,
+            key,
+            c.organizationId,
+            m.id,
+            nextCredVersion,
+          );
+        }
+
+        if (!nextWebhookSecretEncrypted && !nextApiKeyEncrypted) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Provide a webhook secret or outbound API key",
+          );
+        }
+
+        const nextOutboundProvider =
+          i.outboundProvider !== undefined
+            ? i.outboundProvider
+            : i.provider === "cloudflare"
+              ? m.outboundProvider && m.outboundProvider !== "gmail"
+                ? m.outboundProvider
+                : nextApiKeyEncrypted
+                  ? "resend"
+                  : null
+              : i.provider;
+
+        await c.tx
+          .update(mailboxes)
+          .set({
+            name: i.name,
+            email: i.email.toLowerCase(),
+            provider: i.provider,
+            outboundProvider: nextOutboundProvider,
+            ...(i.providerInboxId !== undefined
+              ? { providerInboxId: i.providerInboxId }
+              : {}),
+            credential: null,
+            credentialVersion: nextCredVersion,
+            webhookSecretEncrypted: nextWebhookSecretEncrypted,
+            apiKeyEncrypted: nextApiKeyEncrypted,
+            ...(i.aliases !== undefined ? { aliasesJson: i.aliases } : {}),
+            ...(i.memberIds !== undefined ? { memberIds: nextMemberIds } : {}),
+            ...(i.enabled !== undefined ? { enabled: i.enabled } : {}),
+            syncRequested: false,
+            error: null,
+            version: m.version + 1,
+          })
+          .where(
+            and(
+              eq(mailboxes.organizationId, c.organizationId),
+              eq(mailboxes.id, m.id),
+            ),
+          );
+        return changed(bus, c, m.id, "webhook-configured", m.version + 1);
+      }
+
+      if (!i.webhookSecret && !i.apiKey) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Provide a webhook secret or outbound API key",
+        );
+      }
+
+      const id = randomUUID();
+      const memberIds = [...new Set(i.memberIds ?? [])];
+      if (i.aliases !== undefined) {
+        await validateAliases(c, c.actor.id, memberIds, i.aliases);
+      }
+      const webhookSecretEncrypted = i.webhookSecret
+        ? sealCredential(i.webhookSecret, key, c.organizationId, id, 1)
+        : null;
+      const apiKeyEncrypted = i.apiKey
+        ? sealCredential(i.apiKey, key, c.organizationId, id, 1)
+        : null;
+      const outboundProvider =
+        i.outboundProvider !== undefined
+          ? i.outboundProvider
+          : i.provider === "cloudflare"
+            ? apiKeyEncrypted
+              ? "resend"
+              : null
+            : i.provider;
+
+      await c.tx.insert(mailboxes).values({
+        organizationId: c.organizationId,
+        id,
+        ownerId: c.actor.id,
+        name: i.name,
+        email: i.email.toLowerCase(),
+        memberIds,
+        enabled: i.enabled ?? true,
+        provider: i.provider,
+        outboundProvider,
+        providerInboxId: i.providerInboxId ?? null,
+        webhookSecretEncrypted,
+        apiKeyEncrypted,
+        aliasesJson: i.aliases ?? [],
+        captureSince: now(),
+        cursor: {
+          historyId: null,
+          pageToken: null,
+          phase: "full",
+          baseline: null,
+        },
+        nextSyncAt: now(),
+      });
+      return changed(bus, c, id, "webhook-configured", 1);
+    },
+  });
+  actions.register("inbox", {
     name: "inbox.mailbox.update",
     description:
-      "Set mailbox name, pause synchronization and explicitly grant current members access to all retained mail.",
+      "Set mailbox name, pause synchronization, update alias routing rules, and explicitly grant current members access to all retained mail.",
     permission: "inbox:manage",
     mutation: true,
     riskTier: "admin",
@@ -127,12 +377,16 @@ export function installMailboxes(
       name: z.string().trim().min(1).max(100).optional(),
       enabled: z.boolean().optional(),
       memberIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+      aliases: z.array(MailboxAliasRule).max(100).optional(),
     }),
     output: InboxResult,
     authorize: async (i, c) => {
       await access(i.id, c, true, false, true);
     },
     handler: async (i, c) => {
+      if (i.aliases !== undefined) {
+        enforceMailboxAliasLimit(i.aliases.length);
+      }
       const m = await access(i.id, c, true, true, true);
       if (m.version !== i.expectedVersion) throw conflict();
       if (i.memberIds !== undefined) {
@@ -143,14 +397,18 @@ export function installMailboxes(
               "Choose current workspace members",
             );
       }
+      const nextMemberIds =
+        i.memberIds !== undefined ? [...new Set(i.memberIds)] : m.memberIds;
+      if (i.aliases !== undefined) {
+        await validateAliases(c, m.ownerId, nextMemberIds, i.aliases);
+      }
       await c.tx
         .update(mailboxes)
         .set({
           ...(i.name !== undefined ? { name: i.name } : {}),
           ...(i.enabled !== undefined ? { enabled: i.enabled } : {}),
-          ...(i.memberIds !== undefined
-            ? { memberIds: [...new Set(i.memberIds)] }
-            : {}),
+          ...(i.memberIds !== undefined ? { memberIds: nextMemberIds } : {}),
+          ...(i.aliases !== undefined ? { aliasesJson: i.aliases } : {}),
           version: m.version + 1,
         })
         .where(
@@ -163,9 +421,41 @@ export function installMailboxes(
     },
   });
   actions.register("inbox", {
+    name: "inbox.mailbox.updateAliases",
+    description:
+      "Replace the alias routing rules for a mailbox, enforcing workspace alias caps.",
+    permission: "inbox:manage",
+    mutation: true,
+    riskTier: "admin",
+    input: UpdateMailboxAliases,
+    output: InboxResult,
+    authorize: async (i, c) => {
+      await access(i.id, c, true, false, true);
+    },
+    handler: async (i, c) => {
+      enforceMailboxAliasLimit(i.aliases.length);
+      const m = await access(i.id, c, true, true, true);
+      if (m.version !== i.expectedVersion) throw conflict();
+      await validateAliases(c, m.ownerId, m.memberIds, i.aliases);
+      await c.tx
+        .update(mailboxes)
+        .set({
+          aliasesJson: i.aliases,
+          version: m.version + 1,
+        })
+        .where(
+          and(
+            eq(mailboxes.organizationId, c.organizationId),
+            eq(mailboxes.id, m.id),
+          ),
+        );
+      return changed(bus, c, m.id, "mailbox-aliases", m.version + 1);
+    },
+  });
+  actions.register("inbox", {
     name: "inbox.mailbox.disconnect",
     description:
-      "Erase the local credential and stop new synchronization or sends. Already submitted sends may complete.",
+      "Erase the local credentials and stop new synchronization or sends. Already submitted sends may complete.",
     permission: "inbox:manage",
     mutation: true,
     riskTier: "admin",
@@ -181,6 +471,8 @@ export function installMailboxes(
         .update(mailboxes)
         .set({
           credential: null,
+          webhookSecretEncrypted: null,
+          apiKeyEncrypted: null,
           credentialVersion: m.credentialVersion + 1,
           syncRequested: false,
           enabled: false,
@@ -227,6 +519,11 @@ export function installMailboxes(
     handler: async (i, c) => {
       const m = await access(i.id, c, true, true);
       if (m.version !== i.expectedVersion) throw conflict();
+      if (m.provider !== "gmail")
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Webhook mailboxes receive mail automatically and do not pull-sync",
+        );
       if (!m.credential || !m.enabled)
         throw new ActionError(
           "INVALID_INPUT",
