@@ -1,8 +1,12 @@
 import { useRouteContext } from "@tanstack/react-router";
-import { appIdForPlugin } from "@owneverything/contracts";
+import {
+  appIdForPlugin,
+  type CustomModuleSummary,
+} from "@owneverything/contracts";
 import type { WebModule } from "@owneverything/core/web";
 import type { getWorkspaceStatus } from "./auth.ts";
 import { composeModules } from "./compose.ts";
+import { createCustomWebModule } from "./custom-module-web.ts";
 
 /** The browser half of a customer composition root. Must not import server code. */
 export interface WebHost {
@@ -58,17 +62,25 @@ export function isModuleEnabled(
 export function filterEnabledModules(
   modules: readonly WebModule[],
   enabledApps: readonly string[],
+  customModules?: readonly CustomModuleSummary[],
 ): WebModule[] {
-  return modules.filter((entry) => isModuleEnabled(entry, enabledApps));
+  const builtIn = modules.filter((entry) => isModuleEnabled(entry, enabledApps));
+  if (!customModules || customModules.length === 0) return builtIn;
+  const existingNames = new Set(builtIn.map((entry) => entry.manifest.name));
+  const dynamic = customModules
+    .filter((mod) => mod.enabled && !existingNames.has(mod.slug))
+    .map(createCustomWebModule);
+  return [...builtIn, ...dynamic];
 }
 
 export function findModule(
   host: WebHost,
   name: string,
   enabledApps?: readonly string[],
+  customModules?: readonly CustomModuleSummary[],
 ) {
   const modules = enabledApps
-    ? filterEnabledModules(host.modules, enabledApps)
+    ? filterEnabledModules(host.modules, enabledApps, customModules)
     : host.modules;
   return modules.find((entry) => entry.manifest.name === name);
 }

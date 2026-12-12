@@ -12,7 +12,9 @@ import {
 } from "react";
 import { useRouter } from "@tanstack/react-router";
 import { ArrowCircleUp } from "@phosphor-icons/react/ArrowCircleUp";
+import { ArrowSquareOut } from "@phosphor-icons/react/ArrowSquareOut";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { Cube } from "@phosphor-icons/react/Cube";
 import { GearSix } from "@phosphor-icons/react/GearSix";
 import { Info } from "@phosphor-icons/react/Info";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
@@ -23,12 +25,14 @@ import { Sparkle } from "@phosphor-icons/react/Sparkle";
 import { SquaresFour } from "@phosphor-icons/react/SquaresFour";
 import { Star } from "@phosphor-icons/react/Star";
 import { Tag } from "@phosphor-icons/react/Tag";
+import { Trash } from "@phosphor-icons/react/Trash";
 import { Warning } from "@phosphor-icons/react/Warning";
 import { WarningCircle } from "@phosphor-icons/react/WarningCircle";
 import { X } from "@phosphor-icons/react/X";
 import { Switch } from "@owneverything/ui";
 import { z } from "zod";
 import {
+  CustomModuleView,
   ExternalAppCatalogState,
   ExternalAppDeliveryView,
   ExternalAppInspectResult,
@@ -37,6 +41,7 @@ import {
   ExternalAppView,
   PLUGIN_API_VERSION,
   WorkspaceAppView,
+  buildDemoCustomModules,
   effectiveHttpToolRiskTier,
   isIntegrationPackV2,
   resolveExternalAppBaseUrl,
@@ -95,6 +100,8 @@ import {
   type ExternalAppManifestDiffView,
 } from "./catalog-model.ts";
 import { useHostContext, type WorkspaceStatus } from "./context.ts";
+import { CustomModuleBuilderDialog } from "./custom-module-builder.tsx";
+import { iconForCustomModule } from "./custom-module-icons.ts";
 import { WorkspaceDialog } from "./shell/workspace-dialog.tsx";
 
 export {
@@ -155,11 +162,12 @@ const isForbiddenError = (cause: unknown): boolean =>
   cause instanceof Error &&
   (cause.message === "Forbidden" || /\b403\b|forbidden/i.test(cause.message));
 
-/** The sidebar views: the built-in apps by category, then the integrations. */
-type CatalogView = CatalogFilter | "library" | "installed";
+/** The sidebar views: the built-in apps by category, custom modules, then the integrations. */
+type CatalogView = CatalogFilter | "custom" | "library" | "installed";
 
 function readCatalogView(value: unknown): CatalogView {
   return value === "starter" ||
+    value === "custom" ||
     value === "library" ||
     value === "installed" ||
     CATALOG_CATEGORIES.some((category) => category.id === value)
@@ -904,6 +912,10 @@ export function CatalogContent({
   const [apps, setApps] = useState<WorkspaceAppView[]>(() =>
     buildReadOnlyCatalogApps(workspace.enabledApps),
   );
+  const [customModules, setCustomModules] = useState<CustomModuleView[]>(() =>
+    actions ? [] : buildDemoCustomModules().modules,
+  );
+  const [builderOpen, setBuilderOpen] = useState(false);
   // Null until the first list answers; a refresh keeps the last answer.
   const [externalAppsSupported, setExternalAppsSupported] = useState<
     boolean | null
@@ -1046,6 +1058,16 @@ export function CatalogContent({
       setExternalApps([]);
       setCatalogEntries([...defaultCuratedCatalogEntries()]);
       setCatalogSource("bundled");
+      if (actions && actions.permissions.includes("custom-module:read")) {
+        void actions
+          .execute("workspace.customModule.list", { includeDisabled: false })
+          .then((raw) => setCustomModules(z.array(CustomModuleView).parse(raw)))
+          .catch(() => setCustomModules([]));
+      } else if (!actions) {
+        setCustomModules(buildDemoCustomModules().modules);
+      } else {
+        setCustomModules([]);
+      }
       setLoading(false);
       return;
     }
@@ -1055,10 +1077,17 @@ export function CatalogContent({
     void Promise.all([
       actions.execute("workspace.app.list", {}),
       actions.execute("workspace.externalApp.list", {}).catch(() => null),
+      actions.permissions.includes("custom-module:read")
+        ? actions
+            .execute("workspace.customModule.list", { includeDisabled: true })
+            .catch(() => null)
+        : Promise.resolve(null),
     ])
-      .then(([value, extValue]) => {
+      .then(([value, extValue, customValue]) => {
         if (token !== epoch.current) return;
         setApps(z.array(WorkspaceAppView).parse(value));
+        const parsedCustom = z.array(CustomModuleView).safeParse(customValue);
+        setCustomModules(parsedCustom.success ? parsedCustom.data : []);
         const parsedExt = ExternalAppCatalogState.safeParse(extValue);
         if (parsedExt.success) {
           setExternalAppsSupported(parsedExt.data.supported);
@@ -1212,7 +1241,9 @@ export function CatalogContent({
   const view: CatalogView =
     requestedView === "installed" && !showInstalled ? "all" : requestedView;
   const filter: CatalogFilter =
-    view === "library" || view === "installed" ? "all" : view;
+    view === "custom" || view === "library" || view === "installed"
+      ? "all"
+      : view;
 
   function showView(next: CatalogView) {
     if (linkedView) linkedView.replace(next === "all" ? {} : { view: next });
@@ -1264,12 +1295,29 @@ export function CatalogContent({
     () => filterExternalApps(externalApps, query, "all"),
     [externalApps, query],
   );
+  const matchingCustomModules = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    return customModules.filter((mod) => {
+      if (!needle) return true;
+      return (
+        mod.name.toLowerCase().includes(needle) ||
+        mod.slug.toLowerCase().includes(needle) ||
+        mod.description.toLowerCase().includes(needle)
+      );
+    });
+  }, [customModules, query]);
+  const existingCustomSlugs = useMemo(
+    () => new Set(customModules.map((m) => m.slug)),
+    [customModules],
+  );
   const matchCount = (key: CatalogView): number =>
-    key === "library"
-      ? matchingEntries.length
-      : key === "installed"
-        ? matchingExternalApps.length
-        : filterCatalogApps(apps, query, key).length;
+    key === "custom"
+      ? matchingCustomModules.length
+      : key === "library"
+        ? matchingEntries.length
+        : key === "installed"
+          ? matchingExternalApps.length
+          : filterCatalogApps(apps, query, key).length;
 
   // The integration views narrow by the categories their own list holds.
   const viewCategories = new Set<AppCategory>(
@@ -1970,6 +2018,68 @@ export function CatalogContent({
     closeDialog(diffDialogRef, resetDiffReview);
   }
 
+  async function toggleCustomModule(mod: CustomModuleView) {
+    if (!actions || !canManage || busyAppId) return;
+    setBusyAppId(`custom:${mod.slug}`);
+    setError("");
+    setNotice("");
+    try {
+      const updated = CustomModuleView.parse(
+        await actions.execute(
+          "workspace.customModule.setEnabled",
+          { slug: mod.slug, enabled: !mod.enabled },
+          crypto.randomUUID(),
+        ),
+      );
+      setCustomModules((prev) =>
+        prev.map((item) => (item.slug === updated.slug ? updated : item)),
+      );
+      await onInvalidate?.();
+      setNotice(
+        `${updated.name} ${updated.enabled ? "enabled" : "disabled"}.`,
+      );
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusyAppId(null);
+    }
+  }
+
+  async function deleteCustomModule(mod: CustomModuleView) {
+    if (!actions || !canManage || busyAppId) return;
+    if (
+      confirm &&
+      !(await confirm({
+        title: `Delete ${mod.name}?`,
+        message: `This permanently deletes the /${mod.slug} custom module and all ${mod.recordCount ?? 0} stored records.`,
+        confirmLabel: `Delete ${mod.name}`,
+        cancelLabel: "Keep module",
+        tone: "danger",
+      }))
+    ) {
+      return;
+    }
+    setBusyAppId(`custom:${mod.slug}`);
+    setError("");
+    setNotice("");
+    try {
+      await actions.execute(
+        "workspace.customModule.delete",
+        { slug: mod.slug, expectedVersion: mod.version },
+        crypto.randomUUID(),
+      );
+      setCustomModules((prev) =>
+        prev.filter((item) => item.slug !== mod.slug),
+      );
+      await onInvalidate?.();
+      setNotice(`${mod.name} deleted.`);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusyAppId(null);
+    }
+  }
+
   const readOnlyReason = actions
     ? canManage
       ? ""
@@ -1989,23 +2099,29 @@ export function CatalogContent({
       ? "All apps"
       : view === "starter"
         ? "Starter apps"
-        : view === "library"
-          ? "Integration library"
-          : view === "installed"
-            ? "Installed integrations"
-            : APP_CATEGORY_LABELS[view];
+        : view === "custom"
+          ? "Custom modules"
+          : view === "library"
+            ? "Integration library"
+            : view === "installed"
+              ? "Installed integrations"
+              : APP_CATEGORY_LABELS[view];
   const viewCount =
-    view === "library"
-      ? filteredCuratedEntries.length
-      : view === "installed"
-        ? filteredExternalApps.length
-        : filteredApps.length;
+    view === "custom"
+      ? matchingCustomModules.length
+      : view === "library"
+        ? filteredCuratedEntries.length
+        : view === "installed"
+          ? filteredExternalApps.length
+          : filteredApps.length;
   const viewDescription =
     view === "starter"
       ? "Apps that are enabled in every new workspace."
-      : view === "library"
-        ? "Reviewed packs: checksums are verified on connect and inbound webhooks start off."
-        : "";
+      : view === "custom"
+        ? "Zero-build, Postgres-backed workspace modules with typed fields, MCP tools, and AI playbooks."
+        : view === "library"
+          ? "Reviewed packs: checksums are verified on connect and inbound webhooks start off."
+          : "";
   // Saving happens behind an open panel, which already keeps the page out of reach.
   const controlsDisabled = loading || listFailed || busyAppId !== null;
   // Refresh keeps focus while the list loads, so it is not `disabled`.
@@ -2040,6 +2156,10 @@ export function CatalogContent({
         )}
       </div>
       <div className="side-nav-group">
+        <p className="side-nav-label">Custom</p>
+        {navItem("custom", "Custom modules", Cube)}
+      </div>
+      <div className="side-nav-group">
         <p className="side-nav-label">Integrations</p>
         {navItem("library", "Library", Plugs)}
         {showInstalled && navItem("installed", "Installed", PlugsConnected)}
@@ -2048,9 +2168,11 @@ export function CatalogContent({
   );
 
   const searchLabel =
-    view === "library" || view === "installed"
-      ? "Search integrations"
-      : "Search apps";
+    view === "custom"
+      ? "Search custom modules"
+      : view === "library" || view === "installed"
+        ? "Search integrations"
+        : "Search apps";
   const search = (
     <label className="search catalog-search">
       <MagnifyingGlass aria-hidden="true" />
@@ -2081,14 +2203,23 @@ export function CatalogContent({
       {externalAppsSupported && (
         <button
           type="button"
-          className="primary"
+          className="quiet"
           disabled={controlsDisabled}
           onClick={openInstallModal}
         >
-          <Plus size={14} weight="bold" aria-hidden="true" />
+          <Plugs size={14} aria-hidden="true" />
           Install external app
         </button>
       )}
+      <button
+        type="button"
+        className="primary"
+        disabled={controlsDisabled}
+        onClick={() => setBuilderOpen(true)}
+      >
+        <Plus size={14} weight="bold" aria-hidden="true" />
+        New module
+      </button>
     </>
   );
   const categoryFilter = viewCategories.size > 1 && (
@@ -2174,7 +2305,7 @@ export function CatalogContent({
   };
 
   const appToolbarControls =
-    view !== "library" && view !== "installed" ? (
+    view !== "custom" && view !== "library" && view !== "installed" ? (
       <>
         <div
           className="segmented"
@@ -2217,6 +2348,82 @@ export function CatalogContent({
         </select>
       </>
     ) : null;
+
+  const renderCustomModuleCard = (mod: CustomModuleView) => {
+    const ModIcon = iconForCustomModule(mod.icon);
+    const isBusy = busyAppId === `custom:${mod.slug}`;
+    const titleId = `catalog-custom-mod-${mod.slug}`;
+    return (
+      <li key={mod.id}>
+        <article
+          className="catalog-card"
+          aria-labelledby={titleId}
+          data-custom-module-slug={mod.slug}
+        >
+          <header className="catalog-card-head">
+            <span className="catalog-card-icon" aria-hidden="true">
+              <ModIcon size={18} />
+            </span>
+            <div className="catalog-card-title">
+              <h2 id={titleId}>{mod.name}</h2>
+              <p className="catalog-meta">
+                <span>/{mod.slug}</span>
+                <span>
+                  {mod.fields.length}{" "}
+                  {mod.fields.length === 1 ? "field" : "fields"}
+                </span>
+                {mod.recordCount !== undefined && (
+                  <span>
+                    {mod.recordCount}{" "}
+                    {mod.recordCount === 1 ? "item" : "items"}
+                  </span>
+                )}
+              </p>
+            </div>
+            <span className={`badge${mod.enabled ? " success" : ""}`}>
+              {mod.enabled ? "Enabled" : "Disabled"}
+            </span>
+          </header>
+          <p className="catalog-card-description">
+            {mod.description || "Custom workspace module."}
+          </p>
+          <footer className="catalog-card-footer">
+            <span className="catalog-card-publisher">Workspace custom</span>
+            <div className="catalog-card-controls">
+              {mod.enabled && (
+                <a href={`/${mod.slug}`} className="button-link quiet">
+                  <ArrowSquareOut size={14} aria-hidden="true" />
+                  Open
+                </a>
+              )}
+              {canManage && (
+                <>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label={`Delete ${mod.name}`}
+                    title="Delete module"
+                    disabled={controlsDisabled}
+                    onClick={() => void deleteCustomModule(mod)}
+                  >
+                    <Trash size={14} aria-hidden="true" />
+                  </button>
+                  <Switch
+                    checked={mod.enabled}
+                    busy={isBusy}
+                    disabled={controlsDisabled && !isBusy}
+                    label={`${mod.enabled ? "Disable" : "Enable"} ${mod.name}`}
+                    describedBy={titleId}
+                    onCheckedChange={() => void toggleCustomModule(mod)}
+                  />
+                </>
+              )}
+            </div>
+          </footer>
+        </article>
+      </li>
+    );
+  };
 
   return (
     <section className="module-page catalog-page" aria-labelledby="catalog-title">
@@ -2346,7 +2553,58 @@ export function CatalogContent({
           </section>
         )}
 
-        {view === "library" ? (
+        {view === "all" && !searched && customModules.length > 0 && (
+          <section
+            className="catalog-custom-shelf"
+            aria-label="Workspace custom modules"
+          >
+            <div className="catalog-shelf-head">
+              <h2>Custom modules</h2>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => showView("custom")}
+              >
+                View all ({customModules.length})
+              </button>
+            </div>
+            <ul className="catalog-grid">
+              {customModules.slice(0, 3).map(renderCustomModuleCard)}
+            </ul>
+          </section>
+        )}
+
+        {view === "custom" ? (
+          matchingCustomModules.length === 0 ? (
+            loading ? null : searched ? (
+              noMatches("custom modules")
+            ) : (
+              <div className="empty-state">
+                <Cube aria-hidden="true" />
+                <h2>No custom modules yet</h2>
+                <p>
+                  Spin up a Postgres-backed module like Ideas Triage, Recruiting,
+                  or Vendors in seconds—or ask your connected AI client to build
+                  one over MCP.
+                </p>
+                {canManage && (
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => setBuilderOpen(true)}
+                  >
+                    <Plus size={14} weight="bold" aria-hidden="true" />
+                    New module
+                  </button>
+                )}
+              </div>
+            )
+          ) : (
+            <ul className="catalog-grid" aria-label="Custom workspace modules">
+              {matchingCustomModules.map(renderCustomModuleCard)}
+            </ul>
+          )
+        ) : view === "library" ? (
           filteredCuratedEntries.length === 0 ? (
             searched ? (
               noMatches("integrations")
@@ -3781,6 +4039,25 @@ export function CatalogContent({
           </div>
         </Dialog>
       )}
+
+      <CustomModuleBuilderDialog
+        open={builderOpen}
+        Dialog={Dialog}
+        actions={actions}
+        existingSlugs={existingCustomSlugs}
+        onClose={() => setBuilderOpen(false)}
+        onCreated={async (created) => {
+          setCustomModules((prev) =>
+            [...prev.filter((m) => m.slug !== created.slug), created].sort(
+              (a, b) => a.name.localeCompare(b.name),
+            ),
+          );
+          await onInvalidate?.();
+          setNotice(
+            `Created custom module "${created.name}" at /${created.slug}.`,
+          );
+        }}
+      />
     </section>
   );
 }

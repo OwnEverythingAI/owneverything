@@ -872,6 +872,17 @@
         "workspace.connection.get",
         "workspace.connection.list",
         "workspace.connection.update",
+        "workspace.customModule.create",
+        "workspace.customModule.delete",
+        "workspace.customModule.get",
+        "workspace.customModule.list",
+        "workspace.customModule.record.create",
+        "workspace.customModule.record.delete",
+        "workspace.customModule.record.get",
+        "workspace.customModule.record.list",
+        "workspace.customModule.record.update",
+        "workspace.customModule.setEnabled",
+        "workspace.customModule.update",
         "workspace.externalApp.configure",
         "workspace.externalApp.deliveries",
         "workspace.externalApp.disable",
@@ -921,6 +932,8 @@
         "configuration:publish",
         "connection:manage",
         "connection:read",
+        "custom-module:read",
+        "custom-module:write",
         "customer:read",
         "customer:write",
         "member:read",
@@ -943,6 +956,8 @@
         "workspace.approval.resolved",
         "workspace.configuration.published",
         "workspace.connection.changed",
+        "workspace.customModule.changed",
+        "workspace.customRecord.changed",
         "workspace.external_tool.completed",
         "workspace.notification.changed",
         "workspace.notificationDelivery.changed",
@@ -91646,6 +91661,2889 @@
         "type": "object"
       },
       "permission": "connection:manage"
+    },
+    "workspace.customModule.create": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "agentActions": {
+            "default": [],
+            "items": {
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "defaultLayout": {
+            "default": "cards",
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 300,
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "fields": {
+            "default": [],
+            "items": {
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "type"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "icon": {
+            "default": "lightbulb",
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "keyPrefix": {
+            "pattern": "^[A-Z]{2,6}$",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 60,
+            "minLength": 1,
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "singularName": {
+            "default": "Item",
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agentActions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "defaultLayout": {
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "required",
+                "showInCard",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "icon": {
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "keyPrefix": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "category",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recordCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "singularName": {
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agentActions",
+          "automationTemplate",
+          "createdAt",
+          "defaultLayout",
+          "description",
+          "enabled",
+          "fields",
+          "icon",
+          "id",
+          "keyPrefix",
+          "name",
+          "playbook",
+          "singularName",
+          "slug",
+          "statusField",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "app:manage"
+    },
+    "workspace.customModule.delete": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted",
+          "id",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "permission": "app:manage"
+    },
+    "workspace.customModule.get": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "slug"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agentActions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "defaultLayout": {
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "required",
+                "showInCard",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "icon": {
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "keyPrefix": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "category",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recordCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "singularName": {
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agentActions",
+          "automationTemplate",
+          "createdAt",
+          "defaultLayout",
+          "description",
+          "enabled",
+          "fields",
+          "icon",
+          "id",
+          "keyPrefix",
+          "name",
+          "playbook",
+          "singularName",
+          "slug",
+          "statusField",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "custom-module:read"
+    },
+    "workspace.customModule.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "includeDisabled": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "agentActions": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "description": {
+                    "maxLength": 240,
+                    "type": "string"
+                  },
+                  "id": {
+                    "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                    "type": "string"
+                  },
+                  "label": {
+                    "maxLength": 48,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "promptTemplate": {
+                    "maxLength": 4000,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "label",
+                  "promptTemplate"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "automationTemplate": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actionHint": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "conditionStatus": {
+                      "maxLength": 60,
+                      "type": "string"
+                    },
+                    "description": {
+                      "maxLength": 300,
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 100,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "trigger": {
+                      "enum": [
+                        "record.created",
+                        "record.updated"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "actionHint",
+                    "description",
+                    "name",
+                    "trigger"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "createdAt": {
+              "type": "string"
+            },
+            "defaultLayout": {
+              "enum": [
+                "cards",
+                "board",
+                "table"
+              ],
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "fields": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "key": {
+                    "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                    "type": "string"
+                  },
+                  "label": {
+                    "maxLength": 60,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "options": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "label": {
+                          "maxLength": 60,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "tone": {
+                          "enum": [
+                            "gray",
+                            "blue",
+                            "purple",
+                            "amber",
+                            "green",
+                            "red"
+                          ],
+                          "type": "string"
+                        },
+                        "value": {
+                          "maxLength": 60,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 30,
+                    "type": "array"
+                  },
+                  "placeholder": {
+                    "maxLength": 120,
+                    "type": "string"
+                  },
+                  "required": {
+                    "default": false,
+                    "type": "boolean"
+                  },
+                  "showInCard": {
+                    "default": true,
+                    "type": "boolean"
+                  },
+                  "type": {
+                    "enum": [
+                      "text",
+                      "longtext",
+                      "select",
+                      "multiselect",
+                      "number",
+                      "boolean",
+                      "url",
+                      "date"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "key",
+                  "label",
+                  "required",
+                  "showInCard",
+                  "type"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "icon": {
+              "enum": [
+                "lightbulb",
+                "kanban",
+                "users",
+                "rocket",
+                "sparkle",
+                "bug",
+                "briefcase",
+                "inbox",
+                "star",
+                "wrench",
+                "chart",
+                "book",
+                "flag",
+                "package"
+              ],
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "keyPrefix": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "playbook": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "body": {
+                      "maxLength": 8000,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "category": {
+                      "default": "playbook",
+                      "enum": [
+                        "playbook",
+                        "fact",
+                        "decision"
+                      ],
+                      "type": "string"
+                    },
+                    "title": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "body",
+                    "category",
+                    "title"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "recordCount": {
+              "maximum": 9007199254740991,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "singularName": {
+              "type": "string"
+            },
+            "slug": {
+              "pattern": "^[a-z][a-z0-9-]{1,39}$",
+              "type": "string"
+            },
+            "statusField": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "updatedAt": {
+              "type": "string"
+            },
+            "version": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "agentActions",
+            "automationTemplate",
+            "createdAt",
+            "defaultLayout",
+            "description",
+            "enabled",
+            "fields",
+            "icon",
+            "id",
+            "keyPrefix",
+            "name",
+            "playbook",
+            "singularName",
+            "slug",
+            "statusField",
+            "updatedAt",
+            "version"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "permission": "custom-module:read"
+    },
+    "workspace.customModule.record.create": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "default": {},
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "description": {
+            "default": "",
+            "maxLength": 8000,
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "sourceLabel": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceUrl": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "maxLength": 60,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tags": {
+            "default": [],
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "moduleSlug",
+          "title"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "data": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "moduleId": {
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "sourceLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "createdAt",
+          "createdBy",
+          "data",
+          "description",
+          "id",
+          "key",
+          "moduleId",
+          "moduleSlug",
+          "sourceLabel",
+          "sourceUrl",
+          "status",
+          "tags",
+          "title",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "custom-module:write"
+    },
+    "workspace.customModule.record.delete": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id",
+          "moduleSlug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "deleted",
+          "id",
+          "key"
+        ],
+        "type": "object"
+      },
+      "permission": "custom-module:write"
+    },
+    "workspace.customModule.record.get": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "moduleSlug"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "data": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "moduleId": {
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "sourceLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "createdAt",
+          "createdBy",
+          "data",
+          "description",
+          "id",
+          "key",
+          "moduleId",
+          "moduleSlug",
+          "sourceLabel",
+          "sourceUrl",
+          "status",
+          "tags",
+          "title",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "custom-module:read"
+    },
+    "workspace.customModule.record.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "after": {
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "search": {
+            "maxLength": 120,
+            "type": "string"
+          },
+          "status": {
+            "maxLength": 60,
+            "type": "string"
+          },
+          "tag": {
+            "maxLength": 40,
+            "type": "string"
+          }
+        },
+        "required": [
+          "moduleSlug"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "createdAt": {
+              "type": "string"
+            },
+            "createdBy": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "data": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "propertyNames": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "description": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            },
+            "moduleId": {
+              "type": "string"
+            },
+            "moduleSlug": {
+              "pattern": "^[a-z][a-z0-9-]{1,39}$",
+              "type": "string"
+            },
+            "sourceLabel": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sourceUrl": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            },
+            "updatedAt": {
+              "type": "string"
+            },
+            "version": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "createdAt",
+            "createdBy",
+            "data",
+            "description",
+            "id",
+            "key",
+            "moduleId",
+            "moduleSlug",
+            "sourceLabel",
+            "sourceUrl",
+            "status",
+            "tags",
+            "title",
+            "updatedAt",
+            "version"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "permission": "custom-module:read"
+    },
+    "workspace.customModule.record.update": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "description": {
+            "maxLength": 8000,
+            "type": "string"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "sourceLabel": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceUrl": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "anyOf": [
+              {
+                "maxLength": 60,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tags": {
+            "items": {
+              "maxLength": 32,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 12,
+            "type": "array"
+          },
+          "title": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id",
+          "moduleSlug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "createdBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "data": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "moduleId": {
+            "type": "string"
+          },
+          "moduleSlug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "sourceLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "createdAt",
+          "createdBy",
+          "data",
+          "description",
+          "id",
+          "key",
+          "moduleId",
+          "moduleSlug",
+          "sourceLabel",
+          "sourceUrl",
+          "status",
+          "tags",
+          "title",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "custom-module:write"
+    },
+    "workspace.customModule.setEnabled": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agentActions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "defaultLayout": {
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "required",
+                "showInCard",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "icon": {
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "keyPrefix": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "category",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recordCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "singularName": {
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agentActions",
+          "automationTemplate",
+          "createdAt",
+          "defaultLayout",
+          "description",
+          "enabled",
+          "fields",
+          "icon",
+          "id",
+          "keyPrefix",
+          "name",
+          "playbook",
+          "singularName",
+          "slug",
+          "statusField",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "app:manage"
+    },
+    "workspace.customModule.update": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "properties": {
+          "agentActions": {
+            "items": {
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "maxItems": 5,
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "defaultLayout": {
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "fields": {
+            "items": {
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "type"
+              ],
+              "type": "object"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "icon": {
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 60,
+            "minLength": 1,
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "singularName": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "slug"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agentActions": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 240,
+                  "type": "string"
+                },
+                "id": {
+                  "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 48,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "promptTemplate": {
+                  "maxLength": 4000,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "label",
+                "promptTemplate"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "automationTemplate": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actionHint": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "conditionStatus": {
+                    "maxLength": 60,
+                    "type": "string"
+                  },
+                  "description": {
+                    "maxLength": 300,
+                    "type": "string"
+                  },
+                  "name": {
+                    "maxLength": 100,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "trigger": {
+                    "enum": [
+                      "record.created",
+                      "record.updated"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "actionHint",
+                  "description",
+                  "name",
+                  "trigger"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "defaultLayout": {
+            "enum": [
+              "cards",
+              "board",
+              "table"
+            ],
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "pattern": "^[a-z][a-zA-Z0-9_]{0,39}$",
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 60,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "options": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "label": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tone": {
+                        "enum": [
+                          "gray",
+                          "blue",
+                          "purple",
+                          "amber",
+                          "green",
+                          "red"
+                        ],
+                        "type": "string"
+                      },
+                      "value": {
+                        "maxLength": 60,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "value"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 30,
+                  "type": "array"
+                },
+                "placeholder": {
+                  "maxLength": 120,
+                  "type": "string"
+                },
+                "required": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "showInCard": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "longtext",
+                    "select",
+                    "multiselect",
+                    "number",
+                    "boolean",
+                    "url",
+                    "date"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "required",
+                "showInCard",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "icon": {
+            "enum": [
+              "lightbulb",
+              "kanban",
+              "users",
+              "rocket",
+              "sparkle",
+              "bug",
+              "briefcase",
+              "inbox",
+              "star",
+              "wrench",
+              "chart",
+              "book",
+              "flag",
+              "package"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "keyPrefix": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "playbook": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 8000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "category": {
+                    "default": "playbook",
+                    "enum": [
+                      "playbook",
+                      "fact",
+                      "decision"
+                    ],
+                    "type": "string"
+                  },
+                  "title": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "category",
+                  "title"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recordCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "singularName": {
+            "type": "string"
+          },
+          "slug": {
+            "pattern": "^[a-z][a-z0-9-]{1,39}$",
+            "type": "string"
+          },
+          "statusField": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agentActions",
+          "automationTemplate",
+          "createdAt",
+          "defaultLayout",
+          "description",
+          "enabled",
+          "fields",
+          "icon",
+          "id",
+          "keyPrefix",
+          "name",
+          "playbook",
+          "singularName",
+          "slug",
+          "statusField",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "app:manage"
     },
     "workspace.externalApp.configure": {
       "input": {

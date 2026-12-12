@@ -227,6 +227,16 @@ export {
   setWorkspaceAppEnabled,
 } from "./workspace/apps.ts";
 export {
+  CUSTOM_MODULE_READ,
+  CUSTOM_MODULE_WRITE,
+  createCustomModulePrompt,
+  listEnabledCustomModules,
+} from "./workspace/custom-modules.ts";
+export {
+  workspaceCustomModules,
+  workspaceCustomRecords,
+} from "./workspace/custom-module-schema.ts";
+export {
   fetchValidatedTarget,
   safeOutboundFetch,
   validateOutboundTarget,

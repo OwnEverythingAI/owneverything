@@ -119,6 +119,80 @@
   font-variant-numeric: tabular-nums;
 }
 
+.catalog-custom-shelf {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+.catalog-shelf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.catalog-shelf-head h2 {
+  margin: 0;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+/* Custom module builder modal */
+.catalog-builder-tabs {
+  margin: 12px 0 16px;
+}
+.catalog-blueprint-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.catalog-blueprint-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--card);
+}
+.catalog-blueprint-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.catalog-blueprint-head h3 {
+  margin: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
+.catalog-builder-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.catalog-builder-section-head h3 {
+  margin: 0;
+}
+.catalog-builder-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.catalog-builder-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.catalog-builder-field-row > input,
+.catalog-builder-field-row > select {
+  flex: 1 1 110px;
+  min-width: 0;
+}
+
 /* Cards: an app or an integration is an object. */
 .catalog-grid {
   display: grid;
