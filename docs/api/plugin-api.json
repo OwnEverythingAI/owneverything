@@ -33999,9 +33999,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "spaceId"
-        ],
         "type": "object"
       },
       "mutation": false,
@@ -59351,9 +59348,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "projectId"
-        ],
         "type": "object"
       },
       "mutation": false,

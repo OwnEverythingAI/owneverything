@@ -126,7 +126,7 @@ export const RevisionId = DocumentId.extend({
   version: z.number().int().positive(),
 });
 export const ListDocuments = z.strictObject({
-  spaceId: z.uuid(),
+  spaceId: z.uuid().optional(),
   query: z.string().max(200).default(""),
   folder: z.string().max(200).optional(),
   after: z.string().optional(),

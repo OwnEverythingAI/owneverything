@@ -13,6 +13,7 @@ import {
 import {
   actionReceipts,
   coreSchema,
+  setManagedAgentAccess,
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
@@ -563,6 +564,132 @@ test(
       } finally {
         await close();
       }
+    }
+  },
+);
+
+test(
+  "projects.task.list defaults to workspace-wide tasks when projectId is omitted and enforces tenant and managed-agent boundaries",
+  skip,
+  async () => {
+    const { platform, organizationId, close } = await createTestPlatform({
+      plugins: [projects],
+    });
+    try {
+      const owner = await createMember(platform, organizationId, "owner");
+      const foreignOrg = randomUUID();
+      const foreign = await createMember(platform, foreignOrg, "owner");
+      const runOwner = call(platform, owner.principal);
+      const runForeign = call(platform, foreign.principal);
+
+      const projectA = ProjectRecord.parse(
+        await runOwner("projects.project.create", {
+          name: "Project Alpha",
+          key: "ALP",
+        }),
+      );
+      const projectB = ProjectRecord.parse(
+        await runOwner("projects.project.create", {
+          name: "Project Beta",
+          key: "BET",
+        }),
+      );
+      const foreignProject = ProjectRecord.parse(
+        await runForeign("projects.project.create", {
+          name: "Foreign Project",
+          key: "FOR",
+        }),
+      );
+
+      const taskA = TaskRecord.parse(
+        await runOwner("projects.task.create", {
+          projectId: projectA.id,
+          title: "Alpha task",
+        }),
+      );
+      const taskB = TaskRecord.parse(
+        await runOwner("projects.task.create", {
+          projectId: projectB.id,
+          title: "Beta task",
+        }),
+      );
+      await runForeign("projects.task.create", {
+        projectId: foreignProject.id,
+        title: "Foreign task",
+      });
+
+      // Calling projects.task.list with {} returns tasks across all workspace projects, never other tenants.
+      const allTasks = (
+        (await runOwner("projects.task.list", {})) as unknown[]
+      ).map((t) => TaskRecord.parse(t));
+      assert.deepEqual(
+        allTasks.map((t) => t.id),
+        [taskA.id, taskB.id].sort(),
+      );
+
+      // Pagination across projects works with `after` and `limit`.
+      const page1 = (
+        (await runOwner("projects.task.list", { limit: 1 })) as unknown[]
+      ).map((t) => TaskRecord.parse(t));
+      assert.equal(page1.length, 1);
+      const page2 = (
+        (await runOwner("projects.task.list", {
+          limit: 1,
+          after: page1[0]!.id,
+        })) as unknown[]
+      ).map((t) => TaskRecord.parse(t));
+      assert.deepEqual(
+        [page1[0]!.id, page2[0]!.id],
+        [taskA.id, taskB.id].sort(),
+      );
+
+      // Filtering by projectId still scopes to that single project.
+      const onlyA = (
+        (await runOwner("projects.task.list", {
+          projectId: projectA.id,
+        })) as unknown[]
+      ).map((t) => TaskRecord.parse(t));
+      assert.deepEqual(
+        onlyA.map((t) => t.id),
+        [taskA.id],
+      );
+
+      // Managed agents must still specify a granted projectId.
+      const managedAgentId = `agent:${randomUUID()}`;
+      await platform.db.transaction((tx) =>
+        setManagedAgentAccess(
+          { ...owner.principal, tx },
+          {
+            agentId: managedAgentId,
+            ownerUserId: owner.userId,
+            enabled: true,
+            documentSpaceIds: [],
+            channelIds: [],
+            projectIds: [projectA.id],
+          },
+        ),
+      );
+      const managedAgent: Principal = {
+        organizationId,
+        actor: { kind: "agent", id: managedAgentId, runId: randomUUID() },
+        permissions: ["project:read"],
+        managedAgent: true,
+      };
+      const grantedTasks = (
+        (await call(platform, managedAgent)("projects.task.list", {
+          projectId: projectA.id,
+        })) as unknown[]
+      ).map((t) => TaskRecord.parse(t));
+      assert.deepEqual(
+        grantedTasks.map((t) => t.id),
+        [taskA.id],
+      );
+      await expectActionError(
+        call(platform, managedAgent)("projects.task.list", {}),
+        "FORBIDDEN",
+      );
+    } finally {
+      await close();
     }
   },
 );
