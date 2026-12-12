@@ -150,6 +150,8 @@ test(
           OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS: "",
           OWNEVERYTHING_NANGO_URL: "",
           OWNEVERYTHING_NANGO_SECRET_KEY: "",
+          OWNEVERYTHING_SANDBOX_URL: "",
+          OWNEVERYTHING_SANDBOX_TOKEN: "",
           OWNEVERYTHING_AGENTMAIL_API_URL: "",
           OWNEVERYTHING_PUBLIC_URL: "not-a-valid-url",
         },
@@ -279,6 +281,98 @@ test("default composition exposes core workspace directory actions to every role
   } finally {
     await platform.close();
   }
+});
+
+test("defaultPlugins composes cleanly and leaves ScriptRunnerPort unbound when sandbox env vars are unset", async () => {
+  const execFileAsync = promisify(execFile);
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "-e",
+      `
+        import { ScriptRunnerPort } from "@owneverything/contracts";
+        import { composePlatform } from "@owneverything/testing";
+        import { defaultPlugins } from "./src/server/platform.ts";
+        const platform = composePlatform(defaultPlugins);
+        try {
+          console.log(JSON.stringify({
+            hasCloudSandboxPlugin: Boolean(platform.ports.plugins.get("cloud-sandbox")),
+            hasScriptRunnerPort: platform.ports.get(ScriptRunnerPort) !== undefined,
+          }));
+        } finally {
+          await platform.close();
+        }
+      `,
+    ],
+    {
+      cwd: new URL("../..", import.meta.url),
+      env: {
+        ...process.env,
+        OWNEVERYTHING_SANDBOX_URL: "",
+        OWNEVERYTHING_SANDBOX_TOKEN: "",
+      },
+    },
+  );
+  const parsed = JSON.parse(stdout.trim().split("\n").pop()!) as {
+    hasCloudSandboxPlugin: boolean;
+    hasScriptRunnerPort: boolean;
+  };
+  assert.deepEqual(parsed, {
+    hasCloudSandboxPlugin: true,
+    hasScriptRunnerPort: false,
+  });
+});
+
+test("defaultPlugins fails closed to HTTPS/non-private sandbox targets when NODE_ENV is unset", async () => {
+  const execFileAsync = promisify(execFile);
+  const envWithoutNodeEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete envWithoutNodeEnv["NODE_ENV"];
+  delete envWithoutNodeEnv["OWNEVERYTHING_SANDBOX_ALLOW_INSECURE_HTTP"];
+  envWithoutNodeEnv["OWNEVERYTHING_SANDBOX_URL"] = "http://127.0.0.1:19999/v1/sandboxes/exec";
+  envWithoutNodeEnv["OWNEVERYTHING_SANDBOX_TOKEN"] = "oec_sbx_fail_closed_test_token";
+
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "-e",
+      `
+        import { ScriptRunnerPort } from "@owneverything/contracts";
+        import { composePlatform } from "@owneverything/testing";
+        import { defaultPlugins } from "./src/server/platform.ts";
+        const platform = composePlatform(defaultPlugins);
+        try {
+          const runner = platform.ports.get(ScriptRunnerPort);
+          let message = "";
+          try {
+            await runner.run({
+              organizationId: "org_1",
+              scheduleId: "sched_1",
+              scheduleRunId: "run_1",
+              scriptConfig: { commandId: "node", timeoutMs: 5_000 },
+              prompt: "",
+            });
+          } catch (err) {
+            message = err instanceof Error ? err.message : String(err);
+          }
+          console.log(JSON.stringify({ message }));
+        } finally {
+          await platform.close();
+        }
+      `,
+    ],
+    {
+      cwd: new URL("../..", import.meta.url),
+      env: envWithoutNodeEnv,
+    },
+  );
+  const parsed = JSON.parse(stdout.trim().split("\n").pop()!) as { message: string };
+  assert.match(parsed.message, /HTTPS is required|Blocked loopback/);
 });
 
 test("the harness default role map matches the reference installation's map", () => {

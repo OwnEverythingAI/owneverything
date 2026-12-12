@@ -71,3 +71,9 @@ export {
   type StackRemoveOptions,
   type StackRemoveResult,
 } from "./stack.ts";
+export {
+  remapOrganizationAndReencryptSecrets,
+  type EncryptionKeyBundle,
+  type RemapOrganizationOptions,
+  type RemapOrganizationReport,
+} from "./migrate-org.ts";

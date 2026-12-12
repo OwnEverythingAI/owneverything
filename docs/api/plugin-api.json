@@ -196,6 +196,16 @@
       ],
       "subscribes": []
     },
+    "cloud-sandbox": {
+      "actions": [],
+      "entities": [],
+      "permissions": [],
+      "provides": [
+        "automations.script-runner"
+      ],
+      "publishes": [],
+      "subscribes": []
+    },
     "connections-nango": {
       "actions": [],
       "entities": [],
