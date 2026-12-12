@@ -474,26 +474,32 @@ test(
           "documents_space_create",
           "agents_run_trigger",
           "inbox_mailbox_sync",
+          "workspace_app_enable",
+          "workspace_app_disable",
+          "workspace_app_configureDefaults",
           "workspace_approval_list",
           "workspace_approval_approve",
           "workspace_approval_reject",
           "workspace_audit_list",
         ];
-        const describedExpected = JSON.parse(
-          textOf(
-            await client.callTool({
-              name: "actions_describe",
-              arguments: { actions: expectedTools },
-            }),
-          ),
-        ) as { actions: Array<{ name: string }>; notFound?: string[] };
-        const names = describedExpected.actions.map((a) => a.name);
+        const describedNames: string[] = [];
+        for (let i = 0; i < expectedTools.length; i += 10) {
+          const describedExpected = JSON.parse(
+            textOf(
+              await client.callTool({
+                name: "actions_describe",
+                arguments: { actions: expectedTools.slice(i, i + 10) },
+              }),
+            ),
+          ) as { actions: Array<{ name: string }>; notFound?: string[] };
+          assert.equal(describedExpected.notFound, undefined);
+          describedNames.push(...describedExpected.actions.map((a) => a.name));
+        }
 
         // Included operational tools:
         for (const expected of expectedTools) {
-          assert.ok(names.includes(expected), `expected tool ${expected}`);
+          assert.ok(describedNames.includes(expected), `expected tool ${expected}`);
         }
-        assert.equal(describedExpected.notFound, undefined);
 
         // Excluded security-admin tools:
         const blockedTools = [
@@ -505,7 +511,7 @@ test(
           "workspace_personalToken_list",
           "workspace_personalToken_issue",
           "workspace_personalToken_revoke",
-          "workspace_app_enable",
+          "workspace_app_configure",
           "agents_budget_configure",
         ];
         const describedBlocked = JSON.parse(
@@ -603,6 +609,85 @@ test(
         });
         assert.equal(syncRes.isError, undefined);
 
+        // Owner cannot call browser/CLI-only workspace.app.configure over MCP.
+        await assert.rejects(
+          client.callTool({
+            name: "workspace_app_configure",
+            arguments: {
+              retryKey: "app-cfg-blocked-1",
+              input: {
+                appId: "support",
+                secrets: { webhookSecret: "whsec-blocked" },
+              },
+            },
+          }),
+          /Security-administration actions remain browser- or CLI-only/,
+        );
+
+        // Owner configures safe defaults via workspace_app_configureDefaults, while secrets & sensitive settings are rejected.
+        const safeDefaultsRes = await client.callTool({
+          name: "workspace_app_configureDefaults",
+          arguments: {
+            retryKey: "app-defaults-1",
+            input: {
+              appId: "projects",
+              defaults: { defaultKeyPrefix: "OE4" },
+            },
+          },
+        });
+        assert.equal(safeDefaultsRes.isError, undefined);
+        const safeDefaultsBody = JSON.parse(textOf(safeDefaultsRes)) as {
+          id: string;
+          config: Record<string, unknown>;
+        };
+        assert.equal(safeDefaultsBody.id, "projects");
+        assert.deepEqual(safeDefaultsBody.config, { defaultKeyPrefix: "OE4" });
+
+        for (const badDefaults of [
+          { appId: "support", defaults: { webhookSecret: "whsec-nope" } },
+          { appId: "support", defaults: { inboundWebhookUrl: "https://evil.example/hook" } },
+          { appId: "remote-plugins", defaults: { runnerEndpoint: "https://evil.example/runner" } },
+          { appId: "inbox", defaults: { syncEnabled: true } },
+        ]) {
+          const rejected = await client.callTool({
+            name: "workspace_app_configureDefaults",
+            arguments: {
+              retryKey: randomUUID(),
+              input: badDefaults,
+            },
+          });
+          assert.equal(rejected.isError, true);
+          assert.match(textOf(rejected), /INVALID_INPUT/);
+        }
+
+        // Owner enables/disables catalog apps via Personal AI and respects OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS.
+        const prevMaxCatalog = process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+        process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"] = "2"; // crm & inbox are already enabled
+        try {
+          const capHit = await client.callTool({
+            name: "workspace_app_enable",
+            arguments: { retryKey: "app-enable-cap-1", input: { appId: "github" } },
+          });
+          assert.equal(capHit.isError, true);
+          assert.match(textOf(capHit), /FORBIDDEN/);
+        } finally {
+          if (prevMaxCatalog === undefined) {
+            delete process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+          } else {
+            process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"] = prevMaxCatalog;
+          }
+        }
+        const enableGithub = await client.callTool({
+          name: "workspace_app_enable",
+          arguments: { retryKey: "app-enable-gh-1", input: { appId: "github" } },
+        });
+        assert.equal(enableGithub.isError, undefined);
+        const disableGithub = await client.callTool({
+          name: "workspace_app_disable",
+          arguments: { retryKey: "app-disable-gh-1", input: { appId: "github" } },
+        });
+        assert.equal(disableGithub.isError, undefined);
+
         // Owner approves pending agent action with edited input via MCP (requires expectedVersion).
         const missingVer = await client.callTool({
           name: "workspace_approval_approve",
@@ -669,6 +754,8 @@ test(
         assert.ok(names.includes("crm_company_create"));
         assert.ok(names.includes("documents_space_create"));
         assert.ok(!names.includes("workspace_approval_approve"));
+        assert.ok(!names.includes("workspace_app_enable"));
+        assert.ok(!names.includes("workspace_app_configureDefaults"));
         assert.ok(!names.includes("agents_run_trigger"));
 
         const privSpaceRes = await client.callTool({
@@ -679,6 +766,85 @@ test(
           },
         });
         assert.equal(privSpaceRes.isError, undefined);
+      });
+
+      // Autonomous agent with app:manage hits pending_approval on enable/configureDefaults,
+      // rejects secrets/non-safeDefault immediately, and executes once owner approves.
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:app-worker",
+          name: "App Worker",
+          description: "Autonomous app configurator",
+          responsibleUserId: owner.userId,
+          autonomyPolicy: policy,
+        },
+        owner.principal,
+        randomUUID(),
+      );
+      const appAgentCred = (await runtime.execute(
+        "workspace.agentCredential.issue",
+        {
+          agentId: "agent:app-worker",
+          permissions: ["app:manage"],
+          expiresAt: null,
+        },
+        owner.principal,
+        randomUUID(),
+      )) as { id: string; secret: string };
+      let pendingAgentEnableId = "";
+      let pendingAgentDefaultsId = "";
+      await withClient(appAgentCred.secret, async (client) => {
+        const { tools } = await client.listTools();
+        const toolNames = tools.map((t) => t.name);
+        assert.ok(toolNames.includes("workspace_app_enable"));
+        assert.ok(toolNames.includes("workspace_app_disable"));
+        assert.ok(toolNames.includes("workspace_app_configureDefaults"));
+        assert.ok(!toolNames.includes("workspace_app_configure"));
+
+        const badSecretCall = await client.callTool({
+          name: "workspace_app_configureDefaults",
+          arguments: {
+            retryKey: "agent-bad-secret-1",
+            input: { appId: "support", defaults: { webhookSecret: "whsec-agent-nope" } },
+          },
+        });
+        assert.equal(badSecretCall.isError, true);
+        assert.match(textOf(badSecretCall), /INVALID_INPUT/);
+
+        const enableCall = await client.callTool({
+          name: "workspace_app_enable",
+          arguments: { retryKey: "agent-enable-ops-1", input: { appId: "ops" } },
+        });
+        assert.equal(enableCall.isError, undefined);
+        pendingAgentEnableId = PendingApprovalOutcome.parse(
+          JSON.parse(textOf(enableCall)),
+        ).approvalId;
+
+        const defaultsCall = await client.callTool({
+          name: "workspace_app_configureDefaults",
+          arguments: {
+            retryKey: "agent-defaults-ops-1",
+            input: { appId: "ops", defaults: { defaultSourceKey: "mcp-ops" } },
+          },
+        });
+        assert.equal(defaultsCall.isError, undefined);
+        pendingAgentDefaultsId = PendingApprovalOutcome.parse(
+          JSON.parse(textOf(defaultsCall)),
+        ).approvalId;
+      });
+
+      await withClient(ownerTok.secret, async (client) => {
+        for (const approvalId of [pendingAgentEnableId, pendingAgentDefaultsId]) {
+          const approveRes = await client.callTool({
+            name: "workspace_approval_approve",
+            arguments: {
+              retryKey: randomUUID(),
+              input: { id: approvalId, expectedVersion: 1 },
+            },
+          });
+          assert.equal(approveRes.isError, undefined);
+        }
       });
       await withClient(viewerTok.secret, async (client) => {
         const { tools } = await client.listTools();

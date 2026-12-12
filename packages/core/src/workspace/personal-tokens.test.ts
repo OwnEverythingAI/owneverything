@@ -304,7 +304,7 @@ test(
         scope: "workspace",
         broker: "direct",
       }],
-      ["workspace.app.enable", { appId: "crm" }],
+      ["workspace.app.configure", { appId: "support", secrets: { webhookSecret: "whsec-test" } }],
       ["team.invitation.create", { email: "attacker@example.test", role: "owner", token: "x".repeat(20) }],
       ["sample.admin.secret", { note: "blocked" }],
     ] as const) {

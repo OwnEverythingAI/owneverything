@@ -864,6 +864,7 @@
         "workspace.agentCredential.revoke",
         "workspace.agentCredential.rotate",
         "workspace.app.configure",
+        "workspace.app.configureDefaults",
         "workspace.app.disable",
         "workspace.app.enable",
         "workspace.app.list",
@@ -90405,6 +90406,235 @@
                 "required": {
                   "type": "boolean"
                 },
+                "safeDefault": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "enum": [
+                    "string",
+                    "url",
+                    "boolean",
+                    "secret"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "label",
+                "type"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "id": {
+            "enum": [
+              "projects",
+              "documents",
+              "memory",
+              "agents",
+              "crm",
+              "support",
+              "messaging",
+              "calendar",
+              "inbox",
+              "github",
+              "ops",
+              "reports",
+              "automations",
+              "remote-plugins"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secretKeys": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "starter": {
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "category",
+          "config",
+          "configured",
+          "configuredAt",
+          "description",
+          "enabled",
+          "fields",
+          "id",
+          "name",
+          "secretKeys",
+          "starter",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "app:manage"
+    },
+    "workspace.app.configureDefaults": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "appId": {
+            "enum": [
+              "projects",
+              "documents",
+              "memory",
+              "agents",
+              "crm",
+              "support",
+              "messaging",
+              "calendar",
+              "inbox",
+              "github",
+              "ops",
+              "reports",
+              "automations",
+              "remote-plugins"
+            ],
+            "type": "string"
+          },
+          "clearKeys": {
+            "items": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "type": "array"
+          },
+          "defaults": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 4000,
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "propertyNames": {
+              "maxLength": 100,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "appId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "category": {
+            "enum": [
+              "work",
+              "knowledge",
+              "agents",
+              "revenue",
+              "support",
+              "communication",
+              "engineering",
+              "operations",
+              "automation",
+              "extensions"
+            ],
+            "type": "string"
+          },
+          "config": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "maxLength": 4000,
+                  "type": "string"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "configuredAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fields": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "description": {
+                  "maxLength": 400,
+                  "type": "string"
+                },
+                "key": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "label": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "placeholder": {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
+                  "type": "boolean"
+                },
                 "type": {
                   "enum": [
                     "string",
@@ -90487,6 +90717,7 @@
       "permission": "app:manage"
     },
     "workspace.app.disable": {
+      "agentInvocable": true,
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -90597,6 +90828,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -90681,6 +90915,7 @@
       "permission": "app:manage"
     },
     "workspace.app.enable": {
+      "agentInvocable": true,
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -90791,6 +91026,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -90963,6 +91201,9 @@
                     "type": "string"
                   },
                   "required": {
+                    "type": "boolean"
+                  },
+                  "safeDefault": {
                     "type": "boolean"
                   },
                   "type": {
@@ -96635,6 +96876,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -96918,6 +97162,9 @@
                               "type": "string"
                             },
                             "required": {
+                              "type": "boolean"
+                            },
+                            "safeDefault": {
                               "type": "boolean"
                             },
                             "type": {
@@ -97728,6 +97975,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -98019,6 +98269,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -98681,6 +98934,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -98964,6 +99220,9 @@
                               "type": "string"
                             },
                             "required": {
+                              "type": "boolean"
+                            },
+                            "safeDefault": {
                               "type": "boolean"
                             },
                             "type": {
@@ -99774,6 +100033,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -100065,6 +100327,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -100609,6 +100874,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -100892,6 +101160,9 @@
                               "type": "string"
                             },
                             "required": {
+                              "type": "boolean"
+                            },
+                            "safeDefault": {
                               "type": "boolean"
                             },
                             "type": {
@@ -101702,6 +101973,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -101993,6 +102267,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -102725,6 +103002,9 @@
                             "required": {
                               "type": "boolean"
                             },
+                            "safeDefault": {
+                              "type": "boolean"
+                            },
                             "type": {
                               "enum": [
                                 "string",
@@ -103008,6 +103288,9 @@
                                   "type": "string"
                                 },
                                 "required": {
+                                  "type": "boolean"
+                                },
+                                "safeDefault": {
                                   "type": "boolean"
                                 },
                                 "type": {
@@ -103818,6 +104101,9 @@
                             "required": {
                               "type": "boolean"
                             },
+                            "safeDefault": {
+                              "type": "boolean"
+                            },
                             "type": {
                               "enum": [
                                 "string",
@@ -104109,6 +104395,9 @@
                       "type": "string"
                     },
                     "required": {
+                      "type": "boolean"
+                    },
+                    "safeDefault": {
                       "type": "boolean"
                     },
                     "type": {
@@ -104656,6 +104945,9 @@
                               "required": {
                                 "type": "boolean"
                               },
+                              "safeDefault": {
+                                "type": "boolean"
+                              },
                               "type": {
                                 "enum": [
                                   "string",
@@ -104939,6 +105231,9 @@
                                     "type": "string"
                                   },
                                   "required": {
+                                    "type": "boolean"
+                                  },
+                                  "safeDefault": {
                                     "type": "boolean"
                                   },
                                   "type": {
@@ -105749,6 +106044,9 @@
                               "required": {
                                 "type": "boolean"
                               },
+                              "safeDefault": {
+                                "type": "boolean"
+                              },
                               "type": {
                                 "enum": [
                                   "string",
@@ -106040,6 +106338,9 @@
                         "type": "string"
                       },
                       "required": {
+                        "type": "boolean"
+                      },
+                      "safeDefault": {
                         "type": "boolean"
                       },
                       "type": {
@@ -106615,6 +106916,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -106898,6 +107202,9 @@
                               "type": "string"
                             },
                             "required": {
+                              "type": "boolean"
+                            },
+                            "safeDefault": {
                               "type": "boolean"
                             },
                             "type": {
@@ -107708,6 +108015,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -107999,6 +108309,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -108543,6 +108856,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -108826,6 +109142,9 @@
                               "type": "string"
                             },
                             "required": {
+                              "type": "boolean"
+                            },
+                            "safeDefault": {
                               "type": "boolean"
                             },
                             "type": {
@@ -109636,6 +109955,9 @@
                         "required": {
                           "type": "boolean"
                         },
+                        "safeDefault": {
+                          "type": "boolean"
+                        },
                         "type": {
                           "enum": [
                             "string",
@@ -109927,6 +110249,9 @@
                   "type": "string"
                 },
                 "required": {
+                  "type": "boolean"
+                },
+                "safeDefault": {
                   "type": "boolean"
                 },
                 "type": {
@@ -110474,6 +110799,9 @@
                             "required": {
                               "type": "boolean"
                             },
+                            "safeDefault": {
+                              "type": "boolean"
+                            },
                             "type": {
                               "enum": [
                                 "string",
@@ -110757,6 +111085,9 @@
                                   "type": "string"
                                 },
                                 "required": {
+                                  "type": "boolean"
+                                },
+                                "safeDefault": {
                                   "type": "boolean"
                                 },
                                 "type": {
@@ -111567,6 +111898,9 @@
                             "required": {
                               "type": "boolean"
                             },
+                            "safeDefault": {
+                              "type": "boolean"
+                            },
                             "type": {
                               "enum": [
                                 "string",
@@ -111858,6 +112192,9 @@
                       "type": "string"
                     },
                     "required": {
+                      "type": "boolean"
+                    },
+                    "safeDefault": {
                       "type": "boolean"
                     },
                     "type": {

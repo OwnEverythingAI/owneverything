@@ -97,9 +97,9 @@ export function registerTier2A8(registry) {
         assert.ok(crmCall.error || crmCall.result?.isError);
 
         // Non-agent-invocable admin mutation
-        const adminCall = await mcp.callToolRaw("workspace.app.enable", {
+        const adminCall = await mcp.callToolRaw("workspace.app.configure", {
           retryKey: randomUUID(),
-          input: { appId: "crm" },
+          input: { appId: "support", secrets: { webhookSecret: "whsec-test" } },
         });
         assert.ok(adminCall.error, "Non-agentInvocable action must be rejected as UNKNOWN_TOOL / InvalidParams");
       });
@@ -213,9 +213,13 @@ export function registerTier2A8(registry) {
             `Role-scoped oe_run_ tools/list out of [10..25] bounds: got ${runTools.length}`,
           );
           assert.equal(
-            runTools.some((t) => t.name === "workspace_app_enable"),
+            runTools.some(
+              (t) =>
+                t.name === "workspace_app_configure" ||
+                t.name === "workspace_app_enable",
+            ),
             false,
-            "Admin actions must never appear in oe_run_ tools/list",
+            "Admin and ungranted app-manage actions must never appear in oe_run_ tools/list",
           );
           assert.equal(
             runTools.some(
@@ -244,9 +248,13 @@ export function registerTier2A8(registry) {
             `Scoped oe_agent_ tools/list out of [10..25] bounds: got ${agentTools.length}`,
           );
           assert.equal(
-            agentTools.some((t) => t.name === "workspace_app_enable"),
+            agentTools.some(
+              (t) =>
+                t.name === "workspace_app_configure" ||
+                t.name === "workspace_app_enable",
+            ),
             false,
-            "Admin actions must never appear in agent tools/list",
+            "Admin and ungranted app-manage actions must never appear in agent tools/list",
           );
         });
       } finally {

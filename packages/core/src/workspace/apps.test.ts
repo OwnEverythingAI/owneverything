@@ -6,10 +6,14 @@ import { z } from "zod";
 import {
   APP_CATALOG,
   APP_OWNED_PERMISSIONS,
+  BatchApproveWorkspaceApprovalsResult,
   CATALOG_APP_IDS,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
   PLUGIN_API_VERSION,
+  PendingApprovalOutcome,
   STARTER_APP_IDS,
   WorkspaceAppView,
+  WorkspaceApproval,
   appIdForPlugin,
   filterPermissionsByEnabledApps,
   getAppCatalogEntry,
@@ -38,6 +42,7 @@ import {
   runScheduledJobs,
 } from "../plugins/schedules.ts";
 import {
+  ensureWorkspaceAppEnabledInTx,
   isAppEnabled,
   listEnabledAppIds,
   openAppSecrets,
@@ -127,6 +132,31 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "custom:approve",
     "project:read",
   ]);
+
+  // Verify safeDefault allowlist never includes secrets, URLs, routing IDs, or security toggles.
+  const safeDefaultKeys = APP_CATALOG.flatMap((entry) =>
+    entry.fields
+      .filter((f) => f.safeDefault === true)
+      .map((f) => `${entry.id}.${f.key}`),
+  ).sort();
+  assert.deepEqual(safeDefaultKeys, [
+    "agents.defaultModel",
+    "automations.maxConcurrentRuns",
+    "calendar.defaultTimeZone",
+    "crm.defaultCurrency",
+    "documents.defaultVisibility",
+    "github.defaultOwner",
+    "ops.defaultSourceKey",
+    "projects.defaultKeyPrefix",
+    "support.defaultSlaHours",
+  ]);
+  for (const entry of APP_CATALOG) {
+    for (const field of entry.fields) {
+      if (field.type === "secret" || field.type === "url" || field.type === "boolean") {
+        assert.notEqual(field.safeDefault, true, `${entry.id}.${field.key} must not be safeDefault`);
+      }
+    }
+  }
 });
 
 const url = process.env["DATABASE_URL"];
@@ -865,3 +895,549 @@ test("InMemoryEventBus remains usable", async () => {
   });
   assert.equal(called, 1);
 });
+
+test(
+  "OE-4: workspace.app.configureDefaults, OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS, and owner-managed-agent approval gating",
+  { skip },
+  async () => {
+    const prevAppKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+    const prevMaxCatalog = process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+    process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] =
+      randomBytes(32).toString("base64");
+    delete process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+    try {
+      const { runtime } = buildTestRuntime();
+      const org = `apps-oe4-${randomUUID()}`;
+      const ownerId = await createUser(org, "owner");
+      const editorId = await createUser(org, "editor");
+      const asUser = (
+        id: string,
+        permissions: string[] = [
+          "app:manage",
+          "agent:manage",
+          "approval:read",
+          "approval:manage",
+        ],
+      ): Principal => ({
+        organizationId: org,
+        actor: { kind: "user", id },
+        permissions,
+      });
+
+      // 1. Seed a secret + sensitive URL via admin workspace.app.configure.
+      const secretSeed = "whsec-preserve-me-12345";
+      await runtime.execute(
+        "workspace.app.configure",
+        {
+          appId: "support",
+          config: { inboundWebhookUrl: "https://hooks.example.com/support" },
+          secrets: { webhookSecret: secretSeed },
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+
+      // 2. configureDefaults updates safeDefault fields without touching secrets/version (even without encryption key!).
+      const savedKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]!;
+      delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      const updatedSupport = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configureDefaults",
+          { appId: "support", defaults: { defaultSlaHours: "12" } },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.deepEqual(updatedSupport.config, {
+        inboundWebhookUrl: "https://hooks.example.com/support",
+        defaultSlaHours: "12",
+      });
+      assert.deepEqual(updatedSupport.secretKeys, ["webhookSecret"]);
+
+      process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = savedKey;
+      assert.deepEqual(await readAppSecrets(db, org, "support"), {
+        webhookSecret: secretSeed,
+      });
+
+      // 3. configureDefaults validates all 9 safe defaults and clears cleanly.
+      const validDefaults: Array<{ appId: string; defaults: Record<string, string> }> = [
+        { appId: "projects", defaults: { defaultKeyPrefix: "ENG2" } },
+        { appId: "documents", defaults: { defaultVisibility: "private" } },
+        { appId: "agents", defaults: { defaultModel: "claude-sonnet-4-6" } },
+        { appId: "crm", defaults: { defaultCurrency: "EUR" } },
+        { appId: "calendar", defaults: { defaultTimeZone: "America/New_York" } },
+        { appId: "github", defaults: { defaultOwner: "example-org" } },
+        { appId: "ops", defaults: { defaultSourceKey: "prod-alerts" } },
+        { appId: "automations", defaults: { maxConcurrentRuns: "25" } },
+      ];
+      for (const sample of validDefaults) {
+        const res = WorkspaceAppView.parse(
+          await runtime.execute(
+            "workspace.app.configureDefaults",
+            sample,
+            asUser(ownerId),
+            randomUUID(),
+          ),
+        );
+        assert.deepEqual(res.config, sample.defaults);
+      }
+
+      const clearedProjects = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.configureDefaults",
+          { appId: "projects", clearKeys: ["defaultKeyPrefix"] },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.deepEqual(clearedProjects.config, {});
+
+      // 4. Rejects secrets, URLs, routing IDs, security toggles, unknown keys, and bad semantic values.
+      for (const bad of [
+        { appId: "support", defaults: { inboundWebhookUrl: "https://evil.example" } },
+        { appId: "support", clearKeys: ["inboundWebhookUrl"] },
+        { appId: "support", defaults: { webhookSecret: "nope" } },
+        { appId: "support", clearKeys: ["webhookSecret"] },
+        { appId: "support", defaults: { emailInbox: "support@example.com" } },
+        { appId: "memory", defaults: { slackTeamId: "T123" } },
+        { appId: "inbox", defaults: { googleClientId: "cid" } },
+        { appId: "inbox", defaults: { syncEnabled: true } },
+        { appId: "messaging", defaults: { allowExternalWebhooks: true } },
+        { appId: "calendar", defaults: { publicFeedsEnabled: true } },
+        { appId: "crm", defaults: { enforceDealApproval: true } },
+        { appId: "reports", defaults: { includeForecasts: true } },
+        { appId: "remote-plugins", defaults: { runnerEndpoint: "https://evil.example" } },
+        { appId: "projects", defaults: { defaultKeyPrefix: "lowercase" } },
+        { appId: "documents", defaults: { defaultVisibility: "public" } },
+        { appId: "crm", defaults: { defaultCurrency: "usd" } },
+        { appId: "support", defaults: { defaultSlaHours: "0" } },
+        { appId: "support", defaults: { defaultSlaHours: "8761" } },
+        { appId: "calendar", defaults: { defaultTimeZone: "Mars/Olympus" } },
+        { appId: "github", defaults: { defaultOwner: "bad/owner" } },
+        { appId: "automations", defaults: { maxConcurrentRuns: "101" } },
+      ]) {
+        await assert.rejects(
+          runtime.execute(
+            "workspace.app.configureDefaults",
+            bad,
+            asUser(ownerId),
+            randomUUID(),
+          ),
+          (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+          JSON.stringify(bad),
+        );
+      }
+
+      // 5. OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS limits non-starter catalog apps, not starter apps or re-enables.
+      process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"] = "2";
+      await runtime.execute(
+        "workspace.app.enable",
+        { appId: "crm" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      await runtime.execute(
+        "workspace.app.enable",
+        { appId: "support" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      // Idempotent re-enable and starter app enable still succeed.
+      await runtime.execute(
+        "workspace.app.enable",
+        { appId: "crm" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      await runtime.execute(
+        "workspace.app.enable",
+        { appId: "projects" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      // 3rd catalog app fails with FORBIDDEN.
+      await assert.rejects(
+        runtime.execute(
+          "workspace.app.enable",
+          { appId: "github" },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "FORBIDDEN" &&
+          /Maximum enabled catalog apps limit/.test(err.message),
+      );
+      // After disabling one catalog app, enabling another succeeds.
+      await runtime.execute(
+        "workspace.app.disable",
+        { appId: "support" },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      const enabledGithub = WorkspaceAppView.parse(
+        await runtime.execute(
+          "workspace.app.enable",
+          { appId: "github" },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(enabledGithub.enabled, true);
+      delete process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+
+      // 6. Managed agent gating: owner-managed agent intercepts as pending_approval with approvalSummary;
+      //    editor-managed agent and editor approver are rejected with FORBIDDEN.
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:owner-ops",
+          name: "Owner Ops",
+          description: "Owner managed agent",
+          responsibleUserId: ownerId,
+          autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:editor-ops",
+          name: "Editor Ops",
+          description: "Editor managed agent",
+          responsibleUserId: editorId,
+          autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+
+      const ownerAgent: Principal = {
+        organizationId: org,
+        actor: { kind: "agent", id: "agent:owner-ops", runId: "run-1" },
+        permissions: ["app:manage"],
+        managedAgent: true,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      };
+      const editorAgent: Principal = {
+        organizationId: org,
+        actor: { kind: "agent", id: "agent:editor-ops", runId: "run-2" },
+        permissions: ["app:manage"],
+        managedAgent: true,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      };
+
+      // Editor-managed agent is rejected before creating an approval.
+      await assert.rejects(
+        runtime.execute(
+          "workspace.app.enable",
+          { appId: "ops" },
+          editorAgent,
+          randomUUID(),
+        ),
+        (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // Owner-managed agent cannot bypass safeDefault validation into pending_approval.
+      await assert.rejects(
+        runtime.execute(
+          "workspace.app.configureDefaults",
+          { appId: "support", defaults: { inboundWebhookUrl: "https://bad.example" } },
+          ownerAgent,
+          randomUUID(),
+        ),
+        (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      );
+
+      // Owner-managed agent request enters pending_approval with reviewIndividually + summary.
+      const pendingEnable = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.enable",
+          { appId: "ops" },
+          ownerAgent,
+          randomUUID(),
+        ),
+      );
+      const pendingDefaults = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.configureDefaults",
+          { appId: "ops", defaults: { defaultSourceKey: "staging" } },
+          ownerAgent,
+          randomUUID(),
+        ),
+      );
+
+      const enableDetail = WorkspaceApproval.parse(
+        await runtime.execute(
+          "workspace.approval.get",
+          { id: pendingEnable.approvalId },
+          asUser(ownerId),
+        ),
+      );
+      assert.equal(enableDetail.reviewIndividually, true);
+      assert.ok(enableDetail.summary);
+      assert.equal(enableDetail.summary.fields[0]?.value, "Ops (ops)");
+
+      const defaultsDetail = WorkspaceApproval.parse(
+        await runtime.execute(
+          "workspace.approval.get",
+          { id: pendingDefaults.approvalId },
+          asUser(ownerId),
+        ),
+      );
+      assert.equal(defaultsDetail.reviewIndividually, true);
+      assert.ok(defaultsDetail.summary);
+
+      // Editor cannot approve even if given approval:manage permission.
+      await assert.rejects(
+        runtime.execute(
+          "workspace.approval.approve",
+          { id: pendingEnable.approvalId, expectedVersion: 1 },
+          asUser(editorId, ["approval:read", "approval:manage", "app:manage"]),
+          randomUUID(),
+        ),
+        (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // Owner approves both individually.
+      await runtime.execute(
+        "workspace.approval.approve",
+        { id: pendingEnable.approvalId, expectedVersion: 1 },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      await runtime.execute(
+        "workspace.approval.approve",
+        { id: pendingDefaults.approvalId, expectedVersion: 1 },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      const appsAfter = z
+        .array(WorkspaceAppView)
+        .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
+      const opsAfter = appsAfter.find((a) => a.id === "ops")!;
+      assert.equal(opsAfter.enabled, true);
+      assert.deepEqual(opsAfter.config, { defaultSourceKey: "staging" });
+
+      // 7. Rejects __proto__ and constructor keys in defaults and clearKeys without prototype pollution.
+      const protoDefaultsPayload = JSON.parse(
+        '{"appId":"projects","defaults":{"__proto__":"polluted"}}',
+      ) as unknown;
+      for (const protoBad of [
+        protoDefaultsPayload,
+        { appId: "projects", defaults: { constructor: "polluted" } },
+        { appId: "projects", clearKeys: ["__proto__"] },
+        { appId: "projects", clearKeys: ["constructor"] },
+      ]) {
+        await assert.rejects(
+          runtime.execute(
+            "workspace.app.configureDefaults",
+            protoBad,
+            asUser(ownerId),
+            randomUUID(),
+          ),
+          (err: unknown) =>
+            (err instanceof ActionError && err.code === "INVALID_INPUT") ||
+            err instanceof z.ZodError,
+        );
+      }
+      assert.equal(({} as Record<string, unknown>)["__proto__"], Object.prototype);
+
+      // 8. batchApprove refuses reviewIndividually app approvals.
+      const batchTarget = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.disable",
+          { appId: "ops" },
+          ownerAgent,
+          randomUUID(),
+        ),
+      );
+      const batchRes = BatchApproveWorkspaceApprovalsResult.parse(
+        await runtime.execute(
+          "workspace.approval.batchApprove",
+          { ids: [batchTarget.approvalId] },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+      );
+      assert.equal(batchRes.approvedCount, 0);
+      assert.equal(batchRes.failedCount, 1);
+      assert.equal(batchRes.results[0]?.ok, false);
+      if (batchRes.results[0] && !batchRes.results[0].ok) {
+        assert.equal(batchRes.results[0].code, "INVALID_INPUT");
+        assert.match(batchRes.results[0].message, /Review this request individually/);
+      }
+
+      // 9. Agent with external_effect: "auto" (and actionOverride: "auto") is still forced to pending_approval
+      //    by alwaysRequireAgentApproval, while explicit "deny" still denies.
+      const autoPolicy = {
+        ...DEFAULT_AGENT_AUTONOMY_POLICY,
+        external_effect: "auto" as const,
+        actionOverrides: { "workspace.app.enable": "auto" as const },
+      };
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:auto-ops",
+          name: "Auto Ops",
+          description: "Tests mandatory approval under auto policy",
+          responsibleUserId: ownerId,
+          autonomyPolicy: autoPolicy,
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      const autoAgent: Principal = {
+        organizationId: org,
+        actor: { kind: "agent", id: "agent:auto-ops", runId: "run-auto" },
+        permissions: ["app:manage"],
+        managedAgent: true,
+        autonomyPolicy: autoPolicy,
+      };
+      const forcedApproval = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.enable",
+          { appId: "calendar" },
+          autoAgent,
+          randomUUID(),
+        ),
+      );
+      assert.equal(forcedApproval.status, "pending_approval");
+      const forcedDefaultsApproval = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.configureDefaults",
+          { appId: "calendar", defaults: { defaultTimeZone: "UTC" } },
+          autoAgent,
+          randomUUID(),
+        ),
+      );
+      assert.equal(forcedDefaultsApproval.status, "pending_approval");
+
+      // Explicit "deny" still denies immediately.
+      await runtime.execute(
+        "workspace.agent.setPolicy",
+        {
+          agentId: "agent:auto-ops",
+          expectedVersion: 1,
+          autonomyPolicy: {
+            ...autoPolicy,
+            actionOverrides: { "workspace.app.enable": "deny" as const },
+          },
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      await assert.rejects(
+        runtime.execute(
+          "workspace.app.enable",
+          { appId: "reports" },
+          autoAgent,
+          randomUUID(),
+        ),
+        (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // 10. Demoting the responsible owner to editor between request and approval causes approval to fail FORBIDDEN.
+      const secondOwnerId = await createUser(org, "owner");
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:demote-ops",
+          name: "Demote Ops",
+          description: "Tests responsible owner demotion before approval",
+          responsibleUserId: secondOwnerId,
+          autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+        },
+        asUser(ownerId),
+        randomUUID(),
+      );
+      const demotePending = PendingApprovalOutcome.parse(
+        await runtime.execute(
+          "workspace.app.enable",
+          { appId: "reports" },
+          {
+            organizationId: org,
+            actor: { kind: "agent", id: "agent:demote-ops", runId: "run-demote" },
+            permissions: ["app:manage"],
+            managedAgent: true,
+            autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+          },
+          randomUUID(),
+        ),
+      );
+      await setMembership(db, org, secondOwnerId, "editor");
+      await assert.rejects(
+        runtime.execute(
+          "workspace.approval.approve",
+          { id: demotePending.approvalId, expectedVersion: 1 },
+          asUser(ownerId),
+          randomUUID(),
+        ),
+        (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // 11. Concurrent enables racing at OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS cap + ensureWorkspaceAppEnabledInTx cap.
+      const raceOrg = `apps-race-${randomUUID()}`;
+      const raceOwner = await createUser(raceOrg, "owner");
+      const raceBus = new InMemoryEventBus();
+      process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"] = "1";
+      const raceResults = await Promise.allSettled([
+        runtime.execute(
+          "workspace.app.enable",
+          { appId: "crm" },
+          {
+            organizationId: raceOrg,
+            actor: { kind: "user", id: raceOwner },
+            permissions: ["app:manage"],
+          },
+          randomUUID(),
+        ),
+        runtime.execute(
+          "workspace.app.enable",
+          { appId: "support" },
+          {
+            organizationId: raceOrg,
+            actor: { kind: "user", id: raceOwner },
+            permissions: ["app:manage"],
+          },
+          randomUUID(),
+        ),
+      ]);
+      const fulfilled = raceResults.filter((r) => r.status === "fulfilled");
+      const rejected = raceResults.filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.ok(
+        rejected[0]!.reason instanceof ActionError &&
+          rejected[0]!.reason.code === "FORBIDDEN",
+      );
+      // ensureWorkspaceAppEnabledInTx (used by externalApp.install/enable) also enforces the cap.
+      await assert.rejects(
+        db.transaction((tx) =>
+          ensureWorkspaceAppEnabledInTx(
+            {
+              organizationId: raceOrg,
+              actor: { kind: "user", id: raceOwner },
+              permissions: ["app:manage"],
+              tx,
+            },
+            raceBus,
+            "remote-plugins",
+          ),
+        ),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "FORBIDDEN" &&
+          /Maximum enabled catalog apps limit/.test(err.message),
+      );
+    } finally {
+      if (prevAppKey === undefined)
+        delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      else process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = prevAppKey;
+      if (prevMaxCatalog === undefined)
+        delete process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"];
+      else process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"] = prevMaxCatalog;
+    }
+  },
+);

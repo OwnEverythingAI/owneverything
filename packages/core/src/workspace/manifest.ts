@@ -66,6 +66,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.app.enable",
     "workspace.app.disable",
     "workspace.app.configure",
+    "workspace.app.configureDefaults",
     "workspace.externalApp.list",
     "workspace.externalApp.install",
     "workspace.externalApp.enable",

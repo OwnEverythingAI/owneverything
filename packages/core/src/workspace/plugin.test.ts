@@ -73,6 +73,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
       ["workspace.app.enable", "app:manage", true],
       ["workspace.app.disable", "app:manage", true],
       ["workspace.app.configure", "app:manage", true],
+      ["workspace.app.configureDefaults", "app:manage", true],
       ["workspace.approval.list", "approval:read", false],
       ["workspace.approval.get", "approval:read", false],
       ["workspace.approval.count", "approval:read", false],
