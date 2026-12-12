@@ -115,7 +115,7 @@ export function verifySha256Buffer(buffer, expectedSha256) {
 export async function inspectInstalledPg17(outputDir = DEFAULT_OUTPUT_DIR, exeSuffix = "") {
   const binDir = path.join(outputDir, "bin");
   const libDir = path.join(outputDir, "lib");
-  const shareDir = path.join(outputDir, "share", "postgresql");
+  const shareBki = path.join(outputDir, "share", "postgres.bki");
 
   const missing = [];
   for (const bin of REQUIRED_BINARIES) {
@@ -127,8 +127,8 @@ export async function inspectInstalledPg17(outputDir = DEFAULT_OUTPUT_DIR, exeSu
   if (!fs.existsSync(libDir)) {
     missing.push("lib/");
   }
-  if (!fs.existsSync(shareDir)) {
-    missing.push("share/postgresql/");
+  if (!fs.existsSync(shareBki)) {
+    missing.push("share/postgres.bki");
   }
   return {
     outputDir,
@@ -156,7 +156,7 @@ function findExtractedRoot(stagingDir) {
 async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
   const targetBin = path.join(outputDir, "bin");
   const targetLib = path.join(outputDir, "lib");
-  const targetShare = path.join(outputDir, "share", "postgresql");
+  const targetShare = path.join(outputDir, "share");
 
   await fsp.rm(outputDir, { recursive: true, force: true });
   await fsp.mkdir(targetBin, { recursive: true });
@@ -182,12 +182,14 @@ async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
   }
   await fsp.cp(srcLib, targetLib, { recursive: true });
 
+  const srcShareDirect = path.join(extractedRoot, "share");
   const srcSharePg = path.join(extractedRoot, "share", "postgresql");
-  const srcShareFallback = path.join(extractedRoot, "share");
-  if (fs.existsSync(srcSharePg)) {
+  if (fs.existsSync(path.join(srcShareDirect, "postgres.bki"))) {
+    await fsp.cp(srcShareDirect, targetShare, { recursive: true });
+  } else if (fs.existsSync(path.join(srcSharePg, "postgres.bki"))) {
     await fsp.cp(srcSharePg, targetShare, { recursive: true });
-  } else if (fs.existsSync(srcShareFallback)) {
-    await fsp.cp(srcShareFallback, targetShare, { recursive: true });
+  } else if (fs.existsSync(srcShareDirect)) {
+    await fsp.cp(srcShareDirect, targetShare, { recursive: true });
   } else {
     throw new Error("Required PostgreSQL share/ directory missing from archive");
   }

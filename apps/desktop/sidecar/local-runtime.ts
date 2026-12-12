@@ -156,7 +156,7 @@ function defaultWebRoot(): string {
   return path.resolve(here, "../../web");
 }
 
-function resolveDefaultCommands(webRoot: string, port: number): {
+export function resolveDefaultCommands(webRoot: string, port: number): {
   migrate: LocalCommandSpec | null;
   server: LocalCommandSpec;
 } {
@@ -166,7 +166,12 @@ function resolveDefaultCommands(webRoot: string, port: number): {
   const devMigrate = path.join(webRoot, "scripts", "boot-migrate.ts");
 
   let migrate: LocalCommandSpec | null = null;
-  if (explicitMigrate && existsSync(explicitMigrate)) {
+  if (explicitMigrate) {
+    if (!existsSync(explicitMigrate)) {
+      throw new Error(
+        `Configured OWNEVERYTHING_LOCAL_MIGRATE_ENTRY does not exist: ${explicitMigrate}`,
+      );
+    }
     migrate = {
       command: process.execPath,
       args: [explicitMigrate],
@@ -189,7 +194,12 @@ function resolveDefaultCommands(webRoot: string, port: number): {
   const explicitServer =
     process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"]?.trim();
   const builtServer = path.join(webRoot, ".output", "server", "index.mjs");
-  if (explicitServer && existsSync(explicitServer)) {
+  if (explicitServer) {
+    if (!existsSync(explicitServer)) {
+      throw new Error(
+        `Configured OWNEVERYTHING_LOCAL_SERVER_ENTRY does not exist: ${explicitServer}`,
+      );
+    }
     return {
       migrate,
       server: {

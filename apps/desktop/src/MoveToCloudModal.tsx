@@ -13,7 +13,7 @@ export interface MoveToCloudModalProps {
 }
 
 const MIGRATION_STEPS = [
-  { id: "prepare", label: "1. Prepare Cloud target & freeze writes" },
+  { id: "prepare", label: "1. Stop Local Mode server & prepare cloud target" },
   { id: "staging", label: "2. Local staging remap & secret re-encryption" },
   { id: "upload", label: "3. Upload custom PostgreSQL archive" },
   { id: "handoff", label: "4. Sign in & switch Desktop to Paired Mode" },
@@ -25,7 +25,7 @@ export function MoveToCloudModal({
   onClose,
   onCompleted,
 }: MoveToCloudModalProps) {
-  const [cloudApiUrl, setCloudApiUrl] = useState("https://api.example.com");
+  const [cloudApiUrl, setCloudApiUrl] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaceName, setWorkspaceName] = useState("");
   const [cloudAuthToken, setCloudAuthToken] = useState("");
@@ -203,7 +203,7 @@ export function MoveToCloudModal({
             </div>
 
             <label className="field-label">
-              Cloud Session Cookie or Auth Token (never stored in React state)
+              Cloud Session Cookie or Auth Token (cleared immediately after migration and never written to disk)
               <input
                 type="password"
                 placeholder="better-auth.session_token=... or bearer token"

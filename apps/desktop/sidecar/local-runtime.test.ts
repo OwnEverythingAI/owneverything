@@ -8,6 +8,7 @@ import {
   LocalWorkspaceRuntime,
   buildLocalWorkspaceEnv,
   findFreeLoopbackPort,
+  resolveDefaultCommands,
 } from "./local-runtime.ts";
 
 const tempDirs: string[] = [];
@@ -436,6 +437,31 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
     }
     assert.equal(stopStatus.running, false);
     assert.ok(stopElapsed < 3_000, `stop() stalled for ${stopElapsed}ms`);
+  });
+
+  it("fails closed when explicit OWNEVERYTHING_LOCAL_*_ENTRY points to a missing path", () => {
+    const prevServer = process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"];
+    const prevMigrate = process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"];
+    try {
+      process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"] = "/nonexistent/oe-server.mjs";
+      delete process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"];
+      assert.throws(
+        () => resolveDefaultCommands(os.tmpdir(), 4123),
+        /OWNEVERYTHING_LOCAL_SERVER_ENTRY does not exist/,
+      );
+
+      delete process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"];
+      process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"] = "/nonexistent/oe-migrate.mjs";
+      assert.throws(
+        () => resolveDefaultCommands(os.tmpdir(), 4123),
+        /OWNEVERYTHING_LOCAL_MIGRATE_ENTRY does not exist/,
+      );
+    } finally {
+      if (prevServer === undefined) delete process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"];
+      else process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"] = prevServer;
+      if (prevMigrate === undefined) delete process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"];
+      else process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"] = prevMigrate;
+    }
   });
 
   it("scrubs sensitive secrets if local server fails before becoming healthy", async () => {

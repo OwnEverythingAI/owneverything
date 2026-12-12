@@ -142,10 +142,27 @@ pub fn parse_pg_major_version(version_output: &str) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+pub fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 pub fn build_binary_set(major_version: u32, bin_dir: &Path) -> Result<PgBinarySet, PgBinaryError> {
     let resolve_one = |name: &str| -> Result<PathBuf, PgBinaryError> {
         let candidate = bin_dir.join(exe_name(name));
-        if !candidate.is_file() {
+        if !is_executable_file(&candidate) {
             return Err(PgBinaryError::MissingRequiredBinary {
                 bin_dir: bin_dir.to_path_buf(),
                 binary_name: name.to_string(),

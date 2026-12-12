@@ -382,6 +382,31 @@ export async function migrateLocalToCloud(
     params.sourceKeys.authSecret,
   ];
   const encodedWsId = encodeURIComponent(workspaceId);
+  const cloudUrlObj = new URL(cloudOrigin);
+  const isCloudLoopbackHttp =
+    cloudUrlObj.protocol === "http:" &&
+    (cloudUrlObj.hostname === "127.0.0.1" || cloudUrlObj.hostname === "localhost");
+
+  let activeImportId: string | null = null;
+  let importSucceeded = false;
+
+  const cancelCloudImport = async () => {
+    if (!activeImportId || importSucceeded) return;
+    const importIdToCancel = activeImportId;
+    activeImportId = null;
+    await fetchFn(
+      `${cloudOrigin}/api/workspaces/${encodedWsId}/import/cancel`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...cloudHeaders,
+        },
+        body: JSON.stringify({ importId: importIdToCancel }),
+        redirect: "error",
+      },
+    ).catch(() => {});
+  };
 
   try {
     // Step 1: Prepare Cloud Target
@@ -395,6 +420,7 @@ export async function migrateLocalToCloud(
           ...cloudHeaders,
         },
         body: JSON.stringify({}),
+        redirect: "error",
       },
     );
     if (!prepareRes.ok) {
@@ -436,19 +462,7 @@ export async function migrateLocalToCloud(
         ? prepareBody.maxCompressedBytes
         : DEFAULT_MAX_COMPRESSED_BYTES;
 
-    const cancelCloudImport = async () => {
-      await fetchFn(
-        `${cloudOrigin}/api/workspaces/${encodedWsId}/import/cancel`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...cloudHeaders,
-          },
-          body: JSON.stringify({ importId }),
-        },
-      ).catch(() => {});
-    };
+    activeImportId = importId;
 
     // Step 2: Stop local runtime, stage isolated DB, remap org ID & re-encrypt secrets
     deps.onProgress?.(
@@ -469,8 +483,7 @@ export async function migrateLocalToCloud(
 
     let stagingCreated = false;
     try {
-      try {
-        await deps.stopLocalRuntime();
+      await deps.stopLocalRuntime();
 
         // Create clean isolated staging database on the local PG 17 cluster.
         await execPgChecked(
@@ -588,14 +601,10 @@ export async function migrateLocalToCloud(
         if (archiveBytes.byteLength === 0) {
           throw new Error("Exported migration archive is empty");
         }
-        if (archiveBytes.byteLength > maxCompressedBytes) {
-          throw new Error(
-            `Exported archive (${archiveBytes.byteLength} bytes) exceeds Cloud limit (${maxCompressedBytes} bytes)`,
-          );
-        }
-      } catch (step2Err) {
-        await cancelCloudImport();
-        throw step2Err;
+      if (archiveBytes.byteLength > maxCompressedBytes) {
+        throw new Error(
+          `Exported archive (${archiveBytes.byteLength} bytes) exceeds Cloud limit (${maxCompressedBytes} bytes)`,
+        );
       }
     } finally {
       if (stagingCreated) {
@@ -634,6 +643,7 @@ export async function migrateLocalToCloud(
           ...cloudHeaders,
         },
         body: form,
+        redirect: "error",
       },
     );
     if (!uploadRes.ok) {
@@ -646,7 +656,21 @@ export async function migrateLocalToCloud(
     if (!uploadBody.ok || typeof uploadBody.workspaceUrl !== "string") {
       throw new Error("Cloud import returned invalid completion payload");
     }
+    importSucceeded = true;
+
     const workspaceOrigin = normalizeWorkspaceOrigin(uploadBody.workspaceUrl);
+    const workspaceUrlObj = new URL(workspaceOrigin);
+    if (workspaceUrlObj.protocol !== "https:") {
+      const isWsLoopbackHttp =
+        workspaceUrlObj.protocol === "http:" &&
+        (workspaceUrlObj.hostname === "127.0.0.1" ||
+          workspaceUrlObj.hostname === "localhost");
+      if (!isCloudLoopbackHttp || !isWsLoopbackHttp) {
+        throw new Error(
+          "Cloud import returned an untrusted non-HTTPS workspaceUrl",
+        );
+      }
+    }
     const organizationId =
       typeof uploadBody.organizationId === "string" &&
       uploadBody.organizationId.trim()
@@ -672,6 +696,7 @@ export async function migrateLocalToCloud(
         email: ownerEmail,
         password: ownerPassword,
       }),
+      redirect: "error",
     });
     if (!signInRes.ok) {
       throw new Error(
@@ -705,6 +730,7 @@ export async function migrateLocalToCloud(
           expiresAt: null,
         },
       }),
+      redirect: "error",
     });
     if (!tokenRes.ok) {
       throw new Error(
@@ -735,6 +761,7 @@ export async function migrateLocalToCloud(
         : {}),
     };
   } catch (err) {
+    await cancelCloudImport();
     const rawMsg = err instanceof Error ? err.message : String(err);
     throw new Error(scrubSensitiveText(rawMsg, secrets));
   }

@@ -109,8 +109,10 @@ pub fn detect_pending_upgrade(
 
     let target_dir = pg_version_dir(data_dir, target_major);
     let target_cluster = pg_cluster_dir(data_dir, target_major);
-    let incomplete_marker = target_cluster.join(UPGRADE_INCOMPLETE_MARKER);
-    let has_incomplete_marker = incomplete_marker.is_file();
+    let parent_incomplete_marker = target_dir.join(UPGRADE_INCOMPLETE_MARKER);
+    let cluster_incomplete_marker = target_cluster.join(UPGRADE_INCOMPLETE_MARKER);
+    let has_incomplete_marker =
+        parent_incomplete_marker.is_file() || cluster_incomplete_marker.is_file();
 
     if target_cluster.exists() && !has_incomplete_marker {
         return Ok(None);
@@ -278,10 +280,15 @@ pub fn run_upgrade_with_bins(
     // Step 7: Stop oldCluster cleanly via guard.
     old_guard.stop()?;
 
-    // Step 8: Initialize targetCluster with newBins and write .upgrade-incomplete marker.
+    // Step 8: Write .upgrade-incomplete marker in target_dir BEFORE invoking initdb,
+    // so any crash during or after initdb cleanly retries on next startup.
     let target_run_dir = pg_run_dir(data_dir, pending.target_major);
     ensure_dir_0700(&pending.target_dir)?;
     ensure_dir_0700(&target_run_dir)?;
+
+    let parent_incomplete_path = pending.target_dir.join(UPGRADE_INCOMPLETE_MARKER);
+    fs::write(&parent_incomplete_path, format!("from=pg{}\n", pending.old_major))
+        .map_err(|e| format!("Failed to write .upgrade-incomplete marker: {e}"))?;
 
     if let Err(err) =
         init_cluster_with_bins(new_bins, &pending.target_cluster, &target_run_dir, pg_password)
@@ -289,10 +296,6 @@ pub fn run_upgrade_with_bins(
         let _ = fs::remove_dir_all(&pending.target_cluster);
         return Err(err);
     }
-
-    let incomplete_path = pending.target_cluster.join(UPGRADE_INCOMPLETE_MARKER);
-    fs::write(&incomplete_path, format!("from=pg{}\n", pending.old_major))
-        .map_err(|e| format!("Failed to write .upgrade-incomplete marker: {e}"))?;
 
     // Step 9: Start targetCluster inside PgProcessGuard, create DB, and run pg_restore.
     let new_port = pick_free_localhost_port()?;
@@ -340,9 +343,12 @@ pub fn run_upgrade_with_bins(
     // Step 10: Stop targetCluster cleanly, remove .upgrade-incomplete, write migration marker.
     new_guard.stop()?;
 
-    if incomplete_path.exists() {
-        fs::remove_file(&incomplete_path)
-            .map_err(|e| format!("Failed to remove .upgrade-incomplete marker: {e}"))?;
+    let cluster_incomplete_path = pending.target_cluster.join(UPGRADE_INCOMPLETE_MARKER);
+    for marker_file in [&parent_incomplete_path, &cluster_incomplete_path] {
+        if marker_file.exists() {
+            fs::remove_file(marker_file)
+                .map_err(|e| format!("Failed to remove .upgrade-incomplete marker: {e}"))?;
+        }
     }
 
     let marker = MigrationMarker {
@@ -476,11 +482,21 @@ mod tests {
         fs::write(pg17_cluster.join("PG_VERSION"), "17\n").unwrap();
         assert!(detect_pending_upgrade(&data_dir, 17).unwrap().is_none());
 
-        // Target has .upgrade-incomplete -> retry pending
+        // Target has .upgrade-incomplete in cluster or parent target_dir -> retry pending
         fs::write(pg17_cluster.join(UPGRADE_INCOMPLETE_MARKER), "from=pg16\n").unwrap();
         let retry = detect_pending_upgrade(&data_dir, 17).unwrap().unwrap();
         assert!(retry.has_incomplete_marker);
         assert_eq!(retry.old_major, 16);
+
+        fs::remove_file(pg17_cluster.join(UPGRADE_INCOMPLETE_MARKER)).unwrap();
+        fs::write(
+            data_dir.join("pg17").join(UPGRADE_INCOMPLETE_MARKER),
+            "from=pg16\n",
+        )
+        .unwrap();
+        let parent_retry = detect_pending_upgrade(&data_dir, 17).unwrap().unwrap();
+        assert!(parent_retry.has_incomplete_marker);
+        assert_eq!(parent_retry.old_major, 16);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -579,6 +595,7 @@ mod tests {
         assert!(report.marker_path.is_file());
         assert!(!target_cluster.join("stale-partial-file").exists());
         assert!(!target_cluster.join(UPGRADE_INCOMPLETE_MARKER).exists());
+        assert!(!data_dir.join("pg18").join(UPGRADE_INCOMPLETE_MARKER).exists());
         assert_eq!(
             fs::read_to_string(target_cluster.join("PG_VERSION"))
                 .unwrap()

@@ -11,12 +11,27 @@ pub const LOCAL_PG17_PASSWORD_KEY: &str = "local:pg17:password";
 pub const LOCAL_AUTH_SECRET_KEY: &str = "local:auth_secret";
 pub const LOCAL_AGENT_ENCRYPTION_KEY: &str = "local:agent_encryption_key";
 
-pub fn paired_token_key(workspace_id: &str) -> String {
-    if workspace_id.starts_with("paired:") {
-        workspace_id.to_string()
-    } else {
-        format!("paired:{workspace_id}:token")
+pub fn validate_paired_workspace_id(workspace_id: &str) -> Result<(), String> {
+    if workspace_id.is_empty() || workspace_id.len() > 128 {
+        return Err("Workspace ID must be 1..=128 characters".to_string());
     }
+    if workspace_id.starts_with("local:") || workspace_id.starts_with("paired:") {
+        return Err("Workspace ID uses a reserved Keychain namespace prefix".to_string());
+    }
+    if !workspace_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "Workspace ID may only contain ASCII letters, digits, '.', '_', or '-'".to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub fn paired_token_key(workspace_id: &str) -> Result<String, String> {
+    validate_paired_workspace_id(workspace_id)?;
+    Ok(format!("paired:{workspace_id}:token"))
 }
 
 pub fn wipe_bytes(bytes: &mut [u8]) {
@@ -249,23 +264,18 @@ pub fn set_paired_workspace_token(
     workspace_id: &str,
     token: &str,
 ) -> Result<(), String> {
-    store.set_token(&paired_token_key(workspace_id), token)
+    let key = paired_token_key(workspace_id)?;
+    store.set_token(&key, token)
 }
 
 pub fn get_paired_workspace_token(
     store: &dyn TokenStore,
     workspace_id: &str,
 ) -> Result<Option<String>, String> {
-    let key = paired_token_key(workspace_id);
-    if let Some(tok) = store.get_token(&key)?
-        && !tok.trim().is_empty()
-    {
-        return Ok(Some(tok));
-    }
-    if key != workspace_id {
-        return store.get_token(workspace_id);
-    }
-    Ok(None)
+    let key = paired_token_key(workspace_id)?;
+    Ok(store
+        .get_token(&key)?
+        .filter(|tok| !tok.trim().is_empty()))
 }
 
 pub fn has_paired_workspace_token(store: &dyn TokenStore, workspace_id: &str) -> bool {
@@ -276,12 +286,8 @@ pub fn delete_paired_workspace_token(
     store: &dyn TokenStore,
     workspace_id: &str,
 ) -> Result<(), String> {
-    let key = paired_token_key(workspace_id);
-    store.delete_token(&key)?;
-    if key != workspace_id {
-        store.delete_token(workspace_id)?;
-    }
-    Ok(())
+    let key = paired_token_key(workspace_id)?;
+    store.delete_token(&key)
 }
 
 #[cfg(test)]
@@ -398,12 +404,12 @@ mod tests {
     }
 
     #[test]
-    fn paired_workspace_token_supports_namespaced_and_legacy_keys() {
+    fn paired_workspace_token_uses_strict_namespace_and_blocks_local_collision() {
         let store = InMemoryTokenStore::default();
-        assert_eq!(paired_token_key("ws_123"), "paired:ws_123:token");
+        let secrets = ensure_local_secrets(&store).unwrap();
         assert_eq!(
-            paired_token_key("paired:ws_123:token"),
-            "paired:ws_123:token"
+            paired_token_key("ws_123.prod-1").unwrap(),
+            "paired:ws_123.prod-1:token"
         );
 
         set_paired_workspace_token(&store, "ws_123", "oe_user_abc").unwrap();
@@ -417,17 +423,30 @@ mod tests {
             Some("oe_user_abc".to_string())
         );
 
-        // Legacy fallback check
-        store.set_token("ws_legacy", "oe_user_legacy").unwrap();
-        assert!(has_paired_workspace_token(&store, "ws_legacy"));
+        // Local namespace keys & invalid IDs must never be readable or deletable via paired helpers
+        for forbidden in [
+            LOCAL_AGENT_ENCRYPTION_KEY,
+            LOCAL_AUTH_SECRET_KEY,
+            LOCAL_PG17_PASSWORD_KEY,
+            "local:anything",
+            "paired:ws_123:token",
+            "",
+            "../evil",
+            &"a".repeat(129),
+        ] {
+            assert!(set_paired_workspace_token(&store, forbidden, "bad").is_err());
+            assert!(get_paired_workspace_token(&store, forbidden).is_err());
+            assert!(delete_paired_workspace_token(&store, forbidden).is_err());
+            assert!(!has_paired_workspace_token(&store, forbidden));
+        }
+
+        // Local secrets remain completely intact
         assert_eq!(
-            get_paired_workspace_token(&store, "ws_legacy").unwrap(),
-            Some("oe_user_legacy".to_string())
+            store.get_token(LOCAL_AGENT_ENCRYPTION_KEY).unwrap().as_deref(),
+            Some(secrets.agent_encryption_key.expose())
         );
 
         delete_paired_workspace_token(&store, "ws_123").unwrap();
-        delete_paired_workspace_token(&store, "ws_legacy").unwrap();
         assert!(!has_paired_workspace_token(&store, "ws_123"));
-        assert!(!has_paired_workspace_token(&store, "ws_legacy"));
     }
 }

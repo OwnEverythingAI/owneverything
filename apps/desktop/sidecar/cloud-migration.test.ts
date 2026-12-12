@@ -537,4 +537,169 @@ describe("migrateLocalToCloud", () => {
       },
     );
   });
+
+  it("calls /import/cancel when Step 3 upload fails or returns an HTTP redirect", async () => {
+    const sourceAgentKey = Buffer.alloc(32, 10).toString("base64");
+    const targetAgentKey = Buffer.alloc(32, 11).toString("base64");
+    let cancelImportId: string | null = null;
+
+    await withMockCloudServer(
+      async (req, bodyBuf, res) => {
+        if (req.url === "/api/workspaces/ws_up_fail/import/prepare") {
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              importId: "imp_up_fail_1",
+              targetOrganizationId: "org_up_fail_1",
+              targetEncryptionKeys: { agentEncryptionKey: targetAgentKey },
+              maxCompressedBytes: 1024 * 1024,
+            }),
+          );
+          return;
+        }
+        if (req.url === "/api/workspaces/ws_up_fail/import") {
+          res.writeHead(302, { location: "http://evil.example/steal-dump" });
+          res.end();
+          return;
+        }
+        if (req.url === "/api/workspaces/ws_up_fail/import/cancel") {
+          const body = JSON.parse(bodyBuf.toString("utf8")) as {
+            importId: string;
+          };
+          cancelImportId = body.importId;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        res.writeHead(500);
+        res.end();
+      },
+      async (baseUrl) => {
+        await assert.rejects(
+          () =>
+            migrateLocalToCloud(
+              {
+                cloudApiUrl: baseUrl,
+                workspaceId: "ws_up_fail",
+                cloudAuthToken: "token_up_fail",
+                ownerEmail: "owner@example.com",
+                ownerPassword: "OwnerPassword!123",
+                databaseUrl:
+                  "postgres://owneverything:pw@127.0.0.1:54322/owneverything",
+                sourceKeys: {
+                  agentEncryptionKey: sourceAgentKey,
+                  authSecret: "local-auth-secret-32-chars-minimum-length",
+                },
+              },
+              {
+                stopLocalRuntime: async () => {},
+                runCommand: async (input) => {
+                  if (input.command === "pg_dump") {
+                    const outIdx = input.args.indexOf("-f");
+                    await writeFile(input.args[outIdx + 1]!, "CUSTOM-ARCHIVE");
+                  }
+                  return { code: 0, stdout: "", stderr: "" };
+                },
+                remapFn: async (_db, options) => ({
+                  sourceOrganizationId: options.sourceOrganizationId,
+                  targetOrganizationId: options.targetOrganizationId,
+                  tablesUpdated: [],
+                  rowsRemapped: {},
+                  secretsReencrypted: {},
+                }),
+              },
+            ),
+        );
+
+        assert.equal(cancelImportId, "imp_up_fail_1");
+      },
+    );
+  });
+
+  it("rejects untrusted http://evil.example or non-HTTPS workspaceUrl before posting credentials", async () => {
+    const sourceAgentKey = Buffer.alloc(32, 12).toString("base64");
+    const targetAgentKey = Buffer.alloc(32, 13).toString("base64");
+    const requestedUrls: string[] = [];
+    const seenRedirects: Array<RequestInit["redirect"]> = [];
+
+    const runWithSmuggledUrl = async (
+      cloudApiUrl: string,
+      smuggledWorkspaceUrl: string,
+    ) => {
+      await assert.rejects(
+        () =>
+          migrateLocalToCloud(
+            {
+              cloudApiUrl,
+              workspaceId: "ws_evil",
+              cloudAuthToken: "token_evil",
+              ownerEmail: "owner@example.com",
+              ownerPassword: "OwnerPassword!123",
+              databaseUrl:
+                "postgres://owneverything:pw@127.0.0.1:54322/owneverything",
+              sourceKeys: {
+                agentEncryptionKey: sourceAgentKey,
+                authSecret: "local-auth-secret-32-chars-minimum-length",
+              },
+            },
+            {
+              stopLocalRuntime: async () => {},
+              fetchFn: async (input, init) => {
+                const url = String(input);
+                requestedUrls.push(url);
+                seenRedirects.push(init?.redirect);
+                if (url.endsWith("/import/prepare")) {
+                  return new Response(
+                    JSON.stringify({
+                      importId: "imp_evil_1",
+                      targetOrganizationId: "org_evil_1",
+                      targetEncryptionKeys: {
+                        agentEncryptionKey: targetAgentKey,
+                      },
+                      maxCompressedBytes: 1024 * 1024,
+                    }),
+                    { status: 201 },
+                  );
+                }
+                if (url.endsWith("/import")) {
+                  return new Response(
+                    JSON.stringify({
+                      ok: true,
+                      workspaceId: "ws_evil",
+                      organizationId: "org_evil_1",
+                      workspaceUrl: smuggledWorkspaceUrl,
+                    }),
+                    { status: 200 },
+                  );
+                }
+                return new Response("unexpected", { status: 500 });
+              },
+              runCommand: async (input) => {
+                if (input.command === "pg_dump") {
+                  const outIdx = input.args.indexOf("-f");
+                  await writeFile(input.args[outIdx + 1]!, "CUSTOM-ARCHIVE");
+                }
+                return { code: 0, stdout: "", stderr: "" };
+              },
+              remapFn: async (_db, options) => ({
+                sourceOrganizationId: options.sourceOrganizationId,
+                targetOrganizationId: options.targetOrganizationId,
+                tablesUpdated: [],
+                rowsRemapped: {},
+                secretsReencrypted: {},
+              }),
+            },
+          ),
+      );
+    };
+
+    await runWithSmuggledUrl("https://api.example.com", "http://evil.example");
+    await runWithSmuggledUrl("https://api.example.com", "http://127.0.0.1:3000");
+
+    assert.equal(
+      requestedUrls.some((u) => u.includes("sign-in") || u.includes("evil.example")),
+      false,
+    );
+    assert.ok(seenRedirects.every((r) => r === "error"));
+  });
 });

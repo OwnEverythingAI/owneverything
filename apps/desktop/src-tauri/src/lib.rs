@@ -10,13 +10,14 @@ use crate::ipc_policy::{
     is_allowed_remote_navigation, normalize_local_origin, normalize_paired_origin,
 };
 use crate::keychain::{
-    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token,
-    ensure_local_secrets, get_local_secrets, get_paired_workspace_token, has_local_secrets,
-    has_paired_workspace_token, set_paired_workspace_token,
+    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token, get_local_secrets,
+    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token,
+    set_paired_workspace_token, validate_paired_workspace_id,
 };
 use crate::pg_supervisor::{
     DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
-    evaluate_run_event_policy, load_local_config, resolve_data_dir, save_local_config,
+    evaluate_run_event_policy, load_local_config, resolve_data_dir,
+    resolve_or_initialize_local_secrets, save_local_config,
 };
 use crate::sidecar::{SidecarSupervisor, SidecarWorkspacePayload};
 use serde::{Deserialize, Serialize};
@@ -149,12 +150,27 @@ pub struct AppState {
     config: Mutex<DesktopConfig>,
     sync_states: Mutex<HashMap<String, WorkspaceSyncState>>,
     local_runtime: Mutex<LocalRuntimeState>,
+    local_mode_lock: tokio::sync::Mutex<()>,
     token_store: Arc<dyn TokenStore>,
     sidecar: SidecarSupervisor,
     pg_supervisor: PgSupervisor,
     config_path: PathBuf,
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
+    tray_available: AtomicBool,
+}
+
+#[cfg(any(debug_assertions, test))]
+fn local_database_url_override() -> Option<String> {
+    std::env::var("OWNEVERYTHING_LOCAL_DATABASE_URL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+#[cfg(not(any(debug_assertions, test)))]
+fn local_database_url_override() -> Option<String> {
+    None
 }
 
 fn load_config(path: &Path) -> DesktopConfig {
@@ -406,6 +422,7 @@ async fn desktop_pair_workspace(
             }
             candidate
         };
+        validate_paired_workspace_id(&id)?;
 
         set_paired_workspace_token(state.token_store.as_ref(), &id, &token)?;
 
@@ -442,6 +459,7 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
 ) -> Result<(), String> {
+    validate_paired_workspace_id(&workspace_id)?;
     delete_paired_workspace_token(state.token_store.as_ref(), &workspace_id)?;
     {
         let mut cfg = state
@@ -470,6 +488,7 @@ async fn desktop_open_workspace_window<R: tauri::Runtime>(
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
 ) -> Result<(), String> {
+    validate_paired_workspace_id(&workspace_id)?;
     let ws = {
         let cfg = state
             .config
@@ -513,12 +532,11 @@ async fn desktop_start_local_mode(
     state: State<'_, Arc<AppState>>,
     preferred_port: Option<u16>,
 ) -> Result<LocalModeStatus, String> {
-    let secrets = ensure_local_secrets(state.token_store.as_ref())?;
+    let _local_guard = state.local_mode_lock.lock().await;
+    let secrets =
+        resolve_or_initialize_local_secrets(state.pg_supervisor.data_dir(), state.token_store.as_ref())?;
 
-    let env_db_override = std::env::var("OWNEVERYTHING_LOCAL_DATABASE_URL")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+    let env_db_override = local_database_url_override();
 
     let (database_url, started_pg_here) = if let Some(override_url) = env_db_override {
         let secret_url = SecretString::new(override_url);
@@ -559,39 +577,59 @@ async fn desktop_start_local_mode(
         }
     };
 
-    let raw_origin = result
-        .get("origin")
-        .or_else(|| result.get("url"))
-        .or_else(|| result.get("baseUrl"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .or_else(|| {
-            result
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .map(|p| format!("http://127.0.0.1:{p}"))
-        })
-        .ok_or_else(|| "Sidecar start_local_workspace did not return local origin".to_string())?;
+    let finalize = (|| -> Result<(), String> {
+        let raw_origin = result
+            .get("origin")
+            .or_else(|| result.get("url"))
+            .or_else(|| result.get("baseUrl"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                result
+                    .get("port")
+                    .and_then(|v| v.as_u64())
+                    .map(|p| format!("http://127.0.0.1:{p}"))
+            })
+            .ok_or_else(|| "Sidecar start_local_workspace did not return local origin".to_string())?;
 
-    let parsed_origin = normalize_local_origin(&raw_origin)?;
-    let local_origin = parsed_origin.as_str().trim_end_matches('/').to_string();
-    let mcp_url = result
-        .get("mcpUrl")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("{local_origin}/api/mcp"));
+        let parsed_origin = normalize_local_origin(&raw_origin)?;
+        let local_origin = parsed_origin.as_str().trim_end_matches('/').to_string();
+        let mcp_url = result
+            .get("mcpUrl")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("{local_origin}/api/mcp"));
 
-    if let Ok(mut rt) = state.local_runtime.lock() {
-        rt.node_running = true;
-        rt.local_origin = Some(local_origin);
-        rt.mcp_url = Some(mcp_url);
+        let updated_cfg = LocalModeConfig {
+            mode: "local".to_string(),
+            preferred_web_port: effective_preferred_port.or(parsed_origin.port()),
+        };
+        save_local_config(state.pg_supervisor.data_dir(), &updated_cfg)?;
+
+        if let Ok(mut rt) = state.local_runtime.lock() {
+            rt.node_running = true;
+            rt.local_origin = Some(local_origin);
+            rt.mcp_url = Some(mcp_url);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = finalize {
+        if state.sidecar.is_running().await {
+            let _ = state
+                .sidecar
+                .send_command_with_timeout(
+                    "stop_local_workspace",
+                    serde_json::json!({}),
+                    Duration::from_secs(15),
+                )
+                .await;
+        }
+        if started_pg_here {
+            let _ = state.pg_supervisor.stop_pg17();
+        }
+        return Err(err);
     }
-
-    let updated_cfg = LocalModeConfig {
-        mode: "local".to_string(),
-        preferred_web_port: effective_preferred_port.or(parsed_origin.port()),
-    };
-    save_local_config(state.pg_supervisor.data_dir(), &updated_cfg)?;
 
     Ok(build_local_mode_status(&state))
 }
@@ -601,6 +639,7 @@ async fn desktop_stop_local_mode<R: tauri::Runtime>(
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalModeStatus, String> {
+    let _local_guard = state.local_mode_lock.lock().await;
     stop_local_mode_inner(Some(&app), &state).await?;
     Ok(build_local_mode_status(&state))
 }
@@ -648,12 +687,11 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     state: State<'_, Arc<AppState>>,
     input: MigrateLocalToCloudInput,
 ) -> Result<MigrateLocalToCloudResult, String> {
+    let _local_guard = state.local_mode_lock.lock().await;
     let cloud_origin = normalize_paired_origin(&input.cloud_api_url)?;
     let cloud_api_url = cloud_origin.as_str().trim_end_matches('/').to_string();
     let workspace_id = input.workspace_id.trim().to_string();
-    if workspace_id.is_empty() {
-        return Err("Target workspaceId is required".to_string());
-    }
+    validate_paired_workspace_id(&workspace_id)?;
     let cloud_auth_token = input.cloud_auth_token.trim().to_string();
     if cloud_auth_token.is_empty() {
         return Err("Cloud auth token is required".to_string());
@@ -670,10 +708,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
         "Local Mode keys are not initialized; initialize Local Mode before migrating".to_string()
     })?;
 
-    let env_db_override = std::env::var("OWNEVERYTHING_LOCAL_DATABASE_URL")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty());
+    let env_db_override = local_database_url_override();
 
     let (database_url, pg_bin_dir) = if let Some(override_url) = env_db_override {
         let bin_dir = resolve_pg_binaries(
@@ -736,6 +771,7 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or(workspace_id);
+    validate_paired_workspace_id(&migrated_ws_id)?;
     let raw_workspace_url = sidecar_res
         .get("workspaceUrl")
         .and_then(|v| v.as_str())
@@ -1003,19 +1039,19 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
     }
 }
 
-fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) {
+fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> bool {
     let Ok(open_item) = MenuItemBuilder::with_id("open_cockpit", "Open Cockpit").build(app) else {
-        return;
+        return false;
     };
     let Ok(quit_item) = MenuItemBuilder::with_id("quit", "Quit OwnEverything Desktop").build(app)
     else {
-        return;
+        return false;
     };
     let Ok(menu) = MenuBuilder::new(app)
         .items(&[&open_item, &quit_item])
         .build()
     else {
-        return;
+        return false;
     };
 
     let mut builder = TrayIconBuilder::with_id("oe-desktop-tray")
@@ -1040,7 +1076,7 @@ fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) {
         builder = builder.icon(icon);
     }
 
-    let _ = builder.build(app);
+    builder.build(app).is_ok()
 }
 
 pub fn run() {
@@ -1078,17 +1114,20 @@ pub fn run() {
                 config: Mutex::new(initial_config),
                 sync_states: Mutex::new(HashMap::new()),
                 local_runtime: Mutex::new(LocalRuntimeState::default()),
+                local_mode_lock: tokio::sync::Mutex::new(()),
                 token_store: Arc::new(KeyringTokenStore),
                 sidecar,
                 pg_supervisor: PgSupervisor::new(data_dir, resource_dir.clone()),
                 config_path,
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
+                tray_available: AtomicBool::new(false),
             });
             *state_slot.lock().expect("state slot") = Some(Arc::clone(&state));
             app.manage(Arc::clone(&state));
 
-            setup_tray_icon(&app_handle, Arc::clone(&state));
+            let tray_ok = setup_tray_icon(&app_handle, Arc::clone(&state));
+            state.tray_available.store(tray_ok, Ordering::SeqCst);
 
             let boot_state = Arc::clone(&state);
             tauri::async_runtime::spawn(async move {
@@ -1110,7 +1149,8 @@ pub fn run() {
                 && let Some(state) = window.app_handle().try_state::<Arc<AppState>>()
             {
                 let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
-                if is_local_mode_active(&state) && !explicit_quit {
+                let tray_available = state.tray_available.load(Ordering::SeqCst);
+                if is_local_mode_active(&state) && !explicit_quit && tray_available {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -1144,6 +1184,7 @@ pub fn run() {
         };
         let local_active = is_local_mode_active(&state);
         let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
+        let tray_available = state.tray_available.load(Ordering::SeqCst);
 
         match event {
             RunEvent::ExitRequested { api, .. } => {
@@ -1151,6 +1192,7 @@ pub fn run() {
                     DesktopRunEventKind::ExitRequested,
                     local_active,
                     explicit_quit,
+                    tray_available,
                 ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
                 {
                     api.prevent_exit();
@@ -1164,6 +1206,7 @@ pub fn run() {
                     DesktopRunEventKind::Exit,
                     local_active,
                     explicit_quit,
+                    tray_available,
                 ) == DesktopLifecycleAction::ShutdownLocalAndSidecar
                 {
                     let st = Arc::clone(&state);
@@ -1239,12 +1282,14 @@ mod tests {
                 mcp_url: Some("http://127.0.0.1:4321/api/mcp".to_string()),
                 external_database_url: None,
             }),
+            local_mode_lock: tokio::sync::Mutex::new(()),
             token_store: store,
             sidecar: SidecarSupervisor::new(PathBuf::from("sidecar/index.ts"), Arc::new(|_, _| {})),
             pg_supervisor: PgSupervisor::new(temp_data, None),
             config_path: PathBuf::from("paired-desktop.json"),
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
+            tray_available: AtomicBool::new(true),
         };
 
         let status = build_local_mode_status(&state);

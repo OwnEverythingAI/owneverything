@@ -1,5 +1,7 @@
 use crate::binary_resolver::{PgBinarySet, resolve_pg_binaries};
-use crate::keychain::{SecretString, TokenStore, ensure_local_secrets, wipe_string};
+use crate::keychain::{
+    LocalSecrets, SecretString, TokenStore, ensure_local_secrets, get_local_secrets, wipe_string,
+};
 use crate::pg_upgrade;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -63,10 +65,11 @@ pub fn evaluate_run_event_policy(
     event: DesktopRunEventKind,
     local_mode_active: bool,
     explicit_quit: bool,
+    tray_available: bool,
 ) -> DesktopLifecycleAction {
     match event {
         DesktopRunEventKind::ExitRequested => {
-            if local_mode_active && !explicit_quit {
+            if local_mode_active && !explicit_quit && tray_available {
                 DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
             } else {
                 DesktopLifecycleAction::AllowDefaultExit
@@ -75,6 +78,49 @@ pub fn evaluate_run_event_policy(
         DesktopRunEventKind::Exit => DesktopLifecycleAction::ShutdownLocalAndSidecar,
         DesktopRunEventKind::Other => DesktopLifecycleAction::NoOp,
     }
+}
+
+pub fn has_initialized_pg_cluster(data_dir: &Path) -> bool {
+    if pg_cluster_dir(data_dir, PG_TARGET_MAJOR)
+        .join("PG_VERSION")
+        .is_file()
+    {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("pg"))
+            && path.join("cluster").join("PG_VERSION").is_file()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fails closed when an initialized cluster (`PG_VERSION`) already exists on disk
+/// but any of the local Keychain secrets (`local:pg17:password`, `local:auth_secret`,
+/// `local:agent_encryption_key`) is missing or invalid.
+pub fn resolve_or_initialize_local_secrets(
+    data_dir: &Path,
+    token_store: &dyn TokenStore,
+) -> Result<LocalSecrets, String> {
+    if has_initialized_pg_cluster(data_dir) {
+        return get_local_secrets(token_store)?.ok_or_else(|| {
+            format!(
+                "Existing local PostgreSQL cluster found in '{}', but local Keychain secrets are missing or incomplete; refusing to regenerate keys to prevent data loss",
+                data_dir.display()
+            )
+        });
+    }
+    ensure_local_secrets(token_store)
 }
 
 pub fn resolve_data_dir() -> PathBuf {
@@ -590,6 +636,7 @@ struct ActivePgState {
 pub struct PgSupervisor {
     data_dir: PathBuf,
     resource_dir: Option<PathBuf>,
+    lifecycle_lock: Mutex<()>,
     active: Mutex<Option<ActivePgState>>,
 }
 
@@ -598,6 +645,7 @@ impl PgSupervisor {
         Self {
             data_dir,
             resource_dir,
+            lifecycle_lock: Mutex::new(()),
             active: Mutex::new(None),
         }
     }
@@ -635,6 +683,11 @@ impl PgSupervisor {
     }
 
     pub fn start_pg17(&self, token_store: &dyn TokenStore) -> Result<StartedPg17, String> {
+        let _lifecycle_guard = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| "PgSupervisor lifecycle lock poisoned".to_string())?;
+
         // Fast path if already running in this supervisor instance.
         if let Ok(guard) = self.active.lock()
             && let Some(ref st) = *guard
@@ -648,7 +701,7 @@ impl PgSupervisor {
             });
         }
 
-        let secrets = ensure_local_secrets(token_store)?;
+        let secrets = resolve_or_initialize_local_secrets(&self.data_dir, token_store)?;
 
         // Run automated major-version upgrade hook before starting PG 17.
         pg_upgrade::run_auto_upgrade_if_needed(
@@ -669,54 +722,68 @@ impl PgSupervisor {
         let log_path = run_dir.join("postgresql.log");
         start_pg_cluster(&bins, &cluster_dir, &log_path, port, &secrets.pg_password)?;
 
-        if let Err(err) = ensure_database_exists(&bins, port, &secrets.pg_password, PG_DEFAULT_DB)
-        {
-            let _ = stop_pg_cluster(&bins.pg_ctl, &cluster_dir);
-            return Err(err);
-        }
+        let finish_start = || -> Result<StartedPg17, String> {
+            ensure_database_exists(&bins, port, &secrets.pg_password, PG_DEFAULT_DB)?;
 
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs().to_string())
-            .unwrap_or_else(|_| "0".to_string());
-        let marker = ClusterMarker {
-            pg_major: PG_TARGET_MAJOR,
-            port,
-            db_name: PG_DEFAULT_DB.to_string(),
-            role: PG_DEFAULT_ROLE.to_string(),
-            organization_id: "local".to_string(),
-            initialized_at: now_secs,
+            let now_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs().to_string())
+                .unwrap_or_else(|_| "0".to_string());
+            let marker = ClusterMarker {
+                pg_major: PG_TARGET_MAJOR,
+                port,
+                db_name: PG_DEFAULT_DB.to_string(),
+                role: PG_DEFAULT_ROLE.to_string(),
+                organization_id: "local".to_string(),
+                initialized_at: now_secs,
+            };
+            let marker_path = cluster_marker_path(&self.data_dir, PG_TARGET_MAJOR);
+            let marker_json = serde_json::to_string_pretty(&marker)
+                .map_err(|e| format!("Failed to serialize .oe-cluster.json: {e}"))?;
+            fs::write(&marker_path, marker_json)
+                .map_err(|e| format!("Failed to write .oe-cluster.json: {e}"))?;
+            set_file_0600(&marker_path);
+
+            let database_url = build_postgres_url(port, &secrets.pg_password, PG_DEFAULT_DB);
+
+            let mut guard = self
+                .active
+                .lock()
+                .map_err(|_| "PgSupervisor lock poisoned".to_string())?;
+            *guard = Some(ActivePgState {
+                port,
+                pg_ctl_path: bins.pg_ctl.clone(),
+                bin_dir: bins.bin_dir.clone(),
+                cluster_dir: cluster_dir.clone(),
+                database_url: database_url.clone(),
+            });
+
+            Ok(StartedPg17 {
+                port,
+                bin_dir: bins.bin_dir.clone(),
+                cluster_dir: cluster_dir.clone(),
+                database_url,
+            })
         };
-        let marker_path = cluster_marker_path(&self.data_dir, PG_TARGET_MAJOR);
-        let marker_json = serde_json::to_string_pretty(&marker)
-            .map_err(|e| format!("Failed to serialize .oe-cluster.json: {e}"))?;
-        fs::write(&marker_path, marker_json)
-            .map_err(|e| format!("Failed to write .oe-cluster.json: {e}"))?;
-        set_file_0600(&marker_path);
 
-        let database_url = build_postgres_url(port, &secrets.pg_password, PG_DEFAULT_DB);
-
-        let mut guard = self
-            .active
-            .lock()
-            .map_err(|_| "PgSupervisor lock poisoned".to_string())?;
-        *guard = Some(ActivePgState {
-            port,
-            pg_ctl_path: bins.pg_ctl.clone(),
-            bin_dir: bins.bin_dir.clone(),
-            cluster_dir: cluster_dir.clone(),
-            database_url: database_url.clone(),
-        });
-
-        Ok(StartedPg17 {
-            port,
-            bin_dir: bins.bin_dir,
-            cluster_dir,
-            database_url,
-        })
+        match finish_start() {
+            Ok(started) => Ok(started),
+            Err(err) => {
+                let _ = stop_pg_cluster(&bins.pg_ctl, &cluster_dir);
+                Err(err)
+            }
+        }
     }
 
     pub fn stop_pg17(&self) -> Result<(), String> {
+        let _lifecycle_guard = self
+            .lifecycle_lock
+            .lock()
+            .map_err(|_| "PgSupervisor lifecycle lock poisoned".to_string())?;
+        self.stop_pg17_locked()
+    }
+
+    fn stop_pg17_locked(&self) -> Result<(), String> {
         let taken = self
             .active
             .lock()
@@ -734,7 +801,7 @@ impl PgSupervisor {
 
 impl Drop for PgSupervisor {
     fn drop(&mut self) {
-        let _ = self.stop_pg17();
+        let _ = self.stop_pg17_locked();
     }
 }
 
@@ -937,25 +1004,63 @@ mod tests {
     #[test]
     fn run_event_lifecycle_keeps_local_pg_alive_on_window_close_and_stops_on_exit() {
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false),
+            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false, true),
             DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
         );
+        // When tray is unavailable, ExitRequested must allow exit so local PG shuts down cleanly
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, true),
+            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false, false),
             DesktopLifecycleAction::AllowDefaultExit
         );
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, false, false),
+            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, true, true),
             DesktopLifecycleAction::AllowDefaultExit
         );
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::Exit, true, false),
+            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, false, false, true),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+        assert_eq!(
+            evaluate_run_event_policy(DesktopRunEventKind::Exit, true, false, true),
             DesktopLifecycleAction::ShutdownLocalAndSidecar
         );
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::Exit, false, false),
+            evaluate_run_event_policy(DesktopRunEventKind::Exit, false, false, false),
             DesktopLifecycleAction::ShutdownLocalAndSidecar
         );
+    }
+
+    #[test]
+    fn fails_closed_when_pg_version_exists_and_local_keychain_secrets_are_missing() {
+        use super::resolve_or_initialize_local_secrets;
+        use crate::keychain::{
+            LOCAL_AGENT_ENCRYPTION_KEY, LOCAL_AUTH_SECRET_KEY, LOCAL_PG17_PASSWORD_KEY,
+            TokenStore, test_support::InMemoryTokenStore,
+        };
+
+        let base = temp_dir("fail-closed-secrets");
+        let data_dir = base.join("data");
+        let cluster_dir = data_dir.join("pg17").join("cluster");
+        fs::create_dir_all(&cluster_dir).unwrap();
+        fs::write(cluster_dir.join("PG_VERSION"), "17\n").unwrap();
+
+        let store = InMemoryTokenStore::default();
+        // Empty Keychain with existing PG_VERSION must fail closed (not mint new keys)
+        let err = resolve_or_initialize_local_secrets(&data_dir, &store).unwrap_err();
+        assert!(err.contains("refusing to regenerate keys"));
+        assert!(!store.has_token(LOCAL_PG17_PASSWORD_KEY));
+        assert!(!store.has_token(LOCAL_AUTH_SECRET_KEY));
+        assert!(!store.has_token(LOCAL_AGENT_ENCRYPTION_KEY));
+
+        // Partial Keychain (only password present) must also fail closed
+        store
+            .set_token(LOCAL_PG17_PASSWORD_KEY, "existing-pw-abc")
+            .unwrap();
+        let err2 = resolve_or_initialize_local_secrets(&data_dir, &store).unwrap_err();
+        assert!(err2.contains("missing or incomplete"));
+        assert!(!store.has_token(LOCAL_AGENT_ENCRYPTION_KEY));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
