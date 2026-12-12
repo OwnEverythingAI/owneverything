@@ -780,7 +780,6 @@ test(
         rolePermissions: fullRolePerms,
       });
       const asOwner = call(platform, owner.principal);
-      const asEditor = call(platform, editor.principal);
 
       await asOwner("workspace.agent.register", {
         agentId: "agent:e2e-sched",
@@ -883,6 +882,21 @@ test(
       );
 
       // 3. Paired desktop checkpoint reject -> wakeActions sweeps run to failed!
+      // Also enforce invariant #2: owner cannot create a paired_desktop schedule for another member.
+      await expectActionError(
+        asOwner("automations.schedule.create", {
+          name: "Push Onto Editor Forbidden",
+          scheduleKind: "cron",
+          cronExpression: "0 12 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          ownerUserId: editor.userId,
+          scriptConfig: { commandId: "noop" },
+        }),
+        "FORBIDDEN",
+      );
+
       const pairedJob = ScheduledJob.parse(
         await asOwner("automations.schedule.create", {
           name: "E2E Paired Checkpoint Reject",
@@ -891,7 +905,6 @@ test(
           timeZone: "UTC",
           mode: "script",
           executionTarget: "paired_desktop",
-          ownerUserId: editor.userId,
           scriptConfig: {
             steps: [{ title: "Dangerous step", kind: "script", spec: { scriptPath: "./rm.sh" } }],
           },
@@ -901,12 +914,12 @@ test(
         await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
       );
       const claimed = ClaimPairedScheduledRunsResult.parse(
-        await asEditor("automations.schedule.claimPaired", {}),
+        await asOwner("automations.schedule.claimPaired", {}),
       );
       assert.equal(claimed.runs[0]!.run.id, pairedRun.id);
 
       const cp = RequestApprovalCheckpointResult.parse(
-        await asEditor("workspace.approval.requestCheckpoint", {
+        await asOwner("workspace.approval.requestCheckpoint", {
           checkpoint: {
             pipelineId: `schedule:${pairedJob.id}`,
             scheduleId: pairedJob.id,
@@ -920,7 +933,7 @@ test(
           },
         }),
       );
-      await asEditor("automations.schedule.reportPaired", {
+      await asOwner("automations.schedule.reportPaired", {
         runId: pairedRun.id,
         leaseToken: claimed.runs[0]!.run.leaseToken!,
         approvalId: cp.approvalId,
@@ -1051,11 +1064,7 @@ test(
       const owner = await createMember(platform, organizationId, "owner", {
         rolePermissions: fullRolePerms,
       });
-      const editor = await createMember(platform, organizationId, "editor", {
-        rolePermissions: fullRolePerms,
-      });
       const asOwner = call(platform, owner.principal);
-      const asEditor = call(platform, editor.principal);
 
       await asOwner("workspace.agent.register", {
         agentId: "agent:paired-wake-e2e",
@@ -1078,7 +1087,7 @@ test(
           timeZone: "UTC",
           mode: "script",
           executionTarget: "paired_desktop",
-          ownerUserId: editor.userId,
+          ownerUserId: owner.userId,
           agentId: "agent:paired-wake-e2e",
           scriptConfig: { commandId: "gatekeeper" },
         }),
@@ -1087,7 +1096,7 @@ test(
         await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
       );
       const claimed = ClaimPairedScheduledRunsResult.parse(
-        await asEditor("automations.schedule.claimPaired", {}),
+        await asOwner("automations.schedule.claimPaired", {}),
       );
       assert.equal(claimed.runs.length, 1);
       assert.equal(claimed.runs[0]!.run.id, queuedRun.id);
@@ -1098,7 +1107,7 @@ test(
       await sleep(250);
 
       const reported = ScheduledJobRun.parse(
-        await asEditor("automations.schedule.reportPaired", {
+        await asOwner("automations.schedule.reportPaired", {
           runId: queuedRun.id,
           leaseToken: claimed.runs[0]!.run.leaseToken!,
           exitCode: 0,
@@ -1117,6 +1126,10 @@ test(
         );
         return ar.status === "completed";
       }, 3000);
+      const completedAgentRun = AgentRun.parse(
+        await asOwner("agents.run.get", { runId: reported.agentRunId! }),
+      );
+      assert.match(completedAgentRun.promptContext, /\[Scheduled automation:/);
     } finally {
       await platform.close();
     }
@@ -1149,11 +1162,7 @@ test(
       const owner = await createMember(platform, organizationId, "owner", {
         rolePermissions: fullRolePerms,
       });
-      const editor = await createMember(platform, organizationId, "editor", {
-        rolePermissions: fullRolePerms,
-      });
       const asOwner = call(platform, owner.principal);
-      const asEditor = call(platform, editor.principal);
 
       await asOwner("workspace.agent.register", {
         agentId: "agent:paired-demote",
@@ -1175,7 +1184,7 @@ test(
           timeZone: "UTC",
           mode: "script",
           executionTarget: "paired_desktop",
-          ownerUserId: editor.userId,
+          ownerUserId: owner.userId,
           agentId: "agent:paired-demote",
           scriptConfig: { commandId: "gatekeeper" },
         }),
@@ -1184,7 +1193,7 @@ test(
         await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
       );
       const claimed = ClaimPairedScheduledRunsResult.parse(
-        await asEditor("automations.schedule.claimPaired", {}),
+        await asOwner("automations.schedule.claimPaired", {}),
       );
 
       // Demote responsible owner -> editor (loses owner role and agents:manage).
@@ -1198,8 +1207,12 @@ test(
           ),
         );
 
+      const demotedPrincipal: Principal = {
+        ...owner.principal,
+        permissions: fullRolePerms.editor,
+      };
       await expectActionError(
-        asEditor("automations.schedule.reportPaired", {
+        call(platform, demotedPrincipal)("automations.schedule.reportPaired", {
           runId: queuedRun.id,
           leaseToken: claimed.runs[0]!.run.leaseToken!,
           exitCode: 0,
@@ -1208,6 +1221,16 @@ test(
         "FORBIDDEN",
         /agents:manage/,
       );
+
+      // Verify run was settled to failed (not left stuck in running).
+      const runsAfterDemote = ScheduledJobRunList.parse(
+        await call(platform, demotedPrincipal)("automations.schedule.runs", {
+          scheduleId: pairedJob.id,
+        }),
+      );
+      const settled = runsAfterDemote.runs.find((r) => r.id === queuedRun.id);
+      assert.equal(settled?.status, "failed");
+      assert.match(settled?.error ?? "", /agents:manage/);
     } finally {
       await close();
     }

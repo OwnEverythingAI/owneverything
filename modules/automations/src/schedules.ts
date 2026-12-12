@@ -49,7 +49,17 @@ type ScheduledJobRow = typeof scheduledJobs.$inferSelect;
 type ScheduledRunRow = typeof scheduledRuns.$inferSelect;
 
 const DEFAULT_PAIRED_LEASE_MS = 5 * 60_000;
+const MIN_CLOUD_LEASE_MS = 15 * 60_000;
 const MAX_STDOUT_SUMMARY_CHARS = 4000;
+
+function computeCloudLeaseExpiresAt(
+  now: Date,
+  scriptConfig: ScheduledScriptConfig | null | undefined,
+): string {
+  const timeoutMs = scriptConfig?.timeoutMs ?? 60_000;
+  const leaseMs = Math.max(timeoutMs + 60_000, MIN_CLOUD_LEASE_MS);
+  return new Date(now.getTime() + leaseMs).toISOString();
+}
 
 export interface GatekeeperResult {
   readonly outcome: "silent_tick" | "succeeded" | "failed";
@@ -258,6 +268,41 @@ function canAccessPairedJob(
   return job.ownerUserId === userId || (job.ownerUserId === null && role === "owner");
 }
 
+function isPairedJobOwner(
+  job: Pick<ScheduledJobRow, "executionTarget" | "ownerUserId">,
+  userId: string,
+  role: "owner" | "editor" | "viewer",
+): boolean {
+  if (job.executionTarget !== "paired_desktop") return true;
+  if (role === "viewer") return false;
+  return canAccessPairedJob(job, userId, role);
+}
+
+function redactPairedJobView(
+  row: ScheduledJobRow,
+  userId: string,
+  role: "owner" | "editor" | "viewer",
+): ScheduledJob {
+  const view = scheduledJobView(row);
+  if (!isPairedJobOwner(row, userId, role)) {
+    return { ...view, prompt: "", scriptConfig: null };
+  }
+  return view;
+}
+
+function assertPairedScheduleOwner(
+  row: Pick<ScheduledJobRow, "executionTarget" | "ownerUserId">,
+  userId: string,
+  role: "owner" | "editor" | "viewer",
+): void {
+  if (!isPairedJobOwner(row, userId, role)) {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Only the paired_desktop schedule owner can modify or trigger it",
+    );
+  }
+}
+
 function validateScheduleInputs(params: {
   scheduleKind: "cron" | "once";
   cronExpression: string | null;
@@ -372,10 +417,25 @@ async function resolveOwnerUserId(
   executionTarget: "cloud" | "paired_desktop",
   fallbackOwnerUserId: string | null = null,
 ): Promise<string | null> {
-  if (requestedOwnerUserId === undefined) {
-    if (executionTarget === "paired_desktop") {
-      return fallbackOwnerUserId ?? actorId;
+  if (executionTarget === "paired_desktop") {
+    if (
+      requestedOwnerUserId !== undefined &&
+      requestedOwnerUserId !== actorId
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "paired_desktop schedules must be owned by the creating or updating user",
+      );
     }
+    if (fallbackOwnerUserId !== null && fallbackOwnerUserId !== actorId) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Only the paired_desktop schedule owner can modify it",
+      );
+    }
+    return actorId;
+  }
+  if (requestedOwnerUserId === undefined) {
     return fallbackOwnerUserId;
   }
   if (requestedOwnerUserId === null) {
@@ -408,6 +468,7 @@ async function buildAgentPromptContext(
   organizationId: string,
   job: ScheduledJob,
   scheduledFor: string,
+  runId: string,
   overridePrompt?: string,
   payload?: unknown,
 ): Promise<string> {
@@ -416,7 +477,9 @@ async function buildAgentPromptContext(
     job.prompt.trim() ||
     `Scheduled run for "${job.name}" (${scheduledFor})`;
 
-  const sections: string[] = [];
+  const sections: string[] = [
+    `[Scheduled automation: "${job.name}" (${job.id}), run ${runId}]`,
+  ];
   if (job.threadMode === "persistent") {
     const threadKey = job.threadKey ?? `schedule:${job.id}`;
     sections.push(`[Scheduled thread: ${threadKey}]`);
@@ -546,6 +609,7 @@ export function installScheduledJobActions(options: {
     output: ScheduledJobList,
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const rows = await ctx.tx
         .select()
         .from(scheduledJobs)
@@ -562,7 +626,11 @@ export function installScheduledJobActions(options: {
         )
         .orderBy(desc(scheduledJobs.updatedAt), desc(scheduledJobs.id))
         .limit(input.limit);
-      return { schedules: rows.map(scheduledJobView) };
+      return {
+        schedules: rows.map((row) =>
+          redactPairedJobView(row, ctx.actor.id, role),
+        ),
+      };
     },
   });
 
@@ -607,6 +675,17 @@ export function installScheduledJobActions(options: {
         input.ownerUserId,
         input.executionTarget,
       );
+
+      if (
+        input.executionTarget === "paired_desktop" &&
+        input.agentId &&
+        ownerUserId !== ctx.actor.id
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "paired_desktop wakeAgent requires ownerUserId === responsibleMemberId",
+        );
+      }
 
       const threadKey =
         input.threadMode === "persistent"
@@ -677,6 +756,7 @@ export function installScheduledJobActions(options: {
       if (!row) {
         throw new ActionError("NOT_FOUND", "Scheduled job not found");
       }
+      assertPairedScheduleOwner(row, ctx.actor.id, role);
       if (row.version !== input.expectedVersion) {
         throw new ActionError(
           "CONFLICT",
@@ -741,6 +821,17 @@ export function installScheduledJobActions(options: {
         row.ownerUserId,
       );
 
+      if (
+        executionTarget === "paired_desktop" &&
+        agentId &&
+        ownerUserId !== ctx.actor.id
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "paired_desktop wakeAgent requires ownerUserId === responsibleMemberId",
+        );
+      }
+
       const threadMode = input.threadMode ?? row.threadMode;
       const threadKey =
         input.threadKey !== undefined
@@ -793,7 +884,7 @@ export function installScheduledJobActions(options: {
         )
         .returning();
 
-      return scheduledJobView(updated!);
+      return redactPairedJobView(updated!, ctx.actor.id, role);
     },
   });
 
@@ -812,6 +903,7 @@ export function installScheduledJobActions(options: {
     ],
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const [row] = await ctx.tx
         .select()
         .from(scheduledJobs)
@@ -825,6 +917,7 @@ export function installScheduledJobActions(options: {
       if (!row) {
         throw new ActionError("NOT_FOUND", "Scheduled job not found");
       }
+      assertPairedScheduleOwner(row, ctx.actor.id, role);
       if (row.version !== input.expectedVersion) {
         throw new ActionError(
           "CONFLICT",
@@ -847,7 +940,7 @@ export function installScheduledJobActions(options: {
           ),
         )
         .returning();
-      return scheduledJobView(updated!);
+      return redactPairedJobView(updated!, ctx.actor.id, role);
     },
   });
 
@@ -866,6 +959,7 @@ export function installScheduledJobActions(options: {
     ],
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const [row] = await ctx.tx
         .select()
         .from(scheduledJobs)
@@ -879,6 +973,7 @@ export function installScheduledJobActions(options: {
       if (!row) {
         throw new ActionError("NOT_FOUND", "Scheduled job not found");
       }
+      assertPairedScheduleOwner(row, ctx.actor.id, role);
       if (row.version !== input.expectedVersion) {
         throw new ActionError(
           "CONFLICT",
@@ -915,7 +1010,7 @@ export function installScheduledJobActions(options: {
           ),
         )
         .returning();
-      return scheduledJobView(updated!);
+      return redactPairedJobView(updated!, ctx.actor.id, role);
     },
   });
 
@@ -934,6 +1029,7 @@ export function installScheduledJobActions(options: {
     ],
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const [job] = await ctx.tx
         .select()
         .from(scheduledJobs)
@@ -947,6 +1043,7 @@ export function installScheduledJobActions(options: {
       if (!job) {
         throw new ActionError("NOT_FOUND", "Scheduled job not found");
       }
+      assertPairedScheduleOwner(job, ctx.actor.id, role);
       const now = new Date();
       const nowIso = now.toISOString();
       const runId = randomUUID();
@@ -999,6 +1096,7 @@ export function installScheduledJobActions(options: {
     ],
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const [row] = await ctx.tx
         .select()
         .from(scheduledJobs)
@@ -1011,6 +1109,19 @@ export function installScheduledJobActions(options: {
         .for("update");
       if (!row) {
         throw new ActionError("NOT_FOUND", "Scheduled job not found");
+      }
+      if (!isPairedJobOwner(row, ctx.actor.id, role)) {
+        const ownerRole =
+          row.ownerUserId !== null
+            ? await workspaceRole(ctx.tx, ctx.organizationId, row.ownerUserId)
+            : null;
+        const ownerActive = ownerRole !== null && ownerRole !== "viewer";
+        if (role !== "owner" || ownerActive) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Only the paired_desktop schedule owner can delete an active paired schedule",
+          );
+        }
       }
       if (row.version !== input.expectedVersion) {
         throw new ActionError(
@@ -1051,6 +1162,7 @@ export function installScheduledJobActions(options: {
     output: ScheduledJobRunList,
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
+      const role = await human(ctx);
       const rows = await ctx.tx
         .select()
         .from(scheduledRuns)
@@ -1065,7 +1177,49 @@ export function installScheduledJobActions(options: {
         )
         .orderBy(desc(scheduledRuns.createdAt), desc(scheduledRuns.id))
         .limit(input.limit);
-      return { runs: rows.map(scheduledRunView) };
+
+      const pairedScheduleIds = [
+        ...new Set(
+          rows
+            .filter((r) => r.executionTarget === "paired_desktop")
+            .map((r) => r.scheduleId),
+        ),
+      ];
+      const ownerBySchedule = new Map<string, string | null>();
+      if (pairedScheduleIds.length > 0) {
+        const jobOwners = await ctx.tx
+          .select({
+            id: scheduledJobs.id,
+            ownerUserId: scheduledJobs.ownerUserId,
+          })
+          .from(scheduledJobs)
+          .where(
+            and(
+              eq(scheduledJobs.organizationId, ctx.organizationId),
+              inArray(scheduledJobs.id, pairedScheduleIds),
+            ),
+          );
+        for (const j of jobOwners) {
+          ownerBySchedule.set(j.id, j.ownerUserId);
+        }
+      }
+
+      return {
+        runs: rows.map((row) => {
+          const view = scheduledRunView(row);
+          const ownerId = ownerBySchedule.get(row.scheduleId) ?? null;
+          const canReadPairedDetail = isPairedJobOwner(
+            { executionTarget: row.executionTarget, ownerUserId: ownerId },
+            ctx.actor.id,
+            role,
+          );
+          return {
+            ...view,
+            leaseToken: null,
+            ...(canReadPairedDetail ? {} : { stdoutSummary: null }),
+          };
+        }),
+      };
     },
   });
 
@@ -1219,6 +1373,17 @@ export function installScheduledJobActions(options: {
         throw new ActionError("CONFLICT", "Invalid or expired lease token");
       }
 
+      if (
+        input.approvalId !== undefined &&
+        run.approvalId !== null &&
+        input.approvalId !== run.approvalId
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "approvalId does not match the paused run's checkpoint approvalId",
+        );
+      }
+
       const nowIso = new Date().toISOString();
 
       if (input.pausedForApproval) {
@@ -1293,14 +1458,46 @@ export function installScheduledJobActions(options: {
           const memberPermissions =
             responsibleRole && grants ? grants[responsibleRole] : null;
           if (
+            job.ownerUserId !== job.responsibleMemberId ||
             responsibleRole !== "owner" ||
             !memberPermissions ||
             !memberPermissions.includes("agents:manage")
           ) {
-            throw new ActionError(
-              "FORBIDDEN",
-              "Schedule responsible member is no longer an active owner with agents:manage permission",
-            );
+            const forbiddenMsg =
+              "Schedule responsible member is no longer an active owner with agents:manage permission";
+            ctx.onAbort?.(async (abortTx) => {
+              const failedAt = new Date().toISOString();
+              await abortTx
+                .update(scheduledRuns)
+                .set({
+                  status: "failed",
+                  error: forbiddenMsg,
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                  finishedAt: failedAt,
+                  updatedAt: failedAt,
+                })
+                .where(
+                  and(
+                    eq(scheduledRuns.organizationId, ctx.organizationId),
+                    eq(scheduledRuns.id, run.id),
+                  ),
+                );
+              await abortTx
+                .update(scheduledJobs)
+                .set({
+                  lastRunAt: failedAt,
+                  lastOutcome: "failed",
+                  updatedAt: failedAt,
+                })
+                .where(
+                  and(
+                    eq(scheduledJobs.organizationId, ctx.organizationId),
+                    eq(scheduledJobs.id, job.id),
+                  ),
+                );
+            });
+            throw new ActionError("FORBIDDEN", forbiddenMsg);
           }
           try {
               const promptContext = await buildAgentPromptContext(
@@ -1308,6 +1505,7 @@ export function installScheduledJobActions(options: {
                 ctx.organizationId,
                 scheduledJobView(job),
                 run.scheduledFor,
+                run.id,
                 gate.prompt,
                 gate.payload,
               );
@@ -1427,89 +1625,109 @@ export function installScheduledJobActions(options: {
         if (!job || !job.enabled || job.pausedAt !== null || !job.nextRunAt) {
           continue;
         }
-        const scheduledFor = job.nextRunAt;
-        const scheduledForMs = Date.parse(scheduledFor);
-        const anchor = new Date(
-          Math.max(
-            now.getTime(),
-            Number.isNaN(scheduledForMs) ? now.getTime() : scheduledForMs,
-          ),
-        );
+        try {
+          await ctx.tx.transaction(async (sp) => {
+            const scheduledFor = job.nextRunAt!;
+            const scheduledForMs = Date.parse(scheduledFor);
+            const anchor = new Date(
+              Math.max(
+                now.getTime(),
+                Number.isNaN(scheduledForMs) ? now.getTime() : scheduledForMs,
+              ),
+            );
 
-        let nextRunAt: string | null = null;
-        let nextEnabled: boolean = job.enabled;
-        if (job.scheduleKind === "cron" && job.cronExpression) {
-          nextRunAt = nextCronRunAt(
-            job.cronExpression,
-            job.timeZone,
-            anchor,
-          ).toISOString();
-        } else {
-          nextRunAt = null;
-          nextEnabled = false;
-        }
+            let nextRunAt: string | null = null;
+            let nextEnabled: boolean = job.enabled;
+            if (job.scheduleKind === "cron" && job.cronExpression) {
+              nextRunAt = nextCronRunAt(
+                job.cronExpression,
+                job.timeZone,
+                anchor,
+              ).toISOString();
+            } else {
+              nextRunAt = null;
+              nextEnabled = false;
+            }
 
-        const [updatedJob] = await ctx.tx
-          .update(scheduledJobs)
-          .set({
-            nextRunAt,
-            enabled: nextEnabled,
-            updatedAt: nowIso,
-          })
-          .where(
-            and(
-              eq(scheduledJobs.organizationId, ctx.organizationId),
-              eq(scheduledJobs.id, job.id),
-            ),
-          )
-          .returning();
+            const [updatedJob] = await sp
+              .update(scheduledJobs)
+              .set({
+                nextRunAt,
+                enabled: nextEnabled,
+                updatedAt: nowIso,
+              })
+              .where(
+                and(
+                  eq(scheduledJobs.organizationId, ctx.organizationId),
+                  eq(scheduledJobs.id, job.id),
+                ),
+              )
+              .returning();
 
-        const runId = randomUUID();
-        const idempotencyKey = `cron:${job.id}:${scheduledFor}`;
-        const isCloud = job.executionTarget === "cloud";
-        const [insertedRun] = await ctx.tx
-          .insert(scheduledRuns)
-          .values({
-            organizationId: ctx.organizationId,
-            id: runId,
-            scheduleId: job.id,
-            idempotencyKey,
-            triggerKind: "schedule",
-            scheduledFor,
-            mode: job.mode,
-            executionTarget: job.executionTarget,
-            status: isCloud ? "running" : "queued",
-            agentRunId: null,
-            approvalId: null,
-            exitCode: null,
-            stdoutSummary: null,
-            error: null,
-            leaseToken: null,
-            leaseExpiresAt: isCloud
-              ? null
-              : new Date(now.getTime() + DEFAULT_PAIRED_LEASE_MS).toISOString(),
-            startedAt: isCloud ? nowIso : null,
-            finishedAt: null,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          })
-          .onConflictDoNothing({
-            target: [
-              scheduledRuns.organizationId,
-              scheduledRuns.scheduleId,
-              scheduledRuns.idempotencyKey,
-            ],
-          })
-          .returning();
+            const runId = randomUUID();
+            const idempotencyKey = `cron:${job.id}:${scheduledFor}`;
+            const isCloud = job.executionTarget === "cloud";
+            const [insertedRun] = await sp
+              .insert(scheduledRuns)
+              .values({
+                organizationId: ctx.organizationId,
+                id: runId,
+                scheduleId: job.id,
+                idempotencyKey,
+                triggerKind: "schedule",
+                scheduledFor,
+                mode: job.mode,
+                executionTarget: job.executionTarget,
+                status: isCloud ? "running" : "queued",
+                agentRunId: null,
+                approvalId: null,
+                exitCode: null,
+                stdoutSummary: null,
+                error: null,
+                leaseToken: null,
+                leaseExpiresAt: isCloud
+                  ? computeCloudLeaseExpiresAt(now, job.scriptConfigJson)
+                  : new Date(now.getTime() + DEFAULT_PAIRED_LEASE_MS).toISOString(),
+                startedAt: isCloud ? nowIso : null,
+                finishedAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              })
+              .onConflictDoNothing({
+                target: [
+                  scheduledRuns.organizationId,
+                  scheduledRuns.scheduleId,
+                  scheduledRuns.idempotencyKey,
+                ],
+              })
+              .returning();
 
-        if (insertedRun) {
-          claimedCount += 1;
-          if (isCloud && updatedJob) {
-            cloudRuns.push({
-              run: scheduledRunView(insertedRun),
-              job: scheduledJobView(updatedJob),
-            });
-          }
+            if (insertedRun) {
+              claimedCount += 1;
+              if (isCloud && updatedJob) {
+                cloudRuns.push({
+                  run: scheduledRunView(insertedRun),
+                  job: scheduledJobView(updatedJob),
+                });
+              }
+            }
+          });
+        } catch (err) {
+          await ctx.tx
+            .update(scheduledJobs)
+            .set({
+              enabled: false,
+              pausedAt: nowIso,
+              pausedReason: sanitizeError(err).slice(0, 500),
+              nextRunAt: null,
+              updatedAt: nowIso,
+            })
+            .where(
+              and(
+                eq(scheduledJobs.organizationId, ctx.organizationId),
+                eq(scheduledJobs.id, job.id),
+              ),
+            );
         }
       }
 
@@ -1526,11 +1744,34 @@ export function installScheduledJobActions(options: {
       `)) as unknown as Array<{ id: string }>;
 
       for (const item of queuedCloudIds) {
+        const [existingRun] = await ctx.tx
+          .select()
+          .from(scheduledRuns)
+          .where(
+            and(
+              eq(scheduledRuns.organizationId, ctx.organizationId),
+              eq(scheduledRuns.id, item.id),
+            ),
+          );
+        if (!existingRun) continue;
+        const [jobRow] = await ctx.tx
+          .select()
+          .from(scheduledJobs)
+          .where(
+            and(
+              eq(scheduledJobs.organizationId, ctx.organizationId),
+              eq(scheduledJobs.id, existingRun.scheduleId),
+            ),
+          );
+        if (!jobRow) continue;
         const [updatedRun] = await ctx.tx
           .update(scheduledRuns)
           .set({
             status: "running",
-            leaseExpiresAt: null,
+            leaseExpiresAt: computeCloudLeaseExpiresAt(
+              now,
+              jobRow.scriptConfigJson,
+            ),
             startedAt: sql`coalesce(${scheduledRuns.startedAt}, ${nowIso})`,
             updatedAt: nowIso,
           })
@@ -1542,16 +1783,6 @@ export function installScheduledJobActions(options: {
           )
           .returning();
         if (!updatedRun) continue;
-        const [jobRow] = await ctx.tx
-          .select()
-          .from(scheduledJobs)
-          .where(
-            and(
-              eq(scheduledJobs.organizationId, ctx.organizationId),
-              eq(scheduledJobs.id, updatedRun.scheduleId),
-            ),
-          );
-        if (!jobRow) continue;
         claimedCount += 1;
         cloudRuns.push({
           run: scheduledRunView(updatedRun),
@@ -1650,6 +1881,47 @@ export function installScheduledJobActions(options: {
           .set({
             lastRunAt: nowIso,
             lastOutcome: "skipped_offline",
+            updatedAt: nowIso,
+          })
+          .where(
+            and(
+              eq(scheduledJobs.organizationId, ctx.organizationId),
+              eq(scheduledJobs.id, expired.scheduleId),
+            ),
+          );
+      }
+
+      // Expire stale running cloud runs past leaseExpiresAt to failed.
+      const expiredCloudRows = await ctx.tx
+        .update(scheduledRuns)
+        .set({
+          status: "failed",
+          leaseToken: null,
+          leaseExpiresAt: null,
+          finishedAt: nowIso,
+          error: "Cloud scheduled run lease expired",
+          updatedAt: nowIso,
+        })
+        .where(
+          and(
+            eq(scheduledRuns.organizationId, ctx.organizationId),
+            eq(scheduledRuns.executionTarget, "cloud"),
+            eq(scheduledRuns.status, "running"),
+            sql`${scheduledRuns.leaseExpiresAt} is not null and ${scheduledRuns.leaseExpiresAt} <= ${nowIso}`,
+          ),
+        )
+        .returning({
+          id: scheduledRuns.id,
+          scheduleId: scheduledRuns.scheduleId,
+        });
+
+      for (const expired of expiredCloudRows) {
+        expiredCount += 1;
+        await ctx.tx
+          .update(scheduledJobs)
+          .set({
+            lastRunAt: nowIso,
+            lastOutcome: "failed",
             updatedAt: nowIso,
           })
           .where(
@@ -1768,6 +2040,34 @@ export async function runScheduledJobsOnce(
   organizationId: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  const nextWake = await nextScheduledJobWakeAt({
+    db: context.db,
+    organizationId,
+  });
+  if (!nextWake || nextWake.getTime() > Date.now()) {
+    const [rejectedCheck] = await context.db
+      .select({ id: scheduledRuns.id })
+      .from(scheduledRuns)
+      .innerJoin(
+        workspaceApprovals,
+        and(
+          eq(workspaceApprovals.organizationId, scheduledRuns.organizationId),
+          sql`${workspaceApprovals.id} = ${scheduledRuns.approvalId}::text`,
+        ),
+      )
+      .where(
+        and(
+          eq(scheduledRuns.organizationId, organizationId),
+          eq(scheduledRuns.status, "paused_approval"),
+          eq(workspaceApprovals.status, "rejected"),
+        ),
+      )
+      .limit(1);
+    if (!rejectedCheck) {
+      return false;
+    }
+  }
+
   const workerPrincipal: Principal = {
     organizationId,
     actor: { kind: "service", id: serviceId },
@@ -1810,6 +2110,7 @@ export async function runScheduledJobsOnce(
       organizationId,
       job,
       run.scheduledFor,
+      run.id,
       overridePrompt,
       payload,
     );
@@ -1838,7 +2139,14 @@ export async function runScheduledJobsOnce(
   const settlements: Array<z.infer<typeof SettlementItem>> = [];
 
   for (const { run, job } of dispatched.cloudRuns) {
-    if (signal?.aborted) break;
+    if (signal?.aborted) {
+      settlements.push({
+        runId: run.id,
+        status: "failed",
+        error: "Worker aborted before run completed",
+      });
+      continue;
+    }
     if (job.mode === "agent") {
       if (!job.agentId) {
         settlements.push({

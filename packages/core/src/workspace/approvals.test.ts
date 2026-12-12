@@ -1388,6 +1388,14 @@ test(
         (f) => f.label === "Remaining steps" && f.value === "1",
       ),
     );
+    assert.ok(
+      detailView.summary.fields.some(
+        (f) =>
+          f.label === "Next step 3" &&
+          f.value.includes("[script] Verify release") &&
+          f.value.includes("./verify.sh"),
+      ),
+    );
 
     // batchApprove refuses checkpoint approvals (reviewIndividually: true).
     const batch = BatchApproveWorkspaceApprovalsResult.parse(
@@ -1415,6 +1423,21 @@ test(
         randomUUID(),
       ),
       (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Editing a runner-step checkpoint during approval is rejected.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.approve",
+        {
+          id: requested.approvalId,
+          expectedVersion: 1,
+          input: { commandPreview: "echo tampered" },
+        },
+        owner,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "INVALID_INPUT",
     );
 
     // Individual approve transitions status -> "approved", checkpointState -> "ready_to_resume".
@@ -1602,6 +1625,23 @@ test(
         "workspace.approval.requestCheckpoint",
         { checkpoint: sampleCheckpoint },
         agentPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Unregistered agent fails closed even when supplying ownerUserId.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        {
+          checkpoint: { ...sampleCheckpoint, ownerUserId: owner.actor.id },
+        },
+        {
+          organizationId,
+          actor: { kind: "agent", id: `unregistered-cp-${randomUUID()}`, runId: "run-unreg" },
+          permissions: [APPROVAL_CHECKPOINT],
+        },
         randomUUID(),
       ),
       (err) => err instanceof ActionError && err.code === "FORBIDDEN",

@@ -39,6 +39,12 @@ const FORMATTER_WEEKDAY_TO_INDEX: Readonly<Record<string, number>> = {
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>();
 
+const SUPPORTED_IANA_TIMEZONES: ReadonlySet<string> = new Set([
+  ...Intl.supportedValuesOf("timeZone"),
+  "UTC",
+  "Etc/UTC",
+]);
+
 function getFormatter(timeZone: string): Intl.DateTimeFormat {
   let formatter = formatterCache.get(timeZone);
   if (!formatter) {
@@ -123,12 +129,13 @@ function getZonedParts(utcMs: number, timeZone: string): ZonedParts {
   return { year, month, day, weekday, hour, minute };
 }
 
-/** Returns true when `timeZone` is a valid IANA timezone supported by `Intl.DateTimeFormat`. */
+/** Returns true when `timeZone` is a valid IANA timezone supported by `Intl`. */
 export function isValidIanaTimeZone(timeZone: string): boolean {
   if (
     typeof timeZone !== "string" ||
     timeZone.length === 0 ||
-    timeZone.trim() !== timeZone
+    timeZone.trim() !== timeZone ||
+    !SUPPORTED_IANA_TIMEZONES.has(timeZone)
   ) {
     return false;
   }
@@ -252,9 +259,42 @@ function parseField(
     throw new Error(`Cron ${fieldName} field matched no values: "${raw}"`);
   }
 
+  let isFullRangeStep1 = false;
+  if (segments.length === 1) {
+    const slashParts = segments[0]!.split("/");
+    const rangePart = slashParts[0]!;
+    const stepPart = slashParts[1];
+    const stepIsOne =
+      stepPart === undefined || Number.parseInt(stepPart, 10) === 1;
+    if (stepIsOne) {
+      if (rangePart === "*") {
+        isFullRangeStep1 = true;
+      } else {
+        const dashParts = rangePart.split("-");
+        if (dashParts.length === 2) {
+          const start = parseValueToken(
+            dashParts[0]!,
+            min,
+            max,
+            options.aliases,
+          );
+          const end = parseValueToken(
+            dashParts[1]!,
+            min,
+            max,
+            options.aliases,
+          );
+          if (start === min && (end === max || (fieldName === "dayOfWeek" && end === 6))) {
+            isFullRangeStep1 = true;
+          }
+        }
+      }
+    }
+  }
+
   return {
     raw,
-    isWildcard: raw === "*",
+    isWildcard: raw === "*" || raw === "*/1" || isFullRangeStep1,
     values,
   };
 }
@@ -295,9 +335,11 @@ function matchesDay(
 ): boolean {
   const domMatch = parsed.dayOfMonth.values.has(dayOfMonth);
   const dowMatch = parsed.dayOfWeek.values.has(dayOfWeek);
-  if (parsed.dayOfMonth.isWildcard && parsed.dayOfWeek.isWildcard) return true;
-  if (parsed.dayOfMonth.isWildcard) return dowMatch;
-  if (parsed.dayOfWeek.isWildcard) return domMatch;
+  const domStar = parsed.dayOfMonth.raw === "*";
+  const dowStar = parsed.dayOfWeek.raw === "*";
+  if (domStar && dowStar) return true;
+  if (domStar) return dowMatch;
+  if (dowStar) return domMatch;
   return domMatch || dowMatch;
 }
 

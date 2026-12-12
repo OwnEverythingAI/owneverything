@@ -18,6 +18,10 @@ test("isValidIanaTimeZone validates IANA timezone identifiers", () => {
   assert.equal(isValidIanaTimeZone("America/New_York "), false);
   assert.equal(isValidIanaTimeZone("Invalid/Zone"), false);
   assert.equal(isValidIanaTimeZone("UTC+5"), false);
+  assert.equal(isValidIanaTimeZone("+05:30"), false);
+  assert.equal(isValidIanaTimeZone("-04:00"), false);
+  assert.equal(isValidIanaTimeZone("EST"), false);
+  assert.equal(isValidIanaTimeZone("Etc/UTC"), true);
 });
 
 test("parseCronExpression supports standard syntax, ranges, steps, lists, and aliases", () => {
@@ -41,6 +45,15 @@ test("parseCronExpression supports standard syntax, ranges, steps, lists, and al
   const wildcardHour = parseCronExpression("*/15 * * * *", "UTC");
   assert.equal(wildcardHour.hour.isWildcard, true);
   assert.deepEqual([...wildcardHour.minute.values], [0, 15, 30, 45]);
+
+  const stepOneHour = parseCronExpression("0 */1 * * *", "UTC");
+  assert.equal(stepOneHour.hour.isWildcard, true);
+
+  const fullRangeHour = parseCronExpression("0 0-23 * * *", "UTC");
+  assert.equal(fullRangeHour.hour.isWildcard, true);
+
+  const fullRangeHourStep1 = parseCronExpression("0 0-23/1 * * *", "UTC");
+  assert.equal(fullRangeHourStep1.hour.isWildcard, true);
 
   // Leap day is valid within 4 years.
   assert.doesNotThrow(() => parseCronExpression("0 0 29 2 *", "UTC"));
@@ -175,6 +188,18 @@ test("nextCronRunAt prevents double-firing on fall-back when hour is fixed, whil
 
   const t3 = nextCronRunAt("*/15 * * * *", "America/New_York", t2);
   assert.equal(t3.toISOString(), "2026-11-01T06:30:00.000Z");
+
+  // */1 and 0-23 hour expressions also fire on both 01:00 EDT (05:00Z) and 01:00 EST (06:00Z).
+  for (const expr of ["0 */1 * * *", "0 0-23 * * *"]) {
+    const edtHour = nextCronRunAt(
+      expr,
+      "America/New_York",
+      new Date("2026-11-01T04:30:00.000Z"),
+    );
+    assert.equal(edtHour.toISOString(), "2026-11-01T05:00:00.000Z", expr);
+    const estHour = nextCronRunAt(expr, "America/New_York", edtHour);
+    assert.equal(estHour.toISOString(), "2026-11-01T06:00:00.000Z", expr);
+  }
 });
 
 test("nextCronRunAt prevents double-firing on 30-minute fall-back (Australia/Lord_Howe)", () => {

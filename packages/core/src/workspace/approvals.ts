@@ -43,7 +43,7 @@ import { actionReceipts } from "../db/records.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { managedAgents } from "./agent-schema.ts";
-import { responsibleRole } from "./agents.ts";
+import { requireManagedAgent, responsibleRole } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
 import { workspaceRole } from "./members.ts";
@@ -100,6 +100,20 @@ function view(row: ApprovalRow): ApprovalView {
   };
 }
 
+function formatStepSpecSummary(
+  spec: Record<string, unknown>,
+  maxLength = 220,
+): string {
+  let raw: string;
+  try {
+    raw = JSON.stringify(spec);
+  } catch {
+    raw = "[unserializable]";
+  }
+  if (!raw) return "{}";
+  return raw.length > maxLength ? `${raw.slice(0, maxLength - 1)}…` : raw;
+}
+
 function cursorOf(row: ApprovalRow): string {
   return `${row.requestedAt.toISOString()}|${row.id}`;
 }
@@ -154,6 +168,27 @@ export function registerApprovalActions(
       if (!ctx.permissions.includes(APPROVAL_CHECKPOINT)) return {};
       const cp = row.checkpointJson;
       if (!cp) return { summaryUnavailable: true };
+      const maxRemainingStepFields = 8;
+      const visibleSteps =
+        cp.remainingSteps.length <= maxRemainingStepFields
+          ? cp.remainingSteps
+          : cp.remainingSteps.slice(0, maxRemainingStepFields - 1);
+      const remainingStepFields = visibleSteps.map((step) => ({
+        label: `Next step ${step.stepIndex + 1}`.slice(0, 60),
+        value: `[${step.kind}] ${step.title} — ${formatStepSpecSummary(step.spec)}`.slice(
+          0,
+          500,
+        ),
+      }));
+      if (cp.remainingSteps.length > maxRemainingStepFields) {
+        const overflow = cp.remainingSteps.slice(maxRemainingStepFields - 1);
+        remainingStepFields.push({
+          label: "More steps",
+          value: `+${overflow.length} more: ${overflow
+            .map((step) => `[${step.kind}] ${step.title}`)
+            .join(", ")}`.slice(0, 500),
+        });
+      }
       return {
         summary: ApprovalSummary.parse({
           record: null,
@@ -168,6 +203,7 @@ export function registerApprovalActions(
               label: "Remaining steps",
               value: String(cp.remainingSteps.length),
             },
+            ...remainingStepFields,
           ],
           excerpt: cp.commandPreview.slice(0, 2000),
           excerptCut: cp.commandPreview.length > 2000,
@@ -227,32 +263,23 @@ export function registerApprovalActions(
           `Missing permission to approve action: ${APPROVAL_CHECKPOINT}`,
         );
       }
-      const wasEdited = editedInput !== undefined;
-      const targetInput = wasEdited
-        ? z.record(z.string(), z.unknown()).parse(editedInput)
-        : row.input;
+      if (editedInput !== undefined) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Runner-step checkpoints cannot be edited during approval",
+        );
+      }
       const agentActor: Actor = {
         kind: "agent",
         id: row.agentId,
         ...(row.runId ? { runId: row.runId } : {}),
       };
       const executionReceiptKey = `approval:${row.id}`;
-      const executionFingerprint = wasEdited
-        ? createHash("sha256")
-            .update(
-              canonical({
-                action: row.action,
-                input: targetInput,
-                actor: agentActor,
-              }),
-            )
-            .digest("hex")
-        : row.fingerprint;
       await tx.insert(actionReceipts).values({
         organizationId: ctx.organizationId,
         key: executionReceiptKey,
         action: row.action,
-        fingerprint: executionFingerprint,
+        fingerprint: row.fingerprint,
         result: {
           checkpointState: "ready_to_resume",
           pipelineId: row.checkpointJson?.pipelineId ?? null,
@@ -265,13 +292,6 @@ export function registerApprovalActions(
       const [updated] = await tx
         .update(workspaceApprovals)
         .set({
-          ...(wasEdited
-            ? {
-                input: targetInput,
-                originalInput: row.input,
-                editedBy: ctx.actor.id,
-              }
-            : {}),
           status: "approved",
           checkpointState: "ready_to_resume",
           resolvedBy: ctx.actor.id,
@@ -302,7 +322,6 @@ export function registerApprovalActions(
             action: row.action,
             status: "approved",
             resolvedBy: ctx.actor.id,
-            ...(wasEdited ? { edited: true } : {}),
           },
         },
         { tx },
@@ -862,23 +881,14 @@ export function registerApprovalActions(
         return;
       }
       if (ctx.actor.kind === "agent") {
-        const [identity] = await ctx.tx
-          .select()
-          .from(managedAgents)
-          .where(
-            and(
-              eq(managedAgents.organizationId, ctx.organizationId),
-              eq(managedAgents.agentId, ctx.actor.id),
-            ),
-          );
+        const identity = await requireManagedAgent(ctx);
         if (
-          identity &&
-          (!identity.enabled ||
-            !(await responsibleRole(ctx.tx, ctx.organizationId, identity)))
+          input.checkpoint.ownerUserId &&
+          input.checkpoint.ownerUserId !== identity.ownerUserId
         ) {
           throw new ActionError(
             "FORBIDDEN",
-            "Enabled managed agent and current responsible member are required",
+            "Cannot request a checkpoint on behalf of another user",
           );
         }
       }
@@ -888,18 +898,8 @@ export function registerApprovalActions(
       if (ctx.actor.kind === "user") {
         ownerUserId = ctx.actor.id;
       } else if (ctx.actor.kind === "agent") {
-        const [identity] = await ctx.tx
-          .select({ ownerUserId: managedAgents.ownerUserId })
-          .from(managedAgents)
-          .where(
-            and(
-              eq(managedAgents.organizationId, ctx.organizationId),
-              eq(managedAgents.agentId, ctx.actor.id),
-            ),
-          );
-        if (identity) {
-          ownerUserId = identity.ownerUserId;
-        }
+        const identity = await requireManagedAgent(ctx);
+        ownerUserId = identity.ownerUserId;
       }
       const checkpoint: RunnerStepCheckpoint = {
         ...input.checkpoint,
