@@ -55,6 +55,7 @@ export {
   SortableList,
   type SortableListProps,
 } from "./sortable-list.tsx";
+export { Switch, type SwitchProps } from "./switch.tsx";
 export {
   ToastProvider,
   useToast,

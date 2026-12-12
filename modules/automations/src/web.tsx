@@ -3,9 +3,9 @@ import { Check } from "@phosphor-icons/react/Check";
 import { ClockCounterClockwise } from "@phosphor-icons/react/ClockCounterClockwise";
 import { Lightning } from "@phosphor-icons/react/Lightning";
 import { ListChecks } from "@phosphor-icons/react/ListChecks";
+import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { Package } from "@phosphor-icons/react/Package";
 import { Plus } from "@phosphor-icons/react/Plus";
-import { Power } from "@phosphor-icons/react/Power";
 import { Warning } from "@phosphor-icons/react/Warning";
 import { X } from "@phosphor-icons/react/X";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -33,17 +33,24 @@ import {
   type RecordPageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import { AskAi, Avatar, Combobox, type ComboboxOption } from "@owneverything/ui";
+import { AskAi, Avatar, Combobox, Switch, type ComboboxOption } from "@owneverything/ui";
 import { automationExamples, createAutomationPrompt } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import {
   automationDraftFromStarterRecipe,
   checkAutomation,
+  filterPublishedAutomations,
   starterRecipeDraftForEditor,
+  type AutomationStatusFilter,
 } from "./rules.ts";
 import "./automations.css";
 
-export { automationDraftFromStarterRecipe, starterRecipeDraftForEditor };
+export {
+  automationDraftFromStarterRecipe,
+  filterPublishedAutomations,
+  starterRecipeDraftForEditor,
+  type AutomationStatusFilter,
+};
 
 type State = z.infer<typeof AutomationsState>;
 type Catalog = z.infer<typeof AutomationCatalog>;
@@ -184,6 +191,8 @@ function AutomationsPage({
   const [error, setError] = useState("");
   /** What is in flight, as the footer says it; empty when idle. */
   const [busy, setBusy] = useState("");
+  const [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<AutomationStatusFilter>("all");
   const [revision, setRevision] = useState(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const pending = useRef<{ fingerprint: string; key: string } | null>(null);
@@ -381,94 +390,123 @@ function AutomationsPage({
     </nav>
   );
 
+  const allAutomations = state?.content.automations ?? [];
+  const enabledAutomationCount = useMemo(
+    () => allAutomations.filter((a) => a.enabled).length,
+    [allAutomations],
+  );
+  const disabledAutomationCount = allAutomations.length - enabledAutomationCount;
+  const filteredAutomations = useMemo(
+    () => filterPublishedAutomations(allAutomations, query, statusFilter),
+    [allAutomations, query, statusFilter],
+  );
+
   const automationsView = (loaded: State) =>
     loaded.content.automations.length ? (
-      <table className="list-table">
-        <thead>
-          <tr>
-            <th>Automation</th>
-            <th className="automations-fill col-secondary">When → then</th>
-            <th className="col-optional">Responsible</th>
-            <th className="col-optional">Runs this revision</th>
-            <th>Status</th>
-            {canPublish && (
-              <th className="actions-col">
-                <span className="sr-only">Enable or disable</span>
-              </th>
-            )}
-          </tr>
-        </thead>
-        <tbody>
-          {loaded.content.automations.map((a) => {
-            const s = stat(a.id);
-            return (
-              <tr key={a.id}>
-                <td className="automations-name">
-                  <button
-                    type="button"
-                    className="record-link"
-                    onClick={() => {
-                      if (!canPublish) return inspect({ rule: a });
-                      const { responsibleMemberId: _, ...draft } = a;
-                      edit(draft);
-                    }}
-                  >
-                    <span>{a.name}</span>
-                  </button>
-                </td>
-                <td className="automations-fill col-secondary">
-                  <div>
-                    <span className="automations-rule">
-                      <code>{a.event}</code> → <code>{a.action}</code>
-                    </span>
-                    {a.conditions.length > 0 && (
-                      <small>{plural(a.conditions.length, "condition")}</small>
-                    )}
-                  </div>
-                </td>
-                <td className="col-optional">
-                  <Member
-                    name={memberName(a.responsibleMemberId)}
-                    former={<span className="badge warn">Former member</span>}
-                  />
-                </td>
-                <td className="automations-runs col-optional">
-                  <span>{s?.runs ?? 0}</span>{" "}
-                  {!!s?.failures && (
-                    <span className="badge danger">{s.failures} failed</span>
-                  )}
-                </td>
-                <td>
-                  <span className={a.enabled ? "badge success" : "badge"}>
-                    {a.enabled ? "Enabled" : "Disabled"}
-                  </span>
-                </td>
-                {canPublish && (
-                  <td className="actions-col">
+      filteredAutomations.length ? (
+        <table className="list-table">
+          <thead>
+            <tr>
+              <th>Automation</th>
+              <th className="automations-fill col-secondary">When → then</th>
+              <th className="col-optional">Responsible</th>
+              <th className="col-optional">Runs this revision</th>
+              <th>Status</th>
+              {canPublish && (
+                <th className="actions-col automations-toggle-col">
+                  <span className="sr-only">Enable or disable</span>
+                </th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {filteredAutomations.map((a) => {
+              const s = stat(a.id);
+              return (
+                <tr key={a.id}>
+                  <td className="automations-name">
                     <button
                       type="button"
-                      className="icon-button"
-                      aria-label={`${a.enabled ? "Disable" : "Enable"} ${a.name}`}
-                      title={a.enabled ? "Disable" : "Enable"}
-                      {...whenIdle(() =>
-                        void perform(() =>
-                          publish(
-                            draftOf(loaded.content).map((d) =>
-                              d.id === a.id ? { ...d, enabled: !d.enabled } : d,
-                            ),
-                          ),
-                        ),
-                      )}
+                      className="record-link"
+                      onClick={() => {
+                        if (!canPublish) return inspect({ rule: a });
+                        const { responsibleMemberId: _, ...draft } = a;
+                        edit(draft);
+                      }}
                     >
-                      <Power size={16} aria-hidden="true" />
+                      <span>{a.name}</span>
                     </button>
                   </td>
-                )}
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
+                  <td className="automations-fill col-secondary">
+                    <div>
+                      <span className="automations-rule">
+                        <code>{a.event}</code> → <code>{a.action}</code>
+                      </span>
+                      {a.conditions.length > 0 && (
+                        <small>{plural(a.conditions.length, "condition")}</small>
+                      )}
+                    </div>
+                  </td>
+                  <td className="col-optional">
+                    <Member
+                      name={memberName(a.responsibleMemberId)}
+                      former={<span className="badge warn">Former member</span>}
+                    />
+                  </td>
+                  <td className="automations-runs col-optional">
+                    <span>{s?.runs ?? 0}</span>{" "}
+                    {!!s?.failures && (
+                      <span className="badge danger">{s.failures} failed</span>
+                    )}
+                  </td>
+                  <td>
+                    <span className={a.enabled ? "badge success" : "badge"}>
+                      {a.enabled ? "Enabled" : "Disabled"}
+                    </span>
+                  </td>
+                  {canPublish && (
+                    <td className="actions-col automations-toggle-col">
+                      <Switch
+                        checked={a.enabled}
+                        label={`${a.enabled ? "Disable" : "Enable"} ${a.name}`}
+                        title={a.enabled ? "Disable automation" : "Enable automation"}
+                        busy={!!busy}
+                        onCheckedChange={(nextEnabled) => {
+                          void perform(() =>
+                            publish(
+                              draftOf(loaded.content).map((d) =>
+                                d.id === a.id ? { ...d, enabled: nextEnabled } : d,
+                              ),
+                            ),
+                          );
+                        }}
+                      />
+                    </td>
+                  )}
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : (
+        <div className="empty-state">
+          <MagnifyingGlass size={20} aria-hidden="true" />
+          <h2>No matching automations</h2>
+          <p>
+            No published automations match your current search or status filter.
+          </p>
+          <button
+            type="button"
+            className="quiet"
+            onClick={() => {
+              setQuery("");
+              setStatusFilter("all");
+            }}
+          >
+            Clear filters
+          </button>
+        </div>
+      )
     ) : canPublish && catalog ? (
       <>
         <div className="empty-state">
@@ -744,6 +782,47 @@ function AutomationsPage({
           Automations react to events only and run with the responsible
           member's permissions.
         </p>
+      )}
+      {view === "automations" && allAutomations.length > 0 && (
+        <div className="view-toolbar">
+          <div className="view-toolbar-group">
+            <label className="search">
+              <MagnifyingGlass size={15} aria-hidden="true" />
+              <input
+                type="search"
+                aria-label="Search automations"
+                placeholder="Search automations…"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </label>
+          </div>
+          <div className="view-toolbar-group">
+            <div className="segmented" role="group" aria-label="Filter automations by status">
+              <button
+                type="button"
+                aria-pressed={statusFilter === "all"}
+                onClick={() => setStatusFilter("all")}
+              >
+                All ({allAutomations.length})
+              </button>
+              <button
+                type="button"
+                aria-pressed={statusFilter === "enabled"}
+                onClick={() => setStatusFilter("enabled")}
+              >
+                Enabled ({enabledAutomationCount})
+              </button>
+              <button
+                type="button"
+                aria-pressed={statusFilter === "disabled"}
+                onClick={() => setStatusFilter("disabled")}
+              >
+                Disabled ({disabledAutomationCount})
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {view === "recipes" && (
         <p className="view-description">

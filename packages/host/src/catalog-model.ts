@@ -50,6 +50,85 @@ export const CATALOG_CATEGORIES: readonly { id: AppCategory; label: string }[] =
     }));
 
 export type CatalogFilter = "all" | "starter" | AppCategory;
+export type CatalogSortMode = "featured" | "name" | "enabled";
+export type CatalogStatusFilter = "all" | "enabled" | "available";
+
+export interface CatalogOperatingMode {
+  readonly id: string;
+  readonly label: string;
+  readonly headline: string;
+  readonly description: string;
+  readonly appIds: readonly string[];
+}
+
+export const CATALOG_OPERATING_MODES: readonly CatalogOperatingMode[] = [
+  {
+    id: "agency",
+    label: "Agency OS",
+    headline: "an agency OS",
+    description:
+      "Track client pipelines, project delivery, shared playbooks, and executive reporting in one workspace.",
+    appIds: ["crm", "projects", "documents", "inbox", "reports"],
+  },
+  {
+    id: "support",
+    label: "Support desk",
+    headline: "a support desk",
+    description:
+      "Run shared email queues, SLA workflows, business memory replies, and approval-gated AI assistance.",
+    appIds: ["support", "inbox", "memory", "automations", "agents"],
+  },
+  {
+    id: "revenue",
+    label: "Revenue engine",
+    headline: "a revenue engine",
+    description:
+      "Unify companies, deals, meetings, shared inbox follow-ups, and automated pipeline handoffs.",
+    appIds: ["crm", "calendar", "inbox", "reports", "automations"],
+  },
+  {
+    id: "engineering",
+    label: "Engineering hub",
+    headline: "an engineering hub",
+    description:
+      "Connect issues, pull requests, operational alerts, living specs, and event-driven automations.",
+    appIds: ["projects", "github", "ops", "documents", "automations"],
+  },
+  {
+    id: "ai-ops",
+    label: "AI operations",
+    headline: "an AI operations center",
+    description:
+      "Combine structured Business Memory, autonomous agents, event automations, and external apps.",
+    appIds: ["agents", "memory", "automations", "ops", "remote-plugins"],
+  },
+];
+
+export function sortCatalogApps(
+  apps: readonly WorkspaceAppView[],
+  sort: CatalogSortMode,
+): WorkspaceAppView[] {
+  const copy = [...apps];
+  if (sort === "name") {
+    return copy.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  if (sort === "enabled") {
+    return copy.sort(
+      (a, b) =>
+        Number(b.enabled) - Number(a.enabled) || a.name.localeCompare(b.name),
+    );
+  }
+  return copy;
+}
+
+export function filterCatalogAppsByStatus(
+  apps: readonly WorkspaceAppView[],
+  status: CatalogStatusFilter,
+): WorkspaceAppView[] {
+  if (status === "enabled") return apps.filter((app) => app.enabled);
+  if (status === "available") return apps.filter((app) => !app.enabled);
+  return [...apps];
+}
 
 export interface CatalogConfigDraft {
   configValues: Record<string, string | boolean>;

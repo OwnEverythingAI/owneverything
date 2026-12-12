@@ -13,17 +13,20 @@ import {
 import { useRouter } from "@tanstack/react-router";
 import { ArrowCircleUp } from "@phosphor-icons/react/ArrowCircleUp";
 import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
+import { GearSix } from "@phosphor-icons/react/GearSix";
 import { Info } from "@phosphor-icons/react/Info";
 import { MagnifyingGlass } from "@phosphor-icons/react/MagnifyingGlass";
 import { Plugs } from "@phosphor-icons/react/Plugs";
 import { PlugsConnected } from "@phosphor-icons/react/PlugsConnected";
 import { Plus } from "@phosphor-icons/react/Plus";
+import { Sparkle } from "@phosphor-icons/react/Sparkle";
 import { SquaresFour } from "@phosphor-icons/react/SquaresFour";
 import { Star } from "@phosphor-icons/react/Star";
 import { Tag } from "@phosphor-icons/react/Tag";
 import { Warning } from "@phosphor-icons/react/Warning";
 import { WarningCircle } from "@phosphor-icons/react/WarningCircle";
 import { X } from "@phosphor-icons/react/X";
+import { Switch } from "@owneverything/ui";
 import { z } from "zod";
 import {
   ExternalAppCatalogState,
@@ -62,6 +65,7 @@ import {
 import {
   APP_CATEGORY_LABELS,
   CATALOG_CATEGORIES,
+  CATALOG_OPERATING_MODES,
   CatalogDiffUpdateResponse,
   CatalogInspectEntryResponse,
   CatalogListResponse,
@@ -77,12 +81,17 @@ import {
   extractHttpToolApprovalOverrides,
   extractInboundWebhookEventOptions,
   filterCatalogApps,
+  filterCatalogAppsByStatus,
   filterCuratedCatalogEntries,
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
+  sortCatalogApps,
   type CatalogConfigDraft,
   type CatalogFilter,
+  type CatalogOperatingMode,
+  type CatalogSortMode,
+  type CatalogStatusFilter,
   type ExternalAppManifestDiffView,
 } from "./catalog-model.ts";
 import { useHostContext, type WorkspaceStatus } from "./context.ts";
@@ -91,6 +100,7 @@ import { WorkspaceDialog } from "./shell/workspace-dialog.tsx";
 export {
   APP_CATEGORY_LABELS,
   CATALOG_CATEGORIES,
+  CATALOG_OPERATING_MODES,
   CatalogDiffUpdateResponse,
   CatalogInspectEntryResponse,
   CatalogListResponse,
@@ -107,12 +117,17 @@ export {
   extractHttpToolApprovalOverrides,
   extractInboundWebhookEventOptions,
   filterCatalogApps,
+  filterCatalogAppsByStatus,
   filterCuratedCatalogEntries,
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
+  sortCatalogApps,
   type CatalogConfigDraft,
   type CatalogFilter,
+  type CatalogOperatingMode,
+  type CatalogSortMode,
+  type CatalogStatusFilter,
   type CuratedPackToolSummary,
   type CustomTrustReviewSummary,
   type CustomTrustReviewTool,
@@ -905,6 +920,12 @@ export function CatalogContent({
   const [query, setQuery] = useState("");
   const [localView, setLocalView] = useState<CatalogView>("all");
   const [packCategory, setPackCategory] = useState<AppCategory | "all">("all");
+  const [statusFilter, setStatusFilter] = useState<CatalogStatusFilter>("all");
+  const [sortMode, setSortMode] = useState<CatalogSortMode>("featured");
+  const [previewModeId, setPreviewModeId] = useState<string>(
+    CATALOG_OPERATING_MODES[0]!.id,
+  );
+  const [activeModeId, setActiveModeId] = useState<string | null>(null);
   const [busyAppId, setBusyAppId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -1197,16 +1218,42 @@ export function CatalogContent({
     if (linkedView) linkedView.replace(next === "all" ? {} : { view: next });
     else setLocalView(next);
     setPackCategory("all");
+    setActiveModeId(null);
     // A message about the last action does not follow into another view.
     setNotice("");
     if (!listFailed) setError("");
     navigation?.close();
   }
 
-  const filteredApps = useMemo(
+  const activeMode = useMemo(
+    () =>
+      CATALOG_OPERATING_MODES.find((mode) => mode.id === activeModeId) ?? null,
+    [activeModeId],
+  );
+  const heroMode = useMemo(
+    () =>
+      activeMode ??
+      CATALOG_OPERATING_MODES.find((mode) => mode.id === previewModeId) ??
+      CATALOG_OPERATING_MODES[0]!,
+    [activeMode, previewModeId],
+  );
+  const baseFilteredApps = useMemo(
     () => filterCatalogApps(apps, query, filter),
     [apps, query, filter],
   );
+  const filteredApps = useMemo(() => {
+    const modeFiltered =
+      view === "all" && activeMode
+        ? baseFilteredApps.filter((app) => activeMode.appIds.includes(app.id))
+        : baseFilteredApps;
+    const statusFiltered = filterCatalogAppsByStatus(modeFiltered, statusFilter);
+    return sortCatalogApps(statusFiltered, sortMode);
+  }, [baseFilteredApps, view, activeMode, statusFilter, sortMode]);
+  const enabledAppCount = useMemo(
+    () => baseFilteredApps.filter((app) => app.enabled).length,
+    [baseFilteredApps],
+  );
+  const availableAppCount = baseFilteredApps.length - enabledAppCount;
 
   // The search runs over every list, so a view with no match can point to one that has some.
   const matchingEntries = useMemo(
@@ -2126,6 +2173,51 @@ export function CatalogContent({
     );
   };
 
+  const appToolbarControls =
+    view !== "library" && view !== "installed" ? (
+      <>
+        <div
+          className="segmented"
+          role="group"
+          aria-label="Filter apps by status"
+        >
+          <button
+            type="button"
+            aria-pressed={statusFilter === "all"}
+            onClick={() => setStatusFilter("all")}
+          >
+            All ({baseFilteredApps.length})
+          </button>
+          <button
+            type="button"
+            aria-pressed={statusFilter === "enabled"}
+            onClick={() => setStatusFilter("enabled")}
+          >
+            Enabled ({enabledAppCount})
+          </button>
+          <button
+            type="button"
+            aria-pressed={statusFilter === "available"}
+            onClick={() => setStatusFilter("available")}
+          >
+            Available ({availableAppCount})
+          </button>
+        </div>
+        <select
+          className={`quiet${sortMode === "featured" ? "" : " is-active"}`}
+          aria-label="Sort apps"
+          value={sortMode}
+          onChange={(event) =>
+            setSortMode(event.target.value as CatalogSortMode)
+          }
+        >
+          <option value="featured">Sort: Featured</option>
+          <option value="enabled">Sort: Enabled first</option>
+          <option value="name">Sort: A–Z</option>
+        </select>
+      </>
+    ) : null;
+
   return (
     <section className="module-page catalog-page" aria-labelledby="catalog-title">
       {navigation ? (
@@ -2152,8 +2244,11 @@ export function CatalogContent({
           )}
           <div className="view-toolbar">
             <div className="view-toolbar-group">{search}</div>
-            {categoryFilter && (
-              <div className="view-toolbar-group">{categoryFilter}</div>
+            {(categoryFilter || appToolbarControls) && (
+              <div className="view-toolbar-group">
+                {categoryFilter}
+                {appToolbarControls}
+              </div>
             )}
           </div>
         </>
@@ -2198,6 +2293,57 @@ export function CatalogContent({
             <Info aria-hidden="true" />
             <span>{readOnlyReason}</span>
           </p>
+        )}
+
+        {view === "all" && !searched && (
+          <section className="catalog-hero" aria-label="Workspace modes">
+            <div className="catalog-hero-copy">
+              <p className="catalog-hero-eyebrow">
+                <Sparkle size={13} weight="fill" aria-hidden="true" />
+                <span>Modular workspace runtime</span>
+              </p>
+              <h2 className="catalog-hero-title">
+                Turn OwnEverything into{" "}
+                <span className="catalog-hero-accent">{heroMode.headline}</span>
+              </h2>
+              <p className="catalog-hero-subtitle">{heroMode.description}</p>
+            </div>
+            <div className="catalog-mode-chips" role="group" aria-label="Operating modes">
+              <button
+                type="button"
+                className={`catalog-mode-chip${activeModeId === null ? " is-active" : ""}`}
+                aria-pressed={activeModeId === null}
+                onClick={() => setActiveModeId(null)}
+              >
+                All apps
+              </button>
+              {CATALOG_OPERATING_MODES.map((mode) => {
+                const enabledInMode = apps.filter(
+                  (app) => app.enabled && mode.appIds.includes(app.id),
+                ).length;
+                const isSelected = activeModeId === mode.id;
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    className={`catalog-mode-chip${isSelected ? " is-active" : ""}`}
+                    aria-pressed={isSelected}
+                    onMouseEnter={() => setPreviewModeId(mode.id)}
+                    onFocus={() => setPreviewModeId(mode.id)}
+                    onClick={() => {
+                      setPreviewModeId(mode.id);
+                      setActiveModeId(isSelected ? null : mode.id);
+                    }}
+                  >
+                    <span>{mode.label}</span>
+                    <span className="catalog-mode-count">
+                      {enabledInMode}/{mode.appIds.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
         )}
 
         {view === "library" ? (
@@ -2269,22 +2415,49 @@ export function CatalogContent({
                         {entry.description}
                       </p>
                       {canManage && externalAppsSupported && (
-                        <div className="catalog-card-actions catalog-actions">
-                          {/* One button, so focus has somewhere to return once the pack is connected. */}
-                          <button
-                            type="button"
-                            className={installed ? "quiet" : undefined}
-                            aria-describedby={titleId}
-                            disabled={controlsDisabled}
-                            onClick={() =>
-                              installed
-                                ? openExternalDetails(installed)
-                                : void openCuratedConnect(entry)
-                            }
-                          >
-                            {installed ? "Configure" : "Connect"}
-                          </button>
-                        </div>
+                        <footer className="catalog-card-footer">
+                          <span className="catalog-card-publisher">
+                            {TRUST_TIER_LABELS[entry.trustTier]}
+                          </span>
+                          <div className="catalog-card-controls">
+                            {installed ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="quiet"
+                                  aria-describedby={titleId}
+                                  disabled={controlsDisabled}
+                                  onClick={() => openExternalDetails(installed)}
+                                >
+                                  <GearSix size={14} aria-hidden="true" />
+                                  Configure
+                                </button>
+                                <Switch
+                                  checked={installed.enabled}
+                                  busy={busyAppId === installed.id}
+                                  disabled={
+                                    controlsDisabled &&
+                                    busyAppId !== installed.id
+                                  }
+                                  label={`${installed.enabled ? "Disable" : "Enable"} ${installed.name}`}
+                                  describedBy={titleId}
+                                  onCheckedChange={() =>
+                                    void toggleExternalApp(installed)
+                                  }
+                                />
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                aria-describedby={titleId}
+                                disabled={controlsDisabled}
+                                onClick={() => void openCuratedConnect(entry)}
+                              >
+                                Connect
+                              </button>
+                            )}
+                          </div>
+                        </footer>
                       )}
                     </article>
                   </li>
@@ -2383,28 +2556,32 @@ export function CatalogContent({
                           <code>{baseUrl}</code>
                         </p>
                       )}
-                      {/* Disable, health and removal are in the panel that Configure opens. */}
-                      <div className="catalog-card-actions catalog-actions">
-                        {!extApp.enabled && (
+                      <footer className="catalog-card-footer">
+                        <span className="catalog-card-publisher">
+                          {TRUST_TIER_LABELS[extApp.trustTier ?? "custom"]} · v
+                          {extApp.version}
+                        </span>
+                        <div className="catalog-card-controls">
                           <button
                             type="button"
+                            className="quiet"
                             aria-describedby={titleId}
                             disabled={controlsDisabled}
-                            onClick={() => void toggleExternalApp(extApp)}
+                            onClick={() => openExternalDetails(extApp)}
                           >
-                            {isBusy ? "Enabling…" : "Enable"}
+                            <GearSix size={14} aria-hidden="true" />
+                            Configure
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="quiet"
-                          aria-describedby={titleId}
-                          disabled={controlsDisabled}
-                          onClick={() => openExternalDetails(extApp)}
-                        >
-                          Configure
-                        </button>
-                      </div>
+                          <Switch
+                            checked={extApp.enabled}
+                            busy={isBusy}
+                            disabled={controlsDisabled && !isBusy}
+                            label={`${extApp.enabled ? "Disable" : "Enable"} ${extApp.name}`}
+                            describedBy={titleId}
+                            onCheckedChange={() => void toggleExternalApp(extApp)}
+                          />
+                        </div>
+                      </footer>
                     </article>
                   </li>
                 );
@@ -2412,8 +2589,27 @@ export function CatalogContent({
             </ul>
           )
         ) : filteredApps.length === 0 ? (
-          loading ? null : (
+          loading ? null : searched ? (
             noMatches("apps")
+          ) : (
+            <div className="empty-state">
+              <SquaresFour aria-hidden="true" />
+              <h2>No apps match these filters</h2>
+              <p>
+                Clear the status or operating-mode filter to see all apps in
+                this view.
+              </p>
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  setStatusFilter("all");
+                  setActiveModeId(null);
+                }}
+              >
+                Reset filters
+              </button>
+            </div>
           )
         ) : (
           <ul className="catalog-grid" aria-label="Workspace apps">
@@ -2452,44 +2648,35 @@ export function CatalogContent({
                       </span>
                     </header>
                     <p className="catalog-card-description">{app.description}</p>
-                    {/* An enabled app is disabled from its Configure panel; one without settings keeps Disable here. */}
-                    {canManage && (
-                      <div className="catalog-card-actions catalog-actions">
-                        {!app.enabled && (
-                          <button
-                            type="button"
-                            aria-describedby={titleId}
-                            disabled={controlsDisabled}
-                            onClick={() => void toggleApp(app)}
-                          >
-                            {isBusy ? "Enabling…" : "Enable"}
-                          </button>
-                        )}
-                        {app.fields.length > 0 ? (
-                          <button
-                            type="button"
-                            className="quiet"
-                            aria-describedby={titleId}
-                            disabled={controlsDisabled}
-                            onClick={() => openConfigure(app)}
-                          >
-                            Configure
-                          </button>
-                        ) : (
-                          app.enabled && (
+                    <footer className="catalog-card-footer">
+                      <span className="catalog-card-publisher">
+                        OwnEverything · Built-in
+                      </span>
+                      {canManage && (
+                        <div className="catalog-card-controls">
+                          {app.fields.length > 0 && (
                             <button
                               type="button"
-                              className="quiet danger"
+                              className="quiet"
                               aria-describedby={titleId}
                               disabled={controlsDisabled}
-                              onClick={() => void toggleApp(app)}
+                              onClick={() => openConfigure(app)}
                             >
-                              {isBusy ? "Disabling…" : "Disable"}
+                              <GearSix size={14} aria-hidden="true" />
+                              Configure
                             </button>
-                          )
-                        )}
-                      </div>
-                    )}
+                          )}
+                          <Switch
+                            checked={app.enabled}
+                            busy={isBusy}
+                            disabled={controlsDisabled && !isBusy}
+                            label={`${app.enabled ? "Disable" : "Enable"} ${app.name}`}
+                            describedBy={titleId}
+                            onCheckedChange={() => void toggleApp(app)}
+                          />
+                        </div>
+                      )}
+                    </footer>
                   </article>
                 </li>
               );

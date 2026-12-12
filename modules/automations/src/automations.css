@@ -158,3 +158,9 @@
   height: 1px;
   background: var(--border);
 }
+
+.automations-toggle-col {
+  width: 56px;
+  text-align: right;
+  vertical-align: middle;
+}
