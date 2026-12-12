@@ -7,7 +7,11 @@
 import postgres from 'postgres';
 export type { EventBus, EventHandler, PublishOptions, Subscription } from './events/bus.ts';
 export { InMemoryEventBus } from './events/in-memory.ts';
-export { PostgresOutboxEventBus, type OutboxOptions } from './events/postgres-outbox.ts';
+export {
+  PostgresOutboxEventBus,
+  type OutboxMode,
+  type OutboxOptions,
+} from './events/postgres-outbox.ts';
 export { PluginRegistry } from './plugins/registry.ts';
 export { PortRegistry } from './plugins/ports.ts';
 export {
@@ -22,6 +26,7 @@ export {
   runScheduledJobs,
   type ScheduledJob,
   type ScheduledJobDefinition,
+  type ScheduledJobWakeContext,
 } from './plugins/schedules.ts';
 export {
   WorkerLoopRegistry,
@@ -33,6 +38,7 @@ export {
   type WorkerLoopReadiness,
   type WorkerLoopRunResult,
   type WorkerLoopStatus,
+  type WorkerLoopWakeContext,
 } from './plugins/workers.ts';
 export {
   createDb,
@@ -40,6 +46,7 @@ export {
   resolveMigrationsFolder,
   withMigrationAdvisoryLock,
   withMigrationsDir,
+  type CreateDbOptions,
   type Db,
   type DbExecutor,
 } from './db/index.ts';

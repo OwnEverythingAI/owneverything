@@ -32,7 +32,7 @@ import {
 } from "@owneverything/contracts";
 import { prompts } from "./ask-ai.ts";
 import { events, manifest, MemoryChanged } from "./index.ts";
-import { channels, entries, entryRevisions, messages, threads } from "./schema.ts";
+import { channels, entries, entryRevisions, messages, replies, threads } from "./schema.ts";
 import { migrateMemory } from "./migrate.ts";
 import { installEntries } from "./entries.ts";
 import { installReplies } from "./replies.ts";
@@ -817,6 +817,38 @@ export function createMemoryServerPlugin(
                 reason:
                   "Slack outbound port is not configured (OWNEVERYTHING_SLACK_TEAM_ID / OWNEVERYTHING_SLACK_BOT_TOKEN)",
               };
+        },
+        async nextWakeAt({ db, organizationId, ports }) {
+          if (!config.rolePermissions || !ports.get(MemoryOutboundPort)) {
+            return null;
+          }
+          const [queued] = await db
+            .select({ id: replies.id })
+            .from(replies)
+            .where(
+              and(
+                eq(replies.organizationId, organizationId),
+                eq(replies.status, "queued"),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+
+          const [row] = await db
+            .select({
+              nextLease: sql<string | null>`min(${replies.leaseExpiresAt})`,
+            })
+            .from(replies)
+            .where(
+              and(
+                eq(replies.organizationId, organizationId),
+                eq(replies.status, "sending"),
+                isNotNull(replies.leaseExpiresAt),
+              ),
+            );
+          if (!row?.nextLease) return null;
+          const ms = Date.parse(row.nextLease);
+          return Number.isNaN(ms) ? null : new Date(ms);
         },
         runOnce({ runtime, ports, organizationId, signal }) {
           return runMemoryReplyOnce({ runtime, ports }, organizationId, {

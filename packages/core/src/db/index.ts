@@ -16,11 +16,37 @@ export type Db = PostgresJsDatabase<typeof coreSchema>;
  */
 export type DbExecutor = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
 
-export function createDb(connectionString: string): {
+export type CreateDbOptions = NonNullable<Parameters<typeof postgres>[1]>;
+
+function isPoolerConnection(connectionString: string): boolean {
+  if (process.env["DATABASE_POOLER"] === "1") {
+    return true;
+  }
+  try {
+    return new URL(connectionString).hostname.toLowerCase().includes("-pooler");
+  } catch {
+    return false;
+  }
+}
+
+export function createDb(
+  connectionString: string,
+  options: CreateDbOptions = {},
+): {
   db: Db;
   close: () => Promise<void>;
 } {
-  const client = postgres(connectionString, { max: 10 });
+  const resolvedPrepare =
+    options.prepare !== undefined
+      ? options.prepare
+      : isPoolerConnection(connectionString)
+        ? false
+        : undefined;
+  const client = postgres(connectionString, {
+    max: 10,
+    ...options,
+    ...(resolvedPrepare !== undefined ? { prepare: resolvedPrepare } : {}),
+  });
   const db = drizzle(client, { schema: coreSchema });
   return { db, close: () => client.end() };
 }

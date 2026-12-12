@@ -64,11 +64,12 @@ export async function runWorkerCli(
         };
         process.once("SIGINT", onSignal);
         process.once("SIGTERM", onSignal);
-        platform.events.start();
+        platform.events.start({ mode: "poll" });
         if (organizationId) {
-          platform.jobs.start(organizationId);
+          platform.jobs.start(organizationId, { mode: "poll" });
           platform.workers.start(organizationId, {
             signal: stopController.signal,
+            mode: "poll",
           });
         } else if (
           platform.jobs.list().length ||

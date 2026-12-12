@@ -186,5 +186,24 @@ export function installDashboard({
     action: "support.sla.sweep",
     intervalMs: slaSweepIntervalMs,
     permissions: ["support:sla"],
+    async nextWakeAt({ db, organizationId }) {
+      const [row] = await db
+        .select({
+          firstDue: sql<string | null>`min(${tickets.firstResponseDueAt}) filter (where ${tickets.firstRespondedAt} is null and ${tickets.firstResponseBreachedAt} is null and ${tickets.firstResponseDueAt} is not null)`,
+          resolutionDue: sql<string | null>`min(${tickets.resolutionDueAt}) filter (where ${tickets.resolutionBreachedAt} is null and ${tickets.resolutionDueAt} is not null)`,
+        })
+        .from(tickets)
+        .where(
+          and(
+            eq(tickets.organizationId, organizationId),
+            sql`${tickets.statusCategory} not in ('resolved', 'closed')`,
+            isNull(tickets.slaPausedAt),
+          ),
+        );
+      const candidates = [row?.firstDue, row?.resolutionDue]
+        .map((v) => (v ? Date.parse(v) : Number.NaN))
+        .filter((ms) => !Number.isNaN(ms));
+      return candidates.length ? new Date(Math.min(...candidates)) : null;
+    },
   });
 }

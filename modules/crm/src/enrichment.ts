@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   CompanyDomain,
@@ -752,6 +752,24 @@ export function installEnrichment({
     idleIntervalMs: 500,
     busyIntervalMs: 50,
     readiness: () => ({ ready: true }),
+    async nextWakeAt({ db, organizationId }) {
+      const [row] = await db
+        .select({
+          nextAt: sql<Date | string | null>`min(${crmEnrichmentJobs.leaseExpiresAt})`,
+        })
+        .from(crmEnrichmentJobs)
+        .where(
+          and(
+            eq(crmEnrichmentJobs.organizationId, organizationId),
+            eq(crmEnrichmentJobs.status, "running"),
+            isNotNull(crmEnrichmentJobs.leaseExpiresAt),
+          ),
+        );
+      const raw = row?.nextAt;
+      if (!raw) return null;
+      const parsed = raw instanceof Date ? raw : new Date(raw);
+      return Number.isNaN(parsed.getTime()) ? null : parsed;
+    },
     runOnce: async (workerCtx) => {
       const claimed = await workerCtx.db.transaction(async (tx) => {
         const rows = (await tx.execute(sql`

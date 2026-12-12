@@ -1,7 +1,14 @@
 import { appIdForPlugin } from "@owneverything/contracts";
 import type { ActionRuntime } from "../actions/runtime.ts";
+import type { Db } from "../db/index.ts";
 import { listEnabledAppIds } from "../workspace/apps.ts";
 import type { PluginRegistry } from "./registry.ts";
+
+export interface ScheduledJobWakeContext {
+  readonly db: Db;
+  readonly organizationId: string;
+  readonly lastRunAt?: Date;
+}
 
 /**
  * A periodic action run by the worker that delivers the outbox (ADR 0003's
@@ -17,6 +24,15 @@ export interface ScheduledJobDefinition {
   readonly intervalMs: number;
   /** Permissions for the job's service principal; each must be declared by the plugin manifest. */
   readonly permissions: readonly string[];
+  /**
+   * Optional embedded-mode wake predictor. Return the next `Date` when work
+   * is expected (e.g. `new Date(0)` if work is due now), or `null` when idle
+   * with no upcoming scheduled work (issuing zero timers/DB queries until the
+   * next relevant mutation commits).
+   */
+  nextWakeAt?(
+    context: ScheduledJobWakeContext,
+  ): Promise<Date | null> | Date | null;
 }
 export interface ScheduledJob extends ScheduledJobDefinition {
   readonly plugin: string;

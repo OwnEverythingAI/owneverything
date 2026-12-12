@@ -5,6 +5,12 @@ import { listEnabledAppIds } from "../workspace/apps.ts";
 import type { PortRegistry } from "./ports.ts";
 import type { PluginRegistry } from "./registry.ts";
 
+export interface WorkerLoopWakeContext {
+  readonly db: Db;
+  readonly organizationId: string;
+  readonly ports: PortRegistry;
+}
+
 export interface WorkerLoopContext {
   readonly db: Db;
   readonly runtime: ActionRuntime;
@@ -36,6 +42,19 @@ export interface WorkerLoopDefinition {
   readonly idleIntervalMs?: number;
   /** Delay in ms after doing work before the next poll. Defaults to 250 (minimum 0). */
   readonly busyIntervalMs?: number;
+  /**
+   * Cross-plugin action names (e.g. `["workspace.externalTool.invoke"]`) that
+   * enqueue work for this loop so `onMutationCommitted` (and approved
+   * `workspace.approval.approve`/`batchApprove` executions) wake it immediately.
+   */
+  readonly wakeActions?: readonly string[];
+  /**
+   * Optional embedded-mode wake predictor. Return the next `Date` when a
+   * future scheduled item or lease expiry becomes due, or `null` when idle.
+   */
+  nextWakeAt?(
+    context: WorkerLoopWakeContext,
+  ): Promise<Date | null> | Date | null;
 }
 
 export interface RegisteredWorkerLoop extends WorkerLoopDefinition {

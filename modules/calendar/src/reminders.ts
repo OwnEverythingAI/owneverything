@@ -1,8 +1,9 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, inArray, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
   createNotifications,
+  workspaceNotifications,
   workspaceRole,
   type ServerPlugin,
 } from "@owneverything/core";
@@ -142,5 +143,60 @@ export function registerReminderActions({
     action: "calendar.reminder.deliver",
     intervalMs: 60_000,
     permissions: ["calendar:remind"],
+    async nextWakeAt({ db, organizationId, lastRunAt }) {
+      const ids = (
+        await db
+          .select({ id: calendars.id })
+          .from(calendars)
+          .where(eq(calendars.organizationId, organizationId))
+      ).map((row) => row.id);
+      if (!ids.length) return null;
+      const nowMs = Date.now();
+      const { rows } = await loadOccurrences(
+        db,
+        organizationId,
+        { calendarIds: ids, withReminders: true },
+        nowMs,
+        nowMs + MAX_OFFSET_MS + 365 * DAY_MS,
+        500,
+      );
+      const lastRunMs = lastRunAt?.getTime();
+      const candidates: { triggerMs: number; dedupKey: string }[] = [];
+      for (const { event, occurrence } of rows) {
+        if (event.reminderMinutes === null) continue;
+        if (nowMs >= occurrence.endMs) continue;
+        const triggerMs = occurrence.startMs - event.reminderMinutes * 60_000;
+        if (lastRunMs !== undefined && triggerMs <= lastRunMs) continue;
+        candidates.push({
+          triggerMs,
+          dedupKey: `reminder:${event.id}:${occurrence.occurrenceDate}:${event.reminderMinutes}`,
+        });
+      }
+      if (!candidates.length) return null;
+      const dedupKeys = [...new Set(candidates.map((c) => c.dedupKey))];
+      const recorded = new Set<string>();
+      for (let i = 0; i < dedupKeys.length; i += 500) {
+        const batch = dedupKeys.slice(i, i + 500);
+        const existing = await db
+          .select({ dedupKey: workspaceNotifications.dedupKey })
+          .from(workspaceNotifications)
+          .where(
+            and(
+              eq(workspaceNotifications.organizationId, organizationId),
+              eq(workspaceNotifications.source, "calendar"),
+              inArray(workspaceNotifications.dedupKey, batch),
+            ),
+          );
+        for (const row of existing) recorded.add(row.dedupKey);
+      }
+      let earliestMs: number | null = null;
+      for (const candidate of candidates) {
+        if (recorded.has(candidate.dedupKey)) continue;
+        if (earliestMs === null || candidate.triggerMs < earliestMs) {
+          earliestMs = candidate.triggerMs;
+        }
+      }
+      return earliestMs === null ? null : new Date(earliestMs);
+    },
   });
 }

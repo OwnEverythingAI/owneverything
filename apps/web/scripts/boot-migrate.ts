@@ -19,7 +19,8 @@ const AUTH_ENV_KEYS = [
 export async function bootMigrate(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ migrated: boolean; reason?: "demo" }> {
-  const databaseUrl = env["DATABASE_URL"]?.trim();
+  const migrationUrl =
+    env["DATABASE_DIRECT_URL"]?.trim() || env["DATABASE_URL"]?.trim();
   const hasAuthConfig = AUTH_ENV_KEYS.some((key) => env[key] !== undefined);
   if (hasAuthConfig) {
     try {
@@ -36,14 +37,14 @@ export async function bootMigrate(
       }
       throw error;
     }
-    if (!databaseUrl) {
+    if (!migrationUrl) {
       throw new Error(
         "DATABASE_URL is required when authentication is configured",
       );
     }
   }
 
-  if (!databaseUrl) {
+  if (!migrationUrl) {
     return { migrated: false, reason: "demo" };
   }
 
@@ -58,8 +59,8 @@ export async function bootMigrate(
       ? siblingMigrationsDir
       : undefined);
 
-  await withMigrationAdvisoryLock(databaseUrl, async () => {
-    const platform = createPlatform(databaseUrl, serverHost.plugins);
+  await withMigrationAdvisoryLock(migrationUrl, async () => {
+    const platform = createPlatform(migrationUrl, serverHost.plugins);
     try {
       await platform.migrate(migrationsDir ? { migrationsDir } : undefined);
     } finally {
