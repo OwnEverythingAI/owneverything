@@ -8,6 +8,13 @@
       "when": 1793415833700,
       "tag": "0000_violet_butterfly",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797102192172,
+      "tag": "0001_slow_dragon_man",
+      "breakpoints": true
     }
   ]
 }

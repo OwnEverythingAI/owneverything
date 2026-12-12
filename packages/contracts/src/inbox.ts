@@ -1,5 +1,35 @@
 import { z } from "zod";
 import { definePort } from "./ports.ts";
+import { InboundEmail } from "./email.ts";
+
+export const InboxEmailProvider = z.enum([
+  "gmail",
+  "agentmail",
+  "resend",
+  "cloudflare",
+]);
+export type InboxEmailProvider = z.infer<typeof InboxEmailProvider>;
+
+export const InboxOutboundProvider = z.enum(["gmail", "agentmail", "resend"]);
+export type InboxOutboundProvider = z.infer<typeof InboxOutboundProvider>;
+
+export const MailAddress = z
+  .email()
+  .max(254)
+  .refine((v) => !/[\r\n]/.test(v));
+
+export const MailboxAliasRule = z.strictObject({
+  id: z.uuid(),
+  /** Full address (`sponsors@example.com`) or local-part prefix (`sponsors@` / `sponsors`). */
+  pattern: z.string().trim().min(1).max(254),
+  label: z.string().trim().min(1).max(60),
+  assigneeId: z.string().min(1).max(200).nullable().optional(),
+  initialStatus: z.enum(["open", "waiting", "resolved"]).optional(),
+  priority: z.number().int().min(0).max(1000).default(100),
+  enabled: z.boolean().default(true),
+});
+export type MailboxAliasRule = z.infer<typeof MailboxAliasRule>;
+
 export const InboxId = z.strictObject({ id: z.uuid() });
 export const InboxChange = InboxId.extend({
   expectedVersion: z.number().int().positive(),
@@ -7,6 +37,61 @@ export const InboxChange = InboxId.extend({
 export const InboxResult = z
   .object({ id: z.uuid(), version: z.number().int().positive() })
   .strip();
+
+export const ConfigureWebhookMailbox = z.strictObject({
+  id: z.uuid().optional(),
+  expectedVersion: z.number().int().positive().optional(),
+  name: z.string().trim().min(1).max(100),
+  provider: z.enum(["agentmail", "resend", "cloudflare"]),
+  outboundProvider: z.enum(["agentmail", "resend"]).nullable().optional(),
+  email: MailAddress,
+  providerInboxId: z.string().trim().min(1).max(320).nullable().optional(),
+  apiKey: z.string().trim().min(1).max(8000).optional(),
+  webhookSecret: z.string().trim().min(1).max(8000).optional(),
+  aliases: z.array(MailboxAliasRule).max(100).optional(),
+  memberIds: z.array(z.string().min(1).max(200)).max(100).optional(),
+  enabled: z.boolean().optional(),
+});
+
+export const UpdateMailboxAliases = InboxChange.extend({
+  aliases: z.array(MailboxAliasRule).max(100),
+});
+
+export const IngestInboxEmail = z.strictObject({
+  mailboxId: z.uuid(),
+  message: InboundEmail,
+  deliveredTo: z.array(z.string().max(1000)).max(100).default([]),
+  cc: z.array(z.string().max(1000)).max(100).default([]),
+});
+
+export const IngestInboxEmailResult = z.object({
+  outcome: z.enum(["recorded", "duplicate", "ignored"]),
+  threadId: z.uuid().nullable(),
+  messageId: z.uuid().nullable(),
+  matchedAlias: z.string().nullable().default(null),
+  routeTag: z.string().nullable().default(null),
+});
+
+export const InboxMessageReceivedPayload = z.object({
+  mailboxId: z.uuid(),
+  threadId: z.uuid(),
+  messageId: z.uuid(),
+  from: z.string(),
+  to: z.string(),
+  subject: z.string(),
+  matchedAlias: z.string().nullable(),
+  routeTag: z.string().nullable(),
+});
+
+export const InboxAliasRoutedPayload = z.object({
+  mailboxId: z.uuid(),
+  threadId: z.uuid(),
+  ruleId: z.uuid(),
+  matchedAlias: z.string(),
+  routeTag: z.string(),
+  assigneeId: z.string().nullable(),
+});
+
 export const MailboxRecord = z
   .object({
     id: z.uuid(),
@@ -22,10 +107,17 @@ export const MailboxRecord = z
     error: z.string().nullable(),
     syncRequested: z.boolean(),
     captureSince: z.string(),
+    provider: InboxEmailProvider.default("gmail"),
+    outboundProvider: InboxOutboundProvider.nullable().default(null),
+    providerInboxId: z.string().nullable().default(null),
+    aliases: z.array(MailboxAliasRule).default([]),
+    hasWebhookSecret: z.boolean().default(false),
+    hasApiKey: z.boolean().default(false),
   })
   .strip();
 export const InboxSetup = z.object({
   configured: z.boolean(),
+  webhookConfigured: z.boolean().default(false),
   mailboxes: z.array(MailboxRecord),
 });
 export const InboxThread = z
@@ -43,6 +135,8 @@ export const InboxThread = z
     taskId: z.uuid().nullable(),
     version: z.number().int(),
     updatedAt: z.string(),
+    matchedAlias: z.string().nullable().default(null),
+    routeTag: z.string().nullable().default(null),
   })
   .strip();
 export const InboxMessage = z
@@ -52,6 +146,7 @@ export const InboxMessage = z
     providerId: z.string(),
     from: z.string(),
     to: z.string(),
+    deliveredTo: z.string().nullable().default(null),
     subject: z.string(),
     text: z.string(),
     sentAt: z.string(),
@@ -61,19 +156,17 @@ export const InboxMessage = z
     hasAttachments: z.boolean(),
   })
   .strip();
-export const MailAddress = z
-  .email()
-  .max(254)
-  .refine((v) => !/[\r\n]/.test(v));
 export const ReplyContent = z.strictObject({
   to: MailAddress,
   body: z.string().trim().min(1).max(20000),
+  fromAddress: MailAddress.nullable().optional(),
 });
 export const InboxReply = z
   .object({
     id: z.uuid(),
     threadId: z.uuid(),
     to: z.string(),
+    fromAddress: z.string().nullable().default(null),
     body: z.string(),
     subject: z.string(),
     version: z.number().int(),

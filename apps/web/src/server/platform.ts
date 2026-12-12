@@ -1,10 +1,15 @@
+import { hkdfSync } from "node:crypto";
 import { rolePermissions } from "./role-permissions.ts";
 import { contractEvents } from "./events.ts";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
-import type { ServerPlugin, OutboxOptions } from "@owneverything/core";
-import { nangoOAuthBrokerPlugin } from "@owneverything/core";
+import {
+  nangoOAuthBrokerPlugin,
+  parseEncryptionKey,
+  type OutboxOptions,
+  type ServerPlugin,
+} from "@owneverything/core";
 import {
   corePlugins,
   createPlatform as createHostPlatform,
@@ -49,8 +54,41 @@ function safePublicUrl(
   }
 }
 
-const inboxEncryptionKey =
-  process.env["OWNEVERYTHING_INBOX_ENCRYPTION_KEY"]?.trim();
+const INBOX_ENCRYPTION_HKDF_INFO = "owneverything:inbox:encryption-v1";
+
+function deriveInboxEncryptionKey(ikm: Buffer): string {
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      Buffer.alloc(0),
+      Buffer.from(INBOX_ENCRYPTION_HKDF_INFO, "utf8"),
+      32,
+    ),
+  ).toString("base64");
+}
+
+export function resolveInboxEncryptionKey(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = env["OWNEVERYTHING_INBOX_ENCRYPTION_KEY"]?.trim();
+  if (explicit) {
+    return parseEncryptionKey(explicit, "Inbox encryption").toString("base64");
+  }
+  const appKey = env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]?.trim();
+  if (appKey) {
+    return deriveInboxEncryptionKey(
+      parseEncryptionKey(appKey, "App encryption"),
+    );
+  }
+  const authSecret = env["OWNEVERYTHING_AUTH_SECRET"]?.trim();
+  if (authSecret) {
+    return deriveInboxEncryptionKey(Buffer.from(authSecret, "utf8"));
+  }
+  return undefined;
+}
+
+const inboxEncryptionKey = resolveInboxEncryptionKey();
 const inboxGoogleClientId =
   process.env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_ID"]?.trim();
 const inboxGoogleClientSecret =

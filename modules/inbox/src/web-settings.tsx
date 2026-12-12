@@ -8,11 +8,25 @@ import {
   type ActionClient,
   type ConfirmAction,
 } from "@owneverything/core/web";
-import { InboxSetup, MailboxRecord } from "@owneverything/contracts";
+import {
+  InboxSetup,
+  MailboxAliasRule,
+  MailboxRecord,
+} from "@owneverything/contracts";
 import { Option, useMutation } from "./web-utils.ts";
 /** The workspace directory, or null until it answers. */
 type Members = z.infer<typeof Option>[] | null;
 type MailboxRow = z.infer<typeof MailboxRecord>;
+type AliasRule = z.infer<typeof MailboxAliasRule>;
+type WebhookProvider = "agentmail" | "resend" | "cloudflare";
+
+const PROVIDER_LABEL: Record<MailboxRow["provider"], string> = {
+  gmail: "Gmail",
+  agentmail: "AgentMail",
+  resend: "Resend",
+  cloudflare: "Cloudflare",
+};
+
 function State({ mailbox: m }: { mailbox: MailboxRow }) {
   return m.connected ? (
     m.enabled ? (
@@ -38,7 +52,16 @@ export function MailboxSettings({
   confirm?: ConfirmAction;
 }) {
   const mutation = useMutation(actions),
-    [name, setName] = useState("");
+    [name, setName] = useState(""),
+    [whName, setWhName] = useState(""),
+    [whProvider, setWhProvider] = useState<WebhookProvider>("agentmail"),
+    [whOutbound, setWhOutbound] = useState<"agentmail" | "resend" | "">(
+      "resend",
+    ),
+    [whEmail, setWhEmail] = useState(""),
+    [whInboxId, setWhInboxId] = useState(""),
+    [whSecret, setWhSecret] = useState(""),
+    [whApiKey, setWhApiKey] = useState("");
   const canManage = actions.permissions.includes("inbox:manage");
   // Mailboxes this member connects and shares, then the ones they only read.
   const own = setup.mailboxes.filter((m) => canManage && m.canManage);
@@ -102,6 +125,147 @@ export function MailboxSettings({
           </form>
         </section>
       )}
+      {canManage && (
+        <section
+          className="module-section"
+          aria-labelledby="inbox-webhook-add-title"
+        >
+          <div className="module-section-heading">
+            <div>
+              <h2 id="inbox-webhook-add-title">Connect webhook mailbox</h2>
+              <p>
+                Receive inbound mail via AgentMail, Resend, or Cloudflare Email
+                Routing with alias routing rules.
+              </p>
+            </div>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void mutation.run(
+                "inbox.mailbox.configureWebhook",
+                {
+                  name: whName,
+                  provider: whProvider,
+                  email: whEmail,
+                  ...(whProvider === "cloudflare"
+                    ? { outboundProvider: whOutbound || null }
+                    : {}),
+                  ...(whInboxId.trim()
+                    ? { providerInboxId: whInboxId.trim() }
+                    : {}),
+                  ...(whSecret.trim()
+                    ? { webhookSecret: whSecret.trim() }
+                    : {}),
+                  ...(whApiKey.trim() ? { apiKey: whApiKey.trim() } : {}),
+                },
+                () => {
+                  setWhName("");
+                  setWhEmail("");
+                  setWhInboxId("");
+                  setWhSecret("");
+                  setWhApiKey("");
+                  changed();
+                },
+              );
+            }}
+          >
+            <fieldset
+              className="record-fields"
+              disabled={mutation.busy || !setup.webhookConfigured}
+            >
+              <label>
+                Provider
+                <select
+                  value={whProvider}
+                  onChange={(e) =>
+                    setWhProvider(e.target.value as WebhookProvider)
+                  }
+                >
+                  <option value="agentmail">AgentMail</option>
+                  <option value="resend">Resend</option>
+                  <option value="cloudflare">Cloudflare Email Routing</option>
+                </select>
+              </label>
+              {whProvider === "cloudflare" && (
+                <label>
+                  Outbound provider
+                  <select
+                    value={whOutbound}
+                    onChange={(e) =>
+                      setWhOutbound(
+                        e.target.value as "agentmail" | "resend" | "",
+                      )
+                    }
+                  >
+                    <option value="resend">Resend</option>
+                    <option value="agentmail">AgentMail</option>
+                    <option value="">Inbound only</option>
+                  </select>
+                </label>
+              )}
+              <label>
+                Webhook mailbox name
+                <input
+                  required
+                  maxLength={100}
+                  value={whName}
+                  onChange={(e) => setWhName(e.target.value)}
+                  placeholder="Team inbox"
+                />
+              </label>
+              <label>
+                Primary email address
+                <input
+                  type="email"
+                  required
+                  maxLength={254}
+                  value={whEmail}
+                  onChange={(e) => setWhEmail(e.target.value)}
+                  placeholder="team@example.com"
+                />
+              </label>
+              <label>
+                Provider inbox ID (optional)
+                <input
+                  maxLength={320}
+                  value={whInboxId}
+                  onChange={(e) => setWhInboxId(e.target.value)}
+                  placeholder="team@example.com"
+                />
+              </label>
+              <label>
+                Webhook signing secret
+                <input
+                  type="password"
+                  maxLength={8000}
+                  value={whSecret}
+                  onChange={(e) => setWhSecret(e.target.value)}
+                  placeholder={
+                    whProvider === "cloudflare" ? "HMAC secret" : "whsec_..."
+                  }
+                />
+              </label>
+              <label>
+                Outbound API key (optional for inbound-only)
+                <input
+                  type="password"
+                  maxLength={8000}
+                  value={whApiKey}
+                  onChange={(e) => setWhApiKey(e.target.value)}
+                  placeholder="API key"
+                />
+              </label>
+            </fieldset>
+            <button
+              className="primary"
+              disabled={mutation.busy || !setup.webhookConfigured}
+            >
+              Create webhook mailbox
+            </button>
+          </form>
+        </section>
+      )}
       {own.map((m) => (
         <Mailbox
           key={`${m.id}:${m.version}`}
@@ -109,6 +273,7 @@ export function MailboxSettings({
           mailbox={m}
           members={members}
           ready={setup.configured}
+          webhookReady={setup.webhookConfigured}
           changed={changed}
           {...(confirm ? { confirm } : {})}
         />
@@ -153,9 +318,12 @@ export function MailboxSettings({
             <tbody>
               {shared.map((m) => (
                 <tr key={m.id}>
-                  <td>{m.name}</td>
+                  <td>
+                    {m.name}{" "}
+                    <span className="badge">{PROVIDER_LABEL[m.provider]}</span>
+                  </td>
                   <td className="inbox-wide muted">
-                    {m.email ?? "No Google account"}
+                    {m.email ?? "Not configured"}
                   </td>
                   <td>
                     <State mailbox={m} />
@@ -183,6 +351,7 @@ function Mailbox({
   mailbox: m,
   members: choices,
   ready,
+  webhookReady,
   changed,
   confirm,
 }: {
@@ -190,19 +359,34 @@ function Mailbox({
   mailbox: MailboxRow;
   members: Members;
   ready: boolean;
+  webhookReady: boolean;
   changed: () => void;
   confirm?: ConfirmAction;
 }) {
   const mutation = useMutation(actions),
     [name, setName] = useState(m.name),
     [enabled, setEnabled] = useState(m.enabled),
-    [members, setMembers] = useState(m.memberIds);
+    [members, setMembers] = useState(m.memberIds),
+    [aliases, setAliases] = useState<AliasRule[]>(m.aliases ?? []),
+    [newPattern, setNewPattern] = useState(""),
+    [newLabel, setNewLabel] = useState(""),
+    [newAssignee, setNewAssignee] = useState(""),
+    [newStatus, setNewStatus] = useState<"" | "open" | "waiting" | "resolved">(
+      "",
+    ),
+    [newPriority, setNewPriority] = useState("100"),
+    [rotateWebhookSecret, setRotateWebhookSecret] = useState(""),
+    [rotateApiKey, setRotateApiKey] = useState("");
   const titleId = `inbox-mailbox-${m.id}`;
   const others = (choices ?? []).filter((c) => c.id !== m.ownerId);
   // Granted access, but no longer in the directory. Shown once it has answered.
   const unlisted = choices
     ? members.filter((id) => !choices.some((c) => c.id === id))
     : [];
+  const memberOptions = [
+    ...(choices?.filter((c) => c.id === m.ownerId) ?? []),
+    ...others,
+  ];
   return (
     <section
       className="module-section inbox-connection"
@@ -212,7 +396,11 @@ function Mailbox({
         <div>
           <h2 id={titleId}>{m.name}</h2>
           <p>
-            {m.email ?? "No Google account connected"}
+            <span className="badge">{PROVIDER_LABEL[m.provider]}</span>{" "}
+            {m.email ??
+              (m.provider === "gmail"
+                ? "No Google account connected"
+                : "No address configured")}
             {" · Captures mail from "}
             <time dateTime={m.captureSince}>
               {formatDay(new Date(m.captureSince))}
@@ -226,30 +414,39 @@ function Mailbox({
               </>
             )}
           </p>
+          {m.provider !== "gmail" && (
+            <p className="record-caption">
+              Webhook path: <code>{`/api/inbox/email/${m.provider}/${m.id}`}</code>
+              {m.hasWebhookSecret ? " · Signing secret set" : " · No signing secret"}
+              {m.hasApiKey ? " · API key set" : " · No outbound API key"}
+            </p>
+          )}
         </div>
         <div className="toolbar-actions">
           <State mailbox={m} />
-          <button
-            type="button"
-            // The next step for a new mailbox, so it stands out until it is done.
-            className={m.connected ? "quiet" : undefined}
-            disabled={mutation.busy || !ready}
-            title={
-              ready ? undefined : "Google mail is not configured on this server"
-            }
-            onClick={() =>
-              void mutation.run(
-                "inbox.oauth.start",
-                { id: m.id, expectedVersion: m.version },
-                (v) => {
-                  const { url } = z.object({ url: z.url() }).parse(v);
-                  window.location.assign(url);
-                },
-              )
-            }
-          >
-            {m.connected ? "Reconnect" : "Connect Google"}
-          </button>
+          {m.provider === "gmail" && (
+            <button
+              type="button"
+              // The next step for a new mailbox, so it stands out until it is done.
+              className={m.connected ? "quiet" : undefined}
+              disabled={mutation.busy || !ready}
+              title={
+                ready ? undefined : "Google mail is not configured on this server"
+              }
+              onClick={() =>
+                void mutation.run(
+                  "inbox.oauth.start",
+                  { id: m.id, expectedVersion: m.version },
+                  (v) => {
+                    const { url } = z.object({ url: z.url() }).parse(v);
+                    window.location.assign(url);
+                  },
+                )
+              }
+            >
+              {m.connected ? "Reconnect" : "Connect Google"}
+            </button>
+          )}
           {/* Disconnecting asks first, in the host's confirmation dialog. */}
           {m.connected && confirm && (
             <button
@@ -259,7 +456,7 @@ function Mailbox({
               onClick={async () => {
                 const request = {
                   title: "Disconnect mailbox",
-                  message: `Disconnect ${m.name}? This erases the stored Google credential, cancels queued replies and stops synchronization. Captured conversations stay readable. To withdraw Google's grant as well, revoke the app in your Google Account settings.`,
+                  message: `Disconnect ${m.name}? This erases the stored credentials, cancels queued replies and stops synchronization. Captured conversations stay readable.`,
                   confirmLabel: "Disconnect",
                   tone: "danger" as const,
                 };
@@ -299,6 +496,7 @@ function Mailbox({
               name,
               enabled,
               memberIds: members,
+              aliases,
             },
             changed,
           );
@@ -320,7 +518,7 @@ function Mailbox({
               checked={enabled}
               onChange={(e) => setEnabled(e.target.checked)}
             />
-            Enable synchronization and sending
+            Enable mail handling and sending
           </label>
           <fieldset className="inbox-share">
             <legend>Share all retained mail with these members</legend>
@@ -358,9 +556,187 @@ function Mailbox({
               </p>
             )}
           </fieldset>
+          <fieldset className="inbox-share">
+            <legend>Alias routing rules</legend>
+            {aliases.map((rule) => (
+              <div key={rule.id} className="toolbar-actions">
+                <label className="checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={rule.enabled}
+                    onChange={(e) =>
+                      setAliases((old) =>
+                        old.map((r) =>
+                          r.id === rule.id
+                            ? { ...r, enabled: e.target.checked }
+                            : r,
+                        ),
+                      )
+                    }
+                  />
+                  <span>
+                    <code>{rule.pattern}</code> →{" "}
+                    <span className="badge">{rule.label}</span> (p
+                    {rule.priority})
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() =>
+                    setAliases((old) => old.filter((r) => r.id !== rule.id))
+                  }
+                >
+                  Remove
+                </button>
+              </div>
+            ))}
+            <div className="toolbar-actions">
+              <input
+                placeholder="Pattern (e.g. sponsors@)"
+                value={newPattern}
+                onChange={(e) => setNewPattern(e.target.value)}
+              />
+              <input
+                placeholder="Tag label (e.g. sponsors)"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+              />
+              <select
+                aria-label="Alias assignee"
+                value={newAssignee}
+                onChange={(e) => setNewAssignee(e.target.value)}
+              >
+                <option value="">No default assignee</option>
+                {memberOptions.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Alias initial status"
+                value={newStatus}
+                onChange={(e) =>
+                  setNewStatus(
+                    e.target.value as "" | "open" | "waiting" | "resolved",
+                  )
+                }
+              >
+                <option value="">Default status (open)</option>
+                <option value="open">Open</option>
+                <option value="waiting">Waiting</option>
+                <option value="resolved">Resolved</option>
+              </select>
+              <input
+                type="number"
+                min={0}
+                max={1000}
+                aria-label="Alias priority"
+                value={newPriority}
+                onChange={(e) => setNewPriority(e.target.value)}
+              />
+              <button
+                type="button"
+                className="quiet"
+                onClick={() => {
+                  const pattern = newPattern.trim();
+                  const label = newLabel.trim();
+                  if (!pattern || !label) return;
+                  const parsedPriority = Number(newPriority);
+                  const priority =
+                    Number.isInteger(parsedPriority) &&
+                    parsedPriority >= 0 &&
+                    parsedPriority <= 1000
+                      ? parsedPriority
+                      : 100;
+                  setAliases((old) => [
+                    ...old,
+                    {
+                      id: crypto.randomUUID(),
+                      pattern,
+                      label,
+                      assigneeId: newAssignee || null,
+                      ...(newStatus ? { initialStatus: newStatus } : {}),
+                      priority,
+                      enabled: true,
+                    },
+                  ]);
+                  setNewPattern("");
+                  setNewLabel("");
+                  setNewAssignee("");
+                  setNewStatus("");
+                  setNewPriority("100");
+                }}
+              >
+                Add alias rule
+              </button>
+            </div>
+          </fieldset>
         </fieldset>
         <button disabled={mutation.busy}>Save mailbox</button>
       </form>
+      {m.provider !== "gmail" && m.email && webhookReady && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!rotateWebhookSecret.trim() && !rotateApiKey.trim()) return;
+            void mutation.run(
+              "inbox.mailbox.configureWebhook",
+              {
+                id: m.id,
+                expectedVersion: m.version,
+                name: m.name,
+                provider: m.provider,
+                email: m.email,
+                ...(rotateWebhookSecret.trim()
+                  ? { webhookSecret: rotateWebhookSecret.trim() }
+                  : {}),
+                ...(rotateApiKey.trim()
+                  ? { apiKey: rotateApiKey.trim() }
+                  : {}),
+              },
+              () => {
+                setRotateWebhookSecret("");
+                setRotateApiKey("");
+                changed();
+              },
+            );
+          }}
+        >
+          <fieldset className="record-fields" disabled={mutation.busy}>
+            <label>
+              Rotate webhook signing secret
+              <input
+                type="password"
+                maxLength={8000}
+                value={rotateWebhookSecret}
+                onChange={(e) => setRotateWebhookSecret(e.target.value)}
+                placeholder="Leave blank to keep existing"
+              />
+            </label>
+            <label>
+              Rotate outbound API key
+              <input
+                type="password"
+                maxLength={8000}
+                value={rotateApiKey}
+                onChange={(e) => setRotateApiKey(e.target.value)}
+                placeholder="Leave blank to keep existing"
+              />
+            </label>
+          </fieldset>
+          <button
+            className="quiet"
+            disabled={
+              mutation.busy ||
+              (!rotateWebhookSecret.trim() && !rotateApiKey.trim())
+            }
+          >
+            Update credentials
+          </button>
+        </form>
+      )}
     </section>
   );
 }

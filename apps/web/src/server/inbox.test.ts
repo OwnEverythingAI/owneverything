@@ -1,21 +1,30 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  CompanyRecord,
+  EmailOutboundPort,
   InboxResult,
   InboxSetup,
   InboxThread,
   InboxThreadDetail,
   InboxProviderPort,
   PLUGIN_API_VERSION,
+  PublishedAutomation,
+  type EmailOutbound,
   type InboxProvider,
+  type OutboundEmail,
   InboxSyncPage,
 } from "@owneverything/contracts";
 import {
   actionReceipts,
+  coreSchema,
   setWorkspaceAppEnabled,
+  signStandardWebhook,
+  signTimestampedHmac,
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
@@ -24,7 +33,13 @@ import { setMembership } from "@owneverything/core/auth/admin";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { runInboxOnce } from "@owneverything/mod-inbox/worker";
 import { createInboxOAuthCallback } from "@owneverything/mod-inbox/oauth";
-import { createPlatform, defaultPlugins } from "./platform.ts";
+import { createInboxEmailWebhookHandler } from "./inbox-email.ts";
+import {
+  createPlatform,
+  defaultPlugins,
+  resolveInboxEncryptionKey,
+} from "./platform.ts";
+import { rolePermissions as webRolePermissions } from "./role-permissions.ts";
 const url = process.env.DATABASE_URL,
   skip = !url && "DATABASE_URL not set",
   key = Buffer.alloc(32, 7).toString("base64");
@@ -655,6 +670,756 @@ test(
       );
     } finally {
       await f.p.close();
+    }
+  },
+);
+
+async function waitFor(
+  check: () => Promise<boolean>,
+  timeoutMs = 4000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting after ${timeoutMs}ms`);
+    }
+    await sleep(25);
+  }
+}
+
+test(
+  "resolveInboxEncryptionKey throws on invalid explicit key and domain-separates fallback keys via HKDF",
+  () => {
+    assert.equal(resolveInboxEncryptionKey({}), undefined);
+    assert.equal(
+      resolveInboxEncryptionKey({
+        OWNEVERYTHING_INBOX_ENCRYPTION_KEY: "",
+        OWNEVERYTHING_APP_ENCRYPTION_KEY: "",
+        OWNEVERYTHING_AUTH_SECRET: "",
+      }),
+      undefined,
+    );
+
+    assert.throws(
+      () =>
+        resolveInboxEncryptionKey({
+          OWNEVERYTHING_INBOX_ENCRYPTION_KEY: "not-a-valid-32-byte-key",
+        }),
+      /Inbox encryption key/,
+    );
+
+    const appKey = Buffer.alloc(32, 11).toString("base64");
+    const fromAppKey = resolveInboxEncryptionKey({
+      OWNEVERYTHING_APP_ENCRYPTION_KEY: appKey,
+    });
+    assert.ok(fromAppKey);
+    assert.notEqual(fromAppKey, appKey);
+    assert.equal(Buffer.from(fromAppKey, "base64").length, 32);
+
+    const fromAuth = resolveInboxEncryptionKey({
+      OWNEVERYTHING_AUTH_SECRET: "test-auth-secret-for-inbox-hkdf",
+    });
+    assert.ok(fromAuth);
+    assert.notEqual(fromAuth, fromAppKey);
+    assert.equal(Buffer.from(fromAuth, "base64").length, 32);
+
+    const explicitKey = Buffer.alloc(32, 12).toString("base64");
+    assert.equal(
+      resolveInboxEncryptionKey({
+        OWNEVERYTHING_INBOX_ENCRYPTION_KEY: explicitKey,
+        OWNEVERYTHING_APP_ENCRYPTION_KEY: appKey,
+        OWNEVERYTHING_AUTH_SECRET: "ignored",
+      }),
+      explicitKey,
+    );
+  },
+);
+
+test(
+  "defaultPlugins composes Inbox + AgentMail + Gmail without PortRegistry collision",
+  async () => {
+    const p = createPlatform(
+      "postgres://unused:unused@127.0.0.1:5432/unused",
+      defaultPlugins,
+    );
+    try {
+      assert.ok(p.ports.get(EmailOutboundPort));
+      assert.ok(p.actions.get("inbox.email.ingest"));
+      assert.ok(p.actions.get("inbox.mailbox.configureWebhook"));
+      assert.ok(p.actions.get("inbox.mailbox.updateAliases"));
+    } finally {
+      await p.close();
+    }
+  },
+);
+
+test(
+  "Signed webhook route ingests AgentMail/Resend/Cloudflare mail, enforces uniform 401/413/400, routes aliases to automations, and sends replies in embedded event-driven mode without Gmail OAuth",
+  { skip },
+  async () => {
+    const sentAgentMail: OutboundEmail[] = [];
+    const sentResend: OutboundEmail[] = [];
+
+    const mockAgentMailPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-agentmail-outbound",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [EmailOutboundPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-agentmail-outbound", EmailOutboundPort, {
+          provider: "agentmail",
+          async send({ message }) {
+            sentAgentMail.push(message);
+            const id = `<am-sent-${sentAgentMail.length}@agentmail.example>`;
+            return {
+              status: "sent",
+              providerMessageId: id,
+              internetMessageId: id,
+              providerThreadId: "thr_am_reply",
+            };
+          },
+        });
+      },
+    };
+
+    const mockResendOutbound: EmailOutbound = {
+      provider: "resend",
+      async send({ message }) {
+        sentResend.push(message);
+        return {
+          status: "sent",
+          providerMessageId: `re_sent_${sentResend.length}`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+
+    // Compose defaultPlugins WITHOUT Gmail OAuth or real AgentMail network calls.
+    const p = createPlatform(
+      url!,
+      [
+        ...defaultPlugins.filter(
+          (x) =>
+            !["inbox", "inbox-gmail", "support-agentmail"].includes(
+              x.manifest.name,
+            ),
+        ),
+        createInboxServerPlugin({
+          rolePermissions: webRolePermissions,
+          encryptionKey: key,
+          resendOutbound: mockResendOutbound,
+        }),
+        mockAgentMailPlugin,
+      ],
+      { pollIntervalMs: 60_000 },
+    );
+
+    const organizationId = randomUUID();
+    const ownerId = randomUUID();
+    const editorId = randomUUID();
+    const now = new Date();
+
+    try {
+      await p.migrate();
+      await p.db.delete(coreSchema.outbox);
+
+      for (const appId of ["inbox", "automations", "crm"] as const) {
+        await setWorkspaceAppEnabled(p.db, organizationId, appId, true);
+      }
+
+      for (const [id, role, name] of [
+        [ownerId, "owner", "Webhook Owner"],
+        [editorId, "editor", "Webhook Editor"],
+      ] as const) {
+        await p.db.insert(user).values({
+          id,
+          name,
+          email: `${id}@example.test`,
+          emailVerified: false,
+          createdAt: now,
+          updatedAt: now,
+        });
+        await setMembership(p.db, organizationId, id, role);
+      }
+
+      const ownerPrincipal: Principal = {
+        organizationId,
+        actor: { kind: "user", id: ownerId },
+        permissions: [...webRolePermissions.owner],
+      };
+      const callOwner = (name: string, input: unknown) =>
+        p.runtime.execute(name, input, ownerPrincipal, randomUUID());
+
+      // Verify OWNEVERYTHING_MAX_MAILBOX_ALIASES cap blocks exceeding alias count.
+      const prevMaxAliases = process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"];
+      process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"] = "2";
+      try {
+        await assert.rejects(
+          callOwner("inbox.mailbox.configureWebhook", {
+            name: "Capped Mailbox",
+            provider: "resend",
+            email: "hello@show.example",
+            webhookSecret: `whsec_${Buffer.alloc(24, 1).toString("base64")}`,
+            apiKey: "re_test_key",
+            aliases: [
+              { id: randomUUID(), pattern: "sponsors@", label: "sponsors", priority: 10, enabled: true },
+              { id: randomUUID(), pattern: "hosts@", label: "hosts", priority: 20, enabled: true },
+              { id: randomUUID(), pattern: "support@", label: "support", priority: 30, enabled: true },
+            ],
+          }),
+          /Maximum mailbox aliases limit/,
+        );
+      } finally {
+        if (prevMaxAliases === undefined) {
+          delete process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"];
+        } else {
+          process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"] = prevMaxAliases;
+        }
+      }
+
+      const amSecret = `whsec_${Buffer.alloc(24, 2).toString("base64")}`;
+      const reSecret = `whsec_${Buffer.alloc(24, 3).toString("base64")}`;
+      const cfSecret = "cf-webhook-secret-key-2026";
+
+      const aliases = [
+        {
+          id: randomUUID(),
+          pattern: "sponsors@",
+          label: "sponsors",
+          assigneeId: editorId,
+          initialStatus: "waiting" as const,
+          priority: 10,
+          enabled: true,
+        },
+        {
+          id: randomUUID(),
+          pattern: "hosts@show.example",
+          label: "hosts",
+          assigneeId: ownerId,
+          initialStatus: "open" as const,
+          priority: 20,
+          enabled: true,
+        },
+        {
+          id: randomUUID(),
+          pattern: "support@",
+          label: "support",
+          priority: 30,
+          enabled: true,
+        },
+        {
+          id: randomUUID(),
+          pattern: "sales@",
+          label: "sales",
+          assigneeId: editorId,
+          priority: 40,
+          enabled: true,
+        },
+      ];
+
+      const amBox = InboxResult.parse(
+        await callOwner("inbox.mailbox.configureWebhook", {
+          name: "AgentMail Desk",
+          provider: "agentmail",
+          email: "desk@agentmail.example",
+          providerInboxId: "desk@agentmail.example",
+          webhookSecret: amSecret,
+          apiKey: "am_api_key_1",
+          memberIds: [editorId],
+          aliases,
+        }),
+      );
+
+      const reBox = InboxResult.parse(
+        await callOwner("inbox.mailbox.configureWebhook", {
+          name: "Resend Show",
+          provider: "resend",
+          email: "team@show.example",
+          webhookSecret: reSecret,
+          apiKey: "re_api_key_1",
+          memberIds: [editorId],
+          aliases,
+        }),
+      );
+
+      const cfBox = InboxResult.parse(
+        await callOwner("inbox.mailbox.configureWebhook", {
+          name: "Cloudflare Routing",
+          provider: "cloudflare",
+          outboundProvider: "resend",
+          email: "team@cf-show.example",
+          webhookSecret: cfSecret,
+          apiKey: "re_cf_api_key_1",
+          memberIds: [editorId],
+          aliases,
+        }),
+      );
+
+      const disabledBox = InboxResult.parse(
+        await callOwner("inbox.mailbox.configureWebhook", {
+          name: "Disabled Resend",
+          provider: "resend",
+          email: "off@show.example",
+          webhookSecret: reSecret,
+          apiKey: "re_off",
+          enabled: false,
+        }),
+      );
+
+      // Publish an automation rule subscribing to `inbox.alias.routed`.
+      PublishedAutomation.parse(
+        await callOwner("automations.automation.create", {
+          name: "Create CRM company for routed sponsor alias",
+          event: "inbox.alias.routed",
+          conditions: [
+            { field: "routeTag", operator: "equals", value: "sponsors" },
+          ],
+          action: "crm.company.create",
+          input: [{ property: "name", field: "matchedAlias" }],
+        }),
+      );
+
+      // Start embedded event-driven outbox + worker loops (no polling, no Gmail OAuth).
+      p.events.start({ mode: "event-driven" });
+      p.workers.start(organizationId, { mode: "event-driven" });
+
+      let nowMs = Date.now();
+      const hook = createInboxEmailWebhookHandler({
+        db: p.db,
+        runtime: p.runtime,
+        organizationId,
+        encryptionKey: key,
+        now: () => nowMs,
+      });
+
+      const ts = () => String(Math.floor(nowMs / 1000));
+
+      // 1. Validation & uniform 401 enumeration protection checks
+      const invalidProvider = await hook(
+        new Request("https://workspace.example.test/api/inbox/email/gmail/" + reBox.id, {
+          method: "POST",
+          body: "{}",
+        }),
+        "gmail",
+        reBox.id,
+      );
+      assert.equal(invalidProvider.status, 400);
+
+      const invalidMailboxId = await hook(
+        new Request("https://workspace.example.test/api/inbox/email/resend/not-a-uuid", {
+          method: "POST",
+          body: "{}",
+        }),
+        "resend",
+        "not-a-uuid",
+      );
+      assert.equal(invalidMailboxId.status, 400);
+
+      const oversized = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/cloudflare/${cfBox.id}`, {
+          method: "POST",
+          body: "x".repeat(1024 * 1024 + 10),
+        }),
+        "cloudflare",
+        cfBox.id,
+      );
+      assert.equal(oversized.status, 413);
+
+      const unknownMailboxResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${randomUUID()}`, {
+          method: "POST",
+          body: "{}",
+        }),
+        "resend",
+        randomUUID(),
+      );
+      assert.equal(unknownMailboxResp.status, 401);
+      assert.deepEqual(await unknownMailboxResp.json(), {
+        error: "Invalid webhook signature",
+      });
+
+      const disabledResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${disabledBox.id}`, {
+          method: "POST",
+          body: "{}",
+        }),
+        "resend",
+        disabledBox.id,
+      );
+      assert.equal(disabledResp.status, 401);
+      assert.deepEqual(await disabledResp.json(), {
+        error: "Invalid webhook signature",
+      });
+
+      const mismatchedProviderResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${amBox.id}`, {
+          method: "POST",
+          body: "{}",
+        }),
+        "resend",
+        amBox.id,
+      );
+      assert.equal(mismatchedProviderResp.status, 401);
+      assert.deepEqual(await mismatchedProviderResp.json(), {
+        error: "Invalid webhook signature",
+      });
+
+      const badSigResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/cloudflare/${cfBox.id}`, {
+          method: "POST",
+          headers: {
+            "X-OwnEverything-Timestamp": ts(),
+            "X-OwnEverything-Signature": "v1=deadbeef",
+          },
+          body: JSON.stringify({ from: "a@b.example" }),
+        }),
+        "cloudflare",
+        cfBox.id,
+      );
+      assert.equal(badSigResp.status, 401);
+      assert.deepEqual(await badSigResp.json(), {
+        error: "Invalid webhook signature",
+      });
+
+      // 2. Non-inbound event is ignored cleanly with 200
+      const ignoredBody = JSON.stringify({ type: "email.delivered", data: {} });
+      const ignoredId = `msg_${randomUUID()}`;
+      const ignoredResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${reBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "svix-id": ignoredId,
+            "svix-timestamp": ts(),
+            "svix-signature": signStandardWebhook(reSecret, ignoredId, ts(), ignoredBody),
+          },
+          body: ignoredBody,
+        }),
+        "resend",
+        reBox.id,
+      );
+      assert.equal(ignoredResp.status, 200);
+      assert.deepEqual(await ignoredResp.json(), { ok: true, outcome: "ignored" });
+
+      // 3. Anti-loop guard ignores outbound echoes from mailbox.email or active alias
+      for (const [idx, echoFrom] of [
+        "team@cf-show.example",
+        "sponsors@cf-show.example",
+      ].entries()) {
+        const echoBody = JSON.stringify({
+          from: echoFrom,
+          to: ["external@brand.example"],
+          subject: "Echoed outbound",
+          text: "Should be ignored",
+          providerMessageId: `cf-echo-${idx + 1}`,
+        });
+        const echoResp = await hook(
+          new Request(`https://workspace.example.test/api/inbox/email/cloudflare/${cfBox.id}`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "X-OwnEverything-Timestamp": ts(),
+              "X-OwnEverything-Signature": signTimestampedHmac("v1", cfSecret, ts(), echoBody),
+            },
+            body: echoBody,
+          }),
+          "cloudflare",
+          cfBox.id,
+        );
+        assert.equal(echoResp.status, 200);
+        assert.equal(((await echoResp.json()) as { outcome: string }).outcome, "ignored");
+      }
+
+      // 4. Valid signed Resend webhook -> ingests thread, matches `sponsors@`, fires `inbox.alias.routed` automation
+      const reBody = JSON.stringify({
+        type: "email.received",
+        created_at: new Date(nowMs).toISOString(),
+        data: {
+          email_id: "re_in_1",
+          message_id: "<re-in-1@brand.example>",
+          from: "Acme Sponsor <sponsor@acme.example>",
+          to: ["team@show.example"],
+          delivered_to: ["sponsors+q1@show.example"],
+          subject: "Q1 Sponsorship",
+          text: "Let us partner on Q1.",
+        },
+      });
+      const reSvixId = `msg_${randomUUID()}`;
+      const reReq = () =>
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${reBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "svix-id": reSvixId,
+            "svix-timestamp": ts(),
+            "svix-signature": signStandardWebhook(reSecret, reSvixId, ts(), reBody),
+          },
+          body: reBody,
+        });
+      const reResp = await hook(reReq(), "resend", reBox.id);
+      assert.equal(reResp.status, 200);
+      const reJson = (await reResp.json()) as {
+        ok: boolean;
+        outcome: string;
+        threadId: string;
+        matchedAlias: string;
+        routeTag: string;
+      };
+      assert.equal(reJson.ok, true);
+      assert.equal(reJson.outcome, "recorded");
+      assert.equal(reJson.matchedAlias, "sponsors+q1@show.example");
+      assert.equal(reJson.routeTag, "sponsors");
+
+      // Redelivery with same svix-id replays deterministically without duplicate messages.
+      const reReplay = await hook(reReq(), "resend", reBox.id);
+      assert.equal(reReplay.status, 200);
+      assert.equal(
+        ((await reReplay.json()) as { threadId: string }).threadId,
+        reJson.threadId,
+      );
+
+      // Automation rule subscribed to `inbox.alias.routed` ran via event-driven outbox!
+      await waitFor(async () => {
+        const companies = (await callOwner("crm.company.list", {
+          limit: 20,
+        })) as Array<{ name: string }>;
+        return companies.some((c) => c.name === "sponsors+q1@show.example");
+      });
+
+      // 5. Valid signed AgentMail webhook -> ingests thread, matches `hosts@show.example`
+      const amBody = JSON.stringify({
+        event_type: "message.received",
+        event_id: "evt_am_1",
+        message: {
+          inbox_id: "desk@agentmail.example",
+          thread_id: "thr_am_inbound_1",
+          message_id: "<am-in-1@guest.example>",
+          timestamp: new Date(nowMs).toISOString(),
+          from: "Guest <guest@podcast.example>",
+          to: ["hosts@show.example"],
+          subject: "Interview slot",
+          text: "Thursday works for me.",
+        },
+      });
+      const amSvixId = `msg_${randomUUID()}`;
+      const amResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/agentmail/${amBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "svix-id": amSvixId,
+            "svix-timestamp": ts(),
+            "svix-signature": signStandardWebhook(amSecret, amSvixId, ts(), amBody),
+          },
+          body: amBody,
+        }),
+        "agentmail",
+        amBox.id,
+      );
+      assert.equal(amResp.status, 200);
+      const amJson = (await amResp.json()) as {
+        ok: boolean;
+        outcome: string;
+        threadId: string;
+        matchedAlias: string;
+        routeTag: string;
+      };
+      assert.equal(amJson.ok, true);
+      assert.equal(amJson.outcome, "recorded");
+      assert.equal(amJson.matchedAlias, "hosts@show.example");
+      assert.equal(amJson.routeTag, "hosts");
+
+      // 6. Valid signed Cloudflare webhook -> ingests thread, matches `support@`
+      const cfBody = JSON.stringify({
+        providerMessageId: "cf-in-1",
+        internetMessageId: "<cf-in-1@listener.example>",
+        from: "Listener <listener@example.net>",
+        to: ["support@cf-show.example"],
+        subject: "Feed URL issue",
+        text: "RSS feed link is returning 404.",
+        sentAt: new Date(nowMs).toISOString(),
+      });
+      const cfResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/cloudflare/${cfBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "X-OwnEverything-Timestamp": ts(),
+            "X-OwnEverything-Signature": signTimestampedHmac("v1", cfSecret, ts(), cfBody),
+          },
+          body: cfBody,
+        }),
+        "cloudflare",
+        cfBox.id,
+      );
+      assert.equal(cfResp.status, 200);
+      const cfJson = (await cfResp.json()) as {
+        ok: boolean;
+        outcome: string;
+        threadId: string;
+        matchedAlias: string;
+        routeTag: string;
+      };
+      assert.equal(cfJson.ok, true);
+      assert.equal(cfJson.outcome, "recorded");
+      assert.equal(cfJson.matchedAlias, "support@cf-show.example");
+      assert.equal(cfJson.routeTag, "support");
+
+      // 6b. Anti-spoofing: foreign-domain `To: sales@evil.example` (even with `sales@` local-part rule) must NOT match `sales`.
+      const spoofedForeignBody = JSON.stringify({
+        type: "email.received",
+        created_at: new Date(nowMs).toISOString(),
+        data: {
+          email_id: "re_spoof_1",
+          message_id: "<re-spoof-1@evil.example>",
+          from: "Attacker <attacker@evil.example>",
+          to: ["sales@evil.example"],
+          subject: "Spoofed foreign domain alias",
+          text: "Should not route to sales",
+        },
+      });
+      const spoofSvixId = `msg_${randomUUID()}`;
+      const spoofResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${reBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "svix-id": spoofSvixId,
+            "svix-timestamp": ts(),
+            "svix-signature": signStandardWebhook(reSecret, spoofSvixId, ts(), spoofedForeignBody),
+          },
+          body: spoofedForeignBody,
+        }),
+        "resend",
+        reBox.id,
+      );
+      assert.equal(spoofResp.status, 200);
+      const spoofJson = (await spoofResp.json()) as {
+        ok: boolean;
+        outcome: string;
+        threadId: string;
+        matchedAlias: string | null;
+        routeTag: string | null;
+      };
+      assert.equal(spoofJson.ok, true);
+      assert.equal(spoofJson.outcome, "recorded");
+      assert.equal(spoofJson.matchedAlias, null);
+      assert.equal(spoofJson.routeTag, null);
+      const spoofDetail = InboxThreadDetail.parse(
+        await callOwner("inbox.thread.get", { id: spoofJson.threadId }),
+      );
+      assert.equal(spoofDetail.thread.matchedAlias, null);
+      assert.equal(spoofDetail.thread.routeTag, null);
+      assert.equal(spoofDetail.thread.assigneeId, null);
+
+      // 7. Outbound replies on Resend and AgentMail mailboxes use matchedAlias and dispatch in embedded event-driven mode without Gmail OAuth.
+      const reReply = InboxResult.parse(
+        await callOwner("inbox.reply.save", {
+          threadId: reJson.threadId,
+          to: "sponsor@acme.example",
+          body: "Sending our Q1 sponsorship deck.",
+        }),
+      );
+      await callOwner("inbox.reply.approve", {
+        id: reReply.id,
+        expectedVersion: reReply.version,
+      });
+
+      const amReply = InboxResult.parse(
+        await callOwner("inbox.reply.save", {
+          threadId: amJson.threadId,
+          to: "guest@podcast.example",
+          body: "Calendar invite sent for Thursday.",
+        }),
+      );
+      await callOwner("inbox.reply.approve", {
+        id: amReply.id,
+        expectedVersion: amReply.version,
+      });
+
+      await waitFor(async () => sentResend.length === 1 && sentAgentMail.length === 1);
+      assert.equal(sentResend[0]?.from, "sponsors+q1@show.example");
+      assert.equal(sentResend[0]?.to, "sponsor@acme.example");
+      assert.equal(sentAgentMail[0]?.from, "desk@agentmail.example");
+      assert.equal(sentAgentMail[0]?.to, "guest@podcast.example");
+
+      await waitFor(async () => {
+        const reDetail = InboxThreadDetail.parse(
+          await callOwner("inbox.thread.get", { id: reJson.threadId }),
+        );
+        const amDetail = InboxThreadDetail.parse(
+          await callOwner("inbox.thread.get", { id: amJson.threadId }),
+        );
+        return (
+          reDetail.replies[0]?.status === "sent" &&
+          amDetail.replies[0]?.status === "sent"
+        );
+      });
+
+      const reDetail = InboxThreadDetail.parse(
+        await callOwner("inbox.thread.get", { id: reJson.threadId }),
+      );
+      assert.equal(reDetail.thread.matchedAlias, "sponsors+q1@show.example");
+      assert.equal(reDetail.thread.routeTag, "sponsors");
+      assert.equal(reDetail.thread.assigneeId, editorId);
+      assert.equal(reDetail.replies[0]?.fromAddress, "sponsors+q1@show.example");
+      assert.equal(reDetail.replies[0]?.providerId, "re_sent_1");
+      assert.equal(reDetail.messages.length, 1);
+
+      const amDetail = InboxThreadDetail.parse(
+        await callOwner("inbox.thread.get", { id: amJson.threadId }),
+      );
+      assert.equal(amDetail.thread.matchedAlias, "hosts@show.example");
+      assert.equal(amDetail.thread.routeTag, "hosts");
+      assert.equal(amDetail.thread.assigneeId, ownerId);
+      assert.equal(amDetail.replies[0]?.fromAddress, "hosts@show.example");
+
+      const cfDetail = InboxThreadDetail.parse(
+        await callOwner("inbox.thread.get", { id: cfJson.threadId }),
+      );
+      assert.equal(cfDetail.thread.matchedAlias, "support@cf-show.example");
+      assert.equal(cfDetail.thread.routeTag, "support");
+
+      // Verify OWNEVERYTHING_MAX_MAILBOX_ALIASES also blocks inbox.mailbox.updateAliases.
+      const setup = InboxSetup.parse(await callOwner("inbox.setup.get", {}));
+      const cfMailbox = setup.mailboxes.find((m) => m.id === cfBox.id)!;
+      process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"] = "1";
+      try {
+        await assert.rejects(
+          callOwner("inbox.mailbox.updateAliases", {
+            id: cfMailbox.id,
+            expectedVersion: cfMailbox.version,
+            aliases,
+          }),
+          /Maximum mailbox aliases limit/,
+        );
+      } finally {
+        if (prevMaxAliases === undefined) {
+          delete process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"];
+        } else {
+          process.env["OWNEVERYTHING_MAX_MAILBOX_ALIASES"] = prevMaxAliases;
+        }
+      }
+    } finally {
+      await p.workers.stop();
+      await p.events.stop();
+      await p.db
+        .delete(coreSchema.configurationRevisions)
+        .where(
+          eq(coreSchema.configurationRevisions.organizationId, organizationId),
+        );
+      await p.db
+        .delete(coreSchema.outbox)
+        .where(eq(coreSchema.outbox.organizationId, organizationId));
+      await p.close();
     }
   },
 );

@@ -10,7 +10,7 @@ import {
   foreignKey,
   index,
 } from "drizzle-orm/pg-core";
-import type { InboxCursor } from "@owneverything/contracts";
+import type { InboxCursor, MailboxAliasRule } from "@owneverything/contracts";
 const org = () => text("organization_id").notNull();
 export const mailboxes = pgTable(
   "inbox_mailboxes",
@@ -25,6 +25,21 @@ export const mailboxes = pgTable(
     enabled: boolean("enabled").notNull().default(true),
     credential: text("credential"),
     credentialVersion: integer("credential_version").notNull().default(1),
+    provider: text("provider", {
+      enum: ["gmail", "agentmail", "resend", "cloudflare"],
+    })
+      .notNull()
+      .default("gmail"),
+    outboundProvider: text("outbound_provider", {
+      enum: ["gmail", "agentmail", "resend"],
+    }),
+    providerInboxId: text("provider_inbox_id"),
+    webhookSecretEncrypted: text("webhook_secret_encrypted"),
+    apiKeyEncrypted: text("api_key_encrypted"),
+    aliasesJson: jsonb("aliases_json")
+      .$type<MailboxAliasRule[]>()
+      .notNull()
+      .default([]),
     captureSince: text("capture_since").notNull(),
     cursor: jsonb("cursor").$type<InboxCursor>().notNull(),
     syncRequested: boolean("sync_requested").notNull().default(false),
@@ -77,6 +92,8 @@ export const threads = pgTable(
     projectId: uuid("project_id"),
     ticketId: uuid("ticket_id"),
     taskId: uuid("task_id"),
+    matchedAlias: text("matched_alias"),
+    routeTag: text("route_tag"),
     version: integer("version").notNull().default(1),
     updatedAt: text("updated_at").notNull(),
   },
@@ -104,6 +121,7 @@ export const messages = pgTable(
     providerId: text("provider_id").notNull(),
     from: text("from").notNull(),
     to: text("to").notNull(),
+    deliveredTo: text("delivered_to"),
     subject: text("subject").notNull(),
     text: text("text").notNull(),
     sentAt: text("sent_at").notNull(),
@@ -144,6 +162,7 @@ export const replies = pgTable(
     mailboxId: uuid("mailbox_id").notNull(),
     threadId: uuid("thread_id").notNull(),
     to: text("to").notNull(),
+    fromAddress: text("from_address"),
     body: text("body").notNull(),
     subject: text("subject").notNull(),
     inReplyTo: text("in_reply_to"),
