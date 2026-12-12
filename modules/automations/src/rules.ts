@@ -476,3 +476,25 @@ export function canonical(value: unknown): string {
       .join(",")}}`;
   return JSON.stringify(value) ?? "null";
 }
+
+export type AutomationStatusFilter = "all" | "enabled" | "disabled";
+
+export function filterPublishedAutomations<
+  T extends { name: string; enabled: boolean; event: string; action: string },
+>(
+  automations: readonly T[],
+  query: string,
+  status: AutomationStatusFilter,
+): T[] {
+  const needle = query.trim().toLowerCase();
+  return automations.filter((rule) => {
+    if (status === "enabled" && !rule.enabled) return false;
+    if (status === "disabled" && rule.enabled) return false;
+    if (!needle) return true;
+    return (
+      rule.name.toLowerCase().includes(needle) ||
+      rule.event.toLowerCase().includes(needle) ||
+      rule.action.toLowerCase().includes(needle)
+    );
+  });
+}

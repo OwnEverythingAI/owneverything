@@ -24,6 +24,7 @@ import type { ActionClient, WebModule } from "@owneverything/core/web";
 import {
   APP_CATEGORY_LABELS,
   CATALOG_CATEGORIES,
+  CATALOG_OPERATING_MODES,
   CatalogContent,
   buildConfigurePayload,
   buildCustomTrustReview,
@@ -37,10 +38,12 @@ import {
   extractHttpToolApprovalOverrides,
   extractInboundWebhookEventOptions,
   filterCatalogApps,
+  filterCatalogAppsByStatus,
   filterCuratedCatalogEntries,
   filterExternalApps,
   formatSsoSupportBadge,
   resolveCatalogVersionAvailable,
+  sortCatalogApps,
 } from "./catalog.tsx";
 import { filterEnabledModules } from "./context.ts";
 import { WorkspaceShell } from "./shell/workspace-shell.tsx";
@@ -195,8 +198,8 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
   assert.match(demoHtml, />Library</);
   assert.doesNotMatch(demoHtml, />Installed</);
   assert.match(demoHtml, /Starter apps are enabled by default/);
-  assert.doesNotMatch(demoHtml, />Enable</);
-  assert.doesNotMatch(demoHtml, />Disable</);
+  assert.match(demoHtml, /Turn OwnEverything into/);
+  assert.doesNotMatch(demoHtml, /role="switch"/);
   assert.doesNotMatch(demoHtml, />Configure</);
 
   const editorClient: ActionClient = {
@@ -222,7 +225,7 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
     editorHtml,
     /Only workspace owners can enable, disable or configure apps\./,
   );
-  assert.doesNotMatch(editorHtml, />Enable</);
+  assert.doesNotMatch(editorHtml, /role="switch"/);
   assert.doesNotMatch(editorHtml, />Configure</);
 
   const ownerClient: ActionClient = {
@@ -247,13 +250,42 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
   assert.doesNotMatch(ownerHtml, /Only workspace owners/);
   assert.match(ownerHtml, />Refresh</);
   assert.match(ownerHtml, />Installed</);
-  assert.match(ownerHtml, />Enable</);
-  assert.match(ownerHtml, />Configure</);
-  // An enabled app is disabled from its Configure panel, not from its card.
-  assert.doesNotMatch(ownerHtml, />Disable</);
+  assert.match(ownerHtml, /role="switch"/);
+  assert.match(ownerHtml, /aria-checked="true"/);
+  assert.match(ownerHtml, /aria-checked="false"/);
+  assert.match(ownerHtml, /Configure<\/button>/);
   assert.match(ownerHtml, /Loading…/);
-  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Enable<\/button>/);
-  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>Configure<\/button>/);
+  assert.match(ownerHtml, /role="switch"[^>]*disabled=""/);
+  assert.match(ownerHtml, /<button[^>]*disabled=""[^>]*>.*Configure<\/button>/);
+});
+
+test("catalog operating modes, status filters, and sort helpers behave deterministically", () => {
+  const apps = buildReadOnlyCatalogApps(["projects", "crm"]);
+  assert.ok(CATALOG_OPERATING_MODES.length >= 4);
+  for (const mode of CATALOG_OPERATING_MODES) {
+    assert.ok(mode.appIds.length > 0);
+    for (const appId of mode.appIds) {
+      assert.ok(
+        APP_CATALOG.some((entry) => entry.id === appId),
+        `Operating mode "${mode.id}" references unknown app "${appId}"`,
+      );
+    }
+  }
+
+  assert.deepEqual(
+    filterCatalogAppsByStatus(apps, "enabled").map((a) => a.id),
+    ["projects", "crm"],
+  );
+  assert.equal(
+    filterCatalogAppsByStatus(apps, "available").length,
+    APP_CATALOG.length - 2,
+  );
+  const byName = sortCatalogApps(apps, "name");
+  assert.equal(byName[0]!.name <= byName[1]!.name, true);
+  const enabledFirst = sortCatalogApps(apps, "enabled");
+  assert.equal(enabledFirst[0]?.enabled, true);
+  assert.equal(enabledFirst[1]?.enabled, true);
+  assert.equal(enabledFirst[2]?.enabled, false);
 });
 
 function stubWebModule(name: string, title: string): WebModule {

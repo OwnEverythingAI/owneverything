@@ -27,6 +27,7 @@ import {
   buildAutomationExecutionCall,
   buildCatalog,
   checkAutomation,
+  filterPublishedAutomations,
   mapInput,
   matches,
   parseExternalToolAction,
@@ -813,4 +814,44 @@ test("every bundled pack's automation recipes parse with the runtime's schema an
     }
   }
   assert.ok(recipes >= 4, "expected the bundled automation recipes to be checked");
+});
+
+test("filterPublishedAutomations filters by status and search text across name, event, and action", () => {
+  const rules = [
+    {
+      id: "1",
+      name: "Route new deals",
+      enabled: true,
+      event: "crm.deal.changed",
+      action: "projects.task.create",
+    },
+    {
+      id: "2",
+      name: "Notify on urgent ticket",
+      enabled: false,
+      event: "support.ticket.changed",
+      action: "messaging.message.send",
+    },
+  ];
+  assert.equal(filterPublishedAutomations(rules, "", "all").length, 2);
+  assert.deepEqual(
+    filterPublishedAutomations(rules, "", "enabled").map((r) => r.id),
+    ["1"],
+  );
+  assert.deepEqual(
+    filterPublishedAutomations(rules, "", "disabled").map((r) => r.id),
+    ["2"],
+  );
+  assert.deepEqual(
+    filterPublishedAutomations(rules, "support.ticket", "all").map((r) => r.id),
+    ["2"],
+  );
+  assert.deepEqual(
+    filterPublishedAutomations(rules, "projects.task", "enabled").map((r) => r.id),
+    ["1"],
+  );
+  assert.deepEqual(
+    filterPublishedAutomations(rules, "projects.task", "disabled").map((r) => r.id),
+    [],
+  );
 });

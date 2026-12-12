@@ -132,12 +132,12 @@ export function registerTier1A2(registry) {
 
           const nav = obs.page.getByRole("navigation", { name: "Main navigation" });
           const crmCard = obs.page.locator('[data-app-id="crm"]');
-          await crmCard.getByRole("button", { name: "Enable", exact: true }).click();
+          await crmCard.getByRole("switch", { name: "Enable CRM" }).click();
           await crmCard.getByText("Enabled").waitFor({ state: "visible" });
           await nav.getByRole("link", { name: "CRM", exact: true }).waitFor({ state: "visible" });
 
           const supportCard = obs.page.locator('[data-app-id="support"]');
-          await supportCard.getByRole("button", { name: "Enable", exact: true }).click();
+          await supportCard.getByRole("switch", { name: "Enable Support" }).click();
           await supportCard.getByText("Enabled").waitFor({ state: "visible" });
           await nav.getByRole("link", { name: "Support", exact: true }).waitFor({ state: "visible" });
 
