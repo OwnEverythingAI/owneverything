@@ -12,6 +12,7 @@ import { setMembership } from "./admin.ts";
 import {
   AccessError,
   createAuth,
+  requirePrincipal,
   requirePrincipalOrPersonalToken,
   type RolePermissions,
 } from "./index.ts";
@@ -119,6 +120,19 @@ test(
     });
 
     // crm is disabled initially -> deal:read filtered out, customer:read & agents:paired kept.
+    // Cookie-only requirePrincipal must reject Bearer oe_user_ while requirePrincipalOrPersonalToken accepts it.
+    await assert.rejects(
+      () =>
+        requirePrincipal(
+          db,
+          auth,
+          organizationId,
+          new Headers({ authorization: `Bearer ${secret}` }),
+          roles,
+        ),
+      (err) => err instanceof AccessError && err.status === 401,
+    );
+
     const p1 = await requirePrincipalOrPersonalToken(
       db,
       auth,

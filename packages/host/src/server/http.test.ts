@@ -72,10 +72,17 @@ test("handleAction enforces Origin for cookies, allows Origin-less Bearer oe_use
   assert.equal(noAuth.status, 401);
   assert.equal(noAuth.headers.get("Vary"), "Origin");
 
-  // 2. Origin: null with cookie only -> 403
+  // 2. Origin: null with cookie only (even with Sec-Fetch-Site: same-origin) -> 403 on POST /api/actions
   const cookieOnly = await post({ cookie: "session=abc" });
   assert.equal(cookieOnly.status, 403);
   assert.equal(cookieOnly.headers.get("Vary"), "Origin");
+
+  const cookieSameOriginPost = await post({
+    cookie: "session=abc",
+    "sec-fetch-site": "same-origin",
+  });
+  assert.equal(cookieSameOriginPost.status, 403);
+  assert.equal(cookieSameOriginPost.headers.get("Vary"), "Origin");
 
   // 3. Origin: null with non-oe_user_ Bearer -> 401
   const runBearer = await post({ authorization: "Bearer oe_run_bad123" });

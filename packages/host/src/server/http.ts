@@ -1,6 +1,9 @@
 import { z } from "zod";
-import { ActionError } from "@owneverything/core";
-import { AccessError } from "@owneverything/core/auth";
+import { ActionError, type Principal } from "@owneverything/core";
+import {
+  AccessError,
+  requirePrincipalOrPersonalToken,
+} from "@owneverything/core/auth";
 import type { Workspace } from "./workspace.ts";
 
 const DEFAULT_ACTION_MAX_BYTES = 64 * 1024;
@@ -67,17 +70,26 @@ export async function readJson(
 function hasPersonalBearerToken(headers: Headers): boolean {
   const raw = headers.get("authorization");
   if (!raw) return false;
-  return /^Bearer\s+oe_user_[^\s]+$/i.test(raw.trim());
+  const match = /^Bearer\s+([^\s]+)$/i.exec(raw.trim());
+  return Boolean(match?.[1]?.startsWith("oe_user_"));
+}
+
+export interface RequestAuthHeaderOptions {
+  allowSameOriginGetCookie?: boolean;
 }
 
 /**
  * Enforces Origin checks for browser requests and allows origin-less
- * requests ONLY when authenticated via a Personal AI Bearer (`oe_user_...`)
- * token (cookies are stripped so origin-less requests can never use cookies).
+ * requests when authenticated via a Personal AI Bearer (`oe_user_...`)
+ * token (cookies are stripped so origin-less bearer requests can never use cookies).
+ * When `allowSameOriginGetCookie` is enabled (for `EventSource` on `GET /api/events`,
+ * where browsers omit `Origin` on same-origin GETs), origin-less GET requests with
+ * cookies are allowed only when `Sec-Fetch-Site` is absent, `"same-origin"`, or `"none"`.
  */
 export function resolveRequestAuthHeaders(
   request: Request,
   baseURL: string,
+  options: RequestAuthHeaderOptions = {},
 ): Headers {
   const origin = request.headers.get("origin");
   if (origin !== null) {
@@ -86,15 +98,52 @@ export function resolveRequestAuthHeaders(
     }
     return request.headers;
   }
-  if (!hasPersonalBearerToken(request.headers)) {
-    if (request.headers.get("cookie")) {
-      throw new AccessError(403, "Untrusted request origin");
-    }
-    throw new AccessError(401, "Sign in to continue");
+  if (hasPersonalBearerToken(request.headers)) {
+    const sanitized = new Headers(request.headers);
+    sanitized.delete("cookie");
+    return sanitized;
   }
-  const sanitized = new Headers(request.headers);
-  sanitized.delete("cookie");
-  return sanitized;
+  if (request.headers.get("cookie")) {
+    if (
+      options.allowSameOriginGetCookie &&
+      request.method.toUpperCase() === "GET"
+    ) {
+      const secFetchSite = request.headers
+        .get("sec-fetch-site")
+        ?.trim()
+        .toLowerCase();
+      if (
+        !secFetchSite ||
+        secFetchSite === "same-origin" ||
+        secFetchSite === "none"
+      ) {
+        return request.headers;
+      }
+    }
+    throw new AccessError(403, "Untrusted request origin");
+  }
+  throw new AccessError(401, "Sign in to continue");
+}
+
+export async function resolveWorkspacePrincipal(
+  workspace: NonNullable<Workspace>,
+  headers: Headers,
+): Promise<Principal> {
+  if (
+    hasPersonalBearerToken(headers) &&
+    workspace.rolePermissions &&
+    workspace.auth &&
+    workspace.platform?.db
+  ) {
+    return requirePrincipalOrPersonalToken(
+      workspace.platform.db,
+      workspace.auth,
+      workspace.config.organizationId,
+      headers,
+      workspace.rolePermissions,
+    );
+  }
+  return workspace.principal(headers);
 }
 
 export async function handleAction(
@@ -109,7 +158,7 @@ export async function handleAction(
       request,
       workspace.config.baseURL,
     );
-    const principal = await workspace.principal(authHeaders);
+    const principal = await resolveWorkspacePrincipal(workspace, authHeaders);
     const { text, size } = await readJsonTextWithSize(
       request,
       files ? FILE_ACTION_MAX_BYTES : LARGE_DOCUMENT_ACTION_BYTES,

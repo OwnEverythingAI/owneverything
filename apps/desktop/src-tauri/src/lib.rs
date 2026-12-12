@@ -281,6 +281,7 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
 ) -> Result<(), String> {
+    state.token_store.delete_token(&workspace_id)?;
     {
         let mut cfg = state
             .config
@@ -289,7 +290,6 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
         cfg.workspaces.retain(|w| w.id != workspace_id);
         save_config(&state.config_path, &cfg)?;
     }
-    state.token_store.delete_token(&workspace_id)?;
     if let Ok(mut sync) = state.sync_states.lock() {
         sync.remove(&workspace_id);
     }

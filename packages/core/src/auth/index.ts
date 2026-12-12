@@ -117,6 +117,57 @@ function extractBearerToken(headers: Headers): string | null {
   return match ? match[1]! : "";
 }
 
+async function resolveSessionPrincipal(
+  db: Db,
+  auth: WorkspaceAuth,
+  organizationId: string,
+  headers: Headers,
+  roles: RolePermissions,
+): Promise<Principal | null> {
+  const current = await auth.api.getSession({ headers });
+  if (!current) return null;
+  if (current.session.policyVersion !== auth.policyVersion)
+    throw new AccessError(401, "Sign in again: company sign-in policy changed");
+  const [membership] = await db
+    .select()
+    .from(memberships)
+    .where(
+      and(
+        eq(memberships.organizationId, organizationId),
+        eq(memberships.userId, current.user.id),
+      ),
+    );
+  if (!membership || !Object.hasOwn(roles, membership.role))
+    throw new AccessError(403, "Ask your administrator for workspace access");
+  const enabledApps = await listEnabledAppIds(db, organizationId);
+  return {
+    organizationId,
+    actor: { kind: "user", id: current.user.id },
+    permissions: filterPermissionsByEnabledApps(
+      roles[membership.role],
+      enabledApps,
+    ),
+  };
+}
+
+export async function requirePrincipal(
+  db: Db,
+  auth: WorkspaceAuth,
+  organizationId: string,
+  headers: Headers,
+  roles: RolePermissions,
+): Promise<Principal> {
+  const sessionPrincipal = await resolveSessionPrincipal(
+    db,
+    auth,
+    organizationId,
+    headers,
+    roles,
+  );
+  if (!sessionPrincipal) throw new AccessError(401, "Sign in to continue");
+  return sessionPrincipal;
+}
+
 export async function requirePrincipalOrPersonalToken(
   db: Db,
   auth: WorkspaceAuth,
@@ -124,31 +175,14 @@ export async function requirePrincipalOrPersonalToken(
   headers: Headers,
   roles: RolePermissions,
 ): Promise<Principal> {
-  const current = await auth.api.getSession({ headers });
-  if (current) {
-    if (current.session.policyVersion !== auth.policyVersion)
-      throw new AccessError(401, "Sign in again: company sign-in policy changed");
-    const [membership] = await db
-      .select()
-      .from(memberships)
-      .where(
-        and(
-          eq(memberships.organizationId, organizationId),
-          eq(memberships.userId, current.user.id),
-        ),
-      );
-    if (!membership || !Object.hasOwn(roles, membership.role))
-      throw new AccessError(403, "Ask your administrator for workspace access");
-    const enabledApps = await listEnabledAppIds(db, organizationId);
-    return {
-      organizationId,
-      actor: { kind: "user", id: current.user.id },
-      permissions: filterPermissionsByEnabledApps(
-        roles[membership.role],
-        enabledApps,
-      ),
-    };
-  }
+  const sessionPrincipal = await resolveSessionPrincipal(
+    db,
+    auth,
+    organizationId,
+    headers,
+    roles,
+  );
+  if (sessionPrincipal) return sessionPrincipal;
 
   const bearer = extractBearerToken(headers);
   if (bearer === null) throw new AccessError(401, "Sign in to continue");
@@ -176,20 +210,4 @@ export async function requirePrincipalOrPersonalToken(
       enabledApps,
     ),
   };
-}
-
-export async function requirePrincipal(
-  db: Db,
-  auth: WorkspaceAuth,
-  organizationId: string,
-  headers: Headers,
-  roles: RolePermissions,
-): Promise<Principal> {
-  return requirePrincipalOrPersonalToken(
-    db,
-    auth,
-    organizationId,
-    headers,
-    roles,
-  );
 }

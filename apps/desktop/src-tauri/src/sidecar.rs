@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,13 +11,24 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarWorkspacePayload {
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub token: String,
+}
+
+impl fmt::Debug for SidecarWorkspacePayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SidecarWorkspacePayload")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,10 +70,13 @@ pub struct SidecarSupervisor {
 
 impl SidecarSupervisor {
     pub fn new(script_path: PathBuf, on_event: SidecarEventCallback) -> Self {
+        #[cfg(debug_assertions)]
         let node_bin = std::env::var("OWNEVERYTHING_DESKTOP_NODE")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "node".to_string());
+        #[cfg(not(debug_assertions))]
+        let node_bin = "node".to_string();
         Self {
             script_path,
             node_bin,
@@ -73,29 +88,48 @@ impl SidecarSupervisor {
     }
 
     pub fn resolve_script_path(resource_dir: Option<&Path>) -> PathBuf {
-        if let Ok(explicit) = std::env::var("OWNEVERYTHING_DESKTOP_SIDECAR")
-            && !explicit.trim().is_empty()
+        #[cfg(debug_assertions)]
         {
-            return PathBuf::from(explicit);
+            if let Ok(explicit) = std::env::var("OWNEVERYTHING_DESKTOP_SIDECAR")
+                && !explicit.trim().is_empty()
+            {
+                return PathBuf::from(explicit);
+            }
+            let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("sidecar")
+                .join("index.ts");
+            if dev_path.exists() {
+                return dev_path;
+            }
+            if let Some(res) = resource_dir {
+                let bundled = res.join("sidecar").join("index.ts");
+                if bundled.exists() {
+                    return bundled;
+                }
+                let flat = res.join("index.ts");
+                if flat.exists() {
+                    return flat;
+                }
+            }
+            dev_path
         }
-        let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("sidecar")
-            .join("index.ts");
-        if dev_path.exists() {
-            return dev_path;
-        }
-        if let Some(res) = resource_dir {
-            let bundled = res.join("sidecar").join("index.ts");
-            if bundled.exists() {
+
+        #[cfg(not(debug_assertions))]
+        {
+            if let Some(res) = resource_dir {
+                let bundled = res.join("sidecar").join("index.ts");
+                if bundled.exists() {
+                    return bundled;
+                }
+                let flat = res.join("index.ts");
+                if flat.exists() {
+                    return flat;
+                }
                 return bundled;
             }
-            let flat = res.join("index.ts");
-            if flat.exists() {
-                return flat;
-            }
+            PathBuf::from("sidecar").join("index.ts")
         }
-        dev_path
     }
 
     async fn ensure_started(&self) -> Result<(), String> {
@@ -224,5 +258,23 @@ impl SidecarSupervisor {
                 .await;
             *self.process.lock().await = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SidecarWorkspacePayload;
+
+    #[test]
+    fn debug_redacts_workspace_token() {
+        let payload = SidecarWorkspacePayload {
+            id: "ws-1".to_string(),
+            name: "Studio".to_string(),
+            base_url: "https://workspace.example.com".to_string(),
+            token: "oe_user_top_secret_123".to_string(),
+        };
+        let formatted = format!("{payload:?}");
+        assert!(!formatted.contains("oe_user_top_secret_123"));
+        assert!(formatted.contains("[REDACTED]"));
     }
 }

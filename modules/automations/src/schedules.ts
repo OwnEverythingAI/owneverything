@@ -23,6 +23,7 @@ import {
 } from "@owneverything/contracts";
 import {
   ActionError,
+  RUNNER_STEP_CHECKPOINT_ACTION,
   isValidIanaTimeZone,
   nextCronRunAt,
   parseCronExpression,
@@ -1409,6 +1410,37 @@ export function installScheduledJobActions(options: {
           throw new ActionError(
             "CONFLICT",
             "approvalId does not match the paused run's checkpoint approvalId",
+          );
+        }
+      }
+
+      if (
+        input.pausedForApproval &&
+        input.approvalId !== undefined &&
+        input.approvalId !== run.approvalId
+      ) {
+        const [nextApproval] = await ctx.tx
+          .select({
+            status: workspaceApprovals.status,
+            action: workspaceApprovals.action,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, ctx.organizationId),
+              eq(workspaceApprovals.id, input.approvalId),
+            ),
+          );
+        if (!nextApproval) {
+          throw new ActionError("NOT_FOUND", "Checkpoint approval not found");
+        }
+        if (
+          nextApproval.status !== "pending" ||
+          nextApproval.action !== RUNNER_STEP_CHECKPOINT_ACTION
+        ) {
+          throw new ActionError(
+            "CONFLICT",
+            "approvalId must reference a pending runner checkpoint record",
           );
         }
       }

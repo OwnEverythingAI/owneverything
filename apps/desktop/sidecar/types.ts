@@ -100,6 +100,7 @@ export interface PausedCheckpointEntry {
   readonly leaseToken: string;
   readonly wakeAgentId: string | null;
   readonly checkpoint: RunnerStepCheckpoint;
+  readonly priorOutputs: readonly string[];
 }
 
 export type SidecarCommand =

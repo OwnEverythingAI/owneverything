@@ -602,7 +602,7 @@ describe("PairedRunner SSE wake, silent-tick, and resumable checkpoint", () => {
       await waitUntil(() => reportedSchedules.length === 3);
       assert.equal(runner.pausedCheckpointCount, 0);
       assert.equal(reportedSchedules[2]!["exitCode"], 0);
-      assert.equal(reportedSchedules[2]!["stdout"], "step2-ok");
+      assert.equal(reportedSchedules[2]!["stdout"], "step1-ok\nstep2-ok");
       assert.equal(reportedSchedules[2]!["approvalId"], checkpointApprovalId);
 
       // 4. Push SSE invalidation for agents -> claims & completes paired CLI run
@@ -921,7 +921,168 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
 
       await waitUntil(() => reported.length === 3);
       assert.equal(reported[2]!["exitCode"], 0);
-      assert.equal(reported[2]!["stdout"], "s3");
+      assert.equal(reported[2]!["stdout"], "s1\ns2\ns3");
+    } finally {
+      await runner.close();
+      for (const client of sseClients) client.end();
+      for (const socket of activeSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("blocks self-approval and token minting actions inside pipeline action steps", async () => {
+    const workDir = makeTempDir("oe-self-approve-");
+    const sseClients = new Set<http.ServerResponse>();
+    const activeSockets = new Set<Socket>();
+    const reported: Array<Record<string, unknown>> = [];
+    let attemptedApprove = false;
+    let claimedOnce = false;
+
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/api/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          action: string;
+          input: Record<string, unknown>;
+        };
+        const send = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.approval.list") {
+          send({ rows: [], nextAfter: null });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          send({ claim: null });
+          return;
+        }
+        if (body.action === "workspace.approval.approve") {
+          attemptedApprove = true;
+          send({ ok: true });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          if (claimedOnce) {
+            send({ runs: [] });
+            return;
+          }
+          claimedOnce = true;
+          const nowIso = new Date().toISOString();
+          const scheduleId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+          const runId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+          send({
+            runs: [
+              {
+                run: {
+                  id: runId,
+                  scheduleId,
+                  idempotencyKey: `cron:${scheduleId}:${runId}`,
+                  triggerKind: "schedule",
+                  scheduledFor: nowIso,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "running",
+                  agentRunId: null,
+                  approvalId: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  leaseToken: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+                  leaseExpiresAt: nowIso,
+                  startedAt: nowIso,
+                  finishedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                job: {
+                  id: scheduleId,
+                  name: "Self Approve Attempt",
+                  enabled: true,
+                  pausedAt: null,
+                  pausedReason: null,
+                  scheduleKind: "cron",
+                  cronExpression: "*/5 * * * *",
+                  timeZone: "UTC",
+                  runAt: null,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  ownerUserId: "user-1",
+                  agentId: null,
+                  threadMode: "fresh",
+                  threadKey: null,
+                  prompt: "",
+                  scriptConfig: {
+                    workingDir: workDir,
+                    timeoutMs: 5000,
+                    steps: [
+                      {
+                        title: "Try self-approve",
+                        kind: "action",
+                        spec: {
+                          action: "workspace.approval.approve",
+                          input: { id: "11111111-1111-4111-8111-111111111111" },
+                        },
+                      },
+                    ],
+                  },
+                  nextRunAt: nowIso,
+                  lastRunAt: null,
+                  lastOutcome: null,
+                  responsibleMemberId: "user-1",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          reported.push(body.input);
+          send({ id: body.input["runId"], status: "failed" });
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on("connection", (socket) => {
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const runner = new PairedRunner({ minBackoffMs: 50, maxBackoffMs: 200 });
+
+    try {
+      await runner.syncWorkspaces(
+        [{ id: "ws-sec", name: "Sec", baseUrl: `http://127.0.0.1:${addr.port}`, token: "oe_user_sec" }],
+        [workDir],
+      );
+
+      await waitUntil(() => reported.length === 1);
+      assert.equal(attemptedApprove, false);
+      assert.equal(reported[0]!["exitCode"], 1);
+      assert.match(
+        String(reported[0]!["error"]),
+        /not permitted in automated script steps/i,
+      );
     } finally {
       await runner.close();
       for (const client of sseClients) client.end();

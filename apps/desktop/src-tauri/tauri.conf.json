@@ -29,7 +29,12 @@
     "active": true,
     "targets": "all",
     "resources": {
-      "../sidecar/*.ts": "sidecar/"
+      "../sidecar/index.ts": "sidecar/index.ts",
+      "../sidecar/policy.ts": "sidecar/policy.ts",
+      "../sidecar/runner.ts": "sidecar/runner.ts",
+      "../sidecar/types.ts": "sidecar/types.ts",
+      "../sidecar/workspace-client.ts": "sidecar/workspace-client.ts",
+      "../sidecar/worktree.ts": "sidecar/worktree.ts"
     },
     "icon": [
       "icons/32x32.png",

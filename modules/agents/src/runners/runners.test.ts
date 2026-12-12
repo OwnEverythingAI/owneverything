@@ -1515,6 +1515,12 @@ test(
       );
       assert.equal(editorBClaim.claim, null);
 
+      // Workspace owner also cannot claim another member's explicitly owned paired agent run.
+      const ownerClaimOther = ClaimedRunResult.parse(
+        await as(owner)("agents.paired.claimRun", {}),
+      );
+      assert.equal(ownerClaimOther.claim, null);
+
       // Editor A claims their own paired_desktop run and gets a scoped oe_run_ token.
       const editorAClaim = ClaimedRunResult.parse(
         await as(editorA)("agents.paired.claimRun", {}),
@@ -1538,7 +1544,7 @@ test(
       });
       assert.equal(wake, null);
 
-      // Editor B cannot report completion on Editor A's paired run.
+      // Editor B and workspace owner cannot report completion on Editor A's owned paired run.
       await assert.rejects(
         () =>
           as(editorB)("agents.paired.reportRun", {
@@ -1548,6 +1554,27 @@ test(
             summary: "Hijacked",
           }),
         (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+      await assert.rejects(
+        () =>
+          as(owner)("agents.paired.reportRun", {
+            runId: pairedRun.id,
+            leaseToken: editorAClaim.leaseToken,
+            status: "completed",
+            summary: "Owner hijack",
+          }),
+        (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // Missing leaseToken is rejected with CONFLICT (no optional bypass).
+      await assert.rejects(
+        () =>
+          as(editorA)("agents.paired.reportRun", {
+            runId: pairedRun.id,
+            status: "completed",
+            summary: "Missing lease",
+          }),
+        (err) => err instanceof ActionError && err.code === "CONFLICT",
       );
 
       // Mismatched leaseToken is rejected with CONFLICT.

@@ -689,17 +689,47 @@ test("handleLiveEvents enforces demo 404, Origin 403, auth 401, org-scoped SSE f
     assert.equal(done.done, true);
     assert.equal(broker.subscriberCount, 0);
 
-    // 5. Origin: null with cookie only -> 403; with non-oe_user_ Bearer -> 401;
-    //    mismatched Origin even with oe_user_ Bearer -> 403;
-    //    Origin: null + Bearer oe_user_ -> 200 (cookie stripped).
-    const cookieNoOrigin = await handleLiveEvents(
-      new Request("http://127.0.0.1:3000/api/events", {
-        headers: { cookie: "better-auth.session_token=abc" },
-      }),
-      mockWorkspace,
-    );
-    assert.equal(cookieNoOrigin.status, 403);
-    assert.equal(cookieNoOrigin.headers.get("Vary"), "Origin");
+    // 5. Browser EventSource GET /api/events without Origin:
+    //    - cookie + absent / same-origin / none Sec-Fetch-Site -> 200 SSE
+    //    - cookie + cross-site / same-site Sec-Fetch-Site -> 403
+    //    - non-oe_user_ Bearer -> 401
+    //    - mismatched Origin even with oe_user_ Bearer -> 403
+    //    - Origin: null + Bearer oe_user_ -> 200 (cookie stripped)
+    for (const extraHeaders of [
+      {},
+      { "sec-fetch-site": "same-origin" },
+      { "sec-fetch-site": "none" },
+    ] as const) {
+      const acGet = new AbortController();
+      const sameOriginGet = await handleLiveEvents(
+        new Request("http://127.0.0.1:3000/api/events", {
+          headers: {
+            cookie: "better-auth.session_token=abc",
+            ...extraHeaders,
+          },
+          signal: acGet.signal,
+        }),
+        mockWorkspace,
+      );
+      assert.equal(sameOriginGet.status, 200);
+      assert.equal(sameOriginGet.headers.get("Vary"), "Origin");
+      acGet.abort();
+      await sameOriginGet.body?.cancel();
+    }
+
+    for (const badFetchSite of ["cross-site", "same-site"] as const) {
+      const rejectedSite = await handleLiveEvents(
+        new Request("http://127.0.0.1:3000/api/events", {
+          headers: {
+            cookie: "better-auth.session_token=abc",
+            "sec-fetch-site": badFetchSite,
+          },
+        }),
+        mockWorkspace,
+      );
+      assert.equal(rejectedSite.status, 403);
+      assert.equal(rejectedSite.headers.get("Vary"), "Origin");
+    }
 
     const agentBearerNoOrigin = await handleLiveEvents(
       new Request("http://127.0.0.1:3000/api/events", {

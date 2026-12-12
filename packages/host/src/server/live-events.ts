@@ -8,7 +8,11 @@ import {
   type PostgresListenHandle,
   type Principal,
 } from "@owneverything/core";
-import { actionErrorResponse, resolveRequestAuthHeaders } from "./http.ts";
+import {
+  actionErrorResponse,
+  resolveRequestAuthHeaders,
+  resolveWorkspacePrincipal,
+} from "./http.ts";
 import { getWorkspace, type Workspace } from "./workspace.ts";
 
 export const LIVE_EVENTS_CHANNEL = "owneverything_invalidations";
@@ -626,8 +630,9 @@ export async function handleLiveEvents(
     const authHeaders = resolveRequestAuthHeaders(
       request,
       workspace.config.baseURL,
+      { allowSameOriginGetCookie: true },
     );
-    principal = await workspace.principal(authHeaders);
+    principal = await resolveWorkspacePrincipal(workspace, authHeaders);
   } catch (error) {
     return actionErrorResponse(error);
   }

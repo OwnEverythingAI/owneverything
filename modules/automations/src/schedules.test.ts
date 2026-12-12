@@ -832,12 +832,49 @@ test(
       (err) => err instanceof ActionError && err.code === "CONFLICT",
     );
 
-    // Claim resume on Step 2 -> now pausing on Step 3 advances approvalId cleanly!
+    // Claim resume on Step 2 -> reject unknown or non-pending approvalId before valid Step 3 pause!
     ClaimApprovalCheckpointResumeResult.parse(
       await callAs(owner)("workspace.approval.claimResume", {
         id: cp2.approvalId,
         expectedVersion: approvedStep2.version,
       }),
+    );
+    await assert.rejects(
+      callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: randomUUID(),
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "NOT_FOUND",
+    );
+    const nonPendingCp = RequestApprovalCheckpointResult.parse(
+      await callAs(owner)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${job.id}:extra`,
+          scheduleId: job.id,
+          scheduleRunId: triggered.id,
+          stepIndex: 2,
+          totalSteps: 3,
+          stepTitle: "Extra",
+          commandPreview: "./extra.sh",
+          remainingSteps: [],
+          resumeContext: {},
+        },
+      }),
+    );
+    await callAs(owner)("workspace.approval.approve", {
+      id: nonPendingCp.approvalId,
+      expectedVersion: 1,
+    });
+    await assert.rejects(
+      callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: nonPendingCp.approvalId,
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
     );
     const pausedStep3 = ScheduledJobRun.parse(
       await callAs(owner)("automations.schedule.reportPaired", {

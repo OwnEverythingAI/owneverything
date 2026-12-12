@@ -42,6 +42,37 @@ describe("desktop sidecar security policy regressions", () => {
     }
   });
 
+  it("rejects command symlinks resolving to disallowed shells or trampolines", () => {
+    const grant = makeTempDir("oe-cmd-symlink-");
+    const relLink = path.join(grant, "tool");
+    const absLink = path.join(grant, "sneaky");
+    const shTarget = fs.existsSync("/bin/sh") ? "/bin/sh" : "/usr/bin/env";
+    const envTarget = fs.existsSync("/usr/bin/env") ? "/usr/bin/env" : shTarget;
+
+    fs.symlinkSync(shTarget, relLink);
+    fs.symlinkSync(envTarget, absLink);
+
+    assert.throws(
+      () =>
+        assertAllowedScriptSpec(
+          { command: "./tool", args: ["-c", "id"], workingDir: grant },
+          [grant],
+        ),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "SHELL_WRAPPER_FORBIDDEN",
+    );
+
+    assert.throws(
+      () =>
+        assertAllowedScriptSpec(
+          { command: absLink, args: ["id"], workingDir: grant },
+          [grant],
+        ),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "SHELL_WRAPPER_FORBIDDEN",
+    );
+  });
+
   it("rejects broken symlinks inside granted folders in assertGrantedNewChildPath", () => {
     const root = makeTempDir("oe-broken-sym-");
     const grant = path.join(root, "grant");

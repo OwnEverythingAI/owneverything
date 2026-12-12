@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   Actor,
@@ -2117,7 +2117,12 @@ export function installRunActions(
             eq(runs.status, "running"),
             eq(runs.executionTarget, "paired_desktop"),
             sql`${runs.leaseExpiresAt} < ${nowIso}`,
-            role === "owner" ? undefined : eq(managedAgents.ownerUserId, c.actor.id),
+            role === "owner"
+              ? or(
+                  eq(managedAgents.ownerUserId, c.actor.id),
+                  isNull(managedAgents.ownerUserId),
+                )
+              : eq(managedAgents.ownerUserId, c.actor.id),
           ),
         )
         .for("update", { of: runs, skipLocked: true });
@@ -2159,7 +2164,7 @@ export function installRunActions(
             ${i.agentId ? sql`and r.agent_id = ${i.agentId}` : sql``}
             and (
               ma.owner_user_id = ${c.actor.id}
-              or ${role === "owner"}
+              or (ma.owner_user_id is null and ${role === "owner"})
             )
             and not exists (
               select 1 from ${profiles} p
@@ -2279,7 +2284,13 @@ export function installRunActions(
         c.organizationId,
         row.agentId,
       );
-      if (role !== "owner" && (!agent || agent.ownerUserId !== c.actor.id)) {
+      if (
+        !agent ||
+        !(
+          agent.ownerUserId === c.actor.id ||
+          (agent.ownerUserId === null && role === "owner")
+        )
+      ) {
         throw new ActionError(
           "FORBIDDEN",
           "You do not own this paired desktop agent run",
@@ -2288,7 +2299,7 @@ export function installRunActions(
       if (row.status !== "running") {
         throw new ActionError("CONFLICT", `Run is already ${row.status}`);
       }
-      if (i.leaseToken !== undefined && row.leaseToken !== i.leaseToken) {
+      if (row.leaseToken !== null && i.leaseToken !== row.leaseToken) {
         throw new ActionError("CONFLICT", "Invalid or expired run lease token");
       }
 

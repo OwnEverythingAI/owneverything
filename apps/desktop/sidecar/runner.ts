@@ -86,6 +86,20 @@ const MAX_CAPTURE_BYTES = 64 * 1024;
 const MAX_AGENT_SUMMARY_CHARS = 20_000;
 const MAX_SCHEDULE_STDOUT_CHARS = 100_000;
 const MAX_REPORT_ERROR_CHARS = 4_000;
+const MAX_SEQUENTIAL_SCHEDULE_CLAIMS = 10;
+
+const FORBIDDEN_PIPELINE_ACTIONS = new Set([
+  "workspace.approval.approve",
+  "workspace.approval.reject",
+  "workspace.approval.batchApprove",
+  "workspace.approval.claimResume",
+  "workspace.personalToken.issue",
+  "workspace.personalToken.revoke",
+  "agents.paired.claimRun",
+  "agents.paired.reportRun",
+  "automations.schedule.claimPaired",
+  "automations.schedule.reportPaired",
+]);
 
 export function truncateText(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
@@ -809,8 +823,6 @@ export class PairedRunner {
 
       if (approval.status === "pending") continue;
 
-      this.#pausedCheckpoints.delete(entry.approvalId);
-
       if (approval.status === "rejected") {
         await rt.client.callAction(
           "automations.schedule.reportPaired",
@@ -828,6 +840,7 @@ export class PairedRunner {
           },
           `reject:${entry.scheduleRunId}:${entry.approvalId}`,
         );
+        this.#pausedCheckpoints.delete(entry.approvalId);
         this.#hooks.onRunUpdate?.({
           workspaceId: rt.config.id,
           kind: "scheduled_run",
@@ -851,6 +864,14 @@ export class PairedRunner {
             },
             `claim-resume:${entry.approvalId}:${approval.version}`,
           );
+        this.#pausedCheckpoints.delete(entry.approvalId);
+        const resumedPriorOutputs = Array.isArray(
+          resumed.checkpoint.resumeContext?.["outputs"],
+        )
+          ? (resumed.checkpoint.resumeContext["outputs"] as unknown[]).filter(
+              (v): v is string => typeof v === "string",
+            )
+          : entry.priorOutputs;
         await this.#executePipelineSteps({
           rt,
           scheduleId: entry.scheduleId,
@@ -868,27 +889,32 @@ export class PairedRunner {
           defaultWorkingDir: resumed.checkpoint.workingDir,
           approvalId: entry.approvalId,
           alreadyApprovedFirstStep: true,
+          priorOutputs: resumedPriorOutputs,
         });
       }
     }
   }
 
   async #claimAndExecuteSchedules(rt: WorkspaceRuntime): Promise<void> {
-    let claimed: ClaimPairedScheduledRunsResult;
-    try {
-      claimed = await rt.client.callAction<ClaimPairedScheduledRunsResult>(
-        "automations.schedule.claimPaired",
-        { limit: 5, leaseSeconds: 300 },
-        `claim-paired:${rt.config.id}:${Date.now()}`,
-      );
-    } catch (err) {
-      if (err instanceof WorkspaceActionError && err.status === 403) {
-        return;
+    for (let claimIdx = 0; claimIdx < MAX_SEQUENTIAL_SCHEDULE_CLAIMS; claimIdx++) {
+      if (this.#closed) return;
+      let claimed: ClaimPairedScheduledRunsResult;
+      try {
+        claimed = await rt.client.callAction<ClaimPairedScheduledRunsResult>(
+          "automations.schedule.claimPaired",
+          { limit: 1, leaseSeconds: 300 },
+          `claim-paired:${rt.config.id}:${Date.now()}:${claimIdx}`,
+        );
+      } catch (err) {
+        if (err instanceof WorkspaceActionError && err.status === 403) {
+          return;
+        }
+        throw err;
       }
-      throw err;
-    }
 
-    for (const item of claimed.runs ?? []) {
+      const item = claimed.runs?.[0];
+      if (!item) break;
+
       const { run, job } = item;
       const leaseToken = run.leaseToken;
       if (!leaseToken) continue;
@@ -1089,8 +1115,9 @@ export class PairedRunner {
     readonly defaultWorkingDir?: string | null | undefined;
     readonly approvalId?: string | undefined;
     readonly alreadyApprovedFirstStep: boolean;
+    readonly priorOutputs?: readonly string[] | undefined;
   }): Promise<void> {
-    const outputs: string[] = [];
+    const outputs: string[] = [...(params.priorOutputs ?? [])];
     let lastExitCode = 0;
 
     for (let i = 0; i < params.steps.length; i++) {
@@ -1154,6 +1181,7 @@ export class PairedRunner {
           leaseToken: params.leaseToken,
           wakeAgentId: params.wakeAgentId,
           checkpoint,
+          priorOutputs: outputs,
         });
 
         await params.rt.client.callAction(
@@ -1291,9 +1319,17 @@ export class PairedRunner {
           if (outcome.stdout.trim()) outputs.push(outcome.stdout.trim());
         } else if (step.kind === "action") {
           const actionName =
-            typeof step.spec["action"] === "string" ? step.spec["action"] : "";
+            typeof step.spec["action"] === "string"
+              ? step.spec["action"].trim()
+              : "";
           if (!actionName) {
             throw new PolicyError("INVALID_ACTION_STEP", "Action step missing action name");
+          }
+          if (FORBIDDEN_PIPELINE_ACTIONS.has(actionName)) {
+            throw new PolicyError(
+              "FORBIDDEN_PIPELINE_ACTION",
+              `Pipeline action "${actionName}" is not permitted in automated script steps`,
+            );
           }
           const res = await params.rt.client.callAction(
             actionName,

@@ -294,6 +294,14 @@ export function assertAllowedScriptSpec(
     }
     assertGrantedWorkingDir(path.dirname(realScriptPath), grantedFolders);
 
+    const scriptBase = path.basename(realScriptPath).toLowerCase();
+    if (DISALLOWED_SHELL_BASENAMES.has(scriptBase)) {
+      throw new PolicyError(
+        "SHELL_WRAPPER_FORBIDDEN",
+        `Shell interpreter "${scriptBase}" is not permitted; invoke the target executable directly with shell: false`,
+      );
+    }
+
     const ext = path.extname(realScriptPath).toLowerCase();
     if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
       return {
@@ -333,12 +341,40 @@ export function assertAllowedScriptSpec(
       `Shell interpreter "${base}" is not permitted; invoke the target executable directly with shell: false`,
     );
   }
-  if (path.isAbsolute(cmd)) {
+  if (path.isAbsolute(cmd) && hasParentTraversalSegment(cmd)) {
+    throw new PolicyError(
+      "TRAVERSAL_COMMAND",
+      "Absolute command path may not contain ..",
+    );
+  }
+
+  if (
+    path.isAbsolute(cmd) ||
+    cmd.includes("/") ||
+    cmd.includes("\\") ||
+    cmd.startsWith(".")
+  ) {
     if (hasParentTraversalSegment(cmd)) {
       throw new PolicyError(
         "TRAVERSAL_COMMAND",
-        "Absolute command path may not contain ..",
+        "Command path may not contain ..",
       );
+    }
+    const candidateCmd = path.isAbsolute(cmd)
+      ? cmd
+      : path.resolve(realWorkingDir, cmd);
+    try {
+      const realCmd = fs.realpathSync(candidateCmd);
+      const realBase = path.basename(realCmd).toLowerCase();
+      if (DISALLOWED_SHELL_BASENAMES.has(realBase)) {
+        throw new PolicyError(
+          "SHELL_WRAPPER_FORBIDDEN",
+          `Command "${cmd}" resolves to disallowed executable "${realBase}"`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof PolicyError) throw err;
+      // Non-existent path will fail cleanly on spawn; symlink targets that exist are verified above.
     }
   }
 
