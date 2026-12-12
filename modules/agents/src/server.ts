@@ -233,6 +233,30 @@ export function createAgentsServerPlugin(
                 reason: "OWNEVERYTHING_AGENT_ENCRYPTION_KEY is not configured",
               };
         },
+        async nextWakeAt({ db, organizationId }) {
+          const [row] = await db
+            .select({
+              hasQueued: sql<boolean>`coalesce(bool_or(${connections.status} = 'queued'), false)`,
+              nextCheckAt: sql<string | null>`min(case when ${connections.status} = 'checking' then ${connections.leaseExpiresAt} else null end)`,
+            })
+            .from(connections)
+            .where(
+              and(
+                eq(connections.organizationId, organizationId),
+                or(
+                  eq(connections.status, "queued"),
+                  and(
+                    eq(connections.status, "checking"),
+                    isNotNull(connections.leaseExpiresAt),
+                  ),
+                ),
+              ),
+            );
+          if (row?.hasQueued) return new Date(0);
+          if (!row?.nextCheckAt) return null;
+          const ms = Date.parse(row.nextCheckAt);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
         async runOnce({ runtime, db, ports: loopPorts, organizationId, workerId }) {
           if (!encryptionKey) return false;
           const nowIso = new Date().toISOString();

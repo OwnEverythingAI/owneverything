@@ -1,4 +1,4 @@
-import { and, eq, gt } from "drizzle-orm";
+import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ListWorkspaceCompanies,
@@ -21,6 +21,7 @@ import {
   registerNotificationDeliveryActions,
   runNotificationDeliveryOnce,
 } from "./notification-deliveries.ts";
+import { workspaceNotificationDeliveries } from "./notification-delivery-schema.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
@@ -134,6 +135,41 @@ export const workspacePlugin: ServerPlugin = {
               ready: false,
               reason: "No notifications.delivery adapter is installed",
             };
+      },
+      async nextWakeAt({ db, organizationId, ports }) {
+        if (!ports.get(NotificationDeliveryPort)) return null;
+        const [queued] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceNotificationDeliveries.nextAttemptAt})`,
+          })
+          .from(workspaceNotificationDeliveries)
+          .where(
+            and(
+              eq(workspaceNotificationDeliveries.organizationId, organizationId),
+              eq(workspaceNotificationDeliveries.status, "queued"),
+            ),
+          );
+        const [sending] = await db
+          .select({
+            nextLease: sql<Date | string | null>`min(${workspaceNotificationDeliveries.leaseExpiresAt})`,
+          })
+          .from(workspaceNotificationDeliveries)
+          .where(
+            and(
+              eq(workspaceNotificationDeliveries.organizationId, organizationId),
+              eq(workspaceNotificationDeliveries.status, "sending"),
+              isNotNull(workspaceNotificationDeliveries.leaseExpiresAt),
+            ),
+          );
+        const candidates = [queued?.nextAt, sending?.nextLease]
+          .map((value) => {
+            if (!value) return null;
+            const date = value instanceof Date ? value : new Date(value);
+            return Number.isNaN(date.getTime()) ? null : date;
+          })
+          .filter((date): date is Date => date !== null);
+        if (candidates.length === 0) return null;
+        return new Date(Math.min(...candidates.map((date) => date.getTime())));
       },
       runOnce({ db, runtime, ports, organizationId, signal }) {
         return runNotificationDeliveryOnce(

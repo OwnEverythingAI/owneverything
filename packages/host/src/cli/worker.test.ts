@@ -527,7 +527,14 @@ test(
       platform.jobs.start(organizationId, { mode: "event-driven" });
       platform.workers.start(organizationId, { mode: "event-driven" });
 
-      for (let i = 0; i < 40 && (calendarJobRuns < 1 || remoteWakeRuns < 1); i += 1) {
+      for (
+        let i = 0;
+        i < 40 &&
+        (calendarJobRuns < 1 ||
+          !(calendarLastRunAtSeen instanceof Date) ||
+          remoteWakeRuns < 1);
+        i += 1
+      ) {
         await sleep(25);
       }
       assert.equal(calendarJobRuns, 1);
@@ -592,6 +599,177 @@ test(
       }
       assert.ok(remoteWakeRuns > remoteRunsBeforeBatch);
     } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "event-driven calendar lastRunAtGen prevents mid-run overwrite and enabledApps generation rejects stale flips",
+  { skip },
+  async () => {
+    const organizationId = randomUUID();
+    const userId = `user-${randomUUID()}`;
+    let releaseBootRun!: () => void;
+    const bootStarted = new Promise<void>((resolve) => {
+      releaseBootRun = resolve;
+    });
+    let resolveGate!: () => void;
+    const midRunGate = new Promise<void>((resolve) => {
+      resolveGate = resolve;
+    });
+
+    const lastRunAtSnapshots: Array<Date | undefined> = [];
+    let calendarRuns = 0;
+    let inboxRuns = 0;
+
+    const slowCalendar: ServerPlugin = {
+      manifest: {
+        name: "calendar",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["calendar:remind", "calendar:write"],
+        publishes: [],
+        subscribes: [],
+        actions: ["calendar.reminder.deliver", "calendar.event.ping"],
+      },
+      install({ actions, schedules }) {
+        actions.register("calendar", {
+          name: "calendar.reminder.deliver",
+          description: "Slow calendar job",
+          permission: "calendar:remind",
+          mutation: true,
+          riskTier: "internal_write",
+          input: z.strictObject({}),
+          output: z.object({ ok: z.boolean() }),
+          handler: async () => {
+            calendarRuns += 1;
+            if (calendarRuns === 1) {
+              releaseBootRun();
+              await midRunGate;
+            }
+            return { ok: true };
+          },
+        });
+        actions.register("calendar", {
+          name: "calendar.event.ping",
+          description: "External calendar mutation",
+          permission: "calendar:write",
+          mutation: true,
+          riskTier: "internal_write",
+          input: z.strictObject({}),
+          output: z.object({ ok: z.boolean() }),
+          handler: async () => ({ ok: true }),
+        });
+        schedules?.register("calendar", {
+          action: "calendar.reminder.deliver",
+          intervalMs: 60_000,
+          permissions: ["calendar:remind"],
+          nextWakeAt: ({ lastRunAt }) => {
+            lastRunAtSnapshots.push(lastRunAt);
+            return null;
+          },
+        });
+      },
+    };
+
+    const gatedInbox: ServerPlugin = {
+      manifest: {
+        name: "inbox",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+      },
+      install({ workers }) {
+        workers?.register("inbox", {
+          id: "mailbox-sync",
+          idleIntervalMs: 100,
+          nextWakeAt: () => new Date(Date.now() + 25),
+          async runOnce() {
+            inboxRuns += 1;
+            return false;
+          },
+        });
+      },
+    };
+
+    const platform = createPlatform(url!, [
+      ...corePlugins,
+      slowCalendar,
+      gatedInbox,
+    ]);
+
+    try {
+      await platform.migrate();
+      const { user } = await import("@owneverything/core/auth");
+      const { setMembership } = await import("@owneverything/core/auth/admin");
+      const now = new Date();
+      await platform.db.insert(user).values({
+        id: userId,
+        name: "Owner",
+        email: `${userId}@example.test`,
+        emailVerified: false,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await setMembership(platform.db, organizationId, userId, "owner");
+
+      const ownerPrincipal = {
+        organizationId,
+        actor: { kind: "user" as const, id: userId },
+        permissions: ["app:manage", "calendar:write", "calendar:remind"],
+      };
+
+      await setWorkspaceAppEnabled(platform.db, organizationId, "calendar", true);
+
+      platform.events.start({ mode: "event-driven" });
+      platform.jobs.start(organizationId, { mode: "event-driven" });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+
+      await bootStarted;
+      await platform.runtime.execute(
+        "calendar.event.ping",
+        {},
+        ownerPrincipal,
+        randomUUID(),
+      );
+      resolveGate();
+      for (let i = 0; i < 40 && lastRunAtSnapshots.length < 1; i += 1) {
+        await sleep(25);
+      }
+      assert.equal(
+        lastRunAtSnapshots[0],
+        undefined,
+        "mid-run calendar.* mutation must keep lastRunAt undefined instead of being overwritten by runStartedAt",
+      );
+
+      // Immediate enable -> disable sequence must converge cleanly to disabled (no stale enable revive).
+      await platform.runtime.execute(
+        "workspace.app.enable",
+        { appId: "inbox" },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      await platform.runtime.execute(
+        "workspace.app.disable",
+        { appId: "inbox" },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const runsAfterDisable = inboxRuns;
+      await sleep(120);
+      assert.equal(
+        inboxRuns,
+        runsAfterDisable,
+        "disabled inbox must not continue waking after rapid enable/disable race",
+      );
+    } finally {
+      resolveGate();
       await platform.close();
     }
   },

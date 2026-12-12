@@ -817,3 +817,116 @@ test(
     }
   },
 );
+
+test(
+  "agents:managed-agent nextWakeAt returns null when idle and checking lease expiry otherwise",
+  skipWithoutDatabase(),
+  async () => {
+    const { OllamaManagedAgentProviderPort } = await import(
+      "@owneverything/contracts"
+    );
+    const mockOllamaProvider: ServerPlugin = {
+      manifest: {
+        name: "test-ollama-provider",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [OllamaManagedAgentProviderPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-ollama-provider", OllamaManagedAgentProviderPort, {
+          async validate() {},
+        });
+      },
+    };
+    const encryptionKey = randomBytes(32).toString("base64");
+    const { platform, organizationId, close } = await createTestPlatform({
+      plugins: [
+        createAgentsServerPlugin({ encryptionKey }),
+        mockOllamaProvider,
+      ],
+      enableApps: ["agents"],
+    });
+    try {
+      const loop = platform.workers
+        .list()
+        .find((entry) => entry.plugin === "agents" && entry.id === "managed-agent");
+      assert.ok(loop?.nextWakeAt, "agents:managed-agent must define nextWakeAt");
+
+      const idleWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.equal(idleWake, null);
+
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions,
+      });
+      const asOwner = call(platform, owner.principal);
+      const asWorker = call(
+        platform,
+        servicePrincipal(organizationId, ["agents:run"], "agents.worker"),
+      );
+
+      const saved = (await asOwner("agents.connection.save", {
+        id: null,
+        expectedVersion: null,
+        name: "Local Ollama",
+        provider: "ollama",
+        baseUrl: "http://127.0.0.1:11434",
+        models: [
+          {
+            id: "llama3.2",
+            inputMicroUsdPerMillion: 0,
+            outputMicroUsdPerMillion: 0,
+          },
+        ],
+      })) as { id: string; version: number };
+
+      // Unchecked connection still leaves nextWakeAt idle (null).
+      assert.equal(
+        await loop.nextWakeAt({
+          db: platform.db,
+          organizationId,
+          ports: platform.ports,
+        }),
+        null,
+      );
+
+      // Queued connection returns immediate wake (epoch 0).
+      await asOwner("agents.connection.validate", {
+        id: saved.id,
+        expectedVersion: saved.version,
+      });
+      const queuedWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.equal(queuedWake?.getTime(), 0);
+
+      // Claiming places the connection in status='checking' with a future leaseExpiresAt.
+      const claimBeforeMs = Date.now();
+      const claim = (await asWorker("agents.managed.validationClaim", {})) as {
+        id: string;
+        version: number;
+        leaseToken: string;
+      };
+      assert.equal(claim.id, saved.id);
+      const checkingWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.ok(checkingWake instanceof Date);
+      assert.ok(checkingWake.getTime() > claimBeforeMs);
+    } finally {
+      await close();
+    }
+  },
+);

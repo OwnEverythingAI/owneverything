@@ -36,22 +36,23 @@ When a user's workstation lid closes, an inbound-only MCP client on that laptop 
 |---|---|---|---|---|
 | **A. Managed Cloud + Customer-Owned Paired / Remote Runner** | Customer's own workstation (when paired/online) or personal always-on machine | 100% customer-owned | Control plane supports teams; personal local runner bound 1:1 to its human owner | **Lowest.** Cleanest managed option; zero consumer credentials on vendor servers |
 | **B. Full Self-Hosting** | Customer's own Docker Compose, Render, or personal VPS | 100% customer-owned | Customer manages own deployment and seat boundaries | **Lowest.** Standard single-owner self-hosted pattern ([agents.md](agents.md)) |
-| **C. Dedicated Single-User Managed Sandbox (Optional Power-User Pattern)** | Dedicated single-user isolated runtime (`cli` runner) | Managed host runtime & cloud egress | **Strictly single-user workspaces only** | **Highest.** Vulnerable to cloud egress heuristics or vendor policy shifts; never extract consumer OAuth or long-lived session tokens |
+| **C. Hosted Unattended Runtimes & Sandboxes (Commercial API Keys Only)** | Hosted Fly Machine (`builtin` runner) or Fly.io Sprite sandbox using commercial API keys / BYOK | Commercial API keys / managed credits; consumer subscriptions prohibited on hosted servers | Full multi-user team support | **Compliant.** Commercial terms & ZDR; personal CLI logins stay strictly on the user's paired workstation or interactive self-hosted session via MCP |
 
 ### Path A — Managed Cloud Control Plane + Customer-Owned Paired / Remote Runner
 - The user runs OwnEverything on Managed Cloud (always-on Fly Machine + isolated Neon Postgres) for 24/7 web/MCP availability, database backups, `builtin` background agents, and team collaboration.
-- For tasks bound to an individual user's own workstation and official local CLI (`claude`, `codex`, `gemini`, `ollama`), the paired desktop or personal worker connects outbound over HTTPS to `POST /api/mcp`, claims work scoped to that user's identity, and spawns the locally installed, unmodified CLI.
+- For tasks bound to an individual user's own workstation and official local CLI (`claude`, `codex`, `gemini`, `ollama`), the paired desktop or personal worker connects outbound over HTTPS to `POST /api/mcp`, claims work scoped to that user's identity, and spawns the locally installed, unmodified CLI using the user's own interactive workstation login.
 - Consumer OAuth credentials, `$HOME` session state, and local file access stay completely outside Managed Cloud infrastructure.
 
 ### Path B — Full Self-Hosting (Docker Compose / Render / User-Owned Cloud)
-- The customer deploys OwnEverything onto infrastructure they control (such as `deploy/docker-compose.yml` or their own Render/Fly service) with persistent `$HOME` storage for interactive personal sessions.
-- Unattended 24/7 or multi-user self-hosted automation still belongs on commercial API keys via the `builtin` runner ([agents.md](agents.md)).
+- The customer deploys OwnEverything onto infrastructure they control (such as `deploy/docker-compose.yml` or their own Render/Fly service) with persistent `$HOME` storage for interactive personal sessions connected via MCP.
+- Unattended 24/7 or multi-user self-hosted automation belongs on commercial API keys via the `builtin` runner ([agents.md](agents.md)).
 
-### Path C — Dedicated Single-User Managed Sandbox (Guardrailed Boundary)
-- Even with strict single-tenant compute and database isolation, consumer subscriptions must never be pooled across team members or backed by extracted OAuth/session tokens on hosted or unattended servers:
-  1. **Unmodified official binaries & native user auth only:** Run only unmodified official CLIs via documented interactive/device-code flows triggered directly by the user. Never extract raw OAuth tokens, disable built-in auth, or expose an inference proxy.
-  2. **Hard-gated to single-user contexts:** Consumer plans license one individual human. Never pool one login across team members.
-  3. **Default to `builtin` commercial API runners:** Keep core 24/7 cloud automation on commercial APIs/credits so datacenter egress heuristics or vendor policy changes never break workspace operations.
+### Path C — Hosted Unattended Runtimes & Sandboxes (Commercial API Keys Only)
+- Consumer/personal CLI logins (`claude`, `codex`, `agy` / `gemini`) are **not** run on hosted servers or in unattended server loops; they run only on the user's own paired workstation or an interactive self-hosted session connecting over **HTTP MCP** (`POST /api/mcp`).
+- All hosted unattended automation—whether running inside a workspace's `builtin` runner or an isolated Fly.io Sprite sandbox—uses **commercial API keys** (customer BYOK keys or operator-managed provider credentials):
+  1. **No hosted consumer subscriptions or token extraction:** Never extract consumer OAuth/session tokens, bypass vendor auth, or run consumer-subscription CLI loops on managed cloud servers.
+  2. **Commercial APIs / BYOK for unattended & team loops:** Scheduled jobs, background triage, and multi-user server workflows run via `builtin` (or commercial-keyed sandboxes) with explicit `agents_budgets` caps and commercial data-handling terms.
+  3. **Strict 1:1 personal CLI boundary:** Individual consumer logins remain strictly on the user's own workstation or interactive self-hosted session via MCP.
 
 ---
 

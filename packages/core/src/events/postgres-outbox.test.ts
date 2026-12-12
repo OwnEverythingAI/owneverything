@@ -4,12 +4,23 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { PLUGIN_API_VERSION, type EventEnvelope } from '@owneverything/contracts';
-import { ActionRegistry } from '../actions/registry.ts';
+import {
+  NotificationDeliveryPort,
+  PLUGIN_API_VERSION,
+  type EventEnvelope,
+} from '@owneverything/contracts';
+import { ActionRegistry, AttributeRegistry } from '../actions/registry.ts';
 import { ActionRuntime } from '../actions/runtime.ts';
+import { ConfigurationRegistry } from '../configuration/registry.ts';
 import { createDb, migrateCore, type Db } from '../db/index.ts';
 import { outbox } from '../db/schema.ts';
+import { InMemoryEventBus } from './in-memory.ts';
+import { PortRegistry } from '../plugins/ports.ts';
 import { PluginRegistry } from '../plugins/registry.ts';
+import { WorkerLoopRegistry } from '../plugins/workers.ts';
+import { workspaceManifest } from '../workspace/manifest.ts';
+import { workspaceNotificationDeliveries } from '../workspace/notification-delivery-schema.ts';
+import { workspacePlugin } from '../workspace/plugin.ts';
 import { PostgresOutboxEventBus } from './postgres-outbox.ts';
 
 // Integration test. Runs only when DATABASE_URL is set, e.g.
@@ -776,6 +787,169 @@ test(
     } finally {
       await bus.stop();
       await db.delete(outbox);
+    }
+  },
+);
+
+test(
+  "workspace:notification-delivery nextWakeAt returns null when idle and earliest nextAttemptAt / leaseExpiresAt when pending",
+  { skip },
+  async () => {
+    const plugins = new PluginRegistry();
+    plugins.register(workspaceManifest);
+    plugins.register({
+      name: "test-delivery",
+      version: "1.0.0",
+      apiVersion: `^${PLUGIN_API_VERSION}`,
+      entities: [],
+      permissions: [],
+      publishes: [],
+      subscribes: [],
+      actions: [],
+      provides: [NotificationDeliveryPort.key],
+    });
+    const ports = new PortRegistry(plugins);
+    ports.provide("test-delivery", NotificationDeliveryPort, {
+      provider: "slack",
+      approverRoles: ["owner", "editor"],
+      deliver: async () => ({ status: "sent", messageId: "msg-1" }),
+    });
+    const emptyPorts = new PortRegistry(plugins);
+    const workers = new WorkerLoopRegistry(plugins);
+    workspacePlugin.install({
+      actions: new ActionRegistry(plugins),
+      attributes: new AttributeRegistry(plugins),
+      configurations: new ConfigurationRegistry(),
+      bus: new InMemoryEventBus(),
+      execute: () => Promise.reject(new Error("unused")),
+      ports,
+      workers,
+    });
+
+    const loop = workers
+      .list()
+      .find((entry) => entry.id === "notification-delivery");
+    assert.ok(loop?.nextWakeAt, "notification-delivery must define nextWakeAt");
+
+    const orgId = `org-wake-${randomUUID()}`;
+    const otherOrgId = `org-wake-other-${randomUUID()}`;
+    const retryAt = new Date(Date.now() + 30_000);
+    const leaseAt = new Date(Date.now() + 10_000);
+
+    try {
+      assert.equal(
+        await loop.nextWakeAt({ db, organizationId: orgId, ports }),
+        null,
+      );
+
+      // Terminal rows and other-org rows must keep nextWakeAt === null.
+      await db.insert(workspaceNotificationDeliveries).values([
+        {
+          organizationId: orgId,
+          id: randomUUID(),
+          kind: "approval-requested",
+          provider: "slack",
+          connectionId: "conn-1",
+          subjectId: randomUUID(),
+          subjectVersion: 1,
+          address: "C1",
+          status: "sent",
+        },
+        {
+          organizationId: orgId,
+          id: randomUUID(),
+          kind: "approval-requested",
+          provider: "slack",
+          connectionId: "conn-1",
+          subjectId: randomUUID(),
+          subjectVersion: 1,
+          address: "C2",
+          status: "failed",
+        },
+        {
+          organizationId: otherOrgId,
+          id: randomUUID(),
+          kind: "approval-requested",
+          provider: "slack",
+          connectionId: "conn-1",
+          subjectId: randomUUID(),
+          subjectVersion: 1,
+          address: "C3",
+          status: "queued",
+          nextAttemptAt: new Date(Date.now() + 5_000),
+        },
+      ]);
+      assert.equal(
+        await loop.nextWakeAt({ db, organizationId: orgId, ports }),
+        null,
+      );
+
+      // Rate-limited queued row wakes at nextAttemptAt.
+      const queuedId = randomUUID();
+      await db.insert(workspaceNotificationDeliveries).values({
+        organizationId: orgId,
+        id: queuedId,
+        kind: "approval-requested",
+        provider: "slack",
+        connectionId: "conn-1",
+        subjectId: randomUUID(),
+        subjectVersion: 1,
+        address: "C4",
+        status: "queued",
+        attempts: 1,
+        nextAttemptAt: retryAt,
+      });
+      const wakeForRetry = await loop.nextWakeAt({
+        db,
+        organizationId: orgId,
+        ports,
+      });
+      assert.equal(wakeForRetry?.getTime(), retryAt.getTime());
+
+      // Unconfigured port skips DB wake.
+      assert.equal(
+        await loop.nextWakeAt({ db, organizationId: orgId, ports: emptyPorts }),
+        null,
+      );
+
+      // Sending row with earlier leaseExpiresAt takes precedence over later retryAt.
+      const sendingId = randomUUID();
+      await db.insert(workspaceNotificationDeliveries).values({
+        organizationId: orgId,
+        id: sendingId,
+        kind: "approval-requested",
+        provider: "slack",
+        connectionId: "conn-1",
+        subjectId: randomUUID(),
+        subjectVersion: 1,
+        address: "C5",
+        status: "sending",
+        leaseToken: randomUUID(),
+        leaseExpiresAt: leaseAt,
+      });
+      const wakeForLease = await loop.nextWakeAt({
+        db,
+        organizationId: orgId,
+        ports,
+      });
+      assert.equal(wakeForLease?.getTime(), leaseAt.getTime());
+
+      // Deleting sending row falls back to retryAt.
+      await db
+        .delete(workspaceNotificationDeliveries)
+        .where(sql`id = ${sendingId}`);
+      const wakeBackToRetry = await loop.nextWakeAt({
+        db,
+        organizationId: orgId,
+        ports,
+      });
+      assert.equal(wakeBackToRetry?.getTime(), retryAt.getTime());
+    } finally {
+      await db
+        .delete(workspaceNotificationDeliveries)
+        .where(
+          sql`organization_id in (${orgId}, ${otherOrgId})`,
+        );
     }
   },
 );

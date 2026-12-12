@@ -116,20 +116,61 @@ export function createPlatform(
   });
   const enabledAppsByOrg = new Map<string, Set<string>>();
   const enabledAppsInFlight = new Map<string, Promise<Set<string>>>();
-  const getEnabledApps = async (
-    organizationId: string,
-    forceRefresh = false,
-  ): Promise<Set<string>> => {
-    if (!forceRefresh) {
-      const cached = enabledAppsByOrg.get(organizationId);
-      if (cached) return cached;
-      const inFlight = enabledAppsInFlight.get(organizationId);
-      if (inFlight) return inFlight;
+  const enabledAppsGenByOrg = new Map<string, number>();
+  const activeScheduledJobStorage = new AsyncLocalStorage<string>();
+  const activeWorkerLoopStorage = new AsyncLocalStorage<string>();
+
+  const withoutActiveWorkerContext = <T>(fn: () => T): T =>
+    activeWorkerLoopStorage.exit(() => activeScheduledJobStorage.exit(fn));
+
+  const scheduleUnrefTimeout = (
+    fn: () => void,
+    delayMs: number,
+  ): NodeJS.Timeout =>
+    withoutActiveWorkerContext(() =>
+      setTimeout(() => withoutActiveWorkerContext(fn), delayMs).unref(),
+    );
+
+  const bumpEnabledAppsGen = (organizationId: string): number => {
+    const next = (enabledAppsGenByOrg.get(organizationId) ?? 0) + 1;
+    enabledAppsGenByOrg.set(organizationId, next);
+    return next;
+  };
+
+  const invalidateEnabledApps = (organizationId?: string) => {
+    if (organizationId === undefined) {
+      for (const orgId of new Set([
+        ...enabledAppsByOrg.keys(),
+        ...enabledAppsInFlight.keys(),
+        ...enabledAppsGenByOrg.keys(),
+      ])) {
+        bumpEnabledAppsGen(orgId);
+      }
+      enabledAppsByOrg.clear();
+      enabledAppsInFlight.clear();
+      return;
     }
-    const refresh = listEnabledAppIds(connection.db, organizationId)
-      .then((ids) => {
+    bumpEnabledAppsGen(organizationId);
+    enabledAppsByOrg.delete(organizationId);
+    enabledAppsInFlight.delete(organizationId);
+  };
+
+  const fetchEnabledApps = (
+    organizationId: string,
+    gen: number,
+  ): Promise<Set<string>> => {
+    let refresh!: Promise<Set<string>>;
+    refresh = listEnabledAppIds(connection.db, organizationId)
+      .then((ids): Set<string> | Promise<Set<string>> => {
         const set = new Set<string>(ids);
-        enabledAppsByOrg.set(organizationId, set);
+        if ((enabledAppsGenByOrg.get(organizationId) ?? 0) === gen) {
+          enabledAppsByOrg.set(organizationId, set);
+          return set;
+        }
+        const cached = enabledAppsByOrg.get(organizationId);
+        if (cached) return cached;
+        const newer = enabledAppsInFlight.get(organizationId);
+        if (newer && newer !== refresh) return newer;
         return set;
       })
       .finally(() => {
@@ -139,6 +180,29 @@ export function createPlatform(
       });
     enabledAppsInFlight.set(organizationId, refresh);
     return refresh;
+  };
+
+  const refreshEnabledApps = (organizationId: string): Promise<Set<string>> => {
+    const gen = bumpEnabledAppsGen(organizationId);
+    enabledAppsByOrg.delete(organizationId);
+    return fetchEnabledApps(organizationId, gen);
+  };
+
+  const getEnabledApps = async (
+    organizationId: string,
+    forceRefresh = false,
+  ): Promise<Set<string>> => {
+    if (forceRefresh) {
+      return refreshEnabledApps(organizationId);
+    }
+    const cached = enabledAppsByOrg.get(organizationId);
+    if (cached) return cached;
+    const inFlight = enabledAppsInFlight.get(organizationId);
+    if (inFlight) return inFlight;
+    return fetchEnabledApps(
+      organizationId,
+      enabledAppsGenByOrg.get(organizationId) ?? 0,
+    );
   };
   const isPluginEnabledCached = async (
     organizationId: string,
@@ -189,10 +253,10 @@ export function createPlatform(
     inFlight: Promise<void> | undefined;
     pendingTrigger: "eval" | "run" | undefined;
     lastRunAt: Date | undefined;
+    lastRunAtGen: number;
   }
   const eventJobs = new Map<string, EventJobEntry>();
   const jobInFlight = new Set<Promise<unknown>>();
-  const activeScheduledJobStorage = new AsyncLocalStorage<string>();
 
   const clearJobTimer = (entry: EventJobEntry) => {
     if (entry.timer) {
@@ -208,11 +272,11 @@ export function createPlatform(
   ) => {
     clearJobTimer(entry);
     if (!jobModeActive) return;
-    entry.timer = setTimeout(() => {
+    entry.timer = scheduleUnrefTimeout(() => {
       entry.timer = undefined;
       if (!jobModeActive) return;
       triggerJob(entry, trigger);
-    }, delayMs).unref();
+    }, delayMs);
   };
 
   const triggerJob = (
@@ -230,7 +294,8 @@ export function createPlatform(
       return;
     }
     clearJobTimer(entry);
-    const run = (async () => {
+    const run = withoutActiveWorkerContext(() =>
+      (async () => {
       let nextTrigger: "boot" | "timer" | "eval" | "run" | null = initialTrigger;
       while (nextTrigger && jobModeActive && jobOrgId === organizationId) {
         const currentTrigger = nextTrigger;
@@ -255,6 +320,7 @@ export function createPlatform(
 
         if (shouldRunAction) {
           const runStartedAt = new Date();
+          const runAtGen = entry.lastRunAtGen;
           const idempotencyKey =
             currentTrigger === "boot"
               ? `schedule:${entry.job.action}:${Math.floor(runStartedAt.getTime() / entry.job.intervalMs)}`
@@ -275,7 +341,9 @@ export function createPlatform(
                 idempotencyKey,
               ),
             );
-            entry.lastRunAt = runStartedAt;
+            if (entry.lastRunAtGen === runAtGen) {
+              entry.lastRunAt = runStartedAt;
+            }
             ranAction = true;
           } catch (error) {
             runErrored = true;
@@ -356,7 +424,8 @@ export function createPlatform(
           break;
         }
       }
-    })().finally(() => {
+      })(),
+    ).finally(() => {
       if (entry.inFlight === run) {
         entry.inFlight = undefined;
       }
@@ -389,10 +458,10 @@ export function createPlatform(
             .runDue(organizationId, new Date(), last)
             .catch(() => console.error("Scheduled jobs failed; will retry"))
             .finally(() => {
-              if (jobTimer) jobTimer = setTimeout(tick, 15_000).unref();
+              if (jobTimer) jobTimer = scheduleUnrefTimeout(tick, 15_000);
             });
         };
-        jobTimer = setTimeout(tick, 0).unref();
+        jobTimer = scheduleUnrefTimeout(tick, 0);
         return;
       }
 
@@ -406,6 +475,7 @@ export function createPlatform(
           inFlight: undefined,
           pendingTrigger: undefined,
           lastRunAt: undefined,
+          lastRunAtGen: 0,
         };
         eventJobs.set(job.action, entry);
         triggerJob(entry, "boot");
@@ -425,8 +495,7 @@ export function createPlatform(
         ...(jobRun ? [jobRun] : []),
         ...jobInFlight,
       ]);
-      enabledAppsByOrg.clear();
-      enabledAppsInFlight.clear();
+      invalidateEnabledApps();
     },
   };
 
@@ -444,7 +513,6 @@ export function createPlatform(
     consecutiveEmptyImmediateWakes: number;
   }
   const eventLoops = new Map<string, EventLoopEntry>();
-  const activeWorkerLoopStorage = new AsyncLocalStorage<string>();
 
   const clearLoopTimer = (entry: EventLoopEntry) => {
     if (entry.timer) {
@@ -463,7 +531,8 @@ export function createPlatform(
     if (controller.signal.aborted || workerStopController !== controller) {
       return;
     }
-    const timer = setTimeout(() => {
+    let timer!: NodeJS.Timeout;
+    timer = scheduleUnrefTimeout(() => {
       workerTimers.delete(timer);
       if (entry.timer === timer) {
         entry.timer = undefined;
@@ -472,7 +541,7 @@ export function createPlatform(
         return;
       }
       triggerLoop(entry, controller);
-    }, delayMs).unref();
+    }, delayMs);
     entry.timer = timer;
     workerTimers.add(timer);
   };
@@ -492,7 +561,8 @@ export function createPlatform(
       return;
     }
     clearLoopTimer(entry);
-    const run = (async () => {
+    const run = withoutActiveWorkerContext(() =>
+      (async () => {
       for (;;) {
         if (
           !workerModeActive ||
@@ -642,7 +712,8 @@ export function createPlatform(
         armLoopTimer(entry, controller, clampDelayMs(targetMs, nowMs));
         break;
       }
-    })().finally(() => {
+      })(),
+    ).finally(() => {
       if (entry.inFlight === run) {
         entry.inFlight = undefined;
       }
@@ -661,51 +732,52 @@ export function createPlatform(
     if (appCatalogMutated) {
       const prevEnabled = enabledAppsByOrg.get(event.organizationId);
       const targetAppId = (event.input as { appId?: unknown } | null)?.appId;
-      enabledAppsByOrg.delete(event.organizationId);
-      enabledAppsInFlight.delete(event.organizationId);
+      invalidateEnabledApps(event.organizationId);
 
-      void getEnabledApps(event.organizationId, true)
-        .then((nextEnabled) => {
-          if (jobModeActive && jobOrgId === event.organizationId) {
-            for (const entry of eventJobs.values()) {
-              const appId = appIdForPlugin(entry.job.plugin);
-              if (!appId) continue;
-              const isNowEnabled = nextEnabled.has(appId);
-              const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
-              if (!isNowEnabled) {
-                clearJobTimer(entry);
-              } else if (
-                !wasEnabled ||
-                (event.action === "workspace.app.configure" &&
-                  targetAppId === appId)
-              ) {
-                triggerJob(entry, entry.job.nextWakeAt ? "eval" : "boot");
+      void refreshEnabledApps(event.organizationId)
+        .then((nextEnabled) =>
+          withoutActiveWorkerContext(() => {
+            if (jobModeActive && jobOrgId === event.organizationId) {
+              for (const entry of eventJobs.values()) {
+                const appId = appIdForPlugin(entry.job.plugin);
+                if (!appId) continue;
+                const isNowEnabled = nextEnabled.has(appId);
+                const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
+                if (!isNowEnabled) {
+                  clearJobTimer(entry);
+                } else if (
+                  !wasEnabled ||
+                  (event.action === "workspace.app.configure" &&
+                    targetAppId === appId)
+                ) {
+                  triggerJob(entry, entry.job.nextWakeAt ? "eval" : "boot");
+                }
               }
             }
-          }
-          if (
-            workerModeActive &&
-            workerOrgId === event.organizationId &&
-            workerStopController &&
-            !workerStopController.signal.aborted
-          ) {
-            for (const entry of eventLoops.values()) {
-              const appId = appIdForPlugin(entry.loop.plugin);
-              if (!appId) continue;
-              const isNowEnabled = nextEnabled.has(appId);
-              const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
-              if (!isNowEnabled) {
-                clearLoopTimer(entry);
-              } else if (
-                !wasEnabled ||
-                (event.action === "workspace.app.configure" &&
-                  targetAppId === appId)
-              ) {
-                triggerLoop(entry, workerStopController);
+            if (
+              workerModeActive &&
+              workerOrgId === event.organizationId &&
+              workerStopController &&
+              !workerStopController.signal.aborted
+            ) {
+              for (const entry of eventLoops.values()) {
+                const appId = appIdForPlugin(entry.loop.plugin);
+                if (!appId) continue;
+                const isNowEnabled = nextEnabled.has(appId);
+                const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
+                if (!isNowEnabled) {
+                  clearLoopTimer(entry);
+                } else if (
+                  !wasEnabled ||
+                  (event.action === "workspace.app.configure" &&
+                    targetAppId === appId)
+                ) {
+                  triggerLoop(entry, workerStopController);
+                }
               }
             }
-          }
-        })
+          }),
+        )
         .catch(() => {});
     }
 
@@ -767,6 +839,7 @@ export function createPlatform(
         if (entry.job.action === activeJobAction) continue;
         if (!prefixes.has(entry.job.plugin)) continue;
         if (entry.job.plugin === "calendar") {
+          entry.lastRunAtGen += 1;
           entry.lastRunAt = undefined;
         }
         if (entry.job.nextWakeAt) {
@@ -845,7 +918,7 @@ export function createPlatform(
             if (controller.signal.aborted || workerStopController !== controller) {
               return;
             }
-            timer = setTimeout(tick, delayMs).unref();
+            timer = scheduleUnrefTimeout(tick, delayMs);
             workerTimers.add(timer);
           };
           const tick = () => {
@@ -940,8 +1013,7 @@ export function createPlatform(
       }
       eventLoops.clear();
       await Promise.allSettled([...workerInFlight]);
-      enabledAppsByOrg.clear();
-      enabledAppsInFlight.clear();
+      invalidateEnabledApps();
     },
   };
   return {
