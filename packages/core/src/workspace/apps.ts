@@ -247,6 +247,45 @@ async function lockAppRow(
   return row;
 }
 
+async function acquireCatalogAppLimitLockInTx(
+  ctx: ActionContext,
+  entry: AppCatalogEntry,
+): Promise<number | null> {
+  if (entry.starter) return null;
+  const maxCatalogApps = resolveMaxEnabledCatalogApps();
+  if (maxCatalogApps === null) return null;
+  await ctx.tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["workspace_apps_limit", ctx.organizationId])}, 0))`,
+  );
+  return maxCatalogApps;
+}
+
+async function enforceEnabledCatalogAppLimitInTx(
+  ctx: ActionContext,
+  entry: AppCatalogEntry,
+  previousEnabled: boolean,
+): Promise<void> {
+  if (entry.starter || previousEnabled) return;
+  const maxCatalogApps = await acquireCatalogAppLimitLockInTx(ctx, entry);
+  if (maxCatalogApps === null) return;
+  const enabledCatalogRows = await ctx.tx
+    .select({ appId: workspaceApps.appId })
+    .from(workspaceApps)
+    .where(
+      and(
+        eq(workspaceApps.organizationId, ctx.organizationId),
+        eq(workspaceApps.enabled, true),
+        inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
+      ),
+    );
+  if (enabledCatalogRows.length >= maxCatalogApps) {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Maximum enabled catalog apps limit reached for this workspace",
+    );
+  }
+}
+
 export async function ensureWorkspaceAppEnabledInTx(
   ctx: ActionContext,
   bus: EventBus,
@@ -256,8 +295,10 @@ export async function ensureWorkspaceAppEnabledInTx(
   if (!entry) {
     throw new ActionError("INVALID_INPUT", `Unknown workspace app: ${appId}`);
   }
+  await acquireCatalogAppLimitLockInTx(ctx, entry);
   const existing = await lockAppRow(ctx, entry.id);
   const previousEnabled = existing ? existing.enabled : entry.defaultEnabled;
+  await enforceEnabledCatalogAppLimitInTx(ctx, entry, previousEnabled);
   const now = new Date();
   let saved: Row;
   if (!existing) {
@@ -567,6 +608,7 @@ export function registerAppCatalogActions(
       agentInvocable: true,
       managedAgentCallable: true,
       personalAiCallable: true,
+      alwaysRequireAgentApproval: true,
       input: enabled ? EnableWorkspaceApp : DisableWorkspaceApp,
       output: WorkspaceAppView,
       authorize: liveOwnerOrManagedAgent,
@@ -637,39 +679,15 @@ export function registerAppCatalogActions(
             `Unknown workspace app: ${input.appId}`,
           );
         }
-        const maxCatalogApps =
-          enabled && !entry.starter ? resolveMaxEnabledCatalogApps() : null;
-        if (maxCatalogApps !== null) {
-          await ctx.tx.execute(
-            sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["workspace_apps_limit", ctx.organizationId])}, 0))`,
-          );
+        if (enabled) {
+          await acquireCatalogAppLimitLockInTx(ctx, entry);
         }
         const existing = await lockAppRow(ctx, entry.id);
         const previousEnabled = existing
           ? existing.enabled
           : entry.defaultEnabled;
-        if (
-          enabled &&
-          !entry.starter &&
-          !previousEnabled &&
-          maxCatalogApps !== null
-        ) {
-          const enabledCatalogRows = await ctx.tx
-            .select({ appId: workspaceApps.appId })
-            .from(workspaceApps)
-            .where(
-              and(
-                eq(workspaceApps.organizationId, ctx.organizationId),
-                eq(workspaceApps.enabled, true),
-                inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
-              ),
-            );
-          if (enabledCatalogRows.length >= maxCatalogApps) {
-            throw new ActionError(
-              "FORBIDDEN",
-              "Maximum enabled catalog apps limit reached for this workspace",
-            );
-          }
+        if (enabled) {
+          await enforceEnabledCatalogAppLimitInTx(ctx, entry, previousEnabled);
         }
         const now = new Date();
         let saved: Row;
@@ -941,6 +959,7 @@ export function registerAppCatalogActions(
     agentInvocable: true,
     managedAgentCallable: true,
     personalAiCallable: true,
+    alwaysRequireAgentApproval: true,
     input: ConfigureWorkspaceAppDefaults,
     output: WorkspaceAppView,
     validate: (input) => {

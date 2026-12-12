@@ -213,9 +213,13 @@ export function registerTier2A8(registry) {
             `Role-scoped oe_run_ tools/list out of [10..25] bounds: got ${runTools.length}`,
           );
           assert.equal(
-            runTools.some((t) => t.name === "workspace_app_configure"),
+            runTools.some(
+              (t) =>
+                t.name === "workspace_app_configure" ||
+                t.name === "workspace_app_enable",
+            ),
             false,
-            "Admin actions must never appear in oe_run_ tools/list",
+            "Admin and ungranted app-manage actions must never appear in oe_run_ tools/list",
           );
           assert.equal(
             runTools.some(
@@ -244,9 +248,13 @@ export function registerTier2A8(registry) {
             `Scoped oe_agent_ tools/list out of [10..25] bounds: got ${agentTools.length}`,
           );
           assert.equal(
-            agentTools.some((t) => t.name === "workspace_app_configure"),
+            agentTools.some(
+              (t) =>
+                t.name === "workspace_app_configure" ||
+                t.name === "workspace_app_enable",
+            ),
             false,
-            "Admin actions must never appear in agent tools/list",
+            "Admin and ungranted app-manage actions must never appear in agent tools/list",
           );
         });
       } finally {

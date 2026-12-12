@@ -132,6 +132,13 @@ export interface ActionDefinition<I, O> {
    */
   personalAiCallable?: boolean;
   /**
+   * When true, autonomous agent calls (`actor.kind === "agent"`) without
+   * `approvedBy` are always intercepted as `pending_approval` even if the
+   * agent's autonomy policy sets this tier or action override to `"auto"`.
+   * Explicit `"deny"` still denies the call.
+   */
+  alwaysRequireAgentApproval?: boolean;
+  /**
    * Top-level output fields returned to this caller only, such as a one-time
    * secret (ADR 0039). They are omitted from the stored retry receipt, so a
    * replay returns the result without them. Each must be optional in `output`.
@@ -177,6 +184,7 @@ export interface RegisteredAction {
   agentInvocable: boolean;
   managedAgentCallable: boolean;
   personalAiCallable: boolean;
+  alwaysRequireAgentApproval: boolean;
   secretResultFields: readonly string[];
   agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
@@ -269,6 +277,8 @@ export class ActionRegistry {
       agentInvocable && (definition.managedAgentCallable ?? true);
     const personalAiCallable =
       definition.personalAiCallable ?? riskTier !== "admin";
+    const alwaysRequireAgentApproval =
+      definition.alwaysRequireAgentApproval === true;
     const { preValidate, touches, agent, approvalSummary, ...rest } =
       definition;
     this.#actions.set(definition.name, {
@@ -279,6 +289,7 @@ export class ActionRegistry {
       agentInvocable,
       managedAgentCallable,
       personalAiCallable,
+      alwaysRequireAgentApproval,
       secretResultFields,
       authorize: async (input, context) =>
         definition.authorize?.(definition.input.parse(input), context),

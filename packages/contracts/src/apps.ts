@@ -45,6 +45,12 @@ export const AppConfigField = z.strictObject({
   label: z.string().min(1).max(100),
   type: z.enum(["string", "url", "boolean", "secret"]),
   required: z.boolean().optional(),
+  /**
+   * Explicit allowlist flag for fields writable via `workspace.app.configureDefaults`
+   * over MCP. Any new consumer or `safeDefault: true` addition must be reviewed for
+   * privacy, cost, or SSRF impact; never set on secrets, URLs, routing IDs, or
+   * security toggles.
+   */
   safeDefault: z.boolean().optional(),
   description: z.string().max(400).optional(),
   placeholder: z.string().max(200).optional(),

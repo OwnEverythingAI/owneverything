@@ -1288,6 +1288,7 @@ try {
       assert.ok(!completed.obs.mcpTools.some((t) => t.startsWith("github_")));
       assert.ok(!completed.obs.mcpTools.some((t) => t.startsWith("ops_")));
       assert.ok(!completed.obs.mcpTools.includes("workspace_app_configure"));
+      assert.ok(!completed.obs.mcpTools.includes("workspace_app_enable"));
       assert.equal(completed.obs.adminToolDenied, true);
       assert.ok(completed.obs.memoryHits >= 1);
       assert.equal(completed.obs.companiesCount, 1);

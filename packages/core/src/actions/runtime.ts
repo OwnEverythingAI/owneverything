@@ -311,7 +311,11 @@ export class ActionRuntime {
       preDecision =
         isCheckpointRequest && rawPreDecision === "approve"
           ? "auto"
-          : rawPreDecision;
+          : action.alwaysRequireAgentApproval &&
+              rawPreDecision === "auto" &&
+              !(principal as { approvedBy?: string }).approvedBy
+            ? "approve"
+            : rawPreDecision;
       if (preDecision === "deny")
         throw new ActionError(
           "FORBIDDEN",
@@ -425,7 +429,11 @@ export class ActionRuntime {
             decision =
               isCheckpointRequest && rawDecision === "approve"
                 ? "auto"
-                : rawDecision;
+                : action.alwaysRequireAgentApproval &&
+                    rawDecision === "auto" &&
+                    !(principal as { approvedBy?: string }).approvedBy
+                  ? "approve"
+                  : rawDecision;
             if (decision === "deny")
               throw new ActionError(
                 "FORBIDDEN",
