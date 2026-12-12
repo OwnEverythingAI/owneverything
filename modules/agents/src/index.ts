@@ -58,6 +58,8 @@ export const manifest: PluginManifest = {
     "agents.run.get",
     "agents.run.cancel",
     "agents.run.complete",
+    "agents.paired.claimRun",
+    "agents.paired.reportRun",
     "agents.worker.enqueueFromEvent",
     "agents.worker.tickHeartbeats",
     "agents.worker.sweepExpiredRuns",
@@ -66,7 +68,7 @@ export const manifest: PluginManifest = {
     "agents.worker.settleAttempt",
     "agents.worker.finishRun",
   ],
-  permissions: ["agents:run", "agents:report", "agents:manage"],
+  permissions: ["agents:run", "agents:report", "agents:manage", "agents:paired"],
   provides: [
     AgentActionRateLimitPort.key,
     BuiltinAgentRunnerPort.key,

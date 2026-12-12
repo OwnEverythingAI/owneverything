@@ -16,6 +16,8 @@
         "agents.managed.validationClaim",
         "agents.managed.validationFinish",
         "agents.operations.get",
+        "agents.paired.claimRun",
+        "agents.paired.reportRun",
         "agents.profile.get",
         "agents.profile.list",
         "agents.profile.save",
@@ -37,6 +39,7 @@
       "entities": [],
       "permissions": [
         "agents:manage",
+        "agents:paired",
         "agents:report",
         "agents:run"
       ],
@@ -1030,6 +1033,8 @@
                     "enum": [
                       "claude",
                       "codex",
+                      "gemini",
+                      "ollama",
                       "openclaw"
                     ],
                     "type": "string"
@@ -1076,6 +1081,14 @@
             ]
           },
           "createdAt": {
+            "type": "string"
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
             "type": "string"
           },
           "lastHeartbeatAt": {
@@ -1304,6 +1317,7 @@
           "cliConfig",
           "connectionId",
           "createdAt",
+          "executionTarget",
           "lastHeartbeatAt",
           "maxActionsPerHour",
           "maxActionsPerRun",
@@ -1376,6 +1390,8 @@
                     "enum": [
                       "claude",
                       "codex",
+                      "gemini",
+                      "ollama",
                       "openclaw"
                     ],
                     "type": "string"
@@ -1422,6 +1438,14 @@
             ]
           },
           "createdAt": {
+            "type": "string"
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
             "type": "string"
           },
           "lastHeartbeatAt": {
@@ -1650,6 +1674,7 @@
           "cliConfig",
           "connectionId",
           "createdAt",
+          "executionTarget",
           "lastHeartbeatAt",
           "maxActionsPerHour",
           "maxActionsPerRun",
@@ -2942,6 +2967,805 @@
       },
       "permission": "agents:manage"
     },
+    "agents.paired.claimRun": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "agentId": {
+            "pattern": "^agent:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "type": "string"
+          },
+          "gatewayUrl": {
+            "format": "uri",
+            "type": "string"
+          },
+          "leaseSeconds": {
+            "maximum": 3600,
+            "minimum": 10,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "claim": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "request": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "allowWebFetch": {
+                        "type": "boolean"
+                      },
+                      "allowedActions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "attempt": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "autonomyPolicy": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "actionOverrides": {
+                            "additionalProperties": {
+                              "enum": [
+                                "auto",
+                                "approve",
+                                "deny"
+                              ],
+                              "type": "string"
+                            },
+                            "default": {},
+                            "propertyNames": {
+                              "maxLength": 120,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "type": "object"
+                          },
+                          "admin": {
+                            "default": "deny",
+                            "enum": [
+                              "auto",
+                              "approve",
+                              "deny"
+                            ],
+                            "type": "string"
+                          },
+                          "external_effect": {
+                            "default": "approve",
+                            "enum": [
+                              "auto",
+                              "approve",
+                              "deny"
+                            ],
+                            "type": "string"
+                          },
+                          "internal_write": {
+                            "default": "auto",
+                            "enum": [
+                              "auto",
+                              "approve",
+                              "deny"
+                            ],
+                            "type": "string"
+                          },
+                          "read": {
+                            "default": "auto",
+                            "enum": [
+                              "auto",
+                              "approve",
+                              "deny"
+                            ],
+                            "type": "string"
+                          },
+                          "toolApprovalOverrides": {
+                            "additionalProperties": {
+                              "enum": [
+                                "auto",
+                                "always_approve",
+                                "deny"
+                              ],
+                              "type": "string"
+                            },
+                            "propertyNames": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "required": [
+                          "actionOverrides",
+                          "admin",
+                          "external_effect",
+                          "internal_write",
+                          "read"
+                        ],
+                        "type": "object"
+                      },
+                      "baseUrl": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "budgetRemainingMicroUsd": {
+                        "type": [
+                          "number",
+                          "null"
+                        ]
+                      },
+                      "cliPreset": {
+                        "enum": [
+                          "claude",
+                          "codex",
+                          "gemini",
+                          "ollama",
+                          "openclaw"
+                        ],
+                        "type": "string"
+                      },
+                      "cliTimeoutMs": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "cliWorkingDir": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "connectionId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "deadlineAt": {
+                        "type": "string"
+                      },
+                      "instructions": {
+                        "type": "string"
+                      },
+                      "mcpUrl": {
+                        "type": "string"
+                      },
+                      "memoryScopes": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "model": {
+                        "type": "string"
+                      },
+                      "organizationId": {
+                        "type": "string"
+                      },
+                      "permissions": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "promptContext": {
+                        "type": "string"
+                      },
+                      "provider": {
+                        "enum": [
+                          "anthropic",
+                          "openai",
+                          "google",
+                          "openai_compatible",
+                          "ollama"
+                        ],
+                        "type": "string"
+                      },
+                      "rateLimits": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "maxActionsPerHour": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxActionsPerRun": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxConcurrentRuns": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "maxRunsPerHour": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "maxActionsPerHour",
+                          "maxActionsPerRun",
+                          "maxConcurrentRuns",
+                          "maxRunsPerHour"
+                        ],
+                        "type": "object"
+                      },
+                      "runId": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "runnerKind": {
+                        "enum": [
+                          "builtin",
+                          "webhook",
+                          "cli"
+                        ],
+                        "type": "string"
+                      },
+                      "trigger": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "actorId": {
+                            "type": "string"
+                          },
+                          "eventId": {
+                            "type": "string"
+                          },
+                          "eventType": {
+                            "type": "string"
+                          },
+                          "kind": {
+                            "enum": [
+                              "event",
+                              "heartbeat",
+                              "mention",
+                              "manual"
+                            ],
+                            "type": "string"
+                          },
+                          "ref": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      "webhookTimeoutMs": {
+                        "maximum": 9007199254740991,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      },
+                      "webhookUrl": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "agentId",
+                      "allowWebFetch",
+                      "allowedActions",
+                      "attempt",
+                      "autonomyPolicy",
+                      "budgetRemainingMicroUsd",
+                      "deadlineAt",
+                      "instructions",
+                      "memoryScopes",
+                      "organizationId",
+                      "permissions",
+                      "promptContext",
+                      "rateLimits",
+                      "runId",
+                      "runnerKind",
+                      "trigger"
+                    ],
+                    "type": "object"
+                  },
+                  "run": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "actionCount": {
+                        "maximum": 9007199254740991,
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "agentId": {
+                        "type": "string"
+                      },
+                      "attempt": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "costMicroUsd": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "createdAt": {
+                        "type": "string"
+                      },
+                      "createdBy": {
+                        "type": "string"
+                      },
+                      "errorMessage": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "executionTarget": {
+                        "default": "cloud",
+                        "enum": [
+                          "cloud",
+                          "paired_desktop"
+                        ],
+                        "type": "string"
+                      },
+                      "finishedAt": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "id": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "inputTokens": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "maxActions": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "organizationId": {
+                        "type": "string"
+                      },
+                      "outputTokens": {
+                        "anyOf": [
+                          {
+                            "maximum": 9007199254740991,
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "pendingApprovalIds": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      "promptContext": {
+                        "type": "string"
+                      },
+                      "runnerKind": {
+                        "enum": [
+                          "builtin",
+                          "webhook",
+                          "cli"
+                        ],
+                        "type": "string"
+                      },
+                      "startedAt": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "status": {
+                        "enum": [
+                          "queued",
+                          "running",
+                          "completed",
+                          "failed",
+                          "cancelled",
+                          "uncertain",
+                          "paused"
+                        ],
+                        "type": "string"
+                      },
+                      "summary": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "triggerEventId": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "triggerKind": {
+                        "enum": [
+                          "event",
+                          "heartbeat",
+                          "mention",
+                          "manual"
+                        ],
+                        "type": "string"
+                      },
+                      "triggerRef": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "updatedAt": {
+                        "type": "string"
+                      },
+                      "usageSelfReported": {
+                        "type": "boolean"
+                      },
+                      "version": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "actionCount",
+                      "agentId",
+                      "attempt",
+                      "costMicroUsd",
+                      "createdAt",
+                      "createdBy",
+                      "errorMessage",
+                      "executionTarget",
+                      "finishedAt",
+                      "id",
+                      "inputTokens",
+                      "maxActions",
+                      "organizationId",
+                      "outputTokens",
+                      "pendingApprovalIds",
+                      "promptContext",
+                      "runnerKind",
+                      "startedAt",
+                      "status",
+                      "summary",
+                      "triggerEventId",
+                      "triggerKind",
+                      "triggerRef",
+                      "updatedAt",
+                      "usageSelfReported",
+                      "version"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "request",
+                  "run"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "leaseToken": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "runToken": {
+            "type": "string"
+          },
+          "webhookSecret": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim"
+        ],
+        "type": "object"
+      },
+      "permission": "agents:paired"
+    },
+    "agents.paired.reportRun": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "errorMessage": {
+            "maxLength": 4000,
+            "type": "string"
+          },
+          "leaseToken": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "runId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "completed",
+              "failed",
+              "uncertain"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "maxLength": 20000,
+            "type": "string"
+          },
+          "usage": {
+            "additionalProperties": false,
+            "properties": {
+              "costMicroUsd": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "inputTokens": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "outputTokens": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "runId",
+          "status"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "actionCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "attempt": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "costMicroUsd": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "createdBy": {
+            "type": "string"
+          },
+          "errorMessage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "inputTokens": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxActions": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "organizationId": {
+            "type": "string"
+          },
+          "outputTokens": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pendingApprovalIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "promptContext": {
+            "type": "string"
+          },
+          "runnerKind": {
+            "enum": [
+              "builtin",
+              "webhook",
+              "cli"
+            ],
+            "type": "string"
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed",
+              "cancelled",
+              "uncertain",
+              "paused"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "triggerEventId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "triggerKind": {
+            "enum": [
+              "event",
+              "heartbeat",
+              "mention",
+              "manual"
+            ],
+            "type": "string"
+          },
+          "triggerRef": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "usageSelfReported": {
+            "type": "boolean"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actionCount",
+          "agentId",
+          "attempt",
+          "costMicroUsd",
+          "createdAt",
+          "createdBy",
+          "errorMessage",
+          "executionTarget",
+          "finishedAt",
+          "id",
+          "inputTokens",
+          "maxActions",
+          "organizationId",
+          "outputTokens",
+          "pendingApprovalIds",
+          "promptContext",
+          "runnerKind",
+          "startedAt",
+          "status",
+          "summary",
+          "triggerEventId",
+          "triggerKind",
+          "triggerRef",
+          "updatedAt",
+          "usageSelfReported",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "agents:paired"
+    },
     "agents.profile.get": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2992,6 +3816,8 @@
                         "enum": [
                           "claude",
                           "codex",
+                          "gemini",
+                          "ollama",
                           "openclaw"
                         ],
                         "type": "string"
@@ -3038,6 +3864,14 @@
                 ]
               },
               "createdAt": {
+                "type": "string"
+              },
+              "executionTarget": {
+                "default": "cloud",
+                "enum": [
+                  "cloud",
+                  "paired_desktop"
+                ],
                 "type": "string"
               },
               "lastHeartbeatAt": {
@@ -3266,6 +4100,7 @@
               "cliConfig",
               "connectionId",
               "createdAt",
+              "executionTarget",
               "lastHeartbeatAt",
               "maxActionsPerHour",
               "maxActionsPerRun",
@@ -3336,6 +4171,8 @@
                       "enum": [
                         "claude",
                         "codex",
+                        "gemini",
+                        "ollama",
                         "openclaw"
                       ],
                       "type": "string"
@@ -3382,6 +4219,14 @@
               ]
             },
             "createdAt": {
+              "type": "string"
+            },
+            "executionTarget": {
+              "default": "cloud",
+              "enum": [
+                "cloud",
+                "paired_desktop"
+              ],
               "type": "string"
             },
             "lastHeartbeatAt": {
@@ -3610,6 +4455,7 @@
             "cliConfig",
             "connectionId",
             "createdAt",
+            "executionTarget",
             "lastHeartbeatAt",
             "maxActionsPerHour",
             "maxActionsPerRun",
@@ -3674,6 +4520,8 @@
                     "enum": [
                       "claude",
                       "codex",
+                      "gemini",
+                      "ollama",
                       "openclaw"
                     ],
                     "type": "string"
@@ -3717,6 +4565,13 @@
                 "type": "null"
               }
             ]
+          },
+          "executionTarget": {
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
           },
           "expectedVersion": {
             "anyOf": [
@@ -3982,6 +4837,8 @@
                     "enum": [
                       "claude",
                       "codex",
+                      "gemini",
+                      "ollama",
                       "openclaw"
                     ],
                     "type": "string"
@@ -4028,6 +4885,14 @@
             ]
           },
           "createdAt": {
+            "type": "string"
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
             "type": "string"
           },
           "lastHeartbeatAt": {
@@ -4256,6 +5121,7 @@
           "cliConfig",
           "connectionId",
           "createdAt",
+          "executionTarget",
           "lastHeartbeatAt",
           "maxActionsPerHour",
           "maxActionsPerRun",
@@ -4337,6 +5203,14 @@
               "string",
               "null"
             ]
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
           },
           "finishedAt": {
             "type": [
@@ -4463,6 +5337,7 @@
           "createdAt",
           "createdBy",
           "errorMessage",
+          "executionTarget",
           "finishedAt",
           "id",
           "inputTokens",
@@ -4582,6 +5457,14 @@
               "null"
             ]
           },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
+          },
           "finishedAt": {
             "type": [
               "string",
@@ -4707,6 +5590,7 @@
           "createdAt",
           "createdBy",
           "errorMessage",
+          "executionTarget",
           "finishedAt",
           "id",
           "inputTokens",
@@ -4788,6 +5672,14 @@
               "null"
             ]
           },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
+          },
           "finishedAt": {
             "type": [
               "string",
@@ -4913,6 +5805,7 @@
           "createdAt",
           "createdBy",
           "errorMessage",
+          "executionTarget",
           "finishedAt",
           "id",
           "inputTokens",
@@ -5008,6 +5901,14 @@
                 "string",
                 "null"
               ]
+            },
+            "executionTarget": {
+              "default": "cloud",
+              "enum": [
+                "cloud",
+                "paired_desktop"
+              ],
+              "type": "string"
             },
             "finishedAt": {
               "type": [
@@ -5134,6 +6035,7 @@
             "createdAt",
             "createdBy",
             "errorMessage",
+            "executionTarget",
             "finishedAt",
             "id",
             "inputTokens",
@@ -5166,6 +6068,13 @@
         "properties": {
           "agentId": {
             "pattern": "^agent:[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$",
+            "type": "string"
+          },
+          "executionTarget": {
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
             "type": "string"
           },
           "promptContext": {
@@ -5233,6 +6142,14 @@
               "string",
               "null"
             ]
+          },
+          "executionTarget": {
+            "default": "cloud",
+            "enum": [
+              "cloud",
+              "paired_desktop"
+            ],
+            "type": "string"
           },
           "finishedAt": {
             "type": [
@@ -5359,6 +6276,7 @@
           "createdAt",
           "createdBy",
           "errorMessage",
+          "executionTarget",
           "finishedAt",
           "id",
           "inputTokens",
@@ -5400,6 +6318,8 @@
                     "enum": [
                       "claude",
                       "codex",
+                      "gemini",
+                      "ollama",
                       "openclaw"
                     ],
                     "type": "string"
@@ -5877,6 +6797,8 @@
                         "enum": [
                           "claude",
                           "codex",
+                          "gemini",
+                          "ollama",
                           "openclaw"
                         ],
                         "type": "string"
@@ -5923,6 +6845,14 @@
                 ]
               },
               "createdAt": {
+                "type": "string"
+              },
+              "executionTarget": {
+                "default": "cloud",
+                "enum": [
+                  "cloud",
+                  "paired_desktop"
+                ],
                 "type": "string"
               },
               "lastHeartbeatAt": {
@@ -6151,6 +7081,7 @@
               "cliConfig",
               "connectionId",
               "createdAt",
+              "executionTarget",
               "lastHeartbeatAt",
               "maxActionsPerHour",
               "maxActionsPerRun",
@@ -6617,6 +7548,8 @@
                         "enum": [
                           "claude",
                           "codex",
+                          "gemini",
+                          "ollama",
                           "openclaw"
                         ],
                         "type": "string"
@@ -6821,6 +7754,14 @@
                           "null"
                         ]
                       },
+                      "executionTarget": {
+                        "default": "cloud",
+                        "enum": [
+                          "cloud",
+                          "paired_desktop"
+                        ],
+                        "type": "string"
+                      },
                       "finishedAt": {
                         "type": [
                           "string",
@@ -6946,6 +7887,7 @@
                       "createdAt",
                       "createdBy",
                       "errorMessage",
+                      "executionTarget",
                       "finishedAt",
                       "id",
                       "inputTokens",
@@ -6978,6 +7920,11 @@
                 "type": "null"
               }
             ]
+          },
+          "leaseToken": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
           },
           "runToken": {
             "type": "string"

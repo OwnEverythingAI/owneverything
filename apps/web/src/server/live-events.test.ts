@@ -43,8 +43,8 @@ test(
   "ActionRuntime + LiveEventsBroker delivers committed mutations over Postgres LISTEN/NOTIFY across brokers and ignores rollbacks/replays",
   { skip },
   async () => {
-    const platformA = createPlatform(url!, [crm]);
-    const platformB = createPlatform(url!, [crm]);
+    const platformA = createPlatform(url!, [crm], {}, { enablePostgresListen: true });
+    const platformB = createPlatform(url!, [crm], {}, { enablePostgresListen: true });
     const orgId = `live-${randomUUID()}`;
     const orgOther = `live-other-${randomUUID()}`;
 

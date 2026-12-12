@@ -126,6 +126,11 @@ export const profiles = pgTable(
     })
       .notNull()
       .default("builtin"),
+    executionTarget: text("execution_target", {
+      enum: ["cloud", "paired_desktop"],
+    })
+      .notNull()
+      .default("cloud"),
     roleTemplateId: text("role_template_id"),
     connectionId: uuid("connection_id"),
     model: text("model"),
@@ -182,6 +187,11 @@ export const runs = pgTable(
     runnerKind: text("runner_kind", {
       enum: ["builtin", "webhook", "cli"],
     }).notNull(),
+    executionTarget: text("execution_target", {
+      enum: ["cloud", "paired_desktop"],
+    })
+      .notNull()
+      .default("cloud"),
     triggerKind: text("trigger_kind", {
       enum: ["event", "heartbeat", "mention", "manual"],
     }).notNull(),
@@ -231,6 +241,12 @@ export const runs = pgTable(
     index("agents_runs_status_created").on(
       t.organizationId,
       t.status,
+      t.createdAt,
+    ),
+    index("agents_runs_status_target_created").on(
+      t.organizationId,
+      t.status,
+      t.executionTarget,
       t.createdAt,
     ),
     uniqueIndex("agents_runs_trigger_event_idx")

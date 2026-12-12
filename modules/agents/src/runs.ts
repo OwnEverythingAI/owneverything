@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   Actor,
@@ -11,6 +11,9 @@ import {
   AgentRun,
   BuiltinAgentRunnerPort,
   CancelAgentRun,
+  ClaimPairedAgentRun,
+  ClaimedRunPayload,
+  ClaimedRunResult,
   CliAgentRunnerPort,
   CliRunnerPreset,
   CompleteAgentRun,
@@ -19,6 +22,7 @@ import {
   ListAgentRuns,
   PauseAgentInput,
   RegisteredAgentId,
+  ReportPairedAgentRun,
   ResumeAgentInput,
   SaveAgentProfile,
   TriggerAgentRun,
@@ -39,6 +43,7 @@ import {
   isAppEnabled,
   listEnabledAppIds,
   managedAgents,
+  requireWorkspaceMember,
   resolveAppEncryptionKey,
   resolveAutonomyDecision,
   scrubSecrets,
@@ -161,6 +166,7 @@ export function profileView(row: ProfileRow): z.infer<typeof AgentProfile> {
   return {
     agentId: row.agentId,
     runnerKind: row.runnerKind,
+    executionTarget: row.executionTarget,
     roleTemplateId: roleTemplateId?.success ? roleTemplateId.data : null,
     connectionId: row.connectionId ?? null,
     model: row.model ?? null,
@@ -205,6 +211,7 @@ export function runView(row: RunRow): z.infer<typeof AgentRun> {
     organizationId: row.organizationId,
     agentId: row.agentId,
     runnerKind: row.runnerKind,
+    executionTarget: row.executionTarget,
     triggerKind: row.triggerKind,
     triggerRef: row.triggerRef ?? null,
     triggerEventId: row.triggerEventId ?? null,
@@ -592,54 +599,7 @@ export function createAgentActionRateLimiter(): AgentActionRateLimitVerifier {
   };
 }
 
-const ClaimedRunPayload = z.object({
-  run: AgentRun,
-  request: z.object({
-    runId: z.uuid(),
-    organizationId: z.string(),
-    agentId: z.string(),
-    attempt: z.number().int(),
-    runnerKind: z.enum(["builtin", "webhook", "cli"]),
-    trigger: z.object({
-      kind: z.enum(["event", "heartbeat", "mention", "manual"]),
-      ref: z.string().optional(),
-      eventId: z.string().optional(),
-      eventType: z.string().optional(),
-      actorId: z.string().optional(),
-    }),
-    instructions: z.string(),
-    promptContext: z.string(),
-    mcpUrl: z.string().optional(),
-    connectionId: z.uuid().optional(),
-    provider: AgentProvider.optional(),
-    baseUrl: z.string().nullable().optional(),
-    model: z.string().optional(),
-    allowWebFetch: z.boolean(),
-    allowedActions: z.array(z.string()),
-    permissions: z.array(z.string()),
-    autonomyPolicy: AgentAutonomyPolicy,
-    budgetRemainingMicroUsd: z.number().nullable(),
-    rateLimits: z.object({
-      maxConcurrentRuns: z.number().int(),
-      maxRunsPerHour: z.number().int(),
-      maxActionsPerRun: z.number().int(),
-      maxActionsPerHour: z.number().int(),
-    }),
-    memoryScopes: z.array(z.string()),
-    deadlineAt: z.string(),
-    webhookUrl: z.string().optional(),
-    webhookTimeoutMs: z.number().int().optional(),
-    cliPreset: CliRunnerPreset.optional(),
-    cliWorkingDir: z.string().nullable().optional(),
-    cliTimeoutMs: z.number().int().optional(),
-  }),
-});
-
-export const ClaimedRunResult = z.object({
-  claim: ClaimedRunPayload.nullable(),
-  runToken: z.string().optional(),
-  webhookSecret: z.string().optional(),
-});
+export { ClaimedRunPayload, ClaimedRunResult };
 
 export function installRunActions(
   actions: ActionRegistry,
@@ -843,6 +803,8 @@ export function installRunActions(
         organizationId: c.organizationId,
         agentId: i.agentId,
         runnerKind: i.runnerKind,
+        executionTarget:
+          i.executionTarget ?? existing?.executionTarget ?? "cloud",
         roleTemplateId:
           i.roleTemplateId !== undefined
             ? i.roleTemplateId
@@ -1146,6 +1108,7 @@ export function installRunActions(
           }
         }
       }
+      const executionTarget = i.executionTarget ?? profile.executionTarget;
       const nowIso = new Date().toISOString();
       const [created] = await c.tx
         .insert(runs)
@@ -1154,6 +1117,7 @@ export function installRunActions(
           id: randomUUID(),
           agentId: profile.agentId,
           runnerKind: profile.runnerKind,
+          executionTarget,
           triggerKind: i.triggerKind,
           triggerRef: i.triggerRef ?? null,
           triggerEventId: null,
@@ -1191,6 +1155,7 @@ export function installRunActions(
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
+    personalAiCallable: true,
     input: ListAgentRuns,
     output: z.array(AgentRun),
     authorize: managementOwner,
@@ -1469,6 +1434,7 @@ export function installRunActions(
             id: randomUUID(),
             agentId: profile.agentId,
             runnerKind: profile.runnerKind,
+            executionTarget: profile.executionTarget,
             triggerKind: matchedKind,
             triggerRef: `${i.eventType}:${i.aggregateId}`,
             triggerEventId: i.eventId,
@@ -1497,6 +1463,7 @@ export function installRunActions(
           .returning();
         if (inserted) {
           enqueued += 1;
+          c.touch?.({ module: "agents", type: "run", id: inserted.id });
           await publishRunEvent(bus, c, inserted);
         }
       }
@@ -1572,6 +1539,7 @@ export function installRunActions(
             id: randomUUID(),
             agentId: profile.agentId,
             runnerKind: profile.runnerKind,
+            executionTarget: profile.executionTarget,
             triggerKind: "heartbeat",
             triggerRef: `heartbeat:${bucket}`,
             triggerEventId: `heartbeat:${profile.agentId}:${bucket}`,
@@ -1602,6 +1570,7 @@ export function installRunActions(
           .returning();
         if (inserted) {
           enqueued += 1;
+          c.touch?.({ module: "agents", type: "run", id: inserted.id });
           await publishRunEvent(bus, c, inserted);
         }
       }
@@ -1629,6 +1598,7 @@ export function installRunActions(
           and(
             eq(runs.organizationId, c.organizationId),
             eq(runs.status, "running"),
+            eq(runs.executionTarget, "cloud"),
             sql`${runs.leaseExpiresAt} < ${nowIso}`,
           ),
         );
@@ -1683,6 +1653,337 @@ export function installRunActions(
     },
   });
 
+  const tryClaimQueuedRun = async (
+    row: RunRow,
+    c: ActionContext,
+    enabledApps: readonly string[],
+    now: Date,
+    nowIso: string,
+    claimOpts: {
+      gatewayUrl?: string | undefined;
+      leaseSeconds?: number | undefined;
+      forceRunToken?: boolean | undefined;
+    },
+  ): Promise<z.infer<typeof ClaimedRunResult> | null> => {
+    const [profile] = await c.tx
+      .select()
+      .from(profiles)
+      .where(
+        and(
+          eq(profiles.organizationId, c.organizationId),
+          eq(profiles.agentId, row.agentId),
+        ),
+      );
+    const { agent, role } = await resolveResponsible(
+      c.tx,
+      c.organizationId,
+      row.agentId,
+    );
+    if (!profile || !agent || !agent.enabled || !role) {
+      const [failed] = await c.tx
+        .update(runs)
+        .set({
+          status: "failed",
+          errorMessage: "Agent is disabled, unconfigured, or lacks a responsible member",
+          finishedAt: nowIso,
+          version: row.version + 1,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+        )
+        .returning();
+      if (failed) await publishRunEvent(bus, c, failed);
+      return null;
+    }
+
+    if (profile.pausedAt) {
+      const [paused] = await c.tx
+        .update(runs)
+        .set({
+          status: "paused",
+          errorMessage: profile.pausedReason ?? "Agent is paused",
+          finishedAt: nowIso,
+          version: row.version + 1,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+        )
+        .returning();
+      if (paused) await publishRunEvent(bus, c, paused);
+      return null;
+    }
+
+    const admission = await checkRunAdmission(c.tx, c.organizationId, profile, {
+      checkConcurrency: true,
+      excludeRunId: row.id,
+    });
+    if (!admission.ok) {
+      if (admission.reason.includes("Concurrent")) {
+        // Leave queued for later tick when concurrency frees up.
+        return null;
+      }
+      const [failed] = await c.tx
+        .update(runs)
+        .set({
+          status: "failed",
+          errorMessage: admission.reason,
+          finishedAt: nowIso,
+          version: row.version + 1,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+        )
+        .returning();
+      if (failed) await publishRunEvent(bus, c, failed);
+      return null;
+    }
+
+    let budgetRemainingMicroUsd: number | null = null;
+    let connRow: typeof connections.$inferSelect | undefined;
+    if (profile.runnerKind === "builtin" && row.executionTarget === "cloud") {
+      const agentUsage = await agentMonthSpend(
+        c.tx,
+        c.organizationId,
+        profile.agentId,
+      );
+      if (
+        profile.monthlyMicroUsdCap !== null &&
+        agentUsage.totalMicroUsd >= BigInt(profile.monthlyMicroUsdCap)
+      ) {
+        await autoPauseForBudget(
+          actions,
+          bus,
+          c,
+          profile,
+          agent.ownerUserId,
+          agentUsage.spentMicroUsd + agentUsage.heldMicroUsd,
+          profile.monthlyMicroUsdCap,
+        );
+        const [paused] = await c.tx
+          .update(runs)
+          .set({
+            status: "paused",
+            errorMessage: "Monthly agent budget cap reached",
+            finishedAt: nowIso,
+            version: row.version + 1,
+            updatedAt: nowIso,
+          })
+          .where(
+            and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+          )
+          .returning();
+        if (paused) await publishRunEvent(bus, c, paused);
+        return null;
+      }
+      const [wsBudget] = await c.tx
+        .select()
+        .from(budgets)
+        .where(eq(budgets.organizationId, c.organizationId));
+      if (wsBudget) {
+        const wsUsage = await budgetUsage(c);
+        const wsRemaining = wsBudget.monthlyMicroUsd - Number(wsUsage.totalMicroUsd);
+        if (wsRemaining <= 0) {
+          const [paused] = await c.tx
+            .update(runs)
+            .set({
+              status: "paused",
+              errorMessage: "Workspace monthly budget exhausted",
+              finishedAt: nowIso,
+              version: row.version + 1,
+              updatedAt: nowIso,
+            })
+            .where(
+              and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+            )
+            .returning();
+          if (paused) await publishRunEvent(bus, c, paused);
+          return null;
+        }
+        budgetRemainingMicroUsd = wsRemaining;
+      }
+      if (profile.monthlyMicroUsdCap !== null) {
+        const agentRem = Math.max(
+          0,
+          profile.monthlyMicroUsdCap - Number(agentUsage.totalMicroUsd),
+        );
+        budgetRemainingMicroUsd =
+          budgetRemainingMicroUsd === null
+            ? agentRem
+            : Math.min(budgetRemainingMicroUsd, agentRem);
+      }
+      if (!profile.connectionId || !profile.model) {
+        const [failed] = await c.tx
+          .update(runs)
+          .set({
+            status: "failed",
+            errorMessage: "Builtin agent profile has no connection/model selected",
+            finishedAt: nowIso,
+            version: row.version + 1,
+            updatedAt: nowIso,
+          })
+          .where(
+            and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+          )
+          .returning();
+        if (failed) await publishRunEvent(bus, c, failed);
+        return null;
+      }
+      const [conn] = await c.tx
+        .select()
+        .from(connections)
+        .where(
+          and(
+            eq(connections.organizationId, c.organizationId),
+            eq(connections.id, profile.connectionId),
+          ),
+        );
+      if (!conn || conn.status === "revoked") {
+        const [failed] = await c.tx
+          .update(runs)
+          .set({
+            status: "failed",
+            errorMessage: "Selected provider connection is unavailable or revoked",
+            finishedAt: nowIso,
+            version: row.version + 1,
+            updatedAt: nowIso,
+          })
+          .where(
+            and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+          )
+          .returning();
+        if (failed) await publishRunEvent(bus, c, failed);
+        return null;
+      }
+      connRow = conn;
+    }
+
+    const autonomyPolicy = AgentAutonomyPolicy.parse(
+      agent.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY,
+    );
+    const includeRunCompletion =
+      Boolean(claimOpts.forceRunToken) || profile.runnerKind !== "builtin";
+    const { allowedActions, permissions } = resolveRunActionsAndPermissions(
+      actions,
+      profile,
+      role,
+      autonomyPolicy,
+      enabledApps,
+      options.rolePermissions,
+      includeRunCompletion,
+    );
+
+    const leaseToken = randomUUID();
+    const timeoutMs =
+      claimOpts.leaseSeconds !== undefined
+        ? claimOpts.leaseSeconds * 1000
+        : profile.runnerKind === "cli"
+          ? (profile.cliConfigJson?.timeoutMs ?? 120_000)
+          : profile.runnerKind === "webhook"
+            ? Math.max(profile.webhookConfigJson?.timeoutMs ?? 15_000, 120_000)
+            : 180_000;
+    const deadline = new Date(now.getTime() + timeoutMs);
+    const deadlineIso = deadline.toISOString();
+
+    let runToken: string | undefined;
+    if (includeRunCompletion) {
+      runToken = await issueRunCredential(c, actions, {
+        runId: row.id,
+        agentId: profile.agentId,
+        attempt: row.attempt,
+        actions: allowedActions,
+        permissions,
+        expiresAt: deadline,
+      });
+    }
+
+    const [claimed] = await c.tx
+      .update(runs)
+      .set({
+        status: "running",
+        leaseToken,
+        leaseExpiresAt: deadlineIso,
+        startedAt: nowIso,
+        maxActions: profile.maxActionsPerRun,
+        version: row.version + 1,
+        updatedAt: nowIso,
+      })
+      .where(
+        and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+      )
+      .returning();
+    await publishRunEvent(bus, c, claimed!);
+
+    const webhookSecret = openWebhookSecret(
+      profile.encryptedWebhookSecret,
+      options.encryptionKey,
+      c.organizationId,
+      profile.agentId,
+      profile.version,
+    );
+    const resolvedMcpUrl = claimOpts.gatewayUrl ?? options.gatewayUrl;
+
+    return {
+      claim: {
+        run: runView(claimed!),
+        request: {
+          runId: claimed!.id,
+          organizationId: c.organizationId,
+          agentId: profile.agentId,
+          attempt: claimed!.attempt,
+          runnerKind: profile.runnerKind,
+          trigger: {
+            kind: claimed!.triggerKind,
+            ...(claimed!.triggerRef ? { ref: claimed!.triggerRef } : {}),
+            ...(claimed!.triggerEventId
+              ? { eventId: claimed!.triggerEventId }
+              : {}),
+            ...(claimed!.triggerRef?.includes(":")
+              ? { eventType: claimed!.triggerRef.split(":")[0] }
+              : {}),
+          },
+          instructions: profile.systemInstructions,
+          promptContext: claimed!.promptContext,
+          ...(resolvedMcpUrl ? { mcpUrl: resolvedMcpUrl } : {}),
+          ...(profile.connectionId ? { connectionId: profile.connectionId } : {}),
+          ...(connRow ? { provider: connRow.provider, baseUrl: connRow.baseUrl } : {}),
+          ...(profile.model ? { model: profile.model } : {}),
+          allowWebFetch: profile.allowWebFetch,
+          allowedActions,
+          permissions,
+          autonomyPolicy,
+          budgetRemainingMicroUsd,
+          rateLimits: {
+            maxConcurrentRuns: profile.maxConcurrentRuns,
+            maxRunsPerHour: profile.maxRunsPerHour,
+            maxActionsPerRun: profile.maxActionsPerRun,
+            maxActionsPerHour: profile.maxActionsPerHour,
+          },
+          memoryScopes: profile.memoryScopesJson,
+          deadlineAt: deadlineIso,
+          ...(profile.webhookConfigJson
+            ? {
+                webhookUrl: profile.webhookConfigJson.url,
+                webhookTimeoutMs: profile.webhookConfigJson.timeoutMs,
+              }
+            : {}),
+          ...(profile.cliConfigJson
+            ? {
+                cliPreset: profile.cliConfigJson.preset,
+                cliWorkingDir: profile.cliConfigJson.workingDir ?? null,
+                cliTimeoutMs: profile.cliConfigJson.timeoutMs,
+              }
+            : {}),
+        },
+      },
+      ...(runToken ? { runToken } : {}),
+      ...(webhookSecret ? { webhookSecret } : {}),
+      leaseToken,
+    };
+  };
+
   actions.register("agents", {
     name: "agents.worker.claimRun",
     description:
@@ -1713,6 +2014,7 @@ export function installRunActions(
             and(
               eq(runs.organizationId, c.organizationId),
               eq(runs.status, "queued"),
+              eq(runs.executionTarget, "cloud"),
               sql`not exists (
                 select 1 from ${profiles} p
                 where p.organization_id = ${runs.organizationId}
@@ -1737,324 +2039,305 @@ export function installRunActions(
         cursor = { createdAt: lastInBatch.createdAt, id: lastInBatch.id };
 
         for (const row of queued) {
-        const [profile] = await c.tx
-          .select()
-          .from(profiles)
-          .where(
-            and(
-              eq(profiles.organizationId, c.organizationId),
-              eq(profiles.agentId, row.agentId),
-            ),
-          );
-        const { agent, role } = await resolveResponsible(
-          c.tx,
-          c.organizationId,
-          row.agentId,
-        );
-        if (!profile || !agent || !agent.enabled || !role) {
-          const [failed] = await c.tx
-            .update(runs)
-            .set({
-              status: "failed",
-              errorMessage: "Agent is disabled, unconfigured, or lacks a responsible member",
-              finishedAt: nowIso,
-              version: row.version + 1,
-              updatedAt: nowIso,
-            })
-            .where(
-              and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-            )
-            .returning();
-          if (failed) await publishRunEvent(bus, c, failed);
-          continue;
-        }
-
-        if (profile.pausedAt) {
-          const [paused] = await c.tx
-            .update(runs)
-            .set({
-              status: "paused",
-              errorMessage: profile.pausedReason ?? "Agent is paused",
-              finishedAt: nowIso,
-              version: row.version + 1,
-              updatedAt: nowIso,
-            })
-            .where(
-              and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-            )
-            .returning();
-          if (paused) await publishRunEvent(bus, c, paused);
-          continue;
-        }
-
-        const admission = await checkRunAdmission(c.tx, c.organizationId, profile, {
-          checkConcurrency: true,
-          excludeRunId: row.id,
-        });
-        if (!admission.ok) {
-          if (admission.reason.includes("Concurrent")) {
-            // Leave queued for later tick when concurrency frees up.
-            continue;
-          }
-          const [failed] = await c.tx
-            .update(runs)
-            .set({
-              status: "failed",
-              errorMessage: admission.reason,
-              finishedAt: nowIso,
-              version: row.version + 1,
-              updatedAt: nowIso,
-            })
-            .where(
-              and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-            )
-            .returning();
-          if (failed) await publishRunEvent(bus, c, failed);
-          continue;
-        }
-
-        let budgetRemainingMicroUsd: number | null = null;
-        let connRow: typeof connections.$inferSelect | undefined;
-        if (profile.runnerKind === "builtin") {
-          const agentUsage = await agentMonthSpend(
-            c.tx,
-            c.organizationId,
-            profile.agentId,
-          );
-          if (
-            profile.monthlyMicroUsdCap !== null &&
-            agentUsage.totalMicroUsd >= BigInt(profile.monthlyMicroUsdCap)
-          ) {
-            await autoPauseForBudget(
-              actions,
-              bus,
-              c,
-              profile,
-              agent.ownerUserId,
-              agentUsage.spentMicroUsd + agentUsage.heldMicroUsd,
-              profile.monthlyMicroUsdCap,
-            );
-            const [paused] = await c.tx
-              .update(runs)
-              .set({
-                status: "paused",
-                errorMessage: "Monthly agent budget cap reached",
-                finishedAt: nowIso,
-                version: row.version + 1,
-                updatedAt: nowIso,
-              })
-              .where(
-                and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-              )
-              .returning();
-            if (paused) await publishRunEvent(bus, c, paused);
-            continue;
-          }
-          const [wsBudget] = await c.tx
-            .select()
-            .from(budgets)
-            .where(eq(budgets.organizationId, c.organizationId));
-          if (wsBudget) {
-            const wsUsage = await budgetUsage(c);
-            const wsRemaining = wsBudget.monthlyMicroUsd - Number(wsUsage.totalMicroUsd);
-            if (wsRemaining <= 0) {
-              const [paused] = await c.tx
-                .update(runs)
-                .set({
-                  status: "paused",
-                  errorMessage: "Workspace monthly budget exhausted",
-                  finishedAt: nowIso,
-                  version: row.version + 1,
-                  updatedAt: nowIso,
-                })
-                .where(
-                  and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-                )
-                .returning();
-              if (paused) await publishRunEvent(bus, c, paused);
-              continue;
-            }
-            budgetRemainingMicroUsd = wsRemaining;
-          }
-          if (profile.monthlyMicroUsdCap !== null) {
-            const agentRem = Math.max(
-              0,
-              profile.monthlyMicroUsdCap - Number(agentUsage.totalMicroUsd),
-            );
-            budgetRemainingMicroUsd =
-              budgetRemainingMicroUsd === null
-                ? agentRem
-                : Math.min(budgetRemainingMicroUsd, agentRem);
-          }
-          if (!profile.connectionId || !profile.model) {
-            const [failed] = await c.tx
-              .update(runs)
-              .set({
-                status: "failed",
-                errorMessage: "Builtin agent profile has no connection/model selected",
-                finishedAt: nowIso,
-                version: row.version + 1,
-                updatedAt: nowIso,
-              })
-              .where(
-                and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-              )
-              .returning();
-            if (failed) await publishRunEvent(bus, c, failed);
-            continue;
-          }
-          const [conn] = await c.tx
-            .select()
-            .from(connections)
-            .where(
-              and(
-                eq(connections.organizationId, c.organizationId),
-                eq(connections.id, profile.connectionId),
-              ),
-            );
-          if (!conn || conn.status === "revoked") {
-            const [failed] = await c.tx
-              .update(runs)
-              .set({
-                status: "failed",
-                errorMessage: "Selected provider connection is unavailable or revoked",
-                finishedAt: nowIso,
-                version: row.version + 1,
-                updatedAt: nowIso,
-              })
-              .where(
-                and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-              )
-              .returning();
-            if (failed) await publishRunEvent(bus, c, failed);
-            continue;
-          }
-          connRow = conn;
-        }
-
-        const autonomyPolicy = AgentAutonomyPolicy.parse(
-          agent.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY,
-        );
-        const includeRunCompletion = profile.runnerKind !== "builtin";
-        const { allowedActions, permissions } = resolveRunActionsAndPermissions(
-          actions,
-          profile,
-          role,
-          autonomyPolicy,
-          enabledApps,
-          options.rolePermissions,
-          includeRunCompletion,
-        );
-
-        const leaseToken = randomUUID();
-        const timeoutMs =
-          profile.runnerKind === "cli"
-            ? (profile.cliConfigJson?.timeoutMs ?? 120_000)
-            : profile.runnerKind === "webhook"
-              ? Math.max(profile.webhookConfigJson?.timeoutMs ?? 15_000, 120_000)
-              : 180_000;
-        const deadline = new Date(now.getTime() + timeoutMs);
-        const deadlineIso = deadline.toISOString();
-
-        let runToken: string | undefined;
-        if (includeRunCompletion) {
-          runToken = await issueRunCredential(c, actions, {
-            runId: row.id,
-            agentId: profile.agentId,
-            attempt: row.attempt,
-            actions: allowedActions,
-            permissions,
-            expiresAt: deadline,
+          const claimed = await tryClaimQueuedRun(row, c, enabledApps, now, nowIso, {
+            gatewayUrl: i.gatewayUrl,
           });
-        }
-
-        const [claimed] = await c.tx
-          .update(runs)
-          .set({
-            status: "running",
-            leaseToken,
-            leaseExpiresAt: deadlineIso,
-            startedAt: nowIso,
-            maxActions: profile.maxActionsPerRun,
-            version: row.version + 1,
-            updatedAt: nowIso,
-          })
-          .where(
-            and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
-          )
-          .returning();
-        await publishRunEvent(bus, c, claimed!);
-
-        const webhookSecret = openWebhookSecret(
-          profile.encryptedWebhookSecret,
-          options.encryptionKey,
-          c.organizationId,
-          profile.agentId,
-          profile.version,
-        );
-
-        return {
-          claim: {
-            run: runView(claimed!),
-            request: {
-              runId: claimed!.id,
-              organizationId: c.organizationId,
-              agentId: profile.agentId,
-              attempt: claimed!.attempt,
-              runnerKind: profile.runnerKind,
-              trigger: {
-                kind: claimed!.triggerKind,
-                ...(claimed!.triggerRef ? { ref: claimed!.triggerRef } : {}),
-                ...(claimed!.triggerEventId
-                  ? { eventId: claimed!.triggerEventId }
-                  : {}),
-                ...(claimed!.triggerRef?.includes(":")
-                  ? { eventType: claimed!.triggerRef.split(":")[0] }
-                  : {}),
-              },
-              instructions: profile.systemInstructions,
-              promptContext: claimed!.promptContext,
-              ...(i.gatewayUrl ?? options.gatewayUrl
-                ? { mcpUrl: i.gatewayUrl ?? options.gatewayUrl }
-                : {}),
-              ...(profile.connectionId ? { connectionId: profile.connectionId } : {}),
-              ...(connRow ? { provider: connRow.provider, baseUrl: connRow.baseUrl } : {}),
-              ...(profile.model ? { model: profile.model } : {}),
-              allowWebFetch: profile.allowWebFetch,
-              allowedActions,
-              permissions,
-              autonomyPolicy,
-              budgetRemainingMicroUsd,
-              rateLimits: {
-                maxConcurrentRuns: profile.maxConcurrentRuns,
-                maxRunsPerHour: profile.maxRunsPerHour,
-                maxActionsPerRun: profile.maxActionsPerRun,
-                maxActionsPerHour: profile.maxActionsPerHour,
-              },
-              memoryScopes: profile.memoryScopesJson,
-              deadlineAt: deadlineIso,
-              ...(profile.webhookConfigJson
-                ? {
-                    webhookUrl: profile.webhookConfigJson.url,
-                    webhookTimeoutMs: profile.webhookConfigJson.timeoutMs,
-                  }
-                : {}),
-              ...(profile.cliConfigJson
-                ? {
-                    cliPreset: profile.cliConfigJson.preset,
-                    cliWorkingDir: profile.cliConfigJson.workingDir ?? null,
-                    cliTimeoutMs: profile.cliConfigJson.timeoutMs,
-                  }
-                : {}),
-            },
-          },
-          ...(runToken ? { runToken } : {}),
-          ...(webhookSecret ? { webhookSecret } : {}),
-        };
+          if (claimed) return claimed;
         }
         if (queued.length < 20) break;
       }
       return { claim: null };
+    },
+  });
+
+  actions.register("agents", {
+    name: "agents.paired.claimRun",
+    description:
+      "Paired desktop runner only: atomically claim one queued paired_desktop agent run owned by the caller and issue a scoped oe_run_ token.",
+    permission: "agents:paired",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: true,
+    secretResultFields: ["runToken", "webhookSecret"],
+    input: ClaimPairedAgentRun,
+    output: ClaimedRunResult,
+    touches: (_i, out) =>
+      out.claim
+        ? [{ module: "agents", type: "run", id: out.claim.run.id }]
+        : [],
+    authorize: async (_i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may claim paired agent runs",
+        );
+      }
+    },
+    handler: async (i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may claim paired agent runs",
+        );
+      }
+
+      const enabledApps = await listEnabledAppIds(c.tx, c.organizationId);
+      const now = new Date();
+      const nowIso = now.toISOString();
+
+      // Sweep expired paired_desktop runs owned by this caller before claiming.
+      const expiredPaired = await c.tx
+        .select({ run: runs })
+        .from(runs)
+        .innerJoin(
+          managedAgents,
+          and(
+            eq(managedAgents.organizationId, runs.organizationId),
+            eq(managedAgents.agentId, runs.agentId),
+          ),
+        )
+        .where(
+          and(
+            eq(runs.organizationId, c.organizationId),
+            eq(runs.status, "running"),
+            eq(runs.executionTarget, "paired_desktop"),
+            sql`${runs.leaseExpiresAt} < ${nowIso}`,
+            role === "owner"
+              ? or(
+                  eq(managedAgents.ownerUserId, c.actor.id),
+                  isNull(managedAgents.ownerUserId),
+                )
+              : eq(managedAgents.ownerUserId, c.actor.id),
+          ),
+        )
+        .for("update", { of: runs, skipLocked: true });
+      for (const { run: expired } of expiredPaired) {
+        const [saved] = await c.tx
+          .update(runs)
+          .set({
+            status: "uncertain",
+            errorMessage: "Paired desktop run lease expired before completion was reported",
+            leaseToken: null,
+            leaseExpiresAt: null,
+            finishedAt: nowIso,
+            version: expired.version + 1,
+            updatedAt: nowIso,
+          })
+          .where(
+            and(
+              eq(runs.organizationId, c.organizationId),
+              eq(runs.id, expired.id),
+            ),
+          )
+          .returning();
+        await revokeRunCredential(c.tx, c.organizationId, expired.id);
+        if (saved) await publishRunEvent(bus, c, saved);
+      }
+
+      let cursor: { createdAt: string; id: string } | null = null;
+      for (;;) {
+        const currentCursor = cursor;
+        const candidateIds = (await c.tx.execute(sql`
+          select r.id as "runId"
+          from ${runs} r
+          inner join ${managedAgents} ma
+            on ma.organization_id = r.organization_id
+           and ma.agent_id = r.agent_id
+          where r.organization_id = ${c.organizationId}
+            and r.status = 'queued'
+            and r.execution_target = 'paired_desktop'
+            ${i.agentId ? sql`and r.agent_id = ${i.agentId}` : sql``}
+            and (
+              ma.owner_user_id = ${c.actor.id}
+              or (ma.owner_user_id is null and ${role === "owner"})
+            )
+            and not exists (
+              select 1 from ${profiles} p
+              where p.organization_id = r.organization_id
+                and p.agent_id = r.agent_id
+                and (
+                  select count(*)::int from ${runs} r2
+                  where r2.organization_id = r.organization_id
+                    and r2.agent_id = r.agent_id
+                    and r2.status = 'running'
+                ) >= p.max_concurrent_runs
+            )
+            ${
+              currentCursor
+                ? sql`and (r.created_at > ${currentCursor.createdAt} or (r.created_at = ${currentCursor.createdAt} and r.id > ${currentCursor.id}))`
+                : sql``
+            }
+          order by r.created_at asc, r.id asc
+          limit 20
+          for update of r skip locked
+        `)) as unknown as Array<{ runId: string }>;
+
+        if (!candidateIds.length) return { claim: null };
+
+        const batchRows = await c.tx
+          .select()
+          .from(runs)
+          .where(
+            and(
+              eq(runs.organizationId, c.organizationId),
+              inArray(
+                runs.id,
+                candidateIds.map((item) => item.runId),
+              ),
+            ),
+          )
+          .orderBy(asc(runs.createdAt), asc(runs.id));
+
+        if (!batchRows.length) return { claim: null };
+        const lastInBatch = batchRows.at(-1)!;
+        cursor = { createdAt: lastInBatch.createdAt, id: lastInBatch.id };
+
+        for (const row of batchRows) {
+          const claimed = await tryClaimQueuedRun(row, c, enabledApps, now, nowIso, {
+            gatewayUrl: i.gatewayUrl,
+            leaseSeconds: i.leaseSeconds,
+            forceRunToken: true,
+          });
+          if (claimed) return claimed;
+        }
+        if (candidateIds.length < 20) break;
+      }
+      return { claim: null };
+    },
+  });
+
+  actions.register("agents", {
+    name: "agents.paired.reportRun",
+    description:
+      "Paired desktop runner only: report completion, failure, or uncertain outcome for a claimed paired_desktop agent run.",
+    permission: "agents:paired",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: true,
+    input: ReportPairedAgentRun,
+    output: AgentRun,
+    touches: (_i, out) => [{ module: "agents", type: "run", id: out.id }],
+    authorize: async (_i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may report paired agent runs",
+        );
+      }
+    },
+    handler: async (i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may report paired agent runs",
+        );
+      }
+
+      const [row] = await c.tx
+        .select()
+        .from(runs)
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, i.runId)),
+        )
+        .for("update");
+      if (!row) {
+        throw new ActionError("NOT_FOUND", "Agent run unavailable");
+      }
+      if (row.executionTarget !== "paired_desktop") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only paired_desktop runs may be reported via agents.paired.reportRun",
+        );
+      }
+      const { agent } = await resolveResponsible(
+        c.tx,
+        c.organizationId,
+        row.agentId,
+      );
+      if (
+        !agent ||
+        !(
+          agent.ownerUserId === c.actor.id ||
+          (agent.ownerUserId === null && role === "owner")
+        )
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "You do not own this paired desktop agent run",
+        );
+      }
+      if (row.status !== "running") {
+        throw new ActionError("CONFLICT", `Run is already ${row.status}`);
+      }
+      if (row.leaseToken !== null && i.leaseToken !== row.leaseToken) {
+        throw new ActionError("CONFLICT", "Invalid or expired run lease token");
+      }
+
+      const nowIso = new Date().toISOString();
+      const hasUsage =
+        i.usage !== undefined &&
+        (i.usage.inputTokens !== undefined ||
+          i.usage.outputTokens !== undefined ||
+          i.usage.costMicroUsd !== undefined);
+      const [saved] = await c.tx
+        .update(runs)
+        .set({
+          status: i.status,
+          summary:
+            i.summary !== undefined
+              ? scrubSecrets(i.summary)
+              : (row.summary ?? null),
+          errorMessage:
+            i.errorMessage !== undefined
+              ? scrubSecrets(i.errorMessage)
+              : null,
+          inputTokens: i.usage?.inputTokens ?? row.inputTokens,
+          outputTokens: i.usage?.outputTokens ?? row.outputTokens,
+          costMicroUsd: i.usage?.costMicroUsd ?? row.costMicroUsd,
+          usageSelfReported: hasUsage || row.usageSelfReported,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          finishedAt: nowIso,
+          version: row.version + 1,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+        )
+        .returning();
+      await revokeRunCredential(c.tx, c.organizationId, row.id);
+      await publishRunEvent(bus, c, saved!);
+      return runView(saved!);
     },
   });
 

@@ -630,6 +630,7 @@ test("handleLiveEvents enforces demo 404, Origin 403, auth 401, org-scoped SSE f
     const ac = new AbortController();
     const ok = await handleLiveEvents(
       new Request("http://127.0.0.1:3000/api/events", {
+        headers: { origin: "http://127.0.0.1:3000" },
         signal: ac.signal,
       }),
       mockWorkspace,
@@ -687,7 +688,212 @@ test("handleLiveEvents enforces demo 404, Origin 403, auth 401, org-scoped SSE f
     const done = await reader.read();
     assert.equal(done.done, true);
     assert.equal(broker.subscriberCount, 0);
+
+    // 5. Browser EventSource GET /api/events without Origin:
+    //    - cookie + absent / same-origin / none Sec-Fetch-Site -> 200 SSE
+    //    - cookie + cross-site / same-site Sec-Fetch-Site -> 403
+    //    - non-oe_user_ Bearer -> 401
+    //    - mismatched Origin even with oe_user_ Bearer -> 403
+    //    - Origin: null + Bearer oe_user_ -> 200 (cookie stripped)
+    for (const extraHeaders of [
+      {},
+      { "sec-fetch-site": "same-origin" },
+      { "sec-fetch-site": "none" },
+    ] as const) {
+      const acGet = new AbortController();
+      const sameOriginGet = await handleLiveEvents(
+        new Request("http://127.0.0.1:3000/api/events", {
+          headers: {
+            cookie: "better-auth.session_token=abc",
+            ...extraHeaders,
+          },
+          signal: acGet.signal,
+        }),
+        mockWorkspace,
+      );
+      assert.equal(sameOriginGet.status, 200);
+      assert.equal(sameOriginGet.headers.get("Vary"), "Origin");
+      acGet.abort();
+      await sameOriginGet.body?.cancel();
+    }
+
+    for (const badFetchSite of ["cross-site", "same-site"] as const) {
+      const rejectedSite = await handleLiveEvents(
+        new Request("http://127.0.0.1:3000/api/events", {
+          headers: {
+            cookie: "better-auth.session_token=abc",
+            "sec-fetch-site": badFetchSite,
+          },
+        }),
+        mockWorkspace,
+      );
+      assert.equal(rejectedSite.status, 403);
+      assert.equal(rejectedSite.headers.get("Vary"), "Origin");
+    }
+
+    const agentBearerNoOrigin = await handleLiveEvents(
+      new Request("http://127.0.0.1:3000/api/events", {
+        headers: { authorization: "Bearer oe_agent_notAllowedHere123" },
+      }),
+      mockWorkspace,
+    );
+    assert.equal(agentBearerNoOrigin.status, 401);
+
+    const badOriginWithPersonalBearer = await handleLiveEvents(
+      new Request("http://127.0.0.1:3000/api/events", {
+        headers: {
+          origin: "https://evil.example",
+          authorization: "Bearer oe_user_testToken1234567890",
+        },
+      }),
+      mockWorkspace,
+    );
+    assert.equal(badOriginWithPersonalBearer.status, 403);
+
+    const acBearer = new AbortController();
+    const bearerOk = await handleLiveEvents(
+      new Request("http://127.0.0.1:3000/api/events", {
+        headers: {
+          authorization: "Bearer oe_user_testToken1234567890",
+          cookie: "better-auth.session_token=should_be_stripped",
+        },
+        signal: acBearer.signal,
+      }),
+      {
+        ...mockWorkspace,
+        principal: async (headers: Headers) => {
+          assert.equal(headers.get("cookie"), null);
+          assert.equal(
+            headers.get("authorization"),
+            "Bearer oe_user_testToken1234567890",
+          );
+          return {
+            organizationId: "org-1",
+            actor: { kind: "user", id: "user-1" },
+            permissions: [],
+          };
+        },
+      } as unknown as Workspace,
+    );
+    assert.equal(bearerOk.status, 200);
+    assert.equal(bearerOk.headers.get("Vary"), "Origin");
+    acBearer.abort();
+    await bearerOk.body?.cancel();
   } finally {
     await broker.close();
   }
+});
+
+test("LiveEventsBroker with enablePostgresListen: false opens zero PG LISTEN clients and delivers local hints in RAM", async () => {
+  let dbExecuteCalls = 0;
+  let createListenCalls = 0;
+  const broker = new LiveEventsBroker({
+    connectionString: "postgres://unused:unused@localhost/unused",
+    db: {
+      execute: async () => {
+        dbExecuteCalls += 1;
+        return [];
+      },
+    } as unknown as Db,
+    enablePostgresListen: false,
+    createListenClient: () => {
+      createListenCalls += 1;
+      return {
+        listen: async () => ({ unlisten: async () => {} }),
+        end: async () => {},
+      };
+    },
+  });
+
+  try {
+    const received: InvalidationHint[] = [];
+    const unsub = broker.subscribe("org-1", (hint) => received.push(hint));
+    assert.equal(createListenCalls, 0);
+    assert.equal(broker.subscriberCount, 1);
+
+    await broker.publish([
+      {
+        organizationId: "org-1",
+        module: "agents",
+        entity: "run",
+        id: "run-1",
+        kind: "created",
+      },
+    ]);
+    assert.equal(createListenCalls, 0);
+    assert.equal(received.length, 1);
+    assert.equal(received[0]?.module, "agents");
+    assert.equal(received[0]?.id, "run-1");
+
+    unsub();
+    assert.equal(broker.subscriberCount, 0);
+    assert.equal(createListenCalls, 0);
+    void dbExecuteCalls;
+  } finally {
+    await broker.close();
+  }
+});
+
+test("hintsFromCommittedMutation emits agents hints when enqueueFromEvent/tickHeartbeats touch runs and [] when enqueued is 0", () => {
+  const orgId = randomUUID();
+  const runId1 = randomUUID();
+  const runId2 = randomUUID();
+
+  assert.deepEqual(
+    hintsFromCommittedMutation({
+      organizationId: orgId,
+      action: "agents.worker.enqueueFromEvent",
+      touched: [],
+      input: {},
+      result: { enqueued: 0 },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    hintsFromCommittedMutation({
+      organizationId: orgId,
+      action: "agents.worker.tickHeartbeats",
+      touched: [],
+      input: {},
+      result: { enqueued: 0 },
+    }),
+    [],
+  );
+
+  assert.deepEqual(
+    hintsFromCommittedMutation({
+      organizationId: orgId,
+      action: "agents.worker.enqueueFromEvent",
+      touched: [{ module: "agents", type: "run", id: runId1 }],
+      input: {},
+      result: { enqueued: 1 },
+    }),
+    [
+      {
+        organizationId: orgId,
+        module: "agents",
+        entity: "run",
+        id: runId1,
+        kind: "unknown",
+      },
+    ],
+  );
+  assert.deepEqual(
+    hintsFromCommittedMutation({
+      organizationId: orgId,
+      action: "agents.worker.tickHeartbeats",
+      touched: [{ module: "agents", type: "run", id: runId2 }],
+      input: {},
+      result: { enqueued: 1 },
+    }),
+    [
+      {
+        organizationId: orgId,
+        module: "agents",
+        entity: "run",
+        id: runId2,
+        kind: "unknown",
+      },
+    ],
+  );
 });

@@ -216,6 +216,12 @@ export function createPlatform(
   databaseUrl: string,
   contributions: readonly ServerPlugin[] = defaultPlugins,
   outboxOptions: OutboxOptions = {},
+  platformOptions: { enablePostgresListen?: boolean } = {},
 ) {
-  return createHostPlatform(databaseUrl, contributions, outboxOptions);
+  return createHostPlatform(
+    databaseUrl,
+    contributions,
+    outboxOptions,
+    platformOptions,
+  );
 }
