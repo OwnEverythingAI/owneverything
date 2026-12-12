@@ -34,7 +34,11 @@ import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { runInboxOnce } from "@owneverything/mod-inbox/worker";
 import { createInboxOAuthCallback } from "@owneverything/mod-inbox/oauth";
 import { createInboxEmailWebhookHandler } from "./inbox-email.ts";
-import { createPlatform, defaultPlugins } from "./platform.ts";
+import {
+  createPlatform,
+  defaultPlugins,
+  resolveInboxEncryptionKey,
+} from "./platform.ts";
 import { rolePermissions as webRolePermissions } from "./role-permissions.ts";
 const url = process.env.DATABASE_URL,
   skip = !url && "DATABASE_URL not set",
@@ -684,6 +688,54 @@ async function waitFor(
 }
 
 test(
+  "resolveInboxEncryptionKey throws on invalid explicit key and domain-separates fallback keys via HKDF",
+  () => {
+    assert.equal(resolveInboxEncryptionKey({}), undefined);
+    assert.equal(
+      resolveInboxEncryptionKey({
+        OWNEVERYTHING_INBOX_ENCRYPTION_KEY: "",
+        OWNEVERYTHING_APP_ENCRYPTION_KEY: "",
+        OWNEVERYTHING_AUTH_SECRET: "",
+      }),
+      undefined,
+    );
+
+    assert.throws(
+      () =>
+        resolveInboxEncryptionKey({
+          OWNEVERYTHING_INBOX_ENCRYPTION_KEY: "not-a-valid-32-byte-key",
+        }),
+      /Inbox encryption key/,
+    );
+
+    const appKey = Buffer.alloc(32, 11).toString("base64");
+    const fromAppKey = resolveInboxEncryptionKey({
+      OWNEVERYTHING_APP_ENCRYPTION_KEY: appKey,
+    });
+    assert.ok(fromAppKey);
+    assert.notEqual(fromAppKey, appKey);
+    assert.equal(Buffer.from(fromAppKey, "base64").length, 32);
+
+    const fromAuth = resolveInboxEncryptionKey({
+      OWNEVERYTHING_AUTH_SECRET: "test-auth-secret-for-inbox-hkdf",
+    });
+    assert.ok(fromAuth);
+    assert.notEqual(fromAuth, fromAppKey);
+    assert.equal(Buffer.from(fromAuth, "base64").length, 32);
+
+    const explicitKey = Buffer.alloc(32, 12).toString("base64");
+    assert.equal(
+      resolveInboxEncryptionKey({
+        OWNEVERYTHING_INBOX_ENCRYPTION_KEY: explicitKey,
+        OWNEVERYTHING_APP_ENCRYPTION_KEY: appKey,
+        OWNEVERYTHING_AUTH_SECRET: "ignored",
+      }),
+      explicitKey,
+    );
+  },
+);
+
+test(
   "defaultPlugins composes Inbox + AgentMail + Gmail without PortRegistry collision",
   async () => {
     const p = createPlatform(
@@ -861,6 +913,14 @@ test(
           pattern: "support@",
           label: "support",
           priority: 30,
+          enabled: true,
+        },
+        {
+          id: randomUUID(),
+          pattern: "sales@",
+          label: "sales",
+          assigneeId: editorId,
+          priority: 40,
           enabled: true,
         },
       ];
@@ -1213,6 +1273,53 @@ test(
       assert.equal(cfJson.matchedAlias, "support@cf-show.example");
       assert.equal(cfJson.routeTag, "support");
 
+      // 6b. Anti-spoofing: foreign-domain `To: sales@evil.example` (even with `sales@` local-part rule) must NOT match `sales`.
+      const spoofedForeignBody = JSON.stringify({
+        type: "email.received",
+        created_at: new Date(nowMs).toISOString(),
+        data: {
+          email_id: "re_spoof_1",
+          message_id: "<re-spoof-1@evil.example>",
+          from: "Attacker <attacker@evil.example>",
+          to: ["sales@evil.example"],
+          subject: "Spoofed foreign domain alias",
+          text: "Should not route to sales",
+        },
+      });
+      const spoofSvixId = `msg_${randomUUID()}`;
+      const spoofResp = await hook(
+        new Request(`https://workspace.example.test/api/inbox/email/resend/${reBox.id}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "svix-id": spoofSvixId,
+            "svix-timestamp": ts(),
+            "svix-signature": signStandardWebhook(reSecret, spoofSvixId, ts(), spoofedForeignBody),
+          },
+          body: spoofedForeignBody,
+        }),
+        "resend",
+        reBox.id,
+      );
+      assert.equal(spoofResp.status, 200);
+      const spoofJson = (await spoofResp.json()) as {
+        ok: boolean;
+        outcome: string;
+        threadId: string;
+        matchedAlias: string | null;
+        routeTag: string | null;
+      };
+      assert.equal(spoofJson.ok, true);
+      assert.equal(spoofJson.outcome, "recorded");
+      assert.equal(spoofJson.matchedAlias, null);
+      assert.equal(spoofJson.routeTag, null);
+      const spoofDetail = InboxThreadDetail.parse(
+        await callOwner("inbox.thread.get", { id: spoofJson.threadId }),
+      );
+      assert.equal(spoofDetail.thread.matchedAlias, null);
+      assert.equal(spoofDetail.thread.routeTag, null);
+      assert.equal(spoofDetail.thread.assigneeId, null);
+
       // 7. Outbound replies on Resend and AgentMail mailboxes use matchedAlias and dispatch in embedded event-driven mode without Gmail OAuth.
       const reReply = InboxResult.parse(
         await callOwner("inbox.reply.save", {
@@ -1241,7 +1348,7 @@ test(
       await waitFor(async () => sentResend.length === 1 && sentAgentMail.length === 1);
       assert.equal(sentResend[0]?.from, "sponsors+q1@show.example");
       assert.equal(sentResend[0]?.to, "sponsor@acme.example");
-      assert.equal(sentAgentMail[0]?.from, "hosts@show.example");
+      assert.equal(sentAgentMail[0]?.from, "desk@agentmail.example");
       assert.equal(sentAgentMail[0]?.to, "guest@podcast.example");
 
       await waitFor(async () => {

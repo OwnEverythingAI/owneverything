@@ -69,40 +69,83 @@ export function extractEmailAddresses(
     deliveredTo?: string | readonly (string | null | undefined)[] | null;
     cc?: string | readonly (string | null | undefined)[] | null;
   };
-  collectValues(obj.to, seen, out);
   collectValues(obj.deliveredTo, seen, out);
+  collectValues(obj.to, seen, out);
   collectValues(obj.cc, seen, out);
   return out;
 }
 
-function ruleMatchesAddress(patternRaw: string, address: string): boolean {
+export function addressDomain(address: string | null | undefined): string | null {
+  if (!address) return null;
+  const at = address.trim().toLowerCase().lastIndexOf("@");
+  return at > 0 ? address.trim().toLowerCase().slice(at + 1) : null;
+}
+
+function ruleMatchesAddress(
+  patternRaw: string,
+  address: string,
+  mailboxDomain?: string | null,
+): boolean {
   const pattern = patternRaw.trim().toLowerCase();
   if (!pattern) return false;
   const at = address.lastIndexOf("@");
   if (at <= 0) return false;
   const local = address.slice(0, at);
+  const domain = address.slice(at + 1);
 
   // Full address rule (e.g. `sponsors@example.com`): exact address match.
   if (pattern.includes("@") && !pattern.endsWith("@")) {
     return address === pattern;
   }
 
-  // Local-part rule (e.g. `sponsors@` or `sponsors`): matches `sponsors@*` and `sponsors+<tag>@*`.
+  // Local-part rule (e.g. `sponsors@` or `sponsors`): when `mailboxDomain` is
+  // set, require the recipient domain to match `mailboxDomain` to prevent
+  // sender-controlled `To`/`Cc` spoofing from foreign domains.
+  if (mailboxDomain && domain !== mailboxDomain.trim().toLowerCase()) {
+    return false;
+  }
   const prefix = pattern.endsWith("@") ? pattern.slice(0, -1) : pattern;
   if (!prefix) return false;
   return local === prefix || local.startsWith(`${prefix}+`);
 }
 
+export interface MatchAliasOptions {
+  mailboxDomain?: string | null;
+  mailboxEmail?: string | null;
+}
+
 /**
- * Matches enabled mailbox alias rules sorted by ascending `priority` then `id`
- * against normalized recipient addresses from `to`, `deliveredTo`, and `cc`.
+ * Matches enabled mailbox alias rules sorted by ascending `priority` then `id`.
+ * Evaluates envelope `deliveredTo` recipients before falling back to `to`/`cc`.
  */
 export function matchAliasRule(
   rules: readonly MailboxAliasRule[],
   recipients: AliasRecipientsInput,
+  options: MatchAliasOptions = {},
 ): AliasRuleMatch | null {
-  const addresses = extractEmailAddresses(recipients);
-  if (!addresses.length) return null;
+  const mailboxDomain =
+    options.mailboxDomain?.trim().toLowerCase() ??
+    addressDomain(options.mailboxEmail) ??
+    null;
+
+  let deliveredToAddresses: string[] = [];
+  let headerAddresses: string[] = [];
+
+  if (typeof recipients === "string" || Array.isArray(recipients)) {
+    headerAddresses = extractEmailAddresses(recipients);
+  } else {
+    const obj = recipients as {
+      to?: string | readonly (string | null | undefined)[] | null;
+      deliveredTo?: string | readonly (string | null | undefined)[] | null;
+      cc?: string | readonly (string | null | undefined)[] | null;
+    };
+    deliveredToAddresses = obj.deliveredTo
+      ? extractEmailAddresses(obj.deliveredTo)
+      : [];
+    headerAddresses = extractEmailAddresses({ to: obj.to ?? null, cc: obj.cc ?? null });
+  }
+
+  if (!deliveredToAddresses.length && !headerAddresses.length) return null;
 
   const ordered = [...rules]
     .filter((rule) => rule.enabled !== false)
@@ -113,53 +156,58 @@ export function matchAliasRule(
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
 
-  for (const rule of ordered) {
-    for (const address of addresses) {
-      if (ruleMatchesAddress(rule.pattern, address)) {
-        return { rule, matchedAddress: address };
+  for (const bucket of [deliveredToAddresses, headerAddresses]) {
+    if (!bucket.length) continue;
+    for (const rule of ordered) {
+      for (const address of bucket) {
+        if (ruleMatchesAddress(rule.pattern, address, mailboxDomain)) {
+          return { rule, matchedAddress: address };
+        }
       }
     }
   }
   return null;
 }
 
-function addressDomain(address: string | null | undefined): string | null {
-  if (!address) return null;
-  const at = address.trim().toLowerCase().lastIndexOf("@");
-  return at > 0 ? address.trim().toLowerCase().slice(at + 1) : null;
-}
-
 /**
  * Checks whether `candidate` belongs to this mailbox (primary email or an active
- * alias on this mailbox). Local-part-only rules only claim addresses on the
- * mailbox's own domain unless `allowedExtraAddress` (e.g. `thread.matchedAlias`)
- * explicitly matches `candidate`.
+ * alias on this mailbox's domain or exact rule address).
  */
 export function isMailboxOwnedAddress(
   mailboxEmail: string | null | undefined,
   aliases: readonly MailboxAliasRule[],
   candidate: string | null | undefined,
-  allowedExtraAddress?: string | null,
 ): boolean {
   const normalized = candidate?.trim().toLowerCase();
   if (!normalized || !EmailAddress.safeParse(normalized).success) return false;
   const primary = mailboxEmail?.trim().toLowerCase();
   if (primary && normalized === primary) return true;
 
-  const candidateDomain = addressDomain(normalized);
   const mailboxDomain = addressDomain(primary);
-  const extra = allowedExtraAddress?.trim().toLowerCase();
 
   for (const rule of aliases) {
     if (rule.enabled === false) continue;
-    if (!ruleMatchesAddress(rule.pattern, normalized)) continue;
     const p = rule.pattern.trim().toLowerCase();
     const isExact = p.includes("@") && !p.endsWith("@");
-    if (isExact) return true;
-    if (mailboxDomain && candidateDomain === mailboxDomain) return true;
-    if (extra && normalized === extra) return true;
+    if (!isExact && !mailboxDomain) continue;
+    if (ruleMatchesAddress(rule.pattern, normalized, isExact ? null : mailboxDomain)) {
+      return true;
+    }
   }
   return false;
+}
+
+/** Rejects duplicate alias rule IDs within a mailbox configuration. */
+export function assertUniqueAliasRuleIds(
+  aliases: readonly MailboxAliasRule[],
+): void {
+  const seen = new Set<string>();
+  for (const rule of aliases) {
+    if (seen.has(rule.id)) {
+      throw new ActionError("INVALID_INPUT", "Duplicate alias rule id");
+    }
+    seen.add(rule.id);
+  }
 }
 
 /**

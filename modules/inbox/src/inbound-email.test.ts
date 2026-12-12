@@ -844,10 +844,380 @@ test(
       assert.equal(sentViaAgentMail.length, 1);
       assert.equal(sentViaAgentMail[0]?.from, "team@podcast.example");
 
+      // Duplicate alias rule IDs are rejected in configureWebhook, updateAliases, and update.
+      await assert.rejects(
+        f.runtime.execute(
+          "inbox.mailbox.configureWebhook",
+          {
+            name: "Dup",
+            provider: "resend",
+            email: "dup@podcast.example",
+            webhookSecret: "whsec_dup",
+            aliases: [
+              { id: ruleSponsorsId, pattern: "a@", label: "a", priority: 10, enabled: true },
+              { id: ruleSponsorsId, pattern: "b@", label: "b", priority: 20, enabled: true },
+            ],
+          },
+          f.owner,
+          randomUUID(),
+        ),
+        /Duplicate alias rule id/,
+      );
+
       // Ensure encrypted columns exist in DB and are distinct from plaintext.
       const [rawRow] = await f.db.select().from(mailboxes);
       assert.ok(rawRow?.webhookSecretEncrypted && rawRow.webhookSecretEncrypted !== "whsec_rotated");
       assert.ok(rawRow?.apiKeyEncrypted && rawRow.apiKeyEncrypted !== "re_key_1");
+
+      // Reconfiguring identity (email/provider) bumps credentialVersion and cancels stale queued replies.
+      const beforeIdentityChange = InboxSetup.parse(
+        await f.runtime.execute("inbox.setup.get", {}, f.owner, randomUUID()),
+      ).mailboxes.find((m) => m.id === mb.id)!;
+      const staleReply = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.reply.save",
+          {
+            threadId: detail.thread.id,
+            to: "brand@acme.example",
+            fromAddress: "sponsors+vip@podcast.example",
+            body: "Before identity change",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: staleReply.id, expectedVersion: staleReply.version },
+        f.owner,
+        randomUUID(),
+      );
+      const credBefore = rawRow.credentialVersion;
+      await f.runtime.execute(
+        "inbox.mailbox.configureWebhook",
+        {
+          id: mb.id,
+          expectedVersion: beforeIdentityChange.version,
+          name: "Podcast",
+          provider: "agentmail",
+          outboundProvider: "agentmail",
+          providerInboxId: "am_inbox_123",
+          email: "hello@podcast.example",
+        },
+        f.owner,
+        randomUUID(),
+      );
+      const [rowAfterIdentity] = await f.db.select().from(mailboxes);
+      assert.equal(rowAfterIdentity?.credentialVersion, credBefore + 1);
+
+      // Changing providerInboxId alone also increments credentialVersion.
+      const beforePidChange = InboxSetup.parse(
+        await f.runtime.execute("inbox.setup.get", {}, f.owner, randomUUID()),
+      ).mailboxes.find((m) => m.id === mb.id)!;
+      await f.runtime.execute(
+        "inbox.mailbox.configureWebhook",
+        {
+          id: mb.id,
+          expectedVersion: beforePidChange.version,
+          name: "Podcast",
+          provider: "agentmail",
+          outboundProvider: "agentmail",
+          providerInboxId: "am_inbox_456",
+          email: "hello@podcast.example",
+        },
+        f.owner,
+        randomUUID(),
+      );
+      const [rowAfterPidChange] = await f.db.select().from(mailboxes);
+      assert.equal(rowAfterPidChange?.credentialVersion, credBefore + 2);
+      // Restore am_inbox_123 for remaining assertions (which also increments credentialVersion).
+      await f.runtime.execute(
+        "inbox.mailbox.configureWebhook",
+        {
+          id: mb.id,
+          expectedVersion: beforePidChange.version + 1,
+          name: "Podcast",
+          provider: "agentmail",
+          outboundProvider: "agentmail",
+          providerInboxId: "am_inbox_123",
+          email: "hello@podcast.example",
+        },
+        f.owner,
+        randomUUID(),
+      );
+      await f.loop.runOnce({
+        db: f.db,
+        runtime: f.runtime,
+        ports: f.ports,
+        organizationId: f.organizationId,
+        signal: new AbortController().signal,
+      });
+      // Stale reply was cancelled by worker rather than sent under changed identity.
+      const afterIdentityDetail = InboxThreadDetail.parse(
+        await f.runtime.execute(
+          "inbox.thread.get",
+          { id: detail.thread.id },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      assert.equal(
+        afterIdentityDetail.replies.find((r) => r.id === staleReply.id)?.status,
+        "cancelled",
+      );
+
+      // Cross-inbox isolation: mail targeting a different providerInboxId is ignored.
+      const wrongInbox = IngestInboxEmailResult.parse(
+        await f.runtime.execute(
+          "inbox.email.ingest",
+          {
+            mailboxId: mb.id,
+            message: {
+              provider: "agentmail",
+              providerMessageId: "am-wrong-inbox",
+              providerThreadId: "thr-wrong",
+              internetMessageId: "<wrong@brand.example>",
+              inReplyTo: null,
+              references: [],
+              inbox: "am_other_inbox",
+              from: "Brand <brand@acme.example>",
+              fromAddress: "brand@acme.example",
+              to: ["hello@podcast.example"],
+              subject: "Wrong inbox",
+              text: "Should be ignored",
+              truncated: false,
+              hasAttachments: false,
+              sentAt: "2026-12-01T10:03:00.000Z",
+            },
+          },
+          f.inboundService,
+          randomUUID(),
+        ),
+      );
+      assert.equal(wrongInbox.outcome, "ignored");
+
+      // Foreign-domain To spoofing does NOT match local-part alias `sponsors@`.
+      const spoofedMail = IngestInboxEmailResult.parse(
+        await f.runtime.execute(
+          "inbox.email.ingest",
+          {
+            mailboxId: mb.id,
+            message: {
+              provider: "agentmail",
+              providerMessageId: "am-spoof-to",
+              providerThreadId: "thr-spoof",
+              internetMessageId: "<spoof@evil.example>",
+              inReplyTo: null,
+              references: [],
+              inbox: "am_inbox_123",
+              from: "Attacker <attacker@evil.example>",
+              fromAddress: "attacker@evil.example",
+              to: ["sponsors@evil.example"],
+              subject: "Spoofed To",
+              text: "Should not route to sponsors",
+              truncated: false,
+              hasAttachments: false,
+              sentAt: "2026-12-01T10:04:00.000Z",
+            },
+          },
+          f.inboundService,
+          randomUUID(),
+        ),
+      );
+      assert.equal(spoofedMail.outcome, "recorded");
+      assert.equal(spoofedMail.matchedAlias, null);
+      assert.equal(spoofedMail.routeTag, null);
+
+      // Outbound AgentMail send uses providerInboxId when configured.
+      const amInboxReply = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.reply.save",
+          {
+            threadId: detail.thread.id,
+            to: "brand@acme.example",
+            fromAddress: "hello@podcast.example",
+            body: "Using providerInboxId",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: amInboxReply.id, expectedVersion: amInboxReply.version },
+        f.owner,
+        randomUUID(),
+      );
+      await f.loop.runOnce({
+        db: f.db,
+        runtime: f.runtime,
+        ports: f.ports,
+        organizationId: f.organizationId,
+        signal: new AbortController().signal,
+      });
+      assert.equal(sentViaAgentMail.length, 2);
+      assert.equal(sentViaAgentMail[1]?.from, "am_inbox_123");
+
+      // Disabling an alias after approval blocks/cancels the queued reply in canSend.
+      const beforeDisable = InboxSetup.parse(
+        await f.runtime.execute("inbox.setup.get", {}, f.owner, randomUUID()),
+      ).mailboxes.find((m) => m.id === mb.id)!;
+      const aliasReply = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.reply.save",
+          {
+            threadId: detail.thread.id,
+            to: "brand@acme.example",
+            fromAddress: "sponsors+vip@podcast.example",
+            body: "Before alias disabled",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: aliasReply.id, expectedVersion: aliasReply.version },
+        f.owner,
+        randomUUID(),
+      );
+      await f.runtime.execute(
+        "inbox.mailbox.updateAliases",
+        {
+          id: mb.id,
+          expectedVersion: beforeDisable.version,
+          aliases: [],
+        },
+        f.owner,
+        randomUUID(),
+      );
+      await f.loop.runOnce({
+        db: f.db,
+        runtime: f.runtime,
+        ports: f.ports,
+        organizationId: f.organizationId,
+        signal: new AbortController().signal,
+      });
+      assert.equal(sentViaAgentMail.length, 2);
+      const afterAliasDisabled = InboxThreadDetail.parse(
+        await f.runtime.execute(
+          "inbox.thread.get",
+          { id: detail.thread.id },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      assert.equal(
+        afterAliasDisabled.replies.find((r) => r.id === aliasReply.id)?.status,
+        "cancelled",
+      );
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+test(
+  "Worker blocks AgentMail mailbox send if EmailOutboundPort provider is not 'agentmail'",
+  { skip },
+  async () => {
+    let called = 0;
+    const f = await setupInboxDb({
+      agentMailOutbound: {
+        provider: "other-provider",
+        async send() {
+          called++;
+          return {
+            status: "sent",
+            providerMessageId: "bad",
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      },
+    });
+    try {
+      const created = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.mailbox.configureWebhook",
+          {
+            name: "AM",
+            provider: "agentmail",
+            outboundProvider: "agentmail",
+            email: "am@example.com",
+            webhookSecret: "whsec_test",
+            apiKey: "am_secret_should_not_leak",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      const ingested = IngestInboxEmailResult.parse(
+        await f.runtime.execute(
+          "inbox.email.ingest",
+          {
+            mailboxId: created.id,
+            message: {
+              provider: "agentmail",
+              providerMessageId: "am-1",
+              providerThreadId: "thr-1",
+              internetMessageId: "<am-1@example.com>",
+              inReplyTo: null,
+              references: [],
+              inbox: "am@example.com",
+              from: "User <u@other.example>",
+              fromAddress: "u@other.example",
+              to: ["am@example.com"],
+              subject: "Hi",
+              text: "Hello",
+              truncated: false,
+              hasAttachments: false,
+              sentAt: "2026-12-01T10:00:00.000Z",
+            },
+          },
+          f.inboundService,
+          randomUUID(),
+        ),
+      );
+      const reply = InboxResult.parse(
+        await f.runtime.execute(
+          "inbox.reply.save",
+          {
+            threadId: ingested.threadId!,
+            to: "u@other.example",
+            body: "Reply",
+          },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      await f.runtime.execute(
+        "inbox.reply.approve",
+        { id: reply.id, expectedVersion: reply.version },
+        f.owner,
+        randomUUID(),
+      );
+      await f.loop.runOnce({
+        db: f.db,
+        runtime: f.runtime,
+        ports: f.ports,
+        organizationId: f.organizationId,
+        signal: new AbortController().signal,
+      });
+      assert.equal(called, 0);
+      const detail = InboxThreadDetail.parse(
+        await f.runtime.execute(
+          "inbox.thread.get",
+          { id: ingested.threadId! },
+          f.owner,
+          randomUUID(),
+        ),
+      );
+      assert.equal(detail.replies[0]?.status, "cancelled");
+      assert.match(
+        detail.replies[0]?.error ?? "",
+        /AgentMail outbound adapter is not configured/,
+      );
     } finally {
       await f.close();
     }

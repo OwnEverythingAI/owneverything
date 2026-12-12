@@ -60,13 +60,72 @@ test("matchAliasRule respects priority, id tie-break, enabled flag, and exact vs
   assert.equal(exact?.rule.label, "sponsors-exact");
   assert.equal(exact?.matchedAddress, "sponsors@example.com");
 
-  // Local-part matches +tag subaddressing on any domain; does not match `sponsors2@`.
+  // Local-part matches +tag subaddressing on any domain when mailboxDomain is omitted; does not match `sponsors2@`.
   const subaddressed = matchAliasRule(rules, {
     to: ["sponsors2@example.com"],
     deliveredTo: ["sponsors+gold@custom.example"],
   });
   assert.equal(subaddressed?.rule.label, "sponsors-general");
   assert.equal(subaddressed?.matchedAddress, "sponsors+gold@custom.example");
+
+  // deliveredTo takes precedence over To/Cc even if a lower-priority rule matches deliveredTo.
+  const envelopeWins = matchAliasRule(
+    [
+      rule({
+        id: "00000000-0000-4000-8000-000000000001",
+        pattern: "billing@",
+        label: "billing",
+        priority: 1,
+      }),
+      rule({
+        id: "00000000-0000-4000-8000-000000000002",
+        pattern: "sponsors@",
+        label: "sponsors",
+        priority: 50,
+      }),
+    ],
+    {
+      to: ["billing@acme.example"],
+      deliveredTo: ["sponsors@acme.example"],
+    },
+    { mailboxDomain: "acme.example" },
+  );
+  assert.equal(envelopeWins?.rule.label, "sponsors");
+  assert.equal(envelopeWins?.matchedAddress, "sponsors@acme.example");
+
+  // Foreign-domain To/Cc and deliveredTo local-part spoofing is rejected when mailboxDomain is set.
+  const spoofedTo = matchAliasRule(
+    [
+      rule({
+        id: "00000000-0000-4000-8000-000000000001",
+        pattern: "sales@",
+        label: "sales",
+        priority: 10,
+      }),
+    ],
+    {
+      to: ["sales@evil.example"],
+      cc: ["sales+vip@evil.example"],
+      deliveredTo: ["sales@evil.example"],
+    },
+    { mailboxDomain: "acme.example" },
+  );
+  assert.equal(spoofedTo, null);
+
+  // Explicit exact address rule still matches even on a configured external domain.
+  const explicitExternal = matchAliasRule(
+    [
+      rule({
+        id: "00000000-0000-4000-8000-000000000001",
+        pattern: "sales@brand.example",
+        label: "sales-brand",
+        priority: 10,
+      }),
+    ],
+    { deliveredTo: ["sales@brand.example"] },
+    { mailboxDomain: "acme.example" },
+  );
+  assert.equal(explicitExternal?.rule.label, "sales-brand");
 
   // Tie-break by id ascending when priorities are equal.
   const tied = matchAliasRule(
@@ -85,6 +144,7 @@ test("matchAliasRule respects priority, id tie-break, enabled flag, and exact vs
       }),
     ],
     { cc: ["Hosts <hosts+event@example.com>"] },
+    { mailboxDomain: "example.com" },
   );
   assert.equal(tied?.rule.label, "hosts-a");
   assert.equal(tied?.matchedAddress, "hosts+event@example.com");
@@ -120,16 +180,6 @@ test("isMailboxOwnedAddress avoids cross-domain false positives on local-part al
   assert.equal(
     isMailboxOwnedAddress("team@acme.example", aliases, "sponsors@partner.example"),
     false,
-  );
-  // Unless explicitly allowed via thread.matchedAlias when replying.
-  assert.equal(
-    isMailboxOwnedAddress(
-      "team@acme.example",
-      aliases,
-      "sponsors@partner.example",
-      "sponsors@partner.example",
-    ),
-    true,
   );
 });
 

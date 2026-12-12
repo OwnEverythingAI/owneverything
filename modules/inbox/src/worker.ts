@@ -127,7 +127,11 @@ export async function runInboxOnce(
               ? "resend"
               : m.provider;
         const outboundAdapter =
-          outbound === "agentmail" ? agentMailAdapter : resendAdapter;
+          outbound === "agentmail"
+            ? agentMailAdapter?.provider === "agentmail"
+              ? agentMailAdapter
+              : undefined
+            : resendAdapter;
         if (!m.apiKeyEncrypted || !outboundAdapter) {
           await call("inbox.worker.finish", {
             ...claim,
@@ -156,7 +160,10 @@ export async function runInboxOnce(
           return true;
         }
         const outboundMessage = OutboundEmail.parse({
-          from: r.fromAddress ?? m.email,
+          from:
+            outbound === "agentmail"
+              ? (m.providerInboxId ?? r.fromAddress ?? m.email)
+              : (r.fromAddress ?? m.email),
           to: r.to,
           subject: replySubject(r.subject),
           text: r.body,

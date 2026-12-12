@@ -36,7 +36,10 @@ import {
   openCredential,
   sealCredential,
 } from "./credentials.ts";
-import { enforceMailboxAliasLimit } from "./routing.ts";
+import {
+  assertUniqueAliasRuleIds,
+  enforceMailboxAliasLimit,
+} from "./routing.ts";
 export interface InboxConfig {
   rolePermissions?: InboxRolePermissions;
   encryptionKey?: string;
@@ -51,6 +54,7 @@ async function validateAliases(
   memberIds: readonly string[],
   aliases: readonly MailboxAliasRule[],
 ) {
+  assertUniqueAliasRuleIds(aliases);
   enforceMailboxAliasLimit(aliases.length);
   for (const rule of aliases) {
     if (
@@ -207,8 +211,27 @@ export function installMailboxes(
         if (i.aliases !== undefined) {
           await validateAliases(c, m.ownerId, nextMemberIds, i.aliases);
         }
+        const nextEmail = i.email.toLowerCase();
+        const nextOutboundProvider =
+          i.outboundProvider !== undefined
+            ? i.outboundProvider
+            : i.provider === "cloudflare"
+              ? m.outboundProvider && m.outboundProvider !== "gmail"
+                ? m.outboundProvider
+                : i.apiKey !== undefined || m.apiKeyEncrypted
+                  ? "resend"
+                  : null
+              : i.provider;
+        const identityChanged =
+          nextEmail !== (m.email?.toLowerCase() ?? null) ||
+          i.provider !== m.provider ||
+          nextOutboundProvider !== m.outboundProvider ||
+          (i.providerInboxId !== undefined &&
+            i.providerInboxId !== m.providerInboxId);
         const rotateSecrets =
-          i.apiKey !== undefined || i.webhookSecret !== undefined;
+          i.apiKey !== undefined ||
+          i.webhookSecret !== undefined ||
+          identityChanged;
         const nextCredVersion = rotateSecrets
           ? m.credentialVersion + 1
           : m.credentialVersion;
@@ -272,22 +295,11 @@ export function installMailboxes(
           );
         }
 
-        const nextOutboundProvider =
-          i.outboundProvider !== undefined
-            ? i.outboundProvider
-            : i.provider === "cloudflare"
-              ? m.outboundProvider && m.outboundProvider !== "gmail"
-                ? m.outboundProvider
-                : nextApiKeyEncrypted
-                  ? "resend"
-                  : null
-              : i.provider;
-
         await c.tx
           .update(mailboxes)
           .set({
             name: i.name,
-            email: i.email.toLowerCase(),
+            email: nextEmail,
             provider: i.provider,
             outboundProvider: nextOutboundProvider,
             ...(i.providerInboxId !== undefined

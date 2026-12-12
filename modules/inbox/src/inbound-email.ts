@@ -16,7 +16,11 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import { changed, mailbox, now } from "./access.ts";
-import { isMailboxOwnedAddress, matchAliasRule } from "./routing.ts";
+import {
+  addressDomain,
+  isMailboxOwnedAddress,
+  matchAliasRule,
+} from "./routing.ts";
 import { mailboxes, messages, threads, tombstones } from "./schema.ts";
 
 export const INBOX_EMAIL_INBOUND = "inbox.inbound";
@@ -478,6 +482,25 @@ export function installInboundEmail({
       const mail = i.message;
       const aliases = m.aliasesJson ?? [];
 
+      // Cross-inbox isolation: when providerInboxId is configured, ignore mail destined for another inbox.
+      if (m.providerInboxId) {
+        const expectedInbox = m.providerInboxId.trim().toLowerCase();
+        const primaryEmail = m.email?.trim().toLowerCase();
+        const receivedInbox = mail.inbox.trim().toLowerCase();
+        if (
+          receivedInbox !== expectedInbox &&
+          (!primaryEmail || receivedInbox !== primaryEmail)
+        ) {
+          return {
+            outcome: "ignored" as const,
+            threadId: null,
+            messageId: null,
+            matchedAlias: null,
+            routeTag: null,
+          };
+        }
+      }
+
       // Anti-loop guard: ignore messages sent from the mailbox's own address or active alias.
       if (
         mail.fromAddress &&
@@ -534,11 +557,15 @@ export function installInboundEmail({
         };
       }
 
-      const aliasMatch = matchAliasRule(aliases, {
-        to: mail.to,
-        deliveredTo: i.deliveredTo,
-        cc: i.cc,
-      });
+      const aliasMatch = matchAliasRule(
+        aliases,
+        {
+          to: mail.to,
+          deliveredTo: i.deliveredTo,
+          cc: i.cc,
+        },
+        { mailboxDomain: addressDomain(m.email) },
+      );
 
       let resolvedAssigneeId: string | null = null;
       const candidateAssignee = aliasMatch?.rule.assigneeId ?? null;
@@ -612,24 +639,19 @@ export function installInboundEmail({
       const deliveredToValue =
         i.deliveredTo[0] ?? aliasMatch?.matchedAddress ?? null;
 
-      let threadId: string;
-      let threadVersion: number;
-      let threadMatchedAlias: string | null;
-      let threadRouteTag: string | null;
-      let threadAssigneeId: string | null;
-
-      if (existingThread) {
-        threadId = existingThread.id;
-        threadVersion = existingThread.version + 1;
-        threadMatchedAlias =
-          existingThread.matchedAlias ?? aliasMatch?.matchedAddress ?? null;
-        threadRouteTag =
-          existingThread.routeTag ?? aliasMatch?.rule.label ?? null;
-        threadAssigneeId = existingThread.assigneeId ?? resolvedAssigneeId;
+      const applyExistingThread = async (
+        targetThread: typeof threads.$inferSelect,
+      ) => {
+        const nextVersion = targetThread.version + 1;
+        const nextMatchedAlias =
+          targetThread.matchedAlias ?? aliasMatch?.matchedAddress ?? null;
+        const nextRouteTag =
+          targetThread.routeTag ?? aliasMatch?.rule.label ?? null;
+        const nextAssigneeId = targetThread.assigneeId ?? resolvedAssigneeId;
         await c.tx
           .update(threads)
           .set({
-            ...(mail.sentAt >= existingThread.updatedAt
+            ...(mail.sentAt >= targetThread.updatedAt
               ? {
                   subject: mail.subject,
                   snippet: mail.text.slice(0, 200),
@@ -637,41 +659,103 @@ export function installInboundEmail({
                 }
               : {}),
             status: "open",
-            matchedAlias: threadMatchedAlias,
-            routeTag: threadRouteTag,
-            assigneeId: threadAssigneeId,
-            version: threadVersion,
+            matchedAlias: nextMatchedAlias,
+            routeTag: nextRouteTag,
+            assigneeId: nextAssigneeId,
+            version: nextVersion,
           })
           .where(
             and(
               eq(threads.organizationId, c.organizationId),
-              eq(threads.id, existingThread.id),
+              eq(threads.id, targetThread.id),
             ),
           );
+        return {
+          threadId: targetThread.id,
+          threadVersion: nextVersion,
+          threadMatchedAlias: nextMatchedAlias,
+          threadRouteTag: nextRouteTag,
+          threadAssigneeId: nextAssigneeId,
+        };
+      };
+
+      let resolvedThread: {
+        threadId: string;
+        threadVersion: number;
+        threadMatchedAlias: string | null;
+        threadRouteTag: string | null;
+        threadAssigneeId: string | null;
+      };
+
+      if (existingThread) {
+        resolvedThread = await applyExistingThread(existingThread);
       } else {
-        threadId = randomUUID();
-        threadVersion = 1;
-        threadMatchedAlias = aliasMatch?.matchedAddress ?? null;
-        threadRouteTag = aliasMatch?.rule.label ?? null;
-        threadAssigneeId = resolvedAssigneeId;
-        await c.tx.insert(threads).values({
-          organizationId: c.organizationId,
-          id: threadId,
-          mailboxId: m.id,
-          providerId:
-            mail.providerThreadId ??
-            mail.internetMessageId ??
-            mail.providerMessageId,
-          subject: mail.subject,
-          snippet: mail.text.slice(0, 200),
-          status: aliasMatch?.rule.initialStatus ?? "open",
-          assigneeId: threadAssigneeId,
-          matchedAlias: threadMatchedAlias,
-          routeTag: threadRouteTag,
-          version: threadVersion,
-          updatedAt: mail.sentAt,
-        });
+        const threadProviderId =
+          mail.providerThreadId ??
+          mail.internetMessageId ??
+          mail.providerMessageId;
+        const [insertedThread] = await c.tx
+          .insert(threads)
+          .values({
+            organizationId: c.organizationId,
+            id: randomUUID(),
+            mailboxId: m.id,
+            providerId: threadProviderId,
+            subject: mail.subject,
+            snippet: mail.text.slice(0, 200),
+            status: aliasMatch?.rule.initialStatus ?? "open",
+            assigneeId: resolvedAssigneeId,
+            matchedAlias: aliasMatch?.matchedAddress ?? null,
+            routeTag: aliasMatch?.rule.label ?? null,
+            version: 1,
+            updatedAt: mail.sentAt,
+          })
+          .onConflictDoNothing({
+            target: [
+              threads.organizationId,
+              threads.mailboxId,
+              threads.providerId,
+            ],
+          })
+          .returning();
+
+        if (insertedThread) {
+          resolvedThread = {
+            threadId: insertedThread.id,
+            threadVersion: insertedThread.version,
+            threadMatchedAlias: insertedThread.matchedAlias,
+            threadRouteTag: insertedThread.routeTag,
+            threadAssigneeId: insertedThread.assigneeId,
+          };
+        } else {
+          const [conflictedThread] = await c.tx
+            .select()
+            .from(threads)
+            .where(
+              and(
+                eq(threads.organizationId, c.organizationId),
+                eq(threads.mailboxId, m.id),
+                eq(threads.providerId, threadProviderId),
+              ),
+            )
+            .limit(1);
+          if (!conflictedThread) {
+            throw new ActionError(
+              "CONFLICT",
+              "Thread could not be created or loaded",
+            );
+          }
+          resolvedThread = await applyExistingThread(conflictedThread);
+        }
       }
+
+      const {
+        threadId,
+        threadVersion,
+        threadMatchedAlias,
+        threadRouteTag,
+        threadAssigneeId,
+      } = resolvedThread;
 
       await c.tx.insert(messages).values({
         organizationId: c.organizationId,

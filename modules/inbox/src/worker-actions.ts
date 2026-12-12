@@ -18,6 +18,7 @@ import {
   now,
   worker,
 } from "./access.ts";
+import { isMailboxOwnedAddress } from "./routing.ts";
 import { mailboxes, messages, replies, threads, tombstones } from "./schema.ts";
 export const Claim = z.object({
   id: z.uuid(),
@@ -67,7 +68,9 @@ export function installWorkerActions(
       (role === "owner" || role === "editor") &&
       ["inbox:send", "inbox:read"].every((p) =>
         rolePermissions[role].includes(p),
-      )
+      ) &&
+      (!r.fromAddress ||
+        isMailboxOwnedAddress(m.email, m.aliasesJson ?? [], r.fromAddress))
     );
   }
   actions.register("inbox", {

@@ -54,38 +54,36 @@ function safePublicUrl(
   }
 }
 
+const INBOX_ENCRYPTION_HKDF_INFO = "owneverything:inbox:encryption-v1";
+
+function deriveInboxEncryptionKey(ikm: Buffer): string {
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      Buffer.alloc(0),
+      Buffer.from(INBOX_ENCRYPTION_HKDF_INFO, "utf8"),
+      32,
+    ),
+  ).toString("base64");
+}
+
 export function resolveInboxEncryptionKey(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const explicit = env["OWNEVERYTHING_INBOX_ENCRYPTION_KEY"]?.trim();
   if (explicit) {
-    try {
-      return parseEncryptionKey(explicit, "Inbox encryption").toString(
-        "base64",
-      );
-    } catch {
-      return undefined;
-    }
+    return parseEncryptionKey(explicit, "Inbox encryption").toString("base64");
   }
   const appKey = env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]?.trim();
   if (appKey) {
-    try {
-      return parseEncryptionKey(appKey, "Inbox encryption").toString("base64");
-    } catch {
-      return undefined;
-    }
+    return deriveInboxEncryptionKey(
+      parseEncryptionKey(appKey, "App encryption"),
+    );
   }
   const authSecret = env["OWNEVERYTHING_AUTH_SECRET"]?.trim();
   if (authSecret) {
-    return Buffer.from(
-      hkdfSync(
-        "sha256",
-        Buffer.from(authSecret, "utf8"),
-        Buffer.alloc(0),
-        Buffer.from("owneverything:inbox:v1", "utf8"),
-        32,
-      ),
-    ).toString("base64");
+    return deriveInboxEncryptionKey(Buffer.from(authSecret, "utf8"));
   }
   return undefined;
 }

@@ -58,7 +58,6 @@ export function installReplies({
               m.email,
               m.aliasesJson ?? [],
               normalized,
-              t.matchedAlias,
             )
           ) {
             throw new ActionError(
@@ -128,7 +127,6 @@ export function installReplies({
                   m.email,
                   m.aliasesJson ?? [],
                   t.matchedAlias,
-                  t.matchedAlias,
                 )
               ? t.matchedAlias.toLowerCase()
               : null;
@@ -162,7 +160,7 @@ export function installReplies({
       await replyForActor(i.id, c);
     },
     handler: async (i, c) => {
-      const { t, r, m } = await replyForActor(i.id, c, true);
+      const { r, m } = await replyForActor(i.id, c, true);
       if (r.version !== i.expectedVersion || r.status !== "draft")
         throw conflict();
       if (!(await active(m, c)) || !canSendFromMailbox(m))
@@ -176,7 +174,6 @@ export function installReplies({
           m.email,
           m.aliasesJson ?? [],
           r.fromAddress,
-          t.matchedAlias,
         )
       ) {
         throw new ActionError(
