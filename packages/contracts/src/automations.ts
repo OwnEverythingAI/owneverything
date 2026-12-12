@@ -315,3 +315,260 @@ export const AutomationApprovalPort = definePort<AutomationApprovalService>(
   "automations.approval-standing",
   "experimental",
 );
+
+/**
+ * Unified scheduled jobs (`cron` and one-shot `once`) running in either
+ * `"agent"` or `"script"` mode on `"cloud"` or `"paired_desktop"` targets.
+ */
+export const ScheduledJobScheduleKind = z.enum(["cron", "once"]);
+export type ScheduledJobScheduleKind = z.infer<typeof ScheduledJobScheduleKind>;
+
+export const ScheduledJobMode = z.enum(["agent", "script"]);
+export type ScheduledJobMode = z.infer<typeof ScheduledJobMode>;
+
+export const ScheduledJobExecutionTarget = z.enum(["cloud", "paired_desktop"]);
+export type ScheduledJobExecutionTarget = z.infer<
+  typeof ScheduledJobExecutionTarget
+>;
+
+export const ScheduledJobThreadMode = z.enum(["fresh", "persistent"]);
+export type ScheduledJobThreadMode = z.infer<typeof ScheduledJobThreadMode>;
+
+export const ScheduledRunTriggerKind = z.enum(["schedule", "manual", "resume"]);
+export type ScheduledRunTriggerKind = z.infer<typeof ScheduledRunTriggerKind>;
+
+export const ScheduledRunStatus = z.enum([
+  "queued",
+  "running",
+  "succeeded",
+  "silent_tick",
+  "paused_approval",
+  "skipped_offline",
+  "failed",
+]);
+export type ScheduledRunStatus = z.infer<typeof ScheduledRunStatus>;
+
+export const ScheduledScriptStep = z.strictObject({
+  stepIndex: z.number().int().nonnegative().optional(),
+  title: z.string().trim().min(1).max(200),
+  kind: z.enum(["script", "cli", "action"]),
+  spec: z.record(z.string(), z.unknown()),
+  requiresApproval: z.boolean().optional(),
+});
+export type ScheduledScriptStep = z.infer<typeof ScheduledScriptStep>;
+
+export const ScheduledScriptConfig = z.strictObject({
+  commandId: z.string().min(1).max(200).optional(),
+  scriptPath: z.string().min(1).max(500).optional(),
+  args: z.array(z.string().max(1000)).max(50).optional(),
+  workingDir: z.string().max(500).optional(),
+  timeoutMs: z.number().int().min(1000).max(3_600_000).default(60_000),
+  steps: z.array(ScheduledScriptStep).max(50).optional(),
+});
+export type ScheduledScriptConfig = z.infer<typeof ScheduledScriptConfig>;
+
+export const ScheduledJob = z.object({
+  id: z.uuid(),
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean(),
+  pausedAt: z.string().nullable(),
+  pausedReason: z.string().nullable(),
+  scheduleKind: ScheduledJobScheduleKind,
+  cronExpression: z.string().nullable(),
+  timeZone: z.string(),
+  runAt: z.string().nullable(),
+  mode: ScheduledJobMode,
+  executionTarget: ScheduledJobExecutionTarget,
+  ownerUserId: z.string().nullable(),
+  agentId: z.string().nullable(),
+  threadMode: ScheduledJobThreadMode,
+  threadKey: z.string().nullable(),
+  prompt: z.string(),
+  scriptConfig: ScheduledScriptConfig.nullable(),
+  nextRunAt: z.string().nullable(),
+  lastRunAt: z.string().nullable(),
+  lastOutcome: z.string().nullable(),
+  responsibleMemberId: z.string(),
+  version: z.number().int().positive(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ScheduledJob = z.infer<typeof ScheduledJob>;
+
+export const ScheduledJobRun = z.object({
+  id: z.uuid(),
+  scheduleId: z.uuid(),
+  idempotencyKey: z.string(),
+  triggerKind: ScheduledRunTriggerKind,
+  scheduledFor: z.string(),
+  mode: ScheduledJobMode,
+  executionTarget: ScheduledJobExecutionTarget,
+  status: ScheduledRunStatus,
+  agentRunId: z.uuid().nullable(),
+  approvalId: z.uuid().nullable(),
+  exitCode: z.number().int().nullable(),
+  stdoutSummary: z.string().nullable(),
+  error: z.string().nullable(),
+  leaseToken: z.uuid().nullable(),
+  leaseExpiresAt: z.string().nullable(),
+  startedAt: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type ScheduledJobRun = z.infer<typeof ScheduledJobRun>;
+
+export const ListScheduledJobs = z.strictObject({
+  enabled: z.boolean().optional(),
+  executionTarget: ScheduledJobExecutionTarget.optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+export type ListScheduledJobs = z.infer<typeof ListScheduledJobs>;
+
+export const ScheduledJobList = z.object({
+  schedules: z.array(ScheduledJob),
+});
+export type ScheduledJobList = z.infer<typeof ScheduledJobList>;
+
+export const CreateScheduledJob = z.strictObject({
+  name: z.string().trim().min(1).max(120),
+  enabled: z.boolean().default(true),
+  scheduleKind: ScheduledJobScheduleKind,
+  cronExpression: z.string().trim().min(1).max(120).optional(),
+  timeZone: z.string().trim().min(1).max(100).default("UTC"),
+  runAt: z.iso.datetime().optional(),
+  delaySeconds: z.number().int().positive().max(31_536_000).optional(),
+  mode: ScheduledJobMode,
+  executionTarget: ScheduledJobExecutionTarget.default("cloud"),
+  ownerUserId: z.string().min(1).max(200).optional(),
+  agentId: z.string().min(1).max(200).optional(),
+  threadMode: ScheduledJobThreadMode.default("fresh"),
+  threadKey: z.string().min(1).max(200).optional(),
+  prompt: z.string().max(10_000).default(""),
+  scriptConfig: ScheduledScriptConfig.optional(),
+});
+export type CreateScheduledJob = z.infer<typeof CreateScheduledJob>;
+
+export const UpdateScheduledJob = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  name: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+  scheduleKind: ScheduledJobScheduleKind.optional(),
+  cronExpression: z.string().trim().min(1).max(120).nullable().optional(),
+  timeZone: z.string().trim().min(1).max(100).optional(),
+  runAt: z.iso.datetime().nullable().optional(),
+  delaySeconds: z.number().int().positive().max(31_536_000).optional(),
+  mode: ScheduledJobMode.optional(),
+  executionTarget: ScheduledJobExecutionTarget.optional(),
+  ownerUserId: z.string().min(1).max(200).nullable().optional(),
+  agentId: z.string().min(1).max(200).nullable().optional(),
+  threadMode: ScheduledJobThreadMode.optional(),
+  threadKey: z.string().min(1).max(200).nullable().optional(),
+  prompt: z.string().max(10_000).optional(),
+  scriptConfig: ScheduledScriptConfig.nullable().optional(),
+});
+export type UpdateScheduledJob = z.infer<typeof UpdateScheduledJob>;
+
+export const PauseScheduledJob = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  reason: z.string().trim().max(500).optional(),
+});
+export type PauseScheduledJob = z.infer<typeof PauseScheduledJob>;
+
+export const ResumeScheduledJob = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+});
+export type ResumeScheduledJob = z.infer<typeof ResumeScheduledJob>;
+
+export const TriggerScheduledJob = z.strictObject({
+  id: z.uuid(),
+});
+export type TriggerScheduledJob = z.infer<typeof TriggerScheduledJob>;
+
+export const DeleteScheduledJob = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+});
+export type DeleteScheduledJob = z.infer<typeof DeleteScheduledJob>;
+
+export const DeletedScheduledJob = z.object({
+  id: z.uuid(),
+  deleted: z.literal(true),
+});
+export type DeletedScheduledJob = z.infer<typeof DeletedScheduledJob>;
+
+export const ListScheduledJobRuns = z.strictObject({
+  scheduleId: z.uuid().optional(),
+  status: ScheduledRunStatus.optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+export type ListScheduledJobRuns = z.infer<typeof ListScheduledJobRuns>;
+
+export const ScheduledJobRunList = z.object({
+  runs: z.array(ScheduledJobRun),
+});
+export type ScheduledJobRunList = z.infer<typeof ScheduledJobRunList>;
+
+export const ClaimPairedScheduledRuns = z.strictObject({
+  limit: z.number().int().min(1).max(20).default(5),
+  leaseSeconds: z.number().int().min(30).max(3600).default(300),
+});
+export type ClaimPairedScheduledRuns = z.infer<typeof ClaimPairedScheduledRuns>;
+
+export const ClaimedPairedScheduledRun = z.object({
+  run: ScheduledJobRun,
+  job: ScheduledJob,
+});
+export type ClaimedPairedScheduledRun = z.infer<
+  typeof ClaimedPairedScheduledRun
+>;
+
+export const ClaimPairedScheduledRunsResult = z.object({
+  runs: z.array(ClaimedPairedScheduledRun),
+});
+export type ClaimPairedScheduledRunsResult = z.infer<
+  typeof ClaimPairedScheduledRunsResult
+>;
+
+export const ReportPairedScheduledRun = z.strictObject({
+  runId: z.uuid(),
+  leaseToken: z.uuid(),
+  exitCode: z.number().int().nullable().optional(),
+  stdout: z.string().max(100_000).optional(),
+  error: z.string().max(4000).optional(),
+  approvalId: z.uuid().optional(),
+  pausedForApproval: z.boolean().optional(),
+});
+export type ReportPairedScheduledRun = z.infer<typeof ReportPairedScheduledRun>;
+
+export interface ScriptRunnerExecutionInput {
+  readonly organizationId: string;
+  readonly scheduleId: string;
+  readonly scheduleRunId: string;
+  readonly scriptConfig: ScheduledScriptConfig;
+  readonly prompt: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface ScriptRunnerExecutionOutput {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr?: string;
+}
+
+/**
+ * Optional host-provided sandbox for executing `mode === "script"` scheduled
+ * jobs on cloud targets. When unbound, cloud script schedules fail explicitly
+ * with `"No cloud script sandbox configured"`.
+ */
+export interface ScriptRunnerService {
+  run(input: ScriptRunnerExecutionInput): Promise<ScriptRunnerExecutionOutput>;
+}
+
+export const ScriptRunnerPort = definePort<ScriptRunnerService>(
+  "automations.script-runner",
+  "experimental",
+);

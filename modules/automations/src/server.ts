@@ -58,6 +58,15 @@ import {
   searchCatalogActions,
 } from "./rules.ts";
 
+import {
+  installScheduledJobActions,
+  nextScheduledJobWakeAt,
+  parseGatekeeperOutput,
+  registerScheduledJobWorker,
+  runScheduledJobsOnce,
+  type GatekeeperResult,
+} from "./schedules.ts";
+
 export {
   automationDraftFromStarterRecipe,
   buildAutomationExecutionCall,
@@ -65,7 +74,11 @@ export {
   checkAutomation,
   events,
   manifest,
+  nextScheduledJobWakeAt,
   parseExternalToolAction,
+  parseGatekeeperOutput,
+  runScheduledJobsOnce,
+  type GatekeeperResult,
 };
 export type AutomationRolePermissions = Readonly<
   Record<"owner" | "editor" | "viewer", readonly string[]>
@@ -169,8 +182,16 @@ export function createAutomationsPlugin(
     manifest,
     migrate: migrateAutomations,
     migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-    install({ actions, bus, configurations, execute, ports, prompts }) {
+    install({ actions, bus, configurations, execute, ports, prompts, workers }) {
       prompts?.register("automations", createAutomationPrompt);
+      installScheduledJobActions({
+        actions,
+        ...(grants ? { grants } : {}),
+      });
+      registerScheduledJobWorker({
+        ...(workers ? { workers } : {}),
+        ...(grants ? { grants } : {}),
+      });
       // Built on first use, after every plugin in the composition is installed.
       let memo: AutomationCatalog | undefined;
       const staticCatalog = () =>

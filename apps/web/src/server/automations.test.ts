@@ -1,18 +1,31 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  AgentRun,
   AutomationActionSearch,
   AutomationEventList,
   AutomationList,
   AutomationPreview,
   AutomationRun,
   AutomationsState,
+  ClaimPairedScheduledRunsResult,
   ConfigurationRevision,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
   DeletedAutomation,
+  DeletedScheduledJob,
+  PLUGIN_API_VERSION,
   PublishedAutomation,
+  RequestApprovalCheckpointResult,
+  ScheduledJob,
+  ScheduledJobList,
+  ScheduledJobRun,
+  ScheduledJobRunList,
+  ScriptRunnerPort,
+  WorkspaceApproval,
   defineEvent,
   type Actor,
   type AutomationDraft,
@@ -23,11 +36,13 @@ import {
   coreSchema,
   requireWorkspaceMember,
   type ActionContext,
+  type Db,
   type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
 import { memberships } from "@owneverything/core/auth";
-import { corePlugins } from "@owneverything/host/server";
+import { corePlugins, createPlatform as createHostPlatform } from "@owneverything/host/server";
+import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import {
   automationRetryKey,
   createAutomationsPlugin,
@@ -37,6 +52,7 @@ import {
   call,
   createMember,
   createTestPlatform,
+  defaultRolePermissions,
   drainEvents,
   enableApps,
   expectActionError,
@@ -616,6 +632,607 @@ test(
         .delete(coreSchema.configurationRevisions)
         .where(eq(coreSchema.configurationRevisions.organizationId, org));
       await fixture.close();
+    }
+  },
+);
+
+function instrumentScheduledQueries(db: Db) {
+  let count = 0;
+  const wrap = (client: {
+    unsafe?: (...args: unknown[]) => unknown;
+    begin?: (...args: unknown[]) => unknown;
+  }) => {
+    if (typeof client.unsafe === "function") {
+      const orig = client.unsafe.bind(client);
+      client.unsafe = (...args: unknown[]) => {
+        count += 1;
+        return orig(...args);
+      };
+    }
+    if (typeof client.begin === "function") {
+      const origBegin = client.begin.bind(client);
+      client.begin = (...args: unknown[]) => {
+        count += 1;
+        const idx = args.findIndex((a) => typeof a === "function");
+        if (idx !== -1) {
+          const cb = args[idx] as (tx: unknown) => unknown;
+          args[idx] = (tx: { unsafe?: (...a: unknown[]) => unknown }) => {
+            if (tx && typeof tx === "object") wrap(tx);
+            return cb(tx);
+          };
+        }
+        return origBegin(...args);
+      };
+    }
+  };
+  wrap(
+    (
+      db as unknown as {
+        $client: {
+          unsafe?: (...args: unknown[]) => unknown;
+          begin?: (...args: unknown[]) => unknown;
+        };
+      }
+    ).$client,
+  );
+  return {
+    getCount: () => count,
+    reset: () => {
+      count = 0;
+    },
+  };
+}
+
+async function waitForCondition(
+  check: () => Promise<boolean>,
+  timeoutMs = 4000,
+) {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting after ${timeoutMs}ms`);
+    }
+    await sleep(25);
+  }
+}
+
+test(
+  "unified scheduler end-to-end: zero idle DB queries, cloud agent persistent thread, script silent-tick, paired_desktop wake & checkpoint resume/reject",
+  skipWithoutDatabase(),
+  async () => {
+    const encryptionKey = randomBytes(32).toString("base64");
+    let scriptOutcome: "silent" | "wake" = "silent";
+    const mockScriptPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-cloud-script",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [ScriptRunnerPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-cloud-script", ScriptRunnerPort, {
+          async run() {
+            if (scriptOutcome === "silent") {
+              return { exitCode: 0, stdout: JSON.stringify({ wakeAgent: false }) };
+            }
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({
+                wakeAgent: true,
+                prompt: "Escalated by cloud script",
+              }),
+            };
+          },
+        });
+      },
+    };
+
+    const fullRolePerms = defaultRolePermissions([
+      ...corePlugins.map((p) => p.manifest),
+      createAgentsServerPlugin().manifest,
+      createAutomationsPlugin().manifest,
+    ]);
+
+    const allPlugins: readonly ServerPlugin[] = [
+      ...corePlugins,
+      createAgentsServerPlugin({
+        rolePermissions: fullRolePerms,
+        encryptionKey,
+        gatewayUrl: "http://127.0.0.1:3000/api/mcp",
+        cliCommands: {
+          claude: {
+            command: process.execPath,
+            args: [
+              "-e",
+              'console.log(JSON.stringify({ summary: "Scheduled agent finished" }))',
+              "--",
+            ],
+          },
+        },
+      }),
+      createAutomationsPlugin({ rolePermissions: fullRolePerms }),
+      mockScriptPlugin,
+    ];
+
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      allPlugins,
+      { pollIntervalMs: 60_000 },
+    );
+    const organizationId = randomUUID();
+    const queries = instrumentScheduledQueries(platform.db);
+
+    try {
+      await platform.migrate();
+      await enableApps(platform, organizationId, ["automations"]);
+
+      const owner = await createMember(platform, organizationId, "owner", {
+        name: "Sched Owner",
+        rolePermissions: fullRolePerms,
+      });
+      const editor = await createMember(platform, organizationId, "editor", {
+        name: "Sched Editor",
+        rolePermissions: fullRolePerms,
+      });
+      const asOwner = call(platform, owner.principal);
+
+      await asOwner("workspace.agent.register", {
+        agentId: "agent:e2e-sched",
+        name: "E2E Scheduler Agent",
+        responsibleUserId: owner.userId,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      });
+      await asOwner("agents.profile.save", {
+        agentId: "agent:e2e-sched",
+        runnerKind: "cli",
+        cliConfig: { preset: "claude", timeoutMs: 30_000 },
+        permissions: ["customer:read"],
+      });
+
+      await platform.db.delete(coreSchema.outbox);
+      platform.events.start({ mode: "event-driven" });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+
+      await waitForCondition(async () => {
+        const s = await platform.events.inspect();
+        return (s.pending ?? 0) === 0;
+      });
+      await sleep(250);
+      queries.reset();
+      await sleep(800);
+      assert.equal(queries.getCount(), 0, "embedded scheduler must issue 0 DB queries while idle");
+
+      // 1. Cloud agent mode with persistent thread + past one-shot runAt fires automatically via event-driven wake!
+      const agentJob = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "E2E Agent Brief",
+          scheduleKind: "once",
+          runAt: new Date(Date.now() - 500).toISOString(),
+          mode: "agent",
+          executionTarget: "cloud",
+          agentId: "agent:e2e-sched",
+          threadMode: "persistent",
+          threadKey: "brief-thread-1",
+          prompt: "Summarize today",
+        }),
+      );
+
+      await waitForCondition(async () => {
+        const list = ScheduledJobRunList.parse(
+          await asOwner("automations.schedule.runs", { scheduleId: agentJob.id }),
+        );
+        const run = list.runs[0];
+        if (!run?.agentRunId) return false;
+        const ar = AgentRun.parse(
+          await asOwner("agents.run.get", { runId: run.agentRunId }),
+        );
+        return run.status === "succeeded" && ar.status === "completed";
+      });
+
+      // 2. Cloud script silent-tick suppression wakes no agent and emits no notifications.
+      const scriptJob = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "E2E Cloud Gatekeeper",
+          scheduleKind: "cron",
+          cronExpression: "0 9 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "cloud",
+          agentId: "agent:e2e-sched",
+          scriptConfig: { commandId: "gatekeeper" },
+        }),
+      );
+      scriptOutcome = "silent";
+      const notifsBefore = (
+        await platform.db
+          .select()
+          .from(coreSchema.workspaceNotifications)
+          .where(eq(coreSchema.workspaceNotifications.organizationId, organizationId))
+      ).length;
+      const agentRunsBefore = (
+        await asOwner("agents.run.list", { agentId: "agent:e2e-sched" })
+      ) as unknown[];
+
+      const silentRun = ScheduledJobRun.parse(
+        await asOwner("automations.schedule.trigger", { id: scriptJob.id }),
+      );
+      await waitForCondition(async () => {
+        const list = ScheduledJobRunList.parse(
+          await asOwner("automations.schedule.runs", { scheduleId: scriptJob.id }),
+        );
+        return list.runs.find((r) => r.id === silentRun.id)?.status === "silent_tick";
+      });
+      assert.equal(
+        (
+          await platform.db
+            .select()
+            .from(coreSchema.workspaceNotifications)
+            .where(eq(coreSchema.workspaceNotifications.organizationId, organizationId))
+        ).length,
+        notifsBefore,
+      );
+      assert.equal(
+        ((await asOwner("agents.run.list", { agentId: "agent:e2e-sched" })) as unknown[]).length,
+        agentRunsBefore.length,
+      );
+
+      // 3. Paired desktop checkpoint reject -> wakeActions sweeps run to failed!
+      // Also enforce invariant #2: owner cannot create a paired_desktop schedule for another member.
+      await expectActionError(
+        asOwner("automations.schedule.create", {
+          name: "Push Onto Editor Forbidden",
+          scheduleKind: "cron",
+          cronExpression: "0 12 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          ownerUserId: editor.userId,
+          scriptConfig: { commandId: "noop" },
+        }),
+        "FORBIDDEN",
+      );
+
+      const pairedJob = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "E2E Paired Checkpoint Reject",
+          scheduleKind: "cron",
+          cronExpression: "0 12 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          scriptConfig: {
+            steps: [{ title: "Dangerous step", kind: "script", spec: { scriptPath: "./rm.sh" } }],
+          },
+        }),
+      );
+      const pairedRun = ScheduledJobRun.parse(
+        await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
+      );
+      const claimed = ClaimPairedScheduledRunsResult.parse(
+        await asOwner("automations.schedule.claimPaired", {}),
+      );
+      assert.equal(claimed.runs[0]!.run.id, pairedRun.id);
+
+      const cp = RequestApprovalCheckpointResult.parse(
+        await asOwner("workspace.approval.requestCheckpoint", {
+          checkpoint: {
+            pipelineId: `schedule:${pairedJob.id}`,
+            scheduleId: pairedJob.id,
+            scheduleRunId: pairedRun.id,
+            stepIndex: 0,
+            totalSteps: 1,
+            stepTitle: "Dangerous step",
+            commandPreview: "./rm.sh",
+            remainingSteps: [],
+            resumeContext: {},
+          },
+        }),
+      );
+      await asOwner("automations.schedule.reportPaired", {
+        runId: pairedRun.id,
+        leaseToken: claimed.runs[0]!.run.leaseToken!,
+        approvalId: cp.approvalId,
+        pausedForApproval: true,
+      });
+
+      const rejected = WorkspaceApproval.parse(
+        await asOwner("workspace.approval.reject", {
+          id: cp.approvalId,
+          expectedVersion: 1,
+          note: "Too risky",
+        }),
+      );
+      assert.equal(rejected.checkpointState, "abandoned");
+
+      // workspace.approval.reject is in wakeActions, so scheduled-jobs sweeps paused_approval -> failed.
+      await waitForCondition(async () => {
+        const list = ScheduledJobRunList.parse(
+          await asOwner("automations.schedule.runs", { scheduleId: pairedJob.id }),
+        );
+        return list.runs.find((r) => r.id === pairedRun.id)?.status === "failed";
+      });
+
+      // Clean up all schedules and verify zero idle DB queries!
+      for (const j of ScheduledJobList.parse(
+        await asOwner("automations.schedule.list", {}),
+      ).schedules) {
+        DeletedScheduledJob.parse(
+          await asOwner("automations.schedule.delete", {
+            id: j.id,
+            expectedVersion: j.version,
+          }),
+        );
+      }
+      await waitForCondition(async () => {
+        const s = await platform.events.inspect();
+        return (s.pending ?? 0) === 0;
+      });
+      await sleep(250);
+      queries.reset();
+      await sleep(800);
+      assert.equal(queries.getCount(), 0, "platform returns to 0 idle DB queries");
+    } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "cloud script mode fails explicitly when ScriptRunnerPort is unbound",
+  skipWithoutDatabase(),
+  async () => {
+    const rolePerms = defaultRolePermissions([
+      ...corePlugins.map((p) => p.manifest),
+      createAutomationsPlugin().manifest,
+    ]);
+    const { platform, organizationId, close } = await createTestPlatform({
+      plugins: [...corePlugins, createAutomationsPlugin({ rolePermissions: rolePerms })],
+      enableApps: ["automations"],
+    });
+    try {
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions: rolePerms,
+      });
+      const asOwner = call(platform, owner.principal);
+      const job = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "Unbound Cloud Script",
+          scheduleKind: "once",
+          runAt: new Date(Date.now() - 1000).toISOString(),
+          mode: "script",
+          executionTarget: "cloud",
+          scriptConfig: { commandId: "noop" },
+        }),
+      );
+      await platform.workers.runOnce(organizationId);
+      const runs = ScheduledJobRunList.parse(
+        await asOwner("automations.schedule.runs", { scheduleId: job.id }),
+      );
+      assert.equal(runs.runs.length, 1);
+      assert.equal(runs.runs[0]!.status, "failed");
+      assert.equal(runs.runs[0]!.error, "No cloud script sandbox configured");
+    } finally {
+      await close();
+    }
+  },
+);
+
+test(
+  "paired_desktop reportPaired with wakeAgent=true wakes agents:agent-runs in event-driven mode",
+  skipWithoutDatabase(),
+  async () => {
+    const encryptionKey = randomBytes(32).toString("base64");
+    const fullRolePerms = defaultRolePermissions([
+      ...corePlugins.map((p) => p.manifest),
+      createAgentsServerPlugin().manifest,
+      createAutomationsPlugin().manifest,
+    ]);
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      [
+        ...corePlugins,
+        createAgentsServerPlugin({
+          rolePermissions: fullRolePerms,
+          encryptionKey,
+          gatewayUrl: "http://127.0.0.1:3000/api/mcp",
+          cliCommands: {
+            claude: {
+              command: process.execPath,
+              args: [
+                "-e",
+                'console.log(JSON.stringify({ summary: "Paired wake completed" }))',
+                "--",
+              ],
+            },
+          },
+        }),
+        createAutomationsPlugin({ rolePermissions: fullRolePerms }),
+      ],
+      { pollIntervalMs: 60_000 },
+    );
+    const organizationId = randomUUID();
+
+    try {
+      await platform.migrate();
+      await enableApps(platform, organizationId, ["automations"]);
+
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions: fullRolePerms,
+      });
+      const asOwner = call(platform, owner.principal);
+
+      await asOwner("workspace.agent.register", {
+        agentId: "agent:paired-wake-e2e",
+        name: "Paired Wake Agent",
+        responsibleUserId: owner.userId,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      });
+      await asOwner("agents.profile.save", {
+        agentId: "agent:paired-wake-e2e",
+        runnerKind: "cli",
+        cliConfig: { preset: "claude", timeoutMs: 30_000 },
+        permissions: ["customer:read"],
+      });
+
+      const pairedJob = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "Paired Gatekeeper Wake",
+          scheduleKind: "cron",
+          cronExpression: "0 9 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          ownerUserId: owner.userId,
+          agentId: "agent:paired-wake-e2e",
+          scriptConfig: { commandId: "gatekeeper" },
+        }),
+      );
+      const queuedRun = ScheduledJobRun.parse(
+        await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
+      );
+      const claimed = ClaimPairedScheduledRunsResult.parse(
+        await asOwner("automations.schedule.claimPaired", {}),
+      );
+      assert.equal(claimed.runs.length, 1);
+      assert.equal(claimed.runs[0]!.run.id, queuedRun.id);
+
+      await platform.db.delete(coreSchema.outbox);
+      platform.events.start({ mode: "event-driven" });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+      await sleep(250);
+
+      const reported = ScheduledJobRun.parse(
+        await asOwner("automations.schedule.reportPaired", {
+          runId: queuedRun.id,
+          leaseToken: claimed.runs[0]!.run.leaseToken!,
+          exitCode: 0,
+          stdout: JSON.stringify({
+            wakeAgent: true,
+            prompt: "Paired script escalated to agent",
+          }),
+        }),
+      );
+      assert.equal(reported.status, "succeeded");
+      assert.ok(reported.agentRunId, "expected agentRunId to be created");
+
+      await waitForCondition(async () => {
+        const ar = AgentRun.parse(
+          await asOwner("agents.run.get", { runId: reported.agentRunId! }),
+        );
+        return ar.status === "completed";
+      }, 3000);
+      const completedAgentRun = AgentRun.parse(
+        await asOwner("agents.run.get", { runId: reported.agentRunId! }),
+      );
+      assert.match(completedAgentRun.promptContext, /\[Scheduled automation:/);
+    } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "paired_desktop reportPaired rejects wakeAgent with FORBIDDEN if responsible owner is demoted",
+  skipWithoutDatabase(),
+  async () => {
+    const encryptionKey = randomBytes(32).toString("base64");
+    const fullRolePerms = defaultRolePermissions([
+      ...corePlugins.map((p) => p.manifest),
+      createAgentsServerPlugin().manifest,
+      createAutomationsPlugin().manifest,
+    ]);
+    const { platform, organizationId, close } = await createTestPlatform({
+      plugins: [
+        ...corePlugins,
+        createAgentsServerPlugin({
+          rolePermissions: fullRolePerms,
+          encryptionKey,
+          gatewayUrl: "http://127.0.0.1:3000/api/mcp",
+        }),
+        createAutomationsPlugin({ rolePermissions: fullRolePerms }),
+      ],
+      enableApps: ["automations"],
+    });
+    try {
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions: fullRolePerms,
+      });
+      const asOwner = call(platform, owner.principal);
+
+      await asOwner("workspace.agent.register", {
+        agentId: "agent:paired-demote",
+        name: "Demote Test Agent",
+        responsibleUserId: owner.userId,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      });
+      await asOwner("agents.profile.save", {
+        agentId: "agent:paired-demote",
+        runnerKind: "builtin",
+        permissions: ["customer:read"],
+      });
+
+      const pairedJob = ScheduledJob.parse(
+        await asOwner("automations.schedule.create", {
+          name: "Demote Guard Paired Job",
+          scheduleKind: "cron",
+          cronExpression: "0 9 * * *",
+          timeZone: "UTC",
+          mode: "script",
+          executionTarget: "paired_desktop",
+          ownerUserId: owner.userId,
+          agentId: "agent:paired-demote",
+          scriptConfig: { commandId: "gatekeeper" },
+        }),
+      );
+      const queuedRun = ScheduledJobRun.parse(
+        await asOwner("automations.schedule.trigger", { id: pairedJob.id }),
+      );
+      const claimed = ClaimPairedScheduledRunsResult.parse(
+        await asOwner("automations.schedule.claimPaired", {}),
+      );
+
+      // Demote responsible owner -> editor (loses owner role and agents:manage).
+      await platform.db
+        .update(memberships)
+        .set({ role: "editor" })
+        .where(
+          and(
+            eq(memberships.organizationId, organizationId),
+            eq(memberships.userId, owner.userId),
+          ),
+        );
+
+      const demotedPrincipal: Principal = {
+        ...owner.principal,
+        permissions: fullRolePerms.editor,
+      };
+      await expectActionError(
+        call(platform, demotedPrincipal)("automations.schedule.reportPaired", {
+          runId: queuedRun.id,
+          leaseToken: claimed.runs[0]!.run.leaseToken!,
+          exitCode: 0,
+          stdout: JSON.stringify({ wakeAgent: true, prompt: "Should be blocked" }),
+        }),
+        "FORBIDDEN",
+        /agents:manage/,
+      );
+
+      // Verify run was settled to failed (not left stuck in running).
+      const runsAfterDemote = ScheduledJobRunList.parse(
+        await call(platform, demotedPrincipal)("automations.schedule.runs", {
+          scheduleId: pairedJob.id,
+        }),
+      );
+      const settled = runsAfterDemote.runs.find((r) => r.id === queuedRun.id);
+      assert.equal(settled?.status, "failed");
+      assert.match(settled?.error ?? "", /agents:manage/);
+    } finally {
+      await close();
     }
   },
 );

@@ -4,6 +4,7 @@ import type { RolePermissions } from "@owneverything/core/auth";
 const baseRolePermissions: RolePermissions = {
   owner: [
     "automations:read",
+    "automations:paired",
     "remote-plugins:read",
     "remote-plugins:manage",
     "inbox:read",
@@ -29,6 +30,7 @@ const baseRolePermissions: RolePermissions = {
     "app:manage",
     "approval:read",
     "approval:manage",
+    "approval:checkpoint",
     "connection:read",
     "connection:manage",
     "personal-token:self",
@@ -60,6 +62,7 @@ const baseRolePermissions: RolePermissions = {
   editor: [
     "connection:read",
     "connection:manage",
+    "approval:checkpoint",
     "personal-token:self",
     "ops:read",
     "ops:write",
@@ -70,6 +73,7 @@ const baseRolePermissions: RolePermissions = {
     "calendar:feed",
     "reports:read",
     "automations:read",
+    "automations:paired",
     "inbox:read",
     "inbox:write",
     "inbox:send",

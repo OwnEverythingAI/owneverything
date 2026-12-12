@@ -1,0 +1,702 @@
+import { after, before, test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import {
+  ClaimApprovalCheckpointResumeResult,
+  ClaimPairedScheduledRunsResult,
+  DeletedScheduledJob,
+  PLUGIN_API_VERSION,
+  RequestApprovalCheckpointResult,
+  ScheduledJob,
+  ScheduledJobList,
+  ScheduledJobRun,
+  ScheduledJobRunList,
+  ScriptRunnerPort,
+  WorkspaceApproval,
+  type ScriptRunnerExecutionInput,
+} from "@owneverything/contracts";
+import {
+  ActionError,
+  ActionRegistry,
+  ActionRuntime,
+  AttributeRegistry,
+  ConfigurationRegistry,
+  PluginRegistry,
+  PortRegistry,
+  PostgresOutboxEventBus,
+  WorkerLoopRegistry,
+  createDb,
+  migrateCore,
+  setWorkspaceAppEnabled,
+  type Db,
+  type Principal,
+  type ServerPlugin,
+} from "@owneverything/core";
+import { workspacePlugin } from "@owneverything/core/workspace";
+import { scheduledJobs, scheduledRuns } from "./schema.ts";
+import {
+  createAutomationsPlugin,
+  nextScheduledJobWakeAt,
+  parseGatekeeperOutput,
+  runScheduledJobsOnce,
+} from "./server.ts";
+
+test("parseGatekeeperOutput handles silent ticks, JSON wake payloads, plain text, and non-zero exits", () => {
+  assert.deepEqual(parseGatekeeperOutput(0, "", "agent:ops"), {
+    outcome: "silent_tick",
+    wakeAgent: false,
+    stdoutSummary: null,
+  });
+  assert.deepEqual(parseGatekeeperOutput(0, "   \n\t  ", "agent:ops"), {
+    outcome: "silent_tick",
+    wakeAgent: false,
+    stdoutSummary: null,
+  });
+  assert.deepEqual(
+    parseGatekeeperOutput(0, '{"wakeAgent":false,"reason":"no changes"}', "agent:ops"),
+    {
+      outcome: "silent_tick",
+      wakeAgent: false,
+      stdoutSummary: '{"wakeAgent":false,"reason":"no changes"}',
+    },
+  );
+  assert.deepEqual(
+    parseGatekeeperOutput(
+      0,
+      JSON.stringify({
+        wakeAgent: true,
+        prompt: "Review new items",
+        payload: { count: 4 },
+      }),
+      null,
+    ),
+    {
+      outcome: "succeeded",
+      wakeAgent: true,
+      prompt: "Review new items",
+      payload: { count: 4 },
+      stdoutSummary:
+        '{"wakeAgent":true,"prompt":"Review new items","payload":{"count":4}}',
+    },
+  );
+  assert.deepEqual(parseGatekeeperOutput(0, "3 anomalies detected", "agent:ops"), {
+    outcome: "succeeded",
+    wakeAgent: true,
+    prompt: "3 anomalies detected",
+    stdoutSummary: "3 anomalies detected",
+  });
+  assert.deepEqual(parseGatekeeperOutput(0, "3 anomalies detected", null), {
+    outcome: "succeeded",
+    wakeAgent: false,
+    prompt: "3 anomalies detected",
+    stdoutSummary: "3 anomalies detected",
+  });
+  assert.deepEqual(parseGatekeeperOutput(1, '{"wakeAgent":true}', "agent:ops"), {
+    outcome: "failed",
+    wakeAgent: false,
+    stdoutSummary: '{"wakeAgent":true}',
+  });
+});
+
+const url = process.env["DATABASE_URL"];
+const skip = url ? false : "DATABASE_URL not set";
+let db: Db;
+let closeDb: (() => Promise<void>) | undefined;
+
+const rolePermissions = {
+  owner: [
+    ...workspacePlugin.manifest.permissions,
+    "automations:read",
+    "automations:paired",
+    "configuration:publish",
+  ],
+  editor: [
+    "approval:checkpoint",
+    "automations:read",
+    "automations:paired",
+  ],
+  viewer: ["automations:read"],
+} as const;
+
+before(async () => {
+  if (!url) return;
+  ({ db, close: closeDb } = createDb(url));
+  await migrateCore(db);
+  await createAutomationsPlugin({ rolePermissions }).migrate?.(db);
+});
+
+after(async () => {
+  await closeDb?.();
+});
+
+async function seedMember(
+  organizationId: string,
+  role: "owner" | "editor" | "viewer",
+): Promise<Principal> {
+  const id = randomUUID();
+  await db.execute(sql`
+    insert into auth_user (id, name, email, email_verified, created_at, updated_at)
+    values (${id}, ${`Sched ${role}`}, ${`${id}@example.test`}, false, now(), now())
+  `);
+  await db.execute(sql`
+    insert into memberships (organization_id, user_id, version, role)
+    values (${organizationId}, ${id}, 1, ${role})
+  `);
+  return {
+    organizationId,
+    actor: { kind: "user", id },
+    permissions: [...rolePermissions[role]],
+  };
+}
+
+function buildModuleHarness(scriptPlugin?: ServerPlugin) {
+  const plugins = new PluginRegistry();
+  const configurations = new ConfigurationRegistry();
+  const actions = new ActionRegistry(plugins);
+  const attributes = new AttributeRegistry(plugins);
+  const bus = new PostgresOutboxEventBus(db);
+  const ports = new PortRegistry(plugins);
+  const workers = new WorkerLoopRegistry(plugins);
+  const runtime = new ActionRuntime(db, actions, bus, ports);
+  const automations = createAutomationsPlugin({ rolePermissions });
+
+  for (const plugin of [
+    workspacePlugin,
+    automations,
+    ...(scriptPlugin ? [scriptPlugin] : []),
+  ]) {
+    plugins.register(plugin.manifest);
+    plugin.install({
+      actions,
+      configurations,
+      attributes,
+      bus: bus.forSubscriber(plugin.manifest.name),
+      execute: runtime.execute.bind(runtime),
+      ports,
+      workers,
+    });
+  }
+
+  return { runtime, ports, workers };
+}
+
+test(
+  "scheduled jobs module integration: TZ cron, one-shot, nextWakeAt, script sandbox, silent tick, paired owner isolation, offline expiry, and checkpoint resume",
+  { skip },
+  async () => {
+    let scriptMode: "silent" | "text" | "fail" = "silent";
+    const scriptCalls: ScriptRunnerExecutionInput[] = [];
+    const scriptPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-script-runner",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [ScriptRunnerPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-script-runner", ScriptRunnerPort, {
+          async run(input) {
+            scriptCalls.push(input);
+            if (scriptMode === "silent") return { exitCode: 0, stdout: "" };
+            if (scriptMode === "text") return { exitCode: 0, stdout: "ok output" };
+            return { exitCode: 1, stdout: "", stderr: "script failed" };
+          },
+        });
+      },
+    };
+
+    const { runtime, ports } = buildModuleHarness(scriptPlugin);
+    const organizationId = randomUUID();
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+
+    const ownerA = await seedMember(organizationId, "owner");
+    const ownerB = await seedMember(organizationId, "owner");
+    const editor = await seedMember(organizationId, "editor");
+    const viewer = await seedMember(organizationId, "viewer");
+
+    const callAs =
+      (principal: Principal) => (name: string, input: unknown) =>
+        runtime.execute(name, input, principal, randomUUID());
+
+    // Idle nextWakeAt is null.
+    assert.equal(await nextScheduledJobWakeAt({ db, organizationId }), null);
+
+    // Invalid IANA TZ & impossible date rejected.
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.create", {
+        name: "Bad TZ",
+        scheduleKind: "cron",
+        cronExpression: "0 9 * * *",
+        timeZone: "Invalid/Zone",
+        mode: "script",
+        scriptConfig: { commandId: "noop" },
+      }),
+      (err) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.create", {
+        name: "Impossible Date",
+        scheduleKind: "cron",
+        cronExpression: "0 0 31 2 *",
+        timeZone: "America/New_York",
+        mode: "script",
+        scriptConfig: { commandId: "noop" },
+      }),
+      (err) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
+
+    // Create IANA TZ cron schedule + check nextWakeAt + pause/resume.
+    const cronJob = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "NY Script Check",
+        scheduleKind: "cron",
+        cronExpression: "30 2 * * *",
+        timeZone: "America/New_York",
+        mode: "script",
+        scriptConfig: { commandId: "check" },
+      }),
+    );
+    assert.ok(cronJob.nextRunAt);
+    assert.ok((await nextScheduledJobWakeAt({ db, organizationId })) instanceof Date);
+
+    const paused = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.pause", {
+        id: cronJob.id,
+        expectedVersion: cronJob.version,
+      }),
+    );
+    assert.ok(paused.pausedAt);
+    assert.equal(await nextScheduledJobWakeAt({ db, organizationId }), null);
+
+    const resumed = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.resume", {
+        id: cronJob.id,
+        expectedVersion: paused.version,
+      }),
+    );
+    assert.equal(resumed.pausedAt, null);
+
+    // Force cronJob due and runScheduledJobsOnce -> silent_tick.
+    await db
+      .update(scheduledJobs)
+      .set({ nextRunAt: new Date(Date.now() - 60_000).toISOString() })
+      .where(
+        and(
+          eq(scheduledJobs.organizationId, organizationId),
+          eq(scheduledJobs.id, cronJob.id),
+        ),
+      );
+    scriptMode = "silent";
+    const worked = await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+    );
+    assert.equal(worked, true);
+    const cronRuns = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", { scheduleId: cronJob.id }),
+    );
+    assert.equal(cronRuns.runs.length, 1);
+    assert.equal(cronRuns.runs[0]!.status, "silent_tick");
+
+    // One-shot "once" with runAt in the past fires once and disables job.
+    const onceJob = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "Once Run",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        mode: "script",
+        scriptConfig: { commandId: "once-cmd" },
+      }),
+    );
+    scriptMode = "text";
+    await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+    );
+    const listAfterOnce = ScheduledJobList.parse(
+      await callAs(ownerA)("automations.schedule.list", {}),
+    );
+    const updatedOnce = listAfterOnce.schedules.find((s) => s.id === onceJob.id)!;
+    assert.equal(updatedOnce.enabled, false);
+    assert.equal(updatedOnce.nextRunAt, null);
+    assert.equal(updatedOnce.lastOutcome, "succeeded");
+
+    // Idle poll mode writes ZERO action_receipts rows.
+    const receiptsBeforeIdle = (await db.execute(
+      sql`select count(*)::int as c from action_receipts where organization_id = ${organizationId}`,
+    )) as unknown as Array<{ c: number }>;
+    assert.equal(
+      await runScheduledJobsOnce(
+        { db, runtime, ports, grants: rolePermissions },
+        organizationId,
+      ),
+      false,
+    );
+    const receiptsAfterIdle = (await db.execute(
+      sql`select count(*)::int as c from action_receipts where organization_id = ${organizationId}`,
+    )) as unknown as Array<{ c: number }>;
+    assert.equal(
+      receiptsAfterIdle[0]!.c,
+      receiptsBeforeIdle[0]!.c,
+      "idle poll must write zero action_receipts",
+    );
+
+    // Paired desktop ownership invariant: admin cannot push paired_desktop schedule onto another user.
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.create", {
+        name: "Push Onto Editor Denied",
+        scheduleKind: "once",
+        delaySeconds: 300,
+        mode: "script",
+        executionTarget: "paired_desktop",
+        ownerUserId: editor.actor.id,
+        scriptConfig: { commandId: "noop" },
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Paired desktop ownership & checkpoint resume flow (owned by ownerA).
+    const pairedJob = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "Owner A Paired Job",
+        scheduleKind: "once",
+        delaySeconds: 300,
+        mode: "script",
+        executionTarget: "paired_desktop",
+        prompt: "Secret paired prompt",
+        scriptConfig: {
+          steps: [
+            { title: "Prep", kind: "script", spec: { scriptPath: "./prep.sh" } },
+            {
+              title: "Deploy",
+              kind: "script",
+              spec: { scriptPath: "./deploy.sh" },
+              requiresApproval: true,
+            },
+          ],
+          timeoutMs: 60_000,
+        },
+      }),
+    );
+    assert.equal(pairedJob.ownerUserId, ownerA.actor.id);
+    const pairedRun = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.trigger", { id: pairedJob.id }),
+    );
+
+    // Viewer denied, Owner B & Editor see 0 on claimPaired, and list redacts prompt/scriptConfig for non-owners.
+    await assert.rejects(
+      callAs(viewer)("automations.schedule.claimPaired", {}),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    assert.equal(
+      ClaimPairedScheduledRunsResult.parse(
+        await callAs(ownerB)("automations.schedule.claimPaired", {}),
+      ).runs.length,
+      0,
+    );
+    assert.equal(
+      ClaimPairedScheduledRunsResult.parse(
+        await callAs(editor)("automations.schedule.claimPaired", {}),
+      ).runs.length,
+      0,
+    );
+    const listAsOwnerB = ScheduledJobList.parse(
+      await callAs(ownerB)("automations.schedule.list", {}),
+    ).schedules.find((s) => s.id === pairedJob.id)!;
+    assert.equal(listAsOwnerB.prompt, "");
+    assert.equal(listAsOwnerB.scriptConfig, null);
+
+    // Non-owner cannot update, pause, resume, trigger, or delete another active owner's paired_desktop job.
+    await assert.rejects(
+      callAs(ownerB)("automations.schedule.update", {
+        id: pairedJob.id,
+        expectedVersion: pairedJob.version,
+        executionTarget: "cloud",
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      callAs(ownerB)("automations.schedule.pause", {
+        id: pairedJob.id,
+        expectedVersion: pairedJob.version,
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      callAs(ownerB)("automations.schedule.resume", {
+        id: pairedJob.id,
+        expectedVersion: pairedJob.version,
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      callAs(ownerB)("automations.schedule.trigger", {
+        id: pairedJob.id,
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+    await assert.rejects(
+      callAs(ownerB)("automations.schedule.delete", {
+        id: pairedJob.id,
+        expectedVersion: pairedJob.version,
+      }),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    const claimed = ClaimPairedScheduledRunsResult.parse(
+      await callAs(ownerA)("automations.schedule.claimPaired", {}),
+    );
+    assert.equal(claimed.runs.length, 1);
+    assert.equal(claimed.runs[0]!.run.id, pairedRun.id);
+    const leaseToken = claimed.runs[0]!.run.leaseToken!;
+    assert.ok(leaseToken);
+
+    // automations.schedule.runs must NEVER expose leaseToken!
+    const runsWhileClaimed = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", { scheduleId: pairedJob.id }),
+    );
+    assert.equal(runsWhileClaimed.runs[0]!.leaseToken, null);
+
+    const cp = RequestApprovalCheckpointResult.parse(
+      await callAs(ownerA)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${pairedJob.id}`,
+          scheduleId: pairedJob.id,
+          scheduleRunId: pairedRun.id,
+          stepIndex: 1,
+          totalSteps: 2,
+          stepTitle: "Deploy",
+          commandPreview: "./deploy.sh",
+          remainingSteps: [
+            {
+              stepIndex: 1,
+              title: "Deploy",
+              kind: "script",
+              spec: { scriptPath: "./deploy.sh" },
+            },
+          ],
+          resumeContext: {},
+        },
+      }),
+    );
+
+    const pausedPaired = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: pairedRun.id,
+        leaseToken,
+        approvalId: cp.approvalId,
+        pausedForApproval: true,
+      }),
+    );
+    assert.equal(pausedPaired.status, "paused_approval");
+
+    const approved = WorkspaceApproval.parse(
+      await callAs(ownerA)("workspace.approval.approve", {
+        id: cp.approvalId,
+        expectedVersion: 1,
+      }),
+    );
+    assert.equal(approved.checkpointState, "ready_to_resume");
+
+    const resumedCp = ClaimApprovalCheckpointResumeResult.parse(
+      await callAs(ownerA)("workspace.approval.claimResume", {
+        id: cp.approvalId,
+        expectedVersion: approved.version,
+      }),
+    );
+    assert.equal(resumedCp.checkpoint.scheduleRunId, pairedRun.id);
+
+    // Mismatched approvalId on reportPaired is rejected with CONFLICT.
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: pairedRun.id,
+        leaseToken,
+        approvalId: randomUUID(),
+        exitCode: 0,
+        stdout: "Should mismatch",
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    const completed = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: pairedRun.id,
+        leaseToken,
+        approvalId: cp.approvalId,
+        exitCode: 0,
+        stdout: "Deployed successfully",
+      }),
+    );
+    assert.equal(completed.status, "succeeded");
+    assert.equal(completed.stdoutSummary, "Deployed successfully");
+    // Non-owner cannot read paired stdoutSummary via runs list.
+    const runsAsOwnerB = ScheduledJobRunList.parse(
+      await callAs(ownerB)("automations.schedule.runs", { scheduleId: pairedJob.id }),
+    );
+    assert.equal(runsAsOwnerB.runs.find((r) => r.id === pairedRun.id)?.stdoutSummary, null);
+
+    // Offline expiry sweep.
+    const expiredRun = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.trigger", { id: pairedJob.id }),
+    );
+    await db
+      .update(scheduledRuns)
+      .set({ leaseExpiresAt: new Date(Date.now() - 5000).toISOString() })
+      .where(
+        and(
+          eq(scheduledRuns.organizationId, organizationId),
+          eq(scheduledRuns.id, expiredRun.id),
+        ),
+      );
+    await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+    );
+    const expiredList = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", {
+        scheduleId: pairedJob.id,
+        status: "skipped_offline",
+      }),
+    );
+    assert.ok(expiredList.runs.some((r) => r.id === expiredRun.id));
+
+    // Per-job dispatch savepoint isolation + aborted signal cleanup + cloud lease sweep.
+    const brokenJobId = randomUUID();
+    const pastIso = new Date(Date.now() - 10_000).toISOString();
+    await db.insert(scheduledJobs).values({
+      organizationId,
+      id: brokenJobId,
+      name: "Broken Cron Job",
+      enabled: true,
+      pausedAt: null,
+      pausedReason: null,
+      scheduleKind: "cron",
+      cronExpression: "invalid cron expr",
+      timeZone: "UTC",
+      runAt: null,
+      mode: "script",
+      executionTarget: "cloud",
+      ownerUserId: null,
+      agentId: null,
+      threadMode: "fresh",
+      threadKey: null,
+      prompt: "",
+      scriptConfigJson: { commandId: "broken", timeoutMs: 60_000 },
+      nextRunAt: pastIso,
+      lastRunAt: null,
+      lastOutcome: null,
+      responsibleMemberId: ownerA.actor.id,
+      version: 1,
+      createdAt: pastIso,
+      updatedAt: pastIso,
+    });
+    const healthySibling = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "Healthy Sibling",
+        scheduleKind: "once",
+        runAt: pastIso,
+        mode: "script",
+        scriptConfig: { commandId: "sibling" },
+      }),
+    );
+    scriptMode = "text";
+    await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+    );
+    const [brokenRow] = await db
+      .select()
+      .from(scheduledJobs)
+      .where(
+        and(
+          eq(scheduledJobs.organizationId, organizationId),
+          eq(scheduledJobs.id, brokenJobId),
+        ),
+      );
+    assert.equal(brokenRow?.enabled, false);
+    assert.ok(brokenRow?.pausedReason);
+    const siblingRuns = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", { scheduleId: healthySibling.id }),
+    );
+    assert.equal(siblingRuns.runs[0]?.status, "succeeded");
+
+    // Aborted signal settles claimed cloud runs as failed instead of leaving them running.
+    const abortJob = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "Aborted Cloud Job",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() - 1000).toISOString(),
+        mode: "script",
+        scriptConfig: { commandId: "aborted" },
+      }),
+    );
+    const ac = new AbortController();
+    ac.abort();
+    await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+      ac.signal,
+    );
+    const abortedRuns = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", { scheduleId: abortJob.id }),
+    );
+    assert.equal(abortedRuns.runs[0]?.status, "failed");
+    assert.match(abortedRuns.runs[0]?.error ?? "", /aborted/i);
+
+    // Stale running cloud run past leaseExpiresAt is swept to failed.
+    const staleCloudRunId = randomUUID();
+    const staleIso = new Date(Date.now() - 15_000).toISOString();
+    await db.insert(scheduledRuns).values({
+      organizationId,
+      id: staleCloudRunId,
+      scheduleId: abortJob.id,
+      idempotencyKey: `stale-cloud:${staleCloudRunId}`,
+      triggerKind: "manual",
+      scheduledFor: staleIso,
+      mode: "script",
+      executionTarget: "cloud",
+      status: "running",
+      agentRunId: null,
+      approvalId: null,
+      exitCode: null,
+      stdoutSummary: null,
+      error: null,
+      leaseToken: null,
+      leaseExpiresAt: staleIso,
+      startedAt: staleIso,
+      finishedAt: null,
+      createdAt: staleIso,
+      updatedAt: staleIso,
+    });
+    await runScheduledJobsOnce(
+      { db, runtime, ports, grants: rolePermissions },
+      organizationId,
+    );
+    const staleSweptRuns = ScheduledJobRunList.parse(
+      await callAs(ownerA)("automations.schedule.runs", { scheduleId: abortJob.id }),
+    );
+    const sweptCloud = staleSweptRuns.runs.find((r) => r.id === staleCloudRunId);
+    assert.equal(sweptCloud?.status, "failed");
+    assert.match(sweptCloud?.error ?? "", /lease expired/i);
+
+    // Clean up deleted jobs -> nextWakeAt returns null.
+    for (const j of ScheduledJobList.parse(
+      await callAs(ownerA)("automations.schedule.list", {}),
+    ).schedules) {
+      DeletedScheduledJob.parse(
+        await callAs(ownerA)("automations.schedule.delete", {
+          id: j.id,
+          expectedVersion: j.version,
+        }),
+      );
+    }
+    assert.equal(await nextScheduledJobWakeAt({ db, organizationId }), null);
+    assert.equal(scriptCalls.length, 3);
+  },
+);

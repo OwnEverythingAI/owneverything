@@ -1,11 +1,15 @@
 import { ArrowCounterClockwise } from "@phosphor-icons/react/ArrowCounterClockwise";
+import { CalendarBlank } from "@phosphor-icons/react/CalendarBlank";
 import { Check } from "@phosphor-icons/react/Check";
 import { ClockCounterClockwise } from "@phosphor-icons/react/ClockCounterClockwise";
 import { Lightning } from "@phosphor-icons/react/Lightning";
 import { ListChecks } from "@phosphor-icons/react/ListChecks";
 import { Package } from "@phosphor-icons/react/Package";
+import { Pause } from "@phosphor-icons/react/Pause";
+import { PlayCircle } from "@phosphor-icons/react/PlayCircle";
 import { Plus } from "@phosphor-icons/react/Plus";
 import { Power } from "@phosphor-icons/react/Power";
+import { Trash } from "@phosphor-icons/react/Trash";
 import { Warning } from "@phosphor-icons/react/Warning";
 import { X } from "@phosphor-icons/react/X";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -16,6 +20,10 @@ import {
   AutomationRun,
   AutomationsState,
   ExternalAppCatalogState,
+  ScheduledJob,
+  ScheduledJobList,
+  ScheduledJobRun,
+  ScheduledJobRunList,
   isIntegrationPackV2,
   type AutomationCondition,
   type AutomationDraft,
@@ -57,13 +65,58 @@ interface AvailableStarterRecipe {
   readonly recipe: IntegrationStarterRecipe;
 }
 
-type View = "automations" | "runs" | "history" | "recipes";
+type View = "automations" | "schedules" | "runs" | "history" | "recipes";
 const titles: Record<View, string> = {
   automations: "Published automations",
+  schedules: "Scheduled jobs",
   runs: "Run log",
   history: "Publication history",
   recipes: "Starter recipes",
 };
+
+interface ScheduleDraft {
+  name: string;
+  scheduleKind: "cron" | "once";
+  cronExpression: string;
+  timeZone: string;
+  onceMode: "in" | "at";
+  delaySeconds: string;
+  runAt: string;
+  mode: "agent" | "script";
+  executionTarget: "cloud" | "paired_desktop";
+  agentId: string;
+  threadMode: "fresh" | "persistent";
+  threadKey: string;
+  prompt: string;
+  scriptPath: string;
+  commandId: string;
+  workingDir: string;
+  timeoutMs: string;
+  enabled: boolean;
+}
+
+function blankSchedule(): ScheduleDraft {
+  return {
+    name: "",
+    scheduleKind: "cron",
+    cronExpression: "0 9 * * 1-5",
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    onceMode: "in",
+    delaySeconds: "300",
+    runAt: "",
+    mode: "agent",
+    executionTarget: "cloud",
+    agentId: "",
+    threadMode: "fresh",
+    threadKey: "",
+    prompt: "",
+    scriptPath: "",
+    commandId: "",
+    workingDir: "",
+    timeoutMs: "60000",
+    enabled: true,
+  };
+}
 /** `automations.run.list` returns at most this many runs. */
 const RUN_LIMIT = 50;
 /** What the page says while its lists are being fetched. */
@@ -174,12 +227,17 @@ function AutomationsPage({
   const [state, setState] = useState<State | null>(null);
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [log, setLog] = useState<Run[]>([]);
+  const [schedules, setSchedules] = useState<ScheduledJob[]>([]);
+  const [scheduleRuns, setScheduleRuns] = useState<ScheduledJobRun[]>([]);
   const [starterRecipes, setStarterRecipes] = useState<AvailableStarterRecipe[]>([]);
   const [editing, setEditing] = useState<AutomationDraft | null>(null);
+  const [creatingSchedule, setCreatingSchedule] = useState<ScheduleDraft | null>(null);
   /** The recipe's description, shown in the editor while its draft is open. */
   const [recipeNote, setRecipeNote] = useState("");
-  /** A rule or a run open read-only in the dialog. */
-  const [viewing, setViewing] = useState<{ rule: Published } | { run: Run } | null>(null);
+  /** A rule, run, or schedule open read-only in the dialog. */
+  const [viewing, setViewing] = useState<
+    { rule: Published } | { run: Run } | { schedule: ScheduledJob } | null
+  >(null);
   const [preview, setPreview] = useState<z.infer<typeof AutomationPreview> | null>(null);
   const [error, setError] = useState("");
   /** What is in flight, as the footer says it; empty when idle. */
@@ -202,13 +260,17 @@ function AutomationsPage({
       actions.execute("automations.configuration.get", {}),
       actions.execute("automations.catalog", {}),
       actions.execute("automations.run.list", {}),
+      actions.execute("automations.schedule.list", {}),
+      actions.execute("automations.schedule.runs", {}),
       externalAppsPromise,
     ])
-      .then(([s, c, r, extApps]) => {
+      .then(([s, c, r, sched, schedRuns, extApps]) => {
         if (cancelled) return;
         setState(AutomationsState.parse(s));
         setCatalog(AutomationCatalog.parse(c));
         setLog(z.array(AutomationRun).parse(r));
+        setSchedules(ScheduledJobList.parse(sched).schedules);
+        setScheduleRuns(ScheduledJobRunList.parse(schedRuns).runs);
         const parsedApps = extApps
           ? ExternalAppCatalogState.safeParse(extApps)
           : null;
@@ -339,7 +401,7 @@ function AutomationsPage({
 
   const requested = viewState?.value["view"];
   const view: View =
-    requested === "runs" || requested === "history"
+    requested === "schedules" || requested === "runs" || requested === "history"
       ? requested
       : // A link to the recipes holds while they load; without any it opens the list.
         requested === "recipes" && (!state || starterRecipes.length > 0)
@@ -351,6 +413,7 @@ function AutomationsPage({
   // A list cut off at its limit says so, as "50+".
   const count = {
     automations: state?.content.automations.length,
+    schedules: schedules.length,
     runs: log.length < RUN_LIMIT ? log.length : `${RUN_LIMIT}+`,
     history: earlierRevisions ? `${state.history.length}+` : state?.history.length,
     recipes: starterRecipes.length,
@@ -374,6 +437,7 @@ function AutomationsPage({
     <nav className="side-nav-group" aria-label="Automations views">
       <p className="side-nav-label">Views</p>
       {navItem("automations", Lightning, state?.content.automations.length)}
+      {navItem("schedules", CalendarBlank, schedules.length)}
       {navItem("runs", ListChecks)}
       {navItem("history", ClockCounterClockwise)}
       {starterRecipes.length > 0 &&
@@ -493,6 +557,232 @@ function AutomationsPage({
         </p>
       </div>
     );
+
+  const schedulesView = () => (
+    <>
+      {schedules.length ? (
+        <table className="list-table">
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th className="col-secondary">Schedule</th>
+              <th className="col-optional">Mode &amp; target</th>
+              <th className="col-optional">Next run</th>
+              <th>Status</th>
+              {canPublish && (
+                <th className="actions-col">
+                  <span className="sr-only">Actions</span>
+                </th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {schedules.map((job) => (
+              <tr key={job.id}>
+                <td className="automations-name">
+                  <button
+                    type="button"
+                    className="record-link"
+                    onClick={() => inspect({ schedule: job })}
+                  >
+                    <span>{job.name}</span>
+                  </button>
+                </td>
+                <td className="col-secondary">
+                  {job.scheduleKind === "cron" ? (
+                    <>
+                      <code>{job.cronExpression}</code>{" "}
+                      <small className="muted">{job.timeZone}</small>
+                    </>
+                  ) : (
+                    <>
+                      Once{" "}
+                      {job.runAt ? (
+                        <time dateTime={job.runAt}>{formatDateTime(job.runAt)}</time>
+                      ) : (
+                        "—"
+                      )}
+                    </>
+                  )}
+                </td>
+                <td className="col-optional">
+                  <code>{job.mode}</code> · <code>{job.executionTarget}</code>
+                </td>
+                <td className="col-optional">
+                  {job.nextRunAt ? (
+                    <time dateTime={job.nextRunAt}>{formatDateTime(job.nextRunAt)}</time>
+                  ) : (
+                    "—"
+                  )}
+                </td>
+                <td>
+                  <span
+                    className={
+                      job.pausedAt
+                        ? "badge warn"
+                        : job.enabled
+                          ? "badge success"
+                          : "badge"
+                    }
+                  >
+                    {job.pausedAt ? "Paused" : job.enabled ? "Enabled" : "Disabled"}
+                  </span>{" "}
+                  {job.lastOutcome && (
+                    <span
+                      className={
+                        job.lastOutcome === "failed"
+                          ? "badge danger"
+                          : job.lastOutcome === "succeeded"
+                            ? "badge success"
+                            : "badge"
+                      }
+                    >
+                      {job.lastOutcome}
+                    </span>
+                  )}
+                </td>
+                {canPublish && (
+                  <td className="actions-col">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Run ${job.name} now`}
+                      title="Run now"
+                      {...whenIdle(() =>
+                        void perform(
+                          () => mutate(actions, "automations.schedule.trigger", { id: job.id }),
+                          "Triggering…",
+                        ),
+                      )}
+                    >
+                      <PlayCircle size={16} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`${job.pausedAt ? "Resume" : "Pause"} ${job.name}`}
+                      title={job.pausedAt ? "Resume" : "Pause"}
+                      {...whenIdle(() =>
+                        void perform(
+                          () =>
+                            mutate(
+                              actions,
+                              job.pausedAt
+                                ? "automations.schedule.resume"
+                                : "automations.schedule.pause",
+                              { id: job.id, expectedVersion: job.version },
+                            ),
+                          job.pausedAt ? "Resuming…" : "Pausing…",
+                        ),
+                      )}
+                    >
+                      {job.pausedAt ? (
+                        <Power size={16} aria-hidden="true" />
+                      ) : (
+                        <Pause size={16} aria-hidden="true" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      aria-label={`Delete ${job.name}`}
+                      title="Delete"
+                      {...whenIdle(async () => {
+                        if (
+                          !(await confirm?.({
+                            title: `Delete "${job.name}"?`,
+                            message: "This removes the scheduled job and cancels queued runs.",
+                            confirmLabel: "Delete",
+                            tone: "danger",
+                          }))
+                        )
+                          return;
+                        void perform(
+                          () =>
+                            mutate(actions, "automations.schedule.delete", {
+                              id: job.id,
+                              expectedVersion: job.version,
+                            }),
+                          "Deleting…",
+                        );
+                      })}
+                    >
+                      <Trash size={16} aria-hidden="true" />
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <div className="empty-state">
+          <CalendarBlank size={20} aria-hidden="true" />
+          <h2>No scheduled jobs yet</h2>
+          <p>
+            Schedule recurring cron jobs (with IANA timezones) or one-shot runs in
+            agent or script mode.
+          </p>
+        </div>
+      )}
+      {scheduleRuns.length > 0 && (
+        <div style={{ marginTop: 24 }}>
+          <h2 style={{ fontSize: "var(--text-base)", marginBottom: 8 }}>
+            Recent scheduled runs
+          </h2>
+          <table className="list-table">
+            <thead>
+              <tr>
+                <th>Scheduled for</th>
+                <th>Status</th>
+                <th className="col-secondary">Job</th>
+                <th className="col-optional">Trigger</th>
+                <th className="automations-fill col-optional">Summary / Error</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scheduleRuns.map((sr) => {
+                const jobName =
+                  schedules.find((s) => s.id === sr.scheduleId)?.name ?? sr.scheduleId;
+                return (
+                  <tr key={sr.id}>
+                    <td>
+                      <time dateTime={sr.scheduledFor}>
+                        {formatDateTime(sr.scheduledFor)}
+                      </time>
+                    </td>
+                    <td>
+                      <span
+                        className={
+                          sr.status === "succeeded"
+                            ? "badge success"
+                            : sr.status === "failed"
+                              ? "badge danger"
+                              : sr.status === "paused_approval" ||
+                                  sr.status === "skipped_offline"
+                                ? "badge warn"
+                                : "badge"
+                        }
+                      >
+                        {sr.status}
+                      </span>
+                    </td>
+                    <td className="col-secondary">{jobName}</td>
+                    <td className="col-optional">
+                      <code>{sr.triggerKind}</code> · <code>{sr.executionTarget}</code>
+                    </td>
+                    <td className="automations-fill col-optional muted">
+                      {sr.error ?? sr.stdoutSummary ?? "—"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </>
+  );
 
   const runsView = () =>
     log.length ? (
@@ -737,6 +1027,21 @@ function AutomationsPage({
               New automation
             </button>
           )}
+          {canPublish && view === "schedules" && (
+            <button
+              type="button"
+              className="primary"
+              disabled={!state}
+              {...whenIdle(() => {
+                setCreatingSchedule(blankSchedule());
+                setError("");
+                dialog.current?.showModal();
+              })}
+            >
+              <Plus size={14} weight="bold" aria-hidden="true" />
+              New scheduled job
+            </button>
+          )}
         </div>
       </header>
       {view === "automations" && (
@@ -745,13 +1050,19 @@ function AutomationsPage({
           member's permissions.
         </p>
       )}
+      {view === "schedules" && (
+        <p className="view-description">
+          Timezone-aware cron and one-shot schedules running agents or gatekeeper
+          scripts on cloud or paired desktop targets.
+        </p>
+      )}
       {view === "recipes" && (
         <p className="view-description">
           Templates from enabled integrations. A recipe is added disabled so you
           can review it before you enable it.
         </p>
       )}
-      {error && !editing && (
+      {error && !editing && !creatingSchedule && (
         <p className="notice danger" role="alert">
           <Warning size={16} aria-hidden="true" />
           <span>{error}</span>
@@ -764,13 +1075,15 @@ function AutomationsPage({
                 {LOADING}
               </p>
             )
-          : view === "runs"
-            ? runsView()
-            : view === "history"
-              ? historyView(state)
-              : view === "recipes"
-                ? recipesView(state)
-                : automationsView(state)}
+          : view === "schedules"
+            ? schedulesView()
+            : view === "runs"
+              ? runsView()
+              : view === "history"
+                ? historyView(state)
+                : view === "recipes"
+                  ? recipesView(state)
+                  : automationsView(state)}
       </div>
       {state && (
         <div className="view-footer">
@@ -805,6 +1118,7 @@ function AutomationsPage({
         }}
         onClose={() => {
           setEditing(null);
+          setCreatingSchedule(null);
           setViewing(null);
           setError("");
         }}
@@ -821,6 +1135,56 @@ function AutomationsPage({
             run={viewing.run}
             automation={nameOf(viewing.run.automationId)}
             responsible={memberName(viewing.run.responsibleMemberId)}
+          />
+        )}
+        {viewing && "schedule" in viewing && (
+          <ScheduleDetails
+            job={viewing.schedule}
+            responsible={memberName(viewing.schedule.responsibleMemberId)}
+          />
+        )}
+        {creatingSchedule && (
+          <ScheduleCreateForm
+            draft={creatingSchedule}
+            busy={!!busy}
+            error={error}
+            onChange={setCreatingSchedule}
+            onSubmit={() => {
+              const d = creatingSchedule;
+              const timeoutMs = Number.parseInt(d.timeoutMs, 10);
+              const payload: Record<string, unknown> = {
+                name: d.name,
+                enabled: d.enabled,
+                scheduleKind: d.scheduleKind,
+                timeZone: d.timeZone,
+                mode: d.mode,
+                executionTarget: d.executionTarget,
+                threadMode: d.threadMode,
+                prompt: d.prompt,
+                ...(d.threadKey.trim() ? { threadKey: d.threadKey.trim() } : {}),
+                ...(d.agentId.trim() ? { agentId: d.agentId.trim() } : {}),
+              };
+              if (d.scheduleKind === "cron") {
+                payload["cronExpression"] = d.cronExpression;
+              } else if (d.onceMode === "in") {
+                payload["delaySeconds"] = Number.parseInt(d.delaySeconds, 10);
+              } else {
+                payload["runAt"] = new Date(d.runAt).toISOString();
+              }
+              if (d.mode === "script") {
+                payload["scriptConfig"] = {
+                  ...(d.commandId.trim() ? { commandId: d.commandId.trim() } : {}),
+                  ...(d.scriptPath.trim() ? { scriptPath: d.scriptPath.trim() } : {}),
+                  ...(d.workingDir.trim() ? { workingDir: d.workingDir.trim() } : {}),
+                  timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : 60_000,
+                };
+              }
+              void perform(async () => {
+                await mutate(actions, "automations.schedule.create", payload);
+                dialog.current?.close();
+              }, "Creating…");
+            }}
+            onClose={() => dialog.current?.close()}
           />
         )}
         {editing && catalog && (
@@ -1607,6 +1971,327 @@ function AutomationRecord({
         Title={presentation === "full" ? "h1" : "h3"}
       />
     </div>
+  );
+}
+
+function ScheduleDetails({
+  job,
+  responsible,
+}: {
+  job: ScheduledJob;
+  responsible: string | undefined;
+}) {
+  return (
+    <>
+      <h2 id="automations-dialog-title">{job.name}</h2>
+      <dl className="record-properties">
+        <dt>Status</dt>
+        <dd>
+          <span
+            className={
+              job.pausedAt
+                ? "badge warn"
+                : job.enabled
+                  ? "badge success"
+                  : "badge"
+            }
+          >
+            {job.pausedAt ? "Paused" : job.enabled ? "Enabled" : "Disabled"}
+          </span>
+          {job.pausedReason && <small>{job.pausedReason}</small>}
+        </dd>
+        <dt>Schedule</dt>
+        <dd>
+          {job.scheduleKind === "cron" ? (
+            <>
+              <code>{job.cronExpression}</code> ({job.timeZone})
+            </>
+          ) : (
+            <>Once ({job.runAt ?? "unscheduled"})</>
+          )}
+        </dd>
+        <dt>Mode &amp; target</dt>
+        <dd>
+          <code>{job.mode}</code> · <code>{job.executionTarget}</code>
+        </dd>
+        {job.agentId && (
+          <>
+            <dt>{job.mode === "script" ? "Wake agent" : "Agent"}</dt>
+            <dd>
+              <code>{job.agentId}</code>
+            </dd>
+          </>
+        )}
+        <dt>Thread mode</dt>
+        <dd>
+          <code>{job.threadMode}</code>
+          {job.threadKey && (
+            <>
+              {" "}
+              (<code>{job.threadKey}</code>)
+            </>
+          )}
+        </dd>
+        <dt>Next run</dt>
+        <dd>
+          {job.nextRunAt ? (
+            <time dateTime={job.nextRunAt}>{formatDateTime(job.nextRunAt)}</time>
+          ) : (
+            "—"
+          )}
+        </dd>
+        <dt>Runs as</dt>
+        <dd>
+          <Member name={responsible} />
+        </dd>
+      </dl>
+    </>
+  );
+}
+
+function ScheduleCreateForm({
+  draft,
+  busy,
+  error,
+  onChange,
+  onSubmit,
+  onClose,
+}: {
+  draft: ScheduleDraft;
+  busy: boolean;
+  error: string;
+  onChange(next: ScheduleDraft): void;
+  onSubmit(): void;
+  onClose(): void;
+}) {
+  const whenIdle = idleOnly(busy);
+  return (
+    <form
+      className="record-edit-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!busy) onSubmit();
+      }}
+    >
+      <h2 id="automations-dialog-title">New scheduled job</h2>
+      <fieldset className="record-fields">
+        <label>
+          Name
+          <input
+            required
+            maxLength={120}
+            value={draft.name}
+            onChange={(e) => onChange({ ...draft, name: e.target.value })}
+          />
+        </label>
+        <label>
+          Schedule kind
+          <select
+            value={draft.scheduleKind}
+            onChange={(e) =>
+              onChange({
+                ...draft,
+                scheduleKind: e.target.value as "cron" | "once",
+              })
+            }
+          >
+            <option value="cron">Recurring cron (5-field)</option>
+            <option value="once">One-shot (once)</option>
+          </select>
+        </label>
+        {draft.scheduleKind === "cron" ? (
+          <>
+            <label>
+              Cron expression
+              <input
+                required
+                placeholder="0 9 * * 1-5"
+                value={draft.cronExpression}
+                onChange={(e) =>
+                  onChange({ ...draft, cronExpression: e.target.value })
+                }
+              />
+            </label>
+            <label>
+              IANA timezone
+              <input
+                required
+                placeholder="America/New_York"
+                value={draft.timeZone}
+                onChange={(e) =>
+                  onChange({ ...draft, timeZone: e.target.value })
+                }
+              />
+            </label>
+          </>
+        ) : (
+          <>
+            <label>
+              Timing
+              <select
+                value={draft.onceMode}
+                onChange={(e) =>
+                  onChange({
+                    ...draft,
+                    onceMode: e.target.value as "in" | "at",
+                  })
+                }
+              >
+                <option value="in">In N seconds</option>
+                <option value="at">At ISO/local timestamp</option>
+              </select>
+            </label>
+            {draft.onceMode === "in" ? (
+              <label>
+                Delay (seconds)
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  value={draft.delaySeconds}
+                  onChange={(e) =>
+                    onChange({ ...draft, delaySeconds: e.target.value })
+                  }
+                />
+              </label>
+            ) : (
+              <label>
+                Run at
+                <input
+                  type="datetime-local"
+                  required
+                  value={draft.runAt}
+                  onChange={(e) => onChange({ ...draft, runAt: e.target.value })}
+                />
+              </label>
+            )}
+          </>
+        )}
+        <label>
+          Mode
+          <select
+            value={draft.mode}
+            onChange={(e) =>
+              onChange({ ...draft, mode: e.target.value as "agent" | "script" })
+            }
+          >
+            <option value="agent">Agent</option>
+            <option value="script">Script / gatekeeper</option>
+          </select>
+        </label>
+        <label>
+          Execution target
+          <select
+            value={draft.executionTarget}
+            onChange={(e) =>
+              onChange({
+                ...draft,
+                executionTarget: e.target.value as "cloud" | "paired_desktop",
+              })
+            }
+          >
+            <option value="cloud">Cloud</option>
+            <option value="paired_desktop">Paired desktop</option>
+          </select>
+        </label>
+        <label>
+          {draft.mode === "agent" ? "Agent ID" : "Wake agent ID (optional)"}
+          <input
+            required={draft.mode === "agent"}
+            placeholder="agent:daily-brief"
+            value={draft.agentId}
+            onChange={(e) => onChange({ ...draft, agentId: e.target.value })}
+          />
+        </label>
+        <label>
+          Thread mode
+          <select
+            value={draft.threadMode}
+            onChange={(e) =>
+              onChange({
+                ...draft,
+                threadMode: e.target.value as "fresh" | "persistent",
+              })
+            }
+          >
+            <option value="fresh">Fresh per run</option>
+            <option value="persistent">Persistent thread</option>
+          </select>
+        </label>
+        {draft.threadMode === "persistent" && (
+          <label>
+            Thread key (optional)
+            <input
+              placeholder="Auto-generated if empty"
+              value={draft.threadKey}
+              onChange={(e) => onChange({ ...draft, threadKey: e.target.value })}
+            />
+          </label>
+        )}
+        <label>
+          Prompt
+          <textarea
+            rows={3}
+            value={draft.prompt}
+            onChange={(e) => onChange({ ...draft, prompt: e.target.value })}
+          />
+        </label>
+        {draft.mode === "script" && (
+          <>
+            <label>
+              Script path
+              <input
+                placeholder="./scripts/check.sh"
+                value={draft.scriptPath}
+                onChange={(e) =>
+                  onChange({ ...draft, scriptPath: e.target.value })
+                }
+              />
+            </label>
+            <label>
+              Command ID (optional)
+              <input
+                value={draft.commandId}
+                onChange={(e) =>
+                  onChange({ ...draft, commandId: e.target.value })
+                }
+              />
+            </label>
+            <label>
+              Working dir (optional)
+              <input
+                value={draft.workingDir}
+                onChange={(e) =>
+                  onChange({ ...draft, workingDir: e.target.value })
+                }
+              />
+            </label>
+          </>
+        )}
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={draft.enabled}
+            onChange={(e) => onChange({ ...draft, enabled: e.target.checked })}
+          />
+          Enabled
+        </label>
+      </fieldset>
+      {error && (
+        <div className="notice danger" role="alert">
+          <Warning size={16} aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+      <div className="dialog-actions">
+        <button className="quiet" type="button" {...whenIdle(onClose)}>
+          Cancel
+        </button>
+        <button type="submit" className="primary" disabled={busy}>
+          Create schedule
+        </button>
+      </div>
+    </form>
   );
 }
 

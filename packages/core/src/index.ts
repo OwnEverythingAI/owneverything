@@ -29,6 +29,13 @@ export {
   type ScheduledJobWakeContext,
 } from './plugins/schedules.ts';
 export {
+  isValidIanaTimeZone,
+  nextCronRunAt,
+  parseCronExpression,
+  type CronField,
+  type ParsedCronExpression,
+} from './plugins/cron.ts';
+export {
   WorkerLoopRegistry,
   inspectWorkerLoops,
   runWorkerLoopsOnce,
@@ -191,7 +198,12 @@ export {
   upsertWorkspaceExternalLinkInTx,
   type UpsertWorkspaceExternalLinkTxInput,
 } from "./workspace/external-links.ts";
-export { APPROVAL_READ, APPROVAL_MANAGE } from "./workspace/approvals.ts";
+export {
+  APPROVAL_READ,
+  APPROVAL_MANAGE,
+  APPROVAL_CHECKPOINT,
+  RUNNER_STEP_CHECKPOINT_ACTION,
+} from "./workspace/approvals.ts";
 export {
   linkedExternalAccounts,
   resolveLinkedMember,
