@@ -15,6 +15,8 @@ import type {
   Subscription,
 } from "./bus.ts";
 
+export type OutboxMode = "event-driven" | "poll";
+
 export interface OutboxOptions {
   /** Rows claimed per poll. */
   batchSize?: number;
@@ -24,7 +26,21 @@ export interface OutboxOptions {
   backoffMs?: readonly number[];
   pollIntervalMs?: number;
   now?: () => Date;
+  /**
+   * `"event-driven"` (default for single-process `OWNEVERYTHING_EMBEDDED_WORKER=1`):
+   * drains once on boot, triggers an in-memory drain on `publish()` / `notify()` / `retryFailed()`,
+   * and schedules at most one one-shot retry timer ONLY when pending undelivered, non-dead-lettered
+   * rows have a future `nextAttemptAt`. Issues zero DB queries while idle.
+   *
+   * `"poll"` (used by standalone multi-process `pnpm worker run`): polls every `pollIntervalMs`.
+   */
+  mode?: OutboxMode;
+  /** Optional max delay clamp for `setTimeout` (default `2_147_483_647` ms, Node 32-bit timer max). */
+  maxTimerDelayMs?: number;
 }
+
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const TX_FALLBACK_DEBOUNCE_MS = 25;
 
 const DEFAULTS: Required<OutboxOptions> = {
   batchSize: 50,
@@ -32,11 +48,13 @@ const DEFAULTS: Required<OutboxOptions> = {
   backoffMs: [1_000, 5_000, 30_000, 120_000, 600_000],
   pollIntervalMs: 500,
   now: () => new Date(),
+  mode: "event-driven",
+  maxTimerDelayMs: MAX_TIMER_DELAY_MS,
 };
 
 /**
  * Production bus (ADR 0004). `publish` inserts into the outbox table inside the
- * caller's transaction. `drain` (or the polling `start`) delivers pending rows
+ * caller's transaction. `drain` (or `start`) delivers pending rows
  * to subscribers with retries and dead-lettering.
  *
  * Ordering: events for the same aggregate are delivered in `occurred_at`
@@ -57,18 +75,41 @@ export class PostgresOutboxEventBus implements EventBus {
     pattern: string;
     subscriber: Subscriber;
   }>();
+  #started = false;
+  #mode: OutboxMode;
+  #bootTimer: NodeJS.Timeout | undefined;
   #timer: NodeJS.Timeout | undefined;
+  #retryAtMs: number | undefined;
+  #txFallbackTimer: NodeJS.Timeout | undefined;
+  #notifyScheduled = false;
   #draining: Promise<number> | undefined;
+  #cycleRunning: Promise<void> | undefined;
+  #drainRequestedWhileDraining = false;
+  #pendingRetryCheck = false;
+  #sawFailureInLastDrain = false;
 
   constructor(db: Db, options: OutboxOptions = {}) {
     this.#db = db;
-    this.#opts = { ...DEFAULTS, ...options };
+    this.#opts = {
+      batchSize: options.batchSize ?? DEFAULTS.batchSize,
+      maxAttempts: options.maxAttempts ?? DEFAULTS.maxAttempts,
+      backoffMs: options.backoffMs ?? DEFAULTS.backoffMs,
+      pollIntervalMs: options.pollIntervalMs ?? DEFAULTS.pollIntervalMs,
+      now: options.now ?? DEFAULTS.now,
+      mode: options.mode ?? DEFAULTS.mode,
+      maxTimerDelayMs: Math.max(
+        1,
+        options.maxTimerDelayMs ?? DEFAULTS.maxTimerDelayMs,
+      ),
+    };
+    this.#mode = this.#opts.mode;
   }
 
   forSubscriber(name: string): EventBus {
     return {
       publish: (event, options) => this.publish(event, options),
       subscribe: (type, handler) => this.#subscribe(name, type, handler),
+      notify: () => this.notify(),
     };
   }
 
@@ -87,6 +128,18 @@ export class PostgresOutboxEventBus implements EventBus {
       payload: event.payload ?? null,
       nextAttemptAt: this.#opts.now(),
     });
+    if (this.#started && this.#mode === "event-driven") {
+      if (options.tx) {
+        if (!this.#txFallbackTimer) {
+          this.#txFallbackTimer = setTimeout(() => {
+            this.#txFallbackTimer = undefined;
+            this.notify();
+          }, TX_FALLBACK_DEBOUNCE_MS).unref();
+        }
+      } else {
+        this.notify();
+      }
+    }
   }
 
   subscribe<P = unknown>(type: string, handler: EventHandler<P>): Subscription {
@@ -110,30 +163,94 @@ export class PostgresOutboxEventBus implements EventBus {
     return { unsubscribe: () => void set.delete(subscriber) };
   }
 
-  /** Start polling. Idempotent. */
-  start(): void {
-    if (this.#timer) return;
-    const tick = async () => {
-      try {
-        await this.drain();
-      } catch (error) {
-        // Keep polling after transient database failures; never leave an unhandled rejection.
-        console.error(
-          "Outbox poll failed; will retry",
-          error instanceof Error ? error.message : "unknown error",
-        );
-      } finally {
-        if (this.#timer)
-          this.#timer = setTimeout(tick, this.#opts.pollIntervalMs).unref();
+  /** Start delivering events in `"event-driven"` (default) or `"poll"` mode. Idempotent. */
+  start(options?: { mode?: OutboxMode }): void {
+    if (this.#started) return;
+    this.#started = true;
+    if (options?.mode !== undefined) {
+      this.#mode = options.mode;
+    }
+
+    if (this.#mode === "poll") {
+      const tick = async () => {
+        this.#timer = undefined;
+        if (!this.#started || this.#mode !== "poll") return;
+        try {
+          await this.drain();
+        } catch (error) {
+          // Keep polling after transient database failures; never leave an unhandled rejection.
+          console.error(
+            "Outbox poll failed; will retry",
+            error instanceof Error ? error.message : "unknown error",
+          );
+        } finally {
+          if (this.#started && this.#mode === "poll") {
+            this.#timer = setTimeout(tick, this.#opts.pollIntervalMs).unref();
+          }
+        }
+      };
+      this.#timer = setTimeout(tick, 0).unref();
+      return;
+    }
+
+    this.#pendingRetryCheck = true;
+    this.#bootTimer = setTimeout(() => {
+      this.#bootTimer = undefined;
+      if (!this.#started || this.#mode !== "event-driven") return;
+      void this.#runEventDrivenCycle({ checkPendingRetries: true });
+    }, 0).unref();
+  }
+
+  /** Wake an event-driven bus immediately after an outbox insert commits. No-op when stopped or polling. */
+  notify(): void {
+    if (!this.#started || this.#mode !== "event-driven") return;
+    if (this.#txFallbackTimer) {
+      clearTimeout(this.#txFallbackTimer);
+      this.#txFallbackTimer = undefined;
+    }
+    if (this.#cycleRunning) {
+      this.#drainRequestedWhileDraining = true;
+      return;
+    }
+    if (this.#notifyScheduled) return;
+    this.#notifyScheduled = true;
+    queueMicrotask(() => {
+      this.#notifyScheduled = false;
+      if (!this.#started || this.#mode !== "event-driven") return;
+      if (this.#cycleRunning) {
+        this.#drainRequestedWhileDraining = true;
+        return;
       }
-    };
-    this.#timer = setTimeout(tick, 0).unref();
+      void this.#runEventDrivenCycle({ checkPendingRetries: false });
+    });
   }
 
   async stop(): Promise<void> {
-    if (this.#timer) clearTimeout(this.#timer);
-    this.#timer = undefined;
-    await this.#draining;
+    this.#started = false;
+    this.#drainRequestedWhileDraining = false;
+    this.#pendingRetryCheck = false;
+    this.#notifyScheduled = false;
+    if (this.#bootTimer) {
+      clearTimeout(this.#bootTimer);
+      this.#bootTimer = undefined;
+    }
+    if (this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    if (this.#txFallbackTimer) {
+      clearTimeout(this.#txFallbackTimer);
+      this.#txFallbackTimer = undefined;
+    }
+    this.#retryAtMs = undefined;
+    const pending: Promise<unknown>[] = [];
+    if (this.#cycleRunning) pending.push(this.#cycleRunning);
+    if (this.#draining) pending.push(this.#draining);
+    await Promise.allSettled(pending);
+  }
+
+  async dispose(): Promise<void> {
+    await this.stop();
   }
 
   /** Operator diagnostics; not a public HTTP endpoint. */
@@ -177,19 +294,236 @@ export class PostgresOutboxEventBus implements EventBus {
         ),
       )
       .returning({ id: outbox.id });
-    return rows.length === 1;
+    const retried = rows.length === 1;
+    if (retried && this.#started && this.#mode === "event-driven") {
+      this.notify();
+    }
+    return retried;
   }
 
   /** Deliver every pending row that is due. Returns the number of rows processed. */
   drain(): Promise<number> {
     if (this.#draining) return this.#draining;
-    this.#draining = this.#drainOnce().finally(
-      () => (this.#draining = undefined),
-    );
+    this.#draining = this.#drainOnce().finally(() => {
+      this.#draining = undefined;
+      if (
+        this.#started &&
+        this.#mode === "event-driven" &&
+        !this.#cycleRunning &&
+        this.#sawFailureInLastDrain
+      ) {
+        queueMicrotask(() => {
+          if (
+            this.#started &&
+            this.#mode === "event-driven" &&
+            !this.#cycleRunning &&
+            this.#sawFailureInLastDrain
+          ) {
+            void this.#runEventDrivenCycle({ checkPendingRetries: true });
+          }
+        });
+      }
+    });
     return this.#draining;
   }
 
+  async #runEventDrivenCycle(options: {
+    checkPendingRetries: boolean;
+  }): Promise<void> {
+    if (this.#cycleRunning) {
+      if (options.checkPendingRetries) {
+        this.#pendingRetryCheck = true;
+      }
+      this.#drainRequestedWhileDraining = true;
+      return this.#cycleRunning;
+    }
+
+    if (this.#bootTimer) {
+      clearTimeout(this.#bootTimer);
+      this.#bootTimer = undefined;
+    }
+
+    let run!: Promise<void>;
+    run = (async () => {
+      let checkPendingRetries = options.checkPendingRetries;
+      let consecutiveZeroDueLoops = 0;
+      try {
+        if (this.#draining) {
+          try {
+            await this.#draining;
+          } catch {
+            // A fresh drain() below will surface or retry any transient failure.
+          }
+          if (!this.#started || this.#mode !== "event-driven") {
+            return;
+          }
+          if (this.#sawFailureInLastDrain) {
+            checkPendingRetries = true;
+          }
+        }
+        while (this.#started && this.#mode === "event-driven") {
+          this.#drainRequestedWhileDraining = false;
+          let processed = 0;
+          let transientError = false;
+
+          try {
+            processed = await this.drain();
+          } catch (error) {
+            transientError = true;
+            console.error(
+              "Outbox drain failed; will retry",
+              error instanceof Error ? error.message : "unknown error",
+            );
+          }
+
+          if (!this.#started || this.#mode !== "event-driven") {
+            break;
+          }
+
+          if (this.#sawFailureInLastDrain || this.#pendingRetryCheck) {
+            checkPendingRetries = true;
+            this.#pendingRetryCheck = false;
+          }
+
+          if (this.#drainRequestedWhileDraining) {
+            consecutiveZeroDueLoops = 0;
+            continue;
+          }
+
+          if (transientError) {
+            this.#armRetryTimer(
+              this.#opts.now().getTime() + this.#opts.pollIntervalMs,
+            );
+            break;
+          }
+
+          const shouldCheckRetries =
+            checkPendingRetries || this.#retryAtMs !== undefined;
+
+          if (!shouldCheckRetries) {
+            break;
+          }
+
+          let nextAt: Date | null = null;
+          try {
+            nextAt = await this.#queryEarliestPendingAttempt();
+          } catch (error) {
+            transientError = true;
+            console.error(
+              "Outbox retry check failed; will retry",
+              error instanceof Error ? error.message : "unknown error",
+            );
+          }
+
+          if (!this.#started || this.#mode !== "event-driven") {
+            break;
+          }
+
+          if (this.#drainRequestedWhileDraining) {
+            checkPendingRetries = true;
+            consecutiveZeroDueLoops = 0;
+            continue;
+          }
+
+          this.#clearRetryTimer();
+          checkPendingRetries = false;
+
+          if (transientError) {
+            this.#armRetryTimer(
+              this.#opts.now().getTime() + this.#opts.pollIntervalMs,
+            );
+            break;
+          }
+
+          if (!nextAt) {
+            break;
+          }
+
+          const nowMs = this.#opts.now().getTime();
+          const targetMs = nextAt.getTime();
+          if (targetMs <= nowMs) {
+            if (processed === 0 && consecutiveZeroDueLoops >= 1) {
+              this.#armRetryTimer(nowMs + Math.max(25, this.#opts.pollIntervalMs));
+              break;
+            }
+            consecutiveZeroDueLoops =
+              processed === 0 ? consecutiveZeroDueLoops + 1 : 0;
+            continue;
+          }
+
+          consecutiveZeroDueLoops = 0;
+          this.#armRetryTimer(targetMs);
+          break;
+        }
+      } finally {
+        if (this.#cycleRunning === run) {
+          this.#cycleRunning = undefined;
+        }
+      }
+    })();
+
+    this.#cycleRunning = run;
+    return run;
+  }
+
+  #clearRetryTimer(): void {
+    if (this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    this.#retryAtMs = undefined;
+  }
+
+  #armRetryTimer(targetMs: number): void {
+    this.#clearRetryTimer();
+    const nowMs = this.#opts.now().getTime();
+    const delayMs = Math.min(
+      this.#opts.maxTimerDelayMs,
+      Math.max(1, targetMs - nowMs),
+    );
+    this.#retryAtMs = targetMs;
+    this.#timer = setTimeout(() => {
+      this.#timer = undefined;
+      this.#retryAtMs = undefined;
+      if (!this.#started || this.#mode !== "event-driven") return;
+      void this.#runEventDrivenCycle({ checkPendingRetries: true });
+    }, delayMs).unref();
+  }
+
+  async #queryEarliestPendingAttempt(): Promise<Date | null> {
+    const earlierPending = this.#db
+      .select({ one: sql`1` })
+      .from(sql`${outbox} as earlier`)
+      .where(
+        and(
+          sql`earlier.aggregate_id = ${outbox.aggregateId}`,
+          sql`earlier.organization_id = ${outbox.organizationId}`,
+          sql`earlier.delivered_at is null`,
+          sql`earlier.dead_lettered_at is null`,
+          sql`(earlier.occurred_at, earlier.id) < (${outbox.occurredAt}, ${outbox.id})`,
+        ),
+      );
+
+    const [row] = await this.#db
+      .select({
+        nextAt: sql<Date | string | null>`min(${outbox.nextAttemptAt})`,
+      })
+      .from(outbox)
+      .where(
+        and(
+          isNull(outbox.deliveredAt),
+          isNull(outbox.deadLetteredAt),
+          sql`not exists ${earlierPending}`,
+        ),
+      );
+    const raw = row?.nextAt;
+    if (!raw) return null;
+    const parsed = raw instanceof Date ? raw : new Date(raw);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
   async #drainOnce(): Promise<number> {
+    this.#sawFailureInLastDrain = false;
     let processed = 0;
     for (;;) {
       const n = await this.#processBatch();
@@ -286,6 +620,7 @@ export class PostgresOutboxEventBus implements EventBus {
               this.#opts.backoffMs[
                 Math.min(attempts - 1, this.#opts.backoffMs.length - 1)
               ] ?? 0;
+            this.#sawFailureInLastDrain = true;
             await tx
               .update(outbox)
               .set({

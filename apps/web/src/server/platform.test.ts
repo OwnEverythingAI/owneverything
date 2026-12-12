@@ -1,14 +1,42 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { CompanyRecord, DealRecord } from "@owneverything/contracts";
-import { serverPlugin as crm } from "@owneverything/mod-crm/server";
+import { and, eq } from "drizzle-orm";
 import {
+  AgentRun,
+  CompanyRecord,
+  CrmEnrichmentJob,
+  CrmEnrichmentPort,
+  DealRecord,
+  DEFAULT_AGENT_AUTONOMY_POLICY,
+  EnsuredCalendars,
+  ExternalAppInstallResult,
+  ExternalToolExecutionView,
+  InvokeExternalToolResult,
+  NotificationPage,
+  PendingApprovalOutcome,
+  PLUGIN_API_VERSION,
+  WorkspaceApproval,
+} from "@owneverything/contracts";
+import { coreSchema, type Db, type ServerPlugin } from "@owneverything/core";
+import { corePlugins, createPlatform as createHostPlatform } from "@owneverything/host/server";
+import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
+import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
+import { serverPlugin as crm } from "@owneverything/mod-crm/server";
+import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
+import { externalToolExecutions } from "@owneverything/mod-remote-plugins/schema";
+import { createSupportServerPlugin } from "@owneverything/mod-support/server";
+import {
+  agentPrincipal,
   call,
   composePlatform,
+  createMember,
   createTestPlatform,
   defaultRolePermissions,
+  enableApps,
   expectActionError,
   servicePrincipal,
   skipWithoutDatabase,
@@ -311,6 +339,592 @@ test(
         "INVALID_INPUT",
         /Approve/,
       );
+    } finally {
+      await close();
+    }
+  },
+);
+
+function instrumentClientQueries(db: Db): {
+  getCount: () => number;
+  reset: () => void;
+} {
+  let count = 0;
+  const wrapSqlFn = (client: {
+    unsafe?: (...args: unknown[]) => unknown;
+    begin?: (...args: unknown[]) => unknown;
+  }) => {
+    if (typeof client.unsafe === "function") {
+      const origUnsafe = client.unsafe.bind(client);
+      client.unsafe = (...args: unknown[]) => {
+        count += 1;
+        return origUnsafe(...args);
+      };
+    }
+    if (typeof client.begin === "function") {
+      const origBegin = client.begin.bind(client);
+      client.begin = (...args: unknown[]) => {
+        count += 1;
+        const fnIndex = args.findIndex((a) => typeof a === "function");
+        if (fnIndex !== -1) {
+          const cb = args[fnIndex] as (txClient: unknown) => unknown;
+          args[fnIndex] = (txClient: {
+            unsafe?: (...a: unknown[]) => unknown;
+          }) => {
+            if (txClient && typeof txClient === "object") {
+              wrapSqlFn(txClient);
+            }
+            return cb(txClient);
+          };
+        }
+        return origBegin(...args);
+      };
+    }
+  };
+  const rootClient = (
+    db as unknown as {
+      $client: {
+        unsafe?: (...args: unknown[]) => unknown;
+        begin?: (...args: unknown[]) => unknown;
+      };
+    }
+  ).$client;
+  wrapSqlFn(rootClient);
+  return {
+    getCount: () => count,
+    reset: () => {
+      count = 0;
+    },
+  };
+}
+
+async function waitForCondition(
+  check: () => Promise<boolean>,
+  timeoutMs = 3000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await check())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting after ${timeoutMs}ms`);
+    }
+    await sleep(25);
+  }
+}
+
+test(
+  "embedded event-driven platform issues zero DB queries while idle, wakes on mutations, and returns to zero queries",
+  skipWithoutDatabase(),
+  async () => {
+    const organizationId = randomUUID();
+    const encryptionKey = randomBytes(32).toString("base64");
+    const mockCrmEnrich: ServerPlugin = {
+      manifest: {
+        name: "test-crm-enrich",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [CrmEnrichmentPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-crm-enrich", CrmEnrichmentPort, {
+          id: "mock-enrich",
+          async enrich(input) {
+            return {
+              provider: "mock-enrich",
+              domain: input.domain,
+              websiteUrl: `https://${input.domain}`,
+              description: "Mocked enrichment description",
+            };
+          },
+        });
+      },
+    };
+    const mockCliCommands = {
+      claude: {
+        command: process.execPath,
+        args: [
+          "-e",
+          'console.log(JSON.stringify({ summary: "Mock CLI run completed" }))',
+          "--",
+        ],
+      },
+    };
+    const externalToolCalls: string[] = [];
+    const plugins: readonly ServerPlugin[] = [
+      ...corePlugins,
+      crm,
+      mockCrmEnrich,
+      createCalendarServerPlugin({ rolePermissions }),
+      createSupportServerPlugin({ rolePermissions }),
+      createAgentsServerPlugin({
+        rolePermissions,
+        encryptionKey,
+        gatewayUrl: "http://127.0.0.1:3000/api/mcp",
+        cliCommands: mockCliCommands,
+      }),
+      createRemotePluginsServerPlugin({
+        rolePermissions,
+        encryptionKey,
+        externalAppGatewayUrl: "https://workspace.example.test/api/mcp",
+        externalToolExecutor: {
+          async execute(ctx) {
+            externalToolCalls.push(ctx.tool.toolName);
+            return { outcome: "succeeded", result: { ok: true } };
+          },
+        },
+      }),
+    ];
+
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      plugins,
+      { pollIntervalMs: 60_000 },
+    );
+    const queries = instrumentClientQueries(platform.db);
+
+    try {
+      await platform.migrate();
+      await enableApps(platform, organizationId, [
+        "crm",
+        "calendar",
+        "support",
+        "remote-plugins",
+      ]);
+
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions,
+      });
+      const asOwner = call(platform, owner.principal);
+
+      const prevAllowedHosts = process.env["OWNEVERYTHING_ALLOWED_PRIVATE_HOSTS"];
+      process.env["OWNEVERYTHING_ALLOWED_PRIVATE_HOSTS"] = "127.0.0.1:19999";
+      let installed: ReturnType<typeof ExternalAppInstallResult.parse>;
+      try {
+        installed = ExternalAppInstallResult.parse(
+          await asOwner("workspace.externalApp.install", {
+            manifest: {
+              schemaVersion: 2,
+              id: "wake-pack",
+              name: "Wake Pack",
+              version: "1.0.0",
+              description: "Test external pack for event-driven wakeups",
+              instance: {
+                defaultBaseUrl: "http://127.0.0.1:19999",
+                baseUrlEditable: false,
+              },
+              connection: {
+                kind: "none",
+              },
+              outbound: {
+                httpTools: [
+                  {
+                    name: "create_item",
+                    description: "Create an item",
+                    riskTier: "external_effect",
+                    defaultApproval: "auto",
+                    inputSchema: {
+                      type: "object",
+                      properties: { title: { type: "string" } },
+                    },
+                    request: {
+                      method: "POST",
+                      path: "/items",
+                    },
+                  },
+                  {
+                    name: "send_item",
+                    description: "Send an item (approval required)",
+                    riskTier: "external_effect",
+                    defaultApproval: "always_approve",
+                    inputSchema: {
+                      type: "object",
+                      properties: { title: { type: "string" } },
+                    },
+                    request: {
+                      method: "POST",
+                      path: "/items/send",
+                    },
+                  },
+                ],
+              },
+            },
+            enabled: true,
+          }),
+        );
+      } finally {
+        if (prevAllowedHosts === undefined) {
+          delete process.env["OWNEVERYTHING_ALLOWED_PRIVATE_HOSTS"];
+        } else {
+          process.env["OWNEVERYTHING_ALLOWED_PRIVATE_HOSTS"] = prevAllowedHosts;
+        }
+      }
+      assert.equal(installed.app.slug, "wake-pack");
+
+      await asOwner("workspace.agent.register", {
+        agentId: "agent:wake-runner",
+        name: "Wake Runner",
+        responsibleUserId: owner.userId,
+        autonomyPolicy: {
+          ...DEFAULT_AGENT_AUTONOMY_POLICY,
+          external_effect: "approve",
+        },
+      });
+      await asOwner("agents.profile.save", {
+        agentId: "agent:wake-runner",
+        runnerKind: "cli",
+        cliConfig: { preset: "claude", timeoutMs: 30_000 },
+        permissions: ["customer:read", "connection:manage"],
+      });
+
+      // Clear any leftover outbox rows from earlier test files in the shared test DB (CLAUDE.md).
+      await platform.db.delete(coreSchema.outbox);
+
+      platform.events.start({ mode: "event-driven" });
+      platform.jobs.start(organizationId, { mode: "event-driven" });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+
+      // Wait for boot drains to finish, then confirm 0 DB queries while idle.
+      await waitForCondition(async () => {
+        const status = await platform.events.inspect();
+        return (status.pending ?? 0) === 0;
+      });
+      await sleep(300);
+      queries.reset();
+      await sleep(1100);
+      assert.equal(
+        queries.getCount(),
+        0,
+        "embedded event-driven platform must issue 0 DB queries while idle",
+      );
+
+      // 1. CRM enrichment wakes without polling and returns to 0 queries.
+      const company = CompanyRecord.parse(
+        await asOwner("crm.company.create", {
+          name: "Idle Wake Co",
+          domain: "idle-wake.example.test",
+        }),
+      );
+      await asOwner("crm.enrichment.request", {
+        targetKind: "company",
+        targetId: company.id,
+      });
+      await waitForCondition(async () => {
+        const jobs = (await asOwner("crm.enrichment.list", {
+          targetKind: "company",
+          targetId: company.id,
+        })) as Array<{ status: string }>;
+        return CrmEnrichmentJob.array().parse(jobs)[0]?.status === "completed";
+      });
+      await sleep(100);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0);
+
+      // 2. workspace.externalTool.invoke wakes remote-plugins:external-tool-executions via wakeActions.
+      const invoked = InvokeExternalToolResult.parse(
+        await asOwner("workspace.externalTool.invoke", {
+          appSlug: "wake-pack",
+          toolName: "create_item",
+          input: { title: "direct" },
+        }),
+      );
+      assert.equal(invoked.status, "queued");
+      await waitForCondition(async () => {
+        const status = ExternalToolExecutionView.parse(
+          await asOwner("workspace.externalTool.status", {
+            executionId: invoked.executionId!,
+          }),
+        );
+        return status.status === "succeeded";
+      });
+      assert.ok(externalToolCalls.includes("create_item"));
+      await sleep(100);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0);
+
+      // 3. workspace.approval.approve wakes target worker loop for the approved action.
+      const pending = PendingApprovalOutcome.parse(
+        await call(
+          platform,
+          agentPrincipal(
+            organizationId,
+            ["connection:manage"],
+            "agent:wake-runner",
+          ),
+        )("workspace.externalTool.invoke", {
+          appSlug: "wake-pack",
+          toolName: "send_item",
+          input: { title: "approved" },
+        }),
+      );
+      assert.equal(pending.status, "pending_approval");
+      const approved = WorkspaceApproval.parse(
+        await asOwner("workspace.approval.approve", {
+          id: pending.approvalId,
+          expectedVersion: 1,
+        }),
+      );
+      assert.equal(approved.status, "approved");
+      await waitForCondition(async () => {
+        const [exec] = await platform.db
+          .select()
+          .from(externalToolExecutions)
+          .where(
+            and(
+              eq(externalToolExecutions.organizationId, organizationId),
+              eq(externalToolExecutions.approvalId, pending.approvalId),
+            ),
+          );
+        return exec?.status === "succeeded";
+      });
+      assert.ok(externalToolCalls.includes("send_item"));
+      await sleep(100);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0);
+
+      // 4. agents.run.trigger wakes agents:agent-runs immediately.
+      const triggered = AgentRun.parse(
+        await asOwner("agents.run.trigger", {
+          agentId: "agent:wake-runner",
+          promptContext: "Verify wake",
+        }),
+      );
+      await waitForCondition(async () => {
+        const run = AgentRun.parse(
+          await asOwner("agents.run.get", { runId: triggered.id }),
+        );
+        return run.status === "completed";
+      });
+      await sleep(100);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0);
+
+      // 5. calendar.event.create wakes calendar.reminder.deliver for an active reminder window
+      //    and does NOT spin while remaining inside [start - offset, end).
+      const cals = EnsuredCalendars.parse(
+        await asOwner("calendar.calendar.ensure", {}),
+      );
+      const startDate = new Date(Date.now() + 10 * 60_000);
+      const endDate = new Date(startDate.getTime() + 60 * 60_000);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const fmtDate = (d: Date) =>
+        `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+      const fmtTime = (d: Date) =>
+        `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+      await asOwner("calendar.event.create", {
+        calendarId: cals.teamCalendarId,
+        title: "Wake reminder event",
+        description: "",
+        timeZone: "UTC",
+        start: { date: fmtDate(startDate), time: fmtTime(startDate) },
+        end: { date: fmtDate(endDate), time: fmtTime(endDate) },
+        location: "",
+        reminderMinutes: 15,
+      });
+      await waitForCondition(async () => {
+        const page = NotificationPage.parse(
+          await asOwner("workspace.notification.list", {
+            source: "calendar",
+            status: "unread",
+            limit: 10,
+          }),
+        );
+        return page.rows.some((r) => r.title.includes("Wake reminder event"));
+      });
+      await sleep(150);
+      queries.reset();
+      await sleep(600);
+      assert.equal(
+        queries.getCount(),
+        0,
+        "calendar reminder must not spin inside [start - offset, end) after delivery",
+      );
+    } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "event-driven scheduled jobs do not self-wake-spin or double-run when nextWakeAt stays <= now after execution",
+  skipWithoutDatabase(),
+  async () => {
+    const { z } = await import("zod");
+    const organizationId = randomUUID();
+    let sweepRuns = 0;
+    const wakeAt = new Date(Date.now() + 80);
+    const customSchedulePlugin: ServerPlugin = {
+      manifest: {
+        name: "customsched",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["customsched:run"],
+        publishes: [],
+        subscribes: [],
+        actions: ["customsched.sweep"],
+      },
+      install({ actions, schedules }) {
+        actions.register("customsched", {
+          name: "customsched.sweep",
+          description: "Mutating scheduled sweep",
+          permission: "customsched:run",
+          mutation: true,
+          riskTier: "admin",
+          input: z.strictObject({}),
+          output: z.strictObject({ ok: z.boolean() }),
+          handler: async () => {
+            sweepRuns += 1;
+            return { ok: true };
+          },
+        });
+        schedules?.register("customsched", {
+          action: "customsched.sweep",
+          intervalMs: 60_000,
+          permissions: ["customsched:run"],
+          nextWakeAt: () => wakeAt,
+        });
+      },
+    };
+
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      [...corePlugins, customSchedulePlugin],
+      { pollIntervalMs: 60_000 },
+    );
+
+    try {
+      await platform.migrate();
+      platform.events.start({ mode: "event-driven" });
+      platform.jobs.start(organizationId, { mode: "event-driven" });
+
+      await waitForCondition(async () => sweepRuns >= 1, 2000);
+      await sleep(300);
+      assert.equal(
+        sweepRuns,
+        2,
+        "scheduled job must run once on boot and once at wakeAt without double-run or self-wake spin",
+      );
+    } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "agents:managed-agent nextWakeAt returns null when idle and checking lease expiry otherwise",
+  skipWithoutDatabase(),
+  async () => {
+    const { OllamaManagedAgentProviderPort } = await import(
+      "@owneverything/contracts"
+    );
+    const mockOllamaProvider: ServerPlugin = {
+      manifest: {
+        name: "test-ollama-provider",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [OllamaManagedAgentProviderPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-ollama-provider", OllamaManagedAgentProviderPort, {
+          async validate() {},
+        });
+      },
+    };
+    const encryptionKey = randomBytes(32).toString("base64");
+    const { platform, organizationId, close } = await createTestPlatform({
+      plugins: [
+        createAgentsServerPlugin({ encryptionKey }),
+        mockOllamaProvider,
+      ],
+      enableApps: ["agents"],
+    });
+    try {
+      const loop = platform.workers
+        .list()
+        .find((entry) => entry.plugin === "agents" && entry.id === "managed-agent");
+      assert.ok(loop?.nextWakeAt, "agents:managed-agent must define nextWakeAt");
+
+      const idleWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.equal(idleWake, null);
+
+      const owner = await createMember(platform, organizationId, "owner", {
+        rolePermissions,
+      });
+      const asOwner = call(platform, owner.principal);
+      const asWorker = call(
+        platform,
+        servicePrincipal(organizationId, ["agents:run"], "agents.worker"),
+      );
+
+      const saved = (await asOwner("agents.connection.save", {
+        id: null,
+        expectedVersion: null,
+        name: "Local Ollama",
+        provider: "ollama",
+        baseUrl: "http://127.0.0.1:11434",
+        models: [
+          {
+            id: "llama3.2",
+            inputMicroUsdPerMillion: 0,
+            outputMicroUsdPerMillion: 0,
+          },
+        ],
+      })) as { id: string; version: number };
+
+      // Unchecked connection still leaves nextWakeAt idle (null).
+      assert.equal(
+        await loop.nextWakeAt({
+          db: platform.db,
+          organizationId,
+          ports: platform.ports,
+        }),
+        null,
+      );
+
+      // Queued connection returns immediate wake (epoch 0).
+      await asOwner("agents.connection.validate", {
+        id: saved.id,
+        expectedVersion: saved.version,
+      });
+      const queuedWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.equal(queuedWake?.getTime(), 0);
+
+      // Claiming places the connection in status='checking' with a future leaseExpiresAt.
+      const claimBeforeMs = Date.now();
+      const claim = (await asWorker("agents.managed.validationClaim", {})) as {
+        id: string;
+        version: number;
+        leaseToken: string;
+      };
+      assert.equal(claim.id, saved.id);
+      const checkingWake = await loop.nextWakeAt({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+      });
+      assert.ok(checkingWake instanceof Date);
+      assert.ok(checkingWake.getTime() > claimBeforeMs);
     } finally {
       await close();
     }

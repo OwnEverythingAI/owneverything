@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { appIdForPlugin } from "@owneverything/contracts";
 import {
   ConfigurationRegistry,
   migrateConfiguration,
@@ -18,14 +21,78 @@ import {
   inspectWorkerLoops,
   runWorkerLoopsOnce,
   isAppEnabled,
+  listEnabledAppIds,
   withMigrationsDir,
-  type ServerPlugin,
+  type CommittedMutationEvent,
+  type OutboxMode,
   type OutboxOptions,
+  type RegisteredWorkerLoop,
+  type ScheduledJob,
+  type ServerPlugin,
 } from "@owneverything/core";
 import {
   LiveEventsBroker,
   hintsFromCommittedMutation,
 } from "./live-events.ts";
+
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+const WORKER_STEP_ACTIONS = new Set([
+  "calendar.reminder.deliver",
+  "support.sla.sweep",
+  "workspace.audit.retention.apply",
+  "workspace.notificationDelivery.claim",
+  "workspace.notificationDelivery.finish",
+  "crm.enrichment.apply",
+  "inbox.worker.claim",
+  "inbox.worker.sync",
+  "inbox.worker.finish",
+  "memory.worker.claim",
+  "memory.worker.finish",
+  "support.email.claim",
+  "support.email.finish",
+  "agents.managed.heartbeat",
+  "agents.managed.validationClaim",
+  "agents.managed.validationFinish",
+  "agents.worker.sweepExpiredRuns",
+  "agents.worker.claimRun",
+  "agents.worker.reserveAttempt",
+  "agents.worker.settleAttempt",
+  "agents.worker.finishRun",
+  "remote-plugins.worker.claim",
+  "remote-plugins.worker.started",
+  "remote-plugins.worker.finish",
+  "remote-plugins.app.worker.claimDelivery",
+  "remote-plugins.app.worker.finishDelivery",
+]);
+
+function clampDelayMs(targetMs: number, nowMs = Date.now()): number {
+  return Math.min(MAX_TIMER_DELAY_MS, Math.max(1, targetMs - nowMs));
+}
+
+function collectWakeActionNames(event: CommittedMutationEvent): string[] {
+  const names = [event.action];
+  if (event.action === "workspace.approval.approve") {
+    const approvedAction = (event.result as { action?: unknown } | null)?.action;
+    if (typeof approvedAction === "string") {
+      names.push(approvedAction);
+    }
+  } else if (event.action === "workspace.approval.batchApprove") {
+    const results = (
+      event.result as {
+        results?: Array<{ ok?: boolean; approval?: { action?: unknown } }>;
+      } | null
+    )?.results;
+    if (Array.isArray(results)) {
+      for (const item of results) {
+        if (item?.ok && typeof item.approval?.action === "string") {
+          names.push(item.approval.action);
+        }
+      }
+    }
+  }
+  return [...new Set(names)];
+}
 
 /**
  * Build the runtime from the customer's explicit, ordered plugin list.
@@ -47,9 +114,116 @@ export function createPlatform(
     connectionString: databaseUrl,
     db: connection.db,
   });
+  const enabledAppsByOrg = new Map<string, Set<string>>();
+  const enabledAppsInFlight = new Map<string, Promise<Set<string>>>();
+  const enabledAppsGenByOrg = new Map<string, number>();
+  const activeScheduledJobStorage = new AsyncLocalStorage<string>();
+  const activeWorkerLoopStorage = new AsyncLocalStorage<string>();
+
+  const withoutActiveWorkerContext = <T>(fn: () => T): T =>
+    activeWorkerLoopStorage.exit(() => activeScheduledJobStorage.exit(fn));
+
+  const scheduleUnrefTimeout = (
+    fn: () => void,
+    delayMs: number,
+  ): NodeJS.Timeout =>
+    withoutActiveWorkerContext(() =>
+      setTimeout(() => withoutActiveWorkerContext(fn), delayMs).unref(),
+    );
+
+  const bumpEnabledAppsGen = (organizationId: string): number => {
+    const next = (enabledAppsGenByOrg.get(organizationId) ?? 0) + 1;
+    enabledAppsGenByOrg.set(organizationId, next);
+    return next;
+  };
+
+  const invalidateEnabledApps = (organizationId?: string) => {
+    if (organizationId === undefined) {
+      for (const orgId of new Set([
+        ...enabledAppsByOrg.keys(),
+        ...enabledAppsInFlight.keys(),
+        ...enabledAppsGenByOrg.keys(),
+      ])) {
+        bumpEnabledAppsGen(orgId);
+      }
+      enabledAppsByOrg.clear();
+      enabledAppsInFlight.clear();
+      return;
+    }
+    bumpEnabledAppsGen(organizationId);
+    enabledAppsByOrg.delete(organizationId);
+    enabledAppsInFlight.delete(organizationId);
+  };
+
+  const fetchEnabledApps = (
+    organizationId: string,
+    gen: number,
+  ): Promise<Set<string>> => {
+    let refresh!: Promise<Set<string>>;
+    refresh = listEnabledAppIds(connection.db, organizationId)
+      .then((ids): Set<string> | Promise<Set<string>> => {
+        const set = new Set<string>(ids);
+        if ((enabledAppsGenByOrg.get(organizationId) ?? 0) === gen) {
+          enabledAppsByOrg.set(organizationId, set);
+          return set;
+        }
+        const cached = enabledAppsByOrg.get(organizationId);
+        if (cached) return cached;
+        const newer = enabledAppsInFlight.get(organizationId);
+        if (newer && newer !== refresh) return newer;
+        return set;
+      })
+      .finally(() => {
+        if (enabledAppsInFlight.get(organizationId) === refresh) {
+          enabledAppsInFlight.delete(organizationId);
+        }
+      });
+    enabledAppsInFlight.set(organizationId, refresh);
+    return refresh;
+  };
+
+  const refreshEnabledApps = (organizationId: string): Promise<Set<string>> => {
+    const gen = bumpEnabledAppsGen(organizationId);
+    enabledAppsByOrg.delete(organizationId);
+    return fetchEnabledApps(organizationId, gen);
+  };
+
+  const getEnabledApps = async (
+    organizationId: string,
+    forceRefresh = false,
+  ): Promise<Set<string>> => {
+    if (forceRefresh) {
+      return refreshEnabledApps(organizationId);
+    }
+    const cached = enabledAppsByOrg.get(organizationId);
+    if (cached) return cached;
+    const inFlight = enabledAppsInFlight.get(organizationId);
+    if (inFlight) return inFlight;
+    return fetchEnabledApps(
+      organizationId,
+      enabledAppsGenByOrg.get(organizationId) ?? 0,
+    );
+  };
+  const isPluginEnabledCached = async (
+    organizationId: string,
+    plugin: string,
+  ): Promise<boolean> => {
+    const appId = appIdForPlugin(plugin);
+    if (!appId) return true;
+    const enabled = await getEnabledApps(organizationId);
+    return enabled.has(appId);
+  };
+
+  let dispatchMutationWakes: (event: CommittedMutationEvent) => void = () => {};
   const runtime = new ActionRuntime(connection.db, actions, bus, ports, {
-    onMutationCommitted: (event) =>
-      liveEvents.publish(hintsFromCommittedMutation(event)),
+    onMutationCommitted: async (event) => {
+      try {
+        dispatchMutationWakes(event);
+      } catch {
+        // Best effort: never block invalidation hints or action return.
+      }
+      await liveEvents.publish(hintsFromCommittedMutation(event));
+    },
   });
   const schedules = new ScheduledJobRegistry(plugins);
   const workersRegistry = new WorkerLoopRegistry(plugins);
@@ -71,6 +245,196 @@ export function createPlatform(
   }
   let jobTimer: NodeJS.Timeout | undefined;
   let jobRun: Promise<unknown> | undefined;
+  let jobModeActive = false;
+  let jobOrgId: string | undefined;
+  interface EventJobEntry {
+    readonly job: ScheduledJob;
+    timer: NodeJS.Timeout | undefined;
+    inFlight: Promise<void> | undefined;
+    pendingTrigger: "eval" | "run" | undefined;
+    lastRunAt: Date | undefined;
+    lastRunAtGen: number;
+  }
+  const eventJobs = new Map<string, EventJobEntry>();
+  const jobInFlight = new Set<Promise<unknown>>();
+
+  const clearJobTimer = (entry: EventJobEntry) => {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = undefined;
+    }
+  };
+
+  const armJobTimer = (
+    entry: EventJobEntry,
+    delayMs: number,
+    trigger: "eval" | "timer",
+  ) => {
+    clearJobTimer(entry);
+    if (!jobModeActive) return;
+    entry.timer = scheduleUnrefTimeout(() => {
+      entry.timer = undefined;
+      if (!jobModeActive) return;
+      triggerJob(entry, trigger);
+    }, delayMs);
+  };
+
+  const triggerJob = (
+    entry: EventJobEntry,
+    initialTrigger: "boot" | "timer" | "eval" | "run",
+  ) => {
+    if (!jobModeActive || !jobOrgId) return;
+    const organizationId = jobOrgId;
+    if (entry.inFlight) {
+      if (initialTrigger === "run" || initialTrigger === "timer") {
+        entry.pendingTrigger = "run";
+      } else if (!entry.pendingTrigger) {
+        entry.pendingTrigger = "eval";
+      }
+      return;
+    }
+    clearJobTimer(entry);
+    const run = withoutActiveWorkerContext(() =>
+      (async () => {
+      let nextTrigger: "boot" | "timer" | "eval" | "run" | null = initialTrigger;
+      while (nextTrigger && jobModeActive && jobOrgId === organizationId) {
+        const currentTrigger = nextTrigger;
+        nextTrigger = null;
+        entry.pendingTrigger = undefined;
+
+        const enabled = await isPluginEnabledCached(
+          organizationId,
+          entry.job.plugin,
+        );
+        if (!enabled) {
+          clearJobTimer(entry);
+          break;
+        }
+
+        let runErrored = false;
+        let ranAction = false;
+        const shouldRunAction =
+          currentTrigger === "boot" ||
+          currentTrigger === "timer" ||
+          currentTrigger === "run";
+
+        if (shouldRunAction) {
+          const runStartedAt = new Date();
+          const runAtGen = entry.lastRunAtGen;
+          const idempotencyKey =
+            currentTrigger === "boot"
+              ? `schedule:${entry.job.action}:${Math.floor(runStartedAt.getTime() / entry.job.intervalMs)}`
+              : `wake:${entry.job.action}:${randomUUID()}`;
+          try {
+            await activeScheduledJobStorage.run(entry.job.action, () =>
+              runtime.execute(
+                entry.job.action,
+                {},
+                {
+                  organizationId,
+                  actor: {
+                    kind: "service",
+                    id: `schedule:${entry.job.action}`,
+                  },
+                  permissions: [...entry.job.permissions],
+                },
+                idempotencyKey,
+              ),
+            );
+            if (entry.lastRunAtGen === runAtGen) {
+              entry.lastRunAt = runStartedAt;
+            }
+            ranAction = true;
+          } catch (error) {
+            runErrored = true;
+            console.error(
+              `Scheduled job ${entry.job.action} failed; will retry`,
+              error instanceof Error ? error.message : "unknown error",
+            );
+          }
+        }
+
+        if (!jobModeActive || jobOrgId !== organizationId) break;
+
+        if (entry.pendingTrigger) {
+          nextTrigger = entry.pendingTrigger;
+          continue;
+        }
+
+        if (entry.job.nextWakeAt) {
+          if (runErrored) {
+            armJobTimer(
+              entry,
+              clampDelayMs(Date.now() + entry.job.intervalMs),
+              "timer",
+            );
+            break;
+          }
+          let wakeAt: Date | null = null;
+          try {
+            wakeAt = await entry.job.nextWakeAt({
+              db: connection.db,
+              organizationId,
+              ...(entry.lastRunAt ? { lastRunAt: entry.lastRunAt } : {}),
+            });
+          } catch (error) {
+            console.error(
+              `Scheduled job ${entry.job.action} nextWakeAt failed; will retry`,
+              error instanceof Error ? error.message : "unknown error",
+            );
+            armJobTimer(
+              entry,
+              clampDelayMs(Date.now() + entry.job.intervalMs),
+              "timer",
+            );
+            break;
+          }
+
+          if (!jobModeActive || jobOrgId !== organizationId) break;
+          if (entry.pendingTrigger) {
+            nextTrigger = entry.pendingTrigger;
+            continue;
+          }
+          if (!wakeAt) {
+            clearJobTimer(entry);
+            break;
+          }
+          const targetMs = wakeAt.getTime();
+          const nowMs = Date.now();
+          if (targetMs <= nowMs) {
+            if (ranAction) {
+              armJobTimer(
+                entry,
+                clampDelayMs(nowMs + entry.job.intervalMs),
+                "timer",
+              );
+              break;
+            }
+            nextTrigger = "run";
+            continue;
+          }
+          armJobTimer(entry, clampDelayMs(targetMs, nowMs), "eval");
+          break;
+        } else {
+          armJobTimer(
+            entry,
+            clampDelayMs(Date.now() + entry.job.intervalMs),
+            "timer",
+          );
+          break;
+        }
+      }
+      })(),
+    ).finally(() => {
+      if (entry.inFlight === run) {
+        entry.inFlight = undefined;
+      }
+      jobInFlight.delete(run);
+    });
+    entry.inFlight = run;
+    jobInFlight.add(run);
+  };
+
   const jobs = {
     list: () => schedules.list(),
     /** Run every job whose interval changed since `last` for one workspace. */
@@ -80,31 +444,429 @@ export function createPlatform(
       last?: Map<string, number>,
     ) => runScheduledJobs(runtime, schedules.list(), organizationId, now, last),
     /**
-     * Check scheduled jobs every 15 seconds beside the outbox poll. Each job
-     * still runs at most once per interval per workspace. Idempotent.
+     * Start scheduled jobs in `"poll"` (15s interval, default for standalone
+     * `pnpm worker`) or `"event-driven"` (embedded mode, zero idle queries).
+     * Idempotent.
      */
-    start(organizationId: string) {
-      if (jobTimer || !schedules.list().length) return;
-      const last = new Map<string, number>();
-      const tick = () => {
-        jobRun = jobs
-          .runDue(organizationId, new Date(), last)
-          .catch(() => console.error("Scheduled jobs failed; will retry"))
-          .finally(() => {
-            if (jobTimer) jobTimer = setTimeout(tick, 15_000).unref();
-          });
-      };
-      jobTimer = setTimeout(tick, 0).unref();
+    start(organizationId: string, options: { mode?: OutboxMode } = {}) {
+      if (jobTimer || jobModeActive || !schedules.list().length) return;
+      const mode = options.mode ?? "poll";
+      if (mode === "poll") {
+        const last = new Map<string, number>();
+        const tick = () => {
+          jobRun = jobs
+            .runDue(organizationId, new Date(), last)
+            .catch(() => console.error("Scheduled jobs failed; will retry"))
+            .finally(() => {
+              if (jobTimer) jobTimer = scheduleUnrefTimeout(tick, 15_000);
+            });
+        };
+        jobTimer = scheduleUnrefTimeout(tick, 0);
+        return;
+      }
+
+      jobModeActive = true;
+      jobOrgId = organizationId;
+      eventJobs.clear();
+      for (const job of schedules.list()) {
+        const entry: EventJobEntry = {
+          job,
+          timer: undefined,
+          inFlight: undefined,
+          pendingTrigger: undefined,
+          lastRunAt: undefined,
+          lastRunAtGen: 0,
+        };
+        eventJobs.set(job.action, entry);
+        triggerJob(entry, "boot");
+      }
     },
     async stop() {
       if (jobTimer) clearTimeout(jobTimer);
       jobTimer = undefined;
-      await jobRun;
+      jobModeActive = false;
+      jobOrgId = undefined;
+      for (const entry of eventJobs.values()) {
+        clearJobTimer(entry);
+        entry.pendingTrigger = undefined;
+      }
+      eventJobs.clear();
+      await Promise.allSettled([
+        ...(jobRun ? [jobRun] : []),
+        ...jobInFlight,
+      ]);
+      invalidateEnabledApps();
     },
   };
+
   let workerStopController: AbortController | undefined;
+  let workerModeActive = false;
+  let workerOrgId: string | undefined;
   const workerTimers = new Set<NodeJS.Timeout>();
   const workerInFlight = new Set<Promise<unknown>>();
+  interface EventLoopEntry {
+    readonly loop: RegisteredWorkerLoop;
+    timer: NodeJS.Timeout | undefined;
+    inFlight: Promise<void> | undefined;
+    wakeRequested: boolean;
+    lastWarning: string | null;
+    consecutiveEmptyImmediateWakes: number;
+  }
+  const eventLoops = new Map<string, EventLoopEntry>();
+
+  const clearLoopTimer = (entry: EventLoopEntry) => {
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      workerTimers.delete(entry.timer);
+      entry.timer = undefined;
+    }
+  };
+
+  const armLoopTimer = (
+    entry: EventLoopEntry,
+    controller: AbortController,
+    delayMs: number,
+  ) => {
+    clearLoopTimer(entry);
+    if (controller.signal.aborted || workerStopController !== controller) {
+      return;
+    }
+    let timer!: NodeJS.Timeout;
+    timer = scheduleUnrefTimeout(() => {
+      workerTimers.delete(timer);
+      if (entry.timer === timer) {
+        entry.timer = undefined;
+      }
+      if (controller.signal.aborted || workerStopController !== controller) {
+        return;
+      }
+      triggerLoop(entry, controller);
+    }, delayMs);
+    entry.timer = timer;
+    workerTimers.add(timer);
+  };
+
+  const triggerLoop = (entry: EventLoopEntry, controller: AbortController) => {
+    if (
+      !workerModeActive ||
+      !workerOrgId ||
+      controller.signal.aborted ||
+      workerStopController !== controller
+    ) {
+      return;
+    }
+    const organizationId = workerOrgId;
+    if (entry.inFlight) {
+      entry.wakeRequested = true;
+      return;
+    }
+    clearLoopTimer(entry);
+    const run = withoutActiveWorkerContext(() =>
+      (async () => {
+      for (;;) {
+        if (
+          !workerModeActive ||
+          workerOrgId !== organizationId ||
+          controller.signal.aborted ||
+          workerStopController !== controller
+        ) {
+          break;
+        }
+        entry.wakeRequested = false;
+
+        const enabled = await isPluginEnabledCached(
+          organizationId,
+          entry.loop.plugin,
+        );
+        if (!enabled) {
+          entry.lastWarning = null;
+          entry.consecutiveEmptyImmediateWakes = 0;
+          break;
+        }
+
+        const readiness = entry.loop.readiness
+          ? entry.loop.readiness({ ports })
+          : ({ ready: true } as const);
+        if (!readiness.ready) {
+          if (entry.lastWarning !== readiness.reason) {
+            entry.lastWarning = readiness.reason;
+            console.warn(
+              `Worker loop ${entry.loop.plugin}:${entry.loop.id} skipped: ${readiness.reason}`,
+            );
+          }
+          entry.consecutiveEmptyImmediateWakes = 0;
+          break;
+        }
+        entry.lastWarning = null;
+
+        let anyWorked = false;
+        const loopKey = `${entry.loop.plugin}:${entry.loop.id}`;
+        try {
+          await activeWorkerLoopStorage.run(loopKey, async () => {
+            for (;;) {
+              if (
+                !workerModeActive ||
+                workerOrgId !== organizationId ||
+                controller.signal.aborted ||
+                workerStopController !== controller
+              ) {
+                break;
+              }
+              entry.wakeRequested = false;
+              const worked = await entry.loop.runOnce({
+                db: connection.db,
+                runtime,
+                ports,
+                organizationId,
+                signal: controller.signal,
+              });
+              if (!worked) break;
+              anyWorked = true;
+            }
+          });
+        } catch (error) {
+          console.error(
+            `Worker loop ${entry.loop.plugin}:${entry.loop.id} failed; will retry`,
+            error instanceof Error ? error.message : "unknown error",
+          );
+          armLoopTimer(
+            entry,
+            controller,
+            clampDelayMs(Date.now() + entry.loop.idleIntervalMs),
+          );
+          break;
+        }
+
+        if (
+          !workerModeActive ||
+          workerOrgId !== organizationId ||
+          controller.signal.aborted ||
+          workerStopController !== controller
+        ) {
+          break;
+        }
+        if (entry.wakeRequested) continue;
+
+        if (!entry.loop.nextWakeAt) {
+          entry.consecutiveEmptyImmediateWakes = 0;
+          break;
+        }
+
+        let wakeAt: Date | null = null;
+        try {
+          wakeAt = await entry.loop.nextWakeAt({
+            db: connection.db,
+            organizationId,
+            ports,
+          });
+        } catch (error) {
+          console.error(
+            `Worker loop ${entry.loop.plugin}:${entry.loop.id} nextWakeAt failed; will retry`,
+            error instanceof Error ? error.message : "unknown error",
+          );
+          armLoopTimer(
+            entry,
+            controller,
+            clampDelayMs(Date.now() + entry.loop.idleIntervalMs),
+          );
+          break;
+        }
+
+        if (
+          !workerModeActive ||
+          workerOrgId !== organizationId ||
+          controller.signal.aborted ||
+          workerStopController !== controller
+        ) {
+          break;
+        }
+        if (entry.wakeRequested) continue;
+
+        if (!wakeAt) {
+          entry.consecutiveEmptyImmediateWakes = 0;
+          break;
+        }
+
+        const targetMs = wakeAt.getTime();
+        const nowMs = Date.now();
+        if (targetMs <= nowMs) {
+          if (anyWorked) {
+            entry.consecutiveEmptyImmediateWakes = 0;
+            armLoopTimer(entry, controller, 0);
+          } else {
+            entry.consecutiveEmptyImmediateWakes += 1;
+            if (entry.consecutiveEmptyImmediateWakes === 1) {
+              armLoopTimer(entry, controller, 1);
+            } else {
+              armLoopTimer(
+                entry,
+                controller,
+                clampDelayMs(nowMs + entry.loop.idleIntervalMs),
+              );
+            }
+          }
+          break;
+        }
+
+        entry.consecutiveEmptyImmediateWakes = 0;
+        armLoopTimer(entry, controller, clampDelayMs(targetMs, nowMs));
+        break;
+      }
+      })(),
+    ).finally(() => {
+      if (entry.inFlight === run) {
+        entry.inFlight = undefined;
+      }
+      workerInFlight.delete(run);
+    });
+    entry.inFlight = run;
+    workerInFlight.add(run);
+  };
+
+  dispatchMutationWakes = (event: CommittedMutationEvent) => {
+    const actionNames = collectWakeActionNames(event);
+    const appCatalogMutated = actionNames.some((name) =>
+      name.startsWith("workspace.app."),
+    );
+
+    if (appCatalogMutated) {
+      const prevEnabled = enabledAppsByOrg.get(event.organizationId);
+      const targetAppId = (event.input as { appId?: unknown } | null)?.appId;
+      invalidateEnabledApps(event.organizationId);
+
+      void refreshEnabledApps(event.organizationId)
+        .then((nextEnabled) =>
+          withoutActiveWorkerContext(() => {
+            if (jobModeActive && jobOrgId === event.organizationId) {
+              for (const entry of eventJobs.values()) {
+                const appId = appIdForPlugin(entry.job.plugin);
+                if (!appId) continue;
+                const isNowEnabled = nextEnabled.has(appId);
+                const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
+                if (!isNowEnabled) {
+                  clearJobTimer(entry);
+                } else if (
+                  !wasEnabled ||
+                  (event.action === "workspace.app.configure" &&
+                    targetAppId === appId)
+                ) {
+                  triggerJob(entry, entry.job.nextWakeAt ? "eval" : "boot");
+                }
+              }
+            }
+            if (
+              workerModeActive &&
+              workerOrgId === event.organizationId &&
+              workerStopController &&
+              !workerStopController.signal.aborted
+            ) {
+              for (const entry of eventLoops.values()) {
+                const appId = appIdForPlugin(entry.loop.plugin);
+                if (!appId) continue;
+                const isNowEnabled = nextEnabled.has(appId);
+                const wasEnabled = prevEnabled ? prevEnabled.has(appId) : false;
+                if (!isNowEnabled) {
+                  clearLoopTimer(entry);
+                } else if (
+                  !wasEnabled ||
+                  (event.action === "workspace.app.configure" &&
+                    targetAppId === appId)
+                ) {
+                  triggerLoop(entry, workerStopController);
+                }
+              }
+            }
+          }),
+        )
+        .catch(() => {});
+    }
+
+    const activeLoopKey = activeWorkerLoopStorage.getStore();
+    const wakeSpecificLoop = (key: string) => {
+      if (
+        !workerModeActive ||
+        workerOrgId !== event.organizationId ||
+        !workerStopController ||
+        workerStopController.signal.aborted ||
+        key === activeLoopKey
+      ) {
+        return;
+      }
+      const entry = eventLoops.get(key);
+      if (entry) triggerLoop(entry, workerStopController);
+    };
+
+    const routedActionNames: string[] = [];
+    for (const actionName of actionNames) {
+      if (WORKER_STEP_ACTIONS.has(actionName)) {
+        continue;
+      }
+      if (
+        actionName === "agents.worker.tickHeartbeats" ||
+        actionName === "agents.worker.enqueueFromEvent"
+      ) {
+        const enqueued = (event.result as { enqueued?: unknown } | null)
+          ?.enqueued;
+        if (typeof enqueued === "number" && enqueued > 0) {
+          wakeSpecificLoop("agents:agent-runs");
+        }
+        continue;
+      }
+      if (actionName === "remote-plugins.app.worker.enqueueEvent") {
+        const enqueued = (event.result as { enqueued?: unknown } | null)
+          ?.enqueued;
+        if (typeof enqueued === "number" && enqueued > 0) {
+          wakeSpecificLoop("remote-plugins:external-app-webhooks");
+        }
+        continue;
+      }
+      if (actionName === "workspace.notificationDelivery.enqueue") {
+        wakeSpecificLoop("workspace:notification-delivery");
+        continue;
+      }
+      routedActionNames.push(actionName);
+    }
+
+    if (!routedActionNames.length) return;
+
+    const prefixes = new Set(
+      routedActionNames.map((name) => name.split(".")[0] ?? "").filter(Boolean),
+    );
+
+    const activeJobAction = activeScheduledJobStorage.getStore();
+    if (jobModeActive && jobOrgId === event.organizationId) {
+      for (const entry of eventJobs.values()) {
+        if (entry.job.action === activeJobAction) continue;
+        if (!prefixes.has(entry.job.plugin)) continue;
+        if (entry.job.plugin === "calendar") {
+          entry.lastRunAtGen += 1;
+          entry.lastRunAt = undefined;
+        }
+        if (entry.job.nextWakeAt) {
+          triggerJob(entry, "eval");
+        }
+      }
+    }
+
+    if (
+      workerModeActive &&
+      workerOrgId === event.organizationId &&
+      workerStopController &&
+      !workerStopController.signal.aborted
+    ) {
+      for (const entry of eventLoops.values()) {
+        const loopKey = `${entry.loop.plugin}:${entry.loop.id}`;
+        if (loopKey === activeLoopKey) continue;
+        const matches =
+          prefixes.has(entry.loop.plugin) ||
+          routedActionNames.some((name) => entry.loop.wakeActions?.includes(name));
+        if (matches) {
+          triggerLoop(entry, workerStopController);
+        }
+      }
+    }
+  };
+
   const workers = {
     list: () => workersRegistry.list(),
     inspect: (organizationId?: string) =>
@@ -125,8 +887,12 @@ export function createPlatform(
         },
         workersRegistry.list(),
       ),
-    start(organizationId: string, options: { signal?: AbortSignal } = {}) {
+    start(
+      organizationId: string,
+      options: { signal?: AbortSignal; mode?: OutboxMode } = {},
+    ) {
       if (workerStopController || !workersRegistry.list().length) return;
+      const mode = options.mode ?? "poll";
       const controller = new AbortController();
       workerStopController = controller;
       const onExternalAbort = () => controller.abort();
@@ -144,75 +910,96 @@ export function createPlatform(
         { once: true },
       );
 
-      for (const loop of workersRegistry.list()) {
-        let timer: NodeJS.Timeout | undefined;
-        let lastWarning: string | null = null;
-        const scheduleNext = (delayMs: number) => {
-          if (controller.signal.aborted || workerStopController !== controller) {
-            return;
-          }
-          timer = setTimeout(tick, delayMs).unref();
-          workerTimers.add(timer);
-        };
-        const tick = () => {
-          if (timer) {
-            workerTimers.delete(timer);
-            timer = undefined;
-          }
-          if (controller.signal.aborted || workerStopController !== controller) {
-            return;
-          }
-          let nextDelay = loop.idleIntervalMs;
-          const run = (async () => {
-            const enabled = await isAppEnabled(
-              connection.db,
-              organizationId,
-              loop.plugin,
-            );
-            if (!enabled) {
-              lastWarning = null;
+      if (mode === "poll") {
+        for (const loop of workersRegistry.list()) {
+          let timer: NodeJS.Timeout | undefined;
+          let lastWarning: string | null = null;
+          const scheduleNext = (delayMs: number) => {
+            if (controller.signal.aborted || workerStopController !== controller) {
               return;
             }
-            const readiness = loop.readiness
-              ? loop.readiness({ ports })
-              : ({ ready: true } as const);
-            if (!readiness.ready) {
-              if (lastWarning !== readiness.reason) {
-                lastWarning = readiness.reason;
-                console.warn(
-                  `Worker loop ${loop.plugin}:${loop.id} skipped: ${readiness.reason}`,
-                );
-              }
+            timer = scheduleUnrefTimeout(tick, delayMs);
+            workerTimers.add(timer);
+          };
+          const tick = () => {
+            if (timer) {
+              workerTimers.delete(timer);
+              timer = undefined;
+            }
+            if (controller.signal.aborted || workerStopController !== controller) {
               return;
             }
-            lastWarning = null;
-            const worked = await loop.runOnce({
-              db: connection.db,
-              runtime,
-              ports,
-              organizationId,
-              signal: controller.signal,
-            });
-            nextDelay = worked ? loop.busyIntervalMs : loop.idleIntervalMs;
-          })()
-            .catch((error) => {
-              console.error(
-                `Worker loop ${loop.plugin}:${loop.id} failed; will retry`,
-                error instanceof Error ? error.message : "unknown error",
+            let nextDelay = loop.idleIntervalMs;
+            const run = (async () => {
+              const enabled = await isAppEnabled(
+                connection.db,
+                organizationId,
+                loop.plugin,
               );
-            })
-            .finally(() => {
-              workerInFlight.delete(run);
-              scheduleNext(nextDelay);
-            });
-          workerInFlight.add(run);
+              if (!enabled) {
+                lastWarning = null;
+                return;
+              }
+              const readiness = loop.readiness
+                ? loop.readiness({ ports })
+                : ({ ready: true } as const);
+              if (!readiness.ready) {
+                if (lastWarning !== readiness.reason) {
+                  lastWarning = readiness.reason;
+                  console.warn(
+                    `Worker loop ${loop.plugin}:${loop.id} skipped: ${readiness.reason}`,
+                  );
+                }
+                return;
+              }
+              lastWarning = null;
+              const worked = await loop.runOnce({
+                db: connection.db,
+                runtime,
+                ports,
+                organizationId,
+                signal: controller.signal,
+              });
+              nextDelay = worked ? loop.busyIntervalMs : loop.idleIntervalMs;
+            })()
+              .catch((error) => {
+                console.error(
+                  `Worker loop ${loop.plugin}:${loop.id} failed; will retry`,
+                  error instanceof Error ? error.message : "unknown error",
+                );
+              })
+              .finally(() => {
+                workerInFlight.delete(run);
+                scheduleNext(nextDelay);
+              });
+            workerInFlight.add(run);
+          };
+          scheduleNext(0);
+        }
+        return;
+      }
+
+      workerModeActive = true;
+      workerOrgId = organizationId;
+      eventLoops.clear();
+      for (const loop of workersRegistry.list()) {
+        const entry: EventLoopEntry = {
+          loop,
+          timer: undefined,
+          inFlight: undefined,
+          wakeRequested: false,
+          lastWarning: null,
+          consecutiveEmptyImmediateWakes: 0,
         };
-        scheduleNext(0);
+        eventLoops.set(`${loop.plugin}:${loop.id}`, entry);
+        triggerLoop(entry, controller);
       }
     },
     async stop() {
       const controller = workerStopController;
       workerStopController = undefined;
+      workerModeActive = false;
+      workerOrgId = undefined;
       if (controller && !controller.signal.aborted) {
         controller.abort();
       }
@@ -220,7 +1007,13 @@ export function createPlatform(
         clearTimeout(timer);
       }
       workerTimers.clear();
+      for (const entry of eventLoops.values()) {
+        entry.timer = undefined;
+        entry.wakeRequested = false;
+      }
+      eventLoops.clear();
       await Promise.allSettled([...workerInFlight]);
+      invalidateEnabledApps();
     },
   };
   return {
@@ -286,6 +1079,11 @@ export function createPlatform(
             );
           }
         });
+        try {
+          bus.notify?.();
+        } catch {
+          // Best effort: never fail migrate() if outbox wake errors.
+        }
       });
     },
   };

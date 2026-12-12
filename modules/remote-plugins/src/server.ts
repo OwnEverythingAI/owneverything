@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
@@ -63,7 +63,12 @@ import {
   runScope,
   type RemotePluginRolePermissions,
 } from "./policy.ts";
-import { plugins, runs } from "./schema.ts";
+import {
+  externalAppDeliveries,
+  externalToolExecutions,
+  plugins,
+  runs,
+} from "./schema.ts";
 import {
   runExternalToolWorkerStep,
   runRemotePluginsOnce,
@@ -270,6 +275,37 @@ export function createRemotePluginsServerPlugin(
           "Execute queued external tool writes outside Postgres transactions and publish completion events.",
         idleIntervalMs: 1000,
         busyIntervalMs: 100,
+        wakeActions: ["workspace.externalTool.invoke"],
+        async nextWakeAt({ db, organizationId }) {
+          const [queued] = await db
+            .select({ id: externalToolExecutions.id })
+            .from(externalToolExecutions)
+            .where(
+              and(
+                eq(externalToolExecutions.organizationId, organizationId),
+                eq(externalToolExecutions.status, "queued"),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+
+          const [row] = await db
+            .select({
+              nextLease: sql<Date | string | null>`min(${externalToolExecutions.leaseExpiresAt})`,
+            })
+            .from(externalToolExecutions)
+            .where(
+              and(
+                eq(externalToolExecutions.organizationId, organizationId),
+                eq(externalToolExecutions.status, "running"),
+                isNotNull(externalToolExecutions.leaseExpiresAt),
+              ),
+            );
+          const raw = row?.nextLease;
+          if (!raw) return null;
+          const parsed = raw instanceof Date ? raw : new Date(raw);
+          return Number.isNaN(parsed.getTime()) ? null : parsed;
+        },
         runOnce({ db, organizationId, signal }) {
           return runExternalToolWorkerStep({
             db,
@@ -308,6 +344,42 @@ export function createRemotePluginsServerPlugin(
             };
           }
           return { ready: true };
+        },
+        async nextWakeAt({ db, organizationId }) {
+          if (!externalAppGatewayUrl) return null;
+          const [queued] = await db
+            .select({ id: externalAppDeliveries.id })
+            .from(externalAppDeliveries)
+            .where(
+              and(
+                eq(externalAppDeliveries.organizationId, organizationId),
+                eq(externalAppDeliveries.status, "queued"),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+
+          const [row] = await db
+            .select({
+              nextAttempt: sql<Date | string | null>`min(${externalAppDeliveries.nextAttemptAt}) filter (where ${externalAppDeliveries.status} = 'failed')`,
+              nextLease: sql<Date | string | null>`min(${externalAppDeliveries.leaseExpiresAt}) filter (where ${externalAppDeliveries.status} = 'delivering' and ${externalAppDeliveries.leaseExpiresAt} is not null)`,
+            })
+            .from(externalAppDeliveries)
+            .where(
+              and(
+                eq(externalAppDeliveries.organizationId, organizationId),
+                inArray(externalAppDeliveries.status, ["failed", "delivering"]),
+              ),
+            );
+          const candidates = [row?.nextAttempt, row?.nextLease]
+            .map((raw) => {
+              if (!raw) return Number.NaN;
+              return raw instanceof Date
+                ? raw.getTime()
+                : new Date(raw).getTime();
+            })
+            .filter((ms) => !Number.isNaN(ms));
+          return candidates.length ? new Date(Math.min(...candidates)) : null;
         },
         runOnce({ runtime, organizationId, signal }) {
           if (!externalAppGatewayUrl) return Promise.resolve(false);
@@ -348,6 +420,24 @@ export function createRemotePluginsServerPlugin(
             };
           }
           return { ready: true };
+        },
+        async nextWakeAt({ db, organizationId }) {
+          const [row] = await db
+            .select({
+              nextLease: sql<Date | string | null>`min(${runs.leaseExpiresAt})`,
+            })
+            .from(runs)
+            .where(
+              and(
+                eq(runs.organizationId, organizationId),
+                inArray(runs.status, ["leased", "running"]),
+                isNotNull(runs.leaseExpiresAt),
+              ),
+            );
+          const raw = row?.nextLease;
+          if (!raw) return null;
+          const parsed = raw instanceof Date ? raw : new Date(raw);
+          return Number.isNaN(parsed.getTime()) ? null : parsed;
         },
         runOnce({ runtime, ports: loopPorts, organizationId }) {
           const adapter = loopPorts.get(RemotePluginRuntimePort);

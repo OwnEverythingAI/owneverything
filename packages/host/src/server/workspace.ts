@@ -56,10 +56,14 @@ export function getWorkspace() {
     if (workspace) {
       const platform = workspace.platform;
       if (process.env["OWNEVERYTHING_EMBEDDED_WORKER"] !== "0") {
-        platform.events.start();
-        platform.jobs.start(workspace.config.organizationId);
+        platform.events.start({ mode: "event-driven" });
+        platform.jobs.start(workspace.config.organizationId, {
+          mode: "event-driven",
+        });
         if (process.env["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"] !== "0") {
-          platform.workers.start(workspace.config.organizationId);
+          platform.workers.start(workspace.config.organizationId, {
+            mode: "event-driven",
+          });
         }
       }
       // Close the pool on shutdown too; open connections otherwise keep the process alive.

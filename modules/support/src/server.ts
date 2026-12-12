@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gt, ilike, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, ilike, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
@@ -32,7 +32,7 @@ import {
 import { prompts } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import { migrateSupport } from "./migrate.ts";
-import { tickets, notes } from "./schema.ts";
+import { messages, tickets, notes } from "./schema.ts";
 import { installBulkTickets } from "./bulk-tickets.ts";
 import {
   currentDesk,
@@ -107,6 +107,38 @@ export const createSupportServerPlugin = (
         if (!ports.get(EmailOutboundPort))
           return { ready: false, reason: "No email adapter is composed" };
         return { ready: true };
+      },
+      async nextWakeAt({ db, organizationId, ports }) {
+        if (!config.rolePermissions || !ports.get(EmailOutboundPort)) {
+          return null;
+        }
+        const [queued] = await db
+          .select({ id: messages.id })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, organizationId),
+              eq(messages.status, "queued"),
+            ),
+          )
+          .limit(1);
+        if (queued) return new Date(0);
+
+        const [row] = await db
+          .select({
+            nextLease: sql<string | null>`min(${messages.leaseExpiresAt})`,
+          })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, organizationId),
+              eq(messages.status, "sending"),
+              isNotNull(messages.leaseExpiresAt),
+            ),
+          );
+        if (!row?.nextLease) return null;
+        const ms = Date.parse(row.nextLease);
+        return Number.isNaN(ms) ? null : new Date(ms);
       },
       runOnce: ({ runtime, db, ports, organizationId, signal }) =>
         runSupportEmailOnce({ runtime, db, ports }, organizationId, { signal }),

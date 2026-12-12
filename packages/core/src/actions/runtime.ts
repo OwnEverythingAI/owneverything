@@ -641,6 +641,17 @@ export class ActionRuntime {
     }
     if (
       !replayed &&
+      (action.mutation || Boolean(pendingApprovalId)) &&
+      this.bus?.notify
+    ) {
+      try {
+        this.bus.notify();
+      } catch {
+        // Best effort: never fail a committed action if outbox wake errors.
+      }
+    }
+    if (
+      !replayed &&
       (action.mutation || pendingApprovalId) &&
       this.#onMutationCommitted
     ) {

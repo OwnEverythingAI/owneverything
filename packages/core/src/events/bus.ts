@@ -14,6 +14,11 @@ export interface EventBus {
   publish<P>(event: EventEnvelope<P>, options?: PublishOptions): Promise<void>;
   /** Register a handler for an event type. Returns a handle to unsubscribe. */
   subscribe<P = unknown>(type: string, handler: EventHandler<P>): Subscription;
+  /**
+   * Wake an event-driven bus after an outbox insert commits. Optional so
+   * in-memory and test buses need not implement it.
+   */
+  notify?(): void;
 }
 
 export interface PublishOptions {

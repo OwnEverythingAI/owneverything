@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import {
   BuiltinAgentRunnerPort,
   CliAgentRunnerPort,
@@ -27,7 +27,7 @@ import { installManagement } from "./management.ts";
 import { installManagedActions } from "./managed-actions.ts";
 import { runManagedAgentOnce } from "./managed-worker.ts";
 import { credentialKey, openCredential } from "./credentials.ts";
-import { connections } from "./schema.ts";
+import { connections, profiles, runs } from "./schema.ts";
 import { installTemplateActions } from "./templates.ts";
 import {
   createBuiltinAgentRunner,
@@ -233,8 +233,50 @@ export function createAgentsServerPlugin(
                 reason: "OWNEVERYTHING_AGENT_ENCRYPTION_KEY is not configured",
               };
         },
-        runOnce({ runtime, db, ports: loopPorts, organizationId, workerId }) {
-          if (!encryptionKey) return Promise.resolve(false);
+        async nextWakeAt({ db, organizationId }) {
+          const [row] = await db
+            .select({
+              hasQueued: sql<boolean>`coalesce(bool_or(${connections.status} = 'queued'), false)`,
+              nextCheckAt: sql<string | null>`min(case when ${connections.status} = 'checking' then ${connections.leaseExpiresAt} else null end)`,
+            })
+            .from(connections)
+            .where(
+              and(
+                eq(connections.organizationId, organizationId),
+                or(
+                  eq(connections.status, "queued"),
+                  and(
+                    eq(connections.status, "checking"),
+                    isNotNull(connections.leaseExpiresAt),
+                  ),
+                ),
+              ),
+            );
+          if (row?.hasQueued) return new Date(0);
+          if (!row?.nextCheckAt) return null;
+          const ms = Date.parse(row.nextCheckAt);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
+        async runOnce({ runtime, db, ports: loopPorts, organizationId, workerId }) {
+          if (!encryptionKey) return false;
+          const nowIso = new Date().toISOString();
+          const [active] = await db
+            .select({ id: connections.id })
+            .from(connections)
+            .where(
+              and(
+                eq(connections.organizationId, organizationId),
+                or(
+                  eq(connections.status, "queued"),
+                  and(
+                    eq(connections.status, "checking"),
+                    lt(connections.leaseExpiresAt, nowIso),
+                  ),
+                ),
+              ),
+            )
+            .limit(1);
+          if (!active) return false;
           return runManagedAgentOnce(
             { runtime, db, ports: loopPorts },
             organizationId,
@@ -250,6 +292,23 @@ export function createAgentsServerPlugin(
           "Dispatch queued agent runs across builtin, webhook, and CLI runners.",
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
+        async nextWakeAt({ db, organizationId }) {
+          const [row] = await db
+            .select({
+              nextAt: sql<string | null>`min(${runs.leaseExpiresAt})`,
+            })
+            .from(runs)
+            .where(
+              and(
+                eq(runs.organizationId, organizationId),
+                eq(runs.status, "running"),
+                isNotNull(runs.leaseExpiresAt),
+              ),
+            );
+          if (!row?.nextAt) return null;
+          const ms = Date.parse(row.nextAt);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
         runOnce({ runtime, db, ports: loopPorts, organizationId, signal }) {
           activeDb = db;
           return runAgentRunOnce(
@@ -271,6 +330,23 @@ export function createAgentsServerPlugin(
         description: "Enqueue scheduled heartbeat runs for agents.",
         idleIntervalMs: 15000,
         busyIntervalMs: 1000,
+        async nextWakeAt({ db, organizationId }) {
+          const [row] = await db
+            .select({
+              nextAt: sql<string | null>`min(${profiles.nextHeartbeatAt})`,
+            })
+            .from(profiles)
+            .where(
+              and(
+                eq(profiles.organizationId, organizationId),
+                isNull(profiles.pausedAt),
+                isNotNull(profiles.nextHeartbeatAt),
+              ),
+            );
+          if (!row?.nextAt) return null;
+          const ms = Date.parse(row.nextAt);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
         runOnce({ runtime, organizationId }) {
           return runAgentHeartbeatsOnce({ runtime }, organizationId);
         },
