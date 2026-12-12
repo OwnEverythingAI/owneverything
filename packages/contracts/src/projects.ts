@@ -212,7 +212,9 @@ export const TaskRecord = CreateTask.extend({
   triageState: TriageState.nullable(),
 }).strip();
 export type ProjectTask = z.infer<typeof TaskRecord>;
-export const ListTasks = ListRecords.extend({ projectId: RecordId });
+export const ListTasks = ListRecords.extend({
+  projectId: RecordId.optional(),
+});
 
 /* ---- Workflows (ADR 0046, configured under ADR 0015) ---- */
 export const WorkflowStatus = z.strictObject({

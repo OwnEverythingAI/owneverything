@@ -587,23 +587,36 @@ export const serverPlugin: ServerPlugin = {
     });
     actions.register("projects", {
       name: "projects.task.list",
-      description: "List a project’s tasks by ID; use after to paginate.",
+      description:
+        "List tasks by ID, optionally filtered by project; use after to paginate.",
       permission: "project:read",
       mutation: false,
       riskTier: "read",
+      agent: { defaults: { limit: 20 } },
       input: ListTasks,
       output: z.array(TaskRecord),
-      authorize: (input, ctx) => managedProject(ctx, input.projectId),
+      authorize: async (input, ctx) => {
+        if (input.projectId) {
+          await managedProject(ctx, input.projectId);
+          return;
+        }
+        if (await isManagedAgent(ctx)) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Managed agents must list one granted project",
+          );
+        }
+      },
       handler: (input, ctx) =>
-          readTasks(
-            ctx.tx,
-            ctx.organizationId,
-            and(
-              eq(tasks.projectId, input.projectId),
-              input.after ? gt(tasks.id, input.after) : undefined,
-            ),
-            input.limit,
+        readTasks(
+          ctx.tx,
+          ctx.organizationId,
+          and(
+            input.projectId ? eq(tasks.projectId, input.projectId) : undefined,
+            input.after ? gt(tasks.id, input.after) : undefined,
           ),
+          input.limit,
+        ),
     });
     actions.register("projects", {
       name: "projects.onboarding.template",

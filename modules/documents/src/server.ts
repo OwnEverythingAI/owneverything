@@ -48,7 +48,7 @@ import {
 import { prompts } from "./ask-ai.ts";
 import { manifest } from "./index.ts";
 import { migrateDocuments } from "./migrate.ts";
-import { document, member, space } from "./access.ts";
+import { document, member, readableSpace, space } from "./access.ts";
 import { registerBacklinks } from "./backlinks.ts";
 import { registerComments } from "./comments.ts";
 import { rankBetween } from "./position.ts";
@@ -712,43 +712,67 @@ export const serverPlugin: ServerPlugin = {
     });
     actions.register("documents", {
       name: "documents.document.list",
-      description: "Search titles and page text within an accessible space",
+      description:
+        "List or search documents by ID, optionally filtered by space; omit spaceId to list across all accessible spaces.",
       permission: "documents:read",
       mutation: false,
       riskTier: "read",
+      agent: { defaults: { limit: 20 } },
       input: ListDocuments,
       output: z.array(DocumentRecord),
       authorize: async (i, c) => {
-        await space(i.spaceId, c);
+        if (i.spaceId) {
+          await space(i.spaceId, c);
+          return;
+        }
+        if (c.actor.kind === "agent") {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Managed agents must list one granted space",
+          );
+        }
+        await member(c);
       },
       handler: async (i, c) => {
         const query = i.query.replace(/[\\%_]/g, "\\$&");
+        const filters = and(
+          eq(documents.organizationId, c.organizationId),
+          i.spaceId ? eq(documents.spaceId, i.spaceId) : undefined,
+          c.actor.kind === "agent" ? eq(documents.kind, "page") : undefined,
+          i.after ? gt(documents.id, i.after) : undefined,
+          i.folder !== undefined ? eq(documents.folder, i.folder) : undefined,
+          query
+            ? or(
+                ilike(documents.title, `%${query}%`),
+                ilike(documents.body, `%${query}%`),
+              )
+            : undefined,
+        );
+        if (i.spaceId) {
+          return (
+            await c.tx
+              .select()
+              .from(documents)
+              .where(filters)
+              .orderBy(documents.id)
+              .limit(i.limit)
+          ).map((d) => DocumentRecord.parse(d));
+        }
         return (
           await c.tx
-            .select()
+            .select({ document: documents })
             .from(documents)
-            .where(
+            .innerJoin(
+              spaces,
               and(
-                eq(documents.organizationId, c.organizationId),
-                eq(documents.spaceId, i.spaceId),
-                c.actor.kind === "agent"
-                  ? eq(documents.kind, "page")
-                  : undefined,
-                i.after ? gt(documents.id, i.after) : undefined,
-                i.folder !== undefined
-                  ? eq(documents.folder, i.folder)
-                  : undefined,
-                query
-                  ? or(
-                      ilike(documents.title, `%${query}%`),
-                      ilike(documents.body, `%${query}%`),
-                    )
-                  : undefined,
+                eq(spaces.organizationId, documents.organizationId),
+                eq(spaces.id, documents.spaceId),
               ),
             )
+            .where(and(filters, readableSpace(c.actor.id)))
             .orderBy(documents.id)
             .limit(i.limit)
-        ).map((d) => DocumentRecord.parse(d));
+        ).map(({ document: d }) => DocumentRecord.parse(d));
       },
     });
     actions.register("documents", {
