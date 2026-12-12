@@ -150,6 +150,8 @@ test(
           OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS: "",
           OWNEVERYTHING_NANGO_URL: "",
           OWNEVERYTHING_NANGO_SECRET_KEY: "",
+          OWNEVERYTHING_SANDBOX_URL: "",
+          OWNEVERYTHING_SANDBOX_TOKEN: "",
           OWNEVERYTHING_AGENTMAIL_API_URL: "",
           OWNEVERYTHING_PUBLIC_URL: "not-a-valid-url",
         },
@@ -279,6 +281,49 @@ test("default composition exposes core workspace directory actions to every role
   } finally {
     await platform.close();
   }
+});
+
+test("defaultPlugins composes cleanly and leaves ScriptRunnerPort unbound when sandbox env vars are unset", async () => {
+  const execFileAsync = promisify(execFile);
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "-e",
+      `
+        import { ScriptRunnerPort } from "@owneverything/contracts";
+        import { composePlatform } from "@owneverything/testing";
+        import { defaultPlugins } from "./src/server/platform.ts";
+        const platform = composePlatform(defaultPlugins);
+        try {
+          console.log(JSON.stringify({
+            hasCloudSandboxPlugin: Boolean(platform.ports.plugins.get("cloud-sandbox")),
+            hasScriptRunnerPort: platform.ports.get(ScriptRunnerPort) !== undefined,
+          }));
+        } finally {
+          await platform.close();
+        }
+      `,
+    ],
+    {
+      cwd: new URL("../..", import.meta.url),
+      env: {
+        ...process.env,
+        OWNEVERYTHING_SANDBOX_URL: "",
+        OWNEVERYTHING_SANDBOX_TOKEN: "",
+      },
+    },
+  );
+  const parsed = JSON.parse(stdout.trim().split("\n").pop()!) as {
+    hasCloudSandboxPlugin: boolean;
+    hasScriptRunnerPort: boolean;
+  };
+  assert.deepEqual(parsed, {
+    hasCloudSandboxPlugin: true,
+    hasScriptRunnerPort: false,
+  });
 });
 
 test("the harness default role map matches the reference installation's map", () => {

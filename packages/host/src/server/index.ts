@@ -76,6 +76,15 @@ export {
 } from "./slack-interactions.ts";
 export { healthResponse, type Health } from "./health.ts";
 export {
+  CLOUD_SANDBOX_COMMANDS,
+  DEFAULT_CLOUD_SANDBOX_TIMEOUT_MS,
+  MAX_CLOUD_SANDBOX_TIMEOUT_MS,
+  createCloudScriptRunner,
+  createCloudScriptRunnerPlugin,
+  type CloudSandboxCommand,
+  type CloudScriptRunnerConfig,
+} from "./cloud-sandbox.ts";
+export {
   LIVE_EVENTS_CHANNEL,
   MAX_NOTIFY_BYTES,
   LiveEventsBroker,

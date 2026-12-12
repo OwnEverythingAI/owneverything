@@ -12,6 +12,7 @@ import {
 } from "@owneverything/core";
 import {
   corePlugins,
+  createCloudScriptRunnerPlugin,
   createPlatform as createHostPlatform,
   slackApprovalDeliveryPlugin,
 } from "@owneverything/host/server";
@@ -113,6 +114,9 @@ const agentMailApiUrl = process.env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
 const approvalsInboxUrl = safePublicUrl(rawPublicUrl, "/approvals");
 const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
 const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
+const sandboxUrl = process.env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
+const sandboxToken = process.env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
+const isProd = process.env["NODE_ENV"] === "production";
 
 /**
  * One list for web, CLI and worker; customer hosts append their policy plugins here.
@@ -209,6 +213,14 @@ export const defaultPlugins: readonly ServerPlugin[] = [
         }
       : undefined,
   ),
+  createCloudScriptRunnerPlugin({
+    ...(sandboxUrl ? { endpointUrl: sandboxUrl } : {}),
+    ...(sandboxToken ? { token: sandboxToken } : {}),
+    allowLoopbackHttp: !isProd,
+    allowPrivateNetwork: !isProd,
+    allowHttp: !isProd,
+    useEnvAllowedPrivateHosts: true,
+  }),
 ];
 
 /** The customer composition root passes its own explicit list; later overrides must name their targets. */
