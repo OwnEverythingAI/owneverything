@@ -1,6 +1,10 @@
 import { agentCredentials, managedAgents, managedAgentGrants, runCredentials } from "../workspace/agent-schema.ts";
 import { mcpOauthClients, mcpOauthCodes, personalMcpTokens } from "../workspace/personal-token-schema.ts";
 import { workspaceApps } from "../workspace/app-schema.ts";
+import {
+  workspaceCustomModules,
+  workspaceCustomRecords,
+} from "../workspace/custom-module-schema.ts";
 import { workspaceApprovals } from "../workspace/approval-schema.ts";
 import { workspaceConnections } from "../workspace/connection-schema.ts";
 import { workspaceExternalLinks } from "../workspace/external-links-schema.ts";
@@ -56,6 +60,8 @@ export { workspaceExternalLinks };
 
 export const coreSchema = {
   workspaceApps,
+  workspaceCustomModules,
+  workspaceCustomRecords,
   workspaceApprovals,
   workspaceConnections,
   workspaceExternalLinks,

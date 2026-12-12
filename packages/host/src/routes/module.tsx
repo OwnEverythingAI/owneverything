@@ -7,6 +7,7 @@ import { useEmbedRenderer } from "../embeds/embed-renderer.tsx";
 import { useRecordMentionAdapter } from "../records/mention-adapter.tsx";
 import { useConfirmation } from "../shell/workspace-confirmations.tsx";
 import { WorkspaceDialog } from "../shell/workspace-dialog.tsx";
+import type { CustomModuleSummary } from "@owneverything/contracts";
 import {
   findModule as findEnabledModule,
   useHostContext,
@@ -18,8 +19,9 @@ function findModule(
   host: WebHost,
   name: string,
   enabledApps?: readonly string[],
+  customModules?: readonly CustomModuleSummary[],
 ) {
-  const module = findEnabledModule(host, name, enabledApps);
+  const module = findEnabledModule(host, name, enabledApps, customModules);
   if (!module) throw notFound();
   return module;
 }
@@ -33,7 +35,12 @@ export const moduleRoute = {
     params: { module: string };
     context: HostRouteContext;
   }) => {
-    findModule(context.host, params.module, context.workspace.enabledApps);
+    findModule(
+      context.host,
+      params.module,
+      context.workspace.enabledApps,
+      context.workspace.customModules,
+    );
   },
   head: ({
     params,
@@ -44,7 +51,7 @@ export const moduleRoute = {
   }) => ({
     meta: [
       {
-        title: `${findModule(match.context.host, params.module, match.context.workspace.enabledApps).title} · OwnEverything`,
+        title: `${findModule(match.context.host, params.module, match.context.workspace.enabledApps, match.context.workspace.customModules).title} · OwnEverything`,
       },
     ],
   }),
@@ -61,7 +68,12 @@ function ModulePage() {
   const actions = useActionClient();
   const embedRenderer = useEmbedRenderer(records);
   const recordMentions = useRecordMentionAdapter(records);
-  const Page = findModule(host, module, workspace.enabledApps).component;
+  const Page = findModule(
+    host,
+    module,
+    workspace.enabledApps,
+    workspace.customModules,
+  ).component;
   return (
     <Page
       Dialog={WorkspaceDialog}

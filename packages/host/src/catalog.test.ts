@@ -180,6 +180,7 @@ test("CatalogContent SSR renders read-only for demo and non-owners, and controls
     access: false,
     permissions: [],
     enabledApps: [...STARTER_APP_IDS],
+    customModules: [],
   };
 
   const demoHtml = renderToStaticMarkup(
@@ -547,6 +548,7 @@ test("CatalogContent SSR keeps the view in view state and names it in the worksp
     access: false,
     permissions: [],
     enabledApps: [...STARTER_APP_IDS],
+    customModules: [],
   };
   const render = (view: unknown) =>
     renderToStaticMarkup(
@@ -608,6 +610,7 @@ test("CatalogContent SSR renders the integration library with every pack and its
         access: false,
         permissions: [],
         enabledApps: [...STARTER_APP_IDS],
+        customModules: [],
       },
       Dialog: "dialog",
       navigation: { render: () => null, close() {} },
