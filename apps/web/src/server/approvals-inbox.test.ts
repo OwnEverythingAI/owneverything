@@ -620,8 +620,8 @@ test(
           try {
             const { tools } = await client.listTools();
             assert.ok(
-              tools.length >= 10 && tools.length <= 40,
-              `Expected 10-40 starter tools for ${role}, got ${tools.length}: ${tools.map((t) => t.name).join(", ")}`,
+              tools.length >= 10 && tools.length <= 45,
+              `Expected 10-45 starter tools for ${role}, got ${tools.length}: ${tools.map((t) => t.name).join(", ")}`,
             );
             const argsByTool: Record<string, Record<string, unknown>> = {
               workspace_company_list: {},
@@ -649,6 +649,21 @@ test(
               workspace_externalTool_list: {},
               workspace_externalTool_status: { executionId: randomUUID() },
               workspace_member_list: {},
+              workspace_approval_requestCheckpoint: {
+                retryKey: randomUUID(),
+                input: {
+                  checkpoint: {
+                    pipelineId: `pipeline-${role}`,
+                    stepIndex: 0,
+                    totalSteps: 1,
+                    stepTitle: "Verify checkpoint tool",
+                    commandPreview: "echo ok",
+                    remainingSteps: [],
+                    resumeContext: {},
+                  },
+                  reason: "Starter role scope check",
+                },
+              },
               projects_comment_create: {
                 retryKey: randomUUID(),
                 input: { taskId: task.id, body: `Comment by ${role}` },

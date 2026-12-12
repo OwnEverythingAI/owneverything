@@ -1,3 +1,4 @@
+import type { RunnerStepCheckpoint } from "@owneverything/contracts";
 import { sql } from "drizzle-orm";
 import {
   index,
@@ -47,6 +48,10 @@ export const workspaceApprovals = pgTable(
     executionReceiptKey: text("execution_receipt_key"),
     originalInput: jsonb("original_input"),
     editedBy: text("edited_by"),
+    checkpointJson: jsonb("checkpoint_json").$type<RunnerStepCheckpoint | null>(),
+    checkpointState: text("checkpoint_state", {
+      enum: ["awaiting_approval", "ready_to_resume", "resumed", "abandoned"],
+    }),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),

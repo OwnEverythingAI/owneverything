@@ -64,6 +64,8 @@ const WORKER_STEP_ACTIONS = new Set([
   "remote-plugins.worker.finish",
   "remote-plugins.app.worker.claimDelivery",
   "remote-plugins.app.worker.finishDelivery",
+  "automations.schedule.dispatch",
+  "automations.schedule.sweep",
 ]);
 
 function clampDelayMs(targetMs: number, nowMs = Date.now()): number {
@@ -90,6 +92,12 @@ function collectWakeActionNames(event: CommittedMutationEvent): string[] {
         }
       }
     }
+  } else if (
+    event.action === "automations.schedule.reportPaired" &&
+    typeof (event.result as { agentRunId?: unknown } | null)?.agentRunId ===
+      "string"
+  ) {
+    names.push("agents.run.trigger");
   }
   return [...new Set(names)];
 }

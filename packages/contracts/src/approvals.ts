@@ -58,6 +58,41 @@ export type PendingApprovalOutcome = z.infer<typeof PendingApprovalOutcome>;
 export const ApprovalStatus = z.enum(["pending", "approved", "rejected"]);
 export type ApprovalStatus = z.infer<typeof ApprovalStatus>;
 
+export const CheckpointState = z.enum([
+  "awaiting_approval",
+  "ready_to_resume",
+  "resumed",
+  "abandoned",
+]);
+export type CheckpointState = z.infer<typeof CheckpointState>;
+
+export const RunnerCheckpointStepKind = z.enum(["script", "cli", "action"]);
+export type RunnerCheckpointStepKind = z.infer<typeof RunnerCheckpointStepKind>;
+
+export const RunnerStepCheckpoint = z.strictObject({
+  pipelineId: z.string().min(1).max(200),
+  ownerUserId: z.string().min(1).max(200).optional(),
+  scheduleId: z.uuid().optional(),
+  scheduleRunId: z.uuid().optional(),
+  stepIndex: z.number().int().nonnegative(),
+  totalSteps: z.number().int().positive(),
+  stepTitle: z.string().min(1).max(200),
+  commandPreview: z.string().min(1).max(2000),
+  workingDir: z.string().max(500).nullable().optional(),
+  remainingSteps: z
+    .array(
+      z.strictObject({
+        stepIndex: z.number().int().nonnegative(),
+        title: z.string().min(1).max(200),
+        kind: RunnerCheckpointStepKind,
+        spec: z.record(z.string(), z.unknown()),
+      }),
+    )
+    .max(50),
+  resumeContext: z.record(z.string(), z.unknown()).default({}),
+});
+export type RunnerStepCheckpoint = z.infer<typeof RunnerStepCheckpoint>;
+
 /**
  * What approving a held request will do, described by the action that was
  * requested (ADR 0080). It is read when the approval is opened, from the
@@ -112,6 +147,10 @@ export const WorkspaceApproval = z.object({
    * must check the request another way before approving.
    */
   summaryUnavailable: z.boolean().optional(),
+  /** Present when the approval holds a resumable runner-step checkpoint. */
+  checkpoint: RunnerStepCheckpoint.nullable().optional(),
+  /** Lifecycle state of a resumable runner-step checkpoint. */
+  checkpointState: CheckpointState.nullable().optional(),
 });
 export type WorkspaceApproval = z.infer<typeof WorkspaceApproval>;
 
@@ -193,6 +232,41 @@ export const BatchApproveWorkspaceApprovalsResult = z.object({
 });
 export type BatchApproveWorkspaceApprovalsResult = z.infer<
   typeof BatchApproveWorkspaceApprovalsResult
+>;
+
+export const RequestApprovalCheckpoint = z.strictObject({
+  checkpoint: RunnerStepCheckpoint,
+  reason: z.string().trim().min(1).max(1000).optional(),
+});
+export type RequestApprovalCheckpoint = z.infer<
+  typeof RequestApprovalCheckpoint
+>;
+
+export const RequestApprovalCheckpointResult = z.strictObject({
+  status: z.literal("pending_approval"),
+  approvalId: z.uuid(),
+  version: z.number().int().positive(),
+});
+export type RequestApprovalCheckpointResult = z.infer<
+  typeof RequestApprovalCheckpointResult
+>;
+
+export const ClaimApprovalCheckpointResume = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+});
+export type ClaimApprovalCheckpointResume = z.infer<
+  typeof ClaimApprovalCheckpointResume
+>;
+
+export const ClaimApprovalCheckpointResumeResult = z.strictObject({
+  approvalId: z.uuid(),
+  version: z.number().int().positive(),
+  checkpoint: RunnerStepCheckpoint,
+  editedInput: z.unknown().optional(),
+});
+export type ClaimApprovalCheckpointResumeResult = z.infer<
+  typeof ClaimApprovalCheckpointResumeResult
 >;
 
 export const workspaceApprovalEvents = [

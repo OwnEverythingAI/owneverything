@@ -8,17 +8,22 @@ import {
   AutomationApprovalPort,
   BatchApproveWorkspaceApprovals,
   BatchApproveWorkspaceApprovalsResult,
+  ClaimApprovalCheckpointResume,
+  ClaimApprovalCheckpointResumeResult,
   CountWorkspaceApprovals,
   GetWorkspaceApproval,
   ListWorkspaceApprovals,
   RecordReference,
   RejectWorkspaceApproval,
+  RequestApprovalCheckpoint,
+  RequestApprovalCheckpointResult,
   WorkspaceApproval,
   WorkspaceApprovalPage,
   WorkspaceApprovalPendingCount,
   filterPermissionsByEnabledApps,
   type Actor,
   type BatchApproveResultItem,
+  type RunnerStepCheckpoint,
 } from "@owneverything/contracts";
 import {
   ActionError,
@@ -45,6 +50,8 @@ import { workspaceRole } from "./members.ts";
 
 export const APPROVAL_READ = "approval:read";
 export const APPROVAL_MANAGE = "approval:manage";
+export const APPROVAL_CHECKPOINT = "approval:checkpoint";
+export const RUNNER_STEP_CHECKPOINT_ACTION = "runner.step.checkpoint";
 
 type ApprovalRow = typeof workspaceApprovals.$inferSelect;
 type ApprovalView = z.infer<typeof WorkspaceApproval>;
@@ -88,6 +95,8 @@ function view(row: ApprovalRow): ApprovalView {
     executionReceiptKey: row.executionReceiptKey,
     ...(row.originalInput !== null ? { originalInput: row.originalInput } : {}),
     ...(row.editedBy !== null ? { editedBy: row.editedBy } : {}),
+    ...(row.checkpointJson !== null ? { checkpoint: row.checkpointJson } : {}),
+    ...(row.checkpointState !== null ? { checkpointState: row.checkpointState } : {}),
   };
 }
 
@@ -114,6 +123,7 @@ export function registerApprovalActions(
 ): void {
   /** Whether the requested action describes itself to a reviewer (ADR 0080). */
   function describesItself(actionName: string): boolean {
+    if (actionName === RUNNER_STEP_CHECKPOINT_ACTION) return true;
     try {
       return Boolean(actions.get(actionName).approvalSummary);
     } catch {
@@ -140,6 +150,31 @@ export function registerApprovalActions(
     ctx: ActionContext,
   ): Promise<Pick<ApprovalView, "summary" | "summaryUnavailable">> {
     if (row.status !== "pending" || !describesItself(row.action)) return {};
+    if (row.action === RUNNER_STEP_CHECKPOINT_ACTION) {
+      if (!ctx.permissions.includes(APPROVAL_CHECKPOINT)) return {};
+      const cp = row.checkpointJson;
+      if (!cp) return { summaryUnavailable: true };
+      return {
+        summary: ApprovalSummary.parse({
+          record: null,
+          fields: [
+            { label: "Step", value: cp.stepTitle.slice(0, 500) },
+            { label: "Progress", value: `${cp.stepIndex + 1} of ${cp.totalSteps}` },
+            {
+              label: "Working dir",
+              value: (cp.workingDir ?? "(default)").slice(0, 500),
+            },
+            {
+              label: "Remaining steps",
+              value: String(cp.remainingSteps.length),
+            },
+          ],
+          excerpt: cp.commandPreview.slice(0, 2000),
+          excerptCut: cp.commandPreview.length > 2000,
+          warning: null,
+        }),
+      };
+    }
     const action = actions.get(row.action);
     if (
       !ctx.permissions.includes(action.permission) ||
@@ -184,6 +219,96 @@ export function registerApprovalActions(
       );
     if (row.status !== "pending")
       throw new ActionError("CONFLICT", `Approval is already ${row.status}`);
+
+    if (row.action === RUNNER_STEP_CHECKPOINT_ACTION) {
+      if (!ctx.permissions.includes(APPROVAL_CHECKPOINT)) {
+        throw new ActionError(
+          "FORBIDDEN",
+          `Missing permission to approve action: ${APPROVAL_CHECKPOINT}`,
+        );
+      }
+      const wasEdited = editedInput !== undefined;
+      const targetInput = wasEdited
+        ? z.record(z.string(), z.unknown()).parse(editedInput)
+        : row.input;
+      const agentActor: Actor = {
+        kind: "agent",
+        id: row.agentId,
+        ...(row.runId ? { runId: row.runId } : {}),
+      };
+      const executionReceiptKey = `approval:${row.id}`;
+      const executionFingerprint = wasEdited
+        ? createHash("sha256")
+            .update(
+              canonical({
+                action: row.action,
+                input: targetInput,
+                actor: agentActor,
+              }),
+            )
+            .digest("hex")
+        : row.fingerprint;
+      await tx.insert(actionReceipts).values({
+        organizationId: ctx.organizationId,
+        key: executionReceiptKey,
+        action: row.action,
+        fingerprint: executionFingerprint,
+        result: {
+          checkpointState: "ready_to_resume",
+          pipelineId: row.checkpointJson?.pipelineId ?? null,
+          stepIndex: row.checkpointJson?.stepIndex ?? null,
+        },
+        actor: agentActor,
+        touched: [],
+      });
+      const now = new Date();
+      const [updated] = await tx
+        .update(workspaceApprovals)
+        .set({
+          ...(wasEdited
+            ? {
+                input: targetInput,
+                originalInput: row.input,
+                editedBy: ctx.actor.id,
+              }
+            : {}),
+          status: "approved",
+          checkpointState: "ready_to_resume",
+          resolvedBy: ctx.actor.id,
+          resolvedAt: now,
+          resolutionNote: note ?? null,
+          executionReceiptKey,
+          version: row.version + 1,
+        })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            eq(workspaceApprovals.id, row.id),
+          ),
+        )
+        .returning();
+      await bus.publish(
+        {
+          id: randomUUID(),
+          type: "workspace.approval.resolved",
+          aggregateId: row.id,
+          organizationId: ctx.organizationId,
+          actor: ctx.actor,
+          occurredAt: now.toISOString(),
+          payload: {
+            approvalId: row.id,
+            agentId: row.agentId,
+            runId: row.runId,
+            action: row.action,
+            status: "approved",
+            resolvedBy: ctx.actor.id,
+            ...(wasEdited ? { edited: true } : {}),
+          },
+        },
+        { tx },
+      );
+      return view(updated!);
+    }
 
     const action = actions.get(row.action);
     if (!ctx.permissions.includes(action.permission)) {
@@ -598,6 +723,9 @@ export function registerApprovalActions(
         .update(workspaceApprovals)
         .set({
           status: "rejected",
+          ...(row.action === RUNNER_STEP_CHECKPOINT_ACTION
+            ? { checkpointState: "abandoned" as const }
+            : {}),
           resolvedBy: ctx.actor.id,
           resolvedAt: now,
           resolutionNote: input.note ?? null,
@@ -692,6 +820,282 @@ export function registerApprovalActions(
         }
       }
       return { results, approvedCount, failedCount };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.requestCheckpoint",
+    description:
+      "Pause a multi-step runner pipeline at an approval gate and persist a resumable checkpoint.",
+    permission: APPROVAL_CHECKPOINT,
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: true,
+    personalAiCallable: true,
+    input: RequestApprovalCheckpoint,
+    output: RequestApprovalCheckpointResult,
+    touches: (_, out) => [
+      { module: "approvals", type: "approval", id: out.approvalId },
+    ],
+    authorize: async (input, ctx) => {
+      if (ctx.actor.kind === "user") {
+        const role = await workspaceRole(
+          ctx.tx,
+          ctx.organizationId,
+          ctx.actor.id,
+        );
+        if (role !== "owner" && role !== "editor") {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Only workspace owners and editors can request approval checkpoints",
+          );
+        }
+        if (
+          input.checkpoint.ownerUserId &&
+          input.checkpoint.ownerUserId !== ctx.actor.id
+        ) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Cannot request a checkpoint on behalf of another user",
+          );
+        }
+        return;
+      }
+      if (ctx.actor.kind === "agent") {
+        const [identity] = await ctx.tx
+          .select()
+          .from(managedAgents)
+          .where(
+            and(
+              eq(managedAgents.organizationId, ctx.organizationId),
+              eq(managedAgents.agentId, ctx.actor.id),
+            ),
+          );
+        if (
+          identity &&
+          (!identity.enabled ||
+            !(await responsibleRole(ctx.tx, ctx.organizationId, identity)))
+        ) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Enabled managed agent and current responsible member are required",
+          );
+        }
+      }
+    },
+    handler: async (input, ctx) => {
+      let ownerUserId = input.checkpoint.ownerUserId;
+      if (ctx.actor.kind === "user") {
+        ownerUserId = ctx.actor.id;
+      } else if (ctx.actor.kind === "agent") {
+        const [identity] = await ctx.tx
+          .select({ ownerUserId: managedAgents.ownerUserId })
+          .from(managedAgents)
+          .where(
+            and(
+              eq(managedAgents.organizationId, ctx.organizationId),
+              eq(managedAgents.agentId, ctx.actor.id),
+            ),
+          );
+        if (identity) {
+          ownerUserId = identity.ownerUserId;
+        }
+      }
+      const checkpoint: RunnerStepCheckpoint = {
+        ...input.checkpoint,
+        ...(ownerUserId ? { ownerUserId } : {}),
+      };
+      const approvalId = randomUUID();
+      const now = new Date();
+      const approvalAgentId =
+        ctx.actor.kind === "user"
+          ? ctx.actor.personalAi?.tokenId
+            ? `personal-ai:${ctx.actor.personalAi.tokenId}`
+            : `user:${ctx.actor.id}`
+          : ctx.actor.id;
+      const runId =
+        ctx.actor.kind === "agent" ? (ctx.actor.runId ?? null) : null;
+      const storedInput = {
+        stepTitle: checkpoint.stepTitle,
+        commandPreview: checkpoint.commandPreview,
+        remainingStepCount: checkpoint.remainingSteps.length,
+      };
+      const fingerprint = createHash("sha256")
+        .update(
+          canonical({
+            action: RUNNER_STEP_CHECKPOINT_ACTION,
+            checkpoint,
+            actor: ctx.actor,
+          }),
+        )
+        .digest("hex");
+
+      await ctx.tx.insert(workspaceApprovals).values({
+        organizationId: ctx.organizationId,
+        id: approvalId,
+        agentId: approvalAgentId,
+        runId,
+        action: RUNNER_STEP_CHECKPOINT_ACTION,
+        riskTier: "external_effect",
+        input: storedInput,
+        permissions: [...ctx.permissions],
+        allowedActions: ctx.allowedActions ? [...ctx.allowedActions] : null,
+        reason: input.reason ?? null,
+        idempotencyKey: null,
+        fingerprint,
+        status: "pending",
+        version: 1,
+        requestedAt: now,
+        checkpointJson: checkpoint,
+        checkpointState: "awaiting_approval",
+      });
+
+      await bus.publish(
+        {
+          id: randomUUID(),
+          type: "workspace.approval.requested",
+          aggregateId: approvalId,
+          organizationId: ctx.organizationId,
+          actor: ctx.actor,
+          occurredAt: now.toISOString(),
+          payload: {
+            approvalId,
+            agentId: approvalAgentId,
+            runId,
+            action: RUNNER_STEP_CHECKPOINT_ACTION,
+            riskTier: "external_effect",
+          },
+        },
+        { tx: ctx.tx },
+      );
+
+      return {
+        status: "pending_approval" as const,
+        approvalId,
+        version: 1,
+      };
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.approval.claimResume",
+    description:
+      "Atomically claim an approved runner checkpoint in ready_to_resume state and mark it resumed.",
+    permission: APPROVAL_CHECKPOINT,
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: true,
+    input: ClaimApprovalCheckpointResume,
+    output: ClaimApprovalCheckpointResumeResult,
+    touches: (_, out) => [
+      { module: "approvals", type: "approval", id: out.approvalId },
+    ],
+    authorize: async (_input, ctx) => {
+      if (ctx.actor.kind === "user") {
+        const role = await workspaceRole(
+          ctx.tx,
+          ctx.organizationId,
+          ctx.actor.id,
+        );
+        if (role !== "owner" && role !== "editor") {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Only workspace owners and editors can claim checkpoint resumes",
+          );
+        }
+      }
+    },
+    handler: async (input, ctx) => {
+      const [row] = await ctx.tx
+        .select()
+        .from(workspaceApprovals)
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            eq(workspaceApprovals.id, input.id),
+          ),
+        )
+        .for("update");
+      if (!row) {
+        throw new ActionError("NOT_FOUND", "Approval request not found");
+      }
+      if (row.action !== RUNNER_STEP_CHECKPOINT_ACTION) {
+        throw new ActionError(
+          "CONFLICT",
+          "Approval is not a resumable runner checkpoint",
+        );
+      }
+
+      if (ctx.actor.kind === "user") {
+        const role = await workspaceRole(
+          ctx.tx,
+          ctx.organizationId,
+          ctx.actor.id,
+        );
+        const isOwner = role === "owner";
+        const isCheckpointOwner =
+          Boolean(row.checkpointJson?.ownerUserId) &&
+          row.checkpointJson?.ownerUserId === ctx.actor.id;
+        if (!isOwner && !isCheckpointOwner) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Only the checkpoint owner or a workspace owner can claim resume",
+          );
+        }
+      } else {
+        const matchesAgent = row.agentId === ctx.actor.id;
+        const matchesRun =
+          ctx.actor.kind === "agent"
+            ? row.runId === (ctx.actor.runId ?? null)
+            : true;
+        if (!matchesAgent || !matchesRun) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Checkpoint belongs to a different agent or run",
+          );
+        }
+      }
+
+      if (row.version !== input.expectedVersion) {
+        throw new ActionError(
+          "CONFLICT",
+          "Approval changed; refresh before resuming",
+        );
+      }
+      if (
+        row.status !== "approved" ||
+        row.checkpointState !== "ready_to_resume"
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          `Checkpoint cannot be resumed (status=${row.status}, checkpointState=${row.checkpointState ?? "none"})`,
+        );
+      }
+      if (!row.checkpointJson) {
+        throw new ActionError("CONFLICT", "Approval has no checkpoint payload");
+      }
+
+      const [updated] = await ctx.tx
+        .update(workspaceApprovals)
+        .set({
+          checkpointState: "resumed",
+          version: row.version + 1,
+        })
+        .where(
+          and(
+            eq(workspaceApprovals.organizationId, ctx.organizationId),
+            eq(workspaceApprovals.id, row.id),
+          ),
+        )
+        .returning();
+
+      return {
+        approvalId: row.id,
+        version: updated!.version,
+        checkpoint: row.checkpointJson,
+        editedInput: row.input,
+      };
     },
   });
 }

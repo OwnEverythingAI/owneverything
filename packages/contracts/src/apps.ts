@@ -451,7 +451,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
     starter: false,
     defaultEnabled: false,
     pluginNames: ["automations"],
-    permissions: ["automations:read", "automations:run"],
+    permissions: ["automations:read", "automations:run", "automations:paired"],
     fields: [
       {
         key: "maxConcurrentRuns",

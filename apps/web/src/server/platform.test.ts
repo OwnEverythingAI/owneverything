@@ -167,6 +167,7 @@ test(
         "agents:agent-heartbeats",
         "agents:agent-runs",
         "agents:managed-agent",
+        "automations:scheduled-jobs",
         "crm:enrich",
         "inbox:mailbox-sync",
         "memory:slack-reply",

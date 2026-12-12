@@ -6,9 +6,11 @@ import { z } from "zod";
 import {
   AgentIdentity,
   BatchApproveWorkspaceApprovalsResult,
+  ClaimApprovalCheckpointResumeResult,
   DEFAULT_AGENT_AUTONOMY_POLICY,
   PLUGIN_API_VERSION,
   PendingApprovalOutcome,
+  RequestApprovalCheckpointResult,
   WorkspaceApproval,
   WorkspaceApprovalPage,
   WorkspaceApprovalPendingCount,
@@ -33,7 +35,12 @@ import { PluginRegistry } from "../plugins/registry.ts";
 import { PortRegistry } from "../plugins/ports.ts";
 import type { ServerPlugin } from "../plugins/server.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
-import { APPROVAL_MANAGE, APPROVAL_READ } from "./approvals.ts";
+import {
+  APPROVAL_CHECKPOINT,
+  APPROVAL_MANAGE,
+  APPROVAL_READ,
+  RUNNER_STEP_CHECKPOINT_ACTION,
+} from "./approvals.ts";
 import { workspaceManifest } from "./manifest.ts";
 import { workspacePlugin } from "./plugin.ts";
 
@@ -1234,5 +1241,370 @@ test(
     const resolved = await get(ok);
     assert.equal(resolved.summary, undefined);
     assert.equal(resolved.reviewIndividually, undefined);
+  },
+);
+
+test(
+  "resumable runner-step checkpoints: request, summary, batch refuse, approve, claimResume, double-resume conflict, and reject abandoned",
+  { skip },
+  async () => {
+    const { runtime } = buildPlatform();
+    const organizationId = randomUUID();
+    const owner = await seedMember(organizationId, "owner", [
+      "agent:manage",
+      APPROVAL_READ,
+      APPROVAL_MANAGE,
+      APPROVAL_CHECKPOINT,
+    ]);
+    const ownerWithoutCheckpointPerm = await seedMember(organizationId, "owner", [
+      APPROVAL_READ,
+      APPROVAL_MANAGE,
+    ]);
+    const editor = await seedMember(organizationId, "editor", [
+      APPROVAL_CHECKPOINT,
+    ]);
+    const otherEditor = await seedMember(organizationId, "editor", [
+      APPROVAL_CHECKPOINT,
+    ]);
+    const viewer = await seedMember(organizationId, "viewer", [
+      APPROVAL_CHECKPOINT,
+    ]);
+
+    const sampleCheckpoint = {
+      pipelineId: "deploy-pipeline",
+      stepIndex: 1,
+      totalSteps: 3,
+      stepTitle: "Push production tag",
+      commandPreview: "git push origin v2.1.0",
+      workingDir: "/workspace/app",
+      remainingSteps: [
+        {
+          stepIndex: 2,
+          title: "Verify release",
+          kind: "script" as const,
+          spec: { scriptPath: "./verify.sh" },
+        },
+      ],
+      resumeContext: { tag: "v2.1.0" },
+    };
+
+    // Viewer cannot request a checkpoint even if granted permission.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint },
+        viewer,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Editor cannot spoof another user's ownerUserId.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        {
+          checkpoint: { ...sampleCheckpoint, ownerUserId: owner.actor.id },
+        },
+        editor,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Editor requests checkpoint -> succeeds, captures ownerUserId = editor.actor.id.
+    const requested = RequestApprovalCheckpointResult.parse(
+      await runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        {
+          checkpoint: sampleCheckpoint,
+          reason: "Confirm release push",
+        },
+        editor,
+        randomUUID(),
+      ),
+    );
+    assert.equal(requested.status, "pending_approval");
+    assert.equal(requested.version, 1);
+
+    // Outbox has workspace.approval.requested.
+    const requestedEvents = await db
+      .select()
+      .from(outbox)
+      .where(
+        and(
+          eq(outbox.organizationId, organizationId),
+          eq(outbox.aggregateId, requested.approvalId),
+          eq(outbox.type, "workspace.approval.requested"),
+        ),
+      );
+    assert.equal(requestedEvents.length, 1);
+
+    // List shows reviewIndividually: true and checkpointState: "awaiting_approval".
+    const listed = WorkspaceApprovalPage.parse(
+      await runtime.execute("workspace.approval.list", { status: "pending" }, owner),
+    );
+    const listedRow = listed.rows.find((r) => r.id === requested.approvalId);
+    assert.ok(listedRow);
+    assert.equal(listedRow.action, RUNNER_STEP_CHECKPOINT_ACTION);
+    assert.equal(listedRow.reviewIndividually, true);
+    assert.equal(listedRow.checkpointState, "awaiting_approval");
+
+    // Get without approval:checkpoint hides summary.
+    const hiddenView = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: requested.approvalId },
+        ownerWithoutCheckpointPerm,
+      ),
+    );
+    assert.equal(hiddenView.summary, undefined);
+    assert.equal(hiddenView.reviewIndividually, true);
+
+    // Get with approval:checkpoint builds summary with stepTitle, commandPreview, workingDir, remainingSteps.length.
+    const detailView = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: requested.approvalId },
+        owner,
+      ),
+    );
+    assert.equal(detailView.reviewIndividually, true);
+    assert.ok(detailView.summary);
+    assert.equal(detailView.summary.excerpt, "git push origin v2.1.0");
+    assert.equal(detailView.summary.excerptCut, false);
+    assert.ok(
+      detailView.summary.fields.some(
+        (f) => f.label === "Step" && f.value === "Push production tag",
+      ),
+    );
+    assert.ok(
+      detailView.summary.fields.some(
+        (f) => f.label === "Working dir" && f.value === "/workspace/app",
+      ),
+    );
+    assert.ok(
+      detailView.summary.fields.some(
+        (f) => f.label === "Remaining steps" && f.value === "1",
+      ),
+    );
+
+    // batchApprove refuses checkpoint approvals (reviewIndividually: true).
+    const batch = BatchApproveWorkspaceApprovalsResult.parse(
+      await runtime.execute(
+        "workspace.approval.batchApprove",
+        { ids: [requested.approvalId] },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(batch.approvedCount, 0);
+    assert.equal(batch.failedCount, 1);
+    assert.equal(batch.results[0]!.ok, false);
+    if (!batch.results[0]!.ok) {
+      assert.equal(batch.results[0]!.code, "INVALID_INPUT");
+      assert.match(batch.results[0]!.message, /Review this request individually/);
+    }
+
+    // Reviewer missing approval:checkpoint cannot approve.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.approve",
+        { id: requested.approvalId, expectedVersion: 1 },
+        ownerWithoutCheckpointPerm,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Individual approve transitions status -> "approved", checkpointState -> "ready_to_resume".
+    const approved = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.approve",
+        {
+          id: requested.approvalId,
+          expectedVersion: 1,
+          note: "Ship it",
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(approved.status, "approved");
+    assert.equal(approved.checkpointState, "ready_to_resume");
+    assert.equal(approved.version, 2);
+    assert.equal(approved.executionReceiptKey, `approval:${requested.approvalId}`);
+
+    const [receipt] = await db
+      .select()
+      .from(actionReceipts)
+      .where(
+        and(
+          eq(actionReceipts.organizationId, organizationId),
+          eq(actionReceipts.key, `approval:${requested.approvalId}`),
+        ),
+      );
+    assert.ok(receipt);
+    assert.equal(receipt.action, RUNNER_STEP_CHECKPOINT_ACTION);
+
+    // Another editor who does not own the checkpoint cannot claimResume.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: requested.approvalId, expectedVersion: 2 },
+        otherEditor,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Stale expectedVersion fails with CONFLICT.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: requested.approvalId, expectedVersion: 1 },
+        editor,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Checkpoint owner claims resume atomically.
+    const claimed = ClaimApprovalCheckpointResumeResult.parse(
+      await runtime.execute(
+        "workspace.approval.claimResume",
+        { id: requested.approvalId, expectedVersion: 2 },
+        editor,
+        randomUUID(),
+      ),
+    );
+    assert.equal(claimed.approvalId, requested.approvalId);
+    assert.equal(claimed.version, 3);
+    assert.equal(claimed.checkpoint.pipelineId, "deploy-pipeline");
+    assert.equal(claimed.checkpoint.ownerUserId, editor.actor.id);
+    assert.equal(claimed.checkpoint.remainingSteps.length, 1);
+
+    const afterClaim = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: requested.approvalId },
+        owner,
+      ),
+    );
+    assert.equal(afterClaim.checkpointState, "resumed");
+    assert.equal(afterClaim.version, 3);
+
+    // Double-resume is rejected with CONFLICT.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: requested.approvalId, expectedVersion: 3 },
+        editor,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Rejecting a checkpoint approval sets checkpointState -> "abandoned".
+    const toReject = RequestApprovalCheckpointResult.parse(
+      await runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint },
+        editor,
+        randomUUID(),
+      ),
+    );
+    const rejected = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.reject",
+        {
+          id: toReject.approvalId,
+          expectedVersion: 1,
+          note: "Cancel deploy",
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(rejected.status, "rejected");
+    assert.equal(rejected.checkpointState, "abandoned");
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: toReject.approvalId, expectedVersion: 2 },
+        editor,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Agent calling workspace.approval.requestCheckpoint executes without double-interception
+    // even when internal_write is set to "approve", unless explicitly "deny".
+    const agentId = `agent:cp-${randomUUID().slice(0, 8)}`;
+    const registeredAgent = AgentIdentity.parse(
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId,
+          name: "Checkpoint agent",
+          description: "Requests runner checkpoints",
+          responsibleUserId: editor.actor.id,
+          autonomyPolicy: {
+            ...DEFAULT_AGENT_AUTONOMY_POLICY,
+            internal_write: "approve",
+          },
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    const agentPrincipal: Principal = {
+      organizationId,
+      actor: { kind: "agent", id: agentId, runId: "run-cp-1" },
+      permissions: [APPROVAL_CHECKPOINT],
+    };
+    const agentCp = RequestApprovalCheckpointResult.parse(
+      await runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint, reason: "Agent gate" },
+        agentPrincipal,
+        randomUUID(),
+      ),
+    );
+    const agentCpRow = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: agentCp.approvalId },
+        owner,
+      ),
+    );
+    assert.equal(agentCpRow.action, RUNNER_STEP_CHECKPOINT_ACTION);
+    assert.equal(agentCpRow.checkpoint?.ownerUserId, editor.actor.id);
+
+    // Explicit "deny" override still blocks the agent.
+    await runtime.execute(
+      "workspace.agent.setPolicy",
+      {
+        agentId,
+        expectedVersion: registeredAgent.version,
+        autonomyPolicy: {
+          ...DEFAULT_AGENT_AUTONOMY_POLICY,
+          actionOverrides: {
+            "workspace.approval.requestCheckpoint": "deny",
+          },
+        },
+      },
+      owner,
+      randomUUID(),
+    );
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint },
+        agentPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
   },
 );

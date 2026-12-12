@@ -253,6 +253,7 @@ export class ActionRuntime {
     const isAgent = agentActor !== null;
     const isRunCompletion =
       Boolean(agentActor?.runId) && name === "agents.run.complete";
+    const isCheckpointRequest = name === "workspace.approval.requestCheckpoint";
     const isExternalToolInvoke = name === EXTERNAL_TOOL_INVOKE_ACTION;
     const externalToolInput = isExternalToolInvoke
       ? (parsed as InvokeExternalToolInput)
@@ -297,7 +298,7 @@ export class ActionRuntime {
           principal.autonomyPolicy ??
           DEFAULT_AGENT_AUTONOMY_POLICY,
       );
-      preDecision = isRunCompletion
+      const rawPreDecision = isRunCompletion
         ? "auto"
         : isExternalToolInvoke && canonicalExternalTool
           ? resolveExternalToolAutonomyDecision(
@@ -307,6 +308,10 @@ export class ActionRuntime {
               preExternalTool,
             )
           : resolveAutonomyDecision(prePolicy, action);
+      preDecision =
+        isCheckpointRequest && rawPreDecision === "approve"
+          ? "auto"
+          : rawPreDecision;
       if (preDecision === "deny")
         throw new ActionError(
           "FORBIDDEN",
@@ -407,7 +412,7 @@ export class ActionRuntime {
                 principal.autonomyPolicy ??
                 DEFAULT_AGENT_AUTONOMY_POLICY,
             );
-            decision = isRunCompletion
+            const rawDecision = isRunCompletion
               ? "auto"
               : isExternalToolInvoke && canonicalExternalTool
                 ? resolveExternalToolAutonomyDecision(
@@ -417,6 +422,10 @@ export class ActionRuntime {
                     txExternalTool,
                   )
                 : resolveAutonomyDecision(policy, action);
+            decision =
+              isCheckpointRequest && rawDecision === "approve"
+                ? "auto"
+                : rawDecision;
             if (decision === "deny")
               throw new ActionError(
                 "FORBIDDEN",
