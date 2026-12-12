@@ -34,7 +34,19 @@ pub fn normalize_paired_origin(raw_url: &str) -> Result<Url, String> {
     Ok(origin)
 }
 
-/// Strict `on_navigation` check for `"workspace-*"` remote WebViews:
+/// Validates and normalizes a local workspace origin URL (`http://127.0.0.1:<port>`).
+pub fn normalize_local_origin(raw_url: &str) -> Result<Url, String> {
+    let origin = normalize_paired_origin(raw_url)?;
+    if origin.scheme() != "http"
+        || origin.host_str() != Some("127.0.0.1")
+        || origin.port().is_none()
+    {
+        return Err("Local workspace origin must be http://127.0.0.1:<port>".to_string());
+    }
+    Ok(origin)
+}
+
+/// Strict `on_navigation` check for `"workspace-*"` remote & local WebViews:
 /// pins navigation to the paired workspace's exact `scheme + host + effective port`.
 /// Blocks `tauri://`, `file://`, `javascript:`, `data:`, scheme downgrades,
 /// port mismatches, and third-party origins.
@@ -131,7 +143,10 @@ pub fn audit_capabilities(
 
 #[cfg(test)]
 mod tests {
-    use super::{audit_capabilities, is_allowed_remote_navigation, normalize_paired_origin};
+    use super::{
+        audit_capabilities, is_allowed_remote_navigation, normalize_local_origin,
+        normalize_paired_origin,
+    };
     use url::Url;
 
     #[test]
@@ -207,6 +222,30 @@ mod tests {
             &Url::parse("http://localhost:3000/").unwrap()
         ));
         assert!(normalize_paired_origin("http://workspace.example.com").is_err());
+    }
+
+    #[test]
+    fn pins_local_mode_origin_strictly_to_loopback_ip_and_port() {
+        let local = normalize_local_origin("http://127.0.0.1:4321/inbox").unwrap();
+        assert_eq!(local.as_str(), "http://127.0.0.1:4321/");
+        assert!(is_allowed_remote_navigation(
+            &local,
+            &Url::parse("http://127.0.0.1:4321/api/mcp").unwrap()
+        ));
+        assert!(!is_allowed_remote_navigation(
+            &local,
+            &Url::parse("http://127.0.0.1:4322/").unwrap()
+        ));
+        assert!(!is_allowed_remote_navigation(
+            &local,
+            &Url::parse("http://localhost:4321/").unwrap()
+        ));
+        assert!(!is_allowed_remote_navigation(
+            &local,
+            &Url::parse("https://workspace.example.com/").unwrap()
+        ));
+        assert!(normalize_local_origin("https://workspace.example.com").is_err());
+        assert!(normalize_local_origin("http://127.0.0.1").is_err());
     }
 
     #[test]

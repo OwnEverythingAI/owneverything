@@ -29,7 +29,11 @@
     "active": true,
     "targets": "all",
     "resources": {
+      "../dist-sidecar/*.mjs": "sidecar/",
+      "resources/postgres/**/*": "postgres/",
+      "../sidecar/cloud-migration.ts": "sidecar/cloud-migration.ts",
       "../sidecar/index.ts": "sidecar/index.ts",
+      "../sidecar/local-runtime.ts": "sidecar/local-runtime.ts",
       "../sidecar/policy.ts": "sidecar/policy.ts",
       "../sidecar/runner.ts": "sidecar/runner.ts",
       "../sidecar/types.ts": "sidecar/types.ts",

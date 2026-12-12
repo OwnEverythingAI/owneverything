@@ -1,4 +1,8 @@
 import readline from "node:readline";
+import {
+  LocalWorkspaceRuntime,
+  installParentDisconnectGuards,
+} from "./local-runtime.ts";
 import { PairedRunner } from "./runner.ts";
 import type { SidecarCommand, SidecarOutboundMessage } from "./types.ts";
 
@@ -45,6 +49,24 @@ async function main(): Promise<void> {
         logDiagnostic(message);
       },
     },
+  });
+
+  const localRuntime = new LocalWorkspaceRuntime({
+    onDiagnostic: logDiagnostic,
+  });
+
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdownAll = (graceMs = 3_000): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = Promise.allSettled([
+      localRuntime.stop(graceMs),
+      runner.close(),
+    ]).then(() => {});
+    return shutdownPromise;
+  };
+
+  installParentDisconnectGuards({
+    onShutdown: () => shutdownAll(3_000),
   });
 
   const rl = readline.createInterface({
@@ -115,8 +137,43 @@ async function main(): Promise<void> {
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
+        case "start_local_workspace": {
+          const status = await localRuntime.start(cmd.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { ok: true, ...status },
+          });
+          break;
+        }
+        case "stop_local_workspace": {
+          await localRuntime.stop();
+          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
+          break;
+        }
+        case "get_local_status": {
+          const status = localRuntime.getStatus();
+          emit({ type: "response", id: cmdId, ok: true, result: status });
+          break;
+        }
+        case "migrate_local_to_cloud": {
+          const { migrateLocalToCloud } = await import("./cloud-migration.ts");
+          const result = await migrateLocalToCloud(cmd.params, {
+            stopLocalRuntime: () => localRuntime.stop(),
+            onProgress(step, message) {
+              emit({
+                type: "event",
+                event: "migration_progress",
+                payload: { step, message },
+              });
+            },
+          });
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
         case "shutdown": {
-          await runner.close();
+          await shutdownAll(3_000);
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           rl.close();
           process.exit(0);
@@ -146,13 +203,7 @@ async function main(): Promise<void> {
   });
 
   rl.on("close", () => {
-    void runner.close().finally(() => {
-      process.exit(0);
-    });
-  });
-
-  process.on("SIGTERM", () => {
-    void runner.close().finally(() => {
+    void shutdownAll(3_000).finally(() => {
       process.exit(0);
     });
   });

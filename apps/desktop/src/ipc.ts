@@ -3,6 +3,10 @@ import type {
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   CliProbeResult,
+  LocalModeStatus,
+  MigrateLocalToCloudInput,
+  MigrateLocalToCloudResponse,
+  MigrationProgressEvent,
   PairWorkspaceInput,
   PairedRunSummary,
   RunUpdateEvent,
@@ -40,7 +44,12 @@ export type DesktopCommandName =
   | "desktop_list_approvals"
   | "desktop_resolve_approval"
   | "desktop_list_automations"
-  | "desktop_list_runs";
+  | "desktop_list_runs"
+  | "desktop_get_local_mode_status"
+  | "desktop_start_local_mode"
+  | "desktop_stop_local_mode"
+  | "desktop_open_local_workspace_window"
+  | "desktop_migrate_local_to_cloud";
 
 export function isTauriRuntime(): boolean {
   return (
@@ -135,6 +144,34 @@ export const desktopIpc = {
     });
   },
 
+  getLocalModeStatus(): Promise<LocalModeStatus> {
+    return invokeDesktop<LocalModeStatus>("desktop_get_local_mode_status");
+  },
+
+  startLocalMode(preferredPort?: number): Promise<LocalModeStatus> {
+    return invokeDesktop<LocalModeStatus>(
+      "desktop_start_local_mode",
+      preferredPort !== undefined ? { preferredPort } : undefined,
+    );
+  },
+
+  stopLocalMode(): Promise<LocalModeStatus> {
+    return invokeDesktop<LocalModeStatus>("desktop_stop_local_mode");
+  },
+
+  openLocalWorkspaceWindow(): Promise<void> {
+    return invokeDesktop<void>("desktop_open_local_workspace_window");
+  },
+
+  migrateLocalToCloud(
+    input: MigrateLocalToCloudInput,
+  ): Promise<MigrateLocalToCloudResponse> {
+    return invokeDesktop<MigrateLocalToCloudResponse>(
+      "desktop_migrate_local_to_cloud",
+      { input },
+    );
+  },
+
   async pickDirectory(): Promise<string | null> {
     const internals = getInternals();
     const selected = await internals.invoke<string | string[] | null>(
@@ -186,7 +223,8 @@ export const desktopIpc = {
       | "desktop://approval-notification"
       | "desktop://run-update"
       | "desktop://sync-state"
-      | "desktop://invalidation",
+      | "desktop://invalidation"
+      | "desktop://migration-progress",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
@@ -224,3 +262,6 @@ export type DesktopNotificationHandler = (
 ) => void;
 export type DesktopRunUpdateHandler = (payload: RunUpdateEvent) => void;
 export type DesktopSyncStateHandler = (payload: WorkspaceSyncStateEvent) => void;
+export type DesktopMigrationProgressHandler = (
+  payload: MigrationProgressEvent,
+) => void;

@@ -1,4 +1,8 @@
 dist/
+dist-sidecar/
 src-tauri/target/
 src-tauri/gen/
+src-tauri/resources/postgres/*
+!src-tauri/resources/postgres/.gitkeep
+*.dump
 *.tsbuildinfo
