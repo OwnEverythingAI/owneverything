@@ -45,6 +45,7 @@ export const AppConfigField = z.strictObject({
   label: z.string().min(1).max(100),
   type: z.enum(["string", "url", "boolean", "secret"]),
   required: z.boolean().optional(),
+  safeDefault: z.boolean().optional(),
   description: z.string().max(400).optional(),
   placeholder: z.string().max(200).optional(),
 });
@@ -79,6 +80,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultKeyPrefix",
         label: "Default project key prefix",
         type: "string",
+        safeDefault: true,
         description: "Suggested key prefix for newly created projects.",
         placeholder: "PROJ",
       },
@@ -99,6 +101,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultVisibility",
         label: "Default space visibility",
         type: "string",
+        safeDefault: true,
         description: "Default visibility applied to new document spaces.",
         placeholder: "workspace",
       },
@@ -165,6 +168,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultModel",
         label: "Default model",
         type: "string",
+        safeDefault: true,
         description: "Default model identifier for agent runs.",
         placeholder: "claude-sonnet-4-6",
       },
@@ -199,6 +203,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultCurrency",
         label: "Default currency",
         type: "string",
+        safeDefault: true,
         description: "Three-letter ISO currency code for new deals.",
         placeholder: "USD",
       },
@@ -232,6 +237,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultSlaHours",
         label: "Default SLA (hours)",
         type: "string",
+        safeDefault: true,
         description: "Fallback response SLA target for new tickets.",
         placeholder: "24",
       },
@@ -312,6 +318,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultTimeZone",
         label: "Default time zone",
         type: "string",
+        safeDefault: true,
         description: "IANA time zone for workspace-wide calendar events.",
         placeholder: "UTC",
       },
@@ -380,6 +387,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultOwner",
         label: "Default GitHub organization",
         type: "string",
+        safeDefault: true,
         description: "Default owner/organization slug for repository setup.",
         placeholder: "acme",
       },
@@ -412,6 +420,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "defaultSourceKey",
         label: "Default alert source key",
         type: "string",
+        safeDefault: true,
         description: "Primary alert source identifier.",
         placeholder: "production",
       },
@@ -457,6 +466,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         key: "maxConcurrentRuns",
         label: "Max concurrent runs",
         type: "string",
+        safeDefault: true,
         description: "Maximum automation rules evaluated concurrently.",
         placeholder: "10",
       },
@@ -578,6 +588,24 @@ export const ConfigureWorkspaceApp = z.strictObject({
   clearKeys: z.array(z.string().min(1).max(100)).max(50).optional(),
 });
 export type ConfigureWorkspaceApp = z.infer<typeof ConfigureWorkspaceApp>;
+
+export const ConfigureWorkspaceAppDefaults = z
+  .strictObject({
+    appId: AppId,
+    defaults: z
+      .record(z.string().min(1).max(100), WorkspaceAppConfigValue)
+      .optional(),
+    clearKeys: z.array(z.string().min(1).max(100)).max(50).optional(),
+  })
+  .refine(
+    (v) =>
+      (v.defaults !== undefined && Object.keys(v.defaults).length > 0) ||
+      (v.clearKeys !== undefined && v.clearKeys.length > 0),
+    "Provide at least one safe default to set or clear",
+  );
+export type ConfigureWorkspaceAppDefaults = z.infer<
+  typeof ConfigureWorkspaceAppDefaults
+>;
 
 export const WorkspaceAppView = z.strictObject({
   id: AppId,

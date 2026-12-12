@@ -625,6 +625,18 @@ test(
             );
             const argsByTool: Record<string, Record<string, unknown>> = {
               workspace_company_list: {},
+              workspace_app_enable: {
+                retryKey: randomUUID(),
+                input: { appId: "crm" },
+              },
+              workspace_app_disable: {
+                retryKey: randomUUID(),
+                input: { appId: "crm" },
+              },
+              workspace_app_configureDefaults: {
+                retryKey: randomUUID(),
+                input: { appId: "projects", defaults: { defaultKeyPrefix: "ENG" } },
+              },
               workspace_externalLink_list: {},
               workspace_externalLink_upsert: {
                 retryKey: randomUUID(),

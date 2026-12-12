@@ -721,9 +721,9 @@ function startWebhookReceiver() {
         const companies = await client.call("crm.company.list", {});
         let adminToolDenied = false;
         try {
-          const adminCall = await client.rawCall("workspace.app.enable", {
+          const adminCall = await client.rawCall("workspace.app.configure", {
             retryKey: "denied-admin-call",
-            input: { appId: "github" },
+            input: { appId: "support", secrets: { webhookSecret: "whsec-test" } },
           });
           adminToolDenied = adminCall.isError;
         } catch (err) {
@@ -1287,7 +1287,7 @@ try {
       assert.ok(completed.obs.mcpTools.includes("agents_run_complete"));
       assert.ok(!completed.obs.mcpTools.some((t) => t.startsWith("github_")));
       assert.ok(!completed.obs.mcpTools.some((t) => t.startsWith("ops_")));
-      assert.ok(!completed.obs.mcpTools.includes("workspace_app_enable"));
+      assert.ok(!completed.obs.mcpTools.includes("workspace_app_configure"));
       assert.equal(completed.obs.adminToolDenied, true);
       assert.ok(completed.obs.memoryHits >= 1);
       assert.equal(completed.obs.companiesCount, 1);

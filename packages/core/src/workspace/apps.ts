@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   APP_CATALOG,
+  CATALOG_APP_IDS,
   ConfigureWorkspaceApp,
+  ConfigureWorkspaceAppDefaults,
   DisableWorkspaceApp,
   EnableWorkspaceApp,
   ListWorkspaceApps,
@@ -20,11 +22,13 @@ import {
 } from "../actions/registry.ts";
 import type { DbExecutor } from "../db/index.ts";
 import type { EventBus } from "../events/bus.ts";
+import { isValidIanaTimeZone } from "../plugins/cron.ts";
 import {
   openSecretRecord,
   resolveWorkspaceEncryptionKey,
   sealSecretRecord,
 } from "../security/credentials.ts";
+import { requireManagedAgent } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { workspaceRole } from "./members.ts";
@@ -177,6 +181,52 @@ async function liveOwner(_input: unknown, ctx: ActionContext) {
   }
 }
 
+async function liveOwnerOrManagedAgent(_input: unknown, ctx: ActionContext) {
+  if (ctx.actor.kind === "user") {
+    if (
+      (await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)) !==
+      "owner"
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Only workspace owners can manage workspace apps",
+      );
+    }
+    return;
+  }
+  if (ctx.actor.kind === "agent") {
+    const identity = await requireManagedAgent(ctx);
+    if (identity.role !== "owner") {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Only owner-managed agents can manage workspace apps",
+      );
+    }
+    if (
+      ctx.approvedBy !== undefined &&
+      (await workspaceRole(ctx.tx, ctx.organizationId, ctx.approvedBy)) !==
+        "owner"
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Only workspace owners can approve workspace app changes",
+      );
+    }
+    return;
+  }
+  throw new ActionError(
+    "FORBIDDEN",
+    "Only workspace owners or owner-managed agents can manage workspace apps",
+  );
+}
+
+function resolveMaxEnabledCatalogApps(): number | null {
+  const raw = process.env["OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS"]?.trim();
+  if (!raw || !/^[1-9]\d*$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 async function lockAppRow(
   ctx: ActionContext,
   appId: AppId,
@@ -319,6 +369,164 @@ function validateConfigFieldValue(
   }
 }
 
+function validateSafeDefaultValue(
+  appId: AppId,
+  key: string,
+  value: WorkspaceAppConfigValue,
+): void {
+  if (typeof value !== "string") {
+    throw new ActionError(
+      "INVALID_INPUT",
+      `Safe default "${key}" must be a string`,
+    );
+  }
+  switch (`${appId}.${key}`) {
+    case "projects.defaultKeyPrefix":
+      if (!/^[A-Z][A-Z0-9]{0,9}$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultKeyPrefix" must be 1–10 uppercase alphanumeric characters starting with A–Z',
+        );
+      }
+      return;
+    case "documents.defaultVisibility":
+      if (value !== "workspace" && value !== "private") {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultVisibility" must be "workspace" or "private"',
+        );
+      }
+      return;
+    case "agents.defaultModel":
+      if (!/^[a-zA-Z0-9._:/-]{1,120}$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultModel" must be a valid model identifier',
+        );
+      }
+      return;
+    case "crm.defaultCurrency":
+      if (!/^[A-Z]{3}$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultCurrency" must be a three-letter uppercase ISO currency code',
+        );
+      }
+      return;
+    case "support.defaultSlaHours": {
+      if (!/^[1-9]\d*$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultSlaHours" must be a positive integer between 1 and 8760',
+        );
+      }
+      const hours = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(hours) || hours < 1 || hours > 8760) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultSlaHours" must be a positive integer between 1 and 8760',
+        );
+      }
+      return;
+    }
+    case "calendar.defaultTimeZone":
+      if (!isValidIanaTimeZone(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultTimeZone" must be a valid IANA time zone',
+        );
+      }
+      return;
+    case "github.defaultOwner":
+      if (
+        !/^[a-zA-Z0-9._-]{1,100}$/.test(value) ||
+        value === "." ||
+        value === ".."
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultOwner" must be a valid GitHub owner slug',
+        );
+      }
+      return;
+    case "ops.defaultSourceKey":
+      if (
+        !/^[a-zA-Z0-9._-]{1,100}$/.test(value) ||
+        value === "." ||
+        value === ".."
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultSourceKey" must be a valid alert source key',
+        );
+      }
+      return;
+    case "automations.maxConcurrentRuns": {
+      if (!/^[1-9]\d*$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "maxConcurrentRuns" must be a positive integer between 1 and 100',
+        );
+      }
+      const maxRuns = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(maxRuns) || maxRuns < 1 || maxRuns > 100) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "maxConcurrentRuns" must be a positive integer between 1 and 100',
+        );
+      }
+      return;
+    }
+    default:
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Field "${key}" cannot be changed via configureDefaults; use Workspace Settings in the browser.`,
+      );
+  }
+}
+
+function validateSafeDefaultsInput(
+  input: z.infer<typeof ConfigureWorkspaceAppDefaults>,
+): AppCatalogEntry {
+  const entry = getAppCatalogEntry(input.appId);
+  if (!entry) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      `Unknown workspace app: ${input.appId}`,
+    );
+  }
+  const fieldMap = new Map(entry.fields.map((field) => [field.key, field]));
+  const clearKeys = new Set(input.clearKeys ?? []);
+
+  for (const key of clearKeys) {
+    const field = fieldMap.get(key);
+    if (!field || field.type === "secret" || field.safeDefault !== true) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Field "${key}" cannot be changed via configureDefaults; use Workspace Settings in the browser.`,
+      );
+    }
+  }
+  for (const [key, value] of Object.entries(input.defaults ?? {})) {
+    const field = fieldMap.get(key);
+    if (!field || field.type === "secret" || field.safeDefault !== true) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Field "${key}" cannot be changed via configureDefaults; use Workspace Settings in the browser.`,
+      );
+    }
+    if (clearKeys.has(key)) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Configuration field "${key}" cannot be both updated and cleared`,
+      );
+    }
+    validateConfigFieldValue(key, field.type, value);
+    validateSafeDefaultValue(entry.id, key, value);
+  }
+  return entry;
+}
+
 export function registerAppCatalogActions(
   actions: ActionRegistry,
   bus: EventBus,
@@ -355,11 +563,72 @@ export function registerAppCatalogActions(
         : "Disable a catalog or starter app for this workspace.",
       permission: APP_MANAGE,
       mutation: true,
-      riskTier: "admin",
-      agentInvocable: false,
+      riskTier: "external_effect",
+      agentInvocable: true,
+      managedAgentCallable: true,
+      personalAiCallable: true,
       input: enabled ? EnableWorkspaceApp : DisableWorkspaceApp,
       output: WorkspaceAppView,
-      authorize: liveOwner,
+      authorize: liveOwnerOrManagedAgent,
+      approvalSummary: async (input, ctx) => {
+        const entry = getAppCatalogEntry(input.appId);
+        if (!entry) return null;
+        const [row] = await ctx.tx
+          .select({ enabled: workspaceApps.enabled })
+          .from(workspaceApps)
+          .where(
+            and(
+              eq(workspaceApps.organizationId, ctx.organizationId),
+              eq(workspaceApps.appId, entry.id),
+            ),
+          )
+          .limit(1);
+        const currentEnabled = row ? row.enabled : entry.defaultEnabled;
+        let warning: string | null = null;
+        if (enabled && currentEnabled) {
+          warning = `${entry.name} is already enabled.`;
+        } else if (!enabled && !currentEnabled) {
+          warning = `${entry.name} is already disabled.`;
+        } else if (!enabled && entry.starter) {
+          warning = `Disabling starter app "${entry.name}" hides its tools and permissions until re-enabled.`;
+        } else if (enabled && !entry.starter && !currentEnabled) {
+          const maxCatalogApps = resolveMaxEnabledCatalogApps();
+          if (maxCatalogApps !== null) {
+            const enabledCatalogRows = await ctx.tx
+              .select({ appId: workspaceApps.appId })
+              .from(workspaceApps)
+              .where(
+                and(
+                  eq(workspaceApps.organizationId, ctx.organizationId),
+                  eq(workspaceApps.enabled, true),
+                  inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
+                ),
+              );
+            if (enabledCatalogRows.length >= maxCatalogApps) {
+              warning =
+                "Approving will fail. Maximum enabled catalog apps limit reached for this workspace.";
+            }
+          }
+        }
+        return {
+          record: null,
+          fields: [
+            { label: "App", value: `${entry.name} (${entry.id})`.slice(0, 500) },
+            { label: "Change", value: enabled ? "Enable app" : "Disable app" },
+            {
+              label: "Current state",
+              value: currentEnabled ? "Enabled" : "Disabled",
+            },
+            {
+              label: "Permissions",
+              value: (entry.permissions.join(", ") || "None").slice(0, 500),
+            },
+          ],
+          excerpt: null,
+          excerptCut: false,
+          warning: warning ? warning.slice(0, 300) : null,
+        };
+      },
       handler: async (input, ctx) => {
         const entry = getAppCatalogEntry(input.appId);
         if (!entry) {
@@ -368,10 +637,40 @@ export function registerAppCatalogActions(
             `Unknown workspace app: ${input.appId}`,
           );
         }
+        const maxCatalogApps =
+          enabled && !entry.starter ? resolveMaxEnabledCatalogApps() : null;
+        if (maxCatalogApps !== null) {
+          await ctx.tx.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["workspace_apps_limit", ctx.organizationId])}, 0))`,
+          );
+        }
         const existing = await lockAppRow(ctx, entry.id);
         const previousEnabled = existing
           ? existing.enabled
           : entry.defaultEnabled;
+        if (
+          enabled &&
+          !entry.starter &&
+          !previousEnabled &&
+          maxCatalogApps !== null
+        ) {
+          const enabledCatalogRows = await ctx.tx
+            .select({ appId: workspaceApps.appId })
+            .from(workspaceApps)
+            .where(
+              and(
+                eq(workspaceApps.organizationId, ctx.organizationId),
+                eq(workspaceApps.enabled, true),
+                inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
+              ),
+            );
+          if (enabledCatalogRows.length >= maxCatalogApps) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Maximum enabled catalog apps limit reached for this workspace",
+            );
+          }
+        }
         const now = new Date();
         let saved: Row;
         if (!existing) {
@@ -436,6 +735,7 @@ export function registerAppCatalogActions(
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    personalAiCallable: false,
     input: ConfigureWorkspaceApp,
     output: WorkspaceAppView,
     authorize: liveOwner,
@@ -619,6 +919,151 @@ export function registerAppCatalogActions(
             appId: entry.id,
             configuredKeys,
             secretKeys: nextSecretKeys,
+            configuredAt: saved.configuredAt
+              ? saved.configuredAt.toISOString()
+              : null,
+          },
+        },
+        { tx: ctx.tx },
+      );
+
+      return toView(entry, saved);
+    },
+  });
+
+  actions.register("workspace", {
+    name: "workspace.app.configureDefaults",
+    description:
+      "Update or clear safe non-secret default settings for a workspace app.",
+    permission: APP_MANAGE,
+    mutation: true,
+    riskTier: "external_effect",
+    agentInvocable: true,
+    managedAgentCallable: true,
+    personalAiCallable: true,
+    input: ConfigureWorkspaceAppDefaults,
+    output: WorkspaceAppView,
+    validate: (input) => {
+      validateSafeDefaultsInput(input);
+    },
+    authorize: liveOwnerOrManagedAgent,
+    approvalSummary: async (input, ctx) => {
+      const entry = getAppCatalogEntry(input.appId);
+      if (!entry) return null;
+      const [row] = await ctx.tx
+        .select({ configJson: workspaceApps.configJson })
+        .from(workspaceApps)
+        .where(
+          and(
+            eq(workspaceApps.organizationId, ctx.organizationId),
+            eq(workspaceApps.appId, entry.id),
+          ),
+        )
+        .limit(1);
+      const currentConfig = (row?.configJson ?? {}) as Record<
+        string,
+        WorkspaceAppConfigValue
+      >;
+      const fieldMap = new Map(entry.fields.map((f) => [f.key, f]));
+      const fields: Array<{ label: string; value: string }> = [
+        { label: "App", value: `${entry.name} (${entry.id})`.slice(0, 500) },
+      ];
+      for (const [key, value] of Object.entries(input.defaults ?? {})) {
+        if (fields.length >= 12) break;
+        const label = (fieldMap.get(key)?.label ?? key).slice(0, 60);
+        const prev = currentConfig[key];
+        const summaryValue =
+          prev !== undefined
+            ? `${String(prev)} -> ${String(value)}`
+            : String(value);
+        fields.push({ label, value: summaryValue.slice(0, 500) });
+      }
+      if (input.clearKeys?.length && fields.length < 12) {
+        fields.push({
+          label: "Clear defaults",
+          value: input.clearKeys.join(", ").slice(0, 500),
+        });
+      }
+      return {
+        record: null,
+        fields,
+        excerpt: null,
+        excerptCut: false,
+        warning: null,
+      };
+    },
+    handler: async (input, ctx) => {
+      const entry = validateSafeDefaultsInput(input);
+      const clearKeys = new Set(input.clearKeys ?? []);
+
+      const existing = await lockAppRow(ctx, entry.id);
+      const nextConfig: Record<string, WorkspaceAppConfigValue> = {
+        ...((existing?.configJson ?? {}) as Record<
+          string,
+          WorkspaceAppConfigValue
+        >),
+      };
+      for (const key of clearKeys) {
+        delete nextConfig[key];
+      }
+      for (const [key, value] of Object.entries(input.defaults ?? {})) {
+        nextConfig[key] = value;
+      }
+
+      const preservedSecretKeys = [...(existing?.secretKeys ?? [])].sort();
+      const now = new Date();
+      const hasAnyConfiguration =
+        Object.keys(nextConfig).length > 0 || preservedSecretKeys.length > 0;
+      const configuredAt = hasAnyConfiguration ? now : null;
+      let saved: Row;
+      if (!existing) {
+        const [inserted] = await ctx.tx
+          .insert(workspaceApps)
+          .values({
+            organizationId: ctx.organizationId,
+            appId: entry.id,
+            enabled: entry.defaultEnabled,
+            configJson: nextConfig,
+            encryptedSecrets: null,
+            secretKeys: [],
+            version: 1,
+            configuredAt,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .returning();
+        saved = inserted!;
+      } else {
+        const [updated] = await ctx.tx
+          .update(workspaceApps)
+          .set({
+            configJson: nextConfig,
+            configuredAt,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(workspaceApps.organizationId, ctx.organizationId),
+              eq(workspaceApps.appId, entry.id),
+            ),
+          )
+          .returning();
+        saved = updated!;
+      }
+
+      const configuredKeys = Object.keys(nextConfig).sort();
+      await bus.publish(
+        {
+          id: randomUUID(),
+          type: "workspace.app.configured",
+          aggregateId: entry.id,
+          organizationId: ctx.organizationId,
+          actor: ctx.actor,
+          occurredAt: now.toISOString(),
+          payload: {
+            appId: entry.id,
+            configuredKeys,
+            secretKeys: preservedSecretKeys,
             configuredAt: saved.configuredAt
               ? saved.configuredAt.toISOString()
               : null,
