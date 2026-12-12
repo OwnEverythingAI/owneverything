@@ -64,6 +64,39 @@ export async function readJson(
   }
 }
 
+function hasPersonalBearerToken(headers: Headers): boolean {
+  const raw = headers.get("authorization");
+  if (!raw) return false;
+  return /^Bearer\s+oe_user_[^\s]+$/i.test(raw.trim());
+}
+
+/**
+ * Enforces Origin checks for browser requests and allows origin-less
+ * requests ONLY when authenticated via a Personal AI Bearer (`oe_user_...`)
+ * token (cookies are stripped so origin-less requests can never use cookies).
+ */
+export function resolveRequestAuthHeaders(
+  request: Request,
+  baseURL: string,
+): Headers {
+  const origin = request.headers.get("origin");
+  if (origin !== null) {
+    if (origin !== new URL(baseURL).origin) {
+      throw new AccessError(403, "Untrusted request origin");
+    }
+    return request.headers;
+  }
+  if (!hasPersonalBearerToken(request.headers)) {
+    if (request.headers.get("cookie")) {
+      throw new AccessError(403, "Untrusted request origin");
+    }
+    throw new AccessError(401, "Sign in to continue");
+  }
+  const sanitized = new Headers(request.headers);
+  sanitized.delete("cookie");
+  return sanitized;
+}
+
 export async function handleAction(
   request: Request,
   workspace: Workspace,
@@ -72,9 +105,11 @@ export async function handleAction(
   try {
     if (!workspace)
       throw new AccessError(404, "Persistence is disabled in demo mode");
-    if (request.headers.get("origin") !== workspace.config.baseURL)
-      throw new AccessError(403, "Untrusted request origin");
-    const principal = await workspace.principal(request.headers);
+    const authHeaders = resolveRequestAuthHeaders(
+      request,
+      workspace.config.baseURL,
+    );
+    const principal = await workspace.principal(authHeaders);
     const { text, size } = await readJsonTextWithSize(
       request,
       files ? FILE_ACTION_MAX_BYTES : LARGE_DOCUMENT_ACTION_BYTES,
@@ -118,7 +153,7 @@ export async function handleAction(
     );
     return Response.json(
       { result },
-      { headers: { "Cache-Control": "no-store" } },
+      { headers: { "Cache-Control": "no-store", Vary: "Origin" } },
     );
   } catch (error) {
     return actionErrorResponse(error);
@@ -147,6 +182,6 @@ export function actionErrorResponse(error: unknown) {
         : "Unable to complete the action";
   return Response.json(
     { error: message },
-    { status, headers: { "Cache-Control": "no-store" } },
+    { status, headers: { "Cache-Control": "no-store", Vary: "Origin" } },
   );
 }

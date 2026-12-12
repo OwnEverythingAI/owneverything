@@ -1026,6 +1026,9 @@ export function installScheduledJobActions(options: {
     output: ScheduledJobRun,
     touches: (_, out) => [
       { module: "automations", type: "scheduled_run", id: out.id },
+      ...(out.agentRunId
+        ? [{ module: "agents", type: "run", id: out.agentRunId }]
+        : []),
     ],
     authorize: async (_, ctx) => void (await human(ctx)),
     handler: async (input, ctx) => {
@@ -1325,6 +1328,9 @@ export function installScheduledJobActions(options: {
     output: ScheduledJobRun,
     touches: (_, out) => [
       { module: "automations", type: "scheduled_run", id: out.id },
+      ...(out.agentRunId
+        ? [{ module: "agents", type: "run", id: out.agentRunId }]
+        : []),
     ],
     authorize: async (_, ctx) => void (await pairedCaller(ctx)),
     handler: async (input, ctx) => {
@@ -1378,10 +1384,33 @@ export function installScheduledJobActions(options: {
         run.approvalId !== null &&
         input.approvalId !== run.approvalId
       ) {
-        throw new ActionError(
-          "CONFLICT",
-          "approvalId does not match the paused run's checkpoint approvalId",
-        );
+        if (!input.pausedForApproval) {
+          throw new ActionError(
+            "CONFLICT",
+            "approvalId does not match the paused run's checkpoint approvalId",
+          );
+        }
+        const [prevApproval] = await ctx.tx
+          .select({
+            status: workspaceApprovals.status,
+            checkpointState: workspaceApprovals.checkpointState,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, ctx.organizationId),
+              eq(workspaceApprovals.id, run.approvalId),
+            ),
+          );
+        if (
+          prevApproval?.status !== "approved" ||
+          prevApproval.checkpointState !== "resumed"
+        ) {
+          throw new ActionError(
+            "CONFLICT",
+            "approvalId does not match the paused run's checkpoint approvalId",
+          );
+        }
       }
 
       const nowIso = new Date().toISOString();
@@ -1704,6 +1733,11 @@ export function installScheduledJobActions(options: {
 
             if (insertedRun) {
               claimedCount += 1;
+              ctx.touch?.({
+                module: "automations",
+                type: "scheduled_run",
+                id: insertedRun.id,
+              });
               if (isCloud && updatedJob) {
                 cloudRuns.push({
                   run: scheduledRunView(insertedRun),

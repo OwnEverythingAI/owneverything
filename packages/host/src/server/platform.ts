@@ -60,6 +60,8 @@ const WORKER_STEP_ACTIONS = new Set([
   "agents.worker.reserveAttempt",
   "agents.worker.settleAttempt",
   "agents.worker.finishRun",
+  "agents.paired.claimRun",
+  "agents.paired.reportRun",
   "remote-plugins.worker.claim",
   "remote-plugins.worker.started",
   "remote-plugins.worker.finish",
@@ -111,6 +113,7 @@ export function createPlatform(
   databaseUrl: string,
   contributions: readonly ServerPlugin[],
   outboxOptions: OutboxOptions = {},
+  platformOptions: { enablePostgresListen?: boolean } = {},
 ) {
   const connection = createDb(databaseUrl);
   const plugins = new PluginRegistry();
@@ -122,6 +125,9 @@ export function createPlatform(
   const liveEvents = new LiveEventsBroker({
     connectionString: databaseUrl,
     db: connection.db,
+    enablePostgresListen:
+      platformOptions.enablePostgresListen ??
+      process.env["OWNEVERYTHING_EMBEDDED_WORKER"] === "0",
   });
   const enabledAppsByOrg = new Map<string, Set<string>>();
   const enabledAppsInFlight = new Map<string, Promise<Set<string>>>();
@@ -831,6 +837,14 @@ export function createPlatform(
       }
       if (actionName === "workspace.notificationDelivery.enqueue") {
         wakeSpecificLoop("workspace:notification-delivery");
+        continue;
+      }
+      if (
+        event.action === "agents.run.trigger" &&
+        actionName === "agents.run.trigger" &&
+        (event.result as { executionTarget?: unknown } | null)?.executionTarget ===
+          "paired_desktop"
+      ) {
         continue;
       }
       routedActionNames.push(actionName);

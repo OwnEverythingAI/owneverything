@@ -700,3 +700,179 @@ test(
     assert.equal(scriptCalls.length, 3);
   },
 );
+
+test(
+  "multi-checkpoint paired_desktop pipeline advances approvalId across approved+resumed steps and rejects unapproved advancement",
+  { skip },
+  async () => {
+    const { runtime } = buildModuleHarness();
+    const organizationId = `multi-cp-${randomUUID()}`;
+    const owner = await seedMember(organizationId, "owner");
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+
+    const callAs = (p: Principal) => (action: string, input: unknown) =>
+      runtime.execute(action, input, p, randomUUID());
+
+    const job = ScheduledJob.parse(
+      await callAs(owner)("automations.schedule.create", {
+        name: "Multi-Checkpoint Pipeline",
+        scheduleKind: "once",
+        delaySeconds: 600,
+        mode: "script",
+        executionTarget: "paired_desktop",
+        ownerUserId: owner.actor.id,
+        scriptConfig: {
+          steps: [
+            { title: "Step 1", kind: "script", spec: { scriptPath: "./s1.sh" } },
+            { title: "Step 2", kind: "script", spec: { scriptPath: "./s2.sh" }, requiresApproval: true },
+            { title: "Step 3", kind: "script", spec: { scriptPath: "./s3.sh" }, requiresApproval: true },
+          ],
+        },
+      }),
+    );
+
+    const triggered = ScheduledJobRun.parse(
+      await callAs(owner)("automations.schedule.trigger", { id: job.id }),
+    );
+    const claimed = ClaimPairedScheduledRunsResult.parse(
+      await callAs(owner)("automations.schedule.claimPaired", {}),
+    );
+    assert.equal(claimed.runs.length, 1);
+    const leaseToken = claimed.runs[0]!.run.leaseToken!;
+
+    // Step 2 requests first checkpoint.
+    const cp2 = RequestApprovalCheckpointResult.parse(
+      await callAs(owner)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${job.id}`,
+          scheduleId: job.id,
+          scheduleRunId: triggered.id,
+          stepIndex: 1,
+          totalSteps: 3,
+          stepTitle: "Step 2",
+          commandPreview: "./s2.sh",
+          remainingSteps: [
+            {
+              stepIndex: 1,
+              title: "Step 2",
+              kind: "script",
+              spec: { scriptPath: "./s2.sh" },
+            },
+            {
+              stepIndex: 2,
+              title: "Step 3",
+              kind: "script",
+              spec: { scriptPath: "./s3.sh" },
+            },
+          ],
+          resumeContext: {},
+        },
+      }),
+    );
+    const pausedStep2 = ScheduledJobRun.parse(
+      await callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: cp2.approvalId,
+        pausedForApproval: true,
+      }),
+    );
+    assert.equal(pausedStep2.status, "paused_approval");
+    assert.equal(pausedStep2.approvalId, cp2.approvalId);
+
+    // Step 3 requests second checkpoint.
+    const cp3 = RequestApprovalCheckpointResult.parse(
+      await callAs(owner)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${job.id}`,
+          scheduleId: job.id,
+          scheduleRunId: triggered.id,
+          stepIndex: 2,
+          totalSteps: 3,
+          stepTitle: "Step 3",
+          commandPreview: "./s3.sh",
+          remainingSteps: [
+            {
+              stepIndex: 2,
+              title: "Step 3",
+              kind: "script",
+              spec: { scriptPath: "./s3.sh" },
+            },
+          ],
+          resumeContext: {},
+        },
+      }),
+    );
+
+    // Cannot advance to Step 3 while Step 2 is still pending.
+    await assert.rejects(
+      callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: cp3.approvalId,
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Approve Step 2 (ready_to_resume), still cannot advance until claimResume transitions to resumed.
+    const approvedStep2 = WorkspaceApproval.parse(
+      await callAs(owner)("workspace.approval.approve", {
+        id: cp2.approvalId,
+        expectedVersion: 1,
+      }),
+    );
+    await assert.rejects(
+      callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: cp3.approvalId,
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Claim resume on Step 2 -> now pausing on Step 3 advances approvalId cleanly!
+    ClaimApprovalCheckpointResumeResult.parse(
+      await callAs(owner)("workspace.approval.claimResume", {
+        id: cp2.approvalId,
+        expectedVersion: approvedStep2.version,
+      }),
+    );
+    const pausedStep3 = ScheduledJobRun.parse(
+      await callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: cp3.approvalId,
+        pausedForApproval: true,
+      }),
+    );
+    assert.equal(pausedStep3.status, "paused_approval");
+    assert.equal(pausedStep3.approvalId, cp3.approvalId);
+
+    // Approve + claimResume Step 3 -> reportPaired succeeds!
+    const approvedStep3 = WorkspaceApproval.parse(
+      await callAs(owner)("workspace.approval.approve", {
+        id: cp3.approvalId,
+        expectedVersion: 1,
+      }),
+    );
+    ClaimApprovalCheckpointResumeResult.parse(
+      await callAs(owner)("workspace.approval.claimResume", {
+        id: cp3.approvalId,
+        expectedVersion: approvedStep3.version,
+      }),
+    );
+    const finished = ScheduledJobRun.parse(
+      await callAs(owner)("automations.schedule.reportPaired", {
+        runId: triggered.id,
+        leaseToken,
+        approvalId: cp3.approvalId,
+        exitCode: 0,
+        stdout: "All 3 steps finished",
+      }),
+    );
+    assert.equal(finished.status, "succeeded");
+    assert.equal(finished.stdoutSummary, "All 3 steps finished");
+  },
+);

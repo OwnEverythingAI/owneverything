@@ -43,6 +43,13 @@
       "when": 1796435280096,
       "tag": "0005_complete_peter_parker",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797108350302,
+      "tag": "0006_lowly_rockslide",
+      "breakpoints": true
     }
   ]
 }

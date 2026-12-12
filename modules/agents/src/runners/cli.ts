@@ -67,7 +67,11 @@ function resolveCommandSpec(
       ? "OWNEVERYTHING_CLI_COMMAND_CLAUDE"
       : preset === "codex"
         ? "OWNEVERYTHING_CLI_COMMAND_CODEX"
-        : "OWNEVERYTHING_CLI_COMMAND_OPENCLAW";
+        : preset === "gemini"
+          ? "OWNEVERYTHING_CLI_COMMAND_GEMINI"
+          : preset === "ollama"
+            ? "OWNEVERYTHING_CLI_COMMAND_OLLAMA"
+            : "OWNEVERYTHING_CLI_COMMAND_OPENCLAW";
   const envCmd = process.env[envKey]?.trim();
   if (envCmd) {
     if (!SAFE_COMMAND_PATTERN.test(envCmd)) {
@@ -84,6 +88,7 @@ function buildCliArgs(
   mcpConfigPath: string,
   mcpUrl: string,
   prompt: string,
+  model?: string,
 ): string[] {
   if (spec.args?.length) {
     return [...spec.args, "--mcp-config", mcpConfigPath];
@@ -107,6 +112,12 @@ function buildCliArgs(
       "--skip-git-repo-check",
       prompt,
     ];
+  }
+  if (preset === "gemini") {
+    return ["-p", prompt, "--output-format", "json"];
+  }
+  if (preset === "ollama") {
+    return ["run", model?.trim() || "llama3.2", prompt];
   }
   if (basename(spec.command) === "agy") {
     return ["-p", prompt, "--output-format", "json"];
@@ -264,6 +275,7 @@ export function createCliAgentRunner(
           mcpConfigPath,
           request.mcpUrl,
           prompt,
+          request.model,
         );
         const env = buildScrubbedEnv(tempDir, mcpConfigPath, request, preset);
         const timeoutMs = request.cliTimeoutMs ?? 120_000;

@@ -1,17 +1,37 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  AgentRun,
+  ClaimedRunResult,
   DEFAULT_AGENT_AUTONOMY_POLICY,
   PLUGIN_API_VERSION,
   matchesEventPattern,
   type AgentRunRequest,
 } from "@owneverything/contracts";
-import { ActionRegistry, PluginRegistry } from "@owneverything/core";
+import {
+  ActionError,
+  ActionRegistry,
+  ActionRuntime,
+  AttributeRegistry,
+  ConfigurationRegistry,
+  PluginRegistry,
+  PortRegistry,
+  PostgresOutboxEventBus,
+  WorkerLoopRegistry,
+  createDb,
+  migrateCore,
+  setWorkspaceAppEnabled,
+  type Principal,
+} from "@owneverything/core";
+import { workspacePlugin } from "@owneverything/core/workspace";
+import { createAgentsServerPlugin } from "../server.ts";
+import { runAgentRunOnce } from "../runs.ts";
 import {
   createBuiltinAgentRunner,
   createCliAgentRunner,
@@ -1253,3 +1273,530 @@ test("builtin runner invokes live updateAttemptUsage and halts mid-loop even whe
   assert.equal(settledPayload?.status, "settled");
   assert.equal(settledPayload?.costMicroUsd, 5000);
 });
+
+test("cli runner supports gemini and ollama presets (default and custom model) with env overrides and scrubbed env", async () => {
+  const { chmod, readFile } = await import("node:fs/promises");
+  const scratchDir = await mkdtemp(join(tmpdir(), "oe-cli-gemini-ollama-"));
+  const geminiBin = join(scratchDir, "mock-gemini");
+  const ollamaBin = join(scratchDir, "mock-ollama");
+  const geminiRecord = join(scratchDir, "gemini-record.json");
+  const ollamaRecord = join(scratchDir, "ollama-record.json");
+
+  await writeFile(
+    geminiBin,
+    `#!${process.execPath}
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(geminiRecord)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  preset: process.env.OWNEVERYTHING_CLI_PRESET,
+  hasDbUrl: "DATABASE_URL" in process.env,
+}));
+console.log(JSON.stringify({ response: "Gemini completed " + process.env.OWNEVERYTHING_RUN_ID }));
+`,
+  );
+  await chmod(geminiBin, 0o755);
+
+  await writeFile(
+    ollamaBin,
+    `#!${process.execPath}
+import { readFileSync, writeFileSync } from "node:fs";
+const existing = (() => {
+  try { return JSON.parse(readFileSync(${JSON.stringify(ollamaRecord)}, "utf8")); }
+  catch { return []; }
+})();
+existing.push({
+  argv: process.argv.slice(2),
+  preset: process.env.OWNEVERYTHING_CLI_PRESET,
+  hasDbUrl: "DATABASE_URL" in process.env,
+});
+writeFileSync(${JSON.stringify(ollamaRecord)}, JSON.stringify(existing));
+console.log("Ollama summary output");
+`,
+  );
+  await chmod(ollamaBin, 0o755);
+
+  const prevGemini = process.env["OWNEVERYTHING_CLI_COMMAND_GEMINI"];
+  const prevOllama = process.env["OWNEVERYTHING_CLI_COMMAND_OLLAMA"];
+  const prevDb = process.env["DATABASE_URL"];
+  process.env["OWNEVERYTHING_CLI_COMMAND_GEMINI"] = geminiBin;
+  process.env["OWNEVERYTHING_CLI_COMMAND_OLLAMA"] = ollamaBin;
+  process.env["DATABASE_URL"] = "postgres://secret:secret@localhost/secret";
+
+  try {
+    const runner = createCliAgentRunner();
+    const runToken = "oe_run_geminiOllamaSecret1234567890123456789";
+
+    const geminiReq = sampleRequest({
+      runnerKind: "cli",
+      cliPreset: "gemini",
+      mcpUrl: "https://workspace.example.com/api/mcp",
+      runToken,
+    });
+    const geminiOutcome = await runner.execute(geminiReq);
+    assert.equal(geminiOutcome.status, "completed");
+    assert.equal(geminiOutcome.summary, `Gemini completed ${geminiReq.runId}`);
+
+    const geminiRecorded = JSON.parse(await readFile(geminiRecord, "utf8")) as {
+      argv: string[];
+      preset: string;
+      hasDbUrl: boolean;
+    };
+    assert.equal(geminiRecorded.preset, "gemini");
+    assert.equal(geminiRecorded.hasDbUrl, false);
+    assert.equal(geminiRecorded.argv[0], "-p");
+    assert.equal(geminiRecorded.argv[2], "--output-format");
+    assert.equal(geminiRecorded.argv[3], "json");
+
+    // Default ollama model (llama3.2)
+    const ollamaDefaultOutcome = await runner.execute(
+      sampleRequest({
+        runnerKind: "cli",
+        cliPreset: "ollama",
+        mcpUrl: "https://workspace.example.com/api/mcp",
+        runToken,
+      }),
+    );
+    assert.equal(ollamaDefaultOutcome.status, "completed");
+    assert.equal(ollamaDefaultOutcome.summary, "Ollama summary output");
+
+    // Custom ollama model
+    const ollamaCustomOutcome = await runner.execute(
+      sampleRequest({
+        runnerKind: "cli",
+        cliPreset: "ollama",
+        model: "qwen2.5-coder:14b",
+        mcpUrl: "https://workspace.example.com/api/mcp",
+        runToken,
+      }),
+    );
+    assert.equal(ollamaCustomOutcome.status, "completed");
+
+    const ollamaCalls = JSON.parse(await readFile(ollamaRecord, "utf8")) as Array<{
+      argv: string[];
+      preset: string;
+      hasDbUrl: boolean;
+    }>;
+    assert.equal(ollamaCalls.length, 2);
+    assert.equal(ollamaCalls[0]!.argv[0], "run");
+    assert.equal(ollamaCalls[0]!.argv[1], "llama3.2");
+    assert.equal(ollamaCalls[0]!.hasDbUrl, false);
+    assert.equal(ollamaCalls[1]!.argv[0], "run");
+    assert.equal(ollamaCalls[1]!.argv[1], "qwen2.5-coder:14b");
+  } finally {
+    if (prevGemini === undefined) delete process.env["OWNEVERYTHING_CLI_COMMAND_GEMINI"];
+    else process.env["OWNEVERYTHING_CLI_COMMAND_GEMINI"] = prevGemini;
+    if (prevOllama === undefined) delete process.env["OWNEVERYTHING_CLI_COMMAND_OLLAMA"];
+    else process.env["OWNEVERYTHING_CLI_COMMAND_OLLAMA"] = prevOllama;
+    if (prevDb === undefined) delete process.env["DATABASE_URL"];
+    else process.env["DATABASE_URL"] = prevDb;
+    await rm(scratchDir, { recursive: true, force: true });
+  }
+});
+
+const dbUrl = process.env["DATABASE_URL"];
+
+test(
+  "paired_desktop agent runs are skipped by cloud worker + nextWakeAt, and agents.paired.claimRun/reportRun enforce agents:paired and ownership",
+  { skip: dbUrl ? false : "DATABASE_URL not set" },
+  async () => {
+    const { db, close } = createDb(dbUrl!);
+    const rolePermissions = {
+      owner: [
+        ...workspacePlugin.manifest.permissions,
+        "agents:manage",
+        "agents:paired",
+      ],
+      editor: ["approval:checkpoint", "agents:paired"],
+      viewer: ["customer:read"],
+    } as const;
+    const encryptionKey = randomBytes(32).toString("base64");
+    const plugins = new PluginRegistry();
+    const configurations = new ConfigurationRegistry();
+    const actions = new ActionRegistry(plugins);
+    const attributes = new AttributeRegistry(plugins);
+    const bus = new PostgresOutboxEventBus(db);
+    const ports = new PortRegistry(plugins);
+    const workers = new WorkerLoopRegistry(plugins);
+    const runtime = new ActionRuntime(db, actions, bus, ports);
+    const agentsPlugin = createAgentsServerPlugin({
+      encryptionKey,
+      rolePermissions,
+      gatewayUrl: "https://workspace.example.test/api/mcp",
+    });
+
+    for (const p of [workspacePlugin, agentsPlugin]) {
+      plugins.register(p.manifest);
+      p.install({
+        actions,
+        configurations,
+        attributes,
+        bus: bus.forSubscriber(p.manifest.name),
+        execute: runtime.execute.bind(runtime),
+        ports,
+        workers,
+      });
+    }
+
+    const seedMember = async (
+      organizationId: string,
+      role: "owner" | "editor" | "viewer",
+    ): Promise<Principal> => {
+      const id = randomUUID();
+      await db.execute(sql`
+        insert into auth_user (id, name, email, email_verified, created_at, updated_at)
+        values (${id}, ${`Agent ${role}`}, ${`${id}@example.test`}, false, now(), now())
+      `);
+      await db.execute(sql`
+        insert into memberships (organization_id, user_id, version, role)
+        values (${organizationId}, ${id}, 1, ${role})
+      `);
+      return {
+        organizationId,
+        actor: { kind: "user", id },
+        permissions: [...rolePermissions[role]],
+      };
+    };
+
+    try {
+      await migrateCore(db);
+      await agentsPlugin.migrate?.(db);
+
+      const organizationId = `paired-agents-${randomUUID()}`;
+      const owner = await seedMember(organizationId, "owner");
+      const editorA = await seedMember(organizationId, "editor");
+      const editorB = await seedMember(organizationId, "editor");
+      const viewer = await seedMember(organizationId, "viewer");
+
+      const as = (p: Principal) => (action: string, input: unknown) =>
+        runtime.execute(action, input, p, randomUUID());
+
+      await as(owner)("workspace.agent.register", {
+        agentId: "agent:paired-editor-a",
+        name: "Paired Editor A",
+        responsibleUserId: editorA.actor.id,
+      });
+      await as(owner)("agents.profile.save", {
+        agentId: "agent:paired-editor-a",
+        runnerKind: "cli",
+        executionTarget: "paired_desktop",
+        cliConfig: { preset: "gemini", timeoutMs: 60_000 },
+        permissions: ["customer:read"],
+      });
+
+      const pairedRun = AgentRun.parse(
+        await as(owner)("agents.run.trigger", {
+          agentId: "agent:paired-editor-a",
+          promptContext: "Run locally on paired desktop",
+        }),
+      );
+      assert.equal(pairedRun.executionTarget, "paired_desktop");
+      assert.equal(pairedRun.status, "queued");
+
+      // Cloud worker must NEVER claim or fail a paired_desktop run.
+      const cloudWorked = await runAgentRunOnce(
+        { runtime, db, ports },
+        organizationId,
+      );
+      assert.equal(cloudWorked, false);
+      const stillQueued = AgentRun.parse(
+        await as(owner)("agents.run.get", { runId: pairedRun.id }),
+      );
+      assert.equal(stillQueued.status, "queued");
+
+      // Viewer does not have agents:paired and is denied.
+      await assert.rejects(
+        () => as(viewer)("agents.paired.claimRun", {}),
+        (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // Editor B does not own Editor A's paired agent, so claim returns null.
+      const editorBClaim = ClaimedRunResult.parse(
+        await as(editorB)("agents.paired.claimRun", {}),
+      );
+      assert.equal(editorBClaim.claim, null);
+
+      // Editor A claims their own paired_desktop run and gets a scoped oe_run_ token.
+      const editorAClaim = ClaimedRunResult.parse(
+        await as(editorA)("agents.paired.claimRun", {}),
+      );
+      assert.ok(editorAClaim.claim);
+      assert.equal(editorAClaim.claim.run.id, pairedRun.id);
+      assert.equal(editorAClaim.claim.run.status, "running");
+      assert.equal(editorAClaim.claim.request.cliPreset, "gemini");
+      assert.match(editorAClaim.runToken ?? "", /^oe_run_/);
+      assert.ok(editorAClaim.leaseToken);
+
+      // While paired_desktop run is running with a lease, cloud agent-runs nextWakeAt stays null!
+      const agentRunsLoop = workers
+        .list()
+        .find((l) => l.plugin === "agents" && l.id === "agent-runs");
+      assert.ok(agentRunsLoop?.nextWakeAt);
+      const wake = await agentRunsLoop.nextWakeAt({
+        db,
+        organizationId,
+        ports,
+      });
+      assert.equal(wake, null);
+
+      // Editor B cannot report completion on Editor A's paired run.
+      await assert.rejects(
+        () =>
+          as(editorB)("agents.paired.reportRun", {
+            runId: pairedRun.id,
+            leaseToken: editorAClaim.leaseToken,
+            status: "completed",
+            summary: "Hijacked",
+          }),
+        (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+
+      // Mismatched leaseToken is rejected with CONFLICT.
+      await assert.rejects(
+        () =>
+          as(editorA)("agents.paired.reportRun", {
+            runId: pairedRun.id,
+            leaseToken: randomUUID(),
+            status: "completed",
+            summary: "Stale lease",
+          }),
+        (err) => err instanceof ActionError && err.code === "CONFLICT",
+      );
+
+      // Editor A reports completion -> status completed.
+      const completed = AgentRun.parse(
+        await as(editorA)("agents.paired.reportRun", {
+          runId: pairedRun.id,
+          leaseToken: editorAClaim.leaseToken,
+          status: "completed",
+          summary: "Finished locally via Gemini CLI",
+        }),
+      );
+      assert.equal(completed.status, "completed");
+      assert.equal(completed.summary, "Finished locally via Gemini CLI");
+
+      // Personal AI (Bearer oe_user_) owner principal can invoke workspace.approval.list,
+      // workspace.approval.get, and agents.run.list (personalAiCallable: true).
+      const personalOwner: Principal = {
+        organizationId,
+        actor: {
+          kind: "user",
+          id: owner.actor.id,
+          personalAi: {
+            tokenId: randomUUID(),
+            name: "Paired Desktop",
+            authMethod: "token",
+          },
+        },
+        permissions: [
+          ...owner.permissions,
+          "approval:read",
+          "approval:checkpoint",
+        ],
+      };
+      const checkpointCreated = (await as(personalOwner)(
+        "workspace.approval.requestCheckpoint",
+        {
+          reason: "Approve local step",
+          checkpoint: {
+            pipelineId: "pipe-1",
+            stepIndex: 0,
+            totalSteps: 1,
+            stepTitle: "Step 1",
+            commandPreview: "echo hi",
+            remainingSteps: [],
+          },
+        },
+      )) as { approvalId: string };
+      const approvalsList = (await as(personalOwner)(
+        "workspace.approval.list",
+        { limit: 10 },
+      )) as { rows: Array<{ id: string }> };
+      assert.ok(
+        approvalsList.rows.some((r) => r.id === checkpointCreated.approvalId),
+      );
+      const approvalDetail = (await as(personalOwner)(
+        "workspace.approval.get",
+        { id: checkpointCreated.approvalId },
+      )) as { id: string };
+      assert.equal(approvalDetail.id, checkpointCreated.approvalId);
+      const runsList = (await as(personalOwner)("agents.run.list", {
+        limit: 10,
+      })) as Array<{ id: string }>;
+      assert.ok(runsList.some((r) => r.id === pairedRun.id));
+    } finally {
+      await close();
+    }
+  },
+);
+
+test(
+  "agents.worker.enqueueFromEvent and tickHeartbeats touch inserted paired_desktop runs and touch nothing when enqueued is 0",
+  { skip: dbUrl ? false : "DATABASE_URL not set" },
+  async () => {
+    const { db, close } = createDb(dbUrl!);
+    const rolePermissions = {
+      owner: [
+        ...workspacePlugin.manifest.permissions,
+        "agents:manage",
+        "agents:paired",
+      ],
+      editor: ["approval:checkpoint", "agents:paired"],
+      viewer: ["customer:read"],
+    } as const;
+    const encryptionKey = randomBytes(32).toString("base64");
+    const plugins = new PluginRegistry();
+    const configurations = new ConfigurationRegistry();
+    const actions = new ActionRegistry(plugins);
+    const attributes = new AttributeRegistry(plugins);
+    const bus = new PostgresOutboxEventBus(db);
+    const ports = new PortRegistry(plugins);
+    const workers = new WorkerLoopRegistry(plugins);
+    const committed: Array<{ action: string; touched: readonly { module: string; type: string; id: string }[] }> = [];
+    const runtime = new ActionRuntime(db, actions, bus, ports, {
+      onMutationCommitted: (ev) => {
+        committed.push({ action: ev.action, touched: ev.touched });
+      },
+    });
+    const agentsPlugin = createAgentsServerPlugin({
+      encryptionKey,
+      rolePermissions,
+    });
+
+    for (const p of [workspacePlugin, agentsPlugin]) {
+      plugins.register(p.manifest);
+      p.install({
+        actions,
+        configurations,
+        attributes,
+        bus: bus.forSubscriber(p.manifest.name),
+        execute: runtime.execute.bind(runtime),
+        ports,
+        workers,
+      });
+    }
+
+    try {
+      await migrateCore(db);
+      await agentsPlugin.migrate?.(db);
+
+      const organizationId = `paired-touch-${randomUUID()}`;
+      const ownerId = randomUUID();
+      await db.execute(sql`
+        insert into auth_user (id, name, email, email_verified, created_at, updated_at)
+        values (${ownerId}, 'Touch Owner', ${`${ownerId}@example.test`}, false, now(), now())
+      `);
+      await db.execute(sql`
+        insert into memberships (organization_id, user_id, version, role)
+        values (${organizationId}, ${ownerId}, 1, 'owner')
+      `);
+      await setWorkspaceAppEnabled(db, organizationId, "crm", true);
+
+      const ownerPrincipal: Principal = {
+        organizationId,
+        actor: { kind: "user", id: ownerId },
+        permissions: [...rolePermissions.owner],
+      };
+      const workerPrincipal: Principal = {
+        organizationId,
+        actor: { kind: "service", id: "agents.worker" },
+        permissions: ["agents:run"],
+      };
+
+      await runtime.execute(
+        "workspace.agent.register",
+        {
+          agentId: "agent:paired-event-hb",
+          name: "Paired Event + Heartbeat",
+          responsibleUserId: ownerId,
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      await runtime.execute(
+        "agents.profile.save",
+        {
+          agentId: "agent:paired-event-hb",
+          runnerKind: "cli",
+          executionTarget: "paired_desktop",
+          cliConfig: { preset: "gemini", timeoutMs: 60_000 },
+          triggers: [
+            { kind: "event", pattern: "crm.deal.won", enabled: true },
+            { kind: "heartbeat", intervalMinutes: 5, prompt: "Check", enabled: true },
+          ],
+          permissions: ["customer:read"],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+
+      // 1. Non-matching event -> enqueued: 0 -> touched is [].
+      committed.length = 0;
+      const noopEvent = (await runtime.execute(
+        "agents.worker.enqueueFromEvent",
+        {
+          eventId: randomUUID(),
+          eventType: "projects.task.updated",
+          aggregateId: randomUUID(),
+          occurredAt: new Date().toISOString(),
+          actor: { kind: "user", id: ownerId },
+          payload: null,
+        },
+        workerPrincipal,
+        randomUUID(),
+      )) as { enqueued: number };
+      assert.equal(noopEvent.enqueued, 0);
+      assert.deepEqual(committed.at(-1)?.touched, []);
+
+      // 2. Matching event -> enqueues paired_desktop run -> touched contains agents:run.
+      committed.length = 0;
+      const matchedEvent = (await runtime.execute(
+        "agents.worker.enqueueFromEvent",
+        {
+          eventId: randomUUID(),
+          eventType: "crm.deal.won",
+          aggregateId: randomUUID(),
+          occurredAt: new Date().toISOString(),
+          actor: { kind: "user", id: ownerId },
+          payload: { ok: true },
+        },
+        workerPrincipal,
+        randomUUID(),
+      )) as { enqueued: number };
+      assert.equal(matchedEvent.enqueued, 1);
+      assert.equal(committed.at(-1)?.touched.length, 1);
+      assert.equal(committed.at(-1)?.touched[0]?.module, "agents");
+      assert.equal(committed.at(-1)?.touched[0]?.type, "run");
+
+      // 3. Future heartbeat -> enqueued: 0 -> touched is [].
+      committed.length = 0;
+      const noopHb = (await runtime.execute(
+        "agents.worker.tickHeartbeats",
+        {},
+        workerPrincipal,
+        randomUUID(),
+      )) as { enqueued: number };
+      assert.equal(noopHb.enqueued, 0);
+      assert.deepEqual(committed.at(-1)?.touched, []);
+
+      // 4. Due heartbeat -> enqueues paired_desktop run -> touched contains agents:run.
+      await db.execute(sql`
+        update agents_profiles
+        set next_heartbeat_at = ${new Date(Date.now() - 60_000).toISOString()}
+        where organization_id = ${organizationId} and agent_id = 'agent:paired-event-hb'
+      `);
+      committed.length = 0;
+      const matchedHb = (await runtime.execute(
+        "agents.worker.tickHeartbeats",
+        {},
+        workerPrincipal,
+        randomUUID(),
+      )) as { enqueued: number };
+      assert.equal(matchedHb.enqueued, 1);
+      assert.equal(committed.at(-1)?.touched.length, 1);
+      assert.equal(committed.at(-1)?.touched[0]?.module, "agents");
+      assert.equal(committed.at(-1)?.touched[0]?.type, "run");
+    } finally {
+      await close();
+    }
+  },
+);

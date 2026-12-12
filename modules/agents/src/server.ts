@@ -302,6 +302,7 @@ export function createAgentsServerPlugin(
               and(
                 eq(runs.organizationId, organizationId),
                 eq(runs.status, "running"),
+                eq(runs.executionTarget, "cloud"),
                 isNotNull(runs.leaseExpiresAt),
               ),
             );

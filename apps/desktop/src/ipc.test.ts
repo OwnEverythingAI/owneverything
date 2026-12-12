@@ -1,0 +1,62 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { desktopIpc, isTauriRuntime } from "./ipc.ts";
+
+describe("Cockpit IPC isolation boundary", () => {
+  it("contains zero direct fetch() calls in src/ UI code", () => {
+    const srcDir = path.dirname(new URL(import.meta.url).pathname);
+    const files = fs
+      .readdirSync(srcDir)
+      .filter((f) => (f.endsWith(".ts") || f.endsWith(".tsx")) && !f.endsWith(".test.ts"));
+    assert.ok(files.length >= 3);
+
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(srcDir, file), "utf8");
+      assert.equal(
+        /\bfetch\s*\(/.test(content),
+        false,
+        `Cockpit source file ${file} must never call fetch() directly`,
+      );
+    }
+  });
+
+  it("routes commands exclusively through window.__TAURI_INTERNALS__.invoke", async () => {
+    assert.equal(isTauriRuntime(), false);
+    const recorded: Array<{ cmd: string; args: unknown }> = [];
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, args });
+          if (cmd === "desktop_list_workspaces") return [];
+          if (cmd === "plugin:dialog|open") return "/Users/example/work";
+          return [];
+        },
+      },
+    };
+
+    try {
+      assert.equal(isTauriRuntime(), true);
+      await desktopIpc.listWorkspaces();
+      const picked = await desktopIpc.pickDirectory();
+      assert.equal(picked, "/Users/example/work");
+      assert.deepEqual(
+        recorded.map((r) => r.cmd),
+        ["desktop_list_workspaces", "plugin:dialog|open"],
+      );
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+});

@@ -8,8 +8,17 @@ import { definePort } from "./ports.ts";
 export const AgentRunnerKind = z.enum(["builtin", "webhook", "cli"]);
 export type AgentRunnerKind = z.infer<typeof AgentRunnerKind>;
 
-export const CliRunnerPreset = z.enum(["claude", "codex", "openclaw"]);
+export const CliRunnerPreset = z.enum([
+  "claude",
+  "codex",
+  "gemini",
+  "ollama",
+  "openclaw",
+]);
 export type CliRunnerPreset = z.infer<typeof CliRunnerPreset>;
+
+export const AgentExecutionTarget = z.enum(["cloud", "paired_desktop"]);
+export type AgentExecutionTarget = z.infer<typeof AgentExecutionTarget>;
 
 export const AgentTriggerKind = z.enum(["event", "heartbeat", "mention", "manual"]);
 export type AgentTriggerKind = z.infer<typeof AgentTriggerKind>;
@@ -249,6 +258,7 @@ export const CliRunnerConfig = z.strictObject({
 export const AgentProfile = z.object({
   agentId: z.string(),
   runnerKind: AgentRunnerKind,
+  executionTarget: AgentExecutionTarget.default("cloud"),
   roleTemplateId: AgentRoleTemplateId.nullable(),
   connectionId: z.uuid().nullable(),
   model: z.string().nullable(),
@@ -279,6 +289,7 @@ export const SaveAgentProfile = z.strictObject({
   agentId: RegisteredAgentId,
   expectedVersion: z.number().int().positive().nullable().optional(),
   runnerKind: AgentRunnerKind,
+  executionTarget: AgentExecutionTarget.optional(),
   roleTemplateId: AgentRoleTemplateId.nullable().optional(),
   connectionId: z.uuid().nullable().optional(),
   model: z.string().trim().min(1).max(120).nullable().optional(),
@@ -324,6 +335,7 @@ export const AgentRun = z.object({
   organizationId: z.string(),
   agentId: z.string(),
   runnerKind: AgentRunnerKind,
+  executionTarget: AgentExecutionTarget.default("cloud"),
   triggerKind: AgentTriggerKind,
   triggerRef: z.string().nullable(),
   triggerEventId: z.string().nullable(),
@@ -351,6 +363,7 @@ export type AgentRun = z.infer<typeof AgentRun>;
 export const TriggerAgentRun = z.strictObject({
   agentId: RegisteredAgentId,
   triggerKind: z.enum(["manual", "mention"]).default("manual"),
+  executionTarget: AgentExecutionTarget.optional(),
   promptContext: z.string().trim().min(1).max(16_000),
   triggerRef: z.string().trim().max(300).optional(),
 });
@@ -382,6 +395,86 @@ export const CompleteAgentRun = z.strictObject({
     })
     .optional(),
 });
+
+export const ClaimedRunPayload = z.object({
+  run: AgentRun,
+  request: z.object({
+    runId: z.uuid(),
+    organizationId: z.string(),
+    agentId: z.string(),
+    attempt: z.number().int(),
+    runnerKind: z.enum(["builtin", "webhook", "cli"]),
+    trigger: z.object({
+      kind: z.enum(["event", "heartbeat", "mention", "manual"]),
+      ref: z.string().optional(),
+      eventId: z.string().optional(),
+      eventType: z.string().optional(),
+      actorId: z.string().optional(),
+    }),
+    instructions: z.string(),
+    promptContext: z.string(),
+    mcpUrl: z.string().optional(),
+    connectionId: z.uuid().optional(),
+    provider: AgentProvider.optional(),
+    baseUrl: z.string().nullable().optional(),
+    model: z.string().optional(),
+    allowWebFetch: z.boolean(),
+    allowedActions: z.array(z.string()),
+    permissions: z.array(z.string()),
+    autonomyPolicy: AgentAutonomyPolicy,
+    budgetRemainingMicroUsd: z.number().nullable(),
+    rateLimits: z.object({
+      maxConcurrentRuns: z.number().int(),
+      maxRunsPerHour: z.number().int(),
+      maxActionsPerRun: z.number().int(),
+      maxActionsPerHour: z.number().int(),
+    }),
+    memoryScopes: z.array(z.string()),
+    deadlineAt: z.string(),
+    webhookUrl: z.string().optional(),
+    webhookTimeoutMs: z.number().int().optional(),
+    cliPreset: CliRunnerPreset.optional(),
+    cliWorkingDir: z.string().nullable().optional(),
+    cliTimeoutMs: z.number().int().optional(),
+  }),
+});
+export type ClaimedRunPayload = z.infer<typeof ClaimedRunPayload>;
+
+export const ClaimedRunResult = z.object({
+  claim: ClaimedRunPayload.nullable(),
+  runToken: z.string().optional(),
+  webhookSecret: z.string().optional(),
+  leaseToken: z.uuid().optional(),
+});
+export type ClaimedRunResult = z.infer<typeof ClaimedRunResult>;
+
+export const ClaimPairedAgentRun = z.strictObject({
+  agentId: RegisteredAgentId.optional(),
+  gatewayUrl: z.string().url().optional(),
+  leaseSeconds: z.number().int().min(10).max(3600).optional(),
+});
+export type ClaimPairedAgentRun = z.infer<typeof ClaimPairedAgentRun>;
+
+export const ReportPairedAgentRun = z.strictObject({
+  runId: z.uuid(),
+  leaseToken: z.uuid().optional(),
+  status: z.enum(["completed", "failed", "uncertain"]),
+  summary: z.string().max(20_000).optional(),
+  errorMessage: z.string().max(4000).optional(),
+  usage: z
+    .strictObject({
+      inputTokens: z.number().int().min(0).max(100_000_000).optional(),
+      outputTokens: z.number().int().min(0).max(100_000_000).optional(),
+      costMicroUsd: z
+        .number()
+        .int()
+        .min(0)
+        .max(Number.MAX_SAFE_INTEGER)
+        .optional(),
+    })
+    .optional(),
+});
+export type ReportPairedAgentRun = z.infer<typeof ReportPairedAgentRun>;
 
 export const agentRunnerEvents = [
   defineEvent(

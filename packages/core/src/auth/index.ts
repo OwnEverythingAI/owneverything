@@ -9,6 +9,7 @@ import { authSchema, memberships } from "./schema.ts";
 import { AuthConfig } from "./config.ts";
 import type { Principal } from "../actions/registry.ts";
 import { createHash } from "node:crypto";
+import { authenticatePersonalToken } from "../workspace/personal-tokens.ts";
 
 export { AuthConfig, readAuthConfig } from "./config.ts";
 export { memberships, user, session, account } from "./schema.ts";
@@ -108,7 +109,15 @@ export class AccessError extends Error {
 
 /** Explicit role map is composed by the host, including any customer plugin permissions. */
 export type RolePermissions = Readonly<Record<Role, readonly string[]>>;
-export async function requirePrincipal(
+
+function extractBearerToken(headers: Headers): string | null {
+  const raw = headers.get("authorization");
+  if (!raw || !raw.trim()) return null;
+  const match = /^Bearer\s+([^\s]+)$/i.exec(raw.trim());
+  return match ? match[1]! : "";
+}
+
+export async function requirePrincipalOrPersonalToken(
   db: Db,
   auth: WorkspaceAuth,
   organizationId: string,
@@ -116,27 +125,71 @@ export async function requirePrincipal(
   roles: RolePermissions,
 ): Promise<Principal> {
   const current = await auth.api.getSession({ headers });
-  if (!current) throw new AccessError(401, "Sign in to continue");
-  if (current.session.policyVersion !== auth.policyVersion)
-    throw new AccessError(401, "Sign in again: company sign-in policy changed");
-  const [membership] = await db
-    .select()
-    .from(memberships)
-    .where(
-      and(
-        eq(memberships.organizationId, organizationId),
-        eq(memberships.userId, current.user.id),
+  if (current) {
+    if (current.session.policyVersion !== auth.policyVersion)
+      throw new AccessError(401, "Sign in again: company sign-in policy changed");
+    const [membership] = await db
+      .select()
+      .from(memberships)
+      .where(
+        and(
+          eq(memberships.organizationId, organizationId),
+          eq(memberships.userId, current.user.id),
+        ),
+      );
+    if (!membership || !Object.hasOwn(roles, membership.role))
+      throw new AccessError(403, "Ask your administrator for workspace access");
+    const enabledApps = await listEnabledAppIds(db, organizationId);
+    return {
+      organizationId,
+      actor: { kind: "user", id: current.user.id },
+      permissions: filterPermissionsByEnabledApps(
+        roles[membership.role],
+        enabledApps,
       ),
-    );
-  if (!membership || !Object.hasOwn(roles, membership.role))
-    throw new AccessError(403, "Ask your administrator for workspace access");
+    };
+  }
+
+  const bearer = extractBearerToken(headers);
+  if (bearer === null) throw new AccessError(401, "Sign in to continue");
+  if (!bearer.startsWith("oe_user_")) {
+    throw new AccessError(401, "A valid personal access token is required");
+  }
+  const personal = await authenticatePersonalToken(db, organizationId, bearer);
+  if (!personal || !Object.hasOwn(roles, personal.role)) {
+    throw new AccessError(401, "A valid personal access token is required");
+  }
   const enabledApps = await listEnabledAppIds(db, organizationId);
   return {
     organizationId,
-    actor: { kind: "user", id: current.user.id },
+    actor: {
+      kind: "user",
+      id: personal.userId,
+      personalAi: {
+        tokenId: personal.tokenId,
+        name: personal.name,
+        authMethod: personal.authMethod,
+      },
+    },
     permissions: filterPermissionsByEnabledApps(
-      roles[membership.role],
+      roles[personal.role],
       enabledApps,
     ),
   };
+}
+
+export async function requirePrincipal(
+  db: Db,
+  auth: WorkspaceAuth,
+  organizationId: string,
+  headers: Headers,
+  roles: RolePermissions,
+): Promise<Principal> {
+  return requirePrincipalOrPersonalToken(
+    db,
+    auth,
+    organizationId,
+    headers,
+    roles,
+  );
 }

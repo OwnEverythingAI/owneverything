@@ -8,7 +8,7 @@ import {
   type PostgresListenHandle,
   type Principal,
 } from "@owneverything/core";
-import { actionErrorResponse } from "./http.ts";
+import { actionErrorResponse, resolveRequestAuthHeaders } from "./http.ts";
 import { getWorkspace, type Workspace } from "./workspace.ts";
 
 export const LIVE_EVENTS_CHANNEL = "owneverything_invalidations";
@@ -109,6 +109,26 @@ function deduplicateHints(hints: readonly InvalidationHint[]): InvalidationHint[
   return unique;
 }
 
+const NOOP_EMPTY_TOUCHED_ACTIONS = new Set([
+  "agents.paired.claimRun",
+  "automations.schedule.claimPaired",
+  "automations.schedule.dispatch",
+  "automations.schedule.sweep",
+  "agents.worker.claimRun",
+  "agents.worker.sweepExpiredRuns",
+  "agents.worker.tickHeartbeats",
+  "agents.worker.enqueueFromEvent",
+  "agents.managed.heartbeat",
+  "agents.managed.validationClaim",
+  "inbox.worker.claim",
+  "memory.worker.claim",
+  "support.email.claim",
+  "remote-plugins.worker.claim",
+  "remote-plugins.app.worker.claimDelivery",
+  "remote-plugins.app.worker.enqueueEvent",
+  "workspace.notificationDelivery.claim",
+]);
+
 /**
  * Derives privacy-safe `InvalidationHint`s from a committed `ActionRuntime`
  * mutation. Never includes titles, descriptions, payloads, emails, or names.
@@ -132,16 +152,40 @@ export function hintsFromCommittedMutation(
   }
 
   for (const ref of event.touched) {
+    const refKind =
+      event.action === "automations.schedule.reportPaired" &&
+      ref.module === "agents" &&
+      ref.type === "run"
+        ? "created"
+        : kind;
     hints.push({
       organizationId: event.organizationId,
       module: ref.module,
       entity: ref.type,
       id: ref.id,
-      kind,
+      kind: refKind,
     });
   }
 
-  if (!event.pendingApprovalId && event.touched.length === 0) {
+  if (event.action === "automations.schedule.reportPaired") {
+    const agentRunId = (event.result as { agentRunId?: unknown } | null)
+      ?.agentRunId;
+    if (typeof agentRunId === "string" && agentRunId.length > 0) {
+      hints.push({
+        organizationId: event.organizationId,
+        module: "agents",
+        entity: "run",
+        id: agentRunId,
+        kind: "created",
+      });
+    }
+  }
+
+  if (
+    !event.pendingApprovalId &&
+    event.touched.length === 0 &&
+    !NOOP_EMPTY_TOUCHED_ACTIONS.has(event.action)
+  ) {
     const rawModule = parts[0] || "workspace";
     const entity =
       parts.length >= 3
@@ -258,6 +302,7 @@ export interface LiveEventsBrokerOptions {
   db: Db;
   idleUnlistenMs?: number;
   createListenClient?: (connectionString: string) => PostgresListenClient;
+  enablePostgresListen?: boolean;
 }
 
 /**
@@ -273,6 +318,7 @@ export class LiveEventsBroker {
   readonly #db: Db;
   readonly #idleUnlistenMs: number;
   readonly #createListenClient: (connectionString: string) => PostgresListenClient;
+  readonly #enablePostgresListen: boolean;
   readonly #originId = randomUUID();
   readonly #subscribers = new Map<string, Set<SubscriptionEntry>>();
   readonly #inFlightPublishes = new Set<Promise<void>>();
@@ -293,6 +339,7 @@ export class LiveEventsBroker {
     this.#idleUnlistenMs = options.idleUnlistenMs ?? DEFAULT_IDLE_UNLISTEN_MS;
     this.#createListenClient =
       options.createListenClient ?? createPostgresListenClient;
+    this.#enablePostgresListen = options.enablePostgresListen ?? true;
   }
 
   get originId(): string {
@@ -365,7 +412,11 @@ export class LiveEventsBroker {
     orgSet.add(entry);
     this.#totalSubscribers += 1;
 
-    if (!this.#listenHandle && !this.#listenPromise) {
+    if (
+      this.#enablePostgresListen &&
+      !this.#listenHandle &&
+      !this.#listenPromise
+    ) {
       void this.#ensureListening();
     }
 
@@ -387,7 +438,12 @@ export class LiveEventsBroker {
           clearTimeout(this.#retryTimer);
           this.#retryTimer = undefined;
         }
-        if (!this.#closed && !this.#unlistenTimer) {
+        if (
+          this.#enablePostgresListen &&
+          !this.#closed &&
+          !this.#unlistenTimer &&
+          (this.#listenClient || this.#listenHandle || this.#listenPromise)
+        ) {
           this.#unlistenTimer = setTimeout(() => {
             this.#unlistenTimer = undefined;
             if (this.#totalSubscribers === 0) {
@@ -462,7 +518,11 @@ export class LiveEventsBroker {
   }
 
   #ensureListening(): Promise<void> {
-    if (this.#closed || this.#totalSubscribers === 0) {
+    if (
+      !this.#enablePostgresListen ||
+      this.#closed ||
+      this.#totalSubscribers === 0
+    ) {
       return Promise.resolve();
     }
     if (this.#listenHandle) {
@@ -557,24 +617,17 @@ export async function handleLiveEvents(
   if (!workspace) {
     return new Response("Live events are disabled in demo mode", {
       status: 404,
-      headers: { "Cache-Control": "no-store" },
-    });
-  }
-
-  const origin = request.headers.get("origin");
-  if (
-    origin !== null &&
-    origin !== new URL(workspace.config.baseURL).origin
-  ) {
-    return new Response("Untrusted request origin", {
-      status: 403,
-      headers: { "Cache-Control": "no-store" },
+      headers: { "Cache-Control": "no-store", Vary: "Origin" },
     });
   }
 
   let principal: Principal;
   try {
-    principal = await workspace.principal(request.headers);
+    const authHeaders = resolveRequestAuthHeaders(
+      request,
+      workspace.config.baseURL,
+    );
+    principal = await workspace.principal(authHeaders);
   } catch (error) {
     return actionErrorResponse(error);
   }
@@ -658,6 +711,7 @@ export async function handleLiveEvents(
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      Vary: "Origin",
     },
   });
 }

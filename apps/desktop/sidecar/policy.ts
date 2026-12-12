@@ -1,0 +1,352 @@
+import fs from "node:fs";
+import path from "node:path";
+import { DESKTOP_CLI_PRESETS, type DesktopCliPreset } from "./types.ts";
+
+export class PolicyError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "PolicyError";
+    this.code = code;
+  }
+}
+
+const DISALLOWED_SHELL_BASENAMES = new Set([
+  // Shells
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "fish",
+  "csh",
+  "tcsh",
+  "cmd",
+  "cmd.exe",
+  "powershell",
+  "powershell.exe",
+  "pwsh",
+  "pwsh.exe",
+  // Command trampolines & wrappers that can spawn arbitrary shells/binaries
+  "env",
+  "xargs",
+  "nice",
+  "nohup",
+  "timeout",
+  "stdbuf",
+  "find",
+  "script",
+  "expect",
+  "setsid",
+  "time",
+  "watch",
+  "strace",
+  "ltrace",
+  "chroot",
+  "sudo",
+  "doas",
+  "su",
+  "pkexec",
+  "exec",
+]);
+
+const SAFE_COMMAND_REGEX = /^[a-zA-Z0-9._/@:\\-]+$/;
+
+function normalizeForComparison(resolvedPath: string): string {
+  return process.platform === "win32"
+    ? resolvedPath.toLowerCase()
+    : resolvedPath;
+}
+
+function hasParentTraversalSegment(rawPath: string): boolean {
+  return rawPath.split(/[/\\]+/).some((seg) => seg === "..");
+}
+
+function isContainedWithin(candidateReal: string, grantReal: string): boolean {
+  const candidate = normalizeForComparison(candidateReal);
+  const grant = normalizeForComparison(grantReal);
+  if (candidate === grant) return true;
+  const root = path.parse(grant).root;
+  if (grant === root) {
+    return candidate.startsWith(grant);
+  }
+  return candidate.startsWith(grant + path.sep);
+}
+
+/**
+ * Validates that `workingDir` exists, is a directory, contains no `..` traversal
+ * or NUL bytes, and after resolving all symlinks via `fs.realpathSync` resides
+ * strictly within at least one directory in `grantedFolders`.
+ */
+export function assertGrantedWorkingDir(
+  workingDir: string,
+  grantedFolders: readonly string[],
+): string {
+  if (!Array.isArray(grantedFolders) || grantedFolders.length === 0) {
+    throw new PolicyError(
+      "NO_GRANTED_FOLDERS",
+      "No granted folders are configured for local execution",
+    );
+  }
+  if (typeof workingDir !== "string" || workingDir.trim().length === 0) {
+    throw new PolicyError(
+      "INVALID_WORKING_DIR",
+      "workingDir is required for local execution",
+    );
+  }
+  if (workingDir.includes("\0")) {
+    throw new PolicyError(
+      "INVALID_WORKING_DIR",
+      "workingDir contains invalid NUL byte",
+    );
+  }
+  if (!path.isAbsolute(workingDir)) {
+    throw new PolicyError(
+      "RELATIVE_WORKING_DIR",
+      "workingDir must be an absolute path inside a granted folder",
+    );
+  }
+  if (hasParentTraversalSegment(workingDir)) {
+    throw new PolicyError(
+      "TRAVERSAL_WORKING_DIR",
+      "workingDir may not contain parent traversal segments (..)",
+    );
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(workingDir);
+    if (!fs.statSync(realTarget).isDirectory()) {
+      throw new PolicyError(
+        "INVALID_WORKING_DIR",
+        "workingDir must resolve to an existing directory",
+      );
+    }
+  } catch (err) {
+    if (err instanceof PolicyError) throw err;
+    throw new PolicyError(
+      "WORKING_DIR_NOT_FOUND",
+      `workingDir does not exist or cannot be resolved: ${workingDir}`,
+    );
+  }
+
+  for (const grant of grantedFolders) {
+    if (typeof grant !== "string" || !grant.trim() || grant.includes("\0")) {
+      continue;
+    }
+    if (!path.isAbsolute(grant) || hasParentTraversalSegment(grant)) {
+      continue;
+    }
+    try {
+      const realGrant = fs.realpathSync(grant);
+      if (!fs.statSync(realGrant).isDirectory()) continue;
+      if (isContainedWithin(realTarget, realGrant)) {
+        return realTarget;
+      }
+    } catch {
+      // Ignore stale or missing granted folder entries.
+    }
+  }
+
+  throw new PolicyError(
+    "WORKING_DIR_NOT_GRANTED",
+    `workingDir "${workingDir}" is outside all user-granted folders`,
+  );
+}
+
+/**
+ * Validates a not-yet-created path (such as a new git worktree directory)
+ * whose parent directory must already exist inside `grantedFolders`.
+ */
+export function assertGrantedNewChildPath(
+  targetPath: string,
+  grantedFolders: readonly string[],
+): string {
+  if (typeof targetPath !== "string" || !targetPath.trim() || targetPath.includes("\0")) {
+    throw new PolicyError("INVALID_PATH", "Target path must be a non-empty string");
+  }
+  if (!path.isAbsolute(targetPath)) {
+    throw new PolicyError("INVALID_PATH", "Target path must be absolute");
+  }
+  if (hasParentTraversalSegment(targetPath)) {
+    throw new PolicyError(
+      "TRAVERSAL_PATH",
+      "Target path may not contain parent traversal segments (..)",
+    );
+  }
+  const base = path.basename(targetPath);
+  if (!base || base === "." || base === "..") {
+    throw new PolicyError("INVALID_PATH", "Target path must have a valid leaf name");
+  }
+  const parentReal = assertGrantedWorkingDir(
+    path.dirname(targetPath),
+    grantedFolders,
+  );
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (stat.isSymbolicLink()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Target path must not be a symlink",
+      );
+    }
+  } catch (err) {
+    if (err instanceof PolicyError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+  return path.join(parentReal, base);
+}
+
+export function assertAllowedCliPreset(preset: string): DesktopCliPreset {
+  if ((DESKTOP_CLI_PRESETS as readonly string[]).includes(preset)) {
+    return preset as DesktopCliPreset;
+  }
+  throw new PolicyError(
+    "DISALLOWED_CLI_PRESET",
+    `CLI preset "${preset}" is not in the desktop allowlist (${DESKTOP_CLI_PRESETS.join(", ")})`,
+  );
+}
+
+export interface ScriptExecutionSpecInput {
+  readonly command?: string | undefined;
+  readonly scriptPath?: string | undefined;
+  readonly args?: readonly string[] | undefined;
+  readonly workingDir: string;
+  readonly shell?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+}
+
+export interface ValidatedScriptExecutionSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly workingDir: string;
+  readonly shell: false;
+  readonly timeoutMs: number;
+}
+
+/**
+ * Validates script execution parameters:
+ * - Enforces `shell: false` (explicitly rejecting `shell: true`)
+ * - Blocks raw shell wrappers (`sh`, `bash`, `zsh`, `cmd`, `powershell`, etc.)
+ * - Validates `workingDir` (and any `scriptPath`) against `grantedFolders` via realpath
+ */
+export function assertAllowedScriptSpec(
+  spec: ScriptExecutionSpecInput,
+  grantedFolders: readonly string[],
+): ValidatedScriptExecutionSpec {
+  if (spec.shell === true) {
+    throw new PolicyError(
+      "SHELL_FORBIDDEN",
+      "Shell execution (shell: true) is forbidden; provide executable and args array",
+    );
+  }
+
+  const realWorkingDir = assertGrantedWorkingDir(spec.workingDir, grantedFolders);
+  const rawArgs = spec.args ?? [];
+  if (!Array.isArray(rawArgs)) {
+    throw new PolicyError("INVALID_SCRIPT_ARGS", "args must be an array of strings");
+  }
+  const args: string[] = [];
+  for (const arg of rawArgs) {
+    if (typeof arg !== "string" || arg.includes("\0")) {
+      throw new PolicyError(
+        "INVALID_SCRIPT_ARGS",
+        "Each script argument must be a string without NUL bytes",
+      );
+    }
+    args.push(arg);
+  }
+
+  const timeoutMs =
+    typeof spec.timeoutMs === "number" &&
+    Number.isFinite(spec.timeoutMs) &&
+    spec.timeoutMs >= 1000 &&
+    spec.timeoutMs <= 3_600_000
+      ? Math.floor(spec.timeoutMs)
+      : 60_000;
+
+  if (spec.scriptPath !== undefined) {
+    const rawScript = spec.scriptPath.trim();
+    if (!rawScript || rawScript.includes("\0") || hasParentTraversalSegment(rawScript)) {
+      throw new PolicyError(
+        "INVALID_SCRIPT_PATH",
+        "scriptPath must be a clean path inside a granted folder",
+      );
+    }
+    const candidatePath = path.isAbsolute(rawScript)
+      ? rawScript
+      : path.join(realWorkingDir, rawScript);
+    let realScriptPath: string;
+    try {
+      realScriptPath = fs.realpathSync(candidatePath);
+      if (!fs.statSync(realScriptPath).isFile()) {
+        throw new PolicyError("INVALID_SCRIPT_PATH", "scriptPath is not a file");
+      }
+    } catch (err) {
+      if (err instanceof PolicyError) throw err;
+      throw new PolicyError(
+        "SCRIPT_NOT_FOUND",
+        `scriptPath does not exist: ${rawScript}`,
+      );
+    }
+    assertGrantedWorkingDir(path.dirname(realScriptPath), grantedFolders);
+
+    const ext = path.extname(realScriptPath).toLowerCase();
+    if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
+      return {
+        command: process.execPath,
+        args: [realScriptPath, ...args],
+        workingDir: realWorkingDir,
+        shell: false,
+        timeoutMs,
+      };
+    }
+    return {
+      command: realScriptPath,
+      args,
+      workingDir: realWorkingDir,
+      shell: false,
+      timeoutMs,
+    };
+  }
+
+  const cmd = spec.command?.trim() ?? "";
+  if (!cmd || cmd.includes("\0") || /[\r\n]/.test(cmd)) {
+    throw new PolicyError(
+      "INVALID_COMMAND",
+      "command must be a non-empty single-line executable name or path",
+    );
+  }
+  if (!SAFE_COMMAND_REGEX.test(cmd)) {
+    throw new PolicyError(
+      "UNSAFE_COMMAND",
+      `command "${cmd}" contains unsupported or shell-like characters`,
+    );
+  }
+  const base = path.basename(cmd).toLowerCase();
+  if (DISALLOWED_SHELL_BASENAMES.has(base)) {
+    throw new PolicyError(
+      "SHELL_WRAPPER_FORBIDDEN",
+      `Shell interpreter "${base}" is not permitted; invoke the target executable directly with shell: false`,
+    );
+  }
+  if (path.isAbsolute(cmd)) {
+    if (hasParentTraversalSegment(cmd)) {
+      throw new PolicyError(
+        "TRAVERSAL_COMMAND",
+        "Absolute command path may not contain ..",
+      );
+    }
+  }
+
+  return {
+    command: cmd,
+    args,
+    workingDir: realWorkingDir,
+    shell: false,
+    timeoutMs,
+  };
+}
