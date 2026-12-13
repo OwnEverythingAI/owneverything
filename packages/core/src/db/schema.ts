@@ -7,10 +7,16 @@ import {
 } from "../workspace/custom-module-schema.ts";
 import { workspaceApprovals } from "../workspace/approval-schema.ts";
 import { workspaceConnections } from "../workspace/connection-schema.ts";
+import {
+  emailBarrierClears,
+  emailDispatches,
+  emailSenders,
+} from "../workspace/email-dispatch-schema.ts";
 import { workspaceExternalLinks } from "../workspace/external-links-schema.ts";
 import { notificationPreferences, workspaceNotifications } from "../workspace/notification-schema.ts";
 import { workspaceNotificationDeliveries } from "../workspace/notification-delivery-schema.ts";
 import {
+  contactSuppressions,
   sendBarrierResolutions,
   workspaceReplayedSuppressions,
 } from "../workspace/suppression-schema.ts";
@@ -69,6 +75,10 @@ export const coreSchema = {
   workspaceApprovals,
   workspaceConnections,
   workspaceExternalLinks,
+  contactSuppressions,
+  emailSenders,
+  emailDispatches,
+  emailBarrierClears,
   workspaceNotifications,
   notificationPreferences,
   workspaceNotificationDeliveries,

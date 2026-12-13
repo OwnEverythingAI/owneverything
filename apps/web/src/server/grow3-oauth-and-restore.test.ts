@@ -18,6 +18,7 @@ import {
 } from "@owneverything/contracts";
 import {
   ActionError,
+  assertSendBarrierCleared,
   createNangoOAuthBroker,
   openSecret,
   parseEncryptionKey,
@@ -1111,7 +1112,7 @@ test(
 
     try {
       await ensureSchemaMigrated(platform);
-      await enableApps(platform, orgId, ["inbox", "support"]);
+      await enableApps(platform, orgId, ["inbox", "support", "capture"]);
 
       const loopList = platform.workers.list();
       const inboxLoop = loopList.find(
@@ -1120,26 +1121,36 @@ test(
       const supportLoop = loopList.find(
         (l) => l.plugin === "support" && l.id === "email-replies",
       );
-      assert.equal(inboxLoop?.requiresSendBarrierClear, true);
-      assert.equal(supportLoop?.requiresSendBarrierClear, true);
+      const captureDoiLoop = loopList.find(
+        (l) => l.plugin === "capture" && l.id === "doi-dispatch",
+      );
+      assert.equal(captureDoiLoop?.requiresSendBarrierClear, true);
+      assert.ok(captureDoiLoop?.wakeActions?.includes("workspace.suppression.reconcile"));
+      assert.ok(captureDoiLoop?.wakeActions?.includes("workspace.email.barrier.clear"));
+      assert.equal(inboxLoop?.requiresSendBarrierClear, undefined);
+      assert.equal(supportLoop?.requiresSendBarrierClear, undefined);
+      assert.ok(inboxLoop?.wakeActions?.includes("workspace.suppression.reconcile"));
+      assert.ok(inboxLoop?.wakeActions?.includes("workspace.email.barrier.clear"));
+      assert.ok(supportLoop?.wakeActions?.includes("workspace.suppression.reconcile"));
+      assert.ok(supportLoop?.wakeActions?.includes("workspace.email.barrier.clear"));
 
       await withEnvOverrides(
         { OWNEVERYTHING_SEND_BARRIER: `pending_reconciliation:${barrierId}` },
         async () => {
           await assert.rejects(
-            () => runInboxOnce(platform, orgId, inboxKey),
+            () => assertSendBarrierCleared(platform.db, orgId),
             (err: unknown) =>
               err instanceof ActionError &&
               err.code === "CONFLICT" &&
               /paused pending suppression reconciliation/.test(err.message),
           );
-          await assert.rejects(
-            () => runSupportEmailOnce(platform, orgId),
-            (err: unknown) =>
-              err instanceof ActionError &&
-              err.code === "CONFLICT" &&
-              /paused pending suppression reconciliation/.test(err.message),
+          const pausedResults = await platform.workers.runOnce(orgId);
+          const pausedCapture = pausedResults.find(
+            (r) => r.plugin === "capture" && r.id === "doi-dispatch",
           );
+          assert.equal(pausedCapture?.status, "skipped_unconfigured");
+          assert.equal(await runInboxOnce(platform, orgId, inboxKey), false);
+          assert.equal(await runSupportEmailOnce(platform, orgId), false);
 
           const nowMs = Date.now();
           const timestamp = String(Math.floor(nowMs / 1000));
@@ -1188,10 +1199,11 @@ test(
             barrierId,
             replayedCount: 1,
             insertedCount: 1,
-            portAppliedCount: 0,
+            portAppliedCount: 1,
           });
 
-          // Both workers now clear the barrier without throwing CONFLICT.
+          // Both assertSendBarrierCleared and workers now pass without barrier pause.
+          await assertSendBarrierCleared(platform.db, orgId);
           assert.equal(await runInboxOnce(platform, orgId, inboxKey), false);
           assert.equal(await runSupportEmailOnce(platform, orgId), false);
         },
@@ -1336,9 +1348,10 @@ test(
           `);
 
           // 3. Replay suppressions via /api/internal/suppressions/reconcile:
-          // - blocked@example.test: outbound unsubscribe -> blocks transactional replies
+          // - blocked@example.test: marketing_all complaint -> blocks transactional replies
           // - blocked-domain.test: marketing_all hard_bounce -> blocks transactional replies
           // - marketing-unsub@example.test: marketing_all unsubscribe -> must NOT block 1:1 transactional replies!
+          // - outbound-unsub@example.test: outbound unsubscribe -> must NOT block human-approved 1:1 transactional replies!
           const nowMs = Date.now();
           const timestamp = String(Math.floor(nowMs / 1000));
           const body = JSON.stringify({
@@ -1348,8 +1361,8 @@ test(
                 channel: "email",
                 matchKind: "address",
                 targetNormalized: "blocked@example.test",
-                scope: "outbound",
-                reason: "unsubscribe",
+                scope: "marketing_all",
+                reason: "complaint",
                 sourceEventId: `evt_addr_${randomUUID()}`,
                 createdAt: "2026-12-13T00:00:00.000Z",
               },
@@ -1369,6 +1382,15 @@ test(
                 scope: "marketing_all",
                 reason: "unsubscribe",
                 sourceEventId: `evt_mkt_${randomUUID()}`,
+                createdAt: "2026-12-13T00:00:00.000Z",
+              },
+              {
+                channel: "email",
+                matchKind: "address",
+                targetNormalized: "outbound-unsub@example.test",
+                scope: "outbound",
+                reason: "unsubscribe",
+                sourceEventId: `evt_out_${randomUUID()}`,
                 createdAt: "2026-12-13T00:00:00.000Z",
               },
             ],
@@ -1419,7 +1441,7 @@ test(
           assert.equal(inboxReplyRow?.["status"], "cancelled");
           assert.match(String(inboxReplyRow?.["error"] ?? ""), /suppressed/i);
 
-          // 5. Marketing-only unsubscribe does NOT block 1:1 transactional Support reply.
+          // 5. Marketing-only and outbound unsubscribes do NOT block human-approved 1:1 transactional Support replies.
           const mktDraft = (await asOwner("support.reply.save", {
             ticketId: ticket.id,
             body: "1:1 transactional ticket reply should still send",
@@ -1436,6 +1458,23 @@ test(
             sql`SELECT "status" FROM "public"."support_messages" WHERE "organization_id" = ${orgId} AND "id" = ${mktReply.id}::uuid`,
           );
           assert.equal(mktRow?.["status"], "sent");
+
+          const outDraft = (await asOwner("support.reply.save", {
+            ticketId: ticket.id,
+            body: "Outbound unsubscribe should not block 1:1 Support reply",
+            to: "outbound-unsub@example.test",
+          })) as { id: string; version: number };
+          const outReply = (await asOwner("support.reply.send", {
+            id: outDraft.id,
+            expectedVersion: outDraft.version,
+          })) as { id: string };
+          assert.equal(await runSupportEmailOnce(platform, orgId), true);
+          assert.equal(providerCalls.length, 2);
+          assert.equal(providerCalls[1]?.to, "outbound-unsub@example.test");
+          const [outRow] = await platform.db.execute(
+            sql`SELECT "status" FROM "public"."support_messages" WHERE "organization_id" = ${orgId} AND "id" = ${outReply.id}::uuid`,
+          );
+          assert.equal(outRow?.["status"], "sent");
 
           // 6. Transient DB error during pre-send suppression lookup defers cleanly back to "queued"
           //    without calling provider adapters and without marking the reply "uncertain".
@@ -1465,34 +1504,56 @@ test(
 
           const client = (
             platform.db as unknown as {
-              $client: { unsafe: (...args: unknown[]) => unknown };
+              $client: {
+                unsafe: (...args: unknown[]) => unknown;
+                begin: (
+                  optionsOrFn: unknown,
+                  maybeFn?: (txSql: { unsafe: (...args: unknown[]) => unknown }) => Promise<unknown>,
+                ) => Promise<unknown>;
+              };
             }
           ).$client;
           const origUnsafe = client.unsafe.bind(client);
+          const origBegin = client.begin.bind(client);
           let failSupportLookup = true;
           let failInboxLookup = true;
-          client.unsafe = ((...args: unknown[]) => {
-            const sqlText = String(args[0] ?? "");
-            if (
-              (failSupportLookup || failInboxLookup) &&
-              sqlText.includes("workspace_replayed_suppressions")
-            ) {
-              if (failSupportLookup) failSupportLookup = false;
-              else failInboxLookup = false;
-              return {
-                values: () => Promise.reject(new Error("Transient suppression DB blip")),
-                then: (
-                  _onFulfilled?: ((value: unknown) => unknown) | null,
-                  onRejected?: ((reason: unknown) => unknown) | null,
-                ) =>
-                  Promise.reject(new Error("Transient suppression DB blip")).then(
-                    undefined,
-                    onRejected,
-                  ),
-              };
-            }
-            return origUnsafe(...args);
-          }) as typeof client.unsafe;
+          const wrapUnsafe = (baseUnsafe: (...args: unknown[]) => unknown) =>
+            ((...args: unknown[]) => {
+              const sqlText = String(args[0] ?? "");
+              if (
+                (failSupportLookup || failInboxLookup) &&
+                sqlText.includes("workspace_replayed_suppressions")
+              ) {
+                if (failSupportLookup) failSupportLookup = false;
+                else failInboxLookup = false;
+                return {
+                  values: () => Promise.reject(new Error("Transient suppression DB blip")),
+                  then: (
+                    _onFulfilled?: ((value: unknown) => unknown) | null,
+                    onRejected?: ((reason: unknown) => unknown) | null,
+                  ) =>
+                    Promise.reject(new Error("Transient suppression DB blip")).then(
+                      undefined,
+                      onRejected,
+                    ),
+                };
+              }
+              return baseUnsafe(...args);
+            }) as typeof client.unsafe;
+          client.unsafe = wrapUnsafe(origUnsafe);
+          client.begin = ((optionsOrFn: unknown, maybeFn?: (txSql: { unsafe: (...args: unknown[]) => unknown }) => Promise<unknown>) => {
+            const actualFn =
+              typeof optionsOrFn === "function"
+                ? (optionsOrFn as (txSql: { unsafe: (...args: unknown[]) => unknown }) => Promise<unknown>)
+                : maybeFn!;
+            const wrappedFn = async (txSql: { unsafe: (...args: unknown[]) => unknown }) => {
+              txSql.unsafe = wrapUnsafe(txSql.unsafe.bind(txSql));
+              return actualFn(txSql);
+            };
+            return typeof optionsOrFn === "function"
+              ? origBegin(wrappedFn)
+              : origBegin(optionsOrFn, wrappedFn);
+          }) as typeof client.begin;
 
           try {
             assert.equal(await runSupportEmailOnce(platform, orgId), false);
@@ -1504,9 +1565,10 @@ test(
             );
           } finally {
             client.unsafe = origUnsafe;
+            client.begin = origBegin;
           }
 
-          assert.equal(providerCalls.length, 1);
+          assert.equal(providerCalls.length, 2);
           const [deferredSupportRow] = await platform.db.execute(
             sql`SELECT "status", "lease_token" FROM "public"."support_messages" WHERE "organization_id" = ${orgId} AND "id" = ${deferSupportReply.id}::uuid`,
           );
@@ -1517,6 +1579,78 @@ test(
             sql`SELECT "status" FROM "public"."inbox_replies" WHERE "organization_id" = ${orgId} AND "id" = ${deferInboxReplyId}::uuid`,
           );
           assert.equal(deferredInboxRow?.["status"], "queued");
+
+          // 7. Repeated pre-claim deferrals across version increments stop after 5 attempts cleanly.
+          const capDraft = (await asOwner("support.reply.save", {
+            ticketId: ticket.id,
+            body: "Bounded pre-claim retry cap test",
+            to: "cap-test@example.test",
+          })) as { id: string; version: number };
+          const capReply = (await asOwner("support.reply.send", {
+            id: capDraft.id,
+            expectedVersion: capDraft.version,
+          })) as { id: string };
+          // Consume deferSupportReply first so capReply is next in queue.
+          assert.equal(await runSupportEmailOnce(platform, orgId), true);
+          assert.equal(providerCalls.length, 3);
+          assert.equal(
+            await runInboxOnce(platform, orgId, inboxKey, {
+              resendOutbound: mockOutboundAdapter,
+            }),
+            true,
+          );
+
+          let remainingFailures = 6;
+          const wrapAlwaysFail = (baseUnsafe: (...args: unknown[]) => unknown) =>
+            ((...args: unknown[]) => {
+              const sqlText = String(args[0] ?? "");
+              if (
+                remainingFailures > 0 &&
+                sqlText.includes("workspace_replayed_suppressions")
+              ) {
+                remainingFailures -= 1;
+                return {
+                  values: () => Promise.reject(new Error("Persistent pre-claim DB blip")),
+                  then: (
+                    _onFulfilled?: ((value: unknown) => unknown) | null,
+                    onRejected?: ((reason: unknown) => unknown) | null,
+                  ) =>
+                    Promise.reject(new Error("Persistent pre-claim DB blip")).then(
+                      undefined,
+                      onRejected,
+                    ),
+                };
+              }
+              return baseUnsafe(...args);
+            }) as typeof client.unsafe;
+          client.unsafe = wrapAlwaysFail(origUnsafe);
+          client.begin = ((optionsOrFn: unknown, maybeFn?: (txSql: { unsafe: (...args: unknown[]) => unknown }) => Promise<unknown>) => {
+            const actualFn =
+              typeof optionsOrFn === "function"
+                ? (optionsOrFn as (txSql: { unsafe: (...args: unknown[]) => unknown }) => Promise<unknown>)
+                : maybeFn!;
+            const wrappedFn = async (txSql: { unsafe: (...args: unknown[]) => unknown }) => {
+              txSql.unsafe = wrapAlwaysFail(txSql.unsafe.bind(txSql));
+              return actualFn(txSql);
+            };
+            return typeof optionsOrFn === "function"
+              ? origBegin(wrappedFn)
+              : origBegin(optionsOrFn, wrappedFn);
+          }) as typeof client.begin;
+          try {
+            for (let attempt = 1; attempt <= 5; attempt++) {
+              assert.equal(await runSupportEmailOnce(platform, orgId), false);
+            }
+            assert.equal(await runSupportEmailOnce(platform, orgId), true);
+          } finally {
+            client.unsafe = origUnsafe;
+            client.begin = origBegin;
+          }
+          const [cappedRow] = await platform.db.execute(
+            sql`SELECT "status", "error" FROM "public"."support_messages" WHERE "organization_id" = ${orgId} AND "id" = ${capReply.id}::uuid`,
+          );
+          assert.equal(cappedRow?.["status"], "cancelled");
+          assert.match(String(cappedRow?.["error"] ?? ""), /retry limit reached/i);
         },
       );
     } finally {

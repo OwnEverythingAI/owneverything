@@ -152,3 +152,21 @@ textarea.approvals-json {
 .approvals-slack-link > .notice {
   margin: 0 0 12px;
 }
+
+.approvals-batch {
+  margin-left: 6px;
+}
+.approvals-batch-preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-height: 55vh;
+  overflow-y: auto;
+  margin-top: 12px;
+}
+.approvals-batch-preview-item {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface, inherit);
+}

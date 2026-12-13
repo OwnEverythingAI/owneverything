@@ -17,7 +17,9 @@ import {
   parseSendBarrierEnv,
 } from "../security/send-barrier.ts";
 import { normalizeSuppressionTarget } from "../security/unsubscribe-token.ts";
+import { acquireEmailBatchLocks } from "../email/locks.ts";
 import {
+  contactSuppressions,
   sendBarrierResolutions,
   workspaceReplayedSuppressions,
 } from "./suppression-schema.ts";
@@ -174,8 +176,8 @@ export function registerSuppressionActions(
     handler: async (input, ctx) => {
       const barrier = parseSendBarrierEnv();
 
-      const newlyInsertedItems: BufferedSuppressionItem[] = [];
-
+      const normalizedItems: BufferedSuppressionItem[] = [];
+      const emailTargets: string[] = [];
       for (const item of input.suppressions) {
         const normalizedTarget = normalizeSuppressionTarget(
           item.targetNormalized,
@@ -191,7 +193,37 @@ export function registerSuppressionActions(
           ...item,
           targetNormalized: normalizedTarget,
         };
+        normalizedItems.push(normalizedItem);
+        if (normalizedItem.channel === "email") {
+          emailTargets.push(normalizedItem.targetNormalized);
+        }
+      }
 
+      if (emailTargets.length > 0) {
+        await acquireEmailBatchLocks(ctx.tx, ctx.organizationId, emailTargets);
+      }
+
+      const newlyInsertedItems: BufferedSuppressionItem[] = [];
+
+      for (const normalizedItem of normalizedItems) {
+
+        const [existingContact] = await ctx.tx
+          .select({
+            id: contactSuppressions.id,
+            revokedAt: contactSuppressions.revokedAt,
+          })
+          .from(contactSuppressions)
+          .where(
+            and(
+              eq(contactSuppressions.organizationId, ctx.organizationId),
+              eq(contactSuppressions.channel, normalizedItem.channel),
+              eq(contactSuppressions.sourceEventId, normalizedItem.sourceEventId),
+            ),
+          )
+          .limit(1)
+          .for("update");
+
+        const alreadyRevokedAt = existingContact?.revokedAt ?? null;
         const inserted = await ctx.tx
           .insert(workspaceReplayedSuppressions)
           .values({
@@ -204,7 +236,7 @@ export function registerSuppressionActions(
             reason: normalizedItem.reason,
             sourceEventId: normalizedItem.sourceEventId,
             createdAt: new Date(normalizedItem.createdAt),
-            revokedAt: null,
+            revokedAt: alreadyRevokedAt,
           })
           .onConflictDoNothing({
             target: [
@@ -214,7 +246,9 @@ export function registerSuppressionActions(
           })
           .returning({ id: workspaceReplayedSuppressions.id });
         if (inserted.length > 0) {
-          newlyInsertedItems.push(normalizedItem);
+          if (!alreadyRevokedAt) {
+            newlyInsertedItems.push(normalizedItem);
+          }
           continue;
         }
 
@@ -264,6 +298,7 @@ export function registerSuppressionActions(
 
       const insertedCount = newlyInsertedItems.length;
       const replayedCount = insertedCount;
+      const legacyToken = process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"]?.trim() || null;
       const shouldClearNamedBarrier =
         barrier.state === "active" &&
         barrier.barrierId !== null &&
@@ -272,6 +307,7 @@ export function registerSuppressionActions(
       const shouldClearUnnamedBarrier =
         barrier.state === "active" &&
         barrier.barrierId === null &&
+        !legacyToken &&
         input.finalize;
 
       if (

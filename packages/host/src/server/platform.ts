@@ -23,6 +23,7 @@ import {
   isAppEnabled,
   isSendBarrierBlocked,
   listEnabledAppIds,
+  subscribeEmailDispatchClaims,
   withMigrationsDir,
   type CommittedMutationEvent,
   type OutboxMode,
@@ -567,9 +568,11 @@ export function createPlatform(
   let workerOrgId: string | undefined;
   const workerTimers = new Set<NodeJS.Timeout>();
   const workerInFlight = new Set<Promise<unknown>>();
+  let unsubscribeEmailClaimWake: (() => void) | undefined;
   interface EventLoopEntry {
     readonly loop: RegisteredWorkerLoop;
     timer: NodeJS.Timeout | undefined;
+    timerTargetMs: number | undefined;
     inFlight: Promise<void> | undefined;
     wakeRequested: boolean;
     lastWarning: string | null;
@@ -582,6 +585,7 @@ export function createPlatform(
       clearTimeout(entry.timer);
       workerTimers.delete(entry.timer);
       entry.timer = undefined;
+      entry.timerTargetMs = undefined;
     }
   };
 
@@ -589,6 +593,7 @@ export function createPlatform(
     entry: EventLoopEntry,
     controller: AbortController,
     delayMs: number,
+    targetMs?: number,
   ) => {
     clearLoopTimer(entry);
     if (controller.signal.aborted || workerStopController !== controller) {
@@ -599,6 +604,7 @@ export function createPlatform(
       workerTimers.delete(timer);
       if (entry.timer === timer) {
         entry.timer = undefined;
+        entry.timerTargetMs = undefined;
       }
       if (controller.signal.aborted || workerStopController !== controller) {
         return;
@@ -606,6 +612,7 @@ export function createPlatform(
       triggerLoop(entry, controller);
     }, delayMs);
     entry.timer = timer;
+    entry.timerTargetMs = targetMs ?? Date.now() + delayMs;
     workerTimers.add(timer);
   };
 
@@ -1138,10 +1145,43 @@ export function createPlatform(
       workerModeActive = true;
       workerOrgId = organizationId;
       eventLoops.clear();
+      unsubscribeEmailClaimWake?.();
+      unsubscribeEmailClaimWake = subscribeEmailDispatchClaims(
+        ({ organizationId: claimOrgId, leaseExpiresAt }) => {
+          if (
+            !workerModeActive ||
+            workerOrgId !== claimOrgId ||
+            controller.signal.aborted ||
+            workerStopController !== controller
+          ) {
+            return;
+          }
+          const reconcileEntry = eventLoops.get("workspace:email-reconcile");
+          if (!reconcileEntry) return;
+          const targetMs = leaseExpiresAt.getTime() + 5;
+          if (reconcileEntry.inFlight) {
+            reconcileEntry.wakeRequested = true;
+            return;
+          }
+          if (
+            !reconcileEntry.timer ||
+            reconcileEntry.timerTargetMs === undefined ||
+            targetMs < reconcileEntry.timerTargetMs
+          ) {
+            armLoopTimer(
+              reconcileEntry,
+              controller,
+              clampDelayMs(targetMs, Date.now()),
+              targetMs,
+            );
+          }
+        },
+      );
       for (const loop of workersRegistry.list()) {
         const entry: EventLoopEntry = {
           loop,
           timer: undefined,
+          timerTargetMs: undefined,
           inFlight: undefined,
           wakeRequested: false,
           lastWarning: null,
@@ -1152,6 +1192,8 @@ export function createPlatform(
       }
     },
     async stop() {
+      unsubscribeEmailClaimWake?.();
+      unsubscribeEmailClaimWake = undefined;
       const controller = workerStopController;
       workerStopController = undefined;
       workerModeActive = false;
@@ -1165,6 +1207,7 @@ export function createPlatform(
       workerTimers.clear();
       for (const entry of eventLoops.values()) {
         entry.timer = undefined;
+        entry.timerTargetMs = undefined;
         entry.wakeRequested = false;
       }
       eventLoops.clear();

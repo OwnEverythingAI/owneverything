@@ -22,15 +22,64 @@ export const MessageId = z
 /** An adapter's short name, such as `agentmail`. */
 export const EmailProviderId = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
 
+/** Typed outbound headers allowlist (RFC 8058). */
+const LIST_UNSUBSCRIBE_ENTRY_PATTERN =
+  /^<(https:\/\/[^<>\s]+|mailto:[^<>\s]+@[^<>\s]+)>$/i;
+
+function parseListUnsubscribeEntries(value: string): string[] | null {
+  const parts = value.split(",").map((part) => part.trim());
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (!LIST_UNSUBSCRIBE_ENTRY_PATTERN.test(part)) return null;
+  }
+  return parts;
+}
+
+export const OutboundEmailHeaders = z
+  .strictObject({
+    "List-Unsubscribe": z
+      .string()
+      .min(1)
+      .max(2000)
+      .regex(/^[^\r\n]+$/, "Use a single line")
+      .refine(
+        (value) => parseListUnsubscribeEntries(value) !== null,
+        "List-Unsubscribe must contain comma-separated <https://...> or <mailto:...> entries",
+      )
+      .optional(),
+    "List-Unsubscribe-Post": z.literal("List-Unsubscribe=One-Click").optional(),
+  })
+  .superRefine((headers, ctx) => {
+    if (headers["List-Unsubscribe-Post"]) {
+      const raw = headers["List-Unsubscribe"];
+      const entries = raw ? parseListUnsubscribeEntries(raw) : null;
+      const hasHttps = entries?.some((entry) =>
+        /^<https:\/\//i.test(entry),
+      );
+      if (!raw || !hasHttps) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["List-Unsubscribe"],
+          message:
+            "List-Unsubscribe-Post requires List-Unsubscribe with an <https://...> URI (RFC 8058)",
+        });
+      }
+    }
+  });
+export type OutboundEmailHeaders = z.infer<typeof OutboundEmailHeaders>;
+
 /** One message to send. The consumer has already decided every field. */
 export const OutboundEmail = z.strictObject({
   /** The provider-side sending identity: an inbox or sender ID. */
   from: z.string().min(1).max(320),
   to: EmailAddress,
+  replyTo: EmailAddress.nullable().optional(),
   subject: z.string().max(998).regex(/^[^\r\n]*$/, "Use a single line"),
   text: z.string().min(1).max(20000),
   /** Optional HTML body for transactional mail; adapters that only send plain text may ignore it. */
   html: z.string().max(100000).optional(),
+  /** Optional allowlisted outbound headers (e.g. RFC 8058 List-Unsubscribe). */
+  headers: OutboundEmailHeaders.optional(),
   /** The Message-ID this answers, for the `In-Reply-To` header. */
   inReplyTo: MessageId.nullable(),
   /** Earlier Message-IDs in the conversation, oldest first. */
@@ -46,17 +95,6 @@ export const OutboundEmail = z.strictObject({
    * send, never a promise that the provider deduplicates.
    */
   idempotencyKey: z.string().min(1).max(200),
-  /** Optional RFC 8058 unsubscribe headers for broadcast or transactional mail. */
-  headers: z
-    .strictObject({
-      "List-Unsubscribe": z
-        .string()
-        .max(1000)
-        .regex(/^[^\r\n]*$/, "Use a single line")
-        .optional(),
-      "List-Unsubscribe-Post": z.literal("List-Unsubscribe=One-Click").optional(),
-    })
-    .optional(),
 });
 export type OutboundEmail = z.infer<typeof OutboundEmail>;
 
@@ -131,3 +169,354 @@ export const InboundEmail = z.strictObject({
   sentAt: z.iso.datetime(),
 });
 export type InboundEmail = z.infer<typeof InboundEmail>;
+
+
+/* ---- 3-Lane Mail Policy, Senders, Dispatches & DNS Preflight ---- */
+
+export const MailLane = z.enum([
+  "transactional",
+  "outbound_1to1",
+  "broadcast_bulk",
+]);
+export type MailLane = z.infer<typeof MailLane>;
+
+export const EmailProviderKind = z.enum([
+  "agentmail",
+  "resend",
+  "postmark",
+  "ses",
+  "gmail",
+  "m365",
+  "custom",
+]);
+export type EmailProviderKind = z.infer<typeof EmailProviderKind>;
+
+export const EmailTransportKind = z.enum([
+  "email.outbound",
+  "email.bulk",
+  "inbox.mail",
+]);
+export type EmailTransportKind = z.infer<typeof EmailTransportKind>;
+
+export const EmailSenderStatus = z.enum([
+  "pending_dns",
+  "active",
+  "paused_circuit_breaker",
+  "disabled",
+]);
+export type EmailSenderStatus = z.infer<typeof EmailSenderStatus>;
+
+export const EmailDispatchLedgerStatus = z.enum([
+  "claimed",
+  "accepted",
+  "rejected",
+  "uncertain",
+  "blocked",
+]);
+export type EmailDispatchLedgerStatus = z.infer<
+  typeof EmailDispatchLedgerStatus
+>;
+
+export const DnsRecordCheck = z.strictObject({
+  ok: z.boolean(),
+  records: z.array(z.string()).default([]),
+  detail: z.string().nullable().default(null),
+});
+export type DnsRecordCheck = z.infer<typeof DnsRecordCheck>;
+
+export const DnsPreflightResult = z.strictObject({
+  ok: z.boolean(),
+  domain: z.string().min(1).max(253),
+  checkedAt: z.iso.datetime(),
+  spf: DnsRecordCheck,
+  dkim: DnsRecordCheck,
+  dmarc: DnsRecordCheck,
+  mx: DnsRecordCheck,
+  errors: z.array(z.string()),
+});
+export type DnsPreflightResult = z.infer<typeof DnsPreflightResult>;
+
+export const EmailSender = z.strictObject({
+  id: z.uuid(),
+  senderKey: z.string().min(1).max(160),
+  module: z.string().min(1).max(64),
+  fromAddress: z.string().min(1).max(320),
+  domain: z.string().min(1).max(253),
+  mailLane: MailLane,
+  providerKind: EmailProviderKind,
+  transport: EmailTransportKind,
+  isRootDomain: z.boolean(),
+  status: EmailSenderStatus,
+  dailyCap: z.number().int().positive(),
+  rampStage: z.number().int().positive(),
+  sentCountTotal: z.number().int().nonnegative(),
+  bouncedCountTotal: z.number().int().nonnegative(),
+  complainedCountTotal: z.number().int().nonnegative(),
+  dnsCheckedAt: z.iso.datetime().nullable(),
+  dnsStatus: DnsPreflightResult.nullable(),
+  circuitBreakerReason: z.string().nullable(),
+  version: z.number().int().positive(),
+  createdAt: z.iso.datetime(),
+  updatedAt: z.iso.datetime(),
+});
+export type EmailSender = z.infer<typeof EmailSender>;
+
+export const RegisterEmailSender = z.strictObject({
+  senderKey: z.string().trim().min(1).max(160),
+  module: z.string().trim().min(1).max(64),
+  fromAddress: EmailAddress,
+  mailLane: MailLane,
+  providerKind: EmailProviderKind,
+  transport: EmailTransportKind,
+  isRootDomain: z.boolean().optional(),
+  dkimSelectors: z.array(z.string().trim().min(1).max(63)).max(10).optional(),
+  dailyCap: z.number().int().min(1).max(100_000).optional(),
+});
+export type RegisterEmailSender = z.infer<typeof RegisterEmailSender>;
+
+export const VerifyEmailSenderDns = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
+  dkimSelectors: z.array(z.string().trim().min(1).max(63)).max(10).optional(),
+});
+export type VerifyEmailSenderDns = z.infer<typeof VerifyEmailSenderDns>;
+
+export const SetEmailSenderStatus = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
+  status: z.enum(["active", "disabled"]),
+  resetCircuitBreaker: z.boolean().optional(),
+  reason: z.string().trim().max(300).optional(),
+});
+export type SetEmailSenderStatus = z.infer<typeof SetEmailSenderStatus>;
+
+export const ListEmailSenders = z.strictObject({
+  module: z.string().min(1).max(64).optional(),
+  mailLane: MailLane.optional(),
+  status: EmailSenderStatus.optional(),
+  after: z.string().min(1).max(200).optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+export type ListEmailSenders = z.infer<typeof ListEmailSenders>;
+
+export const EmailSenderPage = z.object({
+  rows: z.array(EmailSender),
+  nextAfter: z.string().nullable(),
+});
+export type EmailSenderPage = z.infer<typeof EmailSenderPage>;
+
+export const EmailDispatchRecord = z.strictObject({
+  id: z.uuid(),
+  idempotencyKey: z.string(),
+  batchId: z.uuid().nullable(),
+  senderId: z.uuid().nullable(),
+  sourceModule: z.string(),
+  sourceRecordId: z.string().nullable(),
+  mailLane: MailLane,
+  transport: EmailTransportKind,
+  fromAddress: z.string(),
+  recipientNormalized: z.string(),
+  recipientDomain: z.string(),
+  subject: z.string(),
+  approvalId: z.uuid().nullable(),
+  approvalVersion: z.number().int().positive().nullable(),
+  approvalContentVersion: z.number().int().positive().nullable(),
+  approvalFingerprint: z.string().nullable(),
+  status: EmailDispatchLedgerStatus,
+  blockReason: z.string().nullable(),
+  provider: z.string().nullable(),
+  providerMessageId: z.string().nullable(),
+  internetMessageId: z.string().nullable(),
+  providerThreadId: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  claimedAt: z.iso.datetime(),
+  completedAt: z.iso.datetime().nullable(),
+  reconciledAt: z.iso.datetime().nullable(),
+  reconciledBy: z.string().nullable(),
+});
+export type EmailDispatchRecord = z.infer<typeof EmailDispatchRecord>;
+
+export const ListEmailDispatches = z.strictObject({
+  status: EmailDispatchLedgerStatus.optional(),
+  senderId: z.uuid().optional(),
+  batchId: z.uuid().optional(),
+  recipient: z.string().min(1).max(320).optional(),
+  after: z.string().min(1).max(200).optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+export type ListEmailDispatches = z.infer<typeof ListEmailDispatches>;
+
+export const EmailDispatchPage = z.object({
+  rows: z.array(EmailDispatchRecord),
+  nextAfter: z.string().nullable(),
+});
+export type EmailDispatchPage = z.infer<typeof EmailDispatchPage>;
+
+export const ReconcileEmailDispatch = z.strictObject({
+  id: z.uuid(),
+  outcome: z.enum(["accepted", "rejected"]),
+  providerMessageId: MessageId.optional(),
+  internetMessageId: MessageId.nullable().optional(),
+  reason: z.string().trim().max(300).optional(),
+});
+export type ReconcileEmailDispatch = z.infer<typeof ReconcileEmailDispatch>;
+
+export const ClearSendBarrier = z.strictObject({
+  token: z.string().min(1).max(200).optional(),
+});
+export type ClearSendBarrier = z.infer<typeof ClearSendBarrier>;
+
+export const ClearSendBarrierResult = z.strictObject({
+  cleared: z.boolean(),
+  token: z.string(),
+});
+export type ClearSendBarrierResult = z.infer<typeof ClearSendBarrierResult>;
+
+/* ---- Dedicated Bulk Port (`email.bulk`) ---- */
+
+export const BulkEmailRecipient = z.strictObject({
+  to: EmailAddress,
+  idempotencyKey: z.string().min(1).max(200),
+  headers: OutboundEmailHeaders.optional(),
+  text: z.string().min(1).max(20000).optional(),
+  html: z.string().max(100000).optional(),
+  variables: z.record(z.string(), z.string().max(2000)).optional(),
+});
+export type BulkEmailRecipient = z.infer<typeof BulkEmailRecipient>;
+
+export const BulkEmailMessage = z.strictObject({
+  from: z.string().min(1).max(320),
+  replyTo: EmailAddress.nullable().optional(),
+  subject: z.string().max(998).regex(/^[^\r\n]*$/, "Use a single line"),
+  text: z.string().min(1).max(20000),
+  html: z.string().max(100000).optional(),
+  batchIdempotencyKey: z.string().min(1).max(200),
+  recipients: z.array(BulkEmailRecipient).min(1).max(100),
+});
+export type BulkEmailMessage = z.infer<typeof BulkEmailMessage>;
+
+export const BulkRecipientOutcome = z.discriminatedUnion("status", [
+  z.strictObject({
+    to: EmailAddress,
+    idempotencyKey: z.string().min(1).max(200),
+    status: z.literal("accepted"),
+    providerMessageId: MessageId,
+    internetMessageId: MessageId.nullable(),
+  }),
+  z.strictObject({
+    to: EmailAddress,
+    idempotencyKey: z.string().min(1).max(200),
+    status: z.literal("rejected"),
+    code: z.string().min(1).max(200),
+  }),
+  z.strictObject({
+    to: EmailAddress,
+    idempotencyKey: z.string().min(1).max(200),
+    status: z.literal("uncertain"),
+    code: z.string().min(1).max(200),
+  }),
+]);
+export type BulkRecipientOutcome = z.infer<typeof BulkRecipientOutcome>;
+
+export const EmailBulkSendResult = z.strictObject({
+  results: z.array(BulkRecipientOutcome),
+});
+export type EmailBulkSendResult = z.infer<typeof EmailBulkSendResult>;
+
+export interface EmailBulk {
+  readonly provider: string;
+  sendBatch(input: {
+    credentials: Readonly<Record<string, string>>;
+    message: BulkEmailMessage;
+    signal?: AbortSignal;
+  }): Promise<EmailBulkSendResult>;
+}
+export const EmailBulkPort = definePort<EmailBulk>(
+  "email.bulk",
+  "experimental",
+);
+
+/* ---- Contact Suppressions Ledger ---- */
+
+export const SuppressionChannel = z.enum(["email"]);
+export type SuppressionChannel = z.infer<typeof SuppressionChannel>;
+
+export const SuppressionMatchKind = z.enum(["address", "domain"]);
+export type SuppressionMatchKind = z.infer<typeof SuppressionMatchKind>;
+
+export const SuppressionScope = z.enum([
+  "marketing_all",
+  "outbound",
+  "broadcast",
+]);
+export type SuppressionScope = z.infer<typeof SuppressionScope>;
+
+export const SuppressionReason = z.enum([
+  "unsubscribe",
+  "hard_bounce",
+  "complaint",
+  "manual_dnc",
+]);
+export type SuppressionReason = z.infer<typeof SuppressionReason>;
+
+export const ContactSuppression = z.strictObject({
+  id: z.uuid(),
+  channel: SuppressionChannel,
+  matchKind: SuppressionMatchKind,
+  targetNormalized: z.string().min(1).max(320),
+  scope: SuppressionScope,
+  reason: SuppressionReason,
+  consentSource: z.string().nullable(),
+  sourceEventId: z.string().nullable(),
+  createdAt: z.iso.datetime(),
+  revokedAt: z.iso.datetime().nullable(),
+  revokedBy: z.string().nullable(),
+  revokeReason: z.string().nullable(),
+});
+export type ContactSuppression = z.infer<typeof ContactSuppression>;
+
+export const AddContactSuppression = z.strictObject({
+  matchKind: SuppressionMatchKind,
+  target: z.string().trim().min(1).max(320),
+  scope: SuppressionScope.default("marketing_all"),
+  reason: SuppressionReason,
+  consentSource: z.string().trim().max(200).optional(),
+  sourceEventId: z.string().trim().max(200).optional(),
+});
+export type AddContactSuppression = z.infer<typeof AddContactSuppression>;
+
+export const RevokeContactSuppression = z.strictObject({
+  id: z.uuid(),
+  reason: z.string().trim().min(1).max(500),
+});
+export type RevokeContactSuppression = z.infer<typeof RevokeContactSuppression>;
+
+export const CheckContactSuppression = z.strictObject({
+  email: EmailAddress,
+  scopes: z.array(SuppressionScope).min(1).max(3).optional(),
+});
+export type CheckContactSuppression = z.infer<typeof CheckContactSuppression>;
+
+export const CheckContactSuppressionResult = z.strictObject({
+  suppressed: z.boolean(),
+  suppression: ContactSuppression.nullable(),
+});
+export type CheckContactSuppressionResult = z.infer<
+  typeof CheckContactSuppressionResult
+>;
+
+export const ListContactSuppressions = z.strictObject({
+  matchKind: SuppressionMatchKind.optional(),
+  scope: SuppressionScope.optional(),
+  includeRevoked: z.boolean().default(false),
+  target: z.string().min(1).max(320).optional(),
+  after: z.string().min(1).max(200).optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+});
+export type ListContactSuppressions = z.infer<typeof ListContactSuppressions>;
+
+export const ContactSuppressionPage = z.object({
+  rows: z.array(ContactSuppression),
+  nextAfter: z.string().nullable(),
+});
+export type ContactSuppressionPage = z.infer<typeof ContactSuppressionPage>;

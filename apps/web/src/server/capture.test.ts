@@ -7,7 +7,7 @@ import {
   ContactRecord,
   CrmList,
   DealRecord,
-  EmailDispatchPort,
+  EmailOutboundPort,
   PLUGIN_API_VERSION,
 } from "@owneverything/contracts";
 import {
@@ -104,9 +104,9 @@ test(
     const publicBaseUrl = "https://crm-capture.example.test";
     const sentUrls: string[] = [];
 
-    const mockDispatch: ServerPlugin = {
+    const mockOutbound: ServerPlugin = {
       manifest: {
-        name: "test-email-dispatch",
+        name: "test-email-outbound",
         version: "1.0.0",
         apiVersion: `^${PLUGIN_API_VERSION}`,
         entities: [],
@@ -114,17 +114,20 @@ test(
         publishes: [],
         subscribes: [],
         actions: [],
-        provides: [EmailDispatchPort.key],
+        provides: [EmailOutboundPort.key],
       },
       install({ ports }) {
-        ports.provide("test-email-dispatch", EmailDispatchPort, {
-          async checkSuppression() {
-            return { suppressed: false };
-          },
-          async dispatchTransactional(_db, input) {
-            const match = input.text.match(/https:\/\/[^\s]+/);
+        ports.provide("test-email-outbound", EmailOutboundPort, {
+          provider: "agentmail",
+          async send({ message }) {
+            const match = message.text.match(/https:\/\/[^\s]+/);
             if (match?.[0]) sentUrls.push(match[0]);
-            return { status: "sent", providerMessageId: "msg-e2e-1" };
+            return {
+              status: "sent",
+              providerMessageId: "msg-e2e-1",
+              internetMessageId: null,
+              providerThreadId: null,
+            };
           },
         });
       },
@@ -142,7 +145,7 @@ test(
               tokenSecret,
               publicBaseUrl,
             }),
-            mockDispatch,
+            mockOutbound,
           ],
           enableApps: ["crm", "capture"],
         }),
@@ -206,6 +209,14 @@ test(
       await asOwner("workspace.app.configure", {
         appId: "capture",
         config: { defaultConfirmationFrom: "hello@example.test" },
+      });
+      await asOwner("workspace.email.sender.register", {
+        senderKey: "capture:default",
+        module: "capture",
+        fromAddress: "hello@example.test",
+        mailLane: "transactional",
+        providerKind: "agentmail",
+        transport: "email.outbound",
       });
       const existingContact = ContactRecord.parse(
         await asOwner("crm.contact.create", {

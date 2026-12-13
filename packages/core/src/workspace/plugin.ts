@@ -1,13 +1,19 @@
 import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  EmailDispatchCheckInput,
+  EmailDispatchPort,
+  EmailDispatchTransactionalInput,
   ListWorkspaceCompanies,
   ListWorkspaceMembers,
   NotificationDeliveryPort,
+  OutboundEmail,
+  SuppressionReplayPort,
   WorkspaceCompany,
   WorkspaceMember,
 } from "@owneverything/contracts";
 import type { ActionContext } from "../actions/registry.ts";
+import type { Db, DbExecutor } from "../db/index.ts";
 import { companies } from "../db/records.ts";
 import { memberships, user } from "../auth/schema.ts";
 import type { ServerPlugin } from "../plugins/server.ts";
@@ -22,6 +28,14 @@ import {
   runNotificationDeliveryOnce,
 } from "./notification-deliveries.ts";
 import { workspaceNotificationDeliveries } from "./notification-delivery-schema.ts";
+import { emailDispatches, emailSenders } from "./email-dispatch-schema.ts";
+import {
+  PreClaimDispatchError,
+  dispatchOutboundEmail,
+  earliestPendingInFlightClaim,
+  reconcileExpiredEmailDispatches,
+} from "../email/chokepoint.ts";
+import { findActiveSuppression, suppressContactInTx } from "../email/suppressions.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
@@ -30,7 +44,11 @@ import { registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
 import { registerExternalAppActions } from "./external-apps.ts";
 import { registerExternalLinkActions } from "./external-links.ts";
-import { registerSuppressionActions } from "./suppressions.ts";
+import {
+  registerSuppressionActions as registerReconcileSuppressionActions,
+  SUPPRESSION_RECONCILE,
+} from "./suppressions.ts";
+import { registerWorkspaceEmailActions } from "./email-actions.ts";
 
 /** People must still be members; service and agent principals are host-trusted. */
 async function liveMember(_input: unknown, ctx: ActionContext) {
@@ -102,11 +120,153 @@ export const workspacePlugin: ServerPlugin = {
     registerAuditActions({ actions, bus, configurations, schedules });
     registerAppCatalogActions(actions, bus);
     registerCustomModuleActions(actions, bus, prompts);
-    registerApprovalActions(actions, bus, ports);
+    registerApprovalActions(actions, bus, ports, configurations);
     registerConnectionActions(actions, bus);
     registerExternalAppActions(actions, bus, ports);
     registerExternalLinkActions(actions);
-    registerSuppressionActions(actions, ports);
+    registerReconcileSuppressionActions(actions, ports);
+    registerWorkspaceEmailActions(actions, bus);
+
+    if (!ports.get(SuppressionReplayPort)) {
+      ports.provide(workspaceManifest.name, SuppressionReplayPort, {
+        async replaySuppressions(tx, input) {
+          let appliedCount = 0;
+          for (const item of input.suppressions) {
+            if (item.channel !== "email") continue;
+            const parsedCreatedAt = new Date(item.createdAt);
+            const { created, promoted } = await suppressContactInTx(tx as DbExecutor, bus, {
+              organizationId: input.organizationId,
+              matchKind: item.matchKind,
+              target: item.targetNormalized,
+              scope: item.scope,
+              reason: item.reason,
+              sourceEventId: item.sourceEventId,
+              ...(Number.isNaN(parsedCreatedAt.getTime())
+                ? {}
+                : { createdAt: parsedCreatedAt }),
+              actor: { kind: "service", id: SUPPRESSION_RECONCILE },
+            });
+            if (created || promoted) appliedCount += 1;
+          }
+          return { appliedCount };
+        },
+      });
+    }
+
+    ports.provide(workspaceManifest.name, EmailDispatchPort, {
+      async checkSuppression(dbOrTx, input) {
+        const parsed = EmailDispatchCheckInput.parse(input);
+        const match = await findActiveSuppression(
+          dbOrTx as DbExecutor,
+          parsed.organizationId,
+          parsed.email,
+          parsed.scopes,
+        );
+        if (!match) return { suppressed: false };
+        return {
+          suppressed: true,
+          scope: match.scope,
+          reason: match.reason,
+        };
+      },
+      async dispatchTransactional(dbArg, input) {
+        const parsed = EmailDispatchTransactionalInput.parse(input);
+        const database = dbArg as Db;
+        const senderAddrLower = parsed.senderAddress.trim().toLowerCase();
+
+        const outboundMessage = OutboundEmail.parse({
+          from: parsed.senderAddress,
+          to: parsed.to,
+          ...(parsed.replyTo !== undefined ? { replyTo: parsed.replyTo } : {}),
+          subject: parsed.subject,
+          text: parsed.text,
+          ...(parsed.html !== undefined ? { html: parsed.html } : {}),
+          ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: parsed.idempotencyKey,
+        });
+
+        const apiKey = process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim();
+        let matchingSender: { id: string } | undefined;
+        try {
+          [matchingSender] = await database
+            .select({ id: emailSenders.id })
+            .from(emailSenders)
+            .where(
+              and(
+                eq(emailSenders.organizationId, parsed.organizationId),
+                eq(emailSenders.mailLane, "transactional"),
+                sql`lower(${emailSenders.fromAddress}) = ${senderAddrLower}`,
+              ),
+            )
+            .orderBy(
+              sql`case when ${emailSenders.module} = 'capture' and ${emailSenders.status} = 'active' then 0 when ${emailSenders.module} = 'capture' then 1 when ${emailSenders.status} = 'active' then 2 else 3 end`,
+            )
+            .limit(1);
+        } catch {
+          return {
+            status: "deferred",
+            code: "pre_claim_error",
+          };
+        }
+
+        let outcome: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
+        try {
+          outcome = await dispatchOutboundEmail({
+            db: database,
+            bus,
+            ports,
+            organizationId: parsed.organizationId,
+            sourceModule: "capture",
+            mailLaneHint: "transactional",
+            ...(matchingSender ? { senderId: matchingSender.id } : {}),
+            ...(parsed.checkSuppressionScopes?.length
+              ? { checkSuppressionScopes: parsed.checkSuppressionScopes }
+              : {}),
+            credentials: apiKey ? { apiKey } : {},
+            message: outboundMessage,
+          });
+        } catch (err) {
+          if (err instanceof PreClaimDispatchError) {
+            return {
+              status: "deferred",
+              code: "pre_claim_error",
+            };
+          }
+          return {
+            status: "uncertain",
+            code: "dispatch_error",
+          };
+        }
+
+        if (outcome.status === "accepted") {
+          return {
+            status: "sent",
+            providerMessageId: outcome.providerMessageId,
+          };
+        }
+        if (outcome.status === "uncertain") {
+          return {
+            status: "uncertain",
+            code: outcome.errorCode,
+          };
+        }
+        if (outcome.status === "blocked") {
+          if (outcome.blockReason === "send_barrier") {
+            return { status: "deferred", code: "send_barrier" };
+          }
+          return outcome.blockReason === "suppressed"
+            ? { status: "suppressed", code: "suppressed" }
+            : { status: "rejected", code: outcome.blockReason };
+        }
+        return {
+          status: "rejected",
+          code: outcome.code,
+        };
+      },
+    });
 
     // Out-of-app alerts for pending approvals (ADR 0063). The subscriber only
     // queues; the worker loop below makes the provider call. Without a
@@ -181,6 +341,54 @@ export const workspacePlugin: ServerPlugin = {
           organizationId,
           { signal },
         );
+      },
+    });
+    workers?.register(workspaceManifest.name, {
+      id: "email-reconcile",
+      description:
+        "Reconcile expired claimed outbound email dispatch leases to uncertain.",
+      idleIntervalMs: 5000,
+      busyIntervalMs: 250,
+      wakeActions: [
+        "workspace.email.dispatch.reconcile",
+        "support.reply.send",
+        "inbox.reply.approve",
+      ],
+      async nextWakeAt({ db, organizationId }) {
+        const [earliest] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${emailDispatches.leaseExpiresAt})`,
+          })
+          .from(emailDispatches)
+          .where(
+            and(
+              eq(emailDispatches.organizationId, organizationId),
+              eq(emailDispatches.status, "claimed"),
+              isNotNull(emailDispatches.leaseExpiresAt),
+            ),
+          );
+        const candidates: number[] = [];
+        const value = earliest?.nextAt;
+        if (value) {
+          const date = value instanceof Date ? value : new Date(value);
+          if (!Number.isNaN(date.getTime())) {
+            candidates.push(date.getTime() + 5);
+          }
+        }
+        const inFlight = earliestPendingInFlightClaim(organizationId);
+        if (inFlight) {
+          candidates.push(inFlight.getTime() + 5);
+        }
+        if (candidates.length === 0) return null;
+        return new Date(Math.min(...candidates));
+      },
+      async runOnce({ db, organizationId }) {
+        const reconciled = await reconcileExpiredEmailDispatches(
+          db,
+          bus,
+          organizationId,
+        );
+        return reconciled > 0;
       },
     });
   },

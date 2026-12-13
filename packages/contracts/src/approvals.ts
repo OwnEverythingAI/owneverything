@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MailLane } from "./email.ts";
 import { defineEvent } from "./events.ts";
 import { RecordReference } from "./records.ts";
 
@@ -116,6 +117,34 @@ export const ApprovalSummary = z.object({
 });
 export type ApprovalSummary = z.infer<typeof ApprovalSummary>;
 
+export const RequesterKind = z.enum(["user", "personal_ai", "automation", "agent"]);
+export type RequesterKind = z.infer<typeof RequesterKind>;
+
+export const ApprovalPolicyConfiguration = z.strictObject({
+  /** Any AI-initiated external send requires human approval (overrides agent autonomy "auto"). */
+  humanConfirmationForAiSends: z.boolean().default(true),
+  /** Requester cannot approve their own request. Default OFF for solo-founder compatibility. */
+  fourEyesApproval: z.boolean().default(false),
+});
+export type ApprovalPolicyConfiguration = z.infer<
+  typeof ApprovalPolicyConfiguration
+>;
+
+export const DEFAULT_APPROVAL_POLICY: ApprovalPolicyConfiguration = {
+  humanConfirmationForAiSends: true,
+  fourEyesApproval: false,
+};
+
+export const ApprovalRenderedPreview = z.strictObject({
+  sender: z.string().max(320),
+  recipient: z.string().max(320),
+  subject: z.string().max(998),
+  body: z.string().max(110000),
+  bodyFormat: z.enum(["text", "html"]).default("text"),
+  mailLane: MailLane.optional(),
+});
+export type ApprovalRenderedPreview = z.infer<typeof ApprovalRenderedPreview>;
+
 export const WorkspaceApproval = z.object({
   id: z.uuid(),
   agentId: z.string(),
@@ -133,6 +162,14 @@ export const WorkspaceApproval = z.object({
   executionReceiptKey: z.string().nullable(),
   originalInput: z.unknown().nullable().optional(),
   editedBy: z.string().nullable().optional(),
+  requesterKind: RequesterKind.optional(),
+  requesterId: z.string().optional(),
+  batchId: z.uuid().nullable().optional(),
+  batchLabel: z.string().nullable().optional(),
+  contentVersion: z.number().int().positive().optional(),
+  fingerprint: z.string().optional(),
+  externalSend: z.boolean().optional(),
+  renderedPreview: ApprovalRenderedPreview.nullable().optional(),
   /** Present on `workspace.approval.get` for a pending request whose action describes itself. */
   summary: ApprovalSummary.nullable().optional(),
   /**
@@ -164,6 +201,8 @@ export const ListWorkspaceApprovals = z.strictObject({
   status: ApprovalStatus.optional(),
   agentId: z.string().min(1).max(200).optional(),
   riskTier: ActionRiskTier.optional(),
+  batchId: z.uuid().optional(),
+  requesterKind: RequesterKind.optional(),
   after: z.string().min(1).max(200).optional(),
   limit: z.number().int().min(1).max(100).default(50),
 });
@@ -195,6 +234,14 @@ export const ApproveWorkspaceApproval = z.strictObject({
 });
 export type ApproveWorkspaceApproval = z.infer<typeof ApproveWorkspaceApproval>;
 
+export const EditWorkspaceApproval = z.strictObject({
+  id: z.uuid(),
+  expectedVersion: z.number().int().positive(),
+  input: z.unknown(),
+  note: z.string().trim().max(500).optional(),
+});
+export type EditWorkspaceApproval = z.infer<typeof EditWorkspaceApproval>;
+
 export const RejectWorkspaceApproval = z.strictObject({
   id: z.uuid(),
   expectedVersion: z.number().int().positive().optional(),
@@ -205,6 +252,12 @@ export type RejectWorkspaceApproval = z.infer<typeof RejectWorkspaceApproval>;
 export const BatchApproveWorkspaceApprovals = z.strictObject({
   ids: z.array(z.uuid()).min(1).max(50),
   note: z.string().trim().max(500).optional(),
+  expectedVersions: z
+    .record(z.uuid(), z.number().int().positive())
+    .optional(),
+  expectedContentVersions: z
+    .record(z.uuid(), z.number().int().positive())
+    .optional(),
 });
 export type BatchApproveWorkspaceApprovals = z.infer<
   typeof BatchApproveWorkspaceApprovals
@@ -233,6 +286,38 @@ export const BatchApproveWorkspaceApprovalsResult = z.object({
 export type BatchApproveWorkspaceApprovalsResult = z.infer<
   typeof BatchApproveWorkspaceApprovalsResult
 >;
+
+export const BatchRejectWorkspaceApprovals = z.strictObject({
+  ids: z.array(z.uuid()).min(1).max(50),
+  note: z.string().trim().max(500).optional(),
+  expectedVersions: z
+    .record(z.uuid(), z.number().int().positive())
+    .optional(),
+});
+export type BatchRejectWorkspaceApprovals = z.infer<
+  typeof BatchRejectWorkspaceApprovals
+>;
+
+export const BatchRejectWorkspaceApprovalsResult = z.object({
+  results: z.array(BatchApproveResultItem),
+  rejectedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+});
+export type BatchRejectWorkspaceApprovalsResult = z.infer<
+  typeof BatchRejectWorkspaceApprovalsResult
+>;
+
+export const PublishApprovalPolicy = z.strictObject({
+  content: ApprovalPolicyConfiguration,
+  expectedRevision: z.number().int().positive().nullable(),
+});
+export type PublishApprovalPolicy = z.infer<typeof PublishApprovalPolicy>;
+
+export const ApprovalPolicyState = z.strictObject({
+  revision: z.number().int().positive().nullable(),
+  content: ApprovalPolicyConfiguration,
+});
+export type ApprovalPolicyState = z.infer<typeof ApprovalPolicyState>;
 
 export const RequestApprovalCheckpoint = z.strictObject({
   checkpoint: RunnerStepCheckpoint,
@@ -278,6 +363,10 @@ export const workspaceApprovalEvents = [
       runId: z.string().nullable(),
       action: z.string(),
       riskTier: ActionRiskTier,
+      requesterKind: RequesterKind.optional(),
+      requesterId: z.string().optional(),
+      batchId: z.uuid().nullable().optional(),
+      contentVersion: z.number().int().positive().optional(),
     }),
   ),
   defineEvent(
@@ -290,6 +379,23 @@ export const workspaceApprovalEvents = [
       status: z.enum(["approved", "rejected"]),
       resolvedBy: z.string(),
       edited: z.boolean().optional(),
+      requesterKind: RequesterKind.optional(),
+      requesterId: z.string().optional(),
+      batchId: z.uuid().nullable().optional(),
+      contentVersion: z.number().int().positive().optional(),
+    }),
+  ),
+  defineEvent(
+    "workspace.approval.edited",
+    z.strictObject({
+      approvalId: z.uuid(),
+      agentId: z.string(),
+      requesterKind: RequesterKind.optional(),
+      requesterId: z.string().optional(),
+      editedBy: z.string(),
+      version: z.number().int().positive(),
+      contentVersion: z.number().int().positive(),
+      fingerprint: z.string(),
     }),
   ),
 ] as const;

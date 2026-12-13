@@ -1,13 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { OutboundEmail } from "@owneverything/contracts";
 import {
-  EmailOutboundPort,
-  EmailSendReceipt,
-  OutboundEmail,
-} from "@owneverything/contracts";
-import {
-  assertSendBarrierCleared,
-  isRecipientSuppressedByReplay,
+  PreClaimDispatchError,
+  dispatchOutboundEmail,
+  hasEmailOutboundPort,
   type ActionRuntime,
   type Db,
   type PortRegistry,
@@ -19,21 +16,34 @@ import { ReplyClaim } from "./email-worker-actions.ts";
 /** Errors that carry a short adapter code. */
 const coded = z.object({ code: z.string().max(200) });
 
+const MAX_PRECLAIM_DEFER_ATTEMPTS = 5;
+const MAX_PRECLAIM_CACHE_ENTRIES = 5000;
+const supportPreClaimDeferCounts = new Map<string, number>();
+
+function bumpSupportDeferCount(key: string): number {
+  const next = (supportPreClaimDeferCounts.get(key) ?? 0) + 1;
+  if (!supportPreClaimDeferCounts.has(key) && supportPreClaimDeferCounts.size >= MAX_PRECLAIM_CACHE_ENTRIES) {
+    const oldest = supportPreClaimDeferCounts.keys().next().value;
+    if (oldest !== undefined) supportPreClaimDeferCounts.delete(oldest);
+  }
+  supportPreClaimDeferCounts.set(key, next);
+  return next;
+}
+
 /**
  * Send at most one queued reply (ADR 0080). Every database step is an
- * ordinary action; the provider call happens between them, outside any
- * transaction, right after authority was rechecked. A failure once the call
- * has started leaves the reply uncertain for a person to reconcile; nothing
- * here retries it (ADR 0036). Returns whether work was done.
+ * ordinary action; the provider call goes through the core two-transaction
+ * email chokepoint (`dispatchOutboundEmail`) outside any transaction, right
+ * after authority was rechecked. A failure once the call has started leaves
+ * the reply uncertain for a person to reconcile; nothing here retries it
+ * (ADR 0036). Returns whether work was done.
  */
 export async function runSupportEmailOnce(
   platform: { runtime: ActionRuntime; db: Db; ports: PortRegistry },
   organizationId: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  await assertSendBarrierCleared(platform.db, organizationId);
-  const adapter = platform.ports.get(EmailOutboundPort);
-  if (!adapter) return false;
+  if (!hasEmailOutboundPort(platform.ports)) return false;
   const principal: Principal = {
     organizationId,
     actor: { kind: "service", id: SUPPORT_EMAIL_WORKER },
@@ -62,47 +72,40 @@ export async function runSupportEmailOnce(
     await call("support.email.finish", { ...claim, outcome: "blocked" });
     return true;
   }
-  let suppressed = false;
+  let outcome: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
   try {
-    suppressed = await isRecipientSuppressedByReplay(
-      platform.db,
+    outcome = await dispatchOutboundEmail({
+      db: platform.db,
+      ports: platform.ports,
       organizationId,
-      message.to,
-      {
-        scopes: ["outbound"],
-        reasons: ["hard_bounce", "complaint"],
-        matchMode: "any",
-      },
-    );
-  } catch {
-    await call("support.email.finish", {
-      ...claim,
-      outcome: "deferred",
-      reason: "Pre-send suppression check failed; deferred before submission.",
-    });
-    return false;
-  }
-  if (suppressed) {
-    await call("support.email.finish", {
-      ...claim,
-      outcome: "blocked",
-      reason: "Recipient suppressed by replayed suppression list.",
-    });
-    return true;
-  }
-  let sent: Awaited<ReturnType<typeof adapter.send>>;
-  let receipt: EmailSendReceipt | null = null;
-  try {
-    sent = await adapter.send({
+      sourceModule: "support",
+      sourceRecordId: claim.id,
+      senderKey: "support:default",
       credentials: { apiKey },
       message,
       ...(options.signal ? { signal: options.signal } : {}),
     });
-    // Adapter output is untrusted: anything but a readable receipt or an
-    // explicit refusal is an unknown outcome.
-    if (sent.status === "sent") receipt = EmailSendReceipt.parse(sent);
-    else if (sent.status !== "rejected") throw new Error("Invalid result");
   } catch (error) {
+    const deferKey = `${organizationId}:${claim.id}`;
+    if (error instanceof PreClaimDispatchError) {
+      const attempts = bumpSupportDeferCount(deferKey);
+      if (attempts > MAX_PRECLAIM_DEFER_ATTEMPTS) {
+        supportPreClaimDeferCounts.delete(deferKey);
+        await call("support.email.finish", {
+          ...claim,
+          outcome: "blocked",
+          reason: "Pre-send check deferred repeatedly; retry limit reached.",
+        });
+        return true;
+      }
+      await call("support.email.finish", {
+        ...claim,
+        outcome: "deferred",
+        reason: "Pre-send check deferred; retrying automatically.",
+      });
+      return false;
+    }
+    supportPreClaimDeferCounts.delete(deferKey);
     const code = coded.safeParse(error);
     await call("support.email.finish", {
       ...claim,
@@ -111,15 +114,39 @@ export async function runSupportEmailOnce(
     });
     return true;
   }
-  await call(
-    "support.email.finish",
-    receipt
-      ? { ...claim, outcome: "sent", receipt }
-      : {
-          ...claim,
-          outcome: "rejected",
-          ...(sent.status === "rejected" ? { code: sent.code } : {}),
-        },
-  );
+  supportPreClaimDeferCounts.delete(`${organizationId}:${claim.id}`);
+  if (outcome.status === "accepted") {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "sent",
+      receipt: {
+        providerMessageId: outcome.providerMessageId,
+        internetMessageId: outcome.internetMessageId,
+        providerThreadId: outcome.providerThreadId,
+      },
+    });
+  } else if (outcome.status === "rejected") {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "rejected",
+      code: outcome.code,
+    });
+  } else if (outcome.status === "blocked") {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "blocked",
+      ...(outcome.blockReason === "send_barrier" ? { deferred: true } : {}),
+      ...(outcome.blockReason === "suppressed"
+        ? { reason: "Recipient suppressed by suppression list." }
+        : {}),
+      code: outcome.blockReason,
+    });
+  } else {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "failed",
+      code: outcome.errorCode,
+    });
+  }
   return true;
 }

@@ -109,6 +109,17 @@ export async function actorMailboxUserId(c: ActionContext, write = false) {
     return identity.ownerUserId;
   }
   await human(c, write);
+  if (c.approvedBy && c.approvedBy !== c.actor.id) {
+    const approverRole = await workspaceRole(
+      c.tx,
+      c.organizationId,
+      c.approvedBy,
+    );
+    if (!approverRole || (write && approverRole === "viewer")) {
+      throw new ActionError("FORBIDDEN", "An owner or editor is required");
+    }
+    return c.approvedBy;
+  }
   return c.actor.id;
 }
 export async function accessForActor(
@@ -121,6 +132,11 @@ export async function accessForActor(
   const m = await mailbox(id, c, lock);
   if (m.ownerId !== userId && !m.memberIds.includes(userId)) {
     throw unavailable();
+  }
+  if (c.actor.kind === "user" && c.approvedBy && c.approvedBy !== c.actor.id) {
+    if (m.ownerId !== c.actor.id && !m.memberIds.includes(c.actor.id)) {
+      throw unavailable();
+    }
   }
   if (c.actor.kind === "agent" && c.approvedBy) {
     const identity = await requireManagedAgent(c);

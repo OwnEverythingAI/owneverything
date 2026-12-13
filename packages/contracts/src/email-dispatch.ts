@@ -15,6 +15,7 @@ export type SuppressionScope = z.infer<typeof SuppressionScope>;
 export const EmailDispatchStatus = z.enum([
   "sent",
   "queued",
+  "deferred",
   "suppressed",
   "rejected",
   "uncertain",

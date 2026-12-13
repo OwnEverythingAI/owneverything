@@ -5,7 +5,9 @@ import {
   Actor,
   AgentActionRateLimitPort,
   AgentAutonomyPolicy,
+  ApprovalPolicyConfiguration,
   DEFAULT_AGENT_AUTONOMY_POLICY,
+  DEFAULT_APPROVAL_POLICY,
   ExternalToolPort,
   Id,
   RecordReference,
@@ -15,7 +17,9 @@ import {
   type ExternalToolDescriptor,
   type InvokeExternalToolInput,
   type PendingApprovalOutcome,
+  type RequesterKind,
 } from "@owneverything/contracts";
+import { currentConfiguration } from "../configuration/store.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
 import { actionFailures, actionReceipts } from "../db/records.ts";
 import { outbox } from "../db/schema.ts";
@@ -66,6 +70,23 @@ export function retryKeyHash(key: string): string {
 }
 
 export const EXTERNAL_TOOL_INVOKE_ACTION = "workspace.externalTool.invoke";
+export const APPROVAL_POLICY_KEY = "workspace.approval.policy";
+
+async function loadApprovalPolicySafe(
+  db: DbExecutor,
+  organizationId: string,
+): Promise<ApprovalPolicyConfiguration> {
+  try {
+    const current = await currentConfiguration(
+      db,
+      organizationId,
+      APPROVAL_POLICY_KEY,
+    );
+    return ApprovalPolicyConfiguration.parse(current?.content ?? {});
+  } catch {
+    return ApprovalPolicyConfiguration.parse(DEFAULT_APPROVAL_POLICY);
+  }
+}
 
 /**
  * Resolves the autonomy decision for an Autonomous Agent invoking an external
@@ -273,6 +294,34 @@ export class ActionRuntime {
         );
       }
     }
+    const hasApprovedBy = Boolean(
+      (principal as { approvedBy?: string }).approvedBy,
+    );
+    const preApprovalPolicy =
+      action.externalSend || principal.forceApproval === true
+        ? await loadApprovalPolicySafe(this.db, principal.organizationId)
+        : {
+            fourEyesApproval: false,
+            humanConfirmationForAiSends: false,
+            requireBatchReviewAbove: 20,
+          };
+    const isAiRequester =
+      isAgent || personalAiActor !== null || automationActor !== null;
+    const preHumanUser =
+      !isAiRequester && principal.actor.kind === "user"
+        ? principal.actor
+        : null;
+    const preAiExternalSendApproval =
+      isAiRequester &&
+      action.externalSend &&
+      !hasApprovedBy &&
+      preApprovalPolicy.humanConfirmationForAiSends;
+    const preHumanExternalSendApproval = Boolean(
+      preHumanUser &&
+        !hasApprovedBy &&
+        (principal.forceApproval === true ||
+          (action.externalSend && preApprovalPolicy.fourEyesApproval)),
+    );
     let preDecision: AutonomyDecision | null = null;
     let isIdempotentReplay = false;
     if (agentActor) {
@@ -311,9 +360,9 @@ export class ActionRuntime {
       preDecision =
         isCheckpointRequest && rawPreDecision === "approve"
           ? "auto"
-          : action.alwaysRequireAgentApproval &&
+          : (action.alwaysRequireAgentApproval || preAiExternalSendApproval) &&
               rawPreDecision === "auto" &&
-              !(principal as { approvedBy?: string }).approvedBy
+              !hasApprovedBy
             ? "approve"
             : rawPreDecision;
       if (preDecision === "deny")
@@ -362,11 +411,18 @@ export class ActionRuntime {
     if (action.preValidate && !isIdempotentReplay) {
       await action.preValidate(parsed);
     }
+    let prepared: unknown;
+    if (action.prepareOutsideTx && !isIdempotentReplay) {
+      prepared = await action.prepareOutsideTx(parsed, {
+        db: this.db,
+        organizationId: principal.organizationId,
+      });
+    }
     const abortHooks: Array<(tx: DbExecutor) => Promise<void>> = [];
+    const commitHooks: Array<() => void | Promise<void>> = [];
     const onAbort = (fn: (tx: DbExecutor) => Promise<void>) => {
       abortHooks.push(fn);
     };
-    const commitHooks: Array<() => void | Promise<void>> = [];
     const onCommit = (fn: () => void | Promise<void>) => {
       commitHooks.push(fn);
     };
@@ -398,6 +454,25 @@ export class ActionRuntime {
               );
             }
           }
+          const txApprovalPolicy =
+            action.externalSend || principal.forceApproval === true
+              ? await loadApprovalPolicySafe(tx, principal.organizationId)
+              : {
+                  fourEyesApproval: false,
+                  humanConfirmationForAiSends: false,
+                  requireBatchReviewAbove: 20,
+                };
+          const aiExternalSendNeedsApproval =
+            isAiRequester &&
+            action.externalSend &&
+            !hasApprovedBy &&
+            txApprovalPolicy.humanConfirmationForAiSends;
+          const humanExternalSendNeedsApproval = Boolean(
+            preHumanUser &&
+              !hasApprovedBy &&
+              (principal.forceApproval === true ||
+                (action.externalSend && txApprovalPolicy.fourEyesApproval)),
+          );
           if (isAgent) {
             const [agentRow] = await tx
               .select({
@@ -434,9 +509,10 @@ export class ActionRuntime {
             decision =
               isCheckpointRequest && rawDecision === "approve"
                 ? "auto"
-                : action.alwaysRequireAgentApproval &&
+                : (action.alwaysRequireAgentApproval ||
+                      aiExternalSendNeedsApproval) &&
                     rawDecision === "auto" &&
-                    !(principal as { approvedBy?: string }).approvedBy
+                    !hasApprovedBy
                   ? "approve"
                   : rawDecision;
             if (decision === "deny")
@@ -450,11 +526,16 @@ export class ActionRuntime {
               isExternalToolInvoke &&
               txExternalTool?.defaultApproval === "always_approve",
           );
+          const shouldInterceptApproval =
+            (isAgent && decision === "approve") ||
+            personalAiNeedsApproval ||
+            aiExternalSendNeedsApproval ||
+            humanExternalSendNeedsApproval;
         action.validate(parsed);
         await action.authorize(parsed, { ...principal, tx });
         if (
           idempotencyKey &&
-          (action.mutation || (isAgent && decision === "approve"))
+          (action.mutation || shouldInterceptApproval)
         ) {
           // Serializes retries across all Node processes. A hash collision only serializes unrelated requests.
           await tx.execute(
@@ -524,7 +605,7 @@ export class ActionRuntime {
             }
           }
         }
-        if ((isAgent && decision === "approve") || personalAiNeedsApproval) {
+        if (shouldInterceptApproval) {
           if (isExternalToolInvoke && txExternalTool?.requiresReconfirmation) {
             throw new ActionError(
               "CONFLICT",
@@ -533,13 +614,31 @@ export class ActionRuntime {
           }
           const approvalId = randomUUID();
           const now = new Date();
+          const requesterKind: RequesterKind = personalAiActor
+            ? "personal_ai"
+            : automationActor
+              ? "automation"
+              : agentActor
+                ? "agent"
+                : "user";
+          const requesterId = personalAiActor
+            ? personalAiActor.id
+            : automationActor
+              ? automationActor.automation!.id
+              : agentActor
+                ? agentActor.id
+                : principal.actor.id;
           const approvalAgentId = personalAiActor
             ? personalAiActor.personalAi?.tokenId
               ? `personal-ai:${personalAiActor.personalAi.tokenId}`
               : `user:${personalAiActor.id}`
             : automationActor
               ? `automation:${automationActor.automation!.id}`
-              : principal.actor.id;
+              : preHumanUser
+                ? `user:${preHumanUser.id}`
+                : principal.actor.id;
+          const batchId = principal.approvalBatch?.id ?? null;
+          const batchLabel = principal.approvalBatch?.label ?? null;
           const runId =
             principal.actor.kind === "agent"
               ? (principal.actor.runId ?? null)
@@ -556,6 +655,9 @@ export class ActionRuntime {
               : automationActor && canonicalExternalTool
                 ? `An automation requested always-approve tool ${canonicalExternalTool}`
                 : null);
+          const approvalInput = action.bindApprovalInput
+            ? await action.bindApprovalInput(parsed, { ...principal, tx })
+            : parsed;
           await tx.insert(workspaceApprovals).values({
             organizationId: principal.organizationId,
             id: approvalId,
@@ -563,7 +665,7 @@ export class ActionRuntime {
             runId,
             action: name,
             riskTier: action.riskTier,
-            input: parsed,
+            input: approvalInput,
             permissions: [...principal.permissions],
             allowedActions: principal.allowedActions
               ? [...principal.allowedActions]
@@ -574,6 +676,11 @@ export class ActionRuntime {
             status: "pending",
             version: 1,
             requestedAt: now,
+            requesterKind,
+            requesterId,
+            batchId,
+            batchLabel,
+            contentVersion: 1,
           });
           const event = {
             id: randomUUID(),
@@ -588,6 +695,10 @@ export class ActionRuntime {
               runId,
               action: name,
               riskTier: action.riskTier,
+              requesterKind,
+              requesterId,
+              batchId,
+              contentVersion: 1,
             },
           };
           if (this.bus) {
@@ -623,6 +734,7 @@ export class ActionRuntime {
             ...(idempotencyKey ? { receiptKey: idempotencyKey } : {}),
             ...(action.mutation && idempotencyKey ? { touch } : {}),
             ...(action.mutation ? { onAbort, onCommit } : {}),
+            ...(prepared !== undefined ? { prepared } : {}),
           });
           if (action.mutation && idempotencyKey)
             await tx.insert(actionReceipts).values({
@@ -639,7 +751,11 @@ export class ActionRuntime {
         },
         {
           accessMode:
-            action.mutation || preDecision === "approve" || consumesAgentQuota
+            action.mutation ||
+            preDecision === "approve" ||
+            preAiExternalSendApproval ||
+            preHumanExternalSendApproval ||
+            consumesAgentQuota
               ? "read write"
               : "read only",
         },

@@ -169,6 +169,13 @@
       "when": 1797128689360,
       "tag": "0023_sour_madame_masque",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1797132141247,
+      "tag": "0024_stiff_speed",
+      "breakpoints": true
     }
   ]
 }

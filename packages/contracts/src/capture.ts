@@ -431,7 +431,14 @@ export type ClaimCaptureDoiResult = z.infer<typeof ClaimCaptureDoiResult>;
 
 export const FinishCaptureDoiInput = z.strictObject({
   tokenId: CaptureRecordId,
-  dispatchStatus: z.enum(["queued", "sent", "suppressed", "rejected", "uncertain"]),
+  dispatchStatus: z.enum([
+    "queued",
+    "deferred",
+    "sent",
+    "suppressed",
+    "rejected",
+    "uncertain",
+  ]),
   providerMessageId: z.string().max(998).nullable().optional(),
   dispatchError: z.string().max(500).nullable().optional(),
 });

@@ -13,16 +13,18 @@ import {
 import { z } from "zod";
 import {
   EmailAddress,
-  EmailOutboundPort,
   EmailSendReceipt,
   OutboundEmail,
 } from "@owneverything/contracts";
 import {
   ActionError,
-  assertSendBarrierCleared,
+  PreClaimDispatchError,
   contacts,
+  coreSchema,
+  dispatchBulkEmail,
+  hasEmailBulkPort,
   isAppEnabled,
-  isSendBarrierBlocked,
+  isSendBarrierActive,
   managedAgents,
   touchRecord,
   workspaceRole,
@@ -35,7 +37,11 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import { BROADCASTS_EMAIL_WORKER } from "./index.ts";
-import { broadcastCampaigns, broadcastDeliveries } from "./schema.ts";
+import {
+  broadcastCampaigns,
+  broadcastDeliveries,
+  broadcastSuppressions,
+} from "./schema.ts";
 import {
   LEASE_MARGIN_MS,
   LEASE_MS,
@@ -104,7 +110,39 @@ const FinishDelivery = DeliveryClaim.extend({
   receipt: EmailSendReceipt.optional(),
   code: z.string().max(200).optional(),
   message: z.string().max(1000).optional(),
+  nextAttemptAt: z.iso.datetime().optional(),
 });
+
+function nextUtcMidnightIso(now = new Date()): string {
+  return new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate() + 1,
+      0,
+      0,
+      0,
+      0,
+    ),
+  ).toISOString();
+}
+
+const MAX_BROADCAST_DEFER_ATTEMPTS = 5;
+const MAX_BROADCAST_DEFER_CACHE = 5000;
+const broadcastDeferCounts = new Map<string, number>();
+
+function bumpBroadcastDeferCount(key: string): number {
+  const next = (broadcastDeferCounts.get(key) ?? 0) + 1;
+  if (
+    !broadcastDeferCounts.has(key) &&
+    broadcastDeferCounts.size >= MAX_BROADCAST_DEFER_CACHE
+  ) {
+    const oldest = broadcastDeferCounts.keys().next().value;
+    if (oldest !== undefined) broadcastDeferCounts.delete(oldest);
+  }
+  broadcastDeferCounts.set(key, next);
+  return next;
+}
 
 function sanitizeProviderCode(
   raw: string | undefined,
@@ -301,7 +339,7 @@ export function installBroadcastsWorkerActions(
     if (!(await isAppEnabled(ctx.tx, ctx.organizationId, "broadcasts"))) {
       return { ok: false, outcome: "blocked", code: "app_disabled" };
     }
-    if (await isSendBarrierBlocked(ctx.tx, ctx.organizationId)) {
+    if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
       return { ok: false, outcome: "requeue", code: "send_barrier_active" };
     }
     if (campaign.status === "paused") {
@@ -599,7 +637,7 @@ export function installBroadcastsWorkerActions(
           ctx.organizationId,
           "broadcasts",
         );
-        const barrierBlocked = await isSendBarrierBlocked(
+        const barrierBlocked = await isSendBarrierActive(
           ctx.tx,
           ctx.organizationId,
         );
@@ -748,6 +786,10 @@ export function installBroadcastsWorkerActions(
         }
       }
 
+      if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
+        return { claim: null };
+      }
+
       // 3. Claim next "queued" delivery on a "sending" campaign
       const candidates = await ctx.tx
         .select({
@@ -882,7 +924,7 @@ export function installBroadcastsWorkerActions(
   actions.register("broadcasts", {
     name: "broadcasts.delivery.authorize",
     description:
-      "Recheck live lease, barrier, suppression, and sender authority before calling EmailOutboundPort.",
+      "Recheck live lease, barrier, suppression, and sender authority before calling EmailBulkPort.",
     permission: "broadcasts:mail",
     mutation: false,
     riskTier: "read",
@@ -985,6 +1027,7 @@ export function installBroadcastsWorkerActions(
       const parsed = OutboundEmail.safeParse({
         from: check.fromEmail,
         to: row.email,
+        ...(campaign.replyToEmail ? { replyTo: campaign.replyToEmail } : {}),
         subject: campaign.subject,
         text: buildEmailTextBody(campaign, unsubscribeUrl),
         html: buildEmailHtmlBody(campaign, unsubscribeUrl),
@@ -1082,12 +1125,14 @@ export function installBroadcastsWorkerActions(
             ),
           );
       } else if (input.outcome === "requeue") {
+        const nextAt = input.nextAttemptAt ? new Date(input.nextAttemptAt) : null;
         await ctx.tx
           .update(broadcastDeliveries)
           .set({
             status: "queued",
             leaseToken: null,
             leaseExpiresAt: null,
+            nextAttemptAt: nextAt,
             errorCode: input.code
               ? sanitizeProviderCode(input.code, "requeued")
               : null,
@@ -1103,6 +1148,7 @@ export function installBroadcastsWorkerActions(
       } else if (
         input.outcome === "failed" &&
         input.code !== "lease_expired_ambiguous" &&
+        !input.code?.startsWith("ambiguous_") &&
         row.attempts < 3
       ) {
         const backoffMs = 30_000 * 2 ** Math.max(0, row.attempts - 1);
@@ -1167,9 +1213,10 @@ export async function runBroadcastsDeliveryOnce(
   organizationId: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  await assertSendBarrierCleared(platform.db, organizationId);
-  const adapter = platform.ports.get(EmailOutboundPort);
-  if (!adapter) return false;
+  if (await isSendBarrierActive(platform.db, organizationId)) {
+    return false;
+  }
+  if (!hasEmailBulkPort(platform.ports)) return false;
 
   const principal: Principal = {
     organizationId,
@@ -1214,40 +1261,288 @@ export async function runBroadcastsDeliveryOnce(
     return true;
   }
 
-  let sent: Awaited<ReturnType<typeof adapter.send>>;
-  let receipt: EmailSendReceipt | null = null;
   const sendSignal = buildBoundedSignal(options.signal);
+  const deferKey = `${organizationId}:${claim.id}`;
+  let dispatchResult: Awaited<ReturnType<typeof dispatchBulkEmail>>;
   try {
-    sent = await adapter.send({
+    let broadcastSenderId: string | undefined;
+    try {
+      const normalizedFrom = auth.message.from.trim().toLowerCase();
+      const [matchedSender] = await platform.db
+        .select({ id: coreSchema.emailSenders.id })
+        .from(coreSchema.emailSenders)
+        .where(
+          and(
+            eq(coreSchema.emailSenders.organizationId, organizationId),
+            eq(coreSchema.emailSenders.mailLane, "broadcast_bulk"),
+            sql`lower(${coreSchema.emailSenders.fromAddress}) = ${normalizedFrom}`,
+          ),
+        )
+        .orderBy(
+          sql`case when ${coreSchema.emailSenders.module} = 'broadcasts' and ${coreSchema.emailSenders.status} = 'active' then 0 when ${coreSchema.emailSenders.module} = 'broadcasts' then 1 when ${coreSchema.emailSenders.status} = 'active' then 2 else 3 end`,
+        )
+        .limit(1);
+      broadcastSenderId = matchedSender?.id;
+    } catch (lookupError) {
+      throw new PreClaimDispatchError(
+        lookupError instanceof Error
+          ? lookupError.message
+          : "Pre-claim broadcasts sender lookup failed",
+      );
+    }
+
+    dispatchResult = await dispatchBulkEmail({
+      db: platform.db,
+      ports: platform.ports,
+      organizationId,
+      sourceModule: "broadcasts",
+      sourceRecordId: claim.campaignId,
+      mailLaneHint: "broadcast_bulk",
+      ...(broadcastSenderId
+        ? { senderId: broadcastSenderId }
+        : { senderKey: "broadcasts:default" }),
+      beforeClaimCheck: async (tx) => {
+        const [campaign] = await tx
+          .select()
+          .from(broadcastCampaigns)
+          .where(
+            and(
+              eq(broadcastCampaigns.organizationId, organizationId),
+              eq(broadcastCampaigns.id, claim.campaignId),
+            ),
+          )
+          .for("update");
+        if (!campaign) {
+          return { ok: false, reason: "campaign_not_sending" };
+        }
+        if (campaign.status === "paused") {
+          return { ok: false, reason: "campaign_paused" };
+        }
+        if (campaign.status === "cancelled") {
+          return { ok: false, reason: "campaign_cancelled" };
+        }
+        if (campaign.status !== "sending") {
+          return { ok: false, reason: "campaign_not_sending" };
+        }
+        const [delivery] = await tx
+          .select()
+          .from(broadcastDeliveries)
+          .where(
+            and(
+              eq(broadcastDeliveries.organizationId, organizationId),
+              eq(broadcastDeliveries.id, claim.id),
+              eq(broadcastDeliveries.campaignId, claim.campaignId),
+            ),
+          )
+          .for("update");
+        if (
+          !delivery ||
+          delivery.status !== "sending" ||
+          delivery.leaseToken !== claim.leaseToken
+        ) {
+          return { ok: false, reason: "lease_invalid" };
+        }
+        const normalizedRecipient = normalizeEmail(delivery.email);
+        const [suppressed] = await tx
+          .select({ id: broadcastSuppressions.id })
+          .from(broadcastSuppressions)
+          .where(
+            and(
+              eq(broadcastSuppressions.organizationId, organizationId),
+              eq(broadcastSuppressions.email, normalizedRecipient),
+            ),
+          )
+          .limit(1);
+        if (suppressed) {
+          return { ok: false, reason: "suppressed" };
+        }
+        if (delivery.contactId) {
+          const [contact] = await tx
+            .select({
+              email: contacts.email,
+              attributes: contacts.attributes,
+            })
+            .from(contacts)
+            .where(
+              and(
+                eq(contacts.organizationId, organizationId),
+                eq(contacts.id, delivery.contactId),
+              ),
+            )
+            .limit(1)
+            .for("update");
+          if (
+            !contact ||
+            normalizeEmail(contact.email ?? "") !== normalizedRecipient ||
+            isContactOptedOut(
+              (contact.attributes ?? {}) as Record<string, unknown>,
+              campaign.audienceFilter?.requireEmailOptIn === true,
+            )
+          ) {
+            return { ok: false, reason: "contact_opted_out" };
+          }
+        }
+        return { ok: true };
+      },
       credentials: { apiKey: settings.emailApiKey },
-      message: auth.message,
+      message: {
+        from: auth.message.from,
+        ...(auth.message.replyTo !== undefined
+          ? { replyTo: auth.message.replyTo }
+          : {}),
+        subject: auth.message.subject,
+        text: auth.message.text,
+        ...(auth.message.html !== undefined ? { html: auth.message.html } : {}),
+        batchIdempotencyKey: `broadcast-batch-${claim.id}-a${claim.attempts}`,
+        recipients: [
+          {
+            to: auth.message.to,
+            idempotencyKey: auth.message.idempotencyKey,
+            headers: auth.headers,
+          },
+        ],
+      },
       signal: sendSignal,
     });
-    if (sent.status === "sent") {
-      receipt = EmailSendReceipt.parse(sent);
-    } else if (sent.status !== "rejected") {
-      throw new Error("Invalid email adapter result");
-    }
   } catch (error) {
+    if (error instanceof PreClaimDispatchError) {
+      const attempts = bumpBroadcastDeferCount(deferKey);
+      if (attempts > MAX_BROADCAST_DEFER_ATTEMPTS) {
+        broadcastDeferCounts.delete(deferKey);
+        await call("broadcasts.delivery.finish", {
+          ...claim,
+          outcome: "blocked",
+          code: "pre_claim_retry_limit",
+        });
+        return true;
+      }
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: "pre_claim_error",
+      });
+      return false;
+    }
+    broadcastDeferCounts.delete(deferKey);
     const code = coded.safeParse(error);
     await call("broadcasts.delivery.finish", {
       ...claim,
       outcome: "failed",
-      ...(code.success ? { code: code.data.code } : {}),
+      code: code.success
+        ? `ambiguous_${sanitizeProviderCode(code.data.code, "dispatch_error")}`
+        : "ambiguous_dispatch_error",
+    });
+    return true;
+  }
+  broadcastDeferCounts.delete(deferKey);
+
+  const outcome = dispatchResult.results[0]?.outcome;
+  if (!outcome) {
+    await call("broadcasts.delivery.finish", {
+      ...claim,
+      outcome: "failed",
+      code: "ambiguous_missing_dispatch_outcome",
     });
     return true;
   }
 
-  await call(
-    "broadcasts.delivery.finish",
-    receipt
-      ? { ...claim, outcome: "sent", receipt }
-      : {
-          ...claim,
-          outcome: "rejected",
-          ...(sent.status === "rejected" ? { code: sent.code } : {}),
-        },
-  );
+  if (outcome.status === "accepted") {
+    await call("broadcasts.delivery.finish", {
+      ...claim,
+      outcome: "sent",
+      receipt: {
+        providerMessageId: outcome.providerMessageId,
+        internetMessageId: outcome.internetMessageId,
+        providerThreadId: outcome.providerThreadId,
+      },
+    });
+    return true;
+  }
+  if (outcome.status === "blocked") {
+    if (outcome.blockReason === "send_barrier") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: "send_barrier_active",
+      });
+      return false;
+    }
+    if (outcome.blockReason === "campaign_paused") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: "campaign_paused",
+      });
+      return false;
+    }
+    if (outcome.blockReason === "quota_exceeded") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: "quota_exceeded",
+        nextAttemptAt: nextUtcMidnightIso(),
+      });
+      return false;
+    }
+    if (
+      outcome.blockReason === "circuit_breaker" ||
+      outcome.blockReason === "sender_not_active" ||
+      outcome.blockReason === "dns_not_verified" ||
+      outcome.blockReason === "adapter_unavailable"
+    ) {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: outcome.blockReason,
+        nextAttemptAt: laterDate(5 * 60_000).toISOString(),
+      });
+      return false;
+    }
+    if (outcome.blockReason === "suppressed") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "suppressed",
+        code: "suppressed",
+      });
+      return true;
+    }
+    if (outcome.blockReason === "contact_opted_out") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "suppressed",
+        code: "contact_opted_out",
+      });
+      return true;
+    }
+    await call("broadcasts.delivery.finish", {
+      ...claim,
+      outcome: "blocked",
+      code: outcome.blockReason,
+    });
+    return true;
+  }
+  if (outcome.status === "rejected") {
+    if (outcome.code === "rate_limited") {
+      await call("broadcasts.delivery.finish", {
+        ...claim,
+        outcome: "requeue",
+        code: "rate_limited",
+        nextAttemptAt: laterDate(60_000).toISOString(),
+      });
+      return false;
+    }
+    await call("broadcasts.delivery.finish", {
+      ...claim,
+      outcome: "rejected",
+      code: outcome.code,
+    });
+    return true;
+  }
+  await call("broadcasts.delivery.finish", {
+    ...claim,
+    outcome: "failed",
+    code: `ambiguous_${sanitizeProviderCode(outcome.errorCode, "uncertain")}`,
+  });
   return true;
 }
 
@@ -1260,13 +1555,13 @@ export async function nextBroadcastsWakeAt({
   organizationId: string;
   ports: PortRegistry;
 }): Promise<Date | null> {
-  if (!ports.get(EmailOutboundPort)) {
+  if (!hasEmailBulkPort(ports)) {
     return null;
   }
   if (!(await isAppEnabled(db, organizationId, "broadcasts"))) {
     return null;
   }
-  if (await isSendBarrierBlocked(db, organizationId)) {
+  if (await isSendBarrierActive(db, organizationId)) {
     return null;
   }
 

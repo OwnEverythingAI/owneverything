@@ -13,7 +13,6 @@ import {
   BroadcastSuppressionView,
   CancelBroadcastCampaign,
   EmailAddress,
-  EmailOutboundPort,
   GetBroadcastCampaign,
   ListBroadcastCampaigns,
   ListBroadcastDeliveries,
@@ -29,8 +28,9 @@ import {
 } from "@owneverything/contracts";
 import {
   ActionError,
-  assertSendBarrierCleared,
-  isSendBarrierBlocked,
+  acquireEmailRecipientLock,
+  hasEmailBulkPort,
+  isSendBarrierActive,
   requireWorkspaceMember,
   workspaceRole,
   type ActionContext,
@@ -241,26 +241,44 @@ async function requireMemberManager(ctx: ActionContext) {
 
 async function resolveSendActor(
   ctx: ActionContext,
+  rolePermissions?: BroadcastsServerPluginConfig["rolePermissions"],
+  options?: { allowUnapprovedAutomation?: boolean },
 ): Promise<{ kind: string; id: string }> {
+  if (ctx.approvedBy) {
+    const approverRole = await workspaceRole(
+      ctx.tx,
+      ctx.organizationId,
+      ctx.approvedBy,
+    );
+    if (approverRole !== "owner" && approverRole !== "editor") {
+      throw new ActionError("FORBIDDEN", "An owner or editor must approve");
+    }
+    if (
+      rolePermissions &&
+      (!rolePermissions[approverRole].includes("broadcasts:send") ||
+        !rolePermissions[approverRole].includes("broadcasts:read"))
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Approver lacks broadcasts send permission",
+      );
+    }
+    return { kind: "user", id: ctx.approvedBy };
+  }
   if (ctx.actor.kind === "user") {
     const role = await requireWorkspaceMember(ctx);
     if (role === "viewer") {
       throw new ActionError("FORBIDDEN", "An owner or editor is required");
     }
+    if (ctx.actor.automation && !options?.allowUnapprovedAutomation) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Automation broadcast sends require human confirmation",
+      );
+    }
     return { kind: "user", id: ctx.actor.id };
   }
   if (ctx.actor.kind === "agent") {
-    if (ctx.approvedBy) {
-      const approverRole = await workspaceRole(
-        ctx.tx,
-        ctx.organizationId,
-        ctx.approvedBy,
-      );
-      if (approverRole !== "owner" && approverRole !== "editor") {
-        throw new ActionError("FORBIDDEN", "An owner or editor must approve");
-      }
-      return { kind: "user", id: ctx.approvedBy };
-    }
     return { kind: "agent", id: ctx.actor.id };
   }
   throw new ActionError(
@@ -329,6 +347,15 @@ function buildCampaignApprovalSummary(
   };
 }
 
+function buildBroadcastApprovalPreviewBody(campaign: CampaignRow): string {
+  const rawMarkdown = campaign.bodyMarkdown.trim();
+  const rawText = campaign.bodyText?.trim() ?? null;
+  if (rawText !== null && rawText !== rawMarkdown) {
+    return `HTML (rendered from Markdown):\n${rawMarkdown}\n\nPlain-text alternative:\n${rawText}`;
+  }
+  return campaign.bodyMarkdown;
+}
+
 export function createBroadcastsServerPlugin(
   config: BroadcastsServerPluginConfig = {},
 ): ServerPlugin {
@@ -349,6 +376,10 @@ export function createBroadcastsServerPlugin(
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
         requiresSendBarrierClear: true,
+        wakeActions: [
+          "workspace.email.barrier.clear",
+          "workspace.suppression.reconcile",
+        ],
         readiness({ ports }) {
           if (!config.rolePermissions) {
             return {
@@ -356,8 +387,11 @@ export function createBroadcastsServerPlugin(
               reason: "Broadcasts was composed without the installation role map",
             };
           }
-          if (!ports.get(EmailOutboundPort)) {
-            return { ready: false, reason: "No email adapter is composed" };
+          if (!hasEmailBulkPort(ports)) {
+            return {
+              ready: false,
+              reason: "No bulk email adapter is composed",
+            };
           }
           return { ready: true };
         },
@@ -643,6 +677,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:send",
         mutation: true,
         riskTier: "external_effect",
+        externalSend: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: ScheduleBroadcastCampaign,
@@ -651,7 +686,15 @@ export function createBroadcastsServerPlugin(
           { module: "broadcasts", type: "campaign", id: out.id },
         ],
         authorize: async (input, ctx) => {
-          await resolveSendActor(ctx);
+          await resolveSendActor(ctx, config.rolePermissions, {
+            allowUnapprovedAutomation: true,
+          });
+          if (!hasEmailBulkPort(context.ports)) {
+            throw new ActionError(
+              "CONFLICT",
+              "No bulk email adapter is composed",
+            );
+          }
           const campaign = await loadCampaign(ctx, input.id);
           if (
             input.expectedVersion !== undefined &&
@@ -704,8 +747,44 @@ export function createBroadcastsServerPlugin(
             warning,
           );
         },
+        bindApprovalInput: async (input, ctx) => {
+          if (input.expectedVersion !== undefined) return input;
+          const campaign = await loadCampaign(ctx, input.id);
+          return { ...input, expectedVersion: campaign.version };
+        },
+        approvalPreview: async (input, ctx) => {
+          const campaign = await loadCampaign(ctx, input.id);
+          const settings = await broadcastsConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const audience = await resolveCampaignAudience(
+            ctx.tx,
+            ctx.organizationId,
+            campaign.audienceFilter ?? {},
+          );
+          const fromEmail =
+            campaign.fromEmail ??
+            settings.defaultFromEmail ??
+            "Unconfigured broadcasts sender";
+          const recipientSummary = `${audience.preview.sendableCount} sendable recipients (${audience.preview.suppressedCount} suppressed) · scheduled ${input.scheduledAt}`;
+          return {
+            sender: fromEmail.slice(0, 320),
+            recipient: recipientSummary.slice(0, 320),
+            subject: campaign.subject.slice(0, 998),
+            body: buildBroadcastApprovalPreviewBody(campaign),
+            bodyFormat: "text" as const,
+            mailLane: "broadcast_bulk" as const,
+          };
+        },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx);
+          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          if (!hasEmailBulkPort(context.ports)) {
+            throw new ActionError(
+              "CONFLICT",
+              "No bulk email adapter is composed",
+            );
+          }
           const current = await loadCampaign(ctx, input.id, true);
           if (
             input.expectedVersion !== undefined &&
@@ -779,6 +858,7 @@ export function createBroadcastsServerPlugin(
         permission: "broadcasts:send",
         mutation: true,
         riskTier: "external_effect",
+        externalSend: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: SendBroadcastCampaign,
@@ -787,7 +867,15 @@ export function createBroadcastsServerPlugin(
           { module: "broadcasts", type: "campaign", id: out.id },
         ],
         authorize: async (input, ctx) => {
-          await resolveSendActor(ctx);
+          await resolveSendActor(ctx, config.rolePermissions, {
+            allowUnapprovedAutomation: true,
+          });
+          if (!hasEmailBulkPort(context.ports)) {
+            throw new ActionError(
+              "CONFLICT",
+              "No bulk email adapter is composed",
+            );
+          }
           const campaign = await loadCampaign(ctx, input.id);
           if (
             input.expectedVersion !== undefined &&
@@ -808,7 +896,12 @@ export function createBroadcastsServerPlugin(
               `Campaign in status "${campaign.status}" cannot be sent`,
             );
           }
-          await assertSendBarrierCleared(ctx.tx, ctx.organizationId);
+          if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
+            throw new ActionError(
+              "CONFLICT",
+              "External sends paused pending suppression reconciliation",
+            );
+          }
           await assertBroadcastSendPrerequisites(ctx, campaign, config);
         },
         approvalSummary: async (input, ctx) => {
@@ -836,7 +929,7 @@ export function createBroadcastsServerPlugin(
             campaign.status !== "paused"
           ) {
             warning = `Campaign is ${campaign.status} and cannot be sent.`;
-          } else if (await isSendBarrierBlocked(ctx.tx, ctx.organizationId)) {
+          } else if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
             warning = "Send barrier is active pending suppression reconciliation.";
           } else if (!normalizePublicUrl(config.publicUrl)) {
             warning = "Public URL is not configured for unsubscribe links.";
@@ -854,8 +947,44 @@ export function createBroadcastsServerPlugin(
             warning,
           );
         },
+        bindApprovalInput: async (input, ctx) => {
+          if (input.expectedVersion !== undefined) return input;
+          const campaign = await loadCampaign(ctx, input.id);
+          return { ...input, expectedVersion: campaign.version };
+        },
+        approvalPreview: async (input, ctx) => {
+          const campaign = await loadCampaign(ctx, input.id);
+          const settings = await broadcastsConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const audience = await resolveCampaignAudience(
+            ctx.tx,
+            ctx.organizationId,
+            campaign.audienceFilter ?? {},
+          );
+          const fromEmail =
+            campaign.fromEmail ??
+            settings.defaultFromEmail ??
+            "Unconfigured broadcasts sender";
+          const recipientSummary = `${audience.preview.sendableCount} sendable recipients (${audience.preview.suppressedCount} suppressed)`;
+          return {
+            sender: fromEmail.slice(0, 320),
+            recipient: recipientSummary.slice(0, 320),
+            subject: campaign.subject.slice(0, 998),
+            body: buildBroadcastApprovalPreviewBody(campaign),
+            bodyFormat: "text" as const,
+            mailLane: "broadcast_bulk" as const,
+          };
+        },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx);
+          const actor = await resolveSendActor(ctx, config.rolePermissions);
+          if (!hasEmailBulkPort(context.ports)) {
+            throw new ActionError(
+              "CONFLICT",
+              "No bulk email adapter is composed",
+            );
+          }
           const current = await loadCampaign(ctx, input.id, true);
           if (
             input.expectedVersion !== undefined &&
@@ -876,7 +1005,12 @@ export function createBroadcastsServerPlugin(
               `Campaign in status "${current.status}" cannot be sent`,
             );
           }
-          await assertSendBarrierCleared(ctx.tx, ctx.organizationId);
+          if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
+            throw new ActionError(
+              "CONFLICT",
+              "External sends paused pending suppression reconciliation",
+            );
+          }
           await assertBroadcastSendPrerequisites(ctx, current, config);
 
           const now = nowDate();
@@ -1420,6 +1554,11 @@ export function createBroadcastsServerPlugin(
         },
         handler: async (input, ctx) => {
           const normalized = normalizeEmail(input.email);
+          await acquireEmailRecipientLock(
+            ctx.tx,
+            ctx.organizationId,
+            normalized,
+          );
           const deleted = await ctx.tx
             .delete(broadcastSuppressions)
             .where(

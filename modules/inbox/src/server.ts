@@ -1,7 +1,12 @@
 import { fileURLToPath } from "node:url";
 import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
-import { EmailOutboundPort, InboxProviderPort } from "@owneverything/contracts";
-import { coreSchema, type ServerPlugin } from "@owneverything/core";
+import { InboxProviderPort } from "@owneverything/contracts";
+import {
+  coreSchema,
+  hasEmailOutboundPort,
+  isSendBarrierActive,
+  type ServerPlugin,
+} from "@owneverything/core";
 import { manifest } from "./index.ts";
 import { migrateInbox } from "./migrate.ts";
 import { installMailboxes, type InboxConfig } from "./mailboxes.ts";
@@ -67,7 +72,10 @@ export function createInboxServerPlugin(
           "Synchronize connected mailboxes and send approved replies across configured email providers.",
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
-        requiresSendBarrierClear: true,
+        wakeActions: [
+          "workspace.suppression.reconcile",
+          "workspace.email.barrier.clear",
+        ],
         readiness({ ports }) {
           if (!encryptionKey) {
             return {
@@ -77,7 +85,7 @@ export function createInboxServerPlugin(
           }
           const hasTransport =
             Boolean(ports.get(InboxProviderPort)) ||
-            Boolean(ports.get(EmailOutboundPort)) ||
+            hasEmailOutboundPort(ports) ||
             Boolean(resendOutbound);
           if (!hasTransport) {
             return {
@@ -122,48 +130,50 @@ export function createInboxServerPlugin(
               if (immediateMailbox) return new Date(0);
             }
 
-            const [queuedReply] = await db
-              .select({ id: replies.id })
-              .from(replies)
-              .innerJoin(
-                mailboxes,
-                and(
-                  eq(mailboxes.organizationId, replies.organizationId),
-                  eq(mailboxes.id, replies.mailboxId),
-                ),
-              )
-              .innerJoin(
-                coreSchema.memberships,
-                and(
-                  eq(
-                    coreSchema.memberships.organizationId,
-                    mailboxes.organizationId,
+            if (!(await isSendBarrierActive(db, organizationId))) {
+              const [queuedReply] = await db
+                .select({ id: replies.id })
+                .from(replies)
+                .innerJoin(
+                  mailboxes,
+                  and(
+                    eq(mailboxes.organizationId, replies.organizationId),
+                    eq(mailboxes.id, replies.mailboxId),
                   ),
-                  eq(coreSchema.memberships.userId, mailboxes.ownerId),
-                  inArray(coreSchema.memberships.role, runnableRoles),
-                ),
-              )
-              .where(
-                and(
-                  eq(replies.organizationId, organizationId),
-                  eq(replies.status, "queued"),
-                  eq(mailboxes.enabled, true),
-                  isNotNull(mailboxes.email),
-                  isNull(mailboxes.leaseToken),
-                  or(
-                    and(
-                      eq(mailboxes.provider, "gmail"),
-                      isNotNull(mailboxes.credential),
+                )
+                .innerJoin(
+                  coreSchema.memberships,
+                  and(
+                    eq(
+                      coreSchema.memberships.organizationId,
+                      mailboxes.organizationId,
                     ),
-                    and(
-                      ne(mailboxes.provider, "gmail"),
-                      isNotNull(mailboxes.apiKeyEncrypted),
+                    eq(coreSchema.memberships.userId, mailboxes.ownerId),
+                    inArray(coreSchema.memberships.role, runnableRoles),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(replies.organizationId, organizationId),
+                    eq(replies.status, "queued"),
+                    eq(mailboxes.enabled, true),
+                    isNotNull(mailboxes.email),
+                    isNull(mailboxes.leaseToken),
+                    or(
+                      and(
+                        eq(mailboxes.provider, "gmail"),
+                        isNotNull(mailboxes.credential),
+                      ),
+                      and(
+                        ne(mailboxes.provider, "gmail"),
+                        isNotNull(mailboxes.apiKeyEncrypted),
+                      ),
                     ),
                   ),
-                ),
-              )
-              .limit(1);
-            if (queuedReply) return new Date(0);
+                )
+                .limit(1);
+              if (queuedReply) return new Date(0);
+            }
           }
 
           const [leaseRow] = await db

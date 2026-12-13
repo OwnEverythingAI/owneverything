@@ -409,7 +409,7 @@ test(
         inReplyTo: null,
         references: [],
         replyToProviderMessageId: null,
-        idempotencyKey: queued.id,
+        idempotencyKey: `reply:${queued.id}:v${queued.version + 1}`,
       },
     });
     const page = await d.conversation(ticket.id, d.asViewer);
@@ -1108,7 +1108,7 @@ test(
       inReplyTo: "<q1@mail.example.com>",
       references: ["<q1@mail.example.com>"],
       replyToProviderMessageId: "<q1@mail.example.com>",
-      idempotencyKey: draft.id,
+      idempotencyKey: `reply:${draft.id}:v3`,
     });
     let page = await d.conversation(ticket.id);
     assert.deepEqual(
@@ -1345,16 +1345,20 @@ test(
       assert.equal(refused.error, true);
       assert.match(refused.text, /actions_run_destructive/);
       assert.equal(mail.sent.length, 0);
-      const queued = JSON.parse(
-        (await tool("actions_run_destructive", {
-          action: "support.reply.send",
-          retryKey: randomUUID(),
-          input: send,
-        })).text,
-      ) as Reply;
-      // A member's own AI client acts as the member: queued without an approval.
-      assert.equal(queued.status, "queued");
+      const pending = PendingApprovalOutcome.parse(
+        JSON.parse(
+          (await tool("actions_run_destructive", {
+            action: "support.reply.send",
+            retryKey: randomUUID(),
+            input: send,
+          })).text,
+        ),
+      );
+      // Human confirmation is enabled by default for AI-initiated external sends.
+      assert.equal(pending.status, "pending_approval");
       assert.equal(JSON.parse(audit.at(-1)!).tool, "support.reply.send");
+      assert.equal(mail.sent.length, 0);
+      await d.asOwner("workspace.approval.approve", { id: pending.approvalId });
       assert.equal(await d.run(), true);
       assert.equal(mail.sent.length, 1);
       assert.equal(mail.sent[0]!.message.to, "jane@example.com");
@@ -1531,7 +1535,7 @@ test(
       inReplyTo: "<start@mail.example.com>",
       references: ["<start@mail.example.com>"],
       replyToProviderMessageId: "<start@mail.example.com>",
-      idempotencyKey: draft.id,
+      idempotencyKey: `reply:${draft.id}:v3`,
     });
 
     // A draft changed after the request: the reviewer is told before approving.

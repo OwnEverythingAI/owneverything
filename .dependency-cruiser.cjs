@@ -24,6 +24,13 @@ module.exports = {
       to: { dependencyTypes: ['npm', 'npm-dev', 'npm-peer'], path: '^node_modules/@owneverything/mod-' },
     },
     {
+      name: 'modules-must-not-import-cloud',
+      severity: 'error',
+      comment: 'Apache 2.0 hygiene: modules must never import @owneverything/cloud.',
+      from: { path: '^modules/' },
+      to: { path: '@owneverything/cloud|^packages/cloud/' },
+    },
+    {
       name: 'modules-must-not-import-host',
       severity: 'error',
       comment: 'ADR 0002 and 0013: modules depend only on core and contracts, never on the host shell.',

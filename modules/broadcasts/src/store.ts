@@ -12,6 +12,7 @@ import {
 } from "@owneverything/contracts";
 import {
   ActionError,
+  acquireEmailRecipientLock,
   contacts,
   isRecipientSuppressedByReplay,
   parseUnsubscribeSecrets,
@@ -697,6 +698,8 @@ export async function upsertBroadcastSuppressionInTx(
     throw new ActionError("INVALID_INPUT", "Invalid email address");
   }
 
+  await acquireEmailRecipientLock(tx, input.organizationId, normalized);
+
   const [existing] = await tx
     .select()
     .from(broadcastSuppressions)
@@ -706,7 +709,8 @@ export async function upsertBroadcastSuppressionInTx(
         eq(broadcastSuppressions.email, normalized),
       ),
     )
-    .limit(1);
+    .limit(1)
+    .for("update");
 
   if (!existing) {
     const [inserted] = await tx

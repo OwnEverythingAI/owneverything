@@ -8,6 +8,7 @@ import {
   ApprovalsPage,
   MAX_BATCH_APPROVE,
   applyResolvedRows,
+  batchApprovalMissingRequiredPreview,
   inputPreview,
   nextBatchApproveKey,
 } from "./approvals.tsx";
@@ -160,4 +161,42 @@ test("ApprovalsPage SSR enforces permissions and disables controls while loading
     /<button[^>]*aria-disabled="true"[^>]*aria-busy="true"[^>]*>Refresh<\/button>/,
   );
   assert.doesNotMatch(ownerHtml, /<button[^>]*\sdisabled=""[^>]*>Refresh<\/button>/);
+});
+
+test("batchApprovalMissingRequiredPreview blocks externalSend items without renderedPreview or with preview fetch failure", () => {
+  const withPreview = sampleApproval({
+    externalSend: true,
+    renderedPreview: {
+      sender: "support@acme.test",
+      recipient: "customer@example.test",
+      subject: "Re: Help",
+      body: "Hello",
+      bodyFormat: "text",
+      mailLane: "transactional",
+    },
+  });
+  const missingPreview = sampleApproval({
+    id: "22222222-2222-4222-8222-222222222222",
+    externalSend: true,
+    renderedPreview: null,
+  });
+  const internalOnly = sampleApproval({
+    id: "33333333-3333-4333-8333-333333333333",
+    externalSend: false,
+    renderedPreview: null,
+  });
+
+  assert.equal(batchApprovalMissingRequiredPreview([withPreview]), false);
+  assert.equal(batchApprovalMissingRequiredPreview([internalOnly]), false);
+  assert.equal(
+    batchApprovalMissingRequiredPreview([withPreview, missingPreview]),
+    true,
+  );
+  assert.equal(
+    batchApprovalMissingRequiredPreview(
+      [withPreview],
+      new Set([withPreview.id]),
+    ),
+    true,
+  );
 });

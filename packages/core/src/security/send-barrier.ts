@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { ActionError } from "../actions/registry.ts";
 import type { DbExecutor } from "../db/index.ts";
 import { sendBarrierResolutions } from "../workspace/suppression-schema.ts";
+import { emailBarrierClears } from "../workspace/email-dispatch-schema.ts";
 
 export type ParsedSendBarrier =
   | { readonly state: "clear"; readonly active: false }
@@ -84,6 +85,20 @@ export async function isSendBarrierBlocked(
     return true;
   }
   if (parsed.barrierId === null) {
+    const legacyToken = env["OWNEVERYTHING_SEND_BARRIER_TOKEN"]?.trim();
+    if (legacyToken) {
+      const [cleared] = await db
+        .select({ barrierToken: emailBarrierClears.barrierToken })
+        .from(emailBarrierClears)
+        .where(
+          and(
+            eq(emailBarrierClears.organizationId, organizationId),
+            eq(emailBarrierClears.barrierToken, legacyToken),
+          ),
+        )
+        .limit(1);
+      return !cleared;
+    }
     return !unconditionalClearedOrgs.has(organizationId);
   }
   if (clearedBarriersByOrg.get(organizationId)?.has(parsed.barrierId)) {

@@ -9,6 +9,7 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  uuid,
 } from "drizzle-orm/pg-core";
 
 /**
@@ -33,6 +34,7 @@ export const workspaceApprovals = pgTable(
     reason: text("reason"),
     idempotencyKey: text("idempotency_key"),
     fingerprint: text("fingerprint").notNull(),
+    editFingerprint: text("edit_fingerprint"),
     status: text("status", {
       enum: ["pending", "approved", "rejected"],
     })
@@ -52,6 +54,15 @@ export const workspaceApprovals = pgTable(
     checkpointState: text("checkpoint_state", {
       enum: ["awaiting_approval", "ready_to_resume", "resumed", "abandoned"],
     }),
+    requesterKind: text("requester_kind", {
+      enum: ["user", "personal_ai", "automation", "agent"],
+    })
+      .notNull()
+      .default("agent"),
+    requesterId: text("requester_id").notNull().default(""),
+    batchId: uuid("batch_id"),
+    batchLabel: text("batch_label"),
+    contentVersion: integer("content_version").notNull().default(1),
   },
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
@@ -60,6 +71,12 @@ export const workspaceApprovals = pgTable(
       t.status,
       t.requestedAt,
       t.id,
+    ),
+    index("workspace_approvals_batch_idx").on(
+      t.organizationId,
+      t.batchId,
+      t.status,
+      t.requestedAt,
     ),
     uniqueIndex("workspace_approvals_idempotency_idx")
       .on(t.organizationId, t.idempotencyKey)

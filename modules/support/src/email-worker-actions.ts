@@ -4,6 +4,7 @@ import { z } from "zod";
 import { EmailSendReceipt, OutboundEmail } from "@owneverything/contracts";
 import {
   ActionError,
+  isSendBarrierActive,
   touchRecord,
   workspaceRole,
   type ActionContext,
@@ -42,6 +43,7 @@ const FinishReply = ReplyClaim.extend({
    * was sent. `failed`: the call started and its result is unknown.
    */
   outcome: z.enum(["sent", "blocked", "deferred", "rejected", "failed"]),
+  deferred: z.boolean().optional(),
   receipt: EmailSendReceipt.optional(),
   code: z.string().max(200).optional(),
   reason: z.string().max(500).optional(),
@@ -113,17 +115,19 @@ export function installEmailWorkerActions(
     output: z.boolean(),
     authorize: worker,
     handler: async (_, ctx) => {
-      const [queued] = await ctx.tx
-        .select({ id: messages.id })
-        .from(messages)
-        .where(
-          and(
-            eq(messages.organizationId, ctx.organizationId),
-            eq(messages.status, "queued"),
-          ),
-        )
-        .limit(1);
-      if (queued) return true;
+      if (!(await isSendBarrierActive(ctx.tx, ctx.organizationId))) {
+        const [queued] = await ctx.tx
+          .select({ id: messages.id })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, ctx.organizationId),
+              eq(messages.status, "queued"),
+            ),
+          )
+          .limit(1);
+        if (queued) return true;
+      }
       const [expired] = await ctx.tx
         .select({ id: messages.id })
         .from(messages)
@@ -176,6 +180,9 @@ export function installEmailWorkerActions(
           error:
             "The worker stopped before recording a result. Check the mail provider, then reconcile.",
         });
+      }
+      if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
+        return { claim: null };
       }
       const queued = await ctx.tx
         .select()
@@ -257,7 +264,7 @@ export function installEmailWorkerActions(
         inReplyTo: reply.inReplyTo,
         references: reply.references,
         replyToProviderMessageId: reply.replyToProviderMessageId,
-        idempotencyKey: reply.id,
+        idempotencyKey: `reply:${reply.id}:v${reply.version}`,
       });
       return message.success ? message.data : null;
     },
@@ -307,13 +314,18 @@ export function installEmailWorkerActions(
           .update(tickets)
           .set({ updatedAt: at })
           .where(and(inWorkspace(ctx), eq(tickets.id, ticket.id)));
-      } else if (input.outcome === "deferred") {
+      } else if (
+        input.outcome === "deferred" ||
+        (input.outcome === "blocked" && input.deferred)
+      ) {
         await setMessage(publish, ctx, reply, {
           ...lease,
           status: "queued",
           error:
-            input.reason ??
-            "Pre-send check deferred before submission; retrying automatically.",
+            input.outcome === "deferred"
+              ? (input.reason ??
+                "Pre-send check deferred before submission; retrying automatically.")
+              : null,
         });
       } else if (input.outcome === "blocked") {
         await setMessage(publish, ctx, reply, {

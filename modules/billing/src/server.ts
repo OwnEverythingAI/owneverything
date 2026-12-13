@@ -17,13 +17,14 @@ import {
   SendBillingInvoice,
   UpdateBillingInvoice,
   VoidBillingInvoice,
-  EmailOutboundPort,
   type ApprovalSummary,
 } from "@owneverything/contracts";
 import {
   ActionError,
   companies,
   contacts,
+  hasEmailOutboundPort,
+  isSendBarrierActive,
   requireWorkspaceMember,
   workspaceRole,
   type ActionContext,
@@ -58,6 +59,7 @@ import {
   type InvoiceRow,
 } from "./store.ts";
 import {
+  buildInvoiceEmailBody,
   installBillingWorkerActions,
   runBillingEmailOnce,
   runBillingPaymentLinkOnce,
@@ -167,26 +169,41 @@ async function requireMemberWriter(ctx: ActionContext) {
 
 async function resolveSendActor(
   ctx: ActionContext,
+  rolePermissions?: BillingServerPluginConfig["rolePermissions"],
+  options?: { allowUnapprovedAutomation?: boolean },
 ): Promise<{ kind: string; id: string }> {
+  if (ctx.approvedBy) {
+    const approverRole = await workspaceRole(
+      ctx.tx,
+      ctx.organizationId,
+      ctx.approvedBy,
+    );
+    if (approverRole !== "owner" && approverRole !== "editor") {
+      throw new ActionError("FORBIDDEN", "An owner or editor must approve");
+    }
+    if (
+      rolePermissions &&
+      (!rolePermissions[approverRole].includes("billing:send") ||
+        !rolePermissions[approverRole].includes("billing:read"))
+    ) {
+      throw new ActionError("FORBIDDEN", "Approver lacks billing send permission");
+    }
+    return { kind: "user", id: ctx.approvedBy };
+  }
   if (ctx.actor.kind === "user") {
     const role = await requireWorkspaceMember(ctx);
     if (role === "viewer") {
       throw new ActionError("FORBIDDEN", "An owner or editor is required");
     }
+    if (ctx.actor.automation && !options?.allowUnapprovedAutomation) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Automation invoice sends require human confirmation",
+      );
+    }
     return { kind: "user", id: ctx.actor.id };
   }
   if (ctx.actor.kind === "agent") {
-    if (ctx.approvedBy) {
-      const approverRole = await workspaceRole(
-        ctx.tx,
-        ctx.organizationId,
-        ctx.approvedBy,
-      );
-      if (approverRole !== "owner" && approverRole !== "editor") {
-        throw new ActionError("FORBIDDEN", "An owner or editor must approve");
-      }
-      return { kind: "user", id: ctx.approvedBy };
-    }
     return { kind: "agent", id: ctx.actor.id };
   }
   throw new ActionError(
@@ -295,6 +312,10 @@ export function createBillingServerPlugin(
         description: "Send queued invoice emails outside DB transactions.",
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
+        wakeActions: [
+          "workspace.suppression.reconcile",
+          "workspace.email.barrier.clear",
+        ],
         readiness({ ports }) {
           if (!config.rolePermissions) {
             return {
@@ -302,27 +323,29 @@ export function createBillingServerPlugin(
               reason: "Billing was composed without the installation role map",
             };
           }
-          if (!ports.get(EmailOutboundPort)) {
+          if (!hasEmailOutboundPort(ports)) {
             return { ready: false, reason: "No email adapter is composed" };
           }
           return { ready: true };
         },
         async nextWakeAt({ db, organizationId, ports }) {
-          if (!config.rolePermissions || !ports.get(EmailOutboundPort)) {
+          if (!config.rolePermissions || !hasEmailOutboundPort(ports)) {
             return null;
           }
-          const [queued] = await db
-            .select({ id: billingInvoices.id })
-            .from(billingInvoices)
-            .where(
-              and(
-                eq(billingInvoices.organizationId, organizationId),
-                eq(billingInvoices.emailStatus, "queued"),
-                ne(billingInvoices.paymentLinkStatus, "queued"),
-              ),
-            )
-            .limit(1);
-          if (queued) return new Date(0);
+          if (!(await isSendBarrierActive(db, organizationId))) {
+            const [queued] = await db
+              .select({ id: billingInvoices.id })
+              .from(billingInvoices)
+              .where(
+                and(
+                  eq(billingInvoices.organizationId, organizationId),
+                  eq(billingInvoices.emailStatus, "queued"),
+                  ne(billingInvoices.paymentLinkStatus, "queued"),
+                ),
+              )
+              .limit(1);
+            if (queued) return new Date(0);
+          }
 
           const [row] = await db
             .select({
@@ -722,13 +745,16 @@ export function createBillingServerPlugin(
         permission: "billing:send",
         mutation: true,
         riskTier: "external_effect",
+        externalSend: true,
         agentInvocable: true,
         alwaysRequireAgentApproval: true,
         input: SendBillingInvoice,
         output: BillingInvoiceView,
         touches: invoiceTouches,
         authorize: async (input, ctx) => {
-          await resolveSendActor(ctx);
+          await resolveSendActor(ctx, config.rolePermissions, {
+            allowUnapprovedAutomation: true,
+          });
           const invoice = await loadInvoice(ctx, input.id);
           if (
             input.expectedVersion !== undefined &&
@@ -796,8 +822,51 @@ export function createBillingServerPlugin(
             warning,
           );
         },
+        bindApprovalInput: async (input, ctx) => {
+          if (input.expectedVersion !== undefined) return input;
+          const invoice = await loadInvoice(ctx, input.id);
+          return { ...input, expectedVersion: invoice.version };
+        },
+        approvalPreview: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.id);
+          const settings = await billingConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const recipient = input.recipientEmail ?? invoice.recipientEmail;
+          const paymentProviderConfigured =
+            Boolean(context.ports.get(PaymentsProviderPort)) ||
+            settings.hasProviderApiKey;
+          const shouldCreateLink =
+            input.createPaymentLink === true ||
+            (input.createPaymentLink === undefined &&
+              paymentProviderConfigured);
+          const willCreatePaymentLink =
+            shouldCreateLink &&
+            invoice.paymentLinkStatus !== "created" &&
+            invoice.paymentLinkStatus !== "queued" &&
+            invoice.balanceDueMinor > 0;
+          const previewInvoice = {
+            ...invoice,
+            status:
+              invoice.status === "draft" ? ("sent" as const) : invoice.status,
+          };
+          return {
+            sender: (
+              settings.emailFromAddress ?? "Unconfigured billing sender"
+            ).slice(0, 320),
+            recipient: (recipient ?? "Missing recipient email").slice(0, 320),
+            subject: `Invoice ${invoice.invoiceNumber}`.slice(0, 998),
+            body: buildInvoiceEmailBody(previewInvoice, {
+              pendingPaymentLinkNote:
+                !invoice.paymentLinkUrl && willCreatePaymentLink,
+            }),
+            bodyFormat: "text" as const,
+            mailLane: "transactional" as const,
+          };
+        },
         handler: async (input, ctx) => {
-          const actor = await resolveSendActor(ctx);
+          const actor = await resolveSendActor(ctx, config.rolePermissions);
           const current = await loadInvoice(ctx, input.id, true);
           if (
             input.expectedVersion !== undefined &&

@@ -35,6 +35,7 @@ import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
 import { serverPlugin as reports } from "@owneverything/mod-reports/server";
 import { createBillingServerPlugin } from "@owneverything/mod-billing/server";
 import { createBroadcastsServerPlugin } from "@owneverything/mod-broadcasts/server";
+import { resendBulkEmailPlugin } from "@owneverything/mod-broadcasts/resend";
 import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
 import { localSubprocessRuntimePlugin } from "@owneverything/mod-remote-plugins/local";
@@ -333,6 +334,7 @@ export function createDefaultPlugins(
       rolePermissions,
       ...(capturePublicBaseUrl ? { publicUrl: capturePublicBaseUrl } : {}),
     }),
+    resendBulkEmailPlugin(),
     createInboxServerPlugin({
       rolePermissions,
       ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),
