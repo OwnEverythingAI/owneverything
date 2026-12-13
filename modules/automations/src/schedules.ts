@@ -178,8 +178,9 @@ export function scheduledJobView(row: ScheduledJobRow): ScheduledJob {
 
 export function scheduledRunView(
   row: ScheduledRunRow,
-  includeLeaseToken = false,
+  options: { includeLeaseToken?: boolean } = {},
 ): ScheduledJobRun {
+  const includeLeaseToken = options.includeLeaseToken === true;
   return {
     id: row.id,
     scheduleId: row.scheduleId,
@@ -1310,7 +1311,7 @@ export function installScheduledJobActions(options: {
           );
         if (!jobRow) continue;
         claimed.push({
-          run: scheduledRunView(updatedRun, true),
+          run: scheduledRunView(updatedRun, { includeLeaseToken: true }),
           job: scheduledJobView(jobRow),
         });
       }
@@ -1411,7 +1412,8 @@ export function installScheduledJobActions(options: {
                 eq(workspaceApprovals.organizationId, ctx.organizationId),
                 eq(workspaceApprovals.id, run.approvalId),
               ),
-            );
+            )
+            .for("update");
           if (
             prevApproval?.status !== "approved" ||
             prevApproval.checkpointState !== "resumed"
@@ -1438,6 +1440,7 @@ export function installScheduledJobActions(options: {
           .select({
             status: workspaceApprovals.status,
             action: workspaceApprovals.action,
+            checkpointJson: workspaceApprovals.checkpointJson,
           })
           .from(workspaceApprovals)
           .where(
@@ -1445,7 +1448,8 @@ export function installScheduledJobActions(options: {
               eq(workspaceApprovals.organizationId, ctx.organizationId),
               eq(workspaceApprovals.id, input.approvalId),
             ),
-          );
+          )
+          .for("update");
         if (!nextApproval) {
           throw new ActionError("NOT_FOUND", "Checkpoint approval not found");
         }
@@ -1456,6 +1460,16 @@ export function installScheduledJobActions(options: {
           throw new ActionError(
             "CONFLICT",
             "approvalId must reference a pending runner checkpoint record",
+          );
+        }
+        if (
+          nextApproval.checkpointJson?.scheduleRunId !== run.id ||
+          (nextApproval.checkpointJson?.ownerUserId &&
+            nextApproval.checkpointJson.ownerUserId !== job.ownerUserId)
+        ) {
+          throw new ActionError(
+            "CONFLICT",
+            "Checkpoint approval does not belong to this scheduled run or owner",
           );
         }
       }
@@ -1505,6 +1519,37 @@ export function installScheduledJobActions(options: {
         input.stdout ?? "",
         job.agentId,
       );
+
+      if (run.status === "paused_approval" && gate.outcome !== "failed") {
+        if (!run.approvalId) {
+          throw new ActionError(
+            "CONFLICT",
+            "Paused run is missing a checkpoint approvalId",
+          );
+        }
+        const [settledApproval] = await ctx.tx
+          .select({
+            status: workspaceApprovals.status,
+            checkpointState: workspaceApprovals.checkpointState,
+          })
+          .from(workspaceApprovals)
+          .where(
+            and(
+              eq(workspaceApprovals.organizationId, ctx.organizationId),
+              eq(workspaceApprovals.id, run.approvalId),
+            ),
+          )
+          .for("update");
+        if (
+          settledApproval?.status !== "approved" ||
+          settledApproval.checkpointState !== "resumed"
+        ) {
+          throw new ActionError(
+            "CONFLICT",
+            "Checkpoint approval must be approved and resumed before settling run",
+          );
+        }
+      }
 
       let finalStatus: "succeeded" | "silent_tick" | "failed" = gate.outcome;
       let finalError: string | null =
@@ -1605,7 +1650,7 @@ export function installScheduledJobActions(options: {
                       id: job.responsibleMemberId,
                       automation: {
                         id: job.id,
-                        revisionId: `schedule:v${job.version}`,
+                        revisionId: job.id,
                       },
                     },
                     permissions: ["agents:manage"],
@@ -2221,7 +2266,7 @@ export async function runScheduledJobsOnce(
           id: job.responsibleMemberId,
           automation: {
             id: job.id,
-            revisionId: `schedule:v${job.version}`,
+            revisionId: job.id,
           },
         },
         permissions: ["agents:manage"],

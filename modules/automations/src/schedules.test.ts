@@ -1051,7 +1051,7 @@ test(
       id: ownerPrincipal.actor.id,
       automation: {
         id: pairedAgentJob.id,
-        revisionId: `schedule:v${pairedAgentJob.version}`,
+        revisionId: pairedAgentJob.id,
       },
     });
 
@@ -1107,8 +1107,182 @@ test(
       id: ownerPrincipal.actor.id,
       automation: {
         id: cloudAgentJob.id,
-        revisionId: `schedule:v${cloudAgentJob.version}`,
+        revisionId: cloudAgentJob.id,
       },
     });
+  },
+);
+
+test(
+  "reportPaired rejects cross-run/cross-owner checkpoints and settling paused_approval runs before approved+resumed",
+  { skip },
+  async () => {
+    const { runtime } = buildModuleHarness();
+    const organizationId = `h2-cp-${randomUUID()}`;
+    const ownerA = await seedMember(organizationId, "owner");
+    const ownerB = await seedMember(organizationId, "owner");
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+
+    const callAs = (p: Principal) => (action: string, input: unknown) =>
+      runtime.execute(action, input, p, randomUUID());
+
+    const jobA = ScheduledJob.parse(
+      await callAs(ownerA)("automations.schedule.create", {
+        name: "Owner A Paired Pipeline",
+        scheduleKind: "once",
+        delaySeconds: 600,
+        mode: "script",
+        executionTarget: "paired_desktop",
+        ownerUserId: ownerA.actor.id,
+        scriptConfig: {
+          steps: [
+            {
+              title: "Deploy",
+              kind: "script",
+              spec: { scriptPath: "./deploy.sh" },
+              requiresApproval: true,
+            },
+          ],
+        },
+      }),
+    );
+
+    const runA = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.trigger", { id: jobA.id }),
+    );
+    const runOther = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.trigger", { id: jobA.id }),
+    );
+    const claimed = ClaimPairedScheduledRunsResult.parse(
+      await callAs(ownerA)("automations.schedule.claimPaired", { limit: 1 }),
+    );
+    assert.equal(claimed.runs.length, 1);
+    assert.equal(claimed.runs[0]!.run.id, runA.id);
+    const leaseTokenA = claimed.runs[0]!.run.leaseToken!;
+
+    // (a1) Pending checkpoint bound to a different scheduleRunId throws CONFLICT.
+    const wrongRunCp = RequestApprovalCheckpointResult.parse(
+      await callAs(ownerA)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${jobA.id}`,
+          scheduleId: jobA.id,
+          scheduleRunId: runOther.id,
+          stepIndex: 0,
+          totalSteps: 1,
+          stepTitle: "Deploy",
+          commandPreview: "./deploy.sh",
+          remainingSteps: [],
+          resumeContext: {},
+        },
+      }),
+    );
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        approvalId: wrongRunCp.approvalId,
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // (a2) Pending checkpoint owned by a different ownerUserId throws CONFLICT.
+    const wrongOwnerCp = RequestApprovalCheckpointResult.parse(
+      await callAs(ownerB)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${jobA.id}`,
+          scheduleId: jobA.id,
+          scheduleRunId: runA.id,
+          stepIndex: 0,
+          totalSteps: 1,
+          stepTitle: "Deploy",
+          commandPreview: "./deploy.sh",
+          remainingSteps: [],
+          resumeContext: {},
+        },
+      }),
+    );
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        approvalId: wrongOwnerCp.approvalId,
+        pausedForApproval: true,
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Pause runA with a valid matching checkpoint.
+    const validCp = RequestApprovalCheckpointResult.parse(
+      await callAs(ownerA)("workspace.approval.requestCheckpoint", {
+        checkpoint: {
+          pipelineId: `schedule:${jobA.id}`,
+          scheduleId: jobA.id,
+          scheduleRunId: runA.id,
+          stepIndex: 0,
+          totalSteps: 1,
+          stepTitle: "Deploy",
+          commandPreview: "./deploy.sh",
+          remainingSteps: [],
+          resumeContext: {},
+        },
+      }),
+    );
+    const paused = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        approvalId: validCp.approvalId,
+        pausedForApproval: true,
+      }),
+    );
+    assert.equal(paused.status, "paused_approval");
+
+    // (b1) Settling paused_approval as succeeded or silent_tick while approval is still pending throws CONFLICT.
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        exitCode: 0,
+        stdout: "Should not succeed while pending",
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        exitCode: 0,
+        stdout: "",
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // (b2) Settling paused_approval as succeeded while approval is rejected throws CONFLICT.
+    await callAs(ownerA)("workspace.approval.reject", {
+      id: validCp.approvalId,
+      expectedVersion: 1,
+      note: "Denied",
+    });
+    await assert.rejects(
+      callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        exitCode: 0,
+        stdout: "Should not succeed after rejection",
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Reporting failed on paused_approval (e.g. runner aborted after rejection) settles cleanly.
+    const failedRun = ScheduledJobRun.parse(
+      await callAs(ownerA)("automations.schedule.reportPaired", {
+        runId: runA.id,
+        leaseToken: leaseTokenA,
+        exitCode: 1,
+        error: "Approval rejected",
+      }),
+    );
+    assert.equal(failedRun.status, "failed");
   },
 );

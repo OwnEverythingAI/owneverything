@@ -276,6 +276,27 @@ test("resolveOutboxAndWorkerMode resolves off, poll, and event-driven modes clea
     }),
     "off",
   );
+  assert.equal(
+    resolveOutboxAndWorkerMode({
+      OWNEVERYTHING_EMBEDDED_WORKER: "",
+      OWNEVERYTHING_OUTBOX_MODE: "",
+    }),
+    "poll",
+  );
+  assert.throws(
+    () =>
+      resolveOutboxAndWorkerMode({
+        OWNEVERYTHING_EMBEDDED_WORKER: "true",
+      }),
+    /Invalid OWNEVERYTHING_EMBEDDED_WORKER/,
+  );
+  assert.throws(
+    () =>
+      resolveOutboxAndWorkerMode({
+        OWNEVERYTHING_OUTBOX_MODE: "polling",
+      }),
+    /Invalid OWNEVERYTHING_OUTBOX_MODE/,
+  );
 });
 
 test(

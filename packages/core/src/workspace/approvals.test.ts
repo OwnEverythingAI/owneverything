@@ -1692,18 +1692,27 @@ test(
       ),
     );
 
-    const runlessCp = RequestApprovalCheckpointResult.parse(
+    // External registered MCP agent without runId can request a checkpoint (stamped with identity.ownerUserId).
+    const nullRunCp = RequestApprovalCheckpointResult.parse(
       await runtime.execute(
         "workspace.approval.requestCheckpoint",
-        { checkpoint: sampleCheckpoint, reason: "Runless gate" },
+        { checkpoint: sampleCheckpoint, reason: "Runless MCP gate" },
         runlessAgent,
         randomUUID(),
       ),
     );
-    const runlessApproved = WorkspaceApproval.parse(
+    const nullRunCpRow = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: nullRunCp.approvalId },
+        owner,
+      ),
+    );
+    assert.equal(nullRunCpRow.checkpoint?.ownerUserId, editor.actor.id);
+    const nullRunApproved = WorkspaceApproval.parse(
       await runtime.execute(
         "workspace.approval.approve",
-        { id: runlessCp.approvalId, expectedVersion: 1 },
+        { id: nullRunCp.approvalId, expectedVersion: 1 },
         owner,
         randomUUID(),
       ),
@@ -1728,7 +1737,7 @@ test(
     await assert.rejects(
       runtime.execute(
         "workspace.approval.claimResume",
-        { id: runlessCp.approvalId, expectedVersion: runlessApproved.version },
+        { id: nullRunCp.approvalId, expectedVersion: nullRunApproved.version },
         runlessAgent,
         randomUUID(),
       ),
@@ -1761,5 +1770,17 @@ test(
     );
     assert.equal(agentClaimed.approvalId, runBoundCp.approvalId);
     assert.equal(agentClaimed.version, runBoundApproved.version + 1);
+
+    // Owning user (identity.ownerUserId) CAN claim resume on a runless MCP agent checkpoint.
+    const ownerClaimedRunless = ClaimApprovalCheckpointResumeResult.parse(
+      await runtime.execute(
+        "workspace.approval.claimResume",
+        { id: nullRunCp.approvalId, expectedVersion: nullRunApproved.version },
+        editor,
+        randomUUID(),
+      ),
+    );
+    assert.equal(ownerClaimedRunless.approvalId, nullRunCp.approvalId);
+    assert.equal(ownerClaimedRunless.version, nullRunApproved.version + 1);
   },
 );

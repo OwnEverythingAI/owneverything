@@ -112,6 +112,47 @@ function collectWakeActionNames(event: CommittedMutationEvent): string[] {
   return [...new Set(names)];
 }
 
+export type OutboxAndWorkerMode = "off" | OutboxMode;
+
+/**
+ * Resolves the embedded outbox and worker scheduling mode from environment variables:
+ * - `OWNEVERYTHING_EMBEDDED_WORKER=0` disables the embedded worker (`"off"`).
+ * - `OWNEVERYTHING_OUTBOX_MODE=poll` forces `"poll"` mode even when `OWNEVERYTHING_EMBEDDED_WORKER=1`.
+ * - `OWNEVERYTHING_OUTBOX_MODE=event-driven` or `OWNEVERYTHING_EMBEDDED_WORKER=1` selects `"event-driven"`.
+ * - Bare self-host with both unset defaults to `"poll"` so multi-process CLI writers never strand outbox rows.
+ * Fails fast on unrecognized values so configuration typos never silently fall back.
+ */
+export function resolveOutboxAndWorkerMode(
+  env: NodeJS.ProcessEnv,
+): OutboxAndWorkerMode {
+  const embeddedRaw = env["OWNEVERYTHING_EMBEDDED_WORKER"]?.trim() ?? "";
+  if (embeddedRaw !== "" && embeddedRaw !== "0" && embeddedRaw !== "1") {
+    throw new Error(
+      `Invalid OWNEVERYTHING_EMBEDDED_WORKER="${env["OWNEVERYTHING_EMBEDDED_WORKER"]}"; expected "0" or "1"`,
+    );
+  }
+  const outboxRaw = env["OWNEVERYTHING_OUTBOX_MODE"]?.trim() ?? "";
+  if (
+    outboxRaw !== "" &&
+    outboxRaw !== "poll" &&
+    outboxRaw !== "event-driven"
+  ) {
+    throw new Error(
+      `Invalid OWNEVERYTHING_OUTBOX_MODE="${env["OWNEVERYTHING_OUTBOX_MODE"]}"; expected "poll" or "event-driven"`,
+    );
+  }
+  if (embeddedRaw === "0") {
+    return "off";
+  }
+  if (outboxRaw === "poll") {
+    return "poll";
+  }
+  if (outboxRaw === "event-driven" || embeddedRaw === "1") {
+    return "event-driven";
+  }
+  return "poll";
+}
+
 /**
  * Build the runtime from the customer's explicit, ordered plugin list.
  * The host never chooses plugins itself; the composition root does.
@@ -134,7 +175,7 @@ export function createPlatform(
     db: connection.db,
     enablePostgresListen:
       platformOptions.enablePostgresListen ??
-      process.env["OWNEVERYTHING_EMBEDDED_WORKER"] === "0",
+      resolveOutboxAndWorkerMode(process.env) !== "event-driven",
   });
   const enabledAppsByOrg = new Map<string, Set<string>>();
   const enabledAppsInFlight = new Map<string, Promise<Set<string>>>();

@@ -190,6 +190,14 @@ stdio (`--silent mcp`) with `OWNEVERYTHING_AGENT_ID` and
 and `pnpm crm` after `pnpm install --frozen-lockfile`; see
 [worker operations](../docs/projects-and-onboarding.md#deployment-and-worker-operations).
 
+> **Multi-process CLI writes alongside Compose:** Because `app` defaults to
+> single-writer `"event-driven"` mode under Compose (`OWNEVERYTHING_EMBEDDED_WORKER=1`),
+> if you routinely run external CLI writers (`pnpm crm`, `pnpm mcp`, seed
+> scripts, or one-off `tools` commands) alongside the web server, set
+> `OWNEVERYTHING_OUTBOX_MODE=poll` on `app` (or set `OWNEVERYTHING_EMBEDDED_WORKER=0`
+> on `app` with a standalone `worker` container) so outbox writes and live
+> invalidation events from other processes are picked up promptly.
+
 For [managed connections and budgets](../docs/agent-management.md), configure
 `OWNEVERYTHING_AGENT_ENCRYPTION_KEY` (`openssl rand -base64 32`) on `app` (and
 any standalone worker) and retain it separately from database backups. Stop
