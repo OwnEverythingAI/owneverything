@@ -9,6 +9,7 @@ import { handleSetup } from "./setup.ts";
 import { handleSlackInteraction } from "./slack-interactions.ts";
 import { handleSuppressionReconcile } from "./suppressions.ts";
 import { handleTick } from "./tick.ts";
+import { handlePublicUnsubscribe } from "./unsubscribe.ts";
 
 type Handler = (context: { request: Request }) => Promise<Response>;
 
@@ -83,6 +84,24 @@ export const suppressionReconcileHandlers: { POST: Handler } = {
  */
 export const slackInteractionHandlers: { POST: Handler } = {
   POST: ({ request }) => handleSlackInteraction(request, getWorkspace()),
+};
+
+type TokenHandler = (context: {
+  request: Request;
+  params: { token: string };
+}) => Promise<Response>;
+
+export const publicUnsubscribeHandlers: {
+  GET: TokenHandler;
+  HEAD: TokenHandler;
+  POST: TokenHandler;
+} = {
+  GET: ({ request, params }) =>
+    handlePublicUnsubscribe(request, getWorkspace(), params.token),
+  HEAD: ({ request, params }) =>
+    handlePublicUnsubscribe(request, getWorkspace(), params.token),
+  POST: ({ request, params }) =>
+    handlePublicUnsubscribe(request, getWorkspace(), params.token),
 };
 
 const authHandler: Handler = async ({ request }) => {

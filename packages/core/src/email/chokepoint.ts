@@ -32,6 +32,7 @@ import { verifyRecipientMx, type DnsResolver } from "./dns-preflight.ts";
 import {
   acquireEmailBatchLocks,
   acquireEmailRecipientLock,
+  acquireEmailSenderLock,
   extractNormalizedEmailAddress,
   normalizeEmailOrDomain,
   normalizeSenderKey,
@@ -1392,6 +1393,10 @@ export interface DispatchBulkEmailInput extends DispatchCommonOptions {
   credentials: Readonly<Record<string, string>>;
   message: BulkEmailMessage;
   expectedProvider?: string;
+  beforeRecipientClaimCheck?: (
+    tx: DbExecutor,
+    recipient: BulkEmailRecipient,
+  ) => Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 export interface DispatchBulkEmailResult {
@@ -1739,6 +1744,14 @@ export async function dispatchBulkEmail(
         if (suppressed) {
           await recordBulkBlocked(idx, r, "suppressed", batchLane);
           continue;
+        }
+
+        if (input.beforeRecipientClaimCheck) {
+          const recipientCheck = await input.beforeRecipientClaimCheck(tx, r);
+          if (!recipientCheck.ok) {
+            await recordBulkBlocked(idx, r, recipientCheck.reason, batchLane);
+            continue;
+          }
         }
 
         if (remainingQuota <= 0) {
@@ -2193,6 +2206,97 @@ export async function recordEmailDeliveryFeedback(
   }
 
   return { tripped: trippedNow, bounceRate, complaintRate };
+}
+
+export async function tripEmailSenderCircuitBreakerInTx(
+  tx: DbExecutor,
+  bus: EventBus,
+  input: {
+    organizationId: string;
+    senderId: string;
+    reason: string;
+    now?: Date;
+    bounceRate?: number;
+    complaintRate?: number;
+  },
+): Promise<{ tripped: boolean }> {
+  const [pre] = await tx
+    .select({ senderKey: emailSenders.senderKey })
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, input.organizationId),
+        eq(emailSenders.id, input.senderId),
+      ),
+    )
+    .limit(1);
+  if (!pre) {
+    return { tripped: false };
+  }
+
+  await acquireEmailSenderLock(
+    tx,
+    input.organizationId,
+    normalizeSenderKey(pre.senderKey),
+  );
+
+  const [sender] = await tx
+    .select()
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, input.organizationId),
+        eq(emailSenders.id, input.senderId),
+      ),
+    )
+    .for("update");
+  if (!sender || sender.status === "disabled") {
+    return { tripped: false };
+  }
+
+  const now = input.now ?? new Date();
+  const alreadyPaused =
+    sender.status === "paused_circuit_breaker" && sender.circuitBreakerPaused;
+
+  await tx
+    .update(emailSenders)
+    .set({
+      status: "paused_circuit_breaker",
+      circuitBreakerPaused: true,
+      circuitBreakerPausedAt: sender.circuitBreakerPausedAt ?? now,
+      circuitBreakerReason: input.reason,
+      version: sender.version + 1,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(emailSenders.organizationId, input.organizationId),
+        eq(emailSenders.id, sender.id),
+      ),
+    );
+
+  if (!alreadyPaused) {
+    await bus.publish(
+      {
+        id: randomUUID(),
+        type: "workspace.email.sender.circuit_breaker_tripped",
+        aggregateId: sender.id,
+        organizationId: input.organizationId,
+        actor: { kind: "service", id: "workspace.email.chokepoint" },
+        occurredAt: now.toISOString(),
+        payload: {
+          senderId: sender.id,
+          senderKey: sender.senderKey,
+          bounceRate: input.bounceRate ?? 0,
+          complaintRate: input.complaintRate ?? 0,
+          reason: input.reason,
+        },
+      },
+      { tx },
+    );
+  }
+
+  return { tripped: !alreadyPaused };
 }
 
 export async function reconcileExpiredEmailDispatches(

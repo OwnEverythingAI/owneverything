@@ -130,6 +130,16 @@ export function buildUnsubscribeUrl(
   return url.toString();
 }
 
+export function buildPublicUnsubscribeUrl(
+  publicUrl: string | undefined,
+  token: string,
+): string | null {
+  const normalizedBase = normalizePublicUrl(publicUrl);
+  if (!normalizedBase) return null;
+  const url = new URL(`/p/u/${encodeURIComponent(token)}`, normalizedBase);
+  return url.toString();
+}
+
 export interface SignCampaignUnsubscribeTokenInput {
   organizationId: string;
   email: string;

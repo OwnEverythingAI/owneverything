@@ -118,6 +118,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
       ["workspace.externalLink.upsert", "connection:manage", true],
       ["workspace.externalLink.delete", "connection:manage", true],
       ["workspace.suppression.reconcile", "suppression:reconcile", true],
+      ["workspace.suppression.get", "email:read", false],
       ["workspace.suppression.list", "email:read", false],
       ["workspace.suppression.check", "email:read", false],
       ["workspace.suppression.add", "email:manage", true],

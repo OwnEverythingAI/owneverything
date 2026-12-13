@@ -155,6 +155,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.approval.policy.publish",
     "workspace.approval.requestCheckpoint",
     "workspace.approval.claimResume",
+    "workspace.suppression.get",
     "workspace.suppression.list",
     "workspace.suppression.check",
     "workspace.suppression.add",

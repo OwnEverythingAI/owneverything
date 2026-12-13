@@ -45,6 +45,13 @@ export {
   type SuppressionReconcileHandlerOptions,
 } from "./suppressions.ts";
 export {
+  MAX_UNSUBSCRIBE_BODY_BYTES,
+  PUBLIC_UNSUBSCRIBE_SERVICE,
+  handlePublicUnsubscribe,
+  resolveUnsubscribeSecret,
+  type PublicUnsubscribeOptions,
+} from "./unsubscribe.ts";
+export {
   DEFAULT_TICK_BUDGET_MS,
   MAX_TICK_BYTES,
   handleTick,
@@ -112,6 +119,7 @@ export {
   healthHandlers,
   invitationHandlers,
   liveEventHandlers,
+  publicUnsubscribeHandlers,
   setupHandlers,
   slackInteractionHandlers,
   suppressionReconcileHandlers,

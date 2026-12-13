@@ -17,6 +17,7 @@ import {
   corePlugins,
   createCloudScriptRunnerPlugin,
   createPlatform as createHostPlatform,
+  resolveUnsubscribeSecret,
   slackApprovalDeliveryPlugin,
 } from "@owneverything/host/server";
 import { createCrmServerPlugin } from "@owneverything/mod-crm/server";
@@ -62,6 +63,8 @@ function safePublicUrl(
 }
 
 const INBOX_ENCRYPTION_HKDF_INFO = "owneverything:inbox:encryption-v1";
+const BROADCASTS_ENCRYPTION_HKDF_INFO =
+  "owneverything:broadcasts:credentials:v1";
 const CAPTURE_TOKEN_HKDF_INFO = "owneverything:capture:token-v1";
 
 export function resolveCaptureTokenSecret(
@@ -132,6 +135,79 @@ export function resolveInboxEncryptionKey(
     return deriveInboxEncryptionKey(Buffer.from(authSecret, "utf8"));
   }
   return undefined;
+}
+
+function deriveBroadcastsEncryptionKey(ikm: Buffer): string {
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      ikm,
+      Buffer.alloc(0),
+      Buffer.from(BROADCASTS_ENCRYPTION_HKDF_INFO, "utf8"),
+      32,
+    ),
+  ).toString("base64");
+}
+
+export function resolveBroadcastsEncryptionKey(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = env["OWNEVERYTHING_BROADCASTS_ENCRYPTION_KEY"]?.trim();
+  if (explicit) {
+    return parseEncryptionKey(explicit, "Broadcasts encryption").toString(
+      "base64",
+    );
+  }
+  const appKey = env["OWNEVERYTHING_APP_ENCRYPTION_KEY"]?.trim();
+  if (appKey) {
+    return deriveBroadcastsEncryptionKey(
+      parseEncryptionKey(appKey, "App encryption"),
+    );
+  }
+  const authSecret = env["OWNEVERYTHING_AUTH_SECRET"]?.trim();
+  if (authSecret) {
+    return deriveBroadcastsEncryptionKey(Buffer.from(authSecret, "utf8"));
+  }
+  return undefined;
+}
+
+export function resolveResendApiUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const raw = env["OWNEVERYTHING_RESEND_API_URL"]?.trim();
+  if (!raw) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    console.warn("Ignoring invalid OWNEVERYTHING_RESEND_API_URL: invalid URL");
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    console.warn(
+      "Ignoring OWNEVERYTHING_RESEND_API_URL: only https:// or loopback http:// URLs are supported",
+    );
+    return undefined;
+  }
+  if (parsed.username || parsed.password || !parsed.hostname) {
+    console.warn(
+      "Ignoring OWNEVERYTHING_RESEND_API_URL: embedded credentials and empty hosts are disallowed",
+    );
+    return undefined;
+  }
+  if (parsed.protocol === "http:") {
+    const allowInsecure =
+      env["NODE_ENV"] === "test" ||
+      env["NODE_ENV"] === "development" ||
+      env["OWNEVERYTHING_RESEND_ALLOW_INSECURE_HTTP"] === "1";
+    if (!isLoopbackBrokerHostname(parsed.hostname) || !allowInsecure) {
+      console.warn(
+        `Ignoring OWNEVERYTHING_RESEND_API_URL (${parsed.origin}): HTTPS is required outside loopback test/dev`,
+      );
+      return undefined;
+    }
+  }
+  return parsed.toString().replace(/\/+$/, "");
 }
 
 function isLoopbackBrokerHostname(hostname: string): boolean {
@@ -277,6 +353,11 @@ export function createDefaultPlugins(
   const rawPublicUrl = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
   const captureTokenSecret = resolveCaptureTokenSecret(env);
   const capturePublicBaseUrl = resolveCapturePublicBaseUrl(env);
+  const broadcastsEncryptionKey = resolveBroadcastsEncryptionKey(env);
+  const broadcastsUnsubscribeSecret = resolveUnsubscribeSecret(env);
+  const broadcastsWebhookSigningSecret =
+    env["OWNEVERYTHING_EMAIL_WEBHOOK_SIGNING_SECRET"]?.trim() || undefined;
+  const resendApiUrl = resolveResendApiUrl(env);
   const localPort = /^\d+$/.test(env["PORT"]?.trim() ?? "")
     ? env["PORT"]!.trim()
     : "3000";
@@ -340,8 +421,17 @@ export function createDefaultPlugins(
     createBroadcastsServerPlugin({
       rolePermissions,
       ...(capturePublicBaseUrl ? { publicUrl: capturePublicBaseUrl } : {}),
+      ...(broadcastsUnsubscribeSecret
+        ? { unsubscribeSecret: broadcastsUnsubscribeSecret }
+        : {}),
+      ...(broadcastsEncryptionKey
+        ? { encryptionKey: broadcastsEncryptionKey }
+        : {}),
+      ...(broadcastsWebhookSigningSecret
+        ? { webhookSigningSecret: broadcastsWebhookSigningSecret }
+        : {}),
     }),
-    resendBulkEmailPlugin(),
+    resendBulkEmailPlugin(resendApiUrl ? { baseUrl: resendApiUrl } : {}),
     createInboxServerPlugin({
       rolePermissions,
       ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),

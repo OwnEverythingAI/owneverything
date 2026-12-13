@@ -114,6 +114,8 @@ function buildApprovalTestPlatform(options: {
         to: z.email(),
         subject: z.string().min(1).max(200),
         body: z.string().min(1).max(20000),
+        audienceId: z.uuid().optional(),
+        broadcastSenderId: z.uuid().optional(),
       });
 
       reg.register("support", {
@@ -900,5 +902,43 @@ test(
     assert.equal(editedWithSummary.renderedPreview?.recipient, "sum-updated@example.test");
     assert.equal(editedWithSummary.renderedPreview?.subject, "Updated Sum");
     assert.equal(editedWithSummary.renderedPreview?.body, "Updated body");
+
+    // 5. assertNoTargetIdSwap rejects injecting omitted optional target IDs (audienceId, broadcastSenderId)
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.edit",
+        {
+          id: editableSummaryPending.approvalId,
+          expectedVersion: editedWithSummary.version,
+          input: {
+            to: "sum-updated@example.test",
+            subject: "Updated Sum",
+            body: "Updated body",
+            audienceId: randomUUID(),
+          },
+        },
+        owner1,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.approve",
+        {
+          id: editableSummaryPending.approvalId,
+          expectedVersion: editedWithSummary.version,
+          input: {
+            to: "sum-updated@example.test",
+            subject: "Updated Sum",
+            body: "Updated body",
+            broadcastSenderId: randomUUID(),
+          },
+        },
+        owner1,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
   },
 );

@@ -53,6 +53,7 @@ const STATUS_LABELS: Record<CampaignStatus, string> = {
   scheduled: "Scheduled",
   sending: "Sending",
   paused: "Paused",
+  paused_circuit_breaker: "Paused (Circuit Breaker)",
   sent: "Sent",
   cancelled: "Cancelled",
 };
@@ -62,6 +63,7 @@ const STATUS_BADGE_CLASS: Record<CampaignStatus, string> = {
   scheduled: "badge info",
   sending: "badge warning",
   paused: "badge warning",
+  paused_circuit_breaker: "badge danger",
   sent: "badge success",
   cancelled: "badge",
 };

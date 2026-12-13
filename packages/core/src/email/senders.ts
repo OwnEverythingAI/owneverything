@@ -27,6 +27,7 @@ import {
 } from "../workspace/email-dispatch-schema.ts";
 import { requireWorkspaceMember, workspaceRole } from "../workspace/members.ts";
 import { verifySenderDnsPreflight } from "./dns-preflight.ts";
+import { acquireEmailSenderLock } from "./locks.ts";
 import { EMAIL_MANAGE, EMAIL_READ } from "./suppressions.ts";
 
 type SenderRow = typeof emailSenders.$inferSelect;
@@ -400,6 +401,19 @@ export function registerSenderActions(
       });
     },
     handler: async (input, ctx) => {
+      const [pre] = await ctx.tx
+        .select({ senderKey: emailSenders.senderKey })
+        .from(emailSenders)
+        .where(
+          and(
+            eq(emailSenders.organizationId, ctx.organizationId),
+            eq(emailSenders.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (pre) {
+        await acquireEmailSenderLock(ctx.tx, ctx.organizationId, pre.senderKey);
+      }
       const [row] = await ctx.tx
         .select()
         .from(emailSenders)
@@ -502,6 +516,19 @@ export function registerSenderActions(
     ],
     authorize: liveOwnerOnly,
     handler: async (input, ctx) => {
+      const [pre] = await ctx.tx
+        .select({ senderKey: emailSenders.senderKey })
+        .from(emailSenders)
+        .where(
+          and(
+            eq(emailSenders.organizationId, ctx.organizationId),
+            eq(emailSenders.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (pre) {
+        await acquireEmailSenderLock(ctx.tx, ctx.organizationId, pre.senderKey);
+      }
       const [row] = await ctx.tx
         .select()
         .from(emailSenders)

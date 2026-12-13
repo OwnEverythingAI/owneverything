@@ -659,6 +659,7 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
       "broadcasts:send",
       "broadcasts:manage",
       "broadcasts:mail",
+      "broadcasts:ingest",
     ],
     fields: [
       {
@@ -691,6 +692,13 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         type: "secret",
         description:
           "API key used to send outbound campaign emails. Stored encrypted.",
+      },
+      {
+        key: "emailWebhookSecret",
+        label: "Email webhook signing secret",
+        type: "secret",
+        description:
+          "Standard Webhooks / Svix signing secret for inbound bounce and complaint events. Stored encrypted.",
       },
       {
         key: "unsubscribeSigningSecret",

@@ -34,6 +34,7 @@ import {
   reconcileExpiredEmailDispatches,
   recordEmailDeliveryFeedback,
   suppressContactInTx,
+  tripEmailSenderCircuitBreakerInTx,
   withDnsResolver,
   type Db,
   type DnsResolver,
@@ -1493,5 +1494,164 @@ test(
       .from(emailDispatches)
       .where(eq(emailDispatches.id, gmailBlocked.dispatchId));
     assert.equal(gmailDispatchRow?.status, "blocked");
+  },
+);
+
+test(
+  "GROW-7 core bridges: beforeRecipientClaimCheck isolates per-recipient block, tripEmailSenderCircuitBreakerInTx pauses sender, and workspace.suppression.get resolves contact/replayed suppressions",
+  { skip },
+  async () => {
+    clearRecipientMxCache();
+    const orgId = randomUUID();
+    const otherOrgId = randomUUID();
+    const owner = await seedMember(orgId, "owner", [EMAIL_READ, EMAIL_MANAGE]);
+    const otherOwner = await seedMember(otherOrgId, "owner", [EMAIL_READ, EMAIL_MANAGE]);
+
+    const sentBatches: string[][] = [];
+    const bulkAdapter: EmailBulk = {
+      provider: "resend",
+      async sendBatch({ message }) {
+        sentBatches.push(message.recipients.map((r) => r.to));
+        return {
+          results: message.recipients.map((r, i) => ({
+            to: r.to,
+            idempotencyKey: r.idempotencyKey,
+            status: "accepted" as const,
+            providerMessageId: `bulk-msg-${i}-${randomUUID()}`,
+            internetMessageId: null,
+          })),
+        };
+      },
+    };
+    const { bus, ports, runtime } = buildEmailTestPlatform({ bulk: bulkAdapter });
+
+    const bulkDomain = `news-${randomUUID().slice(0, 6)}.example.test`;
+    const sender = EmailSender.parse(
+      await runtime.execute(
+        "workspace.email.sender.register",
+        {
+          senderKey: "broadcasts:isolation",
+          module: "broadcasts",
+          fromAddress: `updates@${bulkDomain}`,
+          mailLane: "broadcast_bulk",
+          providerKind: "resend",
+          transport: "email.bulk",
+        },
+        owner,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(passingDnsResolver(bulkDomain), () =>
+      runtime.execute(
+        "workspace.email.sender.verifyDns",
+        { id: sender.id },
+        owner,
+        randomUUID(),
+      ),
+    );
+
+    const bulkOutcome = await dispatchBulkEmail({
+      db,
+      bus,
+      ports,
+      organizationId: orgId,
+      sourceModule: "broadcasts",
+      sourceRecordId: randomUUID(),
+      senderId: sender.id,
+      mailLaneHint: "broadcast_bulk",
+      credentials: { apiKey: "re_test_key" },
+      dnsResolver: passingDnsResolver(bulkDomain),
+      beforeRecipientClaimCheck: async (_tx, recipient) =>
+        recipient.to.toLowerCase() === "revoked@recipient.test"
+          ? { ok: false, reason: "consent_revoked" }
+          : { ok: true },
+      message: {
+        from: `updates@${bulkDomain}`,
+        subject: "Batch isolation",
+        text: "Body",
+        batchIdempotencyKey: `batch-iso-${randomUUID()}`,
+        recipients: [
+          {
+            to: "good1@recipient.test",
+            idempotencyKey: `r1-${randomUUID()}`,
+            headers: rfc8058Headers("t1"),
+          },
+          {
+            to: "revoked@recipient.test",
+            idempotencyKey: `r2-${randomUUID()}`,
+            headers: rfc8058Headers("t2"),
+          },
+          {
+            to: "good2@recipient.test",
+            idempotencyKey: `r3-${randomUUID()}`,
+            headers: rfc8058Headers("t3"),
+          },
+        ],
+      },
+    });
+    assert.equal(sentBatches.length, 1);
+    assert.deepEqual(sentBatches[0], [
+      "good1@recipient.test",
+      "good2@recipient.test",
+    ]);
+    assert.equal(bulkOutcome.results[0]?.outcome.status, "accepted");
+    assert.equal(bulkOutcome.results[1]?.outcome.status, "blocked");
+    if (bulkOutcome.results[1]?.outcome.status === "blocked") {
+      assert.equal(bulkOutcome.results[1].outcome.blockReason, "consent_revoked");
+    }
+    assert.equal(bulkOutcome.results[2]?.outcome.status, "accepted");
+
+    // tripEmailSenderCircuitBreakerInTx pauses core.email_senders and emits event
+    await db.transaction(async (tx) => {
+      const res = await tripEmailSenderCircuitBreakerInTx(tx, bus, {
+        organizationId: orgId,
+        senderId: sender.id,
+        reason: "7-day rolling bounce rate exceeded",
+        bounceRate: 0.05,
+        complaintRate: 0,
+      });
+      assert.equal(res.tripped, true);
+    });
+    const [trippedSender] = await db
+      .select()
+      .from(emailSenders)
+      .where(eq(emailSenders.id, sender.id));
+    assert.equal(trippedSender?.status, "paused_circuit_breaker");
+    assert.equal(trippedSender?.circuitBreakerPaused, true);
+    assert.equal(
+      trippedSender?.circuitBreakerReason,
+      "7-day rolling bounce rate exceeded",
+    );
+
+    // workspace.suppression.get resolves contact suppressions & enforces tenant isolation
+    const added = (await runtime.execute(
+      "workspace.suppression.add",
+      {
+        matchKind: "address",
+        target: "lookup@recipient.test",
+        scope: "marketing_all",
+        reason: "unsubscribe",
+        consentSource: "rfc8058:one_click",
+      },
+      owner,
+      randomUUID(),
+    )) as ContactSuppression;
+    const fetched = (await runtime.execute(
+      "workspace.suppression.get",
+      { id: added.id },
+      owner,
+    )) as ContactSuppression;
+    assert.equal(fetched.id, added.id);
+    assert.equal(fetched.targetNormalized, "lookup@recipient.test");
+
+    await expectErrorCode(
+      () =>
+        runtime.execute(
+          "workspace.suppression.get",
+          { id: added.id },
+          otherOwner,
+        ),
+      "NOT_FOUND",
+    );
   },
 );

@@ -174,6 +174,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "support:mail",
   "billing:mail",
   "broadcasts:mail",
+  "broadcasts:ingest",
   "calendar:remind",
   "notification:create",
   "notification:deliver",

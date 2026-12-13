@@ -381,6 +381,7 @@ export {
   reconcileExpiredEmailDispatches,
   recordEmailDeliveryFeedback,
   subscribeEmailDispatchClaims,
+  tripEmailSenderCircuitBreakerInTx,
   type DispatchBulkEmailInput,
   type DispatchBulkEmailResult,
   type DispatchCommonOptions,
