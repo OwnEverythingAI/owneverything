@@ -116,6 +116,7 @@ export const manifest: PluginManifest = {
     'crm.enrichment.request',
     'crm.enrichment.list',
     'crm.enrichment.apply',
+    'crm.lead.ingest',
   ],
   permissions: [
     'customer:read',

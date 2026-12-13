@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { definePort } from "./ports.ts";
-import { InboundEmail } from "./email.ts";
+import { EmailAddress, InboundEmail, MessageId } from "./email.ts";
 
 export const InboxEmailProvider = z.enum([
   "gmail",
@@ -77,8 +77,13 @@ export const InboxMessageReceivedPayload = z.object({
   threadId: z.uuid(),
   messageId: z.uuid(),
   from: z.string(),
+  fromAddress: EmailAddress.nullable(),
+  fromDomain: z.string().nullable(),
   to: z.string(),
   subject: z.string(),
+  inReplyTo: z.string().nullable(),
+  references: z.array(z.string()),
+  providerThreadId: z.string().nullable(),
   matchedAlias: z.string().nullable(),
   routeTag: z.string().nullable(),
 });
@@ -161,10 +166,28 @@ export const ReplyContent = z.strictObject({
   body: z.string().trim().min(1).max(20000),
   fromAddress: MailAddress.nullable().optional(),
 });
+export const ComposeInboxMessage = z.strictObject({
+  mailboxId: z.uuid(),
+  to: MailAddress,
+  subject: z
+    .string()
+    .trim()
+    .min(1)
+    .max(998)
+    .refine((v) => !/[\r\n]/.test(v)),
+  body: z.string().trim().min(1).max(20000),
+  fromAddress: MailAddress.nullable().optional(),
+  id: z.uuid().optional(),
+  expectedVersion: z.number().int().positive().optional(),
+});
+export const InboxComposeResult = InboxResult.extend({
+  threadId: z.uuid(),
+});
 export const InboxReply = z
   .object({
     id: z.uuid(),
     threadId: z.uuid(),
+    kind: z.enum(["reply", "compose"]).default("reply"),
     to: z.string(),
     fromAddress: z.string().nullable().default(null),
     body: z.string(),
@@ -186,6 +209,7 @@ export const InboxReply = z
   })
   .strip();
 export const InboxThreadDetail = z.object({
+  mailboxProvider: InboxEmailProvider.optional(),
   thread: InboxThread,
   messages: z.array(InboxMessage),
   replies: z.array(InboxReply),
@@ -212,6 +236,8 @@ export const ProviderMail = z.object({
   text: z.string().max(50000),
   sentAt: z.iso.datetime(),
   internetMessageId: z.string().max(998).nullable(),
+  inReplyTo: MessageId.nullable().optional().default(null),
+  references: z.array(MessageId).max(100).optional().default([]),
   outbound: z.boolean(),
   hasAttachments: z.boolean(),
 });
@@ -232,7 +258,7 @@ export interface InboxProvider {
   send(input: {
     refreshToken: string;
     expectedEmail: string;
-    threadId: string;
+    threadId: string | null;
     replyId: string;
     to: string;
     subject: string;
@@ -240,7 +266,12 @@ export interface InboxProvider {
     inReplyTo: string | null;
     /** Recheck live authority immediately before the external send, after credential refresh. */
     authorize: () => Promise<boolean>;
-  }): Promise<{ id: string } | null>;
+  }): Promise<{ id: string; threadId?: string | null } | null>;
+  watch?(input: {
+    refreshToken: string;
+    expectedEmail: string;
+    topicName: string;
+  }): Promise<{ historyId: string; expiration: string }>;
 }
 export const InboxProviderPort = definePort<InboxProvider>(
   "inbox.mail",

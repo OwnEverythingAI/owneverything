@@ -1,7 +1,7 @@
 import { fileURLToPath } from "node:url";
-import { and, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { EmailOutboundPort, InboxProviderPort } from "@owneverything/contracts";
-import type { ServerPlugin } from "@owneverything/core";
+import { coreSchema, type ServerPlugin } from "@owneverything/core";
 import { manifest } from "./index.ts";
 import { migrateInbox } from "./migrate.ts";
 import { installMailboxes, type InboxConfig } from "./mailboxes.ts";
@@ -25,9 +25,39 @@ export function createInboxServerPlugin(
       installInboundEmail(ctx);
       installThreads(ctx);
       installReplies(ctx);
+      const rolePermissions = config.rolePermissions ?? {
+        owner: [],
+        editor: [],
+        viewer: [],
+      };
+      const runnableRoles = (["owner", "editor"] as const).filter((role) =>
+        ["inbox:read", "inbox:manage"].every((p) =>
+          rolePermissions[role].includes(p),
+        ),
+      );
       installWorkerActions(
         ctx,
-        config.rolePermissions ?? { owner: [], editor: [], viewer: [] },
+        rolePermissions,
+        {
+          ...(config.gmailIdleSyncIntervalMs !== undefined
+            ? { gmailIdleSyncIntervalMs: config.gmailIdleSyncIntervalMs }
+            : {}),
+          ...(config.gmailWatchReconcileIntervalMs !== undefined
+            ? { gmailWatchReconcileIntervalMs: config.gmailWatchReconcileIntervalMs }
+            : {}),
+          ...(config.gmailWatchRenewBeforeMs !== undefined
+            ? { gmailWatchRenewBeforeMs: config.gmailWatchRenewBeforeMs }
+            : {}),
+          ...(config.gmailErrorBackoffBaseMs !== undefined
+            ? { gmailErrorBackoffBaseMs: config.gmailErrorBackoffBaseMs }
+            : {}),
+          ...(config.gmailErrorBackoffMaxMs !== undefined
+            ? { gmailErrorBackoffMaxMs: config.gmailErrorBackoffMaxMs }
+            : {}),
+          ...(config.gmailPubSubTopic !== undefined
+            ? { gmailPubSubTopic: config.gmailPubSubTopic }
+            : {}),
+        },
       );
       const encryptionKey = config.encryptionKey?.trim();
       const resendOutbound = config.resendOutbound ?? resendEmailOutbound;
@@ -37,6 +67,7 @@ export function createInboxServerPlugin(
           "Synchronize connected mailboxes and send approved replies across configured email providers.",
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
+        requiresSendBarrierClear: true,
         readiness({ ports }) {
           if (!encryptionKey) {
             return {
@@ -60,10 +91,106 @@ export function createInboxServerPlugin(
           if (!encryptionKey) return null;
           const hasGmail = Boolean(ports.get(InboxProviderPort));
 
-          if (hasGmail) {
-            const [immediateMailbox] = await db
-              .select({ id: mailboxes.id })
+          if (runnableRoles.length > 0) {
+            if (hasGmail) {
+              const [immediateMailbox] = await db
+                .select({ id: mailboxes.id })
+                .from(mailboxes)
+                .innerJoin(
+                  coreSchema.memberships,
+                  and(
+                    eq(
+                      coreSchema.memberships.organizationId,
+                      mailboxes.organizationId,
+                    ),
+                    eq(coreSchema.memberships.userId, mailboxes.ownerId),
+                    inArray(coreSchema.memberships.role, runnableRoles),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(mailboxes.organizationId, organizationId),
+                    eq(mailboxes.provider, "gmail"),
+                    eq(mailboxes.enabled, true),
+                    isNotNull(mailboxes.credential),
+                    isNotNull(mailboxes.email),
+                    isNull(mailboxes.leaseToken),
+                    eq(mailboxes.syncRequested, true),
+                  ),
+                )
+                .limit(1);
+              if (immediateMailbox) return new Date(0);
+            }
+
+            const [queuedReply] = await db
+              .select({ id: replies.id })
+              .from(replies)
+              .innerJoin(
+                mailboxes,
+                and(
+                  eq(mailboxes.organizationId, replies.organizationId),
+                  eq(mailboxes.id, replies.mailboxId),
+                ),
+              )
+              .innerJoin(
+                coreSchema.memberships,
+                and(
+                  eq(
+                    coreSchema.memberships.organizationId,
+                    mailboxes.organizationId,
+                  ),
+                  eq(coreSchema.memberships.userId, mailboxes.ownerId),
+                  inArray(coreSchema.memberships.role, runnableRoles),
+                ),
+              )
+              .where(
+                and(
+                  eq(replies.organizationId, organizationId),
+                  eq(replies.status, "queued"),
+                  eq(mailboxes.enabled, true),
+                  isNotNull(mailboxes.email),
+                  isNull(mailboxes.leaseToken),
+                  or(
+                    and(
+                      eq(mailboxes.provider, "gmail"),
+                      isNotNull(mailboxes.credential),
+                    ),
+                    and(
+                      ne(mailboxes.provider, "gmail"),
+                      isNotNull(mailboxes.apiKeyEncrypted),
+                    ),
+                  ),
+                ),
+              )
+              .limit(1);
+            if (queuedReply) return new Date(0);
+          }
+
+          const [leaseRow] = await db
+            .select({
+              nextLease: sql<string | null>`min(${mailboxes.leaseExpiresAt}) filter (where ${mailboxes.leaseToken} is not null and ${mailboxes.leaseExpiresAt} is not null)`,
+            })
+            .from(mailboxes)
+            .where(eq(mailboxes.organizationId, organizationId));
+
+          let nextSync: string | null = null;
+          if (hasGmail && runnableRoles.length > 0) {
+            const [syncRow] = await db
+              .select({
+                nextSync: sql<string | null>`min(${mailboxes.nextSyncAt})`,
+              })
               .from(mailboxes)
+              .innerJoin(
+                coreSchema.memberships,
+                and(
+                  eq(
+                    coreSchema.memberships.organizationId,
+                    mailboxes.organizationId,
+                  ),
+                  eq(coreSchema.memberships.userId, mailboxes.ownerId),
+                  inArray(coreSchema.memberships.role, runnableRoles),
+                ),
+              )
               .where(
                 and(
                   eq(mailboxes.organizationId, organizationId),
@@ -72,56 +199,12 @@ export function createInboxServerPlugin(
                   isNotNull(mailboxes.credential),
                   isNotNull(mailboxes.email),
                   isNull(mailboxes.leaseToken),
-                  eq(mailboxes.syncRequested, true),
                 ),
-              )
-              .limit(1);
-            if (immediateMailbox) return new Date(0);
+              );
+            nextSync = syncRow?.nextSync ?? null;
           }
 
-          const [queuedReply] = await db
-            .select({ id: replies.id })
-            .from(replies)
-            .innerJoin(
-              mailboxes,
-              and(
-                eq(mailboxes.organizationId, replies.organizationId),
-                eq(mailboxes.id, replies.mailboxId),
-              ),
-            )
-            .where(
-              and(
-                eq(replies.organizationId, organizationId),
-                eq(replies.status, "queued"),
-                eq(mailboxes.enabled, true),
-                isNotNull(mailboxes.email),
-                isNull(mailboxes.leaseToken),
-                or(
-                  and(
-                    eq(mailboxes.provider, "gmail"),
-                    isNotNull(mailboxes.credential),
-                  ),
-                  and(
-                    ne(mailboxes.provider, "gmail"),
-                    isNotNull(mailboxes.apiKeyEncrypted),
-                  ),
-                ),
-              ),
-            )
-            .limit(1);
-          if (queuedReply) return new Date(0);
-
-          const [row] = await db
-            .select({
-              nextLease: sql<string | null>`min(${mailboxes.leaseExpiresAt}) filter (where ${mailboxes.leaseToken} is not null and ${mailboxes.leaseExpiresAt} is not null)`,
-              nextSync: hasGmail
-                ? sql<string | null>`min(${mailboxes.nextSyncAt}) filter (where ${mailboxes.provider} = 'gmail' and ${mailboxes.enabled} = true and ${mailboxes.credential} is not null and ${mailboxes.email} is not null and ${mailboxes.leaseToken} is null)`
-                : sql<string | null>`null`,
-            })
-            .from(mailboxes)
-            .where(eq(mailboxes.organizationId, organizationId));
-
-          const candidates = [row?.nextLease, row?.nextSync]
+          const candidates = [leaseRow?.nextLease, nextSync]
             .map((v) => (v ? Date.parse(v) : Number.NaN))
             .filter((ms) => !Number.isNaN(ms));
           return candidates.length ? new Date(Math.min(...candidates)) : null;
@@ -132,7 +215,16 @@ export function createInboxServerPlugin(
             { runtime, db, ports },
             organizationId,
             encryptionKey,
-            { resendOutbound, signal },
+            {
+              resendOutbound,
+              signal,
+              ...(config.gmailPubSubTopic !== undefined
+                ? { gmailPubSubTopic: config.gmailPubSubTopic }
+                : {}),
+              ...(config.gmailWatchRenewBeforeMs !== undefined
+                ? { gmailWatchRenewBeforeMs: config.gmailWatchRenewBeforeMs }
+                : {}),
+            },
           );
         },
       });

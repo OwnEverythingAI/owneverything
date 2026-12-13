@@ -1045,3 +1045,316 @@ test(
     }
   },
 );
+
+test(
+  "remapOrganizationAndReencryptSecrets supports allowSameOrganization: true while preserving organizationId and rotating auth-secret-derived keys",
+  { skip },
+  async () => {
+    const conn = createDb(url!);
+    try {
+      await applyAllMigrations(conn.db);
+      await truncateAllPublicTables(conn.db);
+
+      const orgId = `org_same_${randomUUID()}`;
+      const decoyOrg = `org_decoy_${randomUUID()}`;
+      const userId = randomUUID();
+      const decoyUserId = randomUUID();
+      const nowIso = "2026-12-12T12:00:00.000Z";
+
+      const oldAgentKey = makeKey(0x31);
+      const newAgentKey = makeKey(0x41);
+      const oldAuthSecret = "old-cloud-auth-secret-at-least-32-bytes";
+      const rotatedAuthSecret = "rotated-selfhost-auth-secret-32-bytes";
+
+      const oldAppKey = hkdfKey(oldAuthSecret, "owneverything:workspace-apps:v1");
+      const oldConnKey = hkdfKey(oldAuthSecret, "owneverything:workspace-connections:v1");
+      const oldInboxKey = hkdfKey(oldAuthSecret, "owneverything:inbox:encryption-v1");
+
+      const newAppKey = hkdfKey(rotatedAuthSecret, "owneverything:workspace-apps:v1");
+      const newConnKey = hkdfKey(rotatedAuthSecret, "owneverything:workspace-connections:v1");
+      const newInboxKey = hkdfKey(rotatedAuthSecret, "owneverything:inbox:encryption-v1");
+
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_user" ("id", "name", "email", "email_verified", "created_at", "updated_at")
+        VALUES
+          (${userId}, 'Same Org Owner', 'same@example.com', true, ${nowIso}, ${nowIso}),
+          (${decoyUserId}, 'Decoy Owner', 'decoy@example.com', true, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."auth_session" ("policy_version", "id", "token", "user_id", "expires_at", "created_at", "updated_at")
+        VALUES
+          ('1', ${randomUUID()}, 'tok_same_org_old', ${userId}, ${nowIso}, ${nowIso}, ${nowIso}),
+          ('1', ${randomUUID()}, 'tok_decoy_keep', ${decoyUserId}, ${nowIso}, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."memberships" ("organization_id", "user_id", "role")
+        VALUES
+          (${orgId}, ${userId}, 'owner'),
+          (${decoyOrg}, ${decoyUserId}, 'owner')
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."companies" ("organization_id", "id", "name")
+        VALUES (${orgId}, ${randomUUID()}, 'Same Org Co')
+      `);
+
+      const wsConnId = randomUUID();
+      const agentConnId = randomUUID();
+      const mailboxId = randomUUID();
+      const opsSourceId = randomUUID();
+      const extAppId = randomUUID();
+      const oauthStateId = randomUUID();
+
+      await conn.db.execute(sql`
+        INSERT INTO "public"."workspace_apps" ("organization_id", "app_id", "enabled", "encrypted_secrets", "secret_keys", "version")
+        VALUES (${orgId}, 'support', true, ${sealSecretRecord({ agentMailApiKey: "am_same_1" }, oldAppKey, [orgId, "support", 1])}, '["agentMailApiKey"]'::jsonb, 1)
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."workspace_connections" ("id", "organization_id", "domain", "provider", "label", "kind", "encrypted_secrets", "secret_keys", "secret_version")
+        VALUES (${wsConnId}, ${orgId}, 'chat', 'slack', 'Slack', 'oauth2', ${sealSecretRecord({ accessToken: "xoxb-same" }, oldConnKey, [orgId, wsConnId, 1])}, '["accessToken"]'::jsonb, 1)
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."agents_connections" ("organization_id", "id", "name", "provider", "models", "encrypted_key", "version", "status", "created_at", "updated_at")
+        VALUES (${orgId}, ${agentConnId}, 'Anthropic', 'anthropic', '[]'::jsonb, ${sealSecret("sk-ant-same", parseEncryptionKey(oldAgentKey), [orgId, agentConnId, 1])}, 1, 'validated', ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."agents_profiles" ("organization_id", "agent_id", "runner_kind", "encrypted_webhook_secret", "version", "created_at", "updated_at")
+        VALUES (${orgId}, 'agent:same', 'webhook', ${sealSecret("whsec_agent_same", parseEncryptionKey(oldAgentKey), [orgId, "agent:same", 1])}, 1, ${nowIso}, ${nowIso})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."inbox_mailboxes" (
+          "organization_id", "id", "owner_id", "name", "email",
+          "credential", "credential_version", "provider",
+          "webhook_secret_encrypted", "api_key_encrypted",
+          "capture_since", "cursor", "next_sync_at"
+        )
+        VALUES (
+          ${orgId}, ${mailboxId}, ${userId}, 'Same Mailbox', 'same@example.com',
+          ${sealSecret("cred_same", oldInboxKey, [orgId, mailboxId, 1])}, 1, 'gmail',
+          ${sealSecret("wh_same", oldInboxKey, [orgId, mailboxId, 1])},
+          ${sealSecret("api_same", oldInboxKey, [orgId, mailboxId, 1])},
+          ${nowIso}, '{"historyId":null,"pageToken":null,"phase":"full","baseline":null}'::jsonb, ${nowIso}
+        )
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."inbox_oauth_states" ("organization_id", "id", "mailbox_id", "owner_id", "credential_version", "verifier", "expires_at", "consumed", "completed")
+        VALUES (${orgId}, ${oauthStateId}, ${mailboxId}, ${userId}, 1, ${sealSecret("pkce_same", oldInboxKey, [orgId, oauthStateId, 1])}, ${nowIso}, false, false)
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."ops_sources" ("organization_id", "id", "key", "name", "encrypted_secret", "secret_version", "created_by")
+        VALUES (${orgId}, ${opsSourceId}, 'pagerduty', 'PD', ${sealSecret("oeops_same", oldAppKey, ["ops.source", orgId, opsSourceId, 1])}, 1, ${userId})
+      `);
+      await conn.db.execute(sql`
+        INSERT INTO "public"."remote_external_apps" ("organization_id", "id", "slug", "agent_id", "manifest", "state", "encrypted_secrets", "secret_keys", "secrets_version", "registered_by", "version")
+        VALUES (${orgId}, ${extAppId}, 'same-ext', 'agent:same', '{"schemaVersion":2,"id":"same-ext","name":"Ext","version":"1.0.0"}'::jsonb, 'enabled', ${sealSecret(JSON.stringify({ webhookSecret: "wh_ext_same", setupSecrets: { k: "v" } }), parseEncryptionKey(oldAgentKey), [orgId, extAppId, 1])}, '["k"]'::jsonb, 1, ${userId}, 1)
+      `);
+
+      const fksBefore = await listPublicForeignKeys(conn.db);
+      const report = await withBogusProcessEnvKeys(() =>
+        remapOrganizationAndReencryptSecrets(conn.db, {
+          sourceOrganizationId: orgId,
+          targetOrganizationId: orgId,
+          allowSameOrganization: true,
+          sourceKeys: { agentEncryptionKey: oldAgentKey, authSecret: oldAuthSecret },
+          targetKeys: { agentEncryptionKey: newAgentKey, authSecret: rotatedAuthSecret },
+        }),
+      );
+
+      assert.equal(report.sourceOrganizationId, orgId);
+      assert.equal(report.targetOrganizationId, orgId);
+      assert.deepEqual(report.tablesUpdated, []);
+      assert.deepEqual(report.rowsRemapped, {});
+      assert.deepEqual(report.secretsReencrypted, {
+        workspace_apps: 1,
+        workspace_connections: 1,
+        agents_connections: 1,
+        agents_profiles: 1,
+        inbox_mailboxes: 3,
+        ops_sources: 1,
+        remote_external_apps: 1,
+      });
+
+      // organizationId preserved, FKs intact, ephemeral session for org cleared while decoy preserved
+      assert.equal(
+        Number((await conn.db.execute(sql`SELECT count(*)::int AS cnt FROM "public"."companies" WHERE "organization_id" = ${orgId}`))[0]!["cnt"]),
+        1,
+      );
+      assert.deepEqual(await listPublicForeignKeys(conn.db), fksBefore);
+      const sessions = await conn.db.execute(sql`SELECT "token" FROM "public"."auth_session"`);
+      assert.deepEqual(sessions.map((r) => r["token"]), ["tok_decoy_keep"]);
+      assert.equal(
+        Number((await conn.db.execute(sql`SELECT count(*)::int AS cnt FROM "public"."inbox_oauth_states" WHERE "organization_id" = ${orgId}`))[0]!["cnt"]),
+        0,
+      );
+
+      // Verify old keys fail and rotated target keys decrypt cleanly under preserved orgId
+      const [appRow] = await conn.db.execute(
+        sql`SELECT "encrypted_secrets" FROM "public"."workspace_apps" WHERE "organization_id" = ${orgId} AND "app_id" = 'support'`,
+      );
+      assert.throws(() => openSecretRecord(String(appRow!["encrypted_secrets"]), oldAppKey, [orgId, "support", 1]));
+      assert.deepEqual(
+        openSecretRecord(String(appRow!["encrypted_secrets"]), newAppKey, [orgId, "support", 1]),
+        { agentMailApiKey: "am_same_1" },
+      );
+
+      const [connRow] = await conn.db.execute(
+        sql`SELECT "encrypted_secrets" FROM "public"."workspace_connections" WHERE "organization_id" = ${orgId} AND "id" = ${wsConnId}`,
+      );
+      assert.throws(() => openSecretRecord(String(connRow!["encrypted_secrets"]), oldConnKey, [orgId, wsConnId, 1]));
+      assert.deepEqual(
+        openSecretRecord(String(connRow!["encrypted_secrets"]), newConnKey, [orgId, wsConnId, 1]),
+        { accessToken: "xoxb-same" },
+      );
+
+      const [agentConnRow] = await conn.db.execute(
+        sql`SELECT "encrypted_key" FROM "public"."agents_connections" WHERE "organization_id" = ${orgId} AND "id" = ${agentConnId}::uuid`,
+      );
+      assert.throws(() => openSecret(String(agentConnRow!["encrypted_key"]), parseEncryptionKey(oldAgentKey), [orgId, agentConnId, 1]));
+      assert.equal(
+        openSecret(String(agentConnRow!["encrypted_key"]), parseEncryptionKey(newAgentKey), [orgId, agentConnId, 1]),
+        "sk-ant-same",
+      );
+
+      const [mbRow] = await conn.db.execute(
+        sql`SELECT "credential", "webhook_secret_encrypted", "api_key_encrypted" FROM "public"."inbox_mailboxes" WHERE "organization_id" = ${orgId} AND "id" = ${mailboxId}::uuid`,
+      );
+      assert.throws(() => openSecret(String(mbRow!["credential"]), oldInboxKey, [orgId, mailboxId, 1]));
+      assert.equal(openSecret(String(mbRow!["credential"]), newInboxKey, [orgId, mailboxId, 1]), "cred_same");
+      assert.equal(openSecret(String(mbRow!["webhook_secret_encrypted"]), newInboxKey, [orgId, mailboxId, 1]), "wh_same");
+      assert.equal(openSecret(String(mbRow!["api_key_encrypted"]), newInboxKey, [orgId, mailboxId, 1]), "api_same");
+
+      const [opsRow] = await conn.db.execute(
+        sql`SELECT "encrypted_secret" FROM "public"."ops_sources" WHERE "organization_id" = ${orgId} AND "id" = ${opsSourceId}::uuid`,
+      );
+      assert.throws(() => openSecret(String(opsRow!["encrypted_secret"]), oldAppKey, ["ops.source", orgId, opsSourceId, 1]));
+      assert.equal(openSecret(String(opsRow!["encrypted_secret"]), newAppKey, ["ops.source", orgId, opsSourceId, 1]), "oeops_same");
+
+      const [extRow] = await conn.db.execute(
+        sql`SELECT "encrypted_secrets" FROM "public"."remote_external_apps" WHERE "organization_id" = ${orgId} AND "id" = ${extAppId}`,
+      );
+      assert.throws(() => openSecret(String(extRow!["encrypted_secrets"]), parseEncryptionKey(oldAgentKey), [orgId, extAppId, 1]));
+      assert.deepEqual(
+        JSON.parse(openSecret(String(extRow!["encrypted_secrets"]), parseEncryptionKey(newAgentKey), [orgId, extAppId, 1])),
+        { webhookSecret: "wh_ext_same", setupSecrets: { k: "v" } },
+      );
+    } finally {
+      await conn.close();
+    }
+  },
+);
+
+test(
+  "remapOrganizationAndReencryptSecrets acquires table locks before reading secret columns so concurrent writers cannot insert old-key ciphertexts",
+  { skip },
+  async () => {
+    const conn = createDb(url!);
+    const writerConn = createDb(url!);
+    const origTransaction = conn.db.transaction.bind(conn.db);
+    let releaseSelect: () => void = () => {};
+    try {
+      await applyAllMigrations(conn.db);
+      await truncateAllPublicTables(conn.db);
+
+      const sourceOrg = `local_${randomUUID()}`;
+      const targetOrg = `org_locked_${randomUUID()}`;
+      const oldAppKey = parseEncryptionKey(makeKey(0x31));
+      const newAppKey = parseEncryptionKey(makeKey(0x41));
+      const oldConnKey = parseEncryptionKey(makeKey(0x32));
+      const newConnKey = parseEncryptionKey(makeKey(0x42));
+
+      await conn.db.execute(sql`
+        INSERT INTO "public"."workspace_apps" ("organization_id", "app_id", "enabled", "encrypted_secrets", "secret_keys", "version")
+        VALUES (${sourceOrg}, 'support', true, ${sealSecretRecord({ agentMailApiKey: "am_lock_1" }, oldAppKey, [sourceOrg, "support", 1])}, '["agentMailApiKey"]'::jsonb, 1)
+      `);
+
+      // Pause remap right as it begins reading workspace_apps secrets (after LOCK TABLE has run).
+      let intercepted = false;
+      let signalSelectEntered!: () => void;
+      const selectEntered = new Promise<void>((resolve) => {
+        signalSelectEntered = resolve;
+      });
+      const selectReleased = new Promise<void>((resolve) => {
+        releaseSelect = resolve;
+      });
+      conn.db.transaction = ((
+        cb: (tx: Parameters<Parameters<typeof origTransaction>[0]>[0]) => Promise<unknown>,
+        config?: Parameters<typeof origTransaction>[1],
+      ) => {
+        conn.db.transaction = origTransaction;
+        return origTransaction((tx) => {
+          const origExecute = tx.execute.bind(tx);
+          tx.execute = (async (query: Parameters<typeof origExecute>[0]) => {
+            const serialized = JSON.stringify(query);
+            if (
+              !intercepted &&
+              serialized.includes("encrypted_secrets") &&
+              serialized.includes("workspace_apps")
+            ) {
+              intercepted = true;
+              tx.execute = origExecute;
+              signalSelectEntered();
+              await selectReleased;
+            }
+            return origExecute(query);
+          }) as unknown as typeof tx.execute;
+          return cb(tx);
+        }, config);
+      }) as typeof conn.db.transaction;
+
+      const remapPromise = remapOrganizationAndReencryptSecrets(conn.db, {
+        sourceOrganizationId: sourceOrg,
+        targetOrganizationId: targetOrg,
+        sourceKeys: {
+          appEncryptionKey: oldAppKey.toString("base64"),
+          connectionEncryptionKey: oldConnKey.toString("base64"),
+        },
+        targetKeys: {
+          appEncryptionKey: newAppKey.toString("base64"),
+          connectionEncryptionKey: newConnKey.toString("base64"),
+        },
+      });
+
+      await selectEntered;
+
+      // Start concurrent writer inserting an old-key ciphertext into workspace_connections.
+      // Because LOCK TABLE ran BEFORE secret SELECTs, this INSERT must block until remap commits.
+      const lateConnId = `conn_${randomUUID()}`;
+      let writerSettledEarly = false;
+      const writerPromise = writerConn.db
+        .execute(sql`
+          INSERT INTO "public"."workspace_connections" ("id", "organization_id", "domain", "provider", "label", "kind", "encrypted_secrets", "secret_keys", "secret_version")
+          VALUES (${lateConnId}, ${sourceOrg}, 'chat', 'slack', 'Late', 'oauth2', ${sealSecretRecord({ accessToken: "late_tok" }, oldConnKey, [sourceOrg, lateConnId, 1])}, '["accessToken"]'::jsonb, 1)
+        `)
+        .then(() => {
+          writerSettledEarly = true;
+        });
+
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(
+        writerSettledEarly,
+        false,
+        "Concurrent writer must block on SHARE ROW EXCLUSIVE lock acquired before secret SELECTs",
+      );
+
+      releaseSelect();
+      await remapPromise;
+      await writerPromise;
+
+      const targetConns = await conn.db.execute(
+        sql`SELECT "id" FROM "public"."workspace_connections" WHERE "organization_id" = ${targetOrg}`,
+      );
+      assert.equal(targetConns.length, 0);
+      const targetApps = await conn.db.execute(
+        sql`SELECT "encrypted_secrets" FROM "public"."workspace_apps" WHERE "organization_id" = ${targetOrg} AND "app_id" = 'support'`,
+      );
+      assert.deepEqual(
+        openSecretRecord(String(targetApps[0]!["encrypted_secrets"]), newAppKey, [targetOrg, "support", 1]),
+        { agentMailApiKey: "am_lock_1" },
+      );
+    } finally {
+      conn.db.transaction = origTransaction;
+      releaseSelect?.();
+      await writerConn.close();
+      await conn.close();
+    }
+  },
+);

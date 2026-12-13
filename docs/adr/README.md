@@ -35,6 +35,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0061 | [v0.5 Reset: aggressive pruning, runtime catalog, and unified agent OS](0061-v05-reset.md) | `0.5.0` boundary: runtime App Catalog, 2-container Compose, and unified Agent OS. |
 | 0063 | [Bridge-first Slack notifications, team approvals, and scale-to-zero control plane](0063-bridge-first-slack-notifications-and-scale-to-zero-control-plane.md) | Scale-to-zero control plane boundaries and Slack approval bridges. |
 | 0082 | [Always-on Fly Machines and idle-sleeping Neon Postgres](0082-always-on-fly-machines-and-idle-sleeping-neon.md) | Always-on per-tenant Fly Machines with zero-idle-query embedded workers and idle-sleeping Neon Postgres (supersedes ADR 0063's scale-to-zero Fly Sprites hosting model). |
+| 0084 | [Send barrier, signed suppression reconciliation, and autostart quiescence hardening](0084-send-barrier-suppression-reconcile-and-autostart-hardening.md) | `autostart: false`, fail-closed writer quiescence, `OWNEVERYTHING_SEND_BARRIER`, signed `POST /api/internal/suppressions/reconcile`, and OAuth broker/self-host export hardening (amends ADR 0082). |
 
 ## Authentication, Distribution & Operations
 
@@ -77,7 +78,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0078 | [An automation's call to an approve-by-default external tool waits for approval](0078-automations-honour-external-tool-approval.md) | A rule that invokes an `always_approve` external tool pauses in the Approvals Inbox, like an agent. |
 | 0080 | [Support's email channel on a provider-neutral mail port](0080-support-email-channel.md) | Email replies and inbound mail on tickets, the `email.outbound` port, AgentMail, and queued sends with reconciliation. |
 | 0081 | [Declarative Custom Modules (Zero-Build Workspace Mini-Apps)](0081-declarative-custom-modules.md) | Runtime-creatable, Postgres-backed workspace modules with typed fields, cards/board/table views, MCP actions, record agent triggers, and bundled Business Memory playbooks. |
-| 0084 | [Invoicing and billing module](0084-invoicing-and-billing-module.md) | Native `modules/billing` invoicing, integer minor-unit ledger, idle-safe email/payment-link workers, and signed payment webhook settlement. |
+| 0085 | [Invoicing and billing module](0085-invoicing-and-billing-module.md) | Native `modules/billing` invoicing, integer minor-unit ledger, idle-safe email/payment-link workers, and signed payment webhook settlement. |
 
 ## UI Shell, Design System & Cross-Module UX
 

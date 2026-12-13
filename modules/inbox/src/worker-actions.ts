@@ -1,6 +1,6 @@
 import type { InboxRolePermissions } from "./access.ts";
 import { randomUUID } from "node:crypto";
-import { and, eq, desc, sql } from "drizzle-orm";
+import { and, eq, desc, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
@@ -8,7 +8,11 @@ import {
   type ActionContext,
   type ServerPlugin,
 } from "@owneverything/core";
-import { InboxSyncPage } from "@owneverything/contracts";
+import {
+  InboxMessageReceivedPayload,
+  InboxSyncPage,
+  MailAddress,
+} from "@owneverything/contracts";
 import {
   active,
   canSendFromMailbox,
@@ -18,8 +22,143 @@ import {
   now,
   worker,
 } from "./access.ts";
-import { isMailboxOwnedAddress } from "./routing.ts";
+import {
+  addressDomain,
+  isMailboxOwnedAddress,
+  senderAddress,
+} from "./routing.ts";
 import { mailboxes, messages, replies, threads, tombstones } from "./schema.ts";
+
+export const DEFAULT_GMAIL_IDLE_SYNC_INTERVAL_MS = 15 * 60 * 1000;
+export const DEFAULT_GMAIL_WATCH_RECONCILE_INTERVAL_MS = 60 * 60 * 1000;
+export const DEFAULT_GMAIL_WATCH_RENEW_BEFORE_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_GMAIL_ERROR_BACKOFF_BASE_MS = 60_000;
+export const DEFAULT_GMAIL_ERROR_BACKOFF_MAX_MS = 60 * 60 * 1000;
+const SYNC_LEASE_TTL_MS = 180_000;
+
+function hasFreshPushDuringLease(m: typeof mailboxes.$inferSelect): boolean {
+  if (!m.lastPushAt || !m.leaseExpiresAt || !m.pushedHistoryId) return false;
+  const leaseStartMs = Date.parse(m.leaseExpiresAt) - SYNC_LEASE_TTL_MS;
+  const lastPushMs = Date.parse(m.lastPushAt);
+  if (Number.isNaN(leaseStartMs) || Number.isNaN(lastPushMs)) return false;
+  if (lastPushMs <= leaseStartMs) return false;
+  const currentHistoryId = m.cursor?.historyId
+    ? BigInt(m.cursor.historyId)
+    : null;
+  return (
+    currentHistoryId === null || BigInt(m.pushedHistoryId) > currentHistoryId
+  );
+}
+
+export interface GmailSyncScheduleConfig {
+  gmailIdleSyncIntervalMs?: number;
+  gmailWatchReconcileIntervalMs?: number;
+  gmailWatchRenewBeforeMs?: number;
+  gmailErrorBackoffBaseMs?: number;
+  gmailErrorBackoffMaxMs?: number;
+  gmailPubSubTopic?: string;
+}
+
+export interface ComputeNextGmailSyncInput {
+  nowMs?: number;
+  ok: boolean;
+  blocked?: boolean;
+  isReplySend?: boolean;
+  consecutiveErrors: number;
+  nextSyncAt?: string | null;
+  syncRequested?: boolean;
+  watchExpiration?: string | null;
+  watchTopicName?: string | null;
+  config?: GmailSyncScheduleConfig;
+}
+
+export interface ComputedGmailSyncSchedule {
+  nextSyncAt: string;
+  consecutiveErrors: number;
+  syncRequested: boolean;
+  hasActiveWatch: boolean;
+}
+
+export function computeNextGmailSyncAt(
+  input: ComputeNextGmailSyncInput,
+): ComputedGmailSyncSchedule {
+  const nowMs = input.nowMs ?? Date.now();
+  const cfg = input.config ?? {};
+  const idleIntervalMs =
+    cfg.gmailIdleSyncIntervalMs ?? DEFAULT_GMAIL_IDLE_SYNC_INTERVAL_MS;
+  const watchReconcileMs =
+    cfg.gmailWatchReconcileIntervalMs ??
+    DEFAULT_GMAIL_WATCH_RECONCILE_INTERVAL_MS;
+  const backoffBaseMs =
+    cfg.gmailErrorBackoffBaseMs ?? DEFAULT_GMAIL_ERROR_BACKOFF_BASE_MS;
+  const backoffMaxMs =
+    cfg.gmailErrorBackoffMaxMs ?? DEFAULT_GMAIL_ERROR_BACKOFF_MAX_MS;
+  const configuredTopic = cfg.gmailPubSubTopic?.trim() || undefined;
+
+  const watchExpMs = input.watchExpiration
+    ? Date.parse(input.watchExpiration)
+    : Number.NaN;
+  const hasActiveWatch = Boolean(
+    configuredTopic &&
+      input.watchTopicName === configuredTopic &&
+      !Number.isNaN(watchExpMs) &&
+      watchExpMs > nowMs + 60_000,
+  );
+  const activeIdleIntervalMs = hasActiveWatch
+    ? watchReconcileMs
+    : idleIntervalMs;
+
+  if (input.ok) {
+    return {
+      nextSyncAt: new Date(nowMs + activeIdleIntervalMs).toISOString(),
+      consecutiveErrors: 0,
+      syncRequested: Boolean(input.isReplySend),
+      hasActiveWatch,
+    };
+  }
+
+  if (input.blocked) {
+    const existingNextMs = input.nextSyncAt
+      ? Date.parse(input.nextSyncAt)
+      : Number.NaN;
+    const nextSyncAt =
+      !Number.isNaN(existingNextMs) && existingNextMs > nowMs
+        ? input.nextSyncAt!
+        : new Date(nowMs + activeIdleIntervalMs).toISOString();
+    return {
+      nextSyncAt,
+      consecutiveErrors: input.consecutiveErrors,
+      syncRequested: input.isReplySend ? Boolean(input.syncRequested) : false,
+      hasActiveWatch,
+    };
+  }
+
+  const nextErrors = input.consecutiveErrors + 1;
+  const delay = Math.min(
+    backoffMaxMs,
+    backoffBaseMs * 2 ** Math.min(nextErrors - 1, 10),
+  );
+  return {
+    nextSyncAt: new Date(nowMs + delay).toISOString(),
+    consecutiveErrors: nextErrors,
+    syncRequested: input.isReplySend ? Boolean(input.syncRequested) : false,
+    hasActiveWatch,
+  };
+}
+
+function formatSentSubject(
+  subject: string,
+  kind: "reply" | "compose",
+  provider: string,
+): string {
+  const clean =
+    subject.replace(/[\r\n]+/g, " ").trim().slice(0, 998) || "Your message";
+  if (kind === "compose" || provider === "gmail") {
+    return clean;
+  }
+  return (/^re:/i.test(clean) ? clean : `Re: ${clean}`).slice(0, 998);
+}
+
 export const Claim = z.object({
   id: z.uuid(),
   leaseToken: z.uuid(),
@@ -29,12 +168,16 @@ export const Claim = z.object({
 const finishInput = Claim.extend({
   ok: z.boolean(),
   blocked: z.boolean().default(false),
+  deferred: z.boolean().default(false),
   providerId: z.string().min(1).max(200).optional(),
+  internetMessageId: z.string().max(998).nullable().optional(),
+  providerThreadId: z.string().min(1).max(998).nullable().optional(),
   error: z.string().max(500).optional(),
 });
 export function installWorkerActions(
   { actions, bus }: Parameters<ServerPlugin["install"]>[0],
   rolePermissions: InboxRolePermissions,
+  scheduleConfig: GmailSyncScheduleConfig = {},
 ) {
   async function runnable(m: typeof mailboxes.$inferSelect, c: ActionContext) {
     const role = await workspaceRole(c.tx, c.organizationId, m.ownerId);
@@ -151,17 +294,76 @@ export function installWorkerActions(
             .returning();
           for (const r of expired)
             await changed(bus, c, r.id, "reply-uncertain", r.version);
-          await c.tx
-            .update(mailboxes)
-            .set({ leaseToken: null, leaseExpiresAt: null })
-            .where(
-              and(
-                eq(mailboxes.organizationId, c.organizationId),
-                eq(mailboxes.id, m.id),
-              ),
-            );
+          if (expired.length === 0 && m.provider === "gmail") {
+            const preservePush = hasFreshPushDuringLease(m);
+            const schedule = computeNextGmailSyncAt({
+              nowMs: Date.now(),
+              ok: false,
+              blocked: false,
+              isReplySend: false,
+              consecutiveErrors: m.consecutiveErrors,
+              nextSyncAt: m.nextSyncAt,
+              syncRequested: m.syncRequested,
+              watchExpiration: m.watchExpiration,
+              watchTopicName: m.watchTopicName,
+              config: scheduleConfig,
+            });
+            await c.tx
+              .update(mailboxes)
+              .set({
+                leaseToken: null,
+                leaseExpiresAt: null,
+                consecutiveErrors: schedule.consecutiveErrors,
+                nextSyncAt: schedule.nextSyncAt,
+                syncRequested: preservePush,
+                error: "Previous sync lease expired; backing off",
+                version: m.version + 1,
+              })
+              .where(
+                and(
+                  eq(mailboxes.organizationId, c.organizationId),
+                  eq(mailboxes.id, m.id),
+                ),
+              );
+            continue;
+          } else {
+            await c.tx
+              .update(mailboxes)
+              .set({ leaseToken: null, leaseExpiresAt: null })
+              .where(
+                and(
+                  eq(mailboxes.organizationId, c.organizationId),
+                  eq(mailboxes.id, m.id),
+                ),
+              );
+            m.leaseToken = null;
+            m.leaseExpiresAt = null;
+          }
         }
-        if (!(await runnable(m, c))) continue;
+        if (!(await runnable(m, c))) {
+          if (
+            m.syncRequested ||
+            (m.provider === "gmail" && m.nextSyncAt <= now())
+          ) {
+            const idleIntervalMs =
+              scheduleConfig.gmailIdleSyncIntervalMs ??
+              DEFAULT_GMAIL_IDLE_SYNC_INTERVAL_MS;
+            await c.tx
+              .update(mailboxes)
+              .set({
+                syncRequested: false,
+                nextSyncAt: new Date(Date.now() + idleIntervalMs).toISOString(),
+                version: m.version + 1,
+              })
+              .where(
+                and(
+                  eq(mailboxes.organizationId, c.organizationId),
+                  eq(mailboxes.id, m.id),
+                ),
+              );
+          }
+          continue;
+        }
         const queued = await c.tx
           .select()
           .from(replies)
@@ -280,7 +482,15 @@ export function installWorkerActions(
     permission: "inbox:run",
     mutation: true,
     riskTier: "admin",
-    input: Claim.extend({ page: InboxSyncPage }),
+    input: Claim.extend({
+      page: InboxSyncPage,
+      watch: z
+        .object({
+          topicName: z.string().min(1).max(500),
+          expiration: z.iso.datetime(),
+        })
+        .optional(),
+    }),
     output: z.object({ applied: z.boolean() }),
     authorize: worker,
     handler: async (i, c) => {
@@ -294,6 +504,11 @@ export function installWorkerActions(
       )
         return { applied: false };
       const page = i.page;
+      const isIncrementalSync =
+        m.cursor.phase === "history" &&
+        Boolean(m.cursor.historyId) &&
+        !page.reset &&
+        page.cursor.phase === "history";
       const affected = new Set<string>();
       if (page.reset) {
         await c.tx
@@ -366,7 +581,10 @@ export function installWorkerActions(
             );
         }
       }
+      const seenInPage = new Set<string>();
       for (const msg of page.messages) {
+        if (seenInPage.has(msg.id)) continue;
+        seenInPage.add(msg.id);
         const [deleted] = await c.tx
           .select()
           .from(tombstones)
@@ -389,7 +607,7 @@ export function installWorkerActions(
             ),
           );
         if (!t) {
-          [t] = await c.tx
+          const [createdThread] = await c.tx
             .insert(threads)
             .values({
               organizationId: c.organizationId,
@@ -400,7 +618,28 @@ export function installWorkerActions(
               snippet: msg.text.slice(0, 200),
               updatedAt: msg.sentAt,
             })
+            .onConflictDoNothing({
+              target: [
+                threads.organizationId,
+                threads.mailboxId,
+                threads.providerId,
+              ],
+            })
             .returning();
+          if (createdThread) {
+            t = createdThread;
+          } else {
+            [t] = await c.tx
+              .select()
+              .from(threads)
+              .where(
+                and(
+                  eq(threads.organizationId, c.organizationId),
+                  eq(threads.mailboxId, m.id),
+                  eq(threads.providerId, msg.threadId),
+                ),
+              );
+          }
         }
         const [old] = await c.tx
           .select()
@@ -435,15 +674,60 @@ export function installWorkerActions(
                 eq(messages.id, old.id),
               ),
             );
-        } else
-          await c.tx.insert(messages).values({
-            ...data,
-            organizationId: c.organizationId,
-            id: randomUUID(),
-            mailboxId: m.id,
-            threadId: t!.id,
-            providerId: msg.id,
-          });
+        } else {
+          const [inserted] = await c.tx
+            .insert(messages)
+            .values({
+              ...data,
+              organizationId: c.organizationId,
+              id: randomUUID(),
+              mailboxId: m.id,
+              threadId: t!.id,
+              providerId: msg.id,
+            })
+            .onConflictDoNothing({
+              target: [
+                messages.organizationId,
+                messages.mailboxId,
+                messages.providerId,
+              ],
+            })
+            .returning({ id: messages.id });
+          const fromAddress = senderAddress(msg.from);
+          if (
+            isIncrementalSync &&
+            inserted &&
+            !msg.outbound &&
+            !isMailboxOwnedAddress(m.email, m.aliasesJson ?? [], fromAddress)
+          ) {
+            await bus.publish(
+              {
+                id: randomUUID(),
+                type: "inbox.message.received",
+                aggregateId: t!.id,
+                organizationId: c.organizationId,
+                occurredAt: now(),
+                actor: c.actor,
+                payload: InboxMessageReceivedPayload.parse({
+                  mailboxId: m.id,
+                  threadId: t!.id,
+                  messageId: inserted.id,
+                  from: msg.from,
+                  fromAddress,
+                  fromDomain: addressDomain(fromAddress),
+                  to: msg.to,
+                  subject: msg.subject,
+                  inReplyTo: msg.inReplyTo ?? null,
+                  references: msg.references ?? [],
+                  providerThreadId: msg.threadId,
+                  matchedAlias: t!.matchedAlias ?? null,
+                  routeTag: t!.routeTag ?? null,
+                }),
+              },
+              { tx: c.tx },
+            );
+          }
+        }
         affected.add(t!.id);
         if (!old || old.deleted) {
           await c.tx
@@ -493,15 +777,42 @@ export function installWorkerActions(
             ),
           );
       }
+      const effectiveWatchTopic = i.watch ? i.watch.topicName : m.watchTopicName;
+      const effectiveWatchExpiration = i.watch
+        ? i.watch.expiration
+        : m.watchExpiration;
+      const schedule = computeNextGmailSyncAt({
+        nowMs: Date.now(),
+        ok: true,
+        isReplySend: false,
+        consecutiveErrors: m.consecutiveErrors,
+        nextSyncAt: m.nextSyncAt,
+        syncRequested: m.syncRequested,
+        watchExpiration: effectiveWatchExpiration,
+        watchTopicName: effectiveWatchTopic,
+        config: scheduleConfig,
+      });
+      const hasPendingPush = Boolean(
+        m.pushedHistoryId &&
+          (!page.cursor.historyId ||
+            BigInt(m.pushedHistoryId) > BigInt(page.cursor.historyId)),
+      );
+      const nextSyncRequested = !page.complete || hasPendingPush;
       await c.tx
         .update(mailboxes)
         .set({
           cursor: page.cursor,
-          syncRequested: !page.complete,
+          syncRequested: nextSyncRequested,
+          pushedHistoryId: hasPendingPush ? m.pushedHistoryId : null,
           lastSyncedAt: page.complete ? now() : m.lastSyncedAt,
-          nextSyncAt: page.complete
-            ? new Date(Date.now() + 60000).toISOString()
-            : now(),
+          nextSyncAt: nextSyncRequested ? now() : schedule.nextSyncAt,
+          consecutiveErrors: 0,
+          ...(i.watch
+            ? {
+                watchTopicName: i.watch.topicName,
+                watchExpiration: i.watch.expiration,
+              }
+            : {}),
           error: null,
           leaseToken: null,
           leaseExpiresAt: null,
@@ -549,14 +860,22 @@ export function installWorkerActions(
         await c.tx
           .update(replies)
           .set({
-            status: i.ok ? "sent" : i.blocked ? "cancelled" : "uncertain",
+            status: i.ok
+              ? "sent"
+              : i.deferred
+                ? "queued"
+                : i.blocked
+                  ? "cancelled"
+                  : "uncertain",
             providerId: i.providerId ?? null,
             error: i.ok
               ? null
               : i.error ??
-                (i.blocked
-                  ? "Send stopped before provider submission because authority changed."
-                  : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
+                (i.deferred
+                  ? "Pre-send check deferred; retrying automatically."
+                  : i.blocked
+                    ? "Send stopped before provider submission because authority changed."
+                    : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
             version: r.version + 1,
           })
           .where(
@@ -569,20 +888,129 @@ export function installWorkerActions(
           bus,
           c,
           r.id,
-          i.ok ? "reply-sent" : i.blocked ? "reply-cancelled" : "reply-uncertain",
+          i.ok
+            ? "reply-sent"
+            : i.deferred
+              ? "reply-deferred"
+              : i.blocked
+                ? "reply-cancelled"
+                : "reply-uncertain",
           r.version + 1,
         );
+        if (i.ok && i.providerId) {
+          const [t] = await c.tx
+            .select()
+            .from(threads)
+            .where(
+              and(
+                eq(threads.organizationId, c.organizationId),
+                eq(threads.id, r.threadId),
+              ),
+            )
+            .for("update");
+          if (t && i.providerThreadId && t.providerId.startsWith("compose:")) {
+            const [collision] = await c.tx
+              .select({ id: threads.id })
+              .from(threads)
+              .where(
+                and(
+                  eq(threads.organizationId, c.organizationId),
+                  eq(threads.mailboxId, m.id),
+                  eq(threads.providerId, i.providerThreadId),
+                ),
+              )
+              .limit(1);
+            if (!collision) {
+              await c.tx
+                .update(threads)
+                .set({
+                  providerId: i.providerThreadId,
+                  version: t.version + 1,
+                })
+                .where(
+                  and(
+                    eq(threads.organizationId, c.organizationId),
+                    eq(threads.id, t.id),
+                  ),
+                );
+            }
+          }
+          if (r.kind === "compose") {
+            const sentSubject = formatSentSubject(
+              r.subject,
+              r.kind,
+              m.provider,
+            );
+            const sentTimestamp = now();
+            await c.tx
+              .insert(messages)
+              .values({
+                organizationId: c.organizationId,
+                id: randomUUID(),
+                mailboxId: m.id,
+                threadId: r.threadId,
+                providerId: i.providerId,
+                from: r.fromAddress ?? m.email ?? "",
+                to: r.to,
+                subject: sentSubject,
+                text: r.body,
+                sentAt: sentTimestamp,
+                direction: "outbound",
+                deleted: false,
+                internetMessageId: i.internetMessageId ?? null,
+                hasAttachments: false,
+              })
+              .onConflictDoNothing({
+                target: [
+                  messages.organizationId,
+                  messages.mailboxId,
+                  messages.providerId,
+                ],
+              });
+          }
+        }
       }
+      const schedule =
+        m.provider === "gmail"
+          ? computeNextGmailSyncAt({
+              nowMs: Date.now(),
+              ok: i.ok,
+              blocked: i.blocked || i.deferred,
+              isReplySend: Boolean(i.replyId),
+              consecutiveErrors: m.consecutiveErrors,
+              nextSyncAt: m.nextSyncAt,
+              syncRequested: m.syncRequested,
+              watchExpiration: m.watchExpiration,
+              watchTopicName: m.watchTopicName,
+              config: scheduleConfig,
+            })
+          : {
+              nextSyncAt: m.nextSyncAt,
+              consecutiveErrors:
+                i.ok || i.blocked || i.deferred ? 0 : m.consecutiveErrors + 1,
+              syncRequested: false,
+              hasActiveWatch: false,
+            };
+      const preservePush =
+        m.provider === "gmail" &&
+        !i.ok &&
+        !i.blocked &&
+        !i.deferred &&
+        !i.replyId &&
+        hasFreshPushDuringLease(m);
       await c.tx
         .update(mailboxes)
         .set({
           leaseToken: null,
           leaseExpiresAt: null,
-          nextSyncAt: new Date(Date.now() + 60000).toISOString(),
-          syncRequested: i.ok && !!i.replyId && m.provider === "gmail",
+          nextSyncAt: schedule.nextSyncAt,
+          consecutiveErrors: schedule.consecutiveErrors,
+          syncRequested: preservePush || schedule.syncRequested,
           error: i.ok
             ? null
-            : "Provider operation failed. Check the connection or reconcile the reply.",
+            : (i.blocked || i.deferred) && i.replyId
+              ? m.error
+              : "Provider operation failed. Check the connection or reconcile the reply.",
           version: m.version + 1,
         })
         .where(
@@ -593,6 +1021,96 @@ export function installWorkerActions(
         );
       await changed(bus, c, m.id, "worker-finished", m.version + 1);
       return { recorded: true };
+    },
+  });
+  actions.register("inbox", {
+    name: "inbox.gmail.notifyPush",
+    description:
+      "Trigger prompt synchronization on connected Gmail mailboxes whose stored historyId is behind a verified push notification.",
+    permission: "inbox:run",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: false,
+    input: z.strictObject({
+      emailAddress: MailAddress,
+      historyId: z.string().regex(/^\d{1,40}$/),
+    }),
+    output: z.object({
+      matched: z.number().int().nonnegative(),
+      triggered: z.number().int().nonnegative(),
+    }),
+    authorize: async (_, c) => {
+      if (c.actor.kind !== "service" || c.actor.id !== "inbox.push") {
+        throw new ActionError("FORBIDDEN", "Inbox push service required");
+      }
+    },
+    handler: async (i, c) => {
+      const normalizedEmail = i.emailAddress.trim().toLowerCase();
+      const pushHistoryId = BigInt(i.historyId);
+      const timestamp = now();
+      const rows = await c.tx
+        .select()
+        .from(mailboxes)
+        .where(
+          and(
+            eq(mailboxes.organizationId, c.organizationId),
+            eq(mailboxes.provider, "gmail"),
+            eq(mailboxes.enabled, true),
+            isNotNull(mailboxes.credential),
+            sql`lower(${mailboxes.email}) = ${normalizedEmail}`,
+          ),
+        )
+        .orderBy(mailboxes.id)
+        .for("update");
+      let matched = 0;
+      let triggered = 0;
+      for (const m of rows) {
+        matched += 1;
+        const currentHistoryId = m.cursor?.historyId
+          ? BigInt(m.cursor.historyId)
+          : null;
+        const pushedHistoryId = m.pushedHistoryId
+          ? BigInt(m.pushedHistoryId)
+          : null;
+        const effectiveKnown =
+          currentHistoryId !== null && pushedHistoryId !== null
+            ? currentHistoryId > pushedHistoryId
+              ? currentHistoryId
+              : pushedHistoryId
+            : (currentHistoryId ?? pushedHistoryId);
+        const shouldTrigger =
+          effectiveKnown === null
+            ? true
+            : pushHistoryId > effectiveKnown ||
+              (!m.syncRequested &&
+                (currentHistoryId === null ||
+                  pushHistoryId > currentHistoryId));
+        if (shouldTrigger) {
+          const nextVersion = m.version + 1;
+          const nextPushedHistoryId =
+            pushedHistoryId !== null && pushedHistoryId > pushHistoryId
+              ? m.pushedHistoryId
+              : i.historyId;
+          await c.tx
+            .update(mailboxes)
+            .set({
+              syncRequested: true,
+              lastPushAt: timestamp,
+              pushedHistoryId: nextPushedHistoryId,
+              version: nextVersion,
+            })
+            .where(
+              and(
+                eq(mailboxes.organizationId, c.organizationId),
+                eq(mailboxes.id, m.id),
+              ),
+            );
+          await changed(bus, c, m.id, "push-notified", nextVersion);
+          triggered += 1;
+        }
+      }
+      return { matched, triggered };
     },
   });
 }

@@ -44,6 +44,7 @@ export const workspaceManifest: PluginManifest = {
     "connection:read",
     "connection:manage",
     "personal-token:self",
+    "suppression:reconcile",
   ],
   publishes: [
     "workspace.agentCredential.changed",
@@ -146,5 +147,6 @@ export const workspaceManifest: PluginManifest = {
     "workspace.audit.configuration.get",
     "workspace.audit.configuration.publish",
     "workspace.audit.retention.apply",
+    "workspace.suppression.reconcile",
   ],
 };

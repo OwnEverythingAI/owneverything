@@ -338,6 +338,7 @@ test("the reference composition and its stylesheets import cleanly in Node", asy
     "ops",
     "reports",
     "automations",
+    "capture",
     "remote-plugins",
   ])
     assert.ok(names.includes(name), `${name} is composed`);

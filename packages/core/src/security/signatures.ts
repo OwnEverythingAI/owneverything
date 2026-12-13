@@ -14,6 +14,7 @@ export type TimestampedHmacScheme = "v0" | "v1";
 export const DEFAULT_SIGNATURE_SKEW_SECONDS = 300;
 
 const SIGNATURE = /^(v0|v1)=[a-f0-9]{64}$/;
+const V2_SIGNATURE = /^v2=[a-f0-9]{64}$/;
 const TIMESTAMP = /^\d{10}$/;
 
 export function signTimestampedHmac(
@@ -28,12 +29,34 @@ export function signTimestampedHmac(
     .digest("hex")}`;
 }
 
+export function signContextTimestampedHmac(
+  context: string,
+  secret: string,
+  timestampSeconds: string,
+  rawBody: string | Uint8Array,
+): string {
+  return `v2=${createHmac("sha256", secret)
+    .update(`v2:${context}:${timestampSeconds}:`)
+    .update(rawBody)
+    .digest("hex")}`;
+}
+
 export interface VerifyTimestampedHmac {
   scheme: TimestampedHmacScheme;
   secret: string;
   /** The timestamp header as received: ten decimal digits of unix seconds. */
   timestamp: string | null | undefined;
   /** The signature header as received. */
+  signature: string | null | undefined;
+  rawBody: string | Uint8Array;
+  nowMs?: number;
+  maxSkewSeconds?: number;
+}
+
+export interface VerifyContextTimestampedHmac {
+  context: string;
+  secret: string;
+  timestamp: string | null | undefined;
   signature: string | null | undefined;
   rawBody: string | Uint8Array;
   nowMs?: number;
@@ -56,6 +79,35 @@ export function verifyTimestampedHmac(input: VerifyTimestampedHmac): boolean {
   if (Math.abs(nowMs / 1000 - Number(timestamp)) > maxSkew) return false;
   const expected = signTimestampedHmac(
     input.scheme,
+    input.secret,
+    timestamp,
+    input.rawBody,
+  );
+  return timingSafeEqual(Buffer.from(signature), Buffer.from(expected));
+}
+
+/**
+ * Verifies a domain-separated `v2=<hex>` signature over
+ * `v2:<context>:<unix seconds>:<raw body>`.
+ */
+export function verifyContextTimestampedHmac(
+  input: VerifyContextTimestampedHmac,
+): boolean {
+  const timestamp = input.timestamp ?? "";
+  const signature = input.signature ?? "";
+  if (
+    !input.context ||
+    !input.secret ||
+    !TIMESTAMP.test(timestamp) ||
+    !V2_SIGNATURE.test(signature)
+  ) {
+    return false;
+  }
+  const nowMs = input.nowMs ?? Date.now();
+  const maxSkew = input.maxSkewSeconds ?? DEFAULT_SIGNATURE_SKEW_SECONDS;
+  if (Math.abs(nowMs / 1000 - Number(timestamp)) > maxSkew) return false;
+  const expected = signContextTimestampedHmac(
+    input.context,
     input.secret,
     timestamp,
     input.rawBody,

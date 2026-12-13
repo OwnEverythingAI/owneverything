@@ -36,13 +36,17 @@ import { Route as ApiInternalTickRouteImport } from './routes/api.internal.tick'
 import { Route as ApiOidcUserinfoRouteImport } from './routes/api.oidc.userinfo'
 import { Route as ApiSlackEventsRouteImport } from './routes/api.slack.events'
 import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
+import { Route as PFSlugRouteImport } from './routes/p.f.$slug'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
+import { Route as ApiInboxGmailPushRouteImport } from './routes/api.inbox.gmail.push'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
+import { Route as ApiInternalSuppressionsReconcileRouteImport } from './routes/api.internal.suppressions.reconcile'
 import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth.authorize'
 import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.register'
 import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.token'
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
 import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
+import { Route as PFSlugConfirmRouteImport } from './routes/p.f.$slug.confirm'
 import { Route as ApiInboxEmailProviderMailboxIdRouteImport } from './routes/api.inbox.email.$provider.$mailboxId'
 
 const IndexRoute = IndexRouteImport.update({
@@ -185,9 +189,19 @@ const ApiSlackInteractionsRoute = ApiSlackInteractionsRouteImport.update({
   path: '/api/slack/interactions',
   getParentRoute: () => rootRouteImport,
 } as any)
+const PFSlugRoute = PFSlugRouteImport.update({
+  id: '/p/f/$slug',
+  path: '/p/f/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiCalendarFeedsTokenRoute = ApiCalendarFeedsTokenRouteImport.update({
   id: '/api/calendar/feeds/$token',
   path: '/api/calendar/feeds/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiInboxGmailPushRoute = ApiInboxGmailPushRouteImport.update({
+  id: '/api/inbox/gmail/push',
+  path: '/api/inbox/gmail/push',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiInboxGoogleCallbackRoute = ApiInboxGoogleCallbackRouteImport.update({
@@ -195,6 +209,12 @@ const ApiInboxGoogleCallbackRoute = ApiInboxGoogleCallbackRouteImport.update({
   path: '/api/inbox/google/callback',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInternalSuppressionsReconcileRoute =
+  ApiInternalSuppressionsReconcileRouteImport.update({
+    id: '/api/internal/suppressions/reconcile',
+    path: '/api/internal/suppressions/reconcile',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiMcpOauthAuthorizeRoute = ApiMcpOauthAuthorizeRouteImport.update({
   id: '/oauth/authorize',
   path: '/oauth/authorize',
@@ -221,6 +241,11 @@ const ApiSupportEmailAgentmailRoute =
     path: '/api/support/email/agentmail',
     getParentRoute: () => rootRouteImport,
   } as any)
+const PFSlugConfirmRoute = PFSlugConfirmRouteImport.update({
+  id: '/confirm',
+  path: '/confirm',
+  getParentRoute: () => PFSlugRoute,
+} as any)
 const ApiInboxEmailProviderMailboxIdRoute =
   ApiInboxEmailProviderMailboxIdRouteImport.update({
     id: '/api/inbox/email/$provider/$mailboxId',
@@ -256,13 +281,17 @@ export interface FileRoutesByFullPath {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesByTo {
@@ -293,13 +322,17 @@ export interface FileRoutesByTo {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesById {
@@ -331,13 +364,17 @@ export interface FileRoutesById {
   '/api/oidc/userinfo': typeof ApiOidcUserinfoRoute
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
+  '/p/f/$slug': typeof PFSlugRouteWithChildren
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
+  '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRouteTypes {
@@ -370,13 +407,17 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/p/f/$slug'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/p/f/$slug/confirm'
     | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -407,13 +448,17 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/p/f/$slug'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/p/f/$slug/confirm'
     | '/api/inbox/email/$provider/$mailboxId'
   id:
     | '__root__'
@@ -444,13 +489,17 @@ export interface FileRouteTypes {
     | '/api/oidc/userinfo'
     | '/api/slack/events'
     | '/api/slack/interactions'
+    | '/p/f/$slug'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
+    | '/p/f/$slug/confirm'
     | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesById: FileRoutesById
 }
@@ -480,8 +529,11 @@ export interface RootRouteChildren {
   ApiOidcUserinfoRoute: typeof ApiOidcUserinfoRoute
   ApiSlackEventsRoute: typeof ApiSlackEventsRoute
   ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
+  PFSlugRoute: typeof PFSlugRouteWithChildren
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
+  ApiInboxGmailPushRoute: typeof ApiInboxGmailPushRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
+  ApiInternalSuppressionsReconcileRoute: typeof ApiInternalSuppressionsReconcileRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
   ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
@@ -678,6 +730,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSlackInteractionsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/p/f/$slug': {
+      id: '/p/f/$slug'
+      path: '/p/f/$slug'
+      fullPath: '/p/f/$slug'
+      preLoaderRoute: typeof PFSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/calendar/feeds/$token': {
       id: '/api/calendar/feeds/$token'
       path: '/api/calendar/feeds/$token'
@@ -685,11 +744,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCalendarFeedsTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/inbox/gmail/push': {
+      id: '/api/inbox/gmail/push'
+      path: '/api/inbox/gmail/push'
+      fullPath: '/api/inbox/gmail/push'
+      preLoaderRoute: typeof ApiInboxGmailPushRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/inbox/google/callback': {
       id: '/api/inbox/google/callback'
       path: '/api/inbox/google/callback'
       fullPath: '/api/inbox/google/callback'
       preLoaderRoute: typeof ApiInboxGoogleCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/internal/suppressions/reconcile': {
+      id: '/api/internal/suppressions/reconcile'
+      path: '/api/internal/suppressions/reconcile'
+      fullPath: '/api/internal/suppressions/reconcile'
+      preLoaderRoute: typeof ApiInternalSuppressionsReconcileRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/mcp/oauth/authorize': {
@@ -726,6 +799,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/api/support/email/agentmail'
       preLoaderRoute: typeof ApiSupportEmailAgentmailRouteImport
       parentRoute: typeof rootRouteImport
+    }
+    '/p/f/$slug/confirm': {
+      id: '/p/f/$slug/confirm'
+      path: '/confirm'
+      fullPath: '/p/f/$slug/confirm'
+      preLoaderRoute: typeof PFSlugConfirmRouteImport
+      parentRoute: typeof PFSlugRoute
     }
     '/api/inbox/email/$provider/$mailboxId': {
       id: '/api/inbox/email/$provider/$mailboxId'
@@ -778,6 +858,17 @@ const ApiMcpRouteChildren: ApiMcpRouteChildren = {
 const ApiMcpRouteWithChildren =
   ApiMcpRoute._addFileChildren(ApiMcpRouteChildren)
 
+interface PFSlugRouteChildren {
+  PFSlugConfirmRoute: typeof PFSlugConfirmRoute
+}
+
+const PFSlugRouteChildren: PFSlugRouteChildren = {
+  PFSlugConfirmRoute: PFSlugConfirmRoute,
+}
+
+const PFSlugRouteWithChildren =
+  PFSlugRoute._addFileChildren(PFSlugRouteChildren)
+
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   ModuleRoute: ModuleRoute,
@@ -806,8 +897,11 @@ const rootRouteChildren: RootRouteChildren = {
   ApiOidcUserinfoRoute: ApiOidcUserinfoRoute,
   ApiSlackEventsRoute: ApiSlackEventsRoute,
   ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
+  PFSlugRoute: PFSlugRouteWithChildren,
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
+  ApiInboxGmailPushRoute: ApiInboxGmailPushRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
+  ApiInternalSuppressionsReconcileRoute: ApiInternalSuppressionsReconcileRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
   ApiInboxEmailProviderMailboxIdRoute: ApiInboxEmailProviderMailboxIdRoute,

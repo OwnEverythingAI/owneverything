@@ -23,6 +23,7 @@ export interface DirectOAuthProviderConfig {
   extraAuthParams?: Readonly<Record<string, string>>;
   allowLoopbackHttp?: boolean;
   allowPrivateNetwork?: boolean;
+  allowHttp?: boolean;
 }
 
 export interface NangoOAuthBrokerConfig {
@@ -31,6 +32,7 @@ export interface NangoOAuthBrokerConfig {
   connectSessionUrl?: string;
   allowLoopbackHttp?: boolean;
   allowPrivateNetwork?: boolean;
+  allowHttp?: boolean;
 }
 
 const DirectTokenResponse = z.object({
@@ -82,11 +84,16 @@ export interface OAuthBrokerFetchOptions {
 }
 
 function outboundOptionsFor(
-  flags: { allowLoopbackHttp?: boolean; allowPrivateNetwork?: boolean },
+  flags: {
+    allowLoopbackHttp?: boolean;
+    allowPrivateNetwork?: boolean;
+    allowHttp?: boolean;
+  },
   fetchOrOptions?: typeof fetch | OAuthBrokerFetchOptions,
 ): OutboundUrlOptions & { fetcher?: typeof fetch } {
   const allowLoopbackHttp = flags.allowLoopbackHttp ?? false;
   const allowPrivateNetwork = flags.allowPrivateNetwork ?? false;
+  const allowHttp = flags.allowHttp ?? false;
   const fetcher =
     typeof fetchOrOptions === "function" ? fetchOrOptions : fetchOrOptions?.fetch;
   const resolveDns =
@@ -94,7 +101,7 @@ function outboundOptionsFor(
   return {
     allowLoopbackHttp,
     allowPrivateNetwork,
-    allowHttp: allowLoopbackHttp || allowPrivateNetwork,
+    allowHttp,
     ...(fetcher ? { fetcher } : {}),
     ...(resolveDns ? { resolveDns } : {}),
   };

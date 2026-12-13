@@ -211,6 +211,26 @@ To add Reports ([guide](../../docs/reports.md)):
    `src/composition/installation.ts`. Reports has no migrations or events; a
    report whose module you leave out is hidden.
 
+To add Capture (public lead forms, double opt-in, and UTM attribution):
+
+1. Add `"@owneverything/mod-capture": "workspace:*"` (or the exact platform
+   version) to `package.json`.
+2. Append `createCaptureServerPlugin({ rolePermissions, tokenSecret, publicBaseUrl })`
+   from `@owneverything/mod-capture/server` to `plugins` in
+   `src/composition/server.ts` (before `createAutomationsPlugin`). Grant
+   `capture:read` to every role and `capture:write` to owners and editors. Never
+   grant `capture:ingest` or `capture:confirm` to a role.
+3. Append `webModule` from `@owneverything/mod-capture/web` in
+   `src/composition/web.ts`; add `"capture"` and `events` from
+   `@owneverything/mod-capture` to `src/composition/installation.ts` and
+   `scripts/api-snapshot.ts`.
+4. Add `src/routes/p.f.$slug.ts` and `src/routes/p.f.$slug.confirm.ts` backed
+   by `createCapturePublicHandler` from `@owneverything/mod-capture/public`
+   using server-bound `organizationId` and `OWNEVERYTHING_PUBLIC_URL`, as
+   `apps/web/src/server/capture.ts` does. Set `OWNEVERYTHING_TRUST_FLY_IP=1`,
+   `OWNEVERYTHING_TRUST_REAL_IP=1`, or `OWNEVERYTHING_TRUST_FORWARDED_FOR=1`
+   when running behind a reverse proxy to enable per-IP rate-limit buckets.
+
 ## Independent plugin packages
 
 For separately released plugins, use `plugins.json` and `pnpm plugins prepare`

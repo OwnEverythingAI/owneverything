@@ -55,6 +55,7 @@ import {
 import { installLists } from "./lists.ts";
 import { installCsv } from "./csv.ts";
 import { installEnrichment } from "./enrichment.ts";
+import { installIngest } from "./ingest.ts";
 import {
   companyColumns,
   companyProfileJoin,
@@ -127,6 +128,7 @@ export function registerCrmActions(
   installLists(install);
   installCsv(install);
   installEnrichment(install);
+  installIngest(install);
   const changed = (ctx: ActionContext, entity: string, record: { id: string; version: number }) =>
     publishChanged(bus, ctx, entity, record);
   async function checkCompany(context: ActionContext, id: string | null) {

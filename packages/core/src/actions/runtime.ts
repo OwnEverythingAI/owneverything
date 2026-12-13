@@ -366,6 +366,10 @@ export class ActionRuntime {
     const onAbort = (fn: (tx: DbExecutor) => Promise<void>) => {
       abortHooks.push(fn);
     };
+    const commitHooks: Array<() => void | Promise<void>> = [];
+    const onCommit = (fn: () => void | Promise<void>) => {
+      commitHooks.push(fn);
+    };
     let replayed = false;
     let pendingApprovalId: string | undefined;
     let committedTouched: RecordReference[] = [];
@@ -374,6 +378,7 @@ export class ActionRuntime {
       result = await this.db.transaction(
         async (tx) => {
           abortHooks.length = 0;
+          commitHooks.length = 0;
           replayed = false;
           pendingApprovalId = undefined;
           committedTouched = [];
@@ -617,7 +622,7 @@ export class ActionRuntime {
             tx,
             ...(idempotencyKey ? { receiptKey: idempotencyKey } : {}),
             ...(action.mutation && idempotencyKey ? { touch } : {}),
-            ...(action.mutation ? { onAbort } : {}),
+            ...(action.mutation ? { onAbort, onCommit } : {}),
           });
           if (action.mutation && idempotencyKey)
             await tx.insert(actionReceipts).values({
@@ -655,6 +660,15 @@ export class ActionRuntime {
         }
       }
       throw error;
+    }
+    if (!replayed && commitHooks.length > 0) {
+      for (const hook of commitHooks) {
+        try {
+          await hook();
+        } catch {
+          // Best effort: transaction already committed.
+        }
+      }
     }
     if (
       !replayed &&

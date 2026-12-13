@@ -14,7 +14,7 @@ export const EmailAddress = z
   .max(254)
   .refine((value) => !/[\r\n]/.test(value), "Use one address on one line");
 /** An RFC 5322 Message-ID or a provider's own message ID. */
-const MessageId = z
+export const MessageId = z
   .string()
   .min(1)
   .max(998)

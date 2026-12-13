@@ -5,11 +5,13 @@ import {
   EmailSendReceipt,
   OutboundEmail,
 } from "@owneverything/contracts";
-import type {
-  ActionRuntime,
-  Db,
-  PortRegistry,
-  Principal,
+import {
+  assertSendBarrierCleared,
+  isRecipientSuppressedByReplay,
+  type ActionRuntime,
+  type Db,
+  type PortRegistry,
+  type Principal,
 } from "@owneverything/core";
 import { readSupportEmailSettings, SUPPORT_EMAIL_WORKER } from "./email.ts";
 import { ReplyClaim } from "./email-worker-actions.ts";
@@ -29,6 +31,7 @@ export async function runSupportEmailOnce(
   organizationId: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
+  await assertSendBarrierCleared(platform.db, organizationId);
   const adapter = platform.ports.get(EmailOutboundPort);
   if (!adapter) return false;
   const principal: Principal = {
@@ -57,6 +60,34 @@ export async function runSupportEmailOnce(
   }
   if (!apiKey || !message) {
     await call("support.email.finish", { ...claim, outcome: "blocked" });
+    return true;
+  }
+  let suppressed = false;
+  try {
+    suppressed = await isRecipientSuppressedByReplay(
+      platform.db,
+      organizationId,
+      message.to,
+      {
+        scopes: ["outbound"],
+        reasons: ["hard_bounce", "complaint"],
+        matchMode: "any",
+      },
+    );
+  } catch {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "deferred",
+      reason: "Pre-send suppression check failed; deferred before submission.",
+    });
+    return false;
+  }
+  if (suppressed) {
+    await call("support.email.finish", {
+      ...claim,
+      outcome: "blocked",
+      reason: "Recipient suppressed by replayed suppression list.",
+    });
     return true;
   }
   let sent: Awaited<ReturnType<typeof adapter.send>>;

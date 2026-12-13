@@ -98,6 +98,7 @@ export const createSupportServerPlugin = (
       description: "Send queued Support email replies.",
       idleIntervalMs: 2000,
       busyIntervalMs: 250,
+      requiresSendBarrierClear: true,
       readiness({ ports }) {
         if (!config.rolePermissions)
           return {

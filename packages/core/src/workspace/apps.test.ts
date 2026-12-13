@@ -71,9 +71,10 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "reports",
     "automations",
     "remote-plugins",
+    "capture",
     "billing",
   ]);
-  assert.equal(APP_CATALOG.length, 15);
+  assert.equal(APP_CATALOG.length, 16);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -398,11 +399,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 11 catalog disabled (including remote-plugins and billing).
+      // 1. Fresh org defaults: 4 starter enabled, 12 catalog disabled (including remote-plugins, capture, and billing).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 15);
+      assert.equal(initial.length, 16);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
@@ -1093,6 +1094,9 @@ test(
         { appId: "calendar", defaults: { defaultTimeZone: "Mars/Olympus" } },
         { appId: "github", defaults: { defaultOwner: "bad/owner" } },
         { appId: "automations", defaults: { maxConcurrentRuns: "101" } },
+        { appId: "capture", defaults: { defaultConfirmationFrom: "noreply@example.com" } },
+        { appId: "capture", defaults: { allowedRedirectHosts: "cal.example.com" } },
+        { appId: "capture", defaults: { turnstileSecretKey: "nope" } },
         { appId: "billing", defaults: { emailFromAddress: "billing@example.com" } },
         { appId: "billing", clearKeys: ["emailFromAddress"] },
         { appId: "billing", defaults: { emailApiKey: "nope" } },

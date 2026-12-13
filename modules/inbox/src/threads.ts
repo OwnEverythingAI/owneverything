@@ -187,8 +187,9 @@ export function installThreads({
       await threadForActor(i.id, c);
     },
     handler: async (i, c) => {
-      const { t } = await threadForActor(i.id, c);
+      const { t, m } = await threadForActor(i.id, c);
       return {
+        mailboxProvider: m.provider,
         thread: InboxThread.parse(t),
         messages: (
           await c.tx

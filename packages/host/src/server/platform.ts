@@ -21,6 +21,7 @@ import {
   inspectWorkerLoops,
   runWorkerLoopsOnce,
   isAppEnabled,
+  isSendBarrierBlocked,
   listEnabledAppIds,
   withMigrationsDir,
   type CommittedMutationEvent,
@@ -593,13 +594,28 @@ export function createPlatform(
         }
         entry.wakeRequested = false;
 
-        const enabled = await isPluginEnabledCached(
-          organizationId,
-          entry.loop.plugin,
-        );
+        let enabled: boolean;
+        try {
+          enabled = await isPluginEnabledCached(
+            organizationId,
+            entry.loop.plugin,
+          );
+        } catch (error) {
+          console.error(
+            `Worker loop ${entry.loop.plugin}:${entry.loop.id} enablement check failed; will retry`,
+            error instanceof Error ? error.message : "unknown error",
+          );
+          armLoopTimer(
+            entry,
+            controller,
+            clampDelayMs(Date.now() + entry.loop.idleIntervalMs),
+          );
+          break;
+        }
         if (!enabled) {
           entry.lastWarning = null;
           entry.consecutiveEmptyImmediateWakes = 0;
+          if (entry.wakeRequested) continue;
           break;
         }
 
@@ -614,7 +630,41 @@ export function createPlatform(
             );
           }
           entry.consecutiveEmptyImmediateWakes = 0;
+          if (entry.wakeRequested) continue;
           break;
+        }
+        if (entry.loop.requiresSendBarrierClear) {
+          let barrierBlocked = true;
+          try {
+            barrierBlocked = await isSendBarrierBlocked(
+              connection.db,
+              organizationId,
+            );
+          } catch (error) {
+            console.error(
+              `Worker loop ${entry.loop.plugin}:${entry.loop.id} send barrier check failed; will retry`,
+              error instanceof Error ? error.message : "unknown error",
+            );
+            armLoopTimer(
+              entry,
+              controller,
+              clampDelayMs(Date.now() + entry.loop.idleIntervalMs),
+            );
+            break;
+          }
+          if (barrierBlocked) {
+            const barrierReason =
+              "Send barrier active pending suppression reconciliation";
+            if (entry.lastWarning !== barrierReason) {
+              entry.lastWarning = barrierReason;
+              console.warn(
+                `Worker loop ${entry.loop.plugin}:${entry.loop.id} paused: ${barrierReason}`,
+              );
+            }
+            entry.consecutiveEmptyImmediateWakes = 0;
+            if (entry.wakeRequested) continue;
+            break;
+          }
         }
         entry.lastWarning = null;
 
@@ -849,6 +899,22 @@ export function createPlatform(
         wakeSpecificLoop("workspace:notification-delivery");
         continue;
       }
+      if (actionName === "inbox.gmail.notifyPush") {
+        const triggered = (event.result as { triggered?: unknown } | null)
+          ?.triggered;
+        if (typeof triggered === "number" && triggered > 0) {
+          wakeSpecificLoop("inbox:mailbox-sync");
+        }
+        continue;
+      }
+      if (actionName === "workspace.suppression.reconcile") {
+        for (const entry of eventLoops.values()) {
+          if (entry.loop.requiresSendBarrierClear) {
+            wakeSpecificLoop(`${entry.loop.plugin}:${entry.loop.id}`);
+          }
+        }
+        continue;
+      }
       if (
         event.action === "agents.run.trigger" &&
         actionName === "agents.run.trigger" &&
@@ -985,6 +1051,20 @@ export function createPlatform(
                 }
                 return;
               }
+              if (
+                loop.requiresSendBarrierClear &&
+                (await isSendBarrierBlocked(connection.db, organizationId))
+              ) {
+                const barrierReason =
+                  "Send barrier active pending suppression reconciliation";
+                if (lastWarning !== barrierReason) {
+                  lastWarning = barrierReason;
+                  console.warn(
+                    `Worker loop ${loop.plugin}:${loop.id} paused: ${barrierReason}`,
+                  );
+                }
+                return;
+              }
               lastWarning = null;
               const worked = await loop.runOnce({
                 db: connection.db,
@@ -1047,6 +1127,23 @@ export function createPlatform(
       eventLoops.clear();
       await Promise.allSettled([...workerInFlight]);
       invalidateEnabledApps();
+    },
+    wakeRequiresSendBarrierClear(organizationId: string) {
+      if (
+        !workerModeActive ||
+        workerOrgId !== organizationId ||
+        !workerStopController ||
+        workerStopController.signal.aborted
+      ) {
+        return;
+      }
+      const activeLoopKey = activeWorkerLoopStorage.getStore();
+      for (const entry of eventLoops.values()) {
+        if (!entry.loop.requiresSendBarrierClear) continue;
+        const key = `${entry.loop.plugin}:${entry.loop.id}`;
+        if (key === activeLoopKey) continue;
+        triggerLoop(entry, workerStopController);
+      }
     },
   };
   return {
