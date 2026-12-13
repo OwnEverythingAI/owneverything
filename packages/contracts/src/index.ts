@@ -53,4 +53,5 @@ export * from "./approvals.ts";
 export * from "./connections.ts";
 export * from "./scm.ts";
 export * from "./payments.ts";
+export * from "./suppressions.ts";
 export * from "./catalog/index.ts";

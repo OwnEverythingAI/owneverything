@@ -8,11 +8,13 @@ import {
   OutboundEmail,
   type EmailOutbound,
 } from "@owneverything/contracts";
-import type {
-  ActionRuntime,
-  Db,
-  PortRegistry,
-  Principal,
+import {
+  assertSendBarrierCleared,
+  isRecipientSuppressedByReplay,
+  type ActionRuntime,
+  type Db,
+  type PortRegistry,
+  type Principal,
 } from "@owneverything/core";
 import { mailboxes, replies, threads } from "./schema.ts";
 import { credentialKey, openCredential } from "./credentials.ts";
@@ -41,6 +43,7 @@ export async function runInboxOnce(
     gmailWatchRenewBeforeMs?: number;
   } = {},
 ): Promise<boolean> {
+  await assertSendBarrierCleared(platform.db, organizationId);
   const gmailAdapter = platform.ports.get(InboxProviderPort);
   const agentMailAdapter = platform.ports.get(EmailOutboundPort);
   const resendAdapter = options.resendOutbound ?? resendEmailOutbound;
@@ -95,6 +98,48 @@ export async function runInboxOnce(
           ),
         );
       if (!t) throw new Error("Thread unavailable");
+
+      const recipients = r.to
+        .split(",")
+        .map((addr) => addr.trim())
+        .filter(Boolean);
+      let suppressed = false;
+      try {
+        for (const recipient of recipients) {
+          if (
+            await isRecipientSuppressedByReplay(
+              platform.db,
+              organizationId,
+              recipient,
+              {
+                scopes: ["outbound"],
+                reasons: ["hard_bounce", "complaint"],
+                matchMode: "any",
+              },
+            )
+          ) {
+            suppressed = true;
+            break;
+          }
+        }
+      } catch {
+        await call("inbox.worker.finish", {
+          ...claim,
+          ok: false,
+          deferred: true,
+          error: "Pre-send suppression check failed; deferred before submission",
+        });
+        return false;
+      }
+      if (suppressed) {
+        await call("inbox.worker.finish", {
+          ...claim,
+          ok: false,
+          blocked: true,
+          error: "Recipient suppressed by replayed suppression list",
+        });
+        return true;
+      }
 
       if (m.provider === "gmail") {
         if (!gmailAdapter || !m.credential) {

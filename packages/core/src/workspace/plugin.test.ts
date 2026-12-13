@@ -113,6 +113,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
       ["workspace.externalLink.list", "connection:read", false],
       ["workspace.externalLink.upsert", "connection:manage", true],
       ["workspace.externalLink.delete", "connection:manage", true],
+      ["workspace.suppression.reconcile", "suppression:reconcile", true],
       ["workspace.notificationDelivery.enqueue", "notification:deliver", true],
       ["workspace.notificationDelivery.pending", "notification:deliver", false],
       ["workspace.notificationDelivery.claim", "notification:deliver", true],
@@ -143,6 +144,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
     "connection:read",
     "connection:manage",
     "personal-token:self",
+    "suppression:reconcile",
   ])
     assert.ok(workspaceManifest.permissions.includes(permission), permission);
 });

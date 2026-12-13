@@ -67,6 +67,7 @@ export function createInboxServerPlugin(
           "Synchronize connected mailboxes and send approved replies across configured email providers.",
         idleIntervalMs: 2000,
         busyIntervalMs: 250,
+        requiresSendBarrierClear: true,
         readiness({ ports }) {
           if (!encryptionKey) {
             return {

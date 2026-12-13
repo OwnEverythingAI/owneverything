@@ -1,6 +1,7 @@
 import { appIdForPlugin, type AppId } from "@owneverything/contracts";
 import type { ActionRuntime } from "../actions/runtime.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
+import { isSendBarrierBlocked } from "../security/send-barrier.ts";
 import { listEnabledAppIds } from "../workspace/apps.ts";
 import type { PortRegistry } from "./ports.ts";
 import type { PluginRegistry } from "./registry.ts";
@@ -42,6 +43,11 @@ export interface WorkerLoopDefinition {
   readonly idleIntervalMs?: number;
   /** Delay in ms after doing work before the next poll. Defaults to 250 (minimum 0). */
   readonly busyIntervalMs?: number;
+  /**
+   * When true, the worker loop is paused while `OWNEVERYTHING_SEND_BARRIER`
+   * requires suppression reconciliation for the workspace.
+   */
+  readonly requiresSendBarrierClear?: boolean;
   /**
    * Cross-plugin action names (e.g. `["workspace.externalTool.invoke"]`) that
    * enqueue work for this loop so `onMutationCommitted` (and approved
@@ -243,6 +249,32 @@ export async function runWorkerLoopsOnce(
         reason: readiness.reason,
       });
       continue;
+    }
+
+    if (loop.requiresSendBarrierClear) {
+      let blocked = true;
+      try {
+        blocked = await isSendBarrierBlocked(ctx.db, ctx.organizationId);
+      } catch (error) {
+        results.push({
+          plugin: loop.plugin,
+          id: loop.id,
+          appId,
+          status: "error",
+          reason: sanitizeLoopError(error),
+        });
+        continue;
+      }
+      if (blocked) {
+        results.push({
+          plugin: loop.plugin,
+          id: loop.id,
+          appId,
+          status: "skipped_unconfigured",
+          reason: "Send barrier active pending suppression reconciliation",
+        });
+        continue;
+      }
     }
 
     try {

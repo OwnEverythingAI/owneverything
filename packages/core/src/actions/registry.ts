@@ -51,6 +51,11 @@ export interface ActionContext extends Principal {
    * handler execution in `ActionRuntime.execute`; never available to `authorize`.
    */
   onAbort?(fn: (tx: DbExecutor) => Promise<void>): void;
+  /**
+   * Registers a best-effort callback to run strictly AFTER the enclosing
+   * mutation transaction commits (never executed if rolled back or replayed).
+   */
+  onCommit?(fn: () => void | Promise<void>): void;
   /** Retry receipt key of the enclosing mutation. Never supplied by action input. */
   receiptKey?: string;
   /**

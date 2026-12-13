@@ -990,7 +990,8 @@
         "workspace.notificationDelivery.pending",
         "workspace.personalToken.issue",
         "workspace.personalToken.list",
-        "workspace.personalToken.revoke"
+        "workspace.personalToken.revoke",
+        "workspace.suppression.reconcile"
       ],
       "entities": [
         "customer",
@@ -1019,7 +1020,8 @@
         "person:read",
         "person:write",
         "personal-token:self",
-        "record-activity:read"
+        "record-activity:read",
+        "suppression:reconcile"
       ],
       "provides": [],
       "publishes": [
@@ -50339,6 +50341,10 @@
             "minimum": -9007199254740991,
             "type": "integer"
           },
+          "deferred": {
+            "default": false,
+            "type": "boolean"
+          },
           "error": {
             "maxLength": 500,
             "type": "string"
@@ -82435,9 +82441,14 @@
             "enum": [
               "sent",
               "blocked",
+              "deferred",
               "rejected",
               "failed"
             ],
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
             "type": "string"
           },
           "receipt": {
@@ -123966,6 +123977,133 @@
         "type": "object"
       },
       "permission": "personal-token:self"
+    },
+    "workspace.suppression.reconcile": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "barrierId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "finalize": {
+            "default": true,
+            "type": "boolean"
+          },
+          "suppressions": {
+            "default": [],
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "channel": {
+                  "enum": [
+                    "email"
+                  ],
+                  "type": "string"
+                },
+                "createdAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "matchKind": {
+                  "enum": [
+                    "address",
+                    "domain"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "enum": [
+                    "unsubscribe",
+                    "hard_bounce",
+                    "complaint"
+                  ],
+                  "type": "string"
+                },
+                "scope": {
+                  "enum": [
+                    "marketing_all",
+                    "outbound",
+                    "broadcast"
+                  ],
+                  "type": "string"
+                },
+                "sourceEventId": {
+                  "maxLength": 300,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "targetNormalized": {
+                  "maxLength": 320,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "channel",
+                "createdAt",
+                "matchKind",
+                "reason",
+                "scope",
+                "sourceEventId",
+                "targetNormalized"
+              ],
+              "type": "object"
+            },
+            "maxItems": 1000,
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "barrierCleared": {
+            "type": "boolean"
+          },
+          "barrierId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "insertedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "const": true,
+            "type": "boolean"
+          },
+          "portAppliedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "replayedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "barrierCleared",
+          "barrierId",
+          "insertedCount",
+          "ok",
+          "portAppliedCount",
+          "replayedCount"
+        ],
+        "type": "object"
+      },
+      "permission": "suppression:reconcile"
     }
   },
   "attributes": {},

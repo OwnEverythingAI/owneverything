@@ -269,9 +269,12 @@ export {
 } from "./security/outbound.ts";
 export {
   DEFAULT_SIGNATURE_SKEW_SECONDS,
+  signContextTimestampedHmac,
   signTimestampedHmac,
+  verifyContextTimestampedHmac,
   verifyTimestampedHmac,
   type TimestampedHmacScheme,
+  type VerifyContextTimestampedHmac,
   type VerifyTimestampedHmac,
 } from "./security/signatures.ts";
 export {
@@ -288,3 +291,31 @@ export {
   sealSecretRecord,
   openSecretRecord,
 } from "./security/credentials.ts";
+export {
+  parseSendBarrierEnv,
+  isSendBarrierBlocked,
+  assertSendBarrierCleared,
+  markSendBarrierClearedInMemory,
+  resetSendBarrierCacheForTests,
+  type ParsedSendBarrier,
+} from "./security/send-barrier.ts";
+export {
+  isValidSuppressionDomain,
+  isValidSuppressionEmail,
+  normalizeSuppressionTarget,
+  parseUnsubscribeSecrets,
+  signUnsubscribeToken,
+  verifyUnsubscribeToken,
+  UnsubscribeTokenClaims,
+  type ParsedUnsubscribeSecretRing,
+  type SignUnsubscribeTokenInput,
+  type VerifyUnsubscribeTokenResult,
+} from "./security/unsubscribe-token.ts";
+export {
+  sendBarrierResolutions,
+  workspaceReplayedSuppressions,
+} from "./workspace/suppression-schema.ts";
+export {
+  SUPPRESSION_RECONCILE,
+  isRecipientSuppressedByReplay,
+} from "./workspace/suppressions.ts";

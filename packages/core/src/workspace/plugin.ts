@@ -30,6 +30,7 @@ import { registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
 import { registerExternalAppActions } from "./external-apps.ts";
 import { registerExternalLinkActions } from "./external-links.ts";
+import { registerSuppressionActions } from "./suppressions.ts";
 
 /** People must still be members; service and agent principals are host-trusted. */
 async function liveMember(_input: unknown, ctx: ActionContext) {
@@ -105,6 +106,7 @@ export const workspacePlugin: ServerPlugin = {
     registerConnectionActions(actions, bus);
     registerExternalAppActions(actions, bus, ports);
     registerExternalLinkActions(actions);
+    registerSuppressionActions(actions, ports);
 
     // Out-of-app alerts for pending approvals (ADR 0063). The subscriber only
     // queues; the worker loop below makes the provider call. Without a

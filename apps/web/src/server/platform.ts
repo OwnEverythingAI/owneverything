@@ -8,6 +8,7 @@ import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
 import {
   nangoOAuthBrokerPlugin,
   parseEncryptionKey,
+  type NangoOAuthBrokerConfig,
   type OutboxOptions,
   type ServerPlugin,
 } from "@owneverything/core";
@@ -125,154 +126,272 @@ export function resolveInboxEncryptionKey(
   return undefined;
 }
 
-const inboxEncryptionKey = resolveInboxEncryptionKey();
-const inboxGoogleClientId =
-  process.env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_ID"]?.trim();
-const inboxGoogleClientSecret =
-  process.env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_SECRET"]?.trim();
-const inboxCallbackUrl = safePublicUrl(
-  process.env["OWNEVERYTHING_PUBLIC_URL"],
-  "/api/inbox/google/callback",
-);
-const inboxGmailPubSubTopic =
-  process.env["OWNEVERYTHING_INBOX_GMAIL_PUBSUB_TOPIC"]?.trim();
-const agentEncryptionKey =
-  process.env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
-const rawPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
-const captureTokenSecret = resolveCaptureTokenSecret();
-const capturePublicBaseUrl = resolveCapturePublicBaseUrl();
-const localPort = /^\d+$/.test(process.env["PORT"]?.trim() ?? "")
-  ? process.env["PORT"]!.trim()
-  : "3000";
-const remoteGatewayUrl = safePublicUrl(rawPublicUrl, "/api/mcp");
-const agentGatewayUrl =
-  remoteGatewayUrl ??
-  (!rawPublicUrl ? `http://127.0.0.1:${localPort}/api/mcp` : undefined);
-const localArtifactsEnv =
-  process.env["OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS"]?.trim();
-const agentMailApiUrl = process.env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
-const approvalsInboxUrl = safePublicUrl(rawPublicUrl, "/approvals");
-const nangoUrl = process.env["OWNEVERYTHING_NANGO_URL"]?.trim();
-const nangoSecretKey = process.env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
-const sandboxUrl = process.env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
-const sandboxToken = process.env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
-const allowInsecureSandboxHttp =
-  process.env["OWNEVERYTHING_SANDBOX_ALLOW_INSECURE_HTTP"] === "1" ||
-  process.env["NODE_ENV"] === "development" ||
-  process.env["NODE_ENV"] === "test";
+function isLoopbackBrokerHostname(hostname: string): boolean {
+  const normalized = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "::1" ||
+    /^127(?:\.\d{1,3}){3}$/.test(normalized)
+  );
+}
+
+function isPrivateLiteralIp(hostname: string): boolean {
+  const unbracketed = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(unbracketed)) {
+    const parts = unbracketed.split(".").map(Number);
+    if (parts.some((n) => n < 0 || n > 255)) return false;
+    const [a, b] = parts as [number, number, number, number];
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (unbracketed.includes(":")) {
+    const first = unbracketed.split(":")[0] ?? "";
+    if (/^f[cd][0-9a-f]{2}$/.test(first)) return true;
+  }
+  return false;
+}
+
+function buildOAuthBrokerConfig(
+  rawUrl: string | undefined,
+  rawSecretKey: string | undefined,
+  env: NodeJS.ProcessEnv,
+  envPrefix: "OWNEVERYTHING_OAUTH_BROKER_URL" | "OWNEVERYTHING_NANGO_URL",
+): NangoOAuthBrokerConfig | undefined {
+  if (!rawUrl || !rawSecretKey) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    console.warn(`Ignoring invalid ${envPrefix}: URL could not be parsed`);
+    return undefined;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    console.warn(`Ignoring ${envPrefix}: only https:// or http:// URLs are supported`);
+    return undefined;
+  }
+  if (parsed.username || parsed.password || !parsed.hostname) {
+    console.warn(`Ignoring ${envPrefix}: embedded credentials and empty hosts are disallowed`);
+    return undefined;
+  }
+
+  const allowInsecureHttp =
+    env["OWNEVERYTHING_OAUTH_BROKER_ALLOW_INSECURE_HTTP"] === "1";
+  const allowPrivateNetwork =
+    env["OWNEVERYTHING_OAUTH_BROKER_ALLOW_PRIVATE_NETWORK"] === "1";
+  const isLoopback = isLoopbackBrokerHostname(parsed.hostname);
+  const allowLoopbackHttp =
+    isLoopback && (allowInsecureHttp || env["NODE_ENV"] === "test");
+
+  if (parsed.protocol === "http:") {
+    if (isLoopback) {
+      if (!allowLoopbackHttp) {
+        console.warn(
+          `Ignoring ${envPrefix} (${parsed.origin}): plain http:// loopback URLs require OWNEVERYTHING_OAUTH_BROKER_ALLOW_INSECURE_HTTP=1 outside tests`,
+        );
+        return undefined;
+      }
+    } else if (!allowInsecureHttp) {
+      console.warn(
+        `Ignoring ${envPrefix} (${parsed.origin}): HTTPS is required unless OWNEVERYTHING_OAUTH_BROKER_ALLOW_INSECURE_HTTP=1`,
+      );
+      return undefined;
+    }
+  }
+
+  if (isPrivateLiteralIp(parsed.hostname) && !allowPrivateNetwork) {
+    console.warn(
+      `Ignoring ${envPrefix} (${parsed.origin}): private-network targets require OWNEVERYTHING_OAUTH_BROKER_ALLOW_PRIVATE_NETWORK=1`,
+    );
+    return undefined;
+  }
+
+  return {
+    baseUrl: rawUrl,
+    secretKey: rawSecretKey,
+    allowLoopbackHttp,
+    allowPrivateNetwork,
+    allowHttp: allowInsecureHttp,
+  };
+}
+
+export function resolveOAuthBrokerConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): NangoOAuthBrokerConfig | undefined {
+  const brokerUrl = env["OWNEVERYTHING_OAUTH_BROKER_URL"]?.trim();
+  const brokerToken = env["OWNEVERYTHING_OAUTH_BROKER_TOKEN"]?.trim();
+  if (brokerUrl || brokerToken) {
+    return buildOAuthBrokerConfig(
+      brokerUrl,
+      brokerToken,
+      env,
+      "OWNEVERYTHING_OAUTH_BROKER_URL",
+    );
+  }
+  const nangoUrl = env["OWNEVERYTHING_NANGO_URL"]?.trim();
+  const nangoSecretKey = env["OWNEVERYTHING_NANGO_SECRET_KEY"]?.trim();
+  return buildOAuthBrokerConfig(
+    nangoUrl,
+    nangoSecretKey,
+    env,
+    "OWNEVERYTHING_NANGO_URL",
+  );
+}
+
+/**
+ * Build the default plugin list from an explicit environment object so tests
+ * and custom hosts can compose fresh platforms without relying on module-load
+ * `process.env` state.
+ */
+export function createDefaultPlugins(
+  env: NodeJS.ProcessEnv = process.env,
+): readonly ServerPlugin[] {
+  const inboxEncryptionKey = resolveInboxEncryptionKey(env);
+  const inboxGoogleClientId =
+    env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_ID"]?.trim();
+  const inboxGoogleClientSecret =
+    env["OWNEVERYTHING_INBOX_GOOGLE_CLIENT_SECRET"]?.trim();
+  const inboxCallbackUrl = safePublicUrl(
+    env["OWNEVERYTHING_PUBLIC_URL"],
+    "/api/inbox/google/callback",
+  );
+  const inboxGmailPubSubTopic =
+    env["OWNEVERYTHING_INBOX_GMAIL_PUBSUB_TOPIC"]?.trim();
+  const agentEncryptionKey =
+    env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
+  const rawPublicUrl = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
+  const captureTokenSecret = resolveCaptureTokenSecret(env);
+  const capturePublicBaseUrl = resolveCapturePublicBaseUrl(env);
+  const localPort = /^\d+$/.test(env["PORT"]?.trim() ?? "")
+    ? env["PORT"]!.trim()
+    : "3000";
+  const remoteGatewayUrl = safePublicUrl(rawPublicUrl, "/api/mcp");
+  const agentGatewayUrl =
+    remoteGatewayUrl ??
+    (!rawPublicUrl ? `http://127.0.0.1:${localPort}/api/mcp` : undefined);
+  const localArtifactsEnv =
+    env["OWNEVERYTHING_REMOTE_PLUGINS_LOCAL_ARTIFACTS"]?.trim();
+  const agentMailApiUrl = env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
+  const approvalsInboxUrl = safePublicUrl(rawPublicUrl, "/approvals");
+  const oauthBrokerConfig = resolveOAuthBrokerConfig(env);
+  const sandboxUrl = env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
+  const sandboxToken = env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
+  const allowInsecureSandboxHttp =
+    env["OWNEVERYTHING_SANDBOX_ALLOW_INSECURE_HTTP"] === "1" ||
+    env["NODE_ENV"] === "development" ||
+    env["NODE_ENV"] === "test";
+
+  return [
+    ...corePlugins,
+    crm,
+    projects,
+    // The role map lets the reply worker recheck a sender's grants (ADR 0080).
+    createSupportServerPlugin({ rolePermissions }),
+    // Support's mail transport. Keys are workspace settings, not environment;
+    // the optional URL only selects another AgentMail region.
+    agentMailPlugin(agentMailApiUrl ? { baseUrl: agentMailApiUrl } : {}),
+    documents,
+    messaging,
+    createMemoryServerPlugin({ rolePermissions }),
+    // Outbound Slack replies (ADR 0041): the bot token is injected here, never read by the adapter.
+    slackOutboundPlugin(
+      (() => {
+        const parsed = SlackOutboundConfig.safeParse({
+          teamId: env["OWNEVERYTHING_SLACK_TEAM_ID"],
+          botToken: env["OWNEVERYTHING_SLACK_BOT_TOKEN"],
+        });
+        return parsed.success ? parsed.data : undefined;
+      })(),
+    ),
+    // Slack approval cards (ADR 0063). The bot token is resolved from the
+    // workspace's active Slack connection via OAuthBrokerPort or a local
+    // botToken secret at send time, never from the environment.
+    slackApprovalDeliveryPlugin(
+      approvalsInboxUrl
+        ? { rolePermissions, inboxUrl: approvalsInboxUrl }
+        : undefined,
+    ),
+    ops,
+    github,
+    // Shared and personal calendars (ADR 0050). Feeds recheck the member's current role.
+    createCalendarServerPlugin({ rolePermissions }),
+    // Read-only operating reports over other modules' public read actions (ADR 0055).
+    reports,
+    createInboxServerPlugin({
+      rolePermissions,
+      ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),
+      ...(inboxGoogleClientId ? { googleClientId: inboxGoogleClientId } : {}),
+      ...(inboxCallbackUrl ? { callbackUrl: inboxCallbackUrl } : {}),
+      ...(inboxGmailPubSubTopic
+        ? { gmailPubSubTopic: inboxGmailPubSubTopic }
+        : {}),
+    }),
+    gmailInboxPlugin(
+      inboxGoogleClientId && inboxGoogleClientSecret
+        ? {
+            clientId: inboxGoogleClientId,
+            clientSecret: inboxGoogleClientSecret,
+          }
+        : undefined,
+    ),
+    createAgentsServerPlugin({
+      rolePermissions,
+      ...(agentEncryptionKey ? { encryptionKey: agentEncryptionKey } : {}),
+      ...(agentGatewayUrl ? { gatewayUrl: agentGatewayUrl } : {}),
+    }),
+    anthropicManagedAgentProviderPlugin(),
+    openAIManagedAgentProviderPlugin(),
+    googleManagedAgentProviderPlugin(),
+    openAICompatibleManagedAgentProviderPlugin(),
+    ollamaManagedAgentProviderPlugin(),
+    // Typed event-to-action rules (ADR 0043). They run with the responsible
+    // member's current grants from this role map.
+    createAutomationsPlugin({ rolePermissions, events: contractEvents }),
+    createCaptureServerPlugin({
+      rolePermissions,
+      ...(captureTokenSecret ? { tokenSecret: captureTokenSecret } : {}),
+      ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
+    }),
+    // Remote plugins (ADR 0044). The local subprocess adapter is for development
+    // only and is NOT isolation.
+    createRemotePluginsServerPlugin({
+      rolePermissions,
+      ...(remoteGatewayUrl ? { gatewayUrl: remoteGatewayUrl } : {}),
+      ...(agentGatewayUrl ? { externalAppGatewayUrl: agentGatewayUrl } : {}),
+    }),
+    localSubprocessRuntimePlugin(
+      localArtifactsEnv
+        ? {
+            artifacts: localArtifactsEnv
+              .split(",")
+              .map((path) => path.trim())
+              .filter(Boolean)
+              .map((path) => ({ path })),
+          }
+        : undefined,
+    ),
+    nangoOAuthBrokerPlugin(oauthBrokerConfig),
+    createCloudScriptRunnerPlugin({
+      ...(sandboxUrl ? { endpointUrl: sandboxUrl } : {}),
+      ...(sandboxToken ? { token: sandboxToken } : {}),
+      allowLoopbackHttp: allowInsecureSandboxHttp,
+      allowPrivateNetwork: allowInsecureSandboxHttp,
+      allowHttp: allowInsecureSandboxHttp,
+      useEnvAllowedPrivateHosts: true,
+    }),
+  ];
+}
 
 /**
  * One list for web, CLI and worker; customer hosts append their policy plugins here.
  * Core plugins (team, workspace) come first so modules can invoke `workspace.*` and `team.*`.
  */
-export const defaultPlugins: readonly ServerPlugin[] = [
-  ...corePlugins,
-  crm,
-  projects,
-  // The role map lets the reply worker recheck a sender's grants (ADR 0080).
-  createSupportServerPlugin({ rolePermissions }),
-  // Support's mail transport. Keys are workspace settings, not environment;
-  // the optional URL only selects another AgentMail region.
-  agentMailPlugin(agentMailApiUrl ? { baseUrl: agentMailApiUrl } : {}),
-  documents,
-  messaging,
-  createMemoryServerPlugin({ rolePermissions }),
-  // Outbound Slack replies (ADR 0041): the bot token is injected here, never read by the adapter.
-  slackOutboundPlugin(
-    (() => {
-      const parsed = SlackOutboundConfig.safeParse({
-        teamId: process.env["OWNEVERYTHING_SLACK_TEAM_ID"],
-        botToken: process.env["OWNEVERYTHING_SLACK_BOT_TOKEN"],
-      });
-      return parsed.success ? parsed.data : undefined;
-    })(),
-  ),
-  // Slack approval cards (ADR 0063). The bot token is resolved from the
-  // workspace's active Slack connection via OAuthBrokerPort or a local
-  // botToken secret at send time, never from the environment.
-  slackApprovalDeliveryPlugin(
-    approvalsInboxUrl
-      ? { rolePermissions, inboxUrl: approvalsInboxUrl }
-      : undefined,
-  ),
-  ops,
-  github,
-  // Shared and personal calendars (ADR 0050). Feeds recheck the member's current role.
-  createCalendarServerPlugin({ rolePermissions }),
-  // Read-only operating reports over other modules' public read actions (ADR 0055).
-  reports,
-  createInboxServerPlugin({
-    rolePermissions,
-    ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),
-    ...(inboxGoogleClientId ? { googleClientId: inboxGoogleClientId } : {}),
-    ...(inboxCallbackUrl ? { callbackUrl: inboxCallbackUrl } : {}),
-    ...(inboxGmailPubSubTopic
-      ? { gmailPubSubTopic: inboxGmailPubSubTopic }
-      : {}),
-  }),
-  gmailInboxPlugin(
-    inboxGoogleClientId && inboxGoogleClientSecret
-      ? {
-          clientId: inboxGoogleClientId,
-          clientSecret: inboxGoogleClientSecret,
-        }
-      : undefined,
-  ),
-  createAgentsServerPlugin({
-    rolePermissions,
-    ...(agentEncryptionKey ? { encryptionKey: agentEncryptionKey } : {}),
-    ...(agentGatewayUrl ? { gatewayUrl: agentGatewayUrl } : {}),
-  }),
-  anthropicManagedAgentProviderPlugin(),
-  openAIManagedAgentProviderPlugin(),
-  googleManagedAgentProviderPlugin(),
-  openAICompatibleManagedAgentProviderPlugin(),
-  ollamaManagedAgentProviderPlugin(),
-  // Typed event-to-action rules (ADR 0043). They run with the responsible
-  // member's current grants from this role map.
-  createAutomationsPlugin({ rolePermissions, events: contractEvents }),
-  createCaptureServerPlugin({
-    rolePermissions,
-    ...(captureTokenSecret ? { tokenSecret: captureTokenSecret } : {}),
-    ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
-  }),
-  // Remote plugins (ADR 0044). The local subprocess adapter is for development
-  // only and is NOT isolation.
-  createRemotePluginsServerPlugin({
-    rolePermissions,
-    ...(remoteGatewayUrl ? { gatewayUrl: remoteGatewayUrl } : {}),
-    ...(agentGatewayUrl ? { externalAppGatewayUrl: agentGatewayUrl } : {}),
-  }),
-  localSubprocessRuntimePlugin(
-    localArtifactsEnv
-      ? {
-          artifacts: localArtifactsEnv
-            .split(",")
-            .map((path) => path.trim())
-            .filter(Boolean)
-            .map((path) => ({ path })),
-        }
-      : undefined,
-  ),
-  nangoOAuthBrokerPlugin(
-    nangoUrl && nangoSecretKey
-      ? {
-          baseUrl: nangoUrl,
-          secretKey: nangoSecretKey,
-          allowLoopbackHttp: true,
-          allowPrivateNetwork: true,
-        }
-      : undefined,
-  ),
-  createCloudScriptRunnerPlugin({
-    ...(sandboxUrl ? { endpointUrl: sandboxUrl } : {}),
-    ...(sandboxToken ? { token: sandboxToken } : {}),
-    allowLoopbackHttp: allowInsecureSandboxHttp,
-    allowPrivateNetwork: allowInsecureSandboxHttp,
-    allowHttp: allowInsecureSandboxHttp,
-    useEnvAllowedPrivateHosts: true,
-  }),
-];
+export const defaultPlugins: readonly ServerPlugin[] = createDefaultPlugins(
+  process.env,
+);
 
 /** The customer composition root passes its own explicit list; later overrides must name their targets. */
 export function createPlatform(

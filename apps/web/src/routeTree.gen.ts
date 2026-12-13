@@ -39,6 +39,7 @@ import { Route as PFSlugRouteImport } from './routes/p.f.$slug'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
 import { Route as ApiInboxGmailPushRouteImport } from './routes/api.inbox.gmail.push'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
+import { Route as ApiInternalSuppressionsReconcileRouteImport } from './routes/api.internal.suppressions.reconcile'
 import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth.authorize'
 import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.register'
 import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.token'
@@ -202,6 +203,12 @@ const ApiInboxGoogleCallbackRoute = ApiInboxGoogleCallbackRouteImport.update({
   path: '/api/inbox/google/callback',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInternalSuppressionsReconcileRoute =
+  ApiInternalSuppressionsReconcileRouteImport.update({
+    id: '/api/internal/suppressions/reconcile',
+    path: '/api/internal/suppressions/reconcile',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiMcpOauthAuthorizeRoute = ApiMcpOauthAuthorizeRouteImport.update({
   id: '/oauth/authorize',
   path: '/oauth/authorize',
@@ -271,6 +278,7 @@ export interface FileRoutesByFullPath {
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
@@ -310,6 +318,7 @@ export interface FileRoutesByTo {
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
@@ -350,6 +359,7 @@ export interface FileRoutesById {
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
+  '/api/internal/suppressions/reconcile': typeof ApiInternalSuppressionsReconcileRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
   '/api/mcp/oauth/token': typeof ApiMcpOauthTokenRoute
@@ -391,6 +401,7 @@ export interface FileRouteTypes {
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
@@ -430,6 +441,7 @@ export interface FileRouteTypes {
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
@@ -469,6 +481,7 @@ export interface FileRouteTypes {
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
+    | '/api/internal/suppressions/reconcile'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
     | '/api/mcp/oauth/token'
@@ -507,6 +520,7 @@ export interface RootRouteChildren {
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
   ApiInboxGmailPushRoute: typeof ApiInboxGmailPushRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
+  ApiInternalSuppressionsReconcileRoute: typeof ApiInternalSuppressionsReconcileRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
   ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
@@ -724,6 +738,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiInboxGoogleCallbackRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/internal/suppressions/reconcile': {
+      id: '/api/internal/suppressions/reconcile'
+      path: '/api/internal/suppressions/reconcile'
+      fullPath: '/api/internal/suppressions/reconcile'
+      preLoaderRoute: typeof ApiInternalSuppressionsReconcileRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/mcp/oauth/authorize': {
       id: '/api/mcp/oauth/authorize'
       path: '/oauth/authorize'
@@ -859,6 +880,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
   ApiInboxGmailPushRoute: ApiInboxGmailPushRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
+  ApiInternalSuppressionsReconcileRoute: ApiInternalSuppressionsReconcileRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
   ApiInboxEmailProviderMailboxIdRoute: ApiInboxEmailProviderMailboxIdRoute,
