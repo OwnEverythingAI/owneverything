@@ -85,22 +85,30 @@ export function createResendEmailOutbound(
         return { status: "rejected", code: "invalid_request" };
       }
       const message = parsed.data;
+      const headers: Record<string, string> = {
+        ...(message.headers?.["List-Unsubscribe"]
+          ? { "List-Unsubscribe": message.headers["List-Unsubscribe"] }
+          : {}),
+        ...(message.headers?.["List-Unsubscribe-Post"]
+          ? { "List-Unsubscribe-Post": message.headers["List-Unsubscribe-Post"] }
+          : {}),
+        ...(message.inReplyTo
+          ? {
+              "In-Reply-To": message.inReplyTo,
+              References: [...message.references, message.inReplyTo]
+                .filter((id, index, all) => all.indexOf(id) === index)
+                .join(" "),
+            }
+          : {}),
+      };
       const body: Record<string, unknown> = {
         from: message.from,
         to: [message.to],
         subject: message.subject,
         text: message.text,
         ...(message.html ? { html: message.html } : {}),
-        ...(message.inReplyTo
-          ? {
-              headers: {
-                "In-Reply-To": message.inReplyTo,
-                References: [...message.references, message.inReplyTo]
-                  .filter((id, index, all) => all.indexOf(id) === index)
-                  .join(" "),
-              },
-            }
-          : {}),
+        ...(message.replyTo ? { reply_to: message.replyTo } : {}),
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
       };
 
       const timeout = AbortSignal.timeout(timeoutMs);

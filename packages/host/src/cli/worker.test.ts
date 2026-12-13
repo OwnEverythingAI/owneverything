@@ -130,8 +130,8 @@ test(
       assert.ok(Array.isArray(parsedNoOrg.failures));
       assert.equal(parsedNoOrg.organizationId, null);
       assert.equal(parsedNoOrg.embeddedWorker, true);
-      // Core's own delivery loop (ADR 0063) plus the two test loops.
-      assert.equal(parsedNoOrg.workers.length, 3);
+      // Core's delivery + email-reconcile loops plus the two test loops.
+      assert.equal(parsedNoOrg.workers.length, 4);
 
       const onceNoOrg = await captureLogs(() => runWorkerCli(host, ["once"]));
       const parsedOnceNoOrg = JSON.parse(onceNoOrg.join("\n"));
@@ -146,16 +146,18 @@ test(
       assert.equal(parsedStatus.organizationId, organizationId);
       assert.equal(parsedStatus.embeddedWorker, false);
       assert.deepEqual(
-        parsedStatus.workers.map((w: { plugin: string; enabled: boolean; ready: boolean }) => ({
+        parsedStatus.workers.map((w: { plugin: string; id: string; enabled: boolean; ready: boolean }) => ({
           plugin: w.plugin,
+          id: w.id,
           enabled: w.enabled,
           ready: w.ready,
         })),
         [
-          // Core is always enabled; without a delivery adapter its loop is unconfigured.
-          { plugin: "workspace", enabled: true, ready: false },
-          { plugin: "inbox", enabled: false, ready: false },
-          { plugin: "agents", enabled: true, ready: false },
+          // Core is always enabled; delivery needs an adapter while email-reconcile is ready.
+          { plugin: "workspace", id: "notification-delivery", enabled: true, ready: false },
+          { plugin: "workspace", id: "email-reconcile", enabled: true, ready: true },
+          { plugin: "inbox", id: "mailbox-sync", enabled: false, ready: false },
+          { plugin: "agents", id: "managed-agent", enabled: true, ready: false },
         ],
       );
 
@@ -164,14 +166,16 @@ test(
       assert.equal(inboxRuns, 0);
       assert.equal(agentRuns, 0);
       assert.deepEqual(
-        parsedOnce.workers.map((w: { plugin: string; status: string }) => ({
+        parsedOnce.workers.map((w: { plugin: string; id: string; status: string }) => ({
           plugin: w.plugin,
+          id: w.id,
           status: w.status,
         })),
         [
-          { plugin: "workspace", status: "skipped_unconfigured" },
-          { plugin: "inbox", status: "skipped_disabled" },
-          { plugin: "agents", status: "skipped_unconfigured" },
+          { plugin: "workspace", id: "notification-delivery", status: "skipped_unconfigured" },
+          { plugin: "workspace", id: "email-reconcile", status: "idle" },
+          { plugin: "inbox", id: "mailbox-sync", status: "skipped_disabled" },
+          { plugin: "agents", id: "managed-agent", status: "skipped_unconfigured" },
         ],
       );
 

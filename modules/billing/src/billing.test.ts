@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
 import {
+  AutomationApprovalPort,
   BillingInvoiceDetailView,
   BillingInvoicePage,
   BillingInvoiceView,
@@ -639,6 +640,8 @@ const rolePermissions = {
     "app:manage",
     "approval:read",
     "approval:manage",
+    "configuration:publish",
+    "email:manage",
     "billing:read",
     "billing:write",
     "billing:send",
@@ -700,6 +703,12 @@ function createPlatform(
     emailPort?: EmailOutbound;
     paymentsPort?: PaymentsProvider;
     stripeApiBaseUrl?: string;
+    automationStanding?: {
+      standing: (
+        tx: unknown,
+        input: { organizationId: string; automationId: string; retryKey: string },
+      ) => Promise<{ ok: true; responsibleMemberId: string; permissions: readonly string[] }>;
+    };
   } = {},
 ) {
   const plugins = new PluginRegistry();
@@ -713,7 +722,7 @@ function createPlatform(
   const execute: ActionRuntime["execute"] = (...args) =>
     runtime.execute(...args);
 
-  if (options.emailPort || options.paymentsPort) {
+  if (options.emailPort || options.paymentsPort || options.automationStanding) {
     plugins.register({
       name: "test-adapters",
       version: "0.5.0",
@@ -721,6 +730,7 @@ function createPlatform(
       provides: [
         ...(options.emailPort ? [EmailOutboundPort.key] : []),
         ...(options.paymentsPort ? [PaymentsProviderPort.key] : []),
+        ...(options.automationStanding ? [AutomationApprovalPort.key] : []),
       ],
     });
     if (options.emailPort) {
@@ -731,6 +741,13 @@ function createPlatform(
         "test-adapters",
         PaymentsProviderPort,
         options.paymentsPort,
+      );
+    }
+    if (options.automationStanding) {
+      ports.provide(
+        "test-adapters",
+        AutomationApprovalPort,
+        options.automationStanding,
       );
     }
   }
@@ -1406,6 +1423,19 @@ test(
         ownerPrincipal,
         randomUUID(),
       );
+      await platformWithPorts.runtime.execute(
+        "workspace.email.sender.register",
+        {
+          senderKey: "billing:default",
+          module: "billing",
+          fromAddress: "billing@example.test",
+          mailLane: "transactional",
+          providerKind: "custom",
+          transport: "email.outbound",
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
 
       const emailLoop = platformWithPorts.workers
         .list()
@@ -1966,6 +1996,19 @@ test(
       ownerPrincipal,
       randomUUID(),
     );
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
 
     const draft = BillingInvoiceView.parse(
       await platform.runtime.execute(
@@ -2085,6 +2128,19 @@ test(
       noProvOwner,
       randomUUID(),
     );
+    await platformNoProv.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      noProvOwner,
+      randomUUID(),
+    );
     const invNoProv = BillingInvoiceView.parse(
       await platformNoProv.runtime.execute(
         "billing.invoice.create",
@@ -2145,5 +2201,599 @@ test(
       }),
       null,
     );
+  },
+);
+
+test(
+  "billing.invoice.send enforces externalSend, approvalPreview, Personal AI / Four-Eyes / Automation approver attribution, send barrier claim gating, and registered transactional sender requirement",
+  { skip },
+  async () => {
+    const org = `billing-safety-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    const secondOwnerId = `owner2-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [
+      { id: ownerId, role: "owner" },
+      { id: secondOwnerId, role: "owner" },
+    ]);
+
+    const companyId = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: org, id: companyId, name: "Safety Co" });
+
+    let emailCalls = 0;
+    const emailPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        emailCalls += 1;
+        return {
+          status: "sent",
+          providerMessageId: `<safety-${randomUUID()}@mock.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      automationStanding: {
+        async standing() {
+          return {
+            ok: true,
+            responsibleMemberId: ownerId,
+            permissions: [...rolePermissions.owner],
+          };
+        },
+      },
+    });
+    const sendAction = platform.actions.get("billing.invoice.send");
+    assert.equal(sendAction?.externalSend, true);
+    assert.equal(sendAction?.alwaysRequireAgentApproval, true);
+    assert.equal(typeof sendAction?.approvalPreview, "function");
+
+    const ownerPrincipal: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const secondOwnerPrincipal: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: secondOwnerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiPrincipal: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: randomUUID(),
+          name: "Billing AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+    const automationPrincipal: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        automation: { id: "auto:billing-dunning", revisionId: randomUUID() },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_safety" },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    // 1. Personal AI send creates pending_approval with rich approvalPreview and attributes approver on execute
+    const invAi = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "ai-recipient@example.test",
+          lineItems: [{ description: "Retainer", quantity: 1, unitAmountMinor: 5000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const aiRetryKey = randomUUID();
+    const pendingAi = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invAi.id, createPaymentLink: false },
+        personalAiPrincipal,
+        aiRetryKey,
+      ),
+    );
+    const pendingAiReplay = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invAi.id, createPaymentLink: false },
+        personalAiPrincipal,
+        aiRetryKey,
+      ),
+    );
+    assert.equal(pendingAiReplay.approvalId, pendingAi.approvalId);
+    const aiApprovalRow = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingAi.approvalId },
+      ownerPrincipal,
+    )) as {
+      id: string;
+      version: number;
+      input: { expectedVersion?: number };
+      externalSend?: boolean;
+      summary?: {
+        record?: { module: string; type: string; id: string } | null;
+      } | null;
+      renderedPreview: {
+        sender: string;
+        recipient: string;
+        subject: string;
+        body: string;
+        bodyFormat: string;
+        mailLane: string;
+      } | null;
+    };
+    assert.equal(aiApprovalRow.externalSend, true);
+    assert.equal(aiApprovalRow.input.expectedVersion, invAi.version);
+    assert.ok(aiApprovalRow.renderedPreview);
+    assert.equal(aiApprovalRow.renderedPreview.sender, "billing@example.test");
+    assert.equal(aiApprovalRow.renderedPreview.recipient, "ai-recipient@example.test");
+    assert.equal(aiApprovalRow.renderedPreview.subject, `Invoice ${invAi.invoiceNumber}`);
+    assert.match(aiApprovalRow.renderedPreview.body, /Status: sent/);
+    assert.match(aiApprovalRow.renderedPreview.body, /\$50\.00/);
+    assert.equal(aiApprovalRow.renderedPreview.mailLane, "transactional");
+    assert.deepEqual(aiApprovalRow.summary?.record, {
+      module: "billing",
+      type: "invoice",
+      id: invAi.id,
+    });
+
+    // Editing a pending invoice approval cannot swap id or invoiceId
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.edit",
+          {
+            id: pendingAi.approvalId,
+            expectedVersion: aiApprovalRow.version,
+            input: { id: randomUUID(), createPaymentLink: false },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /Cannot swap target record identifier/.test(err.message),
+    );
+
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingAi.approvalId },
+      secondOwnerPrincipal,
+      randomUUID(),
+    );
+    const [invAiRow] = await connection.db
+      .select({
+        emailStatus: billingInvoices.emailStatus,
+        kind: billingInvoices.emailAttemptedByActorKind,
+        id: billingInvoices.emailAttemptedByActorId,
+      })
+      .from(billingInvoices)
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, invAi.id)));
+    assert.equal(invAiRow?.emailStatus, "queued");
+    assert.equal(invAiRow?.kind, "user");
+    assert.equal(invAiRow?.id, secondOwnerId);
+
+    // 2. Unregistered billing sender fails closed with sender_not_configured (no legacy fallback)
+    const emailLoop = platform.workers
+      .list()
+      .find((l) => l.plugin === "billing" && l.id === "email-deliveries")!;
+    const abort = new AbortController();
+    await emailLoop.runOnce({
+      db: connection.db,
+      runtime: platform.runtime,
+      ports: platform.ports,
+      organizationId: org,
+      signal: abort.signal,
+    });
+    assert.equal(emailCalls, 0);
+    const [invAiBlockedRow] = await connection.db
+      .select({
+        emailStatus: billingInvoices.emailStatus,
+        emailErrorCode: billingInvoices.emailErrorCode,
+      })
+      .from(billingInvoices)
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, invAi.id)));
+    assert.equal(invAiBlockedRow?.emailStatus, "blocked");
+    assert.equal(invAiBlockedRow?.emailErrorCode, "sender_not_configured");
+
+    // 3. Automation send intercepts into pending_approval when human confirmation is on,
+    //    rejects unapproved execution when off, and attributes approver once approved.
+    const invAuto = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "auto-recipient@example.test",
+          lineItems: [{ description: "Dunning", quantity: 1, unitAmountMinor: 3000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const pendingAuto = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invAuto.id, createPaymentLink: false },
+        automationPrincipal,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingAuto.approvalId },
+      secondOwnerPrincipal,
+      randomUUID(),
+    );
+    const [invAutoRow] = await connection.db
+      .select({
+        emailStatus: billingInvoices.emailStatus,
+        kind: billingInvoices.emailAttemptedByActorKind,
+        id: billingInvoices.emailAttemptedByActorId,
+      })
+      .from(billingInvoices)
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, invAuto.id)));
+    assert.equal(invAutoRow?.emailStatus, "queued");
+    assert.equal(invAutoRow?.kind, "user");
+    assert.equal(invAutoRow?.id, secondOwnerId);
+
+    // Register sender and verify send barrier prevents billing.email.claim from claiming queued invoices
+    await platform.runtime.execute(
+      "workspace.email.sender.register",
+      {
+        senderKey: "billing:default",
+        module: "billing",
+        fromAddress: "billing@example.test",
+        mailLane: "transactional",
+        providerKind: "custom",
+        transport: "email.outbound",
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    const prevBarrier = process.env["OWNEVERYTHING_SEND_BARRIER"];
+    const prevBarrierToken = process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+    process.env["OWNEVERYTHING_SEND_BARRIER"] = "pending_reconciliation";
+    delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+    try {
+      const claimResult = (await platform.runtime.execute(
+        "billing.email.claim",
+        {},
+        {
+          organizationId: org,
+          actor: { kind: "service", id: BILLING_EMAIL_WORKER },
+          permissions: ["billing:mail"],
+        },
+        randomUUID(),
+      )) as { claim: unknown };
+      assert.equal(claimResult.claim, null);
+    } finally {
+      if (prevBarrier === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER"];
+      else process.env["OWNEVERYTHING_SEND_BARRIER"] = prevBarrier;
+      if (prevBarrierToken === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+      else process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"] = prevBarrierToken;
+    }
+
+    // 4. Four-Eyes human send + Automation direct-send block when humanConfirmationForAiSends is off
+    const policyRev1 = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: true, humanConfirmationForAiSends: false },
+        expectedRevision: null,
+      },
+      ownerPrincipal,
+      randomUUID(),
+    )) as { revision: number };
+    const invFourEyes = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "foureyes@example.test",
+          lineItems: [{ description: "Audit", quantity: 1, unitAmountMinor: 4000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const pendingHuman = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invFourEyes.id, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingHuman.approvalId },
+      secondOwnerPrincipal,
+      randomUUID(),
+    );
+    const [invFourEyesRow] = await connection.db
+      .select({
+        kind: billingInvoices.emailAttemptedByActorKind,
+        id: billingInvoices.emailAttemptedByActorId,
+      })
+      .from(billingInvoices)
+      .where(and(eq(billingInvoices.organizationId, org), eq(billingInvoices.id, invFourEyes.id)));
+    assert.equal(invFourEyesRow?.kind, "user");
+    assert.equal(invFourEyesRow?.id, secondOwnerId);
+
+    const invAutoBlocked = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "auto-blocked@example.test",
+          lineItems: [{ description: "Blocked Auto", quantity: 1, unitAmountMinor: 1000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "billing.invoice.send",
+          { id: invAutoBlocked.id, createPaymentLink: false },
+          automationPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /Automation invoice sends require human confirmation/.test(err.message),
+    );
+
+    // 5. Approval binds invoice expectedVersion & payment-link preview note; post-request mutation blocks approval.
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: false, humanConfirmationForAiSends: true },
+        expectedRevision: policyRev1.revision,
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    const invMutate = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "mutate-guard@example.test",
+          lineItems: [{ description: "Link Item", quantity: 1, unitAmountMinor: 8000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    const pendingMutate = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invMutate.id, createPaymentLink: true },
+        personalAiPrincipal,
+        randomUUID(),
+      ),
+    );
+    const mutatePreviewRow = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingMutate.approvalId },
+      ownerPrincipal,
+    )) as {
+      version: number;
+      input: { expectedVersion?: number };
+      renderedPreview: { body: string } | null;
+    };
+    assert.equal(mutatePreviewRow.input.expectedVersion, invMutate.version);
+    assert.match(mutatePreviewRow.renderedPreview?.body ?? "", /Status: sent/);
+    assert.match(
+      mutatePreviewRow.renderedPreview?.body ?? "",
+      /Pay online: \(generated payment link will be included on send\)/,
+    );
+
+    // workspace.approval.edit substituting expectedVersion must fail with CONFLICT
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.edit",
+          {
+            id: pendingMutate.approvalId,
+            expectedVersion: mutatePreviewRow.version,
+            input: {
+              id: invMutate.id,
+              expectedVersion: invMutate.version + 99,
+              recipientEmail: "edited@example.test",
+            },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /expectedVersion/.test(err.message),
+    );
+
+    // workspace.approval.edit omitting expectedVersion preserves original bound expectedVersion
+    const editedKeepVersion = (await platform.runtime.execute(
+      "workspace.approval.edit",
+      {
+        id: pendingMutate.approvalId,
+        expectedVersion: mutatePreviewRow.version,
+        input: {
+          id: invMutate.id,
+          recipientEmail: "edited-safe@example.test",
+          createPaymentLink: true,
+        },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    )) as { version: number; input: { expectedVersion?: number } };
+    assert.equal(editedKeepVersion.input.expectedVersion, invMutate.version);
+
+    // Mutate invoice after preview/edit -> approve (even with inline input omitting expectedVersion)
+    // must still preserve bound expectedVersion and fail closed with CONFLICT.
+    await platform.runtime.execute(
+      "billing.invoice.update",
+      {
+        id: invMutate.id,
+        expectedVersion: invMutate.version,
+        recipientEmail: "hijacked@evil.test",
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    // Inline edit substituting a bumped expectedVersion must fail with CONFLICT
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          {
+            id: pendingMutate.approvalId,
+            input: {
+              id: invMutate.id,
+              expectedVersion: invMutate.version + 1,
+              recipientEmail: "override@evil.test",
+            },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /expectedVersion/.test(err.message),
+    );
+    // Inline edit omitting expectedVersion preserves bound expectedVersion and rejects mutated invoice
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          {
+            id: pendingMutate.approvalId,
+            input: {
+              id: invMutate.id,
+              recipientEmail: "inline-omit@example.test",
+            },
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /Invoice changed/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          { id: pendingMutate.approvalId },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // 6. Send barrier blocks billing.email.claim but NEVER blocks billing.paymentLink.claim (Stripe link generation).
+    const invLinkWhileBarrier = BillingInvoiceView.parse(
+      await platform.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "link-barrier@example.test",
+          lineItems: [{ description: "Stripe Link", quantity: 1, unitAmountMinor: 6000 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "billing.invoice.send",
+      { id: invLinkWhileBarrier.id, createPaymentLink: true },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: {
+          emailApiKey: "mail_key_safety",
+          providerApiKey: "sk_test_link_barrier",
+        },
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+    const prevBarrier2 = process.env["OWNEVERYTHING_SEND_BARRIER"];
+    const prevBarrierToken2 = process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+    process.env["OWNEVERYTHING_SEND_BARRIER"] = "pending_reconciliation";
+    delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+    try {
+      const emailClaimWhileBarrier = (await platform.runtime.execute(
+        "billing.email.claim",
+        {},
+        {
+          organizationId: org,
+          actor: { kind: "service", id: BILLING_EMAIL_WORKER },
+          permissions: ["billing:mail"],
+        },
+        randomUUID(),
+      )) as { claim: unknown };
+      assert.equal(emailClaimWhileBarrier.claim, null);
+
+      const linkClaimWhileBarrier = (await platform.runtime.execute(
+        "billing.paymentLink.claim",
+        {},
+        {
+          organizationId: org,
+          actor: { kind: "service", id: BILLING_PAYMENT_LINK_WORKER },
+          permissions: ["billing:mail"],
+        },
+        randomUUID(),
+      )) as { claim: { id: string; kind: string } | null };
+      assert.equal(linkClaimWhileBarrier.claim?.id, invLinkWhileBarrier.id);
+      assert.equal(linkClaimWhileBarrier.claim?.kind, "create");
+    } finally {
+      if (prevBarrier2 === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER"];
+      else process.env["OWNEVERYTHING_SEND_BARRIER"] = prevBarrier2;
+      if (prevBarrierToken2 === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+      else process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"] = prevBarrierToken2;
+    }
   },
 );

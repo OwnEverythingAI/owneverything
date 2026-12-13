@@ -13,12 +13,13 @@ import {
   ContactRecord,
   CrmList,
   DealRecord,
-  EmailDispatchPort,
+  EmailOutboundPort,
   PLUGIN_API_VERSION,
 } from "@owneverything/contracts";
 import {
   agentCallableActionsForPrincipal,
   coreSchema,
+  emailDispatches,
   personalAiCallableActionsForPrincipal,
   setWorkspaceAppEnabled,
   withMigrationAdvisoryLock,
@@ -201,9 +202,9 @@ test(
     })!;
 
     const sentUrls: string[] = [];
-    const mockDispatch: ServerPlugin = {
+    const mockOutbound: ServerPlugin = {
       manifest: {
-        name: "test-email-dispatch",
+        name: "test-email-outbound",
         version: "1.0.0",
         apiVersion: `^${PLUGIN_API_VERSION}`,
         entities: [],
@@ -211,17 +212,20 @@ test(
         publishes: [],
         subscribes: [],
         actions: [],
-        provides: [EmailDispatchPort.key],
+        provides: [EmailOutboundPort.key],
       },
       install({ ports }) {
-        ports.provide("test-email-dispatch", EmailDispatchPort, {
-          async checkSuppression() {
-            return { suppressed: false };
-          },
-          async dispatchTransactional(_db, input) {
-            const m = input.text.match(/https:\/\/[^\s]+/);
+        ports.provide("test-email-outbound", EmailOutboundPort, {
+          provider: "agentmail",
+          async send({ message }) {
+            const m = message.text.match(/https:\/\/[^\s]+/);
             if (m?.[0]) sentUrls.push(m[0]);
-            return { status: "sent", providerMessageId: `msg-${sentUrls.length}` };
+            return {
+              status: "sent",
+              providerMessageId: `msg-${sentUrls.length}`,
+              internetMessageId: null,
+              providerThreadId: null,
+            };
           },
         });
       },
@@ -240,7 +244,7 @@ test(
               tokenSecret,
               publicBaseUrl,
             }),
-            mockDispatch,
+            mockOutbound,
           ],
           enableApps: ["capture"],
         }),
@@ -361,6 +365,14 @@ test(
       await asOwner("workspace.app.configure", {
         appId: "capture",
         config: { defaultConfirmationFrom: "confirm@grow5.example.test" },
+      });
+      await asOwner("workspace.email.sender.register", {
+        senderKey: "capture:default",
+        module: "capture",
+        fromAddress: "confirm@grow5.example.test",
+        mailLane: "transactional",
+        providerKind: "agentmail",
+        transport: "email.outbound",
       });
 
       const trustedContact = ContactRecord.parse(
@@ -527,6 +539,114 @@ test(
           ),
         );
       assert.ok(outboxEvents.length >= 2);
+
+      // Verify workspacePlugin EmailDispatchPort routed DOI through GROW-1 chokepoint & email_dispatches
+      const dispatches = await platform.db
+        .select()
+        .from(emailDispatches)
+        .where(
+          and(
+            eq(emailDispatches.organizationId, organizationId),
+            eq(emailDispatches.sourceModule, "capture"),
+          ),
+        );
+      assert.equal(dispatches.length, 1);
+      assert.equal(dispatches[0]?.status, "accepted");
+      assert.equal(dispatches[0]?.mailLane, "transactional");
+      assert.equal(dispatches[0]?.recipientNormalized, "trusted.grace@example.test");
+
+      // Verify contact_suppressions (marketing_all) blocks capture DOI before sending via EmailOutboundPort
+      await asOwner("workspace.suppression.add", {
+        matchKind: "address",
+        target: "suppressed.doi@example.test",
+        scope: "marketing_all",
+        reason: "unsubscribe",
+      });
+      const suppressedSubRes = await handler.handleForm(
+        new Request("https://spoof.example/p/f/demo-doi", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "fly-client-ip": "198.51.100.3",
+          },
+          body: JSON.stringify({
+            email: "suppressed.doi@example.test",
+          }),
+        }),
+        doiForm.slug,
+      );
+      assert.equal(suppressedSubRes.status, 202);
+      const suppressedJson = (await suppressedSubRes.json()) as { submissionId: string };
+      const countBeforeSuppressed = sentUrls.length;
+      await loop.runOnce({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+        runtime: platform.runtime,
+        signal: new AbortController().signal,
+      });
+      assert.equal(sentUrls.length, countBeforeSuppressed);
+      const suppressedRecord = CaptureSubmissionRecord.parse(
+        await asOwner("capture.submission.get", { id: suppressedJson.submissionId }),
+      );
+      assert.equal(suppressedRecord.status, "suppressed");
+
+      // Verify send_barrier returns EmailDispatchStatus "deferred", keeps capture_verification_tokens
+      // in "pending" without burning finish receipt conflicts or re-charging anti-bombing caps
+      // across repeated barrier deferrals (DOI_FORM_ADDR_CAP_PER_24H = 2), and sends once cleared.
+      const deferredSubRes = await handler.handleForm(
+        new Request("https://spoof.example/p/f/demo-doi", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "fly-client-ip": "198.51.100.4",
+          },
+          body: JSON.stringify({
+            email: "deferred.doi@example.test",
+          }),
+        }),
+        doiForm.slug,
+      );
+      assert.equal(deferredSubRes.status, 202);
+      const deferredJson = (await deferredSubRes.json()) as { submissionId: string };
+      const prevBarrierEnv = process.env["OWNEVERYTHING_SEND_BARRIER"];
+      const prevBarrierTokenEnv = process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+      process.env["OWNEVERYTHING_SEND_BARRIER"] = "pending_reconciliation";
+      delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+      try {
+        const countBeforeBarrier = sentUrls.length;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const ranDuringBarrier = await loop.runOnce({
+            db: platform.db,
+            organizationId,
+            ports: platform.ports,
+            runtime: platform.runtime,
+            signal: new AbortController().signal,
+          });
+          assert.equal(ranDuringBarrier, false);
+          assert.equal(sentUrls.length, countBeforeBarrier);
+        }
+      } finally {
+        if (prevBarrierEnv === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER"];
+        else process.env["OWNEVERYTHING_SEND_BARRIER"] = prevBarrierEnv;
+        if (prevBarrierTokenEnv === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
+        else process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"] = prevBarrierTokenEnv;
+      }
+
+      const countBeforeClearRun = sentUrls.length;
+      const ranAfterBarrier = await loop.runOnce({
+        db: platform.db,
+        organizationId,
+        ports: platform.ports,
+        runtime: platform.runtime,
+        signal: new AbortController().signal,
+      });
+      assert.equal(ranAfterBarrier, true);
+      assert.equal(sentUrls.length, countBeforeClearRun + 1);
+      const sentAfterDefer = CaptureSubmissionRecord.parse(
+        await asOwner("capture.submission.get", { id: deferredJson.submissionId }),
+      );
+      assert.equal(sentAfterDefer.status, "pending_confirmation");
     } finally {
       await close();
     }

@@ -1,4 +1,9 @@
-import { PLUGIN_API_VERSION, type PluginManifest } from "@owneverything/contracts";
+import {
+  EmailDispatchPort,
+  PLUGIN_API_VERSION,
+  SuppressionReplayPort,
+  type PluginManifest,
+} from "@owneverything/contracts";
 
 /**
  * Core owns the shared company and person entities and the permission names
@@ -45,6 +50,9 @@ export const workspaceManifest: PluginManifest = {
     "connection:manage",
     "personal-token:self",
     "suppression:reconcile",
+    "email:read",
+    "email:manage",
+    "email:dispatch",
   ],
   publishes: [
     "workspace.agentCredential.changed",
@@ -60,8 +68,15 @@ export const workspaceManifest: PluginManifest = {
     "workspace.customRecord.changed",
     "workspace.approval.requested",
     "workspace.approval.resolved",
+    "workspace.approval.edited",
     "workspace.connection.changed",
     "workspace.external_tool.completed",
+    "workspace.suppression.added",
+    "workspace.suppression.revoked",
+    "workspace.email.sender.changed",
+    "workspace.email.sender.circuit_breaker_tripped",
+    "workspace.email.dispatch.uncertain",
+    "workspace.email.barrier.cleared",
   ],
   subscribes: ["workspace.approval.requested"],
   actions: [
@@ -133,9 +148,24 @@ export const workspaceManifest: PluginManifest = {
     "workspace.approval.count",
     "workspace.approval.approve",
     "workspace.approval.reject",
+    "workspace.approval.edit",
     "workspace.approval.batchApprove",
+    "workspace.approval.batchReject",
+    "workspace.approval.policy.get",
+    "workspace.approval.policy.publish",
     "workspace.approval.requestCheckpoint",
     "workspace.approval.claimResume",
+    "workspace.suppression.list",
+    "workspace.suppression.check",
+    "workspace.suppression.add",
+    "workspace.suppression.revoke",
+    "workspace.email.sender.list",
+    "workspace.email.sender.register",
+    "workspace.email.sender.verifyDns",
+    "workspace.email.sender.setStatus",
+    "workspace.email.dispatch.list",
+    "workspace.email.dispatch.reconcile",
+    "workspace.email.barrier.clear",
     "workspace.connection.list",
     "workspace.connection.get",
     "workspace.connection.create",
@@ -149,4 +179,5 @@ export const workspaceManifest: PluginManifest = {
     "workspace.audit.retention.apply",
     "workspace.suppression.reconcile",
   ],
+  provides: [EmailDispatchPort.key, SuppressionReplayPort.key],
 };

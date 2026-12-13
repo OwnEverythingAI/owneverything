@@ -294,11 +294,33 @@ export function installReplies({
     permission: "inbox:send",
     mutation: true,
     riskTier: "external_effect",
+    externalSend: true,
     agentInvocable: true,
     input: InboxChange,
     output: InboxResult,
     authorize: async (i, c) => {
       await replyForActor(i.id, c);
+    },
+    approvalPreview: async (i, c) => {
+      const { r, t, m } = await replyForActor(i.id, c);
+      const rawSubject = (r.subject || t.subject || "Your message")
+        .replace(/[\r\n]+/g, " ")
+        .trim();
+      const subject = (
+        r.kind === "compose"
+          ? rawSubject || "Your message"
+          : /^re:/i.test(rawSubject)
+            ? rawSubject
+            : `Re: ${rawSubject}`
+      ).slice(0, 998);
+      return {
+        sender: (r.fromAddress ?? m.email ?? "Unconfigured mailbox").slice(0, 320),
+        recipient: r.to.slice(0, 320),
+        subject,
+        body: r.body.slice(0, 20000),
+        bodyFormat: "text" as const,
+        mailLane: "transactional" as const,
+      };
     },
     handler: async (i, c) => {
       const { r, m } = await replyForActor(i.id, c, true);

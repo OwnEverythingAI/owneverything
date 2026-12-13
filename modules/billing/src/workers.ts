@@ -1,16 +1,20 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNotNull, isNull, lt, ne } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   EmailAddress,
-  EmailOutboundPort,
   EmailSendReceipt,
   OutboundEmail,
   PaymentsProviderPort,
 } from "@owneverything/contracts";
 import {
   ActionError,
+  PreClaimDispatchError,
+  coreSchema,
+  dispatchOutboundEmail,
+  hasEmailOutboundPort,
   isAppEnabled,
+  isSendBarrierActive,
   managedAgents,
   touchRecord,
   workspaceRole,
@@ -57,11 +61,25 @@ const ProviderCode = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
 const coded = z.object({ code: z.string().max(200) });
 
 const FinishEmailDelivery = InvoiceClaim.extend({
-  outcome: z.enum(["sent", "blocked", "rejected", "failed"]),
+  outcome: z.enum(["sent", "deferred", "blocked", "rejected", "failed"]),
   receipt: EmailSendReceipt.optional(),
   provider: z.string().min(1).max(60).optional(),
   code: z.string().max(200).optional(),
 });
+
+const MAX_BILLING_DEFER_ATTEMPTS = 5;
+const MAX_BILLING_DEFER_CACHE = 5000;
+const billingDeferCounts = new Map<string, number>();
+
+function bumpBillingDeferCount(key: string): number {
+  const next = (billingDeferCounts.get(key) ?? 0) + 1;
+  if (!billingDeferCounts.has(key) && billingDeferCounts.size >= MAX_BILLING_DEFER_CACHE) {
+    const oldest = billingDeferCounts.keys().next().value;
+    if (oldest !== undefined) billingDeferCounts.delete(oldest);
+  }
+  billingDeferCounts.set(key, next);
+  return next;
+}
 
 const AuthorizeEmailResult = z.discriminatedUnion("ok", [
   z.strictObject({ ok: z.literal(true), message: OutboundEmail }),
@@ -196,7 +214,10 @@ export async function actorHasBillingAuthority(
   return false;
 }
 
-function buildInvoiceEmailBody(invoice: InvoiceRow): string {
+export function buildInvoiceEmailBody(
+  invoice: InvoiceRow,
+  options?: { pendingPaymentLinkNote?: boolean },
+): string {
   const lines = [
     `Invoice ${invoice.invoiceNumber}`,
     `Status: ${invoice.status}`,
@@ -207,6 +228,8 @@ function buildInvoiceEmailBody(invoice: InvoiceRow): string {
   ];
   if (invoice.paymentLinkUrl) {
     lines.push(`Pay online: ${invoice.paymentLinkUrl}`);
+  } else if (options?.pendingPaymentLinkNote) {
+    lines.push("Pay online: (generated payment link will be included on send)");
   }
   if (invoice.note) {
     lines.push("", invoice.note);
@@ -304,18 +327,20 @@ export function installBillingWorkerActions(
     output: z.boolean(),
     authorize: requireEmailWorker,
     handler: async (_, ctx) => {
-      const [queued] = await ctx.tx
-        .select({ id: billingInvoices.id })
-        .from(billingInvoices)
-        .where(
-          and(
-            eq(billingInvoices.organizationId, ctx.organizationId),
-            eq(billingInvoices.emailStatus, "queued"),
-            ne(billingInvoices.paymentLinkStatus, "queued"),
-          ),
-        )
-        .limit(1);
-      if (queued) return true;
+      if (!(await isSendBarrierActive(ctx.tx, ctx.organizationId))) {
+        const [queued] = await ctx.tx
+          .select({ id: billingInvoices.id })
+          .from(billingInvoices)
+          .where(
+            and(
+              eq(billingInvoices.organizationId, ctx.organizationId),
+              eq(billingInvoices.emailStatus, "queued"),
+              ne(billingInvoices.paymentLinkStatus, "queued"),
+            ),
+          )
+          .limit(1);
+        if (queued) return true;
+      }
       const [expired] = await ctx.tx
         .select({ id: billingInvoices.id })
         .from(billingInvoices)
@@ -381,6 +406,10 @@ export function installBillingWorkerActions(
               eq(billingInvoices.version, row.version),
             ),
           );
+      }
+
+      if (await isSendBarrierActive(ctx.tx, ctx.organizationId)) {
+        return { claim: null };
       }
 
       const queued = await ctx.tx
@@ -547,6 +576,25 @@ export function installBillingWorkerActions(
             emailLeaseToken: null,
             emailLeaseExpiresAt: null,
             emailErrorCode: null,
+            version: row.version + 1,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(billingInvoices.organizationId, ctx.organizationId),
+              eq(billingInvoices.id, row.id),
+              eq(billingInvoices.version, row.version),
+            ),
+          );
+      } else if (input.outcome === "deferred") {
+        const code = sanitizeProviderCode(input.code, "deferred");
+        await ctx.tx
+          .update(billingInvoices)
+          .set({
+            emailStatus: "queued",
+            emailLeaseToken: null,
+            emailLeaseExpiresAt: null,
+            emailErrorCode: code,
             version: row.version + 1,
             updatedAt: now,
           })
@@ -1034,8 +1082,7 @@ export async function runBillingEmailOnce(
   organizationId: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<boolean> {
-  const adapter = platform.ports.get(EmailOutboundPort);
-  if (!adapter) return false;
+  if (!hasEmailOutboundPort(platform.ports)) return false;
   const principal: Principal = {
     organizationId,
     actor: { kind: "service", id: BILLING_EMAIL_WORKER },
@@ -1072,21 +1119,70 @@ export async function runBillingEmailOnce(
     return true;
   }
 
-  let sent: Awaited<ReturnType<typeof adapter.send>>;
-  let receipt: EmailSendReceipt | null = null;
   const sendSignal = buildBoundedSignal(options.signal);
+  const deferKey = `${organizationId}:${claim.id}`;
+  let outcome: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
   try {
-    sent = await adapter.send({
+    let billingSenderId: string | undefined;
+    try {
+      const normalizedFrom = auth.message.from.trim().toLowerCase();
+      const [matchedSender] = await platform.db
+        .select({ id: coreSchema.emailSenders.id })
+        .from(coreSchema.emailSenders)
+        .where(
+          and(
+            eq(coreSchema.emailSenders.organizationId, organizationId),
+            eq(coreSchema.emailSenders.mailLane, "transactional"),
+            sql`lower(${coreSchema.emailSenders.fromAddress}) = ${normalizedFrom}`,
+          ),
+        )
+        .orderBy(
+          sql`case when ${coreSchema.emailSenders.senderKey} = 'billing:default' and ${coreSchema.emailSenders.status} = 'active' then 0 when ${coreSchema.emailSenders.module} = 'billing' and ${coreSchema.emailSenders.status} = 'active' then 1 when ${coreSchema.emailSenders.status} = 'active' then 2 when ${coreSchema.emailSenders.senderKey} = 'billing:default' then 3 else 4 end`,
+        )
+        .limit(1);
+      billingSenderId = matchedSender?.id;
+    } catch (lookupError) {
+      throw new PreClaimDispatchError(
+        lookupError instanceof Error
+          ? lookupError.message
+          : "Pre-claim billing sender lookup failed",
+      );
+    }
+
+    outcome = await dispatchOutboundEmail({
+      db: platform.db,
+      ports: platform.ports,
+      organizationId,
+      sourceModule: "billing",
+      sourceRecordId: claim.id,
+      mailLaneHint: "transactional",
+      ...(billingSenderId
+        ? { senderId: billingSenderId }
+        : { senderKey: "billing:default" }),
       credentials: { apiKey: settings.emailApiKey },
       message: auth.message,
       signal: sendSignal,
     });
-    if (sent.status === "sent") {
-      receipt = EmailSendReceipt.parse(sent);
-    } else if (sent.status !== "rejected") {
-      throw new Error("Invalid email adapter result");
-    }
   } catch (error) {
+    if (error instanceof PreClaimDispatchError) {
+      const attempts = bumpBillingDeferCount(deferKey);
+      if (attempts > MAX_BILLING_DEFER_ATTEMPTS) {
+        billingDeferCounts.delete(deferKey);
+        await call("billing.email.finish", {
+          ...claim,
+          outcome: "blocked",
+          code: "pre_claim_retry_limit",
+        });
+        return true;
+      }
+      await call("billing.email.finish", {
+        ...claim,
+        outcome: "deferred",
+        code: "pre_claim_error",
+      });
+      return false;
+    }
+    billingDeferCounts.delete(deferKey);
     const code = coded.safeParse(error);
     await call("billing.email.finish", {
       ...claim,
@@ -1095,17 +1191,50 @@ export async function runBillingEmailOnce(
     });
     return true;
   }
+  billingDeferCounts.delete(deferKey);
 
-  await call(
-    "billing.email.finish",
-    receipt
-      ? { ...claim, outcome: "sent", provider: adapter.provider, receipt }
-      : {
-          ...claim,
-          outcome: "rejected",
-          ...(sent.status === "rejected" ? { code: sent.code } : {}),
-        },
-  );
+  if (outcome.status === "accepted") {
+    await call("billing.email.finish", {
+      ...claim,
+      outcome: "sent",
+      provider: outcome.provider,
+      receipt: {
+        providerMessageId: outcome.providerMessageId,
+        internetMessageId: outcome.internetMessageId,
+        providerThreadId: outcome.providerThreadId,
+      },
+    });
+    return true;
+  }
+  if (outcome.status === "rejected") {
+    await call("billing.email.finish", {
+      ...claim,
+      outcome: "rejected",
+      code: outcome.code,
+    });
+    return true;
+  }
+  if (outcome.status === "blocked") {
+    if (outcome.blockReason === "send_barrier") {
+      await call("billing.email.finish", {
+        ...claim,
+        outcome: "deferred",
+        code: "send_barrier",
+      });
+      return false;
+    }
+    await call("billing.email.finish", {
+      ...claim,
+      outcome: "blocked",
+      code: outcome.blockReason,
+    });
+    return true;
+  }
+  await call("billing.email.finish", {
+    ...claim,
+    outcome: "failed",
+    code: outcome.errorCode,
+  });
   return true;
 }
 

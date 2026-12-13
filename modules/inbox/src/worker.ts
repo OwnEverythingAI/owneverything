@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
-  EmailOutboundPort,
-  EmailSendReceipt,
   InboxProviderPort,
   InboxSyncPage,
   OutboundEmail,
   type EmailOutbound,
 } from "@owneverything/contracts";
 import {
-  assertSendBarrierCleared,
-  isRecipientSuppressedByReplay,
+  PreClaimDispatchError,
+  dispatchEmailWithTransport,
+  dispatchOutboundEmail,
+  getEmailOutboundProvider,
   type ActionRuntime,
   type Db,
   type PortRegistry,
@@ -20,6 +20,20 @@ import { mailboxes, replies, threads } from "./schema.ts";
 import { credentialKey, openCredential } from "./credentials.ts";
 import { resendEmailOutbound } from "./resend.ts";
 import { Claim } from "./worker-actions.ts";
+
+const MAX_PRECLAIM_DEFER_ATTEMPTS = 5;
+const MAX_PRECLAIM_CACHE_ENTRIES = 5000;
+const inboxPreClaimDeferCounts = new Map<string, number>();
+
+function bumpInboxDeferCount(key: string): number {
+  const next = (inboxPreClaimDeferCounts.get(key) ?? 0) + 1;
+  if (!inboxPreClaimDeferCounts.has(key) && inboxPreClaimDeferCounts.size >= MAX_PRECLAIM_CACHE_ENTRIES) {
+    const oldest = inboxPreClaimDeferCounts.keys().next().value;
+    if (oldest !== undefined) inboxPreClaimDeferCounts.delete(oldest);
+  }
+  inboxPreClaimDeferCounts.set(key, next);
+  return next;
+}
 
 function sanitizeSubject(subject: string): string {
   return (
@@ -43,9 +57,7 @@ export async function runInboxOnce(
     gmailWatchRenewBeforeMs?: number;
   } = {},
 ): Promise<boolean> {
-  await assertSendBarrierCleared(platform.db, organizationId);
   const gmailAdapter = platform.ports.get(InboxProviderPort);
-  const agentMailAdapter = platform.ports.get(EmailOutboundPort);
   const resendAdapter = options.resendOutbound ?? resendEmailOutbound;
 
   const principal: Principal = {
@@ -99,48 +111,6 @@ export async function runInboxOnce(
         );
       if (!t) throw new Error("Thread unavailable");
 
-      const recipients = r.to
-        .split(",")
-        .map((addr) => addr.trim())
-        .filter(Boolean);
-      let suppressed = false;
-      try {
-        for (const recipient of recipients) {
-          if (
-            await isRecipientSuppressedByReplay(
-              platform.db,
-              organizationId,
-              recipient,
-              {
-                scopes: ["outbound"],
-                reasons: ["hard_bounce", "complaint"],
-                matchMode: "any",
-              },
-            )
-          ) {
-            suppressed = true;
-            break;
-          }
-        }
-      } catch {
-        await call("inbox.worker.finish", {
-          ...claim,
-          ok: false,
-          deferred: true,
-          error: "Pre-send suppression check failed; deferred before submission",
-        });
-        return false;
-      }
-      if (suppressed) {
-        await call("inbox.worker.finish", {
-          ...claim,
-          ok: false,
-          blocked: true,
-          error: "Recipient suppressed by replayed suppression list",
-        });
-        return true;
-      }
-
       if (m.provider === "gmail") {
         if (!gmailAdapter || !m.credential) {
           await call("inbox.worker.finish", {
@@ -161,30 +131,93 @@ export async function runInboxOnce(
           r.kind === "compose" || t.providerId.startsWith("compose:")
             ? null
             : t.providerId;
-        const sent = await gmailAdapter.send({
-          refreshToken,
-          expectedEmail: m.email,
-          threadId: gmailThreadId,
-          replyId: r.id,
+        const gmailSubject =
+          r.kind === "compose" ? sanitizeSubject(r.subject) : r.subject;
+        const outcome = await dispatchEmailWithTransport({
+          db: platform.db,
+          ports: platform.ports,
+          organizationId,
+          sourceModule: "inbox",
+          sourceRecordId: r.id,
+          senderKey: `inbox:${m.id}`,
+          approvedBy: r.approvedBy,
+          transport: "inbox.mail",
+          provider: "gmail",
+          fromAddress: m.email,
           to: r.to,
-          subject:
-            r.kind === "compose" ? sanitizeSubject(r.subject) : r.subject,
-          body: r.body,
-          inReplyTo: r.inReplyTo,
-          authorize: async () =>
-            Boolean(await call("inbox.worker.authorize", claim)),
+          subject: gmailSubject,
+          text: r.body,
+          idempotencyKey: `reply:${r.id}:v${r.version}`,
+          beforeClaimCheck: async (tx) => {
+            const [currentReply] = await tx
+              .select({ status: replies.status })
+              .from(replies)
+              .where(
+                and(
+                  eq(replies.organizationId, organizationId),
+                  eq(replies.id, r.id),
+                ),
+              )
+              .limit(1);
+            if (!currentReply || currentReply.status !== "sending") {
+              return { ok: false, reason: "reply_not_sending" };
+            }
+            return { ok: true };
+          },
+          sendTransport: async () => {
+            const sent = await gmailAdapter.send({
+              refreshToken,
+              expectedEmail: m.email!,
+              threadId: gmailThreadId,
+              replyId: r.id,
+              to: r.to,
+              subject: gmailSubject,
+              body: r.body,
+              inReplyTo: r.inReplyTo,
+              authorize: async () =>
+                Boolean(await call("inbox.worker.authorize", claim)),
+            });
+            if (sent === null) {
+              return { status: "blocked", code: "authorization_revoked" };
+            }
+            return {
+              status: "sent",
+              providerMessageId: sent.id,
+              internetMessageId: null,
+              providerThreadId: sent.threadId ?? null,
+            };
+          },
         });
-        await call("inbox.worker.finish", {
-          ...claim,
-          ok: sent !== null,
-          blocked: sent === null,
-          ...(sent
-            ? {
-                providerId: sent.id,
-                ...(sent.threadId ? { providerThreadId: sent.threadId } : {}),
-              }
-            : {}),
-        });
+        if (outcome.status === "accepted") {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: true,
+            providerId: outcome.providerMessageId,
+            ...(outcome.providerThreadId
+              ? { providerThreadId: outcome.providerThreadId }
+              : {}),
+          });
+        } else if (outcome.status === "rejected") {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            error: `Send rejected by provider (${outcome.code})`,
+          });
+        } else if (outcome.status === "blocked") {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            ...(outcome.blockReason === "send_barrier"
+              ? { deferred: true }
+              : outcome.blockReason === "suppressed"
+                ? { error: "Recipient suppressed by suppression list" }
+                : {}),
+          });
+        } else {
+          await call("inbox.worker.finish", { ...claim, ok: false });
+        }
       } else {
         const outbound =
           m.outboundProvider && m.outboundProvider !== "gmail"
@@ -192,19 +225,16 @@ export async function runInboxOnce(
             : m.provider === "cloudflare"
               ? "resend"
               : m.provider;
-        const outboundAdapter =
-          outbound === "agentmail"
-            ? agentMailAdapter?.provider === "agentmail"
-              ? agentMailAdapter
-              : undefined
-            : resendAdapter;
-        if (!m.apiKeyEncrypted || !outboundAdapter) {
+        const isAgentMail = outbound === "agentmail";
+        const agentMailAvailable =
+          getEmailOutboundProvider(platform.ports) === "agentmail";
+        if (!m.apiKeyEncrypted || (isAgentMail && !agentMailAvailable)) {
           await call("inbox.worker.finish", {
             ...claim,
             ok: false,
             blocked: true,
             error:
-              outbound === "agentmail" && !outboundAdapter
+              isAgentMail && !agentMailAvailable
                 ? "AgentMail outbound adapter is not configured"
                 : "Outbound API key is not configured",
           });
@@ -226,10 +256,9 @@ export async function runInboxOnce(
           return true;
         }
         const outboundMessage = OutboundEmail.parse({
-          from:
-            outbound === "agentmail"
-              ? (m.providerInboxId ?? r.fromAddress ?? m.email)
-              : (r.fromAddress ?? m.email),
+          from: isAgentMail
+            ? (m.providerInboxId ?? r.fromAddress ?? m.email)
+            : (r.fromAddress ?? m.email),
           to: r.to,
           subject:
             r.kind === "compose"
@@ -241,29 +270,56 @@ export async function runInboxOnce(
           replyToProviderMessageId: null,
           idempotencyKey: `reply:${r.id}:v${r.version}`,
         });
-        const sent = await outboundAdapter.send({
+        const outcome = await dispatchOutboundEmail({
+          db: platform.db,
+          ports: platform.ports,
+          organizationId,
+          sourceModule: "inbox",
+          sourceRecordId: r.id,
+          senderKey: `inbox:${m.id}`,
+          approvedBy: r.approvedBy,
           credentials: { apiKey },
           message: outboundMessage,
+          ...(isAgentMail
+            ? { expectedProvider: "agentmail" }
+            : { overrideAdapter: resendAdapter }),
           ...(options.signal ? { signal: options.signal } : {}),
         });
-        if (sent.status === "sent") {
-          const receipt = EmailSendReceipt.parse(sent);
+        if (outcome.status === "accepted") {
           await call("inbox.worker.finish", {
             ...claim,
             ok: true,
-            providerId: receipt.providerMessageId,
-            internetMessageId: receipt.internetMessageId,
-            providerThreadId: receipt.providerThreadId,
+            providerId: outcome.providerMessageId,
+            ...(outcome.internetMessageId
+              ? { internetMessageId: outcome.internetMessageId }
+              : {}),
+            ...(outcome.providerThreadId
+              ? { providerThreadId: outcome.providerThreadId }
+              : {}),
           });
-        } else if (sent.status === "rejected") {
+        } else if (outcome.status === "rejected") {
           await call("inbox.worker.finish", {
             ...claim,
             ok: false,
             blocked: true,
-            error: `Send rejected by provider (${sent.code})`,
+            error: `Send rejected by provider (${outcome.code})`,
+          });
+        } else if (outcome.status === "blocked") {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            ...(outcome.blockReason === "send_barrier"
+              ? { deferred: true }
+              : {
+                  error:
+                    outcome.blockReason === "adapter_unavailable" && isAgentMail
+                      ? "AgentMail outbound adapter is not configured"
+                      : `Send blocked (${outcome.blockReason})`,
+                }),
           });
         } else {
-          throw new Error("Invalid outbound response");
+          await call("inbox.worker.finish", { ...claim, ok: false });
         }
       }
     } else {
@@ -331,8 +387,37 @@ export async function runInboxOnce(
       if (!syncResult.applied)
         await call("inbox.worker.finish", { ...claim, ok: false });
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof PreClaimDispatchError) {
+      if (claim.replyId) {
+        const deferKey = `${organizationId}:${claim.replyId}`;
+        const attempts = bumpInboxDeferCount(deferKey);
+        if (attempts > MAX_PRECLAIM_DEFER_ATTEMPTS) {
+          inboxPreClaimDeferCounts.delete(deferKey);
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            error: "Pre-send check deferred repeatedly; retry limit reached.",
+          });
+          return true;
+        }
+      }
+      await call("inbox.worker.finish", {
+        ...claim,
+        ok: false,
+        deferred: true,
+        error: "Pre-send check deferred; retrying automatically.",
+      });
+      return false;
+    }
+    if (claim.replyId) {
+      inboxPreClaimDeferCounts.delete(`${organizationId}:${claim.replyId}`);
+    }
     await call("inbox.worker.finish", { ...claim, ok: false });
+  }
+  if (claim.replyId) {
+    inboxPreClaimDeferCounts.delete(`${organizationId}:${claim.replyId}`);
   }
   return true;
 }

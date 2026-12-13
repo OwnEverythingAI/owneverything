@@ -1,18 +1,22 @@
-import {
-  index,
-  integer,
-  pgTable,
-  primaryKey,
-  text,
-  timestamp,
-  uniqueIndex,
-} from "drizzle-orm/pg-core";
 import type {
+  Actor,
   SuppressionChannel,
   SuppressionMatchKind,
   SuppressionReason,
   SuppressionScope,
 } from "@owneverything/contracts";
+import { sql } from "drizzle-orm";
+import {
+  index,
+  integer,
+  jsonb,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+} from "drizzle-orm/pg-core";
 
 /**
  * Records completed external send-barrier reconciliations so restarts continue
@@ -59,6 +63,53 @@ export const workspaceReplayedSuppressions = pgTable(
     index("workspace_replayed_suppressions_org_target_idx").on(
       t.organizationId,
       t.targetNormalized,
+    ),
+  ],
+);
+
+export const contactSuppressions = pgTable(
+  "contact_suppressions",
+  {
+    organizationId: text("organization_id").notNull(),
+    id: uuid("id").notNull(),
+    channel: text("channel", { enum: ["email"] }).notNull().default("email"),
+    matchKind: text("match_kind", { enum: ["address", "domain"] }).notNull(),
+    targetNormalized: text("target_normalized").notNull(),
+    scope: text("scope", {
+      enum: ["marketing_all", "outbound", "broadcast"],
+    }).notNull(),
+    reason: text("reason", {
+      enum: ["unsubscribe", "hard_bounce", "complaint", "manual_dnc"],
+    }).notNull(),
+    consentSource: text("consent_source"),
+    sourceEventId: text("source_event_id"),
+    createdBy: jsonb("created_by").$type<Actor>().notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    revokedBy: text("revoked_by"),
+    revokeReason: text("revoke_reason"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.id] }),
+    uniqueIndex("contact_suppressions_active_uidx")
+      .on(
+        t.organizationId,
+        t.channel,
+        t.matchKind,
+        t.targetNormalized,
+        t.scope,
+      )
+      .where(sql`revoked_at is null`),
+    uniqueIndex("contact_suppressions_source_event_uidx")
+      .on(t.organizationId, t.channel, t.sourceEventId)
+      .where(sql`source_event_id is not null`),
+    index("contact_suppressions_lookup_idx").on(
+      t.organizationId,
+      t.channel,
+      t.targetNormalized,
+      t.revokedAt,
     ),
   ],
 );

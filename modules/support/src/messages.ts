@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
-  EmailOutboundPort,
   IngestSupportEmail,
   IngestSupportEmailResult,
   ListTicketMessages,
@@ -20,6 +19,7 @@ import {
 import {
   ActionError,
   contacts,
+  getEmailOutboundProvider,
   requireManagedAgent,
   requireWorkspaceMember,
   workspaceRole,
@@ -145,6 +145,10 @@ export function installMessages(
     };
     if (ctx.actor.kind === "user") {
       writer(await requireWorkspaceMember(ctx));
+      if (ctx.approvedBy && ctx.approvedBy !== ctx.actor.id) {
+        writer(await workspaceRole(ctx.tx, ctx.organizationId, ctx.approvedBy));
+        return ctx.approvedBy;
+      }
       return ctx.actor.id;
     }
     if (ctx.actor.kind === "agent") {
@@ -220,13 +224,13 @@ export function installMessages(
   ): Promise<string | null> {
     if (ticket.mergedIntoId)
       return "This ticket is merged; reply on the ticket it was merged into";
-    const adapter = ports.get(EmailOutboundPort);
+    const provider = getEmailOutboundProvider(ports);
     const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
-    if (!adapter || !settings.inbox || !settings.hasApiKey)
+    if (!provider || !settings.inbox || !settings.hasApiKey)
       return "Set up the email channel in the Support app settings before sending";
     if (!config.rolePermissions)
       return "This installation has not given Support its role map, so replies cannot be sent";
-    if (reply.provider !== adapter.provider)
+    if (reply.provider !== provider)
       return "This reply was saved for a different mail provider; save it again before sending";
     return null;
   }
@@ -237,7 +241,7 @@ export function installMessages(
    */
   async function threading(ctx: ActionContext, ticket: TicketRow) {
     const tail = await threadTail(ctx, ticket.id);
-    const provider = ports.get(EmailOutboundPort)?.provider ?? null;
+    const provider = getEmailOutboundProvider(ports);
     // The provider's own IDs mean something only to the provider that issued them.
     const held = tail && tail.provider === provider ? tail : null;
     return {
@@ -339,6 +343,7 @@ export function installMessages(
     permission: "support:send",
     mutation: true,
     riskTier: "external_effect",
+    externalSend: true,
     agentInvocable: true,
     input: TicketReplyChange,
     output: TicketReplyResult,
@@ -407,6 +412,34 @@ export function installMessages(
         excerpt: text,
         excerptCut: reply.body.length > text.length,
         warning: blocker ? `Approving will fail. ${blocker}`.slice(0, 300) : null,
+      };
+    },
+    approvalPreview: async (input, ctx) => {
+      const reply = await loadMessage(ctx, input.id);
+      const ticket = await loadTicket(ctx, reply.ticketId);
+      const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
+      let subject = reply.subject || replySubject(ticket.subject);
+      if (reply.replyToProviderMessageId) {
+        const [answered] = await ctx.tx
+          .select({ subject: messages.subject })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, ctx.organizationId),
+              eq(messages.providerMessageId, reply.replyToProviderMessageId),
+            ),
+          );
+        if (answered?.subject) {
+          subject = replySubject(answered.subject);
+        }
+      }
+      return {
+        sender: (settings.inbox ?? "Unconfigured inbox").slice(0, 320),
+        recipient: reply.to.slice(0, 320),
+        subject: subject.slice(0, 998),
+        body: reply.body.slice(0, 20000),
+        bodyFormat: "text" as const,
+        mailLane: "transactional" as const,
       };
     },
     handler: async (input, ctx) => {
@@ -584,7 +617,7 @@ export function installMessages(
     input: z.strictObject({}),
     output: SupportEmailStatus,
     handler: async (_, ctx) => {
-      const adapter = ports.get(EmailOutboundPort);
+      const provider = getEmailOutboundProvider(ports);
       const settings = await emailConfiguration(ctx.tx, ctx.organizationId);
       const missing = [
         settings.inbox ? null : SUPPORT_EMAIL_SETTINGS.inbox,
@@ -606,12 +639,12 @@ export function installMessages(
           ),
         );
       return {
-        provider: adapter?.provider ?? null,
+        provider,
         inbox: settings.inbox,
         lastInboundAt: inbound?.at ?? null,
         missing,
         sendAuthority,
-        ready: Boolean(adapter) && !missing.length && sendAuthority,
+        ready: Boolean(provider) && !missing.length && sendAuthority,
       };
     },
   });

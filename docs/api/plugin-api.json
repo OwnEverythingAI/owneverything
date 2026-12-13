@@ -240,6 +240,16 @@
       ],
       "subscribes": []
     },
+    "broadcasts-resend-bulk": {
+      "actions": [],
+      "entities": [],
+      "permissions": [],
+      "provides": [
+        "email.bulk"
+      ],
+      "publishes": [],
+      "subscribes": []
+    },
     "calendar": {
       "actions": [
         "calendar.attendance.respond",
@@ -1016,10 +1026,14 @@
         "workspace.app.list",
         "workspace.approval.approve",
         "workspace.approval.batchApprove",
+        "workspace.approval.batchReject",
         "workspace.approval.claimResume",
         "workspace.approval.count",
+        "workspace.approval.edit",
         "workspace.approval.get",
         "workspace.approval.list",
+        "workspace.approval.policy.get",
+        "workspace.approval.policy.publish",
         "workspace.approval.reject",
         "workspace.approval.requestCheckpoint",
         "workspace.audit.configuration.get",
@@ -1045,6 +1059,13 @@
         "workspace.customModule.record.update",
         "workspace.customModule.setEnabled",
         "workspace.customModule.update",
+        "workspace.email.barrier.clear",
+        "workspace.email.dispatch.list",
+        "workspace.email.dispatch.reconcile",
+        "workspace.email.sender.list",
+        "workspace.email.sender.register",
+        "workspace.email.sender.setStatus",
+        "workspace.email.sender.verifyDns",
         "workspace.externalApp.configure",
         "workspace.externalApp.deliveries",
         "workspace.externalApp.disable",
@@ -1078,7 +1099,11 @@
         "workspace.personalToken.issue",
         "workspace.personalToken.list",
         "workspace.personalToken.revoke",
-        "workspace.suppression.reconcile"
+        "workspace.suppression.add",
+        "workspace.suppression.check",
+        "workspace.suppression.list",
+        "workspace.suppression.reconcile",
+        "workspace.suppression.revoke"
       ],
       "entities": [
         "customer",
@@ -1100,6 +1125,9 @@
         "custom-module:write",
         "customer:read",
         "customer:write",
+        "email:dispatch",
+        "email:manage",
+        "email:read",
         "member:read",
         "notification:create",
         "notification:deliver",
@@ -1110,23 +1138,33 @@
         "record-activity:read",
         "suppression:reconcile"
       ],
-      "provides": [],
+      "provides": [
+        "suppressions.replay",
+        "workspace.email-dispatch"
+      ],
       "publishes": [
         "workspace.agent.changed",
         "workspace.agentCredential.changed",
         "workspace.app.configured",
         "workspace.app.disabled",
         "workspace.app.enabled",
+        "workspace.approval.edited",
         "workspace.approval.requested",
         "workspace.approval.resolved",
         "workspace.configuration.published",
         "workspace.connection.changed",
         "workspace.customModule.changed",
         "workspace.customRecord.changed",
+        "workspace.email.barrier.cleared",
+        "workspace.email.dispatch.uncertain",
+        "workspace.email.sender.changed",
+        "workspace.email.sender.circuit_breaker_tripped",
         "workspace.external_tool.completed",
         "workspace.notification.changed",
         "workspace.notificationDelivery.changed",
-        "workspace.personalToken.changed"
+        "workspace.personalToken.changed",
+        "workspace.suppression.added",
+        "workspace.suppression.revoked"
       ],
       "subscribes": [
         "workspace.approval.requested"
@@ -15403,8 +15441,9 @@
                     "additionalProperties": false,
                     "properties": {
                       "List-Unsubscribe": {
-                        "maxLength": 1000,
-                        "pattern": "^[^\\r\\n]*$",
+                        "maxLength": 2000,
+                        "minLength": 1,
+                        "pattern": "^[^\\r\\n]+$",
                         "type": "string"
                       },
                       "List-Unsubscribe-Post": {
@@ -15445,6 +15484,19 @@
                     },
                     "maxItems": 50,
                     "type": "array"
+                  },
+                  "replyTo": {
+                    "anyOf": [
+                      {
+                        "format": "email",
+                        "maxLength": 254,
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "replyToProviderMessageId": {
                     "anyOf": [
@@ -15613,6 +15665,7 @@
           "outcome": {
             "enum": [
               "sent",
+              "deferred",
               "blocked",
               "rejected",
               "failed"
@@ -21536,8 +21589,9 @@
                     "additionalProperties": false,
                     "properties": {
                       "List-Unsubscribe": {
-                        "maxLength": 1000,
-                        "pattern": "^[^\\r\\n]*$",
+                        "maxLength": 2000,
+                        "minLength": 1,
+                        "pattern": "^[^\\r\\n]+$",
                         "type": "string"
                       },
                       "List-Unsubscribe-Post": {
@@ -21578,6 +21632,19 @@
                     },
                     "maxItems": 50,
                     "type": "array"
+                  },
+                  "replyTo": {
+                    "anyOf": [
+                      {
+                        "format": "email",
+                        "maxLength": 254,
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   },
                   "replyToProviderMessageId": {
                     "anyOf": [
@@ -21759,6 +21826,11 @@
           },
           "message": {
             "maxLength": 1000,
+            "type": "string"
+          },
+          "nextAttemptAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
           },
           "outcome": {
@@ -25153,6 +25225,7 @@
           "dispatchStatus": {
             "enum": [
               "queued",
+              "deferred",
               "sent",
               "suppressed",
               "rejected",
@@ -89345,8 +89418,9 @@
                 "additionalProperties": false,
                 "properties": {
                   "List-Unsubscribe": {
-                    "maxLength": 1000,
-                    "pattern": "^[^\\r\\n]*$",
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "pattern": "^[^\\r\\n]+$",
                     "type": "string"
                   },
                   "List-Unsubscribe-Post": {
@@ -89387,6 +89461,19 @@
                 },
                 "maxItems": 50,
                 "type": "array"
+              },
+              "replyTo": {
+                "anyOf": [
+                  {
+                    "format": "email",
+                    "maxLength": 254,
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "replyToProviderMessageId": {
                 "anyOf": [
@@ -89498,6 +89585,9 @@
           "code": {
             "maxLength": 200,
             "type": "string"
+          },
+          "deferred": {
+            "type": "boolean"
           },
           "id": {
             "format": "uuid",
@@ -104977,6 +105067,24 @@
           "agentId": {
             "type": "string"
           },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "checkpoint": {
             "anyOf": [
               {
@@ -105115,6 +105223,11 @@
               }
             ]
           },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "editedBy": {
             "type": [
               "string",
@@ -105126,6 +105239,12 @@
               "string",
               "null"
             ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
           },
           "id": {
             "format": "uuid",
@@ -105147,9 +105266,73 @@
               "null"
             ]
           },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "requestedAt": {
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
             "type": "string"
           },
           "resolutionNote": {
@@ -105335,6 +105518,32 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "expectedContentVersions": {
+            "additionalProperties": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "propertyNames": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "expectedVersions": {
+            "additionalProperties": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "propertyNames": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "type": "object"
+          },
           "ids": {
             "items": {
               "format": "uuid",
@@ -105384,6 +105593,24 @@
                         },
                         "agentId": {
                           "type": "string"
+                        },
+                        "batchId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "batchLabel": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
                         },
                         "checkpoint": {
                           "anyOf": [
@@ -105523,6 +105750,11 @@
                             }
                           ]
                         },
+                        "contentVersion": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
                         "editedBy": {
                           "type": [
                             "string",
@@ -105534,6 +105766,12 @@
                             "string",
                             "null"
                           ]
+                        },
+                        "externalSend": {
+                          "type": "boolean"
+                        },
+                        "fingerprint": {
+                          "type": "string"
                         },
                         "id": {
                           "format": "uuid",
@@ -105555,9 +105793,73 @@
                             "null"
                           ]
                         },
+                        "renderedPreview": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "body": {
+                                  "maxLength": 110000,
+                                  "type": "string"
+                                },
+                                "bodyFormat": {
+                                  "default": "text",
+                                  "enum": [
+                                    "text",
+                                    "html"
+                                  ],
+                                  "type": "string"
+                                },
+                                "mailLane": {
+                                  "enum": [
+                                    "transactional",
+                                    "outbound_1to1",
+                                    "broadcast_bulk"
+                                  ],
+                                  "type": "string"
+                                },
+                                "recipient": {
+                                  "maxLength": 320,
+                                  "type": "string"
+                                },
+                                "sender": {
+                                  "maxLength": 320,
+                                  "type": "string"
+                                },
+                                "subject": {
+                                  "maxLength": 998,
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "body",
+                                "bodyFormat",
+                                "recipient",
+                                "sender",
+                                "subject"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "requestedAt": {
                           "format": "date-time",
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "type": "string"
+                        },
+                        "requesterId": {
+                          "type": "string"
+                        },
+                        "requesterKind": {
+                          "enum": [
+                            "user",
+                            "personal_ai",
+                            "automation",
+                            "agent"
+                          ],
                           "type": "string"
                         },
                         "resolutionNote": {
@@ -105794,6 +106096,576 @@
       },
       "permission": "approval:manage"
     },
+    "workspace.approval.batchReject": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersions": {
+            "additionalProperties": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "propertyNames": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "ids": {
+            "items": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "note": {
+            "maxLength": 500,
+            "type": "string"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "failedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejectedCount": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "results": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "approval": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "action": {
+                          "type": "string"
+                        },
+                        "agentId": {
+                          "type": "string"
+                        },
+                        "batchId": {
+                          "anyOf": [
+                            {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "batchLabel": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "checkpoint": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "commandPreview": {
+                                  "maxLength": 2000,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "ownerUserId": {
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "pipelineId": {
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "remainingSteps": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "kind": {
+                                        "enum": [
+                                          "script",
+                                          "cli",
+                                          "action"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "spec": {
+                                        "additionalProperties": {},
+                                        "propertyNames": {
+                                          "type": "string"
+                                        },
+                                        "type": "object"
+                                      },
+                                      "stepIndex": {
+                                        "maximum": 9007199254740991,
+                                        "minimum": 0,
+                                        "type": "integer"
+                                      },
+                                      "title": {
+                                        "maxLength": 200,
+                                        "minLength": 1,
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "spec",
+                                      "stepIndex",
+                                      "title"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "maxItems": 50,
+                                  "type": "array"
+                                },
+                                "resumeContext": {
+                                  "additionalProperties": {},
+                                  "default": {},
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "type": "object"
+                                },
+                                "scheduleId": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                },
+                                "scheduleRunId": {
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                                  "type": "string"
+                                },
+                                "stepIndex": {
+                                  "maximum": 9007199254740991,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "stepTitle": {
+                                  "maxLength": 200,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "totalSteps": {
+                                  "exclusiveMinimum": 0,
+                                  "maximum": 9007199254740991,
+                                  "type": "integer"
+                                },
+                                "workingDir": {
+                                  "anyOf": [
+                                    {
+                                      "maxLength": 500,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "commandPreview",
+                                "pipelineId",
+                                "remainingSteps",
+                                "resumeContext",
+                                "stepIndex",
+                                "stepTitle",
+                                "totalSteps"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "checkpointState": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "awaiting_approval",
+                                "ready_to_resume",
+                                "resumed",
+                                "abandoned"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "contentVersion": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "editedBy": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "executionReceiptKey": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "externalSend": {
+                          "type": "boolean"
+                        },
+                        "fingerprint": {
+                          "type": "string"
+                        },
+                        "id": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "input": {},
+                        "originalInput": {
+                          "anyOf": [
+                            {},
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "reason": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "renderedPreview": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "body": {
+                                  "maxLength": 110000,
+                                  "type": "string"
+                                },
+                                "bodyFormat": {
+                                  "default": "text",
+                                  "enum": [
+                                    "text",
+                                    "html"
+                                  ],
+                                  "type": "string"
+                                },
+                                "mailLane": {
+                                  "enum": [
+                                    "transactional",
+                                    "outbound_1to1",
+                                    "broadcast_bulk"
+                                  ],
+                                  "type": "string"
+                                },
+                                "recipient": {
+                                  "maxLength": 320,
+                                  "type": "string"
+                                },
+                                "sender": {
+                                  "maxLength": 320,
+                                  "type": "string"
+                                },
+                                "subject": {
+                                  "maxLength": 998,
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "body",
+                                "bodyFormat",
+                                "recipient",
+                                "sender",
+                                "subject"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "requestedAt": {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "type": "string"
+                        },
+                        "requesterId": {
+                          "type": "string"
+                        },
+                        "requesterKind": {
+                          "enum": [
+                            "user",
+                            "personal_ai",
+                            "automation",
+                            "agent"
+                          ],
+                          "type": "string"
+                        },
+                        "resolutionNote": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "resolvedAt": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "resolvedBy": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "reviewIndividually": {
+                          "type": "boolean"
+                        },
+                        "riskTier": {
+                          "enum": [
+                            "read",
+                            "internal_write",
+                            "external_effect",
+                            "admin"
+                          ],
+                          "type": "string"
+                        },
+                        "runId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "status": {
+                          "enum": [
+                            "pending",
+                            "approved",
+                            "rejected"
+                          ],
+                          "type": "string"
+                        },
+                        "summary": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "excerpt": {
+                                  "anyOf": [
+                                    {
+                                      "maxLength": 2000,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "excerptCut": {
+                                  "type": "boolean"
+                                },
+                                "fields": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "label": {
+                                        "maxLength": 60,
+                                        "type": "string"
+                                      },
+                                      "value": {
+                                        "maxLength": 500,
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "label",
+                                      "value"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "maxItems": 12,
+                                  "type": "array"
+                                },
+                                "record": {
+                                  "anyOf": [
+                                    {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "id": {
+                                          "maxLength": 200,
+                                          "minLength": 1,
+                                          "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$",
+                                          "type": "string"
+                                        },
+                                        "module": {
+                                          "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                                          "type": "string"
+                                        },
+                                        "type": {
+                                          "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "id",
+                                        "module",
+                                        "type"
+                                      ],
+                                      "type": "object"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "warning": {
+                                  "anyOf": [
+                                    {
+                                      "maxLength": 300,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "excerpt",
+                                "excerptCut",
+                                "fields",
+                                "record",
+                                "warning"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "summaryUnavailable": {
+                          "type": "boolean"
+                        },
+                        "version": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "action",
+                        "agentId",
+                        "executionReceiptKey",
+                        "id",
+                        "input",
+                        "reason",
+                        "requestedAt",
+                        "resolutionNote",
+                        "resolvedAt",
+                        "resolvedBy",
+                        "riskTier",
+                        "runId",
+                        "status",
+                        "version"
+                      ],
+                      "type": "object"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": true,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "approval",
+                    "id",
+                    "ok"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "const": false,
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "code",
+                    "id",
+                    "message",
+                    "ok"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "failedCount",
+          "rejectedCount",
+          "results"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
+    },
     "workspace.approval.claimResume": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -105993,23 +106865,35 @@
       },
       "permission": "approval:read"
     },
-    "workspace.approval.get": {
+    "workspace.approval.edit": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "id": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "input": {},
+          "note": {
+            "maxLength": 500,
+            "type": "string"
           }
         },
         "required": [
-          "id"
+          "expectedVersion",
+          "id",
+          "input"
         ],
         "type": "object"
       },
-      "mutation": false,
+      "mutation": true,
       "output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
@@ -106019,6 +106903,24 @@
           },
           "agentId": {
             "type": "string"
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "checkpoint": {
             "anyOf": [
@@ -106158,6 +107060,11 @@
               }
             ]
           },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "editedBy": {
             "type": [
               "string",
@@ -106169,6 +107076,12 @@
               "string",
               "null"
             ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
           },
           "id": {
             "format": "uuid",
@@ -106190,9 +107103,546 @@
               "null"
             ]
           },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "requestedAt": {
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
+            "type": "string"
+          },
+          "resolutionNote": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolvedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolvedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewIndividually": {
+            "type": "boolean"
+          },
+          "riskTier": {
+            "enum": [
+              "read",
+              "internal_write",
+              "external_effect",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "runId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "excerpt": {
+                    "anyOf": [
+                      {
+                        "maxLength": 2000,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "excerptCut": {
+                    "type": "boolean"
+                  },
+                  "fields": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "label": {
+                          "maxLength": 60,
+                          "type": "string"
+                        },
+                        "value": {
+                          "maxLength": 500,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "label",
+                        "value"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 12,
+                    "type": "array"
+                  },
+                  "record": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "properties": {
+                          "id": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$",
+                            "type": "string"
+                          },
+                          "module": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          },
+                          "type": {
+                            "pattern": "^[a-z][a-z0-9-]{0,79}$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "module",
+                          "type"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "warning": {
+                    "anyOf": [
+                      {
+                        "maxLength": 300,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "excerpt",
+                  "excerptCut",
+                  "fields",
+                  "record",
+                  "warning"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summaryUnavailable": {
+            "type": "boolean"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "agentId",
+          "executionReceiptKey",
+          "id",
+          "input",
+          "reason",
+          "requestedAt",
+          "resolutionNote",
+          "resolvedAt",
+          "resolvedBy",
+          "riskTier",
+          "runId",
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:manage"
+    },
+    "workspace.approval.get": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "agentId": {
+            "type": "string"
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "checkpoint": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "commandPreview": {
+                    "maxLength": 2000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "ownerUserId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "pipelineId": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "remainingSteps": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "enum": [
+                            "script",
+                            "cli",
+                            "action"
+                          ],
+                          "type": "string"
+                        },
+                        "spec": {
+                          "additionalProperties": {},
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "stepIndex": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "title": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "spec",
+                        "stepIndex",
+                        "title"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "resumeContext": {
+                    "additionalProperties": {},
+                    "default": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "scheduleId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "scheduleRunId": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "stepIndex": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "stepTitle": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "totalSteps": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "workingDir": {
+                    "anyOf": [
+                      {
+                        "maxLength": 500,
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "commandPreview",
+                  "pipelineId",
+                  "remainingSteps",
+                  "resumeContext",
+                  "stepIndex",
+                  "stepTitle",
+                  "totalSteps"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "checkpointState": {
+            "anyOf": [
+              {
+                "enum": [
+                  "awaiting_approval",
+                  "ready_to_resume",
+                  "resumed",
+                  "abandoned"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "editedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "executionReceiptKey": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "input": {},
+          "originalInput": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "requestedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
             "type": "string"
           },
           "resolutionNote": {
@@ -106388,11 +107838,25 @@
             "minLength": 1,
             "type": "string"
           },
+          "batchId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "limit": {
             "default": 50,
             "maximum": 100,
             "minimum": 1,
             "type": "integer"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
+            "type": "string"
           },
           "riskTier": {
             "enum": [
@@ -106434,6 +107898,24 @@
                 },
                 "agentId": {
                   "type": "string"
+                },
+                "batchId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "batchLabel": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "checkpoint": {
                   "anyOf": [
@@ -106573,6 +108055,11 @@
                     }
                   ]
                 },
+                "contentVersion": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
                 "editedBy": {
                   "type": [
                     "string",
@@ -106584,6 +108071,12 @@
                     "string",
                     "null"
                   ]
+                },
+                "externalSend": {
+                  "type": "boolean"
+                },
+                "fingerprint": {
+                  "type": "string"
                 },
                 "id": {
                   "format": "uuid",
@@ -106605,9 +108098,73 @@
                     "null"
                   ]
                 },
+                "renderedPreview": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "body": {
+                          "maxLength": 110000,
+                          "type": "string"
+                        },
+                        "bodyFormat": {
+                          "default": "text",
+                          "enum": [
+                            "text",
+                            "html"
+                          ],
+                          "type": "string"
+                        },
+                        "mailLane": {
+                          "enum": [
+                            "transactional",
+                            "outbound_1to1",
+                            "broadcast_bulk"
+                          ],
+                          "type": "string"
+                        },
+                        "recipient": {
+                          "maxLength": 320,
+                          "type": "string"
+                        },
+                        "sender": {
+                          "maxLength": 320,
+                          "type": "string"
+                        },
+                        "subject": {
+                          "maxLength": 998,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "body",
+                        "bodyFormat",
+                        "recipient",
+                        "sender",
+                        "subject"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "requestedAt": {
                   "format": "date-time",
                   "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "requesterId": {
+                  "type": "string"
+                },
+                "requesterKind": {
+                  "enum": [
+                    "user",
+                    "personal_ai",
+                    "automation",
+                    "agent"
+                  ],
                   "type": "string"
                 },
                 "resolutionNote": {
@@ -106797,6 +108354,250 @@
       },
       "permission": "approval:read"
     },
+    "workspace.approval.policy.get": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "additionalProperties": false,
+            "properties": {
+              "fourEyesApproval": {
+                "default": false,
+                "type": "boolean"
+              },
+              "humanConfirmationForAiSends": {
+                "default": true,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "fourEyesApproval",
+              "humanConfirmationForAiSends"
+            ],
+            "type": "object"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "content",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "permission": "approval:read"
+    },
+    "workspace.approval.policy.publish": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "additionalProperties": false,
+            "properties": {
+              "fourEyesApproval": {
+                "default": false,
+                "type": "boolean"
+              },
+              "humanConfirmationForAiSends": {
+                "default": true,
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          },
+          "expectedRevision": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "content",
+          "expectedRevision"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "automation": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "revisionId": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "revisionId"
+                    ],
+                    "type": "object"
+                  },
+                  "id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "user",
+                    "type": "string"
+                  },
+                  "personalAi": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "authMethod": {
+                        "enum": [
+                          "token",
+                          "oauth"
+                        ],
+                        "type": "string"
+                      },
+                      "name": {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "tokenId": {
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "authMethod",
+                      "name",
+                      "tokenId"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "service",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "id": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "kind": {
+                    "const": "agent",
+                    "type": "string"
+                  },
+                  "runId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "content": {},
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "key": {
+            "type": "string"
+          },
+          "organizationId": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "receiptKey": {
+            "type": "string"
+          },
+          "revision": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "schemaVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "content",
+          "createdAt",
+          "id",
+          "key",
+          "organizationId",
+          "receiptKey",
+          "revision",
+          "schemaVersion"
+        ],
+        "type": "object"
+      },
+      "permission": "configuration:publish"
+    },
     "workspace.approval.reject": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -106832,6 +108633,24 @@
           },
           "agentId": {
             "type": "string"
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchLabel": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "checkpoint": {
             "anyOf": [
@@ -106971,6 +108790,11 @@
               }
             ]
           },
+          "contentVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "editedBy": {
             "type": [
               "string",
@@ -106982,6 +108806,12 @@
               "string",
               "null"
             ]
+          },
+          "externalSend": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "type": "string"
           },
           "id": {
             "format": "uuid",
@@ -107003,9 +108833,73 @@
               "null"
             ]
           },
+          "renderedPreview": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "body": {
+                    "maxLength": 110000,
+                    "type": "string"
+                  },
+                  "bodyFormat": {
+                    "default": "text",
+                    "enum": [
+                      "text",
+                      "html"
+                    ],
+                    "type": "string"
+                  },
+                  "mailLane": {
+                    "enum": [
+                      "transactional",
+                      "outbound_1to1",
+                      "broadcast_bulk"
+                    ],
+                    "type": "string"
+                  },
+                  "recipient": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "sender": {
+                    "maxLength": 320,
+                    "type": "string"
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "body",
+                  "bodyFormat",
+                  "recipient",
+                  "sender",
+                  "subject"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "requestedAt": {
             "format": "date-time",
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "requesterId": {
+            "type": "string"
+          },
+          "requesterKind": {
+            "enum": [
+              "user",
+              "personal_ai",
+              "automation",
+              "agent"
+            ],
             "type": "string"
           },
           "resolutionNote": {
@@ -112787,6 +114681,2054 @@
         "type": "object"
       },
       "permission": "app:manage"
+    },
+    "workspace.email.barrier.clear": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "token": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "cleared": {
+            "type": "boolean"
+          },
+          "token": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cleared",
+          "token"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.dispatch.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "batchId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "recipient": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          },
+          "senderId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "claimed",
+              "accepted",
+              "rejected",
+              "uncertain",
+              "blocked"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "nextAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "approvalContentVersion": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "approvalFingerprint": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "approvalId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "approvalVersion": {
+                  "anyOf": [
+                    {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "batchId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "blockReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "claimedAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "completedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "errorCode": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "fromAddress": {
+                  "type": "string"
+                },
+                "id": {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                "idempotencyKey": {
+                  "type": "string"
+                },
+                "internetMessageId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "mailLane": {
+                  "enum": [
+                    "transactional",
+                    "outbound_1to1",
+                    "broadcast_bulk"
+                  ],
+                  "type": "string"
+                },
+                "provider": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "providerMessageId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "providerThreadId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "recipientDomain": {
+                  "type": "string"
+                },
+                "recipientNormalized": {
+                  "type": "string"
+                },
+                "reconciledAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "reconciledBy": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "senderId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sourceModule": {
+                  "type": "string"
+                },
+                "sourceRecordId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "status": {
+                  "enum": [
+                    "claimed",
+                    "accepted",
+                    "rejected",
+                    "uncertain",
+                    "blocked"
+                  ],
+                  "type": "string"
+                },
+                "subject": {
+                  "type": "string"
+                },
+                "transport": {
+                  "enum": [
+                    "email.outbound",
+                    "email.bulk",
+                    "inbox.mail"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "approvalContentVersion",
+                "approvalFingerprint",
+                "approvalId",
+                "approvalVersion",
+                "batchId",
+                "blockReason",
+                "claimedAt",
+                "completedAt",
+                "errorCode",
+                "fromAddress",
+                "id",
+                "idempotencyKey",
+                "internetMessageId",
+                "mailLane",
+                "provider",
+                "providerMessageId",
+                "providerThreadId",
+                "recipientDomain",
+                "recipientNormalized",
+                "reconciledAt",
+                "reconciledBy",
+                "senderId",
+                "sourceModule",
+                "sourceRecordId",
+                "status",
+                "subject",
+                "transport"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "nextAfter",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.dispatch.reconcile": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "internetMessageId": {
+            "anyOf": [
+              {
+                "maxLength": 998,
+                "minLength": 1,
+                "pattern": "^[^\\r\\n]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outcome": {
+            "enum": [
+              "accepted",
+              "rejected"
+            ],
+            "type": "string"
+          },
+          "providerMessageId": {
+            "maxLength": 998,
+            "minLength": 1,
+            "pattern": "^[^\\r\\n]+$",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 300,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "approvalContentVersion": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvalFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "approvalId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "approvalVersion": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "batchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blockReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "claimedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "completedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errorCode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fromAddress": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "internetMessageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providerMessageId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "providerThreadId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "recipientDomain": {
+            "type": "string"
+          },
+          "recipientNormalized": {
+            "type": "string"
+          },
+          "reconciledAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reconciledBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "senderId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceModule": {
+            "type": "string"
+          },
+          "sourceRecordId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "claimed",
+              "accepted",
+              "rejected",
+              "uncertain",
+              "blocked"
+            ],
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "email.outbound",
+              "email.bulk",
+              "inbox.mail"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "approvalContentVersion",
+          "approvalFingerprint",
+          "approvalId",
+          "approvalVersion",
+          "batchId",
+          "blockReason",
+          "claimedAt",
+          "completedAt",
+          "errorCode",
+          "fromAddress",
+          "id",
+          "idempotencyKey",
+          "internetMessageId",
+          "mailLane",
+          "provider",
+          "providerMessageId",
+          "providerThreadId",
+          "recipientDomain",
+          "recipientNormalized",
+          "reconciledAt",
+          "reconciledBy",
+          "senderId",
+          "sourceModule",
+          "sourceRecordId",
+          "status",
+          "subject",
+          "transport"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.sender.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "module": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "pending_dns",
+              "active",
+              "paused_circuit_breaker",
+              "disabled"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "nextAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "bouncedCountTotal": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "circuitBreakerReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "complainedCountTotal": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "createdAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "dailyCap": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "dnsCheckedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "dnsStatus": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "checkedAt": {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "type": "string"
+                        },
+                        "dkim": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "detail": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "ok": {
+                              "type": "boolean"
+                            },
+                            "records": {
+                              "default": [],
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "detail",
+                            "ok",
+                            "records"
+                          ],
+                          "type": "object"
+                        },
+                        "dmarc": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "detail": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "ok": {
+                              "type": "boolean"
+                            },
+                            "records": {
+                              "default": [],
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "detail",
+                            "ok",
+                            "records"
+                          ],
+                          "type": "object"
+                        },
+                        "domain": {
+                          "maxLength": 253,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "errors": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "mx": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "detail": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "ok": {
+                              "type": "boolean"
+                            },
+                            "records": {
+                              "default": [],
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "detail",
+                            "ok",
+                            "records"
+                          ],
+                          "type": "object"
+                        },
+                        "ok": {
+                          "type": "boolean"
+                        },
+                        "spf": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "detail": {
+                              "default": null,
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "ok": {
+                              "type": "boolean"
+                            },
+                            "records": {
+                              "default": [],
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "detail",
+                            "ok",
+                            "records"
+                          ],
+                          "type": "object"
+                        }
+                      },
+                      "required": [
+                        "checkedAt",
+                        "dkim",
+                        "dmarc",
+                        "domain",
+                        "errors",
+                        "mx",
+                        "ok",
+                        "spf"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "domain": {
+                  "maxLength": 253,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "fromAddress": {
+                  "maxLength": 320,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "id": {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                "isRootDomain": {
+                  "type": "boolean"
+                },
+                "mailLane": {
+                  "enum": [
+                    "transactional",
+                    "outbound_1to1",
+                    "broadcast_bulk"
+                  ],
+                  "type": "string"
+                },
+                "module": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "providerKind": {
+                  "enum": [
+                    "agentmail",
+                    "resend",
+                    "postmark",
+                    "ses",
+                    "gmail",
+                    "m365",
+                    "custom"
+                  ],
+                  "type": "string"
+                },
+                "rampStage": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "senderKey": {
+                  "maxLength": 160,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sentCountTotal": {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "status": {
+                  "enum": [
+                    "pending_dns",
+                    "active",
+                    "paused_circuit_breaker",
+                    "disabled"
+                  ],
+                  "type": "string"
+                },
+                "transport": {
+                  "enum": [
+                    "email.outbound",
+                    "email.bulk",
+                    "inbox.mail"
+                  ],
+                  "type": "string"
+                },
+                "updatedAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "version": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "bouncedCountTotal",
+                "circuitBreakerReason",
+                "complainedCountTotal",
+                "createdAt",
+                "dailyCap",
+                "dnsCheckedAt",
+                "dnsStatus",
+                "domain",
+                "fromAddress",
+                "id",
+                "isRootDomain",
+                "mailLane",
+                "module",
+                "providerKind",
+                "rampStage",
+                "senderKey",
+                "sentCountTotal",
+                "status",
+                "transport",
+                "updatedAt",
+                "version"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "nextAfter",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "permission": "email:read"
+    },
+    "workspace.email.sender.register": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "dailyCap": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "dkimSelectors": {
+            "items": {
+              "maxLength": 63,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "fromAddress": {
+            "format": "email",
+            "maxLength": 254,
+            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+            "type": "string"
+          },
+          "isRootDomain": {
+            "type": "boolean"
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "module": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerKind": {
+            "enum": [
+              "agentmail",
+              "resend",
+              "postmark",
+              "ses",
+              "gmail",
+              "m365",
+              "custom"
+            ],
+            "type": "string"
+          },
+          "senderKey": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "email.outbound",
+              "email.bulk",
+              "inbox.mail"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "fromAddress",
+          "mailLane",
+          "module",
+          "providerKind",
+          "senderKey",
+          "transport"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bouncedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "circuitBreakerReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "complainedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "dailyCap": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "dnsCheckedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dnsStatus": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "checkedAt": {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  "dkim": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "dmarc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "domain": {
+                    "maxLength": 253,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "errors": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mx": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "ok": {
+                    "type": "boolean"
+                  },
+                  "spf": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "checkedAt",
+                  "dkim",
+                  "dmarc",
+                  "domain",
+                  "errors",
+                  "mx",
+                  "ok",
+                  "spf"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": "string"
+          },
+          "fromAddress": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "isRootDomain": {
+            "type": "boolean"
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "module": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerKind": {
+            "enum": [
+              "agentmail",
+              "resend",
+              "postmark",
+              "ses",
+              "gmail",
+              "m365",
+              "custom"
+            ],
+            "type": "string"
+          },
+          "rampStage": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "senderKey": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sentCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "pending_dns",
+              "active",
+              "paused_circuit_breaker",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "email.outbound",
+              "email.bulk",
+              "inbox.mail"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bouncedCountTotal",
+          "circuitBreakerReason",
+          "complainedCountTotal",
+          "createdAt",
+          "dailyCap",
+          "dnsCheckedAt",
+          "dnsStatus",
+          "domain",
+          "fromAddress",
+          "id",
+          "isRootDomain",
+          "mailLane",
+          "module",
+          "providerKind",
+          "rampStage",
+          "senderKey",
+          "sentCountTotal",
+          "status",
+          "transport",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.sender.setStatus": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 300,
+            "type": "string"
+          },
+          "resetCircuitBreaker": {
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "disabled"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bouncedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "circuitBreakerReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "complainedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "dailyCap": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "dnsCheckedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dnsStatus": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "checkedAt": {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  "dkim": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "dmarc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "domain": {
+                    "maxLength": 253,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "errors": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mx": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "ok": {
+                    "type": "boolean"
+                  },
+                  "spf": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "checkedAt",
+                  "dkim",
+                  "dmarc",
+                  "domain",
+                  "errors",
+                  "mx",
+                  "ok",
+                  "spf"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": "string"
+          },
+          "fromAddress": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "isRootDomain": {
+            "type": "boolean"
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "module": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerKind": {
+            "enum": [
+              "agentmail",
+              "resend",
+              "postmark",
+              "ses",
+              "gmail",
+              "m365",
+              "custom"
+            ],
+            "type": "string"
+          },
+          "rampStage": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "senderKey": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sentCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "pending_dns",
+              "active",
+              "paused_circuit_breaker",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "email.outbound",
+              "email.bulk",
+              "inbox.mail"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bouncedCountTotal",
+          "circuitBreakerReason",
+          "complainedCountTotal",
+          "createdAt",
+          "dailyCap",
+          "dnsCheckedAt",
+          "dnsStatus",
+          "domain",
+          "fromAddress",
+          "id",
+          "isRootDomain",
+          "mailLane",
+          "module",
+          "providerKind",
+          "rampStage",
+          "senderKey",
+          "sentCountTotal",
+          "status",
+          "transport",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.sender.verifyDns": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "dkimSelectors": {
+            "items": {
+              "maxLength": 63,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "bouncedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "circuitBreakerReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "complainedCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "dailyCap": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "dnsCheckedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dnsStatus": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "checkedAt": {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  "dkim": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "dmarc": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "domain": {
+                    "maxLength": 253,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "errors": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "mx": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  },
+                  "ok": {
+                    "type": "boolean"
+                  },
+                  "spf": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "detail": {
+                        "default": null,
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "ok": {
+                        "type": "boolean"
+                      },
+                      "records": {
+                        "default": [],
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "detail",
+                      "ok",
+                      "records"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "checkedAt",
+                  "dkim",
+                  "dmarc",
+                  "domain",
+                  "errors",
+                  "mx",
+                  "ok",
+                  "spf"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": "string"
+          },
+          "fromAddress": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "isRootDomain": {
+            "type": "boolean"
+          },
+          "mailLane": {
+            "enum": [
+              "transactional",
+              "outbound_1to1",
+              "broadcast_bulk"
+            ],
+            "type": "string"
+          },
+          "module": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": "string"
+          },
+          "providerKind": {
+            "enum": [
+              "agentmail",
+              "resend",
+              "postmark",
+              "ses",
+              "gmail",
+              "m365",
+              "custom"
+            ],
+            "type": "string"
+          },
+          "rampStage": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "senderKey": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "sentCountTotal": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "pending_dns",
+              "active",
+              "paused_circuit_breaker",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "transport": {
+            "enum": [
+              "email.outbound",
+              "email.bulk",
+              "inbox.mail"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bouncedCountTotal",
+          "circuitBreakerReason",
+          "complainedCountTotal",
+          "createdAt",
+          "dailyCap",
+          "dnsCheckedAt",
+          "dnsStatus",
+          "domain",
+          "fromAddress",
+          "id",
+          "isRootDomain",
+          "mailLane",
+          "module",
+          "providerKind",
+          "rampStage",
+          "senderKey",
+          "sentCountTotal",
+          "status",
+          "transport",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
     },
     "workspace.externalApp.configure": {
       "input": {
@@ -131068,6 +135010,484 @@
       },
       "permission": "personal-token:self"
     },
+    "workspace.suppression.add": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "consentSource": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "matchKind": {
+            "enum": [
+              "address",
+              "domain"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "unsubscribe",
+              "hard_bounce",
+              "complaint",
+              "manual_dnc"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "default": "marketing_all",
+            "enum": [
+              "marketing_all",
+              "outbound",
+              "broadcast"
+            ],
+            "type": "string"
+          },
+          "sourceEventId": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "target": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "matchKind",
+          "reason",
+          "target"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "enum": [
+              "email"
+            ],
+            "type": "string"
+          },
+          "consentSource": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "matchKind": {
+            "enum": [
+              "address",
+              "domain"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "unsubscribe",
+              "hard_bounce",
+              "complaint",
+              "manual_dnc"
+            ],
+            "type": "string"
+          },
+          "revokeReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revokedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revokedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "marketing_all",
+              "outbound",
+              "broadcast"
+            ],
+            "type": "string"
+          },
+          "sourceEventId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetNormalized": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "consentSource",
+          "createdAt",
+          "id",
+          "matchKind",
+          "reason",
+          "revokeReason",
+          "revokedAt",
+          "revokedBy",
+          "scope",
+          "sourceEventId",
+          "targetNormalized"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.suppression.check": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "format": "email",
+            "maxLength": 254,
+            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "enum": [
+                "marketing_all",
+                "outbound",
+                "broadcast"
+              ],
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "email"
+        ],
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "suppressed": {
+            "type": "boolean"
+          },
+          "suppression": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "channel": {
+                    "enum": [
+                      "email"
+                    ],
+                    "type": "string"
+                  },
+                  "consentSource": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "createdAt": {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  "id": {
+                    "format": "uuid",
+                    "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                    "type": "string"
+                  },
+                  "matchKind": {
+                    "enum": [
+                      "address",
+                      "domain"
+                    ],
+                    "type": "string"
+                  },
+                  "reason": {
+                    "enum": [
+                      "unsubscribe",
+                      "hard_bounce",
+                      "complaint",
+                      "manual_dnc"
+                    ],
+                    "type": "string"
+                  },
+                  "revokeReason": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "revokedAt": {
+                    "anyOf": [
+                      {
+                        "format": "date-time",
+                        "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "revokedBy": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "scope": {
+                    "enum": [
+                      "marketing_all",
+                      "outbound",
+                      "broadcast"
+                    ],
+                    "type": "string"
+                  },
+                  "sourceEventId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "targetNormalized": {
+                    "maxLength": 320,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "channel",
+                  "consentSource",
+                  "createdAt",
+                  "id",
+                  "matchKind",
+                  "reason",
+                  "revokeReason",
+                  "revokedAt",
+                  "revokedBy",
+                  "scope",
+                  "sourceEventId",
+                  "targetNormalized"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "suppressed",
+          "suppression"
+        ],
+        "type": "object"
+      },
+      "permission": "email:read"
+    },
+    "workspace.suppression.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "maxLength": 200,
+            "minLength": 1,
+            "type": "string"
+          },
+          "includeRevoked": {
+            "default": false,
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "matchKind": {
+            "enum": [
+              "address",
+              "domain"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "enum": [
+              "marketing_all",
+              "outbound",
+              "broadcast"
+            ],
+            "type": "string"
+          },
+          "target": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "nextAfter": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "channel": {
+                  "enum": [
+                    "email"
+                  ],
+                  "type": "string"
+                },
+                "consentSource": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "createdAt": {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                "id": {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                "matchKind": {
+                  "enum": [
+                    "address",
+                    "domain"
+                  ],
+                  "type": "string"
+                },
+                "reason": {
+                  "enum": [
+                    "unsubscribe",
+                    "hard_bounce",
+                    "complaint",
+                    "manual_dnc"
+                  ],
+                  "type": "string"
+                },
+                "revokeReason": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revokedAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revokedBy": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "scope": {
+                  "enum": [
+                    "marketing_all",
+                    "outbound",
+                    "broadcast"
+                  ],
+                  "type": "string"
+                },
+                "sourceEventId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "targetNormalized": {
+                  "maxLength": 320,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "channel",
+                "consentSource",
+                "createdAt",
+                "id",
+                "matchKind",
+                "reason",
+                "revokeReason",
+                "revokedAt",
+                "revokedBy",
+                "scope",
+                "sourceEventId",
+                "targetNormalized"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "nextAfter",
+          "rows"
+        ],
+        "type": "object"
+      },
+      "permission": "email:read"
+    },
     "workspace.suppression.reconcile": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -131194,6 +135614,133 @@
         "type": "object"
       },
       "permission": "suppression:reconcile"
+    },
+    "workspace.suppression.revoke": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "reason": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "channel": {
+            "enum": [
+              "email"
+            ],
+            "type": "string"
+          },
+          "consentSource": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "matchKind": {
+            "enum": [
+              "address",
+              "domain"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "enum": [
+              "unsubscribe",
+              "hard_bounce",
+              "complaint",
+              "manual_dnc"
+            ],
+            "type": "string"
+          },
+          "revokeReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revokedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "revokedBy": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "enum": [
+              "marketing_all",
+              "outbound",
+              "broadcast"
+            ],
+            "type": "string"
+          },
+          "sourceEventId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "targetNormalized": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "consentSource",
+          "createdAt",
+          "id",
+          "matchKind",
+          "reason",
+          "revokeReason",
+          "revokedAt",
+          "revokedBy",
+          "scope",
+          "sourceEventId",
+          "targetNormalized"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
     }
   },
   "attributes": {},
@@ -134674,6 +139221,24 @@
           "slaPolicies",
           "workflows"
         ],
+        "type": "object"
+      },
+      "schemaVersion": 1
+    },
+    "workspace.approval.policy": {
+      "schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "fourEyesApproval": {
+            "default": false,
+            "type": "boolean"
+          },
+          "humanConfirmationForAiSends": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "schemaVersion": 1

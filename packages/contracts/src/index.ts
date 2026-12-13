@@ -16,7 +16,14 @@ export * from "./projects.ts";
 export * from "./task-query.ts";
 export * from "./workspace-search.ts";
 export * from "./email.ts";
-export * from "./email-dispatch.ts";
+export {
+  EmailDispatchCheckInput,
+  EmailDispatchPort,
+  EmailDispatchStatus,
+  EmailDispatchTransactionalInput,
+  TransactionalHeaders,
+  type CoreEmailDispatch,
+} from "./email-dispatch.ts";
 export * from "./capture.ts";
 export * from "./support.ts";
 export * from "./team.ts";
@@ -55,5 +62,12 @@ export * from "./approvals.ts";
 export * from "./connections.ts";
 export * from "./scm.ts";
 export * from "./payments.ts";
-export * from "./suppressions.ts";
+export {
+  BufferedSuppressionItem,
+  ReconcileSuppressionsInput,
+  ReconcileSuppressionsResult,
+  SuppressionReconcileHttpBody,
+  SuppressionReplayPort,
+  type SuppressionReplayAdapter,
+} from "./suppressions.ts";
 export * from "./catalog/index.ts";

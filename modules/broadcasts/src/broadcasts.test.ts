@@ -3,13 +3,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { and, eq, sql } from "drizzle-orm";
 import {
+  AutomationApprovalPort,
   BroadcastAudiencePreviewView,
   BroadcastCampaignPage,
   BroadcastCampaignView,
   BroadcastDeliveryPage,
   BroadcastSuppressionPage,
   BroadcastSuppressionView,
-  EmailOutboundPort,
+  EmailBulkPort,
   PLUGIN_API_VERSION,
   PendingApprovalOutcome,
   broadcastsEvents,
@@ -25,19 +26,26 @@ import {
   InMemoryEventBus,
   PluginRegistry,
   PortRegistry,
+  PreClaimDispatchError,
   WorkerLoopRegistry,
+  clearRecipientMxCache,
   companies,
   contacts,
   coreSchema,
   createDb,
+  dispatchBulkEmail,
+  emailDispatches,
+  emailSenders,
   migrateCore,
   resetSendBarrierCacheForTests,
   resolveAppEncryptionKey,
   sealAppSecrets,
   setWorkspaceAppEnabled,
   signUnsubscribeToken,
+  withDnsResolver,
   workspaceReplayedSuppressions,
   type Db,
+  type DnsResolver,
   type Principal,
 } from "@owneverything/core";
 import { workspacePlugin } from "@owneverything/core/workspace";
@@ -707,6 +715,8 @@ const rolePermissions = {
     "app:manage",
     "approval:read",
     "approval:manage",
+    "configuration:publish",
+    "email:manage",
     "broadcasts:read",
     "broadcasts:write",
     "broadcasts:send",
@@ -763,12 +773,63 @@ async function seedWorkspace(
   }
 }
 
+const offlineBroadcastDns: DnsResolver = {
+  async resolveTxt(hostname: string) {
+    if (hostname.includes("._domainkey.")) {
+      return [["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+    }
+    if (hostname.startsWith("_dmarc.")) {
+      return [["v=DMARC1; p=reject; rua=mailto:dmarc@example.test"]];
+    }
+    return [["v=spf1 include:_spf.example.test -all"]];
+  },
+  async resolveMx() {
+    return [{ exchange: "mx1.example.test", priority: 10 }];
+  },
+};
+
+async function registerVerifiedBroadcastSender(
+  runtime: ActionRuntime,
+  ownerPrincipal: Principal,
+  fromAddress: string,
+  senderKey = "broadcasts:default",
+) {
+  const registered = (await runtime.execute(
+    "workspace.email.sender.register",
+    {
+      senderKey,
+      module: "broadcasts",
+      fromAddress,
+      mailLane: "broadcast_bulk",
+      providerKind: "custom",
+      transport: "email.bulk",
+    },
+    ownerPrincipal,
+    randomUUID(),
+  )) as { id: string };
+  await withDnsResolver(offlineBroadcastDns, () =>
+    runtime.execute(
+      "workspace.email.sender.verifyDns",
+      { id: registered.id },
+      ownerPrincipal,
+      randomUUID(),
+    ),
+  );
+  return registered;
+}
+
 function createPlatform(
   db: Db,
   options: {
     emailPort?: EmailOutbound;
     publicUrl?: string | null;
     unsubscribeSecretEnv?: string;
+    automationStanding?: {
+      standing: (
+        tx: unknown,
+        input: { organizationId: string; automationId: string; retryKey: string },
+      ) => Promise<{ ok: true; responsibleMemberId: string; permissions: readonly string[] }>;
+    };
   } = {},
 ) {
   const plugins = new PluginRegistry();
@@ -782,14 +843,72 @@ function createPlatform(
   const execute: ActionRuntime["execute"] = (...args) =>
     runtime.execute(...args);
 
-  if (options.emailPort) {
+  if (options.emailPort || options.automationStanding) {
     plugins.register({
       name: "test-adapters",
       version: "0.5.0",
       apiVersion: `^${PLUGIN_API_VERSION}`,
-      provides: [EmailOutboundPort.key],
+      provides: [
+        ...(options.emailPort ? [EmailBulkPort.key] : []),
+        ...(options.automationStanding ? [AutomationApprovalPort.key] : []),
+      ],
     });
-    ports.provide("test-adapters", EmailOutboundPort, options.emailPort);
+    if (options.emailPort) {
+      const outbound = options.emailPort;
+      ports.provide("test-adapters", EmailBulkPort, {
+        provider: outbound.provider,
+        async sendBatch({ credentials, message, signal }) {
+          const results = [];
+          for (const recipient of message.recipients) {
+            const single = await outbound.send({
+              credentials,
+              message: {
+                from: message.from,
+                to: recipient.to,
+                ...(message.replyTo !== undefined
+                  ? { replyTo: message.replyTo }
+                  : {}),
+                subject: message.subject,
+                text: recipient.text ?? message.text,
+                ...(recipient.html ?? message.html
+                  ? { html: recipient.html ?? message.html }
+                  : {}),
+                ...(recipient.headers ? { headers: recipient.headers } : {}),
+                inReplyTo: null,
+                references: [],
+                replyToProviderMessageId: null,
+                idempotencyKey: recipient.idempotencyKey,
+              },
+              ...(signal ? { signal } : {}),
+            });
+            if (single.status === "sent") {
+              results.push({
+                to: recipient.to,
+                idempotencyKey: recipient.idempotencyKey,
+                status: "accepted" as const,
+                providerMessageId: single.providerMessageId,
+                internetMessageId: single.internetMessageId,
+              });
+            } else {
+              results.push({
+                to: recipient.to,
+                idempotencyKey: recipient.idempotencyKey,
+                status: "rejected" as const,
+                code: single.code,
+              });
+            }
+          }
+          return { results };
+        },
+      });
+    }
+    if (options.automationStanding) {
+      ports.provide(
+        "test-adapters",
+        AutomationApprovalPort,
+        options.automationStanding,
+      );
+    }
   }
 
   const effectivePublicUrl =
@@ -1120,7 +1239,7 @@ test(
 test(
   "fail-closed send/schedule prerequisites, send barrier, agent alwaysRequireAgentApproval, DB-tx-free delivery, role downgrade, mid-flight re-suppression, expired lease, pause/cancel, and nextWakeAt",
   { skip },
-  async () => {
+  async () => withDnsResolver(offlineBroadcastDns, async () => {
     const prevBarrier = process.env["OWNEVERYTHING_SEND_BARRIER"];
     const prevUnsubEnv = process.env["OWNEVERYTHING_UNSUBSCRIBE_SECRET"];
     delete process.env["OWNEVERYTHING_SEND_BARRIER"];
@@ -1271,11 +1390,16 @@ test(
         "workspace.app.configure",
         {
           appId: "broadcasts",
-          config: { defaultFromEmail: "news@example.test" },
+          config: { defaultFromEmail: "news@mail.example.test" },
           secrets: { emailApiKey: "mail-key-123" },
         },
         ownerPrincipal,
         randomUUID(),
+      );
+      await registerVerifiedBroadcastSender(
+        platform.runtime,
+        ownerPrincipal,
+        "news@mail.example.test",
       );
       await assert.rejects(
         platform.runtime.execute(
@@ -2144,6 +2268,11 @@ test(
         envOwnerPrincipal,
         randomUUID(),
       );
+      await registerVerifiedBroadcastSender(
+        envSecretPlatform.runtime,
+        envOwnerPrincipal,
+        "news@envsec.example.test",
+      );
       const envCamp = BroadcastCampaignView.parse(
         await envSecretPlatform.runtime.execute(
           "broadcasts.campaign.create",
@@ -2321,6 +2450,11 @@ test(
         rOwnerP,
         randomUUID(),
       );
+      await registerVerifiedBroadcastSender(
+        relayPlatform.runtime,
+        rOwnerP,
+        "news@relay.example.test",
+      );
 
       // B1: update locked strictly to "draft" (scheduled campaign cannot be edited)
       const b1Camp = BroadcastCampaignView.parse(
@@ -2481,7 +2615,8 @@ test(
       assert.equal(b1AfterDrain.sentCount, 2);
       assert.equal(b1AfterDrain.suppressedCount, 1);
 
-      // M4: Transient retry backoff up to 3 attempts (1st throw -> queued +30s, 2nd throw -> queued +60s, 3rd throw -> terminal failed)
+      // M4: Provider exception during sendBatch -> dispatchBulkEmail settles email_dispatches as "uncertain"
+      // and broadcasts finishes terminal "failed" ("ambiguous_provider_timeout") with ZERO automatic re-send.
       const retryContactId = randomUUID();
       await connection.db.insert(contacts).values({
         organizationId: reviewOrg,
@@ -2495,8 +2630,8 @@ test(
         await relayPlatform.runtime.execute(
           "broadcasts.campaign.create",
           {
-            name: "M4 Retry",
-            subject: "Retry test",
+            name: "M4 Uncertain No Auto Retry",
+            subject: "Uncertain test",
             bodyMarkdown: "Body",
             audienceFilter: { requireEmailOptIn: true },
           },
@@ -2512,7 +2647,6 @@ test(
       );
 
       adapterBehavior = "throw";
-      // Attempt 1 -> queued with nextAttemptAt ~ +30s
       await rLoop.runOnce({
         db: connection.db,
         runtime: relayPlatform.runtime,
@@ -2520,7 +2654,7 @@ test(
         organizationId: reviewOrg,
         signal: abort.signal,
       });
-      const [afterAtt1] = await connection.db
+      const [afterUncertain] = await connection.db
         .select()
         .from(broadcastDeliveries)
         .where(
@@ -2529,11 +2663,80 @@ test(
             eq(broadcastDeliveries.campaignId, m4Camp.id),
           ),
         );
+      assert.equal(afterUncertain?.status, "failed");
+      assert.equal(afterUncertain?.attempts, 1);
+      assert.equal(afterUncertain?.errorCode, "ambiguous_provider_timeout");
+      assert.equal(afterUncertain?.nextAttemptAt, null);
+      const [uncertainDispatch] = await connection.db
+        .select({
+          status: emailDispatches.status,
+          errorCode: emailDispatches.errorCode,
+        })
+        .from(emailDispatches)
+        .where(
+          and(
+            eq(emailDispatches.organizationId, reviewOrg),
+            eq(emailDispatches.sourceModule, "broadcasts"),
+            eq(emailDispatches.sourceRecordId, m4Camp.id),
+          ),
+        );
+      assert.equal(uncertainDispatch?.status, "uncertain");
+      assert.equal(uncertainDispatch?.errorCode, "provider_timeout");
+      const m4CampFinal = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.get",
+          { id: m4Camp.id },
+          rOwnerP,
+        ),
+      );
+      assert.equal(m4CampFinal.status, "sent");
+      assert.equal(m4CampFinal.failedCount, 1);
+
+      // M4b: Transient pre-provider failure backoff (attempt 1 -> queued +30s, attempt 2 -> queued +60s, attempt 3 -> terminal failed)
+      const m4BackoffCamp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "M4 Retry Backoff",
+            subject: "Retry backoff test",
+            bodyMarkdown: "Body",
+            audienceFilter: { requireEmailOptIn: true },
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: m4BackoffCamp.id },
+        rOwnerP,
+        randomUUID(),
+      );
+      const claimAtt1 = (await relayPlatform.runtime.execute(
+        "broadcasts.delivery.claim",
+        {},
+        rWorkerP,
+        randomUUID(),
+      )) as { claim: { id: string; campaignId: string; leaseToken: string; attempts: number } };
+      assert.ok(claimAtt1.claim);
+      await relayPlatform.runtime.execute(
+        "broadcasts.delivery.finish",
+        { ...claimAtt1.claim, outcome: "failed", code: "transient_db_error" },
+        rWorkerP,
+        randomUUID(),
+      );
+      const [afterAtt1] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.id, claimAtt1.claim.id),
+          ),
+        );
       assert.equal(afterAtt1?.status, "queued");
       assert.equal(afterAtt1?.attempts, 1);
       assert.ok(afterAtt1?.nextAttemptAt && afterAtt1.nextAttemptAt.getTime() > Date.now() + 15_000);
-
-      // nextWakeAt sees future nextAttemptAt for delayed retry
       const wakeRetry1 = await rLoop.nextWakeAt!({
         db: connection.db,
         organizationId: reviewOrg,
@@ -2541,7 +2744,6 @@ test(
       });
       assert.ok(wakeRetry1 && wakeRetry1.getTime() > Date.now() + 15_000);
 
-      // Backdate nextAttemptAt -> Attempt 2 throws -> queued with nextAttemptAt ~ +60s
       await connection.db
         .update(broadcastDeliveries)
         .set({ nextAttemptAt: new Date(Date.now() - 1000) })
@@ -2551,13 +2753,18 @@ test(
             eq(broadcastDeliveries.id, afterAtt1!.id),
           ),
         );
-      await rLoop.runOnce({
-        db: connection.db,
-        runtime: relayPlatform.runtime,
-        ports: relayPlatform.ports,
-        organizationId: reviewOrg,
-        signal: abort.signal,
-      });
+      const claimAtt2 = (await relayPlatform.runtime.execute(
+        "broadcasts.delivery.claim",
+        {},
+        rWorkerP,
+        randomUUID(),
+      )) as { claim: { id: string; campaignId: string; leaseToken: string; attempts: number } };
+      await relayPlatform.runtime.execute(
+        "broadcasts.delivery.finish",
+        { ...claimAtt2.claim, outcome: "failed", code: "transient_db_error" },
+        rWorkerP,
+        randomUUID(),
+      );
       const [afterAtt2] = await connection.db
         .select()
         .from(broadcastDeliveries)
@@ -2571,7 +2778,6 @@ test(
       assert.equal(afterAtt2?.attempts, 2);
       assert.ok(afterAtt2?.nextAttemptAt && afterAtt2.nextAttemptAt.getTime() > Date.now() + 45_000);
 
-      // Backdate nextAttemptAt -> Attempt 3 throws -> terminal "failed", campaign "sent"
       await connection.db
         .update(broadcastDeliveries)
         .set({ nextAttemptAt: new Date(Date.now() - 1000) })
@@ -2581,13 +2787,18 @@ test(
             eq(broadcastDeliveries.id, afterAtt1!.id),
           ),
         );
-      await rLoop.runOnce({
-        db: connection.db,
-        runtime: relayPlatform.runtime,
-        ports: relayPlatform.ports,
-        organizationId: reviewOrg,
-        signal: abort.signal,
-      });
+      const claimAtt3 = (await relayPlatform.runtime.execute(
+        "broadcasts.delivery.claim",
+        {},
+        rWorkerP,
+        randomUUID(),
+      )) as { claim: { id: string; campaignId: string; leaseToken: string; attempts: number } };
+      await relayPlatform.runtime.execute(
+        "broadcasts.delivery.finish",
+        { ...claimAtt3.claim, outcome: "failed", code: "transient_db_error" },
+        rWorkerP,
+        randomUUID(),
+      );
       const [afterAtt3] = await connection.db
         .select()
         .from(broadcastDeliveries)
@@ -2600,23 +2811,14 @@ test(
       assert.equal(afterAtt3?.status, "failed");
       assert.equal(afterAtt3?.attempts, 3);
       assert.equal(afterAtt3?.nextAttemptAt, null);
-      const m4CampFinal = BroadcastCampaignView.parse(
-        await relayPlatform.runtime.execute(
-          "broadcasts.campaign.get",
-          { id: m4Camp.id },
-          rOwnerP,
-        ),
-      );
-      assert.equal(m4CampFinal.status, "sent");
-      assert.equal(m4CampFinal.failedCount, 1);
 
-      // M4b: Transient failure on attempt 1, then adapter succeeds on attempt 2 -> status "sent"
-      const m4bCamp = BroadcastCampaignView.parse(
+      // Recovery on attempt 2 via adapter send
+      const m4RecoverCamp = BroadcastCampaignView.parse(
         await relayPlatform.runtime.execute(
           "broadcasts.campaign.create",
           {
-            name: "M4 Retry Succeeds",
-            subject: "Retry success test",
+            name: "M4 Recover Send",
+            subject: "Recover test",
             bodyMarkdown: "Body",
             audienceFilter: { requireEmailOptIn: true },
           },
@@ -2626,27 +2828,22 @@ test(
       );
       await relayPlatform.runtime.execute(
         "broadcasts.campaign.send",
-        { id: m4bCamp.id },
+        { id: m4RecoverCamp.id },
         rOwnerP,
         randomUUID(),
       );
-      adapterBehavior = "throw";
-      await rLoop.runOnce({
-        db: connection.db,
-        runtime: relayPlatform.runtime,
-        ports: relayPlatform.ports,
-        organizationId: reviewOrg,
-        signal: abort.signal,
-      });
-      await connection.db
-        .update(broadcastDeliveries)
-        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
-        .where(
-          and(
-            eq(broadcastDeliveries.organizationId, reviewOrg),
-            eq(broadcastDeliveries.campaignId, m4bCamp.id),
-          ),
-        );
+      const claimRec1 = (await relayPlatform.runtime.execute(
+        "broadcasts.delivery.claim",
+        {},
+        rWorkerP,
+        randomUUID(),
+      )) as { claim: { id: string; campaignId: string; leaseToken: string; attempts: number } };
+      await relayPlatform.runtime.execute(
+        "broadcasts.delivery.finish",
+        { ...claimRec1.claim, outcome: "requeue", code: "pre_claim_error" },
+        rWorkerP,
+        randomUUID(),
+      );
       adapterBehavior = "send";
       await rLoop.runOnce({
         db: connection.db,
@@ -2658,13 +2855,14 @@ test(
       const m4bCampFinal = BroadcastCampaignView.parse(
         await relayPlatform.runtime.execute(
           "broadcasts.campaign.get",
-          { id: m4bCamp.id },
+          { id: m4RecoverCamp.id },
           rOwnerP,
         ),
       );
       assert.equal(m4bCampFinal.status, "sent");
       assert.equal(m4bCampFinal.sentCount, 1);
       assert.equal(m4bCampFinal.failedCount, 0);
+      const m4bCamp = m4RecoverCamp;
 
       // M4: 4xx rejected goes terminal on attempt 1 without retry
       adapterBehavior = "reject";
@@ -2907,5 +3105,1159 @@ test(
       else process.env["OWNEVERYTHING_UNSUBSCRIBE_SECRET"] = prevUnsubEnv;
       resetSendBarrierCacheForTests();
     }
+  }),
+);
+
+test(
+  "broadcasts.campaign.send/schedule enforce externalSend, bindApprovalInput, approvalPreview, Personal AI / Four-Eyes / Automation approver attribution, and unregistered sender fail-closed",
+  { skip },
+  async () => {
+    const org = `bcast-grow1-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    const secondOwnerId = `owner2-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [
+      { id: ownerId, role: "owner" },
+      { id: secondOwnerId, role: "owner" },
+    ]);
+    const compId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: compId,
+      name: "Broadcast Safety Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Subscriber One",
+      email: "sub1@launch.test",
+      companyId: compId,
+    });
+
+    let sentCount = 0;
+    const emailPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        sentCount += 1;
+        return {
+          status: "sent",
+          providerMessageId: `<bcast-safety-${randomUUID()}@mock.test>`,
+          internetMessageId: null,
+          providerThreadId: null,
+        };
+      },
+    };
+    const platform = createPlatform(connection.db, {
+      emailPort,
+      publicUrl: "https://safety.example.test",
+      automationStanding: {
+        async standing() {
+          return {
+            ok: true,
+            responsibleMemberId: ownerId,
+            permissions: [...rolePermissions.owner],
+          };
+        },
+      },
+    });
+    for (const actionName of [
+      "broadcasts.campaign.send",
+      "broadcasts.campaign.schedule",
+    ]) {
+      const action = platform.actions.get(actionName);
+      assert.equal(action?.externalSend, true);
+      assert.equal(action?.alwaysRequireAgentApproval, true);
+      assert.equal(typeof action?.bindApprovalInput, "function");
+      assert.equal(typeof action?.approvalPreview, "function");
+    }
+
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const secondOwnerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: secondOwnerId },
+      permissions: [...rolePermissions.owner],
+    };
+    const personalAiP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        personalAi: {
+          tokenId: randomUUID(),
+          name: "Broadcast AI",
+          authMethod: "token",
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+    const automationP: Principal = {
+      organizationId: org,
+      actor: {
+        kind: "user",
+        id: ownerId,
+        automation: {
+          id: "auto:bcast-weekly",
+          revisionId: randomUUID(),
+        },
+      },
+      permissions: [...rolePermissions.owner],
+    };
+
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.safety.test" },
+        secrets: {
+          emailApiKey: "mail-key-safety",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // 1. Personal AI send binds expectedVersion, exposes approvalPreview, and fails closed if campaign mutates before approval
+    const campAi = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "AI Preview Camp",
+          subject: "Hello Subscribers",
+          bodyMarkdown: "Original safe body",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingAi = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: campAi.id },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    const previewRow = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingAi.approvalId },
+      ownerP,
+    )) as {
+      input: { expectedVersion?: number };
+      externalSend?: boolean;
+      renderedPreview: {
+        sender: string;
+        recipient: string;
+        subject: string;
+        body: string;
+        mailLane: string;
+      } | null;
+    };
+    assert.equal(previewRow.externalSend, true);
+    assert.equal(previewRow.input.expectedVersion, campAi.version);
+    assert.equal(previewRow.renderedPreview?.sender, "news@mail.safety.test");
+    assert.match(previewRow.renderedPreview?.recipient ?? "", /1 sendable recipients/);
+    assert.equal(previewRow.renderedPreview?.subject, "Hello Subscribers");
+    assert.equal(previewRow.renderedPreview?.body, "Original safe body");
+    assert.equal(previewRow.renderedPreview?.mailLane, "broadcast_bulk");
+
+    // Mutate campaign after approval requested -> inline edit omitting/substituting expectedVersion still fails with CONFLICT
+    await platform.runtime.execute(
+      "broadcasts.campaign.update",
+      {
+        id: campAi.id,
+        expectedVersion: campAi.version,
+        bodyMarkdown: "Hijacked body",
+      },
+      ownerP,
+      randomUUID(),
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          {
+            id: pendingAi.approvalId,
+            input: { id: campAi.id, expectedVersion: campAi.version + 1 },
+          },
+          secondOwnerP,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          { id: pendingAi.approvalId, input: { id: campAi.id } },
+          secondOwnerP,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "CONFLICT" &&
+        /Campaign changed/.test(err.message),
+    );
+
+    // 2. Unregistered broadcast_bulk sender fails closed via dispatchBulkEmail without calling EmailBulkPort
+    const campUnreg = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Unregistered Sender Camp",
+          subject: "No Sender",
+          bodyMarkdown: "Should block",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: campUnreg.id },
+      ownerP,
+      randomUUID(),
+    );
+    const loop = platform.workers
+      .list()
+      .find((l) => l.plugin === "broadcasts" && l.id === "delivery-dispatch")!;
+    await withDnsResolver(offlineBroadcastDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(sentCount, 0);
+    const unregAfter = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: campUnreg.id },
+        ownerP,
+      ),
+    );
+    assert.equal(unregAfter.status, "sent");
+    assert.equal(unregAfter.blockedCount, 1);
+
+    // 3. Automation send intercepts when humanConfirmationForAiSends=true, attributes approver on execute,
+    //    and rejects unapproved automation send when humanConfirmationForAiSends=false.
+    const campAuto = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Auto Camp",
+          subject: "Auto Subject",
+          bodyMarkdown: "Auto body",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingAuto = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: campAuto.id },
+        automationP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingAuto.approvalId },
+      secondOwnerP,
+      randomUUID(),
+    );
+    const [campAutoRow] = await connection.db
+      .select({
+        kind: broadcastCampaigns.sentByActorKind,
+        id: broadcastCampaigns.sentByActorId,
+      })
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, campAuto.id),
+        ),
+      );
+    assert.equal(campAutoRow?.kind, "user");
+    assert.equal(campAutoRow?.id, secondOwnerId);
+    await platform.runtime.execute(
+      "broadcasts.campaign.cancel",
+      { id: campAuto.id },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Four-Eyes human schedule attribution + unapproved automation refusal
+    const policyRev = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: true, humanConfirmationForAiSends: false },
+        expectedRevision: null,
+      },
+      ownerP,
+      randomUUID(),
+    )) as { revision: number };
+    assert.ok(policyRev.revision >= 1);
+
+    const campSched = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Four Eyes Schedule",
+          subject: "Scheduled Subject",
+          bodyMarkdown: "Scheduled body",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pendingSched = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: campSched.id,
+          scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const schedPreview = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: pendingSched.approvalId },
+      secondOwnerP,
+    )) as {
+      input: { expectedVersion?: number };
+      renderedPreview: { mailLane: string } | null;
+    };
+    assert.equal(schedPreview.input.expectedVersion, campSched.version);
+    assert.equal(schedPreview.renderedPreview?.mailLane, "broadcast_bulk");
+    await platform.runtime.execute(
+      "workspace.approval.approve",
+      { id: pendingSched.approvalId },
+      secondOwnerP,
+      randomUUID(),
+    );
+    const [campSchedRow] = await connection.db
+      .select({
+        kind: broadcastCampaigns.sentByActorKind,
+        id: broadcastCampaigns.sentByActorId,
+      })
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, campSched.id),
+        ),
+      );
+    assert.equal(campSchedRow?.kind, "user");
+    assert.equal(campSchedRow?.id, secondOwnerId);
+
+    const campAutoBlocked = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Auto Blocked",
+          subject: "Blocked",
+          bodyMarkdown: "Blocked",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "broadcasts.campaign.send",
+          { id: campAutoBlocked.id },
+          automationP,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /Automation broadcast sends require human confirmation/.test(err.message),
+    );
+
+    // 4. Missing EmailBulkPort fails closed with CONFLICT on send & schedule
+    const noPortPlatform = createPlatform(connection.db, {
+      publicUrl: "https://safety.example.test",
+    });
+    const noPortCamp = BroadcastCampaignView.parse(
+      await noPortPlatform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "No Bulk Port",
+          subject: "Missing Adapter",
+          bodyMarkdown: "Body",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    for (const [act, inp] of [
+      ["broadcasts.campaign.send", { id: noPortCamp.id }],
+      [
+        "broadcasts.campaign.schedule",
+        {
+          id: noPortCamp.id,
+          scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+    ] as const) {
+      await assert.rejects(
+        () => noPortPlatform.runtime.execute(act, inp, ownerP, randomUUID()),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "CONFLICT" &&
+          /No bulk email adapter is composed/.test(err.message),
+      );
+    }
+
+    // 5. Approval preview shows full untruncated HTML Markdown source & divergent bodyText (~17k chars each)
+    await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: false, humanConfirmationForAiSends: true },
+        expectedRevision: policyRev.revision,
+      },
+      ownerP,
+      randomUUID(),
+    );
+    const longMarkdown = `**HTML-START** ${"m".repeat(17_000)} **HTML-END**`;
+    const longText = `TEXT-START ${"t".repeat(17_000)} TEXT-END`;
+    const divCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Divergent Preview",
+          subject: "HTML vs Text",
+          bodyMarkdown: longMarkdown,
+          bodyText: longText,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const divPending = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: divCamp.id },
+        personalAiP,
+        randomUUID(),
+      ),
+    );
+    const divPreview = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: divPending.approvalId },
+      ownerP,
+    )) as { renderedPreview: { body: string } | null };
+    const previewBody = divPreview.renderedPreview?.body ?? "";
+    assert.match(previewBody, /HTML \(rendered from Markdown\):/);
+    assert.ok(previewBody.includes(longMarkdown));
+    assert.match(previewBody, /Plain-text alternative:/);
+    assert.ok(previewBody.includes(longText));
+
+    // 6. Concurrent one-click unsubscribe during pre-Tx MX lookup is blocked by Tx 1 beforeClaimCheck
+    await registerVerifiedBroadcastSender(
+      platform.runtime,
+      ownerP,
+      "news@mail.safety.test",
+    );
+    const raceDomain = `race-${randomUUID().slice(0, 6)}.example.test`;
+    const raceEmail = `race-user@${raceDomain}`;
+    const raceCompId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: raceCompId,
+      name: "Race Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Race Unsub",
+      email: raceEmail,
+      companyId: raceCompId,
+      attributes: { emailOptIn: true },
+    });
+    const raceCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Unsub Race Camp",
+          subject: "Unsub Race",
+          bodyMarkdown: "Race test",
+          audienceFilter: { companyIds: [raceCompId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: raceCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    const raceUnsubToken = await signCampaignUnsubscribeToken(connection.db, {
+      organizationId: org,
+      email: raceEmail,
+      campaignId: raceCamp.id,
+    });
+    const raceUnsubHandler = createBroadcastUnsubscribeHandler(
+      { runtime: platform.runtime, db: connection.db },
+      { organizationId: org },
+    );
+    clearRecipientMxCache();
+    let unsubFiredDuringMx = false;
+    const raceDns: DnsResolver = {
+      resolveTxt: offlineBroadcastDns.resolveTxt,
+      async resolveMx(hostname) {
+        if (hostname === raceDomain && !unsubFiredDuringMx) {
+          unsubFiredDuringMx = true;
+          const res = await raceUnsubHandler(
+            new Request(
+              `https://safety.example.test/api/broadcasts/unsubscribe?token=${encodeURIComponent(raceUnsubToken)}`,
+              {
+                method: "POST",
+                headers: { "content-type": "application/x-www-form-urlencoded" },
+                body: "List-Unsubscribe=One-Click",
+              },
+            ),
+          );
+          assert.equal(res.status, 200);
+        }
+        return [{ exchange: "mx1.example.test", priority: 10 }];
+      },
+    };
+    const sentBeforeRace = sentCount;
+    await withDnsResolver(raceDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(unsubFiredDuringMx, true);
+    assert.equal(sentCount, sentBeforeRace);
+    const [raceDeliv] = await connection.db
+      .select({ status: broadcastDeliveries.status })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, raceCamp.id),
+        ),
+      );
+    assert.equal(raceDeliv?.status, "suppressed");
+
+    // 7. dispatchBulkEmail wraps pre-Tx/Tx 1 DB errors in PreClaimDispatchError (requeues cleanly),
+    //    while Tx 2 errors after provider HTTP submission settle as terminal ambiguous failure.
+    const errDomain = `err-${randomUUID().slice(0, 6)}.example.test`;
+    const errCompId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: errCompId,
+      name: "PreClaim Error Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "PreClaim Error",
+      email: `err-user@${errDomain}`,
+      companyId: errCompId,
+    });
+    const errCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "PreClaim Requeue Camp",
+          subject: "PreClaim Test",
+          bodyMarkdown: "Body",
+          audienceFilter: { companyIds: [errCompId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: errCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+
+    const txClient = (
+      connection.db as unknown as {
+        $client: {
+          begin: (
+            optionsOrFn: unknown,
+            maybeFn?: (txSql: unknown) => Promise<unknown>,
+          ) => Promise<unknown>;
+        };
+      }
+    ).$client;
+    const origBegin = txClient.begin.bind(txClient);
+    let failNextBegin = false;
+    txClient.begin = ((
+      optionsOrFn: unknown,
+      maybeFn?: (txSql: unknown) => Promise<unknown>,
+    ) => {
+      if (failNextBegin) {
+        failNextBegin = false;
+        return Promise.reject(new Error("Transient Tx 1 begin failure"));
+      }
+      return typeof optionsOrFn === "function"
+        ? origBegin(optionsOrFn)
+        : origBegin(optionsOrFn, maybeFn);
+    }) as typeof txClient.begin;
+    clearRecipientMxCache();
+    let armedTx1 = false;
+    const preClaimErrDns: DnsResolver = {
+      resolveTxt: offlineBroadcastDns.resolveTxt,
+      async resolveMx(hostname) {
+        if (hostname === errDomain && !armedTx1) {
+          armedTx1 = true;
+          failNextBegin = true;
+        }
+        return [{ exchange: "mx1.example.test", priority: 10 }];
+      },
+    };
+    try {
+      const ranPreClaimFail = await withDnsResolver(preClaimErrDns, () =>
+        loop.runOnce({
+          db: connection.db,
+          runtime: platform.runtime,
+          ports: platform.ports,
+          organizationId: org,
+          signal: new AbortController().signal,
+        }),
+      );
+      assert.equal(armedTx1, true);
+      assert.equal(ranPreClaimFail, false);
+    } finally {
+      txClient.begin = origBegin;
+    }
+    const [afterPreClaimErr] = await connection.db
+      .select({
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, errCamp.id),
+        ),
+      );
+    assert.equal(afterPreClaimErr?.status, "queued");
+    assert.equal(afterPreClaimErr?.errorCode, "pre_claim_error");
+
+    // Tx 2 DB error after provider submission must NOT turn into PreClaimDispatchError (settles as terminal ambiguous failure)
+    const tx2Client = (
+      connection.db as unknown as {
+        $client: {
+          begin: (
+            optionsOrFn: unknown,
+            maybeFn?: (txSql: unknown) => Promise<unknown>,
+          ) => Promise<unknown>;
+        };
+      }
+    ).$client;
+    const origTx2Begin = tx2Client.begin.bind(tx2Client);
+    let tx2BeginCount = 0;
+    let failNextTx2Begin = false;
+    tx2Client.begin = ((
+      optionsOrFn: unknown,
+      maybeFn?: (txSql: unknown) => Promise<unknown>,
+    ) => {
+      tx2BeginCount += 1;
+      if (failNextTx2Begin) {
+        failNextTx2Begin = false;
+        return Promise.reject(new Error("Simulated Tx 2 begin failure"));
+      }
+      return typeof optionsOrFn === "function"
+        ? origTx2Begin(optionsOrFn)
+        : origTx2Begin(optionsOrFn, maybeFn);
+    }) as typeof tx2Client.begin;
+    const prevSentCountBeforeTx2 = sentCount;
+    const origClearClient = tx2Client;
+    void origClearClient;
+    clearRecipientMxCache();
+    let armedTx2 = false;
+    const tx2ErrDns: DnsResolver = {
+      resolveTxt: offlineBroadcastDns.resolveTxt,
+      async resolveMx(hostname) {
+        if (hostname === errDomain && !armedTx2) {
+          // Arm Tx 2 failure right before dispatchBulkEmail Tx 1; skip Tx 1 itself (tx2BeginCount + 1), fail Tx 2!
+          const targetBegin = tx2BeginCount + 2;
+          const curBegin = tx2Client.begin;
+          tx2Client.begin = ((
+            optionsOrFn: unknown,
+            maybeFn?: (txSql: unknown) => Promise<unknown>,
+          ) => {
+            if (tx2BeginCount + 1 === targetBegin) {
+              failNextTx2Begin = true;
+            }
+            return (curBegin as (...a: unknown[]) => Promise<unknown>)(
+              optionsOrFn,
+              maybeFn,
+            );
+          }) as typeof tx2Client.begin;
+          armedTx2 = true;
+        }
+        return [{ exchange: "mx1.example.test", priority: 10 }];
+      },
+    };
+    try {
+      const ranTx2Fail = await withDnsResolver(tx2ErrDns, () =>
+        loop.runOnce({
+          db: connection.db,
+          runtime: platform.runtime,
+          ports: platform.ports,
+          organizationId: org,
+          signal: new AbortController().signal,
+        }),
+      );
+      assert.equal(armedTx2, true);
+      assert.equal(ranTx2Fail, true);
+      assert.equal(sentCount, prevSentCountBeforeTx2 + 1);
+    } finally {
+      tx2Client.begin = origTx2Begin;
+    }
+    const [afterTx2Err] = await connection.db
+      .select({
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, errCamp.id),
+        ),
+      );
+    assert.equal(afterTx2Err?.status, "failed");
+    assert.match(afterTx2Err?.errorCode ?? "", /^ambiguous_/);
+
+    // Verify direct dispatchBulkEmail throws PreClaimDispatchError on Tx 1 DB failure
+    await assert.rejects(
+      () =>
+        dispatchBulkEmail({
+          db: {
+            transaction: async () => {
+              throw new Error("Tx 1 unavailable");
+            },
+          } as unknown as Db,
+          ports: platform.ports,
+          organizationId: org,
+          sourceModule: "broadcasts",
+          senderKey: "broadcasts:default",
+          credentials: { apiKey: "k" },
+          dnsResolver: offlineBroadcastDns,
+          message: {
+            from: "news@mail.safety.test",
+            subject: "Tx1 fail",
+            text: "Hello",
+            batchIdempotencyKey: `tx1-${randomUUID()}`,
+            recipients: [
+              {
+                to: "direct@example.test",
+                idempotencyKey: `tx1-r-${randomUUID()}`,
+                headers: {
+                  "List-Unsubscribe": "<https://safety.example.test/unsub>",
+                  "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+                },
+              },
+            ],
+          },
+        }),
+      (err: unknown) => err instanceof PreClaimDispatchError,
+    );
+
+    // 8. quota_exceeded requeues excess deliveries to next UTC midnight and circuit_breaker requeues without burning recipients
+    const quotaDomain = `quota-${randomUUID().slice(0, 6)}.example.test`;
+    const quotaCompId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: quotaCompId,
+      name: "Quota Defer Co",
+    });
+    await connection.db.insert(contacts).values([
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Quota One",
+        email: `q1@${quotaDomain}`,
+        companyId: quotaCompId,
+      },
+      {
+        organizationId: org,
+        id: randomUUID(),
+        displayName: "Quota Two",
+        email: `q2@${quotaDomain}`,
+        companyId: quotaCompId,
+      },
+    ]);
+    const existingDispatchesToday = await connection.db
+      .select({ id: emailDispatches.id })
+      .from(emailDispatches)
+      .where(
+        and(
+          eq(emailDispatches.organizationId, org),
+          sql`${emailDispatches.status} in ('claimed', 'accepted', 'uncertain')`,
+        ),
+      );
+    await connection.db
+      .update(emailSenders)
+      .set({ dailyCap: existingDispatchesToday.length + 1 })
+      .where(
+        and(
+          eq(emailSenders.organizationId, org),
+          eq(emailSenders.senderKey, "broadcasts:default"),
+        ),
+      );
+    const quotaCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Quota Defer Camp",
+          subject: "Quota Defer",
+          bodyMarkdown: "Body",
+          audienceFilter: { companyIds: [quotaCompId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: quotaCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    // Tick 1: delivers one recipient (consumes dailyCap = 1)
+    await withDnsResolver(offlineBroadcastDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    // Tick 2: q2 hits quota_exceeded -> requeued with nextAttemptAt at next UTC midnight, campaign stays "sending"
+    const ranQuota = await withDnsResolver(offlineBroadcastDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(ranQuota, false);
+    const quotaRows = await connection.db
+      .select({
+        id: broadcastDeliveries.id,
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+        nextAttemptAt: broadcastDeliveries.nextAttemptAt,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, quotaCamp.id),
+        ),
+      );
+    assert.equal(quotaRows.filter((r) => r.status === "sent").length, 1);
+    const deferredQuotaRow = quotaRows.find((r) => r.status === "queued");
+    assert.ok(deferredQuotaRow);
+    assert.equal(deferredQuotaRow.errorCode, "quota_exceeded");
+    const expectedMidnight = new Date(
+      Date.UTC(
+        new Date().getUTCFullYear(),
+        new Date().getUTCMonth(),
+        new Date().getUTCDate() + 1,
+        0,
+        0,
+        0,
+        0,
+      ),
+    );
+    assert.ok(
+      deferredQuotaRow.nextAttemptAt &&
+        Math.abs(deferredQuotaRow.nextAttemptAt.getTime() - expectedMidnight.getTime()) < 5_000,
+    );
+    const quotaCampMid = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: quotaCamp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(quotaCampMid.status, "sending");
+    assert.equal(quotaCampMid.blockedCount, 0);
+
+    // Trigger circuit_breaker on sender and backdate deferred row -> requeues cleanly (+5m), not terminal blocked
+    await connection.db
+      .update(emailSenders)
+      .set({ circuitBreakerPaused: true, status: "paused_circuit_breaker" })
+      .where(
+        and(
+          eq(emailSenders.organizationId, org),
+          eq(emailSenders.senderKey, "broadcasts:default"),
+        ),
+      );
+    await connection.db
+      .update(broadcastDeliveries)
+      .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, deferredQuotaRow.id),
+        ),
+      );
+    const ranCb = await withDnsResolver(offlineBroadcastDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(ranCb, false);
+    const [q2AfterCb] = await connection.db
+      .select({
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+        nextAttemptAt: broadcastDeliveries.nextAttemptAt,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, deferredQuotaRow.id),
+        ),
+      );
+    assert.equal(q2AfterCb?.status, "queued");
+    assert.equal(q2AfterCb?.errorCode, "circuit_breaker");
+    assert.ok(
+      q2AfterCb?.nextAttemptAt &&
+        q2AfterCb.nextAttemptAt.getTime() > Date.now() + 4 * 60_000,
+    );
+
+    // 9. Concurrent CRM contact opt-out during pre-Tx MX lookup is caught by Tx 1 beforeClaimCheck
+    await platform.runtime.execute(
+      "broadcasts.campaign.cancel",
+      { id: quotaCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    await connection.db
+      .update(emailSenders)
+      .set({
+        circuitBreakerPaused: false,
+        status: "active",
+        dailyCap: 100,
+      })
+      .where(
+        and(
+          eq(emailSenders.organizationId, org),
+          eq(emailSenders.senderKey, "broadcasts:default"),
+        ),
+      );
+    const optOutRaceDomain = `crmrace-${randomUUID().slice(0, 6)}.example.test`;
+    const optOutRaceCompId = randomUUID();
+    const optOutRaceContactId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: optOutRaceCompId,
+      name: "CRM Race Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: optOutRaceContactId,
+      displayName: "CRM OptOut Race",
+      email: `crm-user@${optOutRaceDomain}`,
+      companyId: optOutRaceCompId,
+      attributes: { emailOptIn: true },
+    });
+    const optOutRaceCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "CRM OptOut Race Camp",
+          subject: "CRM OptOut Race",
+          bodyMarkdown: "Should suppress in Tx 1",
+          audienceFilter: { companyIds: [optOutRaceCompId] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: optOutRaceCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    clearRecipientMxCache();
+    let crmOptOutAppliedDuringMx = false;
+    const crmRaceDns: DnsResolver = {
+      resolveTxt: offlineBroadcastDns.resolveTxt,
+      async resolveMx(hostname) {
+        if (hostname === optOutRaceDomain && !crmOptOutAppliedDuringMx) {
+          crmOptOutAppliedDuringMx = true;
+          await connection.db
+            .update(contacts)
+            .set({ attributes: { emailOptIn: true, emailOptOut: true } })
+            .where(
+              and(
+                eq(contacts.organizationId, org),
+                eq(contacts.id, optOutRaceContactId),
+              ),
+            );
+        }
+        return [{ exchange: "mx1.example.test", priority: 10 }];
+      },
+    };
+    const sentBeforeCrmRace = sentCount;
+    await withDnsResolver(crmRaceDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(crmOptOutAppliedDuringMx, true);
+    assert.equal(sentCount, sentBeforeCrmRace);
+    const [crmRaceDeliv] = await connection.db
+      .select({
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.campaignId, optOutRaceCamp.id),
+        ),
+      );
+    assert.equal(crmRaceDeliv?.status, "suppressed");
+    assert.equal(crmRaceDeliv?.errorCode, "contact_opted_out");
+
+    // 10. 429 rate_limited rejection from EmailBulkPort requeues cleanly (+60s) without burning recipient
+    const rlOrg = `bcast-rl-${randomUUID()}`;
+    const rlOwnerId = `rl-owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, rlOrg, [{ id: rlOwnerId, role: "owner" }]);
+    const rlCompId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: rlOrg,
+      id: rlCompId,
+      name: "RateLimit Co",
+    });
+    await connection.db.insert(contacts).values({
+      organizationId: rlOrg,
+      id: randomUUID(),
+      displayName: "RateLimit User",
+      email: "rl-user@launch.test",
+      companyId: rlCompId,
+    });
+    const rlPort: EmailOutbound = {
+      provider: "custom",
+      async send() {
+        return { status: "rejected", code: "rate_limited" };
+      },
+    };
+    const rlPlatform = createPlatform(connection.db, {
+      emailPort: rlPort,
+      publicUrl: "https://rl.example.test",
+    });
+    const rlOwnerP: Principal = {
+      organizationId: rlOrg,
+      actor: { kind: "user", id: rlOwnerId },
+      permissions: [...rolePermissions.owner],
+    };
+    await rlPlatform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.rl.test" },
+        secrets: {
+          emailApiKey: "mail-key-rl",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      rlOwnerP,
+      randomUUID(),
+    );
+    await registerVerifiedBroadcastSender(
+      rlPlatform.runtime,
+      rlOwnerP,
+      "news@mail.rl.test",
+    );
+    const rlCamp = BroadcastCampaignView.parse(
+      await rlPlatform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Rate Limit Camp",
+          subject: "Rate limit",
+          bodyMarkdown: "Body",
+        },
+        rlOwnerP,
+        randomUUID(),
+      ),
+    );
+    await rlPlatform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: rlCamp.id },
+      rlOwnerP,
+      randomUUID(),
+    );
+    const rlLoop = rlPlatform.workers
+      .list()
+      .find((l) => l.plugin === "broadcasts" && l.id === "delivery-dispatch")!;
+    const ranRl = await withDnsResolver(offlineBroadcastDns, () =>
+      rlLoop.runOnce({
+        db: connection.db,
+        runtime: rlPlatform.runtime,
+        ports: rlPlatform.ports,
+        organizationId: rlOrg,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(ranRl, false);
+    const [rlDeliv] = await connection.db
+      .select({
+        status: broadcastDeliveries.status,
+        errorCode: broadcastDeliveries.errorCode,
+        nextAttemptAt: broadcastDeliveries.nextAttemptAt,
+      })
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, rlOrg),
+          eq(broadcastDeliveries.campaignId, rlCamp.id),
+        ),
+      );
+    assert.equal(rlDeliv?.status, "queued");
+    assert.equal(rlDeliv?.errorCode, "rate_limited");
+    assert.ok(
+      rlDeliv?.nextAttemptAt &&
+        rlDeliv.nextAttemptAt.getTime() > Date.now() + 45_000,
+    );
   },
 );

@@ -12,6 +12,7 @@ import {
   CrmEnrichmentPort,
   DealRecord,
   DEFAULT_AGENT_AUTONOMY_POLICY,
+  EmailOutboundPort,
   EnsuredCalendars,
   ExternalAppInstallResult,
   ExternalToolExecutionView,
@@ -20,8 +21,15 @@ import {
   PendingApprovalOutcome,
   PLUGIN_API_VERSION,
   WorkspaceApproval,
+  type EmailOutbound,
 } from "@owneverything/contracts";
-import { coreSchema, type Db, type ServerPlugin } from "@owneverything/core";
+import {
+  coreSchema,
+  dispatchOutboundEmail,
+  emailDispatches,
+  type Db,
+  type ServerPlugin,
+} from "@owneverything/core";
 import { corePlugins, createPlatform as createHostPlatform } from "@owneverything/host/server";
 import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
@@ -181,6 +189,7 @@ test(
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
         "support:email-replies",
+        "workspace:email-reconcile",
         "workspace:notification-delivery",
       ],
     );
@@ -1040,6 +1049,95 @@ test(
       assert.ok(checkingWake.getTime() > claimBeforeMs);
     } finally {
       await close();
+    }
+  },
+);
+
+test(
+  "workspace:email-reconcile wakes on abandoned in-process email dispatch lease without polling while idle",
+  skipWithoutDatabase(),
+  async () => {
+    const organizationId = randomUUID();
+    const hangingAdapter: EmailOutbound = {
+      provider: "agentmail",
+      send: () => new Promise(() => {}),
+    };
+    const mailPortPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-hanging-mail",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [EmailOutboundPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-hanging-mail", EmailOutboundPort, hangingAdapter);
+      },
+    };
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      [...corePlugins, mailPortPlugin],
+      { pollIntervalMs: 60_000 },
+    );
+    const queries = instrumentClientQueries(platform.db);
+    try {
+      await platform.migrate();
+      await createMember(platform, organizationId, "owner", { rolePermissions });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+
+      // Wait for boot evaluation to settle, then verify zero DB queries while idle.
+      await sleep(150);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0, "idle email-reconcile must issue 0 DB queries");
+
+      // Fire an abandoned dispatch with a short lease whose external send never returns.
+      const idempotencyKey = `hang-${randomUUID()}`;
+      void dispatchOutboundEmail({
+        db: platform.db,
+        bus: platform.events,
+        ports: platform.ports,
+        organizationId,
+        sourceModule: "support",
+        senderKey: "support:default",
+        credentials: { apiKey: "k" },
+        leaseMs: 80,
+        message: {
+          from: "support@example.test",
+          to: "customer@example.test",
+          subject: "Abandoned send",
+          text: "Waiting forever",
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey,
+        },
+      });
+
+      await waitForCondition(async () => {
+        const [row] = await platform.db
+          .select({ status: emailDispatches.status, errorCode: emailDispatches.errorCode })
+          .from(emailDispatches)
+          .where(
+            and(
+              eq(emailDispatches.organizationId, organizationId),
+              eq(emailDispatches.idempotencyKey, idempotencyKey),
+            ),
+          );
+        return row?.status === "uncertain" && row.errorCode === "lease_expired";
+      });
+
+      // After reconciling the abandoned lease, idle DB queries return to 0.
+      await sleep(150);
+      queries.reset();
+      await sleep(500);
+      assert.equal(queries.getCount(), 0, "post-reconcile email-reconcile must return to 0 idle DB queries");
+    } finally {
+      await platform.close();
     }
   },
 );

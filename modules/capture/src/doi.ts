@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, asc, eq, gt, lt, lte, sql } from "drizzle-orm";
 import {
   ClaimCaptureDoiInput,
@@ -25,6 +25,7 @@ import { readCaptureAppConfig } from "./shared.ts";
 import { signDoiToken } from "./tokens.ts";
 
 const DOI_LEASE_MS = 60_000;
+const DOI_MAX_DEFER_RETRIES = 5;
 const DOI_ADDR_CAP_PER_24H = 3;
 const DOI_FORM_ADDR_CAP_PER_24H = 2;
 const DOI_FORM_CAP_PER_1H = 50;
@@ -183,26 +184,33 @@ export function registerDoiActionsAndWorker(params: {
         return ClaimCaptureDoiResult.parse({ claimed: null, reclaimedCount });
       }
 
-      // Anti-bombing send caps (check per-form+address and per-form before burning global per-address cap)
+      // Anti-bombing send caps: charge quota once per logical token (deferred retries do not re-burn caps)
+      const quotaAlreadyCharged =
+        candidate.claimedAt !== null ||
+        candidate.dispatchError === "send_barrier" ||
+        (candidate.dispatchError?.startsWith("deferred:") ?? false);
       const emailHash = hashEmail(candidate.emailNormalized);
-      const formAddrCap = await consumeRateLimit(ctx.tx, {
-        organizationId: ctx.organizationId,
-        scopeKey: `doi:form_addr:${form.id}:${emailHash}`,
-        limit: DOI_FORM_ADDR_CAP_PER_24H,
-        windowSeconds: 86_400,
-        now,
-      });
-      const formCap = formAddrCap.allowed
-        ? await consumeRateLimit(ctx.tx, {
+      const formAddrCap = quotaAlreadyCharged
+        ? { allowed: true }
+        : await consumeRateLimit(ctx.tx, {
             organizationId: ctx.organizationId,
-            scopeKey: `doi:form:${form.id}`,
-            limit: DOI_FORM_CAP_PER_1H,
-            windowSeconds: 3_600,
+            scopeKey: `doi:form_addr:${form.id}:${emailHash}`,
+            limit: DOI_FORM_ADDR_CAP_PER_24H,
+            windowSeconds: 86_400,
             now,
-          })
-        : { allowed: true };
+          });
+      const formCap =
+        !quotaAlreadyCharged && formAddrCap.allowed
+          ? await consumeRateLimit(ctx.tx, {
+              organizationId: ctx.organizationId,
+              scopeKey: `doi:form:${form.id}`,
+              limit: DOI_FORM_CAP_PER_1H,
+              windowSeconds: 3_600,
+              now,
+            })
+          : { allowed: true };
       const addrCap =
-        formAddrCap.allowed && formCap.allowed
+        !quotaAlreadyCharged && formAddrCap.allowed && formCap.allowed
           ? await consumeRateLimit(ctx.tx, {
               organizationId: ctx.organizationId,
               scopeKey: `doi:addr:${emailHash}`,
@@ -381,6 +389,53 @@ export function registerDoiActionsAndWorker(params: {
       }
 
       const now = new Date();
+      if (input.dispatchStatus === "deferred") {
+        const prevMatch = /^deferred:(\d+):/.exec(tokenRow.dispatchError ?? "");
+        const prevAttempts = prevMatch ? Number(prevMatch[1]) : 0;
+        const isSendBarrier = input.dispatchError === "send_barrier";
+        if (!isSendBarrier && prevAttempts + 1 > DOI_MAX_DEFER_RETRIES) {
+          await ctx.tx
+            .update(captureVerificationTokens)
+            .set({
+              dispatchStatus: "rejected",
+              dispatchError: "max_defer_retries_exceeded",
+              leaseExpiresAt: null,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(captureVerificationTokens.organizationId, ctx.organizationId),
+                eq(captureVerificationTokens.id, tokenRow.id),
+              ),
+            );
+          return FinishCaptureDoiResult.parse({
+            tokenId: tokenRow.id,
+            dispatchStatus: "rejected",
+          });
+        }
+        const nextError = isSendBarrier
+          ? "send_barrier"
+          : `deferred:${prevAttempts + 1}:${(input.dispatchError ?? "deferred").slice(0, 450)}`;
+        await ctx.tx
+          .update(captureVerificationTokens)
+          .set({
+            dispatchStatus: "pending",
+            dispatchError: nextError,
+            leaseExpiresAt: null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(captureVerificationTokens.organizationId, ctx.organizationId),
+              eq(captureVerificationTokens.id, tokenRow.id),
+            ),
+          );
+        return FinishCaptureDoiResult.parse({
+          tokenId: tokenRow.id,
+          dispatchStatus: "pending",
+        });
+      }
+
       await ctx.tx
         .update(captureVerificationTokens)
         .set({
@@ -426,7 +481,12 @@ export function registerDoiActionsAndWorker(params: {
       "Claims pending capture double opt-in verification tokens, dispatches confirmation emails via EmailDispatchPort, and records delivery outcomes.",
     idleIntervalMs: 1000,
     busyIntervalMs: 50,
-    wakeActions: ["capture.public.submit"],
+    requiresSendBarrierClear: true,
+    wakeActions: [
+      "capture.public.submit",
+      "workspace.suppression.reconcile",
+      "workspace.email.barrier.clear",
+    ],
     readiness: ({ ports: portRegistry }) => {
       if (!tokenSecret) {
         return {
@@ -534,6 +594,7 @@ export function registerDoiActionsAndWorker(params: {
 
       let dispatchStatus:
         | "queued"
+        | "deferred"
         | "sent"
         | "suppressed"
         | "rejected"
@@ -566,6 +627,11 @@ export function registerDoiActionsAndWorker(params: {
             : "Transactional dispatch failed";
       }
 
+      const finishIdempotencyKey =
+        dispatchStatus === "deferred"
+          ? `capture.doi.finish:${item.tokenId}:defer:${randomUUID()}`
+          : `capture.doi.finish:${item.tokenId}`;
+
       await workerCtx.runtime.execute(
         "capture.doi.finish",
         {
@@ -578,10 +644,10 @@ export function registerDoiActionsAndWorker(params: {
           ...servicePrincipal,
           allowedActions: ["capture.doi.finish"],
         },
-        `capture.doi.finish:${item.tokenId}`,
+        finishIdempotencyKey,
       );
 
-      return true;
+      return dispatchStatus !== "deferred";
     },
   });
 }

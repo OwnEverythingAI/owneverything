@@ -71,6 +71,8 @@ const baseRolePermissions: RolePermissions = {
     "broadcasts:manage",
     "capture:read",
     "capture:write",
+    "email:read",
+    "email:manage",
   ],
   editor: [
     "connection:read",
@@ -124,6 +126,7 @@ const baseRolePermissions: RolePermissions = {
     "broadcasts:send",
     "capture:read",
     "capture:write",
+    "email:read",
   ],
   viewer: [
     "connection:read",
@@ -151,6 +154,7 @@ const baseRolePermissions: RolePermissions = {
     "billing:read",
     "broadcasts:read",
     "capture:read",
+    "email:read",
   ],
 };
 

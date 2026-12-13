@@ -6,11 +6,12 @@ import {
   DEFAULT_AGENT_AUTONOMY_POLICY,
   appIdForPlugin,
   type Actor,
+  type ApprovalRenderedPreview,
   type ApprovalSummary,
   type RecordReference,
 } from "@owneverything/contracts";
 import { PluginRegistry } from "../plugins/registry.ts";
-import type { DbExecutor } from "../db/index.ts";
+import type { Db, DbExecutor } from "../db/index.ts";
 import { isAppEnabled } from "../workspace/app-enablement.ts";
 
 export class ActionError extends Error {
@@ -41,6 +42,13 @@ export interface Principal {
    * which is excluded from `operatorOnly` actions (F16).
    */
   managedAgent?: boolean;
+  /**
+   * Forces interception into `workspace_approvals` even for human users
+   * (e.g. human-initiated batch review queues).
+   */
+  forceApproval?: boolean;
+  /** Optional batch grouping metadata persisted on intercepted approvals. */
+  approvalBatch?: { id: string; label?: string };
 }
 export interface ActionContext extends Principal {
   tx: DbExecutor;
@@ -54,6 +62,7 @@ export interface ActionContext extends Principal {
   /**
    * Registers a best-effort callback to run strictly AFTER the enclosing
    * mutation transaction commits (never executed if rolled back or replayed).
+   * Present only during mutation handler execution in `ActionRuntime.execute`.
    */
   onCommit?(fn: () => void | Promise<void>): void;
   /** Retry receipt key of the enclosing mutation. Never supplied by action input. */
@@ -69,6 +78,17 @@ export interface ActionContext extends Principal {
    * Populated only by `workspace.approval.approve` / `batchApprove`.
    */
   approvedBy?: string;
+  /**
+   * Approval metadata populated by `workspace.approval.approve` / `batchApprove`
+   * when executing an approved action.
+   */
+  approvalContext?: {
+    approvalId: string;
+    contentVersion: number;
+    fingerprint: string;
+  };
+  /** Pre-transaction result populated by `ActionRuntime` when `prepareOutsideTx` is defined. */
+  prepared?: unknown;
 }
 /** How much of a result an AI client asks for (ADR 0076). */
 export type AgentDetail = "concise" | "detailed";
@@ -144,6 +164,11 @@ export interface ActionDefinition<I, O> {
    */
   alwaysRequireAgentApproval?: boolean;
   /**
+   * When true, marks this action as an outbound external send governed by
+   * `workspace.approval.policy` (`humanConfirmationForAiSends` / `fourEyesApproval`).
+   */
+  externalSend?: boolean;
+  /**
    * Top-level output fields returned to this caller only, such as a one-time
    * secret (ADR 0039). They are omitted from the stored retry receipt, so a
    * replay returns the result without them. Each must be optional in `output`.
@@ -174,6 +199,32 @@ export interface ActionDefinition<I, O> {
     input: NoInfer<I>,
     context: ActionContext,
   ): Promise<ApprovalSummary | null>;
+  /**
+   * Full-body preview for Approvals Inbox and Batch Review (`sender`,
+   * `recipient`, `subject`, `body`) read inside a savepoint.
+   */
+  approvalPreview?(
+    input: NoInfer<I>,
+    context: ActionContext,
+  ): Promise<ApprovalRenderedPreview | null>;
+  /**
+   * Optional hook called when `ActionRuntime` intercepts an action into
+   * `workspace_approvals` so the stored approval input binds to reviewed
+   * record state (e.g. `expectedVersion`) without changing the request
+   * idempotency fingerprint.
+   */
+  bindApprovalInput?(
+    input: NoInfer<I>,
+    context: ActionContext,
+  ): Promise<I>;
+  /**
+   * Runs strictly before `db.transaction` in `ActionRuntime` (never holds a DB
+   * transaction open across network/DNS I/O).
+   */
+  prepareOutsideTx?(
+    input: NoInfer<I>,
+    context: { db: Db; organizationId: string },
+  ): Promise<unknown>;
   preValidate?(input: I): Promise<void> | void;
   validate?(input: I): void;
   authorize?(input: NoInfer<I>, context: ActionContext): Promise<void>;
@@ -190,11 +241,16 @@ export interface RegisteredAction {
   managedAgentCallable: boolean;
   personalAiCallable: boolean;
   alwaysRequireAgentApproval: boolean;
+  externalSend: boolean;
   secretResultFields: readonly string[];
   agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
   output: z.ZodType;
   preValidate?(input: unknown): Promise<void>;
+  prepareOutsideTx?(
+    input: unknown,
+    context: { db: Db; organizationId: string },
+  ): Promise<unknown>;
   validate(input: unknown): void;
   authorize(input: unknown, context: ActionContext): Promise<void>;
   handler(input: unknown, context: ActionContext): Promise<unknown>;
@@ -203,6 +259,14 @@ export interface RegisteredAction {
     input: unknown,
     context: ActionContext,
   ): Promise<ApprovalSummary | null>;
+  approvalPreview?(
+    input: unknown,
+    context: ActionContext,
+  ): Promise<ApprovalRenderedPreview | null>;
+  bindApprovalInput?(
+    input: unknown,
+    context: ActionContext,
+  ): Promise<unknown>;
 }
 export interface ActionOverride {
   plugin: string;
@@ -284,8 +348,17 @@ export class ActionRegistry {
       definition.personalAiCallable ?? riskTier !== "admin";
     const alwaysRequireAgentApproval =
       definition.alwaysRequireAgentApproval === true;
-    const { preValidate, touches, agent, approvalSummary, ...rest } =
-      definition;
+    const externalSend = definition.externalSend === true;
+    const {
+      preValidate,
+      prepareOutsideTx,
+      touches,
+      agent,
+      approvalSummary,
+      approvalPreview,
+      bindApprovalInput,
+      ...rest
+    } = definition;
     this.#actions.set(definition.name, {
       ...rest,
       ...(agent ? { agent: agent as AgentPresentation<unknown, unknown> } : {}),
@@ -295,6 +368,7 @@ export class ActionRegistry {
       managedAgentCallable,
       personalAiCallable,
       alwaysRequireAgentApproval,
+      externalSend,
       secretResultFields,
       authorize: async (input, context) =>
         definition.authorize?.(definition.input.parse(input), context),
@@ -303,6 +377,14 @@ export class ActionRegistry {
             preValidate: async (input: unknown) => {
               await preValidate(definition.input.parse(input));
             },
+          }
+        : {}),
+      ...(prepareOutsideTx
+        ? {
+            prepareOutsideTx: (
+              input: unknown,
+              context: { db: Db; organizationId: string },
+            ) => prepareOutsideTx(definition.input.parse(input), context),
           }
         : {}),
       validate: (input) => definition.validate?.(definition.input.parse(input)),
@@ -318,6 +400,18 @@ export class ActionRegistry {
         ? {
             approvalSummary: (input: unknown, context: ActionContext) =>
               approvalSummary(definition.input.parse(input), context),
+          }
+        : {}),
+      ...(approvalPreview
+        ? {
+            approvalPreview: (input: unknown, context: ActionContext) =>
+              approvalPreview(definition.input.parse(input), context),
+          }
+        : {}),
+      ...(bindApprovalInput
+        ? {
+            bindApprovalInput: (input: unknown, context: ActionContext) =>
+              bindApprovalInput(definition.input.parse(input), context),
           }
         : {}),
     });

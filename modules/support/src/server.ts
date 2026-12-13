@@ -5,12 +5,13 @@ import { z } from "zod";
 import {
   ActionError,
   companies,
+  hasEmailOutboundPort,
+  isSendBarrierActive,
   isWorkspaceMember,
   requireWorkspaceMember,
   type ActionContext,
   type ServerPlugin,
 } from "@owneverything/core";
-import { EmailOutboundPort } from "@owneverything/contracts";
 import {
   AddTicketNote,
   ListTicketNotes,
@@ -98,32 +99,37 @@ export const createSupportServerPlugin = (
       description: "Send queued Support email replies.",
       idleIntervalMs: 2000,
       busyIntervalMs: 250,
-      requiresSendBarrierClear: true,
+      wakeActions: [
+        "workspace.suppression.reconcile",
+        "workspace.email.barrier.clear",
+      ],
       readiness({ ports }) {
         if (!config.rolePermissions)
           return {
             ready: false,
             reason: "Support was composed without the installation role map",
           };
-        if (!ports.get(EmailOutboundPort))
+        if (!hasEmailOutboundPort(ports))
           return { ready: false, reason: "No email adapter is composed" };
         return { ready: true };
       },
       async nextWakeAt({ db, organizationId, ports }) {
-        if (!config.rolePermissions || !ports.get(EmailOutboundPort)) {
+        if (!config.rolePermissions || !hasEmailOutboundPort(ports)) {
           return null;
         }
-        const [queued] = await db
-          .select({ id: messages.id })
-          .from(messages)
-          .where(
-            and(
-              eq(messages.organizationId, organizationId),
-              eq(messages.status, "queued"),
-            ),
-          )
-          .limit(1);
-        if (queued) return new Date(0);
+        if (!(await isSendBarrierActive(db, organizationId))) {
+          const [queued] = await db
+            .select({ id: messages.id })
+            .from(messages)
+            .where(
+              and(
+                eq(messages.organizationId, organizationId),
+                eq(messages.status, "queued"),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+        }
 
         const [row] = await db
           .select({

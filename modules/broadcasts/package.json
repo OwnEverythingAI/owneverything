@@ -20,6 +20,7 @@
     ".": "./src/index.ts",
     "./web": "./src/web.tsx",
     "./server": "./src/server.ts",
+    "./resend": "./src/resend-bulk.ts",
     "./unsubscribe": "./src/unsubscribe.ts",
     "./schema": "./src/schema.ts"
   },

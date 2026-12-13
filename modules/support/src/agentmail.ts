@@ -149,6 +149,7 @@ export function agentMail(options: AgentMailOptions = {}): EmailOutbound {
               to: [message.to],
               subject: message.subject,
               text: message.text,
+              ...(message.replyTo ? { reply_to: [message.replyTo] } : {}),
               ...(Object.keys(sendHeaders).length > 0
                 ? { headers: sendHeaders }
                 : {}),

@@ -9,6 +9,7 @@ import { Tray } from "@phosphor-icons/react/Tray";
 import { XCircle } from "@phosphor-icons/react/XCircle";
 import {
   BatchApproveWorkspaceApprovalsResult,
+  BatchRejectWorkspaceApprovalsResult,
   PLUGIN_API_VERSION,
   WorkspaceApproval,
   WorkspaceApprovalPage,
@@ -17,6 +18,7 @@ import {
   type ActionRiskTier,
   type ApprovalStatus,
   type PluginManifest,
+  type RequesterKind,
 } from "@owneverything/contracts";
 import {
   BADGE_REFRESH_EVENT,
@@ -58,6 +60,43 @@ const short = (id: string) => (id.length > 14 ? `${id.slice(0, 12)}…` : id);
 
 export type StatusFilter = ApprovalStatus | "all";
 type RiskFilter = ActionRiskTier | "";
+type RequesterKindFilter = RequesterKind | "";
+
+const REQUESTER_LABELS: Record<RequesterKind, string> = {
+  user: "User",
+  personal_ai: "Personal AI",
+  automation: "Automation",
+  agent: "Agent",
+};
+
+export function approvalRequesterLabel(
+  row: Pick<WorkspaceApproval, "agentId" | "requesterKind">,
+): string {
+  if (row.requesterKind) return REQUESTER_LABELS[row.requesterKind];
+  if (row.agentId.startsWith("personal-ai:")) return "Personal AI";
+  if (row.agentId.startsWith("user:")) return "User";
+  return row.agentId.startsWith("automation:") ? "Automation" : "Agent";
+}
+
+export function buildBatchApproveInput(
+  items: readonly WorkspaceApproval[],
+  note?: string,
+) {
+  const ids = items.map((item) => item.id).sort();
+  const expectedVersions: Record<string, number> = {};
+  const expectedContentVersions: Record<string, number> = {};
+  for (const item of items) {
+    expectedVersions[item.id] = item.version;
+    expectedContentVersions[item.id] = item.contentVersion ?? 1;
+  }
+  const trimmed = note?.trim();
+  return {
+    ids,
+    expectedVersions,
+    expectedContentVersions,
+    ...(trimmed ? { note: trimmed } : {}),
+  };
+}
 
 export interface BatchKeyState {
   signature: string;
@@ -136,10 +175,7 @@ function approvalDisplayLabel(
     : row.action;
 }
 
-function approvalActorLabel(agentId: string): string {
-  if (agentId.startsWith("personal-ai:")) return "Personal AI";
-  return agentId.startsWith("automation:") ? "Automation" : "Agent";
-}
+
 
 const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}…` : text;
@@ -254,6 +290,16 @@ function ApprovalSummaryView({
 /** The settings view beside the request lists: linking Slack (ADR 0063). */
 const SLACK_VIEW = "slack";
 
+export function batchApprovalMissingRequiredPreview(
+  items: readonly WorkspaceApproval[],
+  failedIds: ReadonlySet<string> = new Set(),
+): boolean {
+  return items.some(
+    (item) =>
+      failedIds.has(item.id) || (item.externalSend === true && !item.renderedPreview),
+  );
+}
+
 function LiveApprovals({
   actions,
   viewState,
@@ -269,6 +315,13 @@ function LiveApprovals({
   const [status, , title] =
     VIEWS.find(([value]) => value === requested) ?? VIEWS[0];
   const [riskTier, setRiskTier] = useState<RiskFilter>("");
+  const [requesterKindFilter, setRequesterKindFilter] =
+    useState<RequesterKindFilter>("");
+  const [batchFilter, setBatchFilter] = useState("");
+  const batchIdFilter = batchFilter.trim();
+  const [batches, setBatches] = useState<
+    Array<{ id: string; label: string | null }>
+  >([]);
   const [agentFilter, setAgentFilter] = useState("");
   const agentId = agentFilter.trim();
   // The list action matches one exact agent ID, so the field suggests the IDs seen so far.
@@ -276,6 +329,17 @@ function LiveApprovals({
   const [rows, setRows] = useState<WorkspaceApproval[]>([]);
   const [nextAfter, setNextAfter] = useState<string | null>(null);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [batchReviewOpen, setBatchReviewOpen] = useState(false);
+  const [batchPreviewFailedIds, setBatchPreviewFailedIds] = useState<
+    ReadonlySet<string>
+  >(new Set());
+  const [batchReviewLoading, setBatchReviewLoading] = useState(false);
+  const [batchReviewItems, setBatchReviewItems] = useState<
+    WorkspaceApproval[]
+  >([]);
+  const [batchNote, setBatchNote] = useState("");
+  const [batchDialogError, setBatchDialogError] = useState<string | null>(null);
+  const batchDialog = useRef<HTMLDialogElement>(null);
   // Whether the opened request was read again, and whether the reviewer said
   // they checked it another way when what it will do could not be shown.
   const [details, setDetails] = useState<"loading" | "loaded" | "failed">(
@@ -319,7 +383,7 @@ function LiveApprovals({
 
   useEffect(() => {
     void load(undefined, false);
-  }, [status, riskTier, agentId, refresh]);
+  }, [status, riskTier, requesterKindFilter, batchIdFilter, agentId, refresh]);
 
   useEffect(() => {
     let live = true;
@@ -368,6 +432,13 @@ function LiveApprovals({
     else if (!inspecting && dialog.open) dialog.close();
   }, [inspecting]);
 
+  useEffect(() => {
+    const dialog = batchDialog.current;
+    if (!dialog) return;
+    if (batchReviewOpen && !dialog.open) dialog.showModal();
+    else if (!batchReviewOpen && dialog.open) dialog.close();
+  }, [batchReviewOpen]);
+
   async function load(after?: string, append = false) {
     const token = ++epoch.current;
     setLoading(true);
@@ -377,6 +448,8 @@ function LiveApprovals({
         await actions.execute("workspace.approval.list", {
           ...(status !== "all" ? { status } : {}),
           ...(riskTier ? { riskTier } : {}),
+          ...(requesterKindFilter ? { requesterKind: requesterKindFilter } : {}),
+          ...(batchIdFilter ? { batchId: batchIdFilter } : {}),
           ...(agentId ? { agentId } : {}),
           ...(after ? { after } : {}),
           limit: PAGE,
@@ -388,6 +461,13 @@ function LiveApprovals({
       setAgents((old) =>
         [...new Set([...old, ...page.rows.map((row) => row.agentId)])].sort(),
       );
+      setBatches((old) => {
+        const seen = new Map(old.map((b) => [b.id, b.label]));
+        for (const row of page.rows) {
+          if (row.batchId) seen.set(row.batchId, row.batchLabel ?? null);
+        }
+        return [...seen.entries()].map(([id, label]) => ({ id, label }));
+      });
       if (!append) setSelected(new Set());
     } catch (cause) {
       if (token === epoch.current) setError(errorText(cause));
@@ -403,6 +483,62 @@ function LiveApprovals({
       (old) => new Set([...old].filter((id) => !byId.has(id))),
     );
     setRows((old) => applyResolvedRows(old, updated, statusRef.current));
+  }
+
+  /** Save pending draft edits without approving yet (re-fingerprints and bumps contentVersion). */
+  async function saveDraftEdits() {
+    const target = inspecting;
+    if (loading || pending || !canManage || !target) return;
+    setDialogError(null);
+    let parsedInput: unknown;
+    try {
+      parsedInput = JSON.parse(editedInputJson);
+    } catch {
+      setDialogError("Input must be valid JSON.");
+      return;
+    }
+    setPending(true);
+    setError("");
+    setNotice("");
+    const trimmed = note.trim();
+    try {
+      const updated = WorkspaceApproval.parse(
+        await actions.execute(
+          "workspace.approval.edit",
+          {
+            id: target.id,
+            expectedVersion: target.version,
+            input: parsedInput,
+            ...(trimmed ? { note: trimmed } : {}),
+          },
+          crypto.randomUUID(),
+        ),
+      );
+      const nextRow: WorkspaceApproval = {
+        ...updated,
+        ...(updated.summary === undefined &&
+        updated.summaryUnavailable === undefined &&
+        target.summary !== undefined
+          ? { summary: target.summary }
+          : {}),
+        ...(updated.renderedPreview === undefined &&
+        target.renderedPreview !== undefined
+          ? { renderedPreview: target.renderedPreview }
+          : {}),
+      };
+      setRows((old) => old.map((r) => (r.id === nextRow.id ? nextRow : r)));
+      setInspecting(nextRow);
+      setEditedInputJson(JSON.stringify(nextRow.input, null, 2));
+      setMode("review");
+      setNote("");
+      setNotice(
+        `Saved draft edit (v${nextRow.contentVersion ?? 1}) for ${approvalDisplayLabel(nextRow)}.`,
+      );
+    } catch (cause) {
+      setDialogError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
   }
 
   /** Approve the request in the review panel, as requested or with edited input. */
@@ -485,14 +621,74 @@ function LiveApprovals({
     }
   }
 
-  async function approveSelected() {
+  async function openBatchReview() {
     const ids = [...selected].sort();
     if (loading || pending || !canManage || !ids.length) return;
     setError("");
     setNotice("");
+    setBatchDialogError(null);
     if (ids.length > MAX_BATCH_APPROVE) {
       batchKey.current = null;
       setError(
+        `Select at most ${MAX_BATCH_APPROVE} approvals at once (${ids.length} selected).`,
+      );
+      return;
+    }
+    const selectedRows = rows.filter((row) => selected.has(row.id));
+    setBatchReviewItems(selectedRows);
+    setBatchPreviewFailedIds(new Set());
+    setBatchDialogError(null);
+    setBatchNote("");
+    setBatchReviewOpen(true);
+    setBatchReviewLoading(true);
+    try {
+      const failedIds = new Set<string>();
+      const detailed = await Promise.all(
+        selectedRows.map(async (row) => {
+          if (row.renderedPreview) return row;
+          try {
+            const loaded = WorkspaceApproval.parse(
+              await actions.execute("workspace.approval.get", { id: row.id }),
+            );
+            if (loaded.externalSend && !loaded.renderedPreview) {
+              failedIds.add(row.id);
+            }
+            return loaded;
+          } catch {
+            failedIds.add(row.id);
+            return row;
+          }
+        }),
+      );
+      setBatchPreviewFailedIds(failedIds);
+      setBatchReviewItems(detailed);
+    } finally {
+      setBatchReviewLoading(false);
+    }
+  }
+
+  async function approveSelected() {
+    const items = batchReviewItems.length
+      ? batchReviewItems
+      : rows.filter((row) => selected.has(row.id));
+    const ids = items.map((item) => item.id).sort();
+    if (loading || pending || !canManage || !ids.length) return;
+    const missingRequiredPreview = batchApprovalMissingRequiredPreview(
+      items,
+      batchPreviewFailedIds,
+    );
+    if (missingRequiredPreview) {
+      setBatchDialogError(
+        "Rendered preview could not be loaded for one or more external send approvals. Open individually or retry before approving.",
+      );
+      return;
+    }
+    setError("");
+    setNotice("");
+    setBatchDialogError(null);
+    if (ids.length > MAX_BATCH_APPROVE) {
+      batchKey.current = null;
+      setBatchDialogError(
         `Select at most ${MAX_BATCH_APPROVE} approvals at once (${ids.length} selected).`,
       );
       return;
@@ -504,7 +700,7 @@ function LiveApprovals({
       const result = BatchApproveWorkspaceApprovalsResult.parse(
         await actions.execute(
           "workspace.approval.batchApprove",
-          { ids },
+          buildBatchApproveInput(items, batchNote),
           activeBatch.key,
         ),
       );
@@ -526,6 +722,55 @@ function LiveApprovals({
       if (succeeded.length) {
         setNotice(
           `Approved ${succeeded.length} ${succeeded.length === 1 ? "action" : "actions"}.`,
+        );
+      }
+      setBatchReviewOpen(false);
+    } catch (cause) {
+      setBatchDialogError(errorText(cause));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  async function rejectSelected() {
+    const items = rows.filter((row) => selected.has(row.id));
+    const ids = items.map((item) => item.id).sort();
+    if (loading || pending || !canManage || !ids.length) return;
+    setError("");
+    setNotice("");
+    if (ids.length > MAX_BATCH_APPROVE) {
+      setError(
+        `Select at most ${MAX_BATCH_APPROVE} approvals at once (${ids.length} selected).`,
+      );
+      return;
+    }
+    setPending(true);
+    try {
+      const expectedVersions = Object.fromEntries(
+        items.map((item) => [item.id, item.version]),
+      );
+      const result = BatchRejectWorkspaceApprovalsResult.parse(
+        await actions.execute(
+          "workspace.approval.batchReject",
+          { ids, expectedVersions },
+          crypto.randomUUID(),
+        ),
+      );
+      const succeeded = result.results
+        .filter((item): item is Extract<typeof item, { ok: true }> => item.ok)
+        .map((item) => item.approval);
+      const failures = result.results.filter(
+        (item): item is Extract<typeof item, { ok: false }> => !item.ok,
+      );
+      if (succeeded.length) applyResolved(succeeded);
+      if (failures.length) {
+        setError(
+          `${failures.length} ${failures.length === 1 ? "request" : "requests"} could not be rejected: ${failures.map((f) => f.message).join("; ")}`,
+        );
+      }
+      if (succeeded.length) {
+        setNotice(
+          `Rejected ${succeeded.length} ${succeeded.length === 1 ? "action" : "actions"}.`,
         );
       }
     } catch (cause) {
@@ -584,7 +829,9 @@ function LiveApprovals({
   }
 
   const pendingRows = rows.filter((row) => row.status === "pending");
-  const hasFilters = Boolean(riskTier || agentId);
+  const hasFilters = Boolean(
+    riskTier || requesterKindFilter || batchIdFilter || agentId,
+  );
   // Every row of the Pending view is pending, so the column would only repeat itself.
   const showStatus = status !== "pending";
   // A request whose action describes itself is read before it is approved,
@@ -720,6 +967,37 @@ function LiveApprovals({
             </datalist>
           </label>
           <select
+            aria-label="Requester kind"
+            className={`quiet${requesterKindFilter ? " is-active" : ""}`}
+            value={requesterKindFilter}
+            disabled={pending}
+            onChange={(event) =>
+              setRequesterKindFilter(event.target.value as RequesterKindFilter)
+            }
+          >
+            <option value="">Any requester</option>
+            <option value="user">User</option>
+            <option value="personal_ai">Personal AI</option>
+            <option value="automation">Automation</option>
+            <option value="agent">Agent</option>
+          </select>
+          {batches.length > 0 && (
+            <select
+              aria-label="Batch"
+              className={`quiet${batchIdFilter ? " is-active" : ""}`}
+              value={batchFilter}
+              disabled={pending}
+              onChange={(event) => setBatchFilter(event.target.value)}
+            >
+              <option value="">Any batch</option>
+              {batches.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.label ? `${b.label} (${short(b.id)})` : short(b.id)}
+                </option>
+              ))}
+            </select>
+          )}
+          <select
             aria-label="Risk tier"
             className={`quiet${riskTier ? " is-active" : ""}`}
             value={riskTier}
@@ -744,9 +1022,17 @@ function LiveApprovals({
             type="button"
             className="primary"
             disabled={loading || pending}
-            onClick={() => void approveSelected()}
+            onClick={() => void openBatchReview()}
           >
-            Approve selected ({selected.size})
+            Review &amp; Approve selected ({selected.size})
+          </button>
+          <button
+            type="button"
+            className="danger"
+            disabled={loading || pending}
+            onClick={() => void rejectSelected()}
+          >
+            Reject selected ({selected.size})
           </button>
           <button
             type="button"
@@ -797,7 +1083,7 @@ function LiveApprovals({
                 <th>Action</th>
                 <th className="approvals-tier">Risk tier</th>
                 <th className="approvals-input">Input</th>
-                <th className="approvals-agent">Agent</th>
+                <th className="approvals-agent">Requester</th>
                 <th className="approvals-requested">Requested</th>
                 {showStatus && <th>Status</th>}
               </tr>
@@ -857,6 +1143,11 @@ function LiveApprovals({
                           {displayLabel}
                         </span>
                       </button>
+                      {(row.batchLabel || row.batchId) && (
+                        <span className="badge approvals-batch">
+                          {row.batchLabel || `Batch ${short(row.batchId!)}`}
+                        </span>
+                      )}
                     </td>
                     <td className="approvals-tier">
                       <span className={`badge${TIER_TONE[row.riskTier]}`}>
@@ -866,8 +1157,14 @@ function LiveApprovals({
                     <td className="approvals-input" title={inputPreview(row)}>
                       {inputPreview(row)}
                     </td>
-                    <td className="approvals-agent" title={row.agentId}>
-                      {row.agentId}
+                    <td
+                      className="approvals-agent"
+                      title={row.requesterId || row.agentId}
+                    >
+                      <span className="badge">
+                        {approvalRequesterLabel(row)}
+                      </span>{" "}
+                      <span>{row.requesterId || row.agentId}</span>
                     </td>
                     <td className="approvals-requested">
                       <time dateTime={row.requestedAt}>
@@ -907,6 +1204,8 @@ function LiveApprovals({
                   className="quiet"
                   onClick={() => {
                     setRiskTier("");
+                    setRequesterKindFilter("");
+                    setBatchFilter("");
                     setAgentFilter("");
                   }}
                 >
@@ -991,9 +1290,22 @@ function LiveApprovals({
               </p>
             </header>
             <dl className="record-properties">
-              <dt>{approvalActorLabel(inspecting.agentId)}</dt>
+              <dt>{approvalRequesterLabel(inspecting)}</dt>
               <dd>
-                <code>{inspecting.agentId}</code>
+                <code>{inspecting.requesterId || inspecting.agentId}</code>
+              </dd>
+              {(inspecting.batchLabel || inspecting.batchId) && (
+                <>
+                  <dt>Batch</dt>
+                  <dd>
+                    {inspecting.batchLabel ? `${inspecting.batchLabel} ` : ""}
+                    {inspecting.batchId && <code>{inspecting.batchId}</code>}
+                  </dd>
+                </>
+              )}
+              <dt>Content version</dt>
+              <dd>
+                <code>v{inspecting.contentVersion ?? 1}</code>
               </dd>
               {inspecting.runId && (
                 <>
@@ -1082,6 +1394,25 @@ function LiveApprovals({
                 summary={inspecting.summary}
                 records={records}
               />
+            )}
+            {inspecting.renderedPreview && (
+              <section
+                className="approvals-payload"
+                aria-label="Rendered outbound preview"
+              >
+                <h3>Message preview</h3>
+                <dl className="record-properties">
+                  <dt>From</dt>
+                  <dd>{inspecting.renderedPreview.sender}</dd>
+                  <dt>To</dt>
+                  <dd>{inspecting.renderedPreview.recipient}</dd>
+                  <dt>Subject</dt>
+                  <dd>{inspecting.renderedPreview.subject}</dd>
+                </dl>
+                <pre tabIndex={0} className="approvals-excerpt">
+                  {inspecting.renderedPreview.body}
+                </pre>
+              </section>
             )}
             <section className="approvals-payload">
               <h3>
@@ -1172,6 +1503,13 @@ function LiveApprovals({
                     </button>
                     <button
                       type="button"
+                      disabled={pending}
+                      onClick={() => void saveDraftEdits()}
+                    >
+                      {pending ? "Saving…" : "Save draft edits"}
+                    </button>
+                    <button
+                      type="button"
                       className="primary"
                       disabled={pending || approveBlocked}
                       onClick={() => void approve(true)}
@@ -1258,6 +1596,114 @@ function LiveApprovals({
               ))}
           </>
         )}
+      </Dialog>
+
+      <Dialog
+        ref={batchDialog}
+        aria-label="Batch review and approve"
+        aria-busy={pending || batchReviewLoading}
+        onClose={() => {
+          setBatchReviewOpen(false);
+          setBatchDialogError(null);
+        }}
+      >
+        <header className="approvals-review-heading">
+          <h2>Review {batchReviewItems.length} selected approvals</h2>
+        </header>
+        {batchReviewLoading && (
+          <p role="status" className="module-status">
+            Loading full previews…
+          </p>
+        )}
+        <div className="approvals-batch-preview-list">
+          {batchReviewItems.map((item) => (
+            <article key={item.id} className="approvals-batch-preview-item">
+              <header>
+                <strong>{approvalDisplayLabel(item)}</strong>{" "}
+                <span className="badge">{approvalRequesterLabel(item)}</span>{" "}
+                <span>{item.requesterId || item.agentId}</span>{" "}
+                <span className="badge">v{item.contentVersion ?? 1}</span>
+                {item.batchLabel && (
+                  <span className="badge approvals-batch">
+                    {item.batchLabel}
+                  </span>
+                )}
+              </header>
+              {item.renderedPreview ? (
+                <div className="approvals-payload">
+                  <dl className="record-properties">
+                    <dt>From</dt>
+                    <dd>{item.renderedPreview.sender}</dd>
+                    <dt>To</dt>
+                    <dd>{item.renderedPreview.recipient}</dd>
+                    <dt>Subject</dt>
+                    <dd>{item.renderedPreview.subject}</dd>
+                  </dl>
+                  <pre tabIndex={0} className="approvals-excerpt">
+                    {item.renderedPreview.body}
+                  </pre>
+                </div>
+              ) : batchPreviewFailedIds.has(item.id) || item.externalSend ? (
+                <p role="alert" className="notice danger">
+                  Rendered preview unavailable for this external send approval.
+                  Review and retry before confirming.
+                </p>
+              ) : item.summary ? (
+                <ApprovalSummaryView summary={item.summary} records={records} />
+              ) : (
+                <div className="approvals-payload">
+                  <pre tabIndex={0}>{JSON.stringify(item.input, null, 2)}</pre>
+                </div>
+              )}
+            </article>
+          ))}
+        </div>
+        <fieldset className="record-fields approvals-resolve">
+          <label>
+            Batch approval note (optional)
+            <textarea
+              rows={2}
+              maxLength={500}
+              value={batchNote}
+              disabled={pending}
+              placeholder="Optional note recorded on every approved item"
+              onChange={(event) => setBatchNote(event.target.value)}
+            />
+          </label>
+        </fieldset>
+        {batchDialogError && (
+          <p role="alert" className="notice danger">
+            {batchDialogError}
+          </p>
+        )}
+        <div className="dialog-actions">
+          <button
+            type="button"
+            className="quiet"
+            disabled={pending}
+            onClick={() => setBatchReviewOpen(false)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="primary"
+            disabled={
+              pending ||
+              batchReviewLoading ||
+              batchReviewItems.length === 0 ||
+              batchApprovalMissingRequiredPreview(
+                batchReviewItems,
+                batchPreviewFailedIds,
+              )
+            }
+            onClick={() => void approveSelected()}
+          >
+            {pending
+              ? "Approving…"
+              : `Confirm & approve (${batchReviewItems.length})`}
+          </button>
+        </div>
       </Dialog>
     </section>
   );

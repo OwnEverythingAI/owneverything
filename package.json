@@ -11,7 +11,7 @@
   "scripts": {
     "typecheck": "pnpm -r --if-present run typecheck",
     "test": "pnpm -r --workspace-concurrency=1 --if-present run test",
-    "check:boundaries": "depcruise --config .dependency-cruiser.cjs packages modules apps templates examples deploy",
+    "check:boundaries": "depcruise --config .dependency-cruiser.cjs packages modules apps templates examples deploy && node scripts/check-boundaries.mjs",
     "check": "pnpm typecheck && pnpm check:boundaries && pnpm test",
     "dev": "pnpm --filter @owneverything/web dev",
     "build": "pnpm --filter @owneverything/web build",

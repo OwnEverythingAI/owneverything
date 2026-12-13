@@ -3,19 +3,23 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { and, eq } from "drizzle-orm";
 import {
+  EmailOutboundPort,
+  OutboundEmail,
   PLUGIN_API_VERSION,
-  SuppressionReplayPort,
-  type BufferedSuppressionItem,
 } from "@owneverything/contracts";
 import {
   assertSendBarrierCleared,
   coreSchema,
+  dispatchOutboundEmail,
+  findActiveSuppression,
   isSendBarrierBlocked,
   resetSendBarrierCacheForTests,
   sendBarrierResolutions,
   setWorkspaceAppEnabled,
   signContextTimestampedHmac,
   signTimestampedHmac,
+  withDnsResolver,
+  type Principal,
   type ServerPlugin,
 } from "@owneverything/core";
 import { corePlugins, createPlatform } from "./index.ts";
@@ -227,30 +231,7 @@ test(
     const orgId = `org_host_barrier_${randomUUID()}`;
     const barrierId = `sb_${randomUUID()}`;
     const prevBarrier = process.env["OWNEVERYTHING_SEND_BARRIER"];
-    const replayed: BufferedSuppressionItem[] = [];
     let gatedRuns = 0;
-
-    const suppressionConsumer: ServerPlugin = {
-      manifest: {
-        name: "suppression-consumer",
-        version: "1.0.0",
-        apiVersion: `^${PLUGIN_API_VERSION}`,
-        entities: [],
-        permissions: [],
-        publishes: [],
-        subscribes: [],
-        actions: [],
-        provides: [SuppressionReplayPort.key],
-      },
-      install({ ports }) {
-        ports.provide("suppression-consumer", SuppressionReplayPort, {
-          async replaySuppressions(_tx, input) {
-            replayed.push(...input.suppressions);
-            return { appliedCount: input.suppressions.length };
-          },
-        });
-      },
-    };
 
     const gatedLoopPlugin: ServerPlugin = {
       manifest: {
@@ -278,7 +259,6 @@ test(
 
     const platform = createPlatform(databaseUrl!, [
       ...corePlugins,
-      suppressionConsumer,
       gatedLoopPlugin,
     ]);
     await platform.migrate();
@@ -342,8 +322,12 @@ test(
         insertedCount: 1,
         portAppliedCount: 1,
       });
-      assert.equal(replayed.length, 1);
-      assert.equal(replayed[0]?.targetNormalized, "bounced@example.com");
+      const firstSuppressedRows = await platform.db
+        .select()
+        .from(coreSchema.contactSuppressions)
+        .where(eq(coreSchema.contactSuppressions.organizationId, orgId));
+      assert.equal(firstSuppressedRows.length, 1);
+      assert.equal(firstSuppressedRows[0]?.targetNormalized, "bounced@example.com");
       assert.equal(await isSendBarrierBlocked(platform.db, orgId), false);
 
       // Wait briefly for dispatchMutationWakes -> wakeSpecificLoop to run the gated loop.
@@ -360,7 +344,11 @@ test(
         { secret, now: () => nowMs },
       );
       assert.equal(retryRes.status, 200);
-      assert.equal(replayed.length, 1);
+      const afterRetryRows = await platform.db
+        .select()
+        .from(coreSchema.contactSuppressions)
+        .where(eq(coreSchema.contactSuppressions.organizationId, orgId));
+      assert.equal(afterRetryRows.length, 1);
 
       // Different payload sharing the same barrierId succeeds (never 409 Conflict).
       const secondPayloadBody = JSON.stringify({
@@ -384,8 +372,12 @@ test(
         { secret, now: () => nowMs },
       );
       assert.equal(secondRes.status, 200);
-      assert.equal(replayed.length, 2);
-      assert.equal(replayed[1]?.targetNormalized, "second@example.com");
+      const afterSecondRows = await platform.db
+        .select()
+        .from(coreSchema.contactSuppressions)
+        .where(eq(coreSchema.contactSuppressions.organizationId, orgId));
+      assert.equal(afterSecondRows.length, 2);
+      assert.ok(afterSecondRows.some((r) => r.targetNormalized === "second@example.com"));
 
       // Mismatched barrierId returns 409 Conflict; matching max-length (200-char)
       // barrierId stays within ActionRuntime's 200-char idempotencyKey limit.
@@ -794,7 +786,7 @@ test(
         barrierId: genFuture,
         replayedCount: 1,
         insertedCount: 1,
-        portAppliedCount: 0,
+        portAppliedCount: 1,
       });
       assert.equal(await isSendBarrierBlocked(platform.db, orgId), false);
 
@@ -924,6 +916,240 @@ test(
       } else {
         process.env["OWNEVERYTHING_SUPPRESSION_RECONCILE_SECRET"] = prevDedicatedSecret;
       }
+      if (prevBarrier === undefined) {
+        delete process.env["OWNEVERYTHING_SEND_BARRIER"];
+      } else {
+        process.env["OWNEVERYTHING_SEND_BARRIER"] = prevBarrier;
+      }
+    }
+  },
+);
+
+test(
+  "replayed suppressions bridge into contact_suppressions, block dispatchOutboundEmail, and revoke across both ledgers",
+  { skip: databaseUrl ? false : "DATABASE_URL not set" },
+  async () => {
+    resetSendBarrierCacheForTests();
+    const prevBarrier = process.env["OWNEVERYTHING_SEND_BARRIER"];
+    const orgId = `org_${randomUUID()}`;
+    const barrierId = `sb_${randomUUID()}`;
+    let outboundSends = 0;
+
+    const outboundPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-outbound",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [EmailOutboundPort.key],
+      },
+      install({ ports }) {
+        ports.provide("test-outbound", EmailOutboundPort, {
+          provider: "resend",
+          async send() {
+            outboundSends += 1;
+            return {
+              status: "sent",
+              providerMessageId: `msg_${outboundSends}`,
+              internetMessageId: null,
+              providerThreadId: null,
+            };
+          },
+        });
+      },
+    };
+
+    const platform = createPlatform(databaseUrl!, [...corePlugins, outboundPlugin]);
+    await platform.migrate();
+    const workspace = {
+      config: { organizationId: orgId },
+      platform,
+    } as unknown as Workspace;
+
+    process.env["OWNEVERYTHING_SEND_BARRIER"] = `pending_reconciliation:${barrierId}`;
+    try {
+      const ownerId = `usr_${randomUUID()}`;
+      const now = new Date();
+      await platform.db.insert(coreSchema.user).values({
+        id: ownerId,
+        name: "Owner",
+        email: `owner-${ownerId}@example.test`,
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await platform.db.insert(coreSchema.memberships).values({
+        organizationId: orgId,
+        userId: ownerId,
+        role: "owner",
+      });
+      const ownerMember: Principal = {
+        organizationId: orgId,
+        actor: { kind: "user", id: ownerId },
+        permissions: ["email:read", "email:manage"],
+      };
+
+      const sender = (await platform.runtime.execute(
+        "workspace.email.sender.register",
+        {
+          senderKey: "support:default",
+          module: "support",
+          fromAddress: "support@example.test",
+          mailLane: "transactional",
+          providerKind: "resend",
+          transport: "email.outbound",
+        },
+        ownerMember,
+        randomUUID(),
+      )) as { id: string };
+
+      const targetEmail = `blocked-${randomUUID().slice(0, 8)}@recipient.test`;
+      const reconcileBody = JSON.stringify({
+        organizationId: orgId,
+        barrierId,
+        suppressions: [
+          {
+            channel: "email",
+            matchKind: "address",
+            targetNormalized: targetEmail.toUpperCase(),
+            scope: "marketing_all",
+            reason: "hard_bounce",
+            sourceEventId: `evt_${randomUUID()}`,
+            createdAt: "2026-12-13T00:00:00.000Z",
+          },
+        ],
+      });
+      const reconcileRes = await handleSuppressionReconcile(
+        signedReconcileRequest(reconcileBody),
+        workspace,
+        { secret, now: () => nowMs },
+      );
+      assert.equal(reconcileRes.status, 200);
+
+      const contactRows = await platform.db
+        .select()
+        .from(coreSchema.contactSuppressions)
+        .where(
+          and(
+            eq(coreSchema.contactSuppressions.organizationId, orgId),
+            eq(coreSchema.contactSuppressions.targetNormalized, targetEmail),
+          ),
+        );
+      assert.equal(contactRows.length, 1);
+      assert.equal(contactRows[0]?.revokedAt, null);
+
+      const replayedRows = await platform.db
+        .select()
+        .from(coreSchema.workspaceReplayedSuppressions)
+        .where(
+          and(
+            eq(coreSchema.workspaceReplayedSuppressions.organizationId, orgId),
+            eq(
+              coreSchema.workspaceReplayedSuppressions.targetNormalized,
+              targetEmail,
+            ),
+          ),
+        );
+      assert.equal(replayedRows.length, 1);
+      assert.equal(replayedRows[0]?.revokedAt, null);
+
+      const blockedOutcome = await withDnsResolver(
+        {
+          resolveMx: async () => [{ exchange: "mx.recipient.test", priority: 10 }],
+          resolveTxt: async () => [],
+        },
+        () =>
+          dispatchOutboundEmail({
+            db: platform.db,
+            ports: platform.ports,
+            organizationId: orgId,
+            sourceModule: "support",
+            senderId: sender.id,
+            senderKey: "support:default",
+            respectMarketingSuppression: true,
+            credentials: { apiKey: "dummy-key" },
+            message: OutboundEmail.parse({
+              from: "support@example.test",
+              to: targetEmail,
+              subject: "Test blocked by replayed suppression",
+              text: "Hello",
+              inReplyTo: null,
+              references: [],
+              replyToProviderMessageId: null,
+              idempotencyKey: `blocked-${randomUUID()}`,
+            }),
+          }),
+      );
+      assert.equal(blockedOutcome.status, "blocked");
+      assert.equal(
+        blockedOutcome.status === "blocked" ? blockedOutcome.blockReason : null,
+        "suppressed",
+      );
+      assert.equal(outboundSends, 0);
+
+      await platform.runtime.execute(
+        "workspace.suppression.revoke",
+        { id: contactRows[0]!.id, reason: "Verified deliverable after bounce" },
+        ownerMember,
+        randomUUID(),
+      );
+
+      assert.equal(
+        await findActiveSuppression(platform.db, orgId, targetEmail, [
+          "marketing_all",
+          "outbound",
+          "broadcast",
+        ]),
+        null,
+      );
+
+      const [revokedReplayed] = await platform.db
+        .select()
+        .from(coreSchema.workspaceReplayedSuppressions)
+        .where(
+          and(
+            eq(coreSchema.workspaceReplayedSuppressions.organizationId, orgId),
+            eq(coreSchema.workspaceReplayedSuppressions.id, replayedRows[0]!.id),
+          ),
+        );
+      assert.ok(revokedReplayed?.revokedAt);
+
+      const allowedOutcome = await withDnsResolver(
+        {
+          resolveMx: async () => [{ exchange: "mx.recipient.test", priority: 10 }],
+          resolveTxt: async () => [],
+        },
+        () =>
+          dispatchOutboundEmail({
+            db: platform.db,
+            ports: platform.ports,
+            organizationId: orgId,
+            sourceModule: "support",
+            senderId: sender.id,
+            senderKey: "support:default",
+            respectMarketingSuppression: true,
+            credentials: { apiKey: "dummy-key" },
+            message: OutboundEmail.parse({
+              from: "support@example.test",
+              to: targetEmail,
+              subject: "Allowed after revoke",
+              text: "Hello again",
+              inReplyTo: null,
+              references: [],
+              replyToProviderMessageId: null,
+              idempotencyKey: `allowed-${randomUUID()}`,
+            }),
+          }),
+      );
+      assert.equal(allowedOutcome.status, "accepted");
+      assert.equal(outboundSends, 1);
+    } finally {
+      await platform.close();
+      resetSendBarrierCacheForTests();
       if (prevBarrier === undefined) {
         delete process.env["OWNEVERYTHING_SEND_BARRIER"];
       } else {

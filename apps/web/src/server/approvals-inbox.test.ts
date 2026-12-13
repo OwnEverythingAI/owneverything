@@ -692,6 +692,11 @@ test(
               workspace_externalTool_list: {},
               workspace_externalTool_status: { executionId: randomUUID() },
               workspace_member_list: {},
+              workspace_suppression_list: {},
+              workspace_suppression_check: { email: "test@example.com" },
+              workspace_email_sender_list: {},
+              workspace_email_dispatch_list: {},
+              workspace_approval_policy_get: {},
               workspace_approval_requestCheckpoint: {
                 retryKey: randomUUID(),
                 input: {

@@ -76,6 +76,7 @@ export {
   type ActionOverride,
 } from './actions/registry.ts';
 export {
+  APPROVAL_POLICY_KEY,
   ActionRuntime,
   EXTERNAL_TOOL_INVOKE_ACTION,
   resolveExternalToolAutonomyDecision,
@@ -312,6 +313,7 @@ export {
   type VerifyUnsubscribeTokenResult,
 } from "./security/unsubscribe-token.ts";
 export {
+  contactSuppressions,
   sendBarrierResolutions,
   workspaceReplayedSuppressions,
 } from "./workspace/suppression-schema.ts";
@@ -319,3 +321,71 @@ export {
   SUPPRESSION_RECONCILE,
   isRecipientSuppressedByReplay,
 } from "./workspace/suppressions.ts";
+export {
+  emailBarrierClears,
+  emailDispatches,
+  emailSenders,
+} from "./workspace/email-dispatch-schema.ts";
+export {
+  acquireEmailBatchLocks,
+  acquireEmailRecipientLock,
+  acquireEmailSenderLock,
+  extractNormalizedEmailAddress,
+  normalizeEmailOrDomain,
+  normalizeSenderKey,
+} from "./email/locks.ts";
+export {
+  DEFAULT_DKIM_SELECTORS,
+  clearRecipientMxCache,
+  verifyRecipientMx,
+  verifySenderDnsPreflight,
+  withDnsResolver,
+  type DnsResolver,
+  type MxCacheEntry,
+} from "./email/dns-preflight.ts";
+export {
+  EMAIL_MANAGE as EMAIL_BARRIER_MANAGE,
+  activeSendBarrierToken,
+  isSendBarrierActive,
+  registerBarrierActions,
+  resetBareSendBarrierStateForTest,
+} from "./email/barrier.ts";
+export {
+  EMAIL_MANAGE,
+  EMAIL_READ,
+  findActiveSuppression,
+  registerSuppressionActions,
+  suppressContactInTx,
+  type SuppressContactTxInput,
+} from "./email/suppressions.ts";
+export {
+  BULK_PROVIDERS,
+  isApexOrRootDomain,
+  registerSenderActions,
+  viewEmailDispatch,
+  viewEmailSender,
+} from "./email/senders.ts";
+export {
+  DISPATCH_LEASE_MS,
+  PreClaimDispatchError,
+  dispatchBulkEmail,
+  dispatchEmailWithTransport,
+  dispatchOutboundEmail,
+  earliestPendingInFlightClaim,
+  getEmailBulkProvider,
+  getEmailOutboundProvider,
+  hasEmailBulkPort,
+  hasEmailOutboundPort,
+  hasTrackingPixelOrClickWrapper,
+  hasValidRfc8058Headers,
+  reconcileExpiredEmailDispatches,
+  recordEmailDeliveryFeedback,
+  subscribeEmailDispatchClaims,
+  type DispatchBulkEmailInput,
+  type DispatchBulkEmailResult,
+  type DispatchCommonOptions,
+  type DispatchEmailWithTransportInput,
+  type DispatchOutboundEmailInput,
+  type DispatchOutcome,
+  type DispatchTransportResult,
+} from "./email/chokepoint.ts";

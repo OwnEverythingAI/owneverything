@@ -4,6 +4,7 @@ import { and, eq, desc, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
+  isSendBarrierActive,
   workspaceRole,
   type ActionContext,
   type ServerPlugin,
@@ -227,6 +228,7 @@ export function installWorkerActions(
     output: z.boolean(),
     authorize: worker,
     handler: async (_, c) => {
+      const barrierActive = await isSendBarrierActive(c.tx, c.organizationId);
       const rows = await c.tx
         .select()
         .from(mailboxes)
@@ -239,7 +241,7 @@ export function installWorkerActions(
         if (!(await runnable(m, c))) continue;
         if (m.provider === "gmail" && (m.syncRequested || m.nextSyncAt <= now()))
           return true;
-        if (!canSendFromMailbox(m)) continue;
+        if (barrierActive || !canSendFromMailbox(m)) continue;
         const [q] = await c.tx
           .select({ id: replies.id })
           .from(replies)
@@ -267,6 +269,7 @@ export function installWorkerActions(
     output: z.object({ claim: Claim.nullable() }),
     authorize: worker,
     handler: async (_, c) => {
+      const barrierActive = await isSendBarrierActive(c.tx, c.organizationId);
       const rows = await c.tx
         .select()
         .from(mailboxes)
@@ -364,38 +367,41 @@ export function installWorkerActions(
           }
           continue;
         }
-        const queued = await c.tx
-          .select()
-          .from(replies)
-          .where(
-            and(
-              eq(replies.organizationId, c.organizationId),
-              eq(replies.mailboxId, m.id),
-              eq(replies.status, "queued"),
-            ),
-          )
-          .orderBy(replies.createdAt);
+        if (!(await runnable(m, c))) continue;
         let send: typeof replies.$inferSelect | undefined;
-        for (const r of queued) {
-          if (await canSend(m, r, c)) {
-            send = r;
-            break;
-          }
-          await c.tx
-            .update(replies)
-            .set({
-              status: "cancelled",
-              error:
-                "Approval authority or mailbox connection changed; review a new draft",
-              version: r.version + 1,
-            })
+        if (!barrierActive) {
+          const queued = await c.tx
+            .select()
+            .from(replies)
             .where(
               and(
                 eq(replies.organizationId, c.organizationId),
-                eq(replies.id, r.id),
+                eq(replies.mailboxId, m.id),
+                eq(replies.status, "queued"),
               ),
-            );
-          await changed(bus, c, r.id, "reply-cancelled", r.version + 1);
+            )
+            .orderBy(replies.createdAt);
+          for (const r of queued) {
+            if (await canSend(m, r, c)) {
+              send = r;
+              break;
+            }
+            await c.tx
+              .update(replies)
+              .set({
+                status: "cancelled",
+                error:
+                  "Approval authority or mailbox connection changed; review a new draft",
+                version: r.version + 1,
+              })
+              .where(
+                and(
+                  eq(replies.organizationId, c.organizationId),
+                  eq(replies.id, r.id),
+                ),
+              );
+            await changed(bus, c, r.id, "reply-cancelled", r.version + 1);
+          }
         }
         if (
           !send &&
@@ -857,25 +863,24 @@ export function installWorkerActions(
             "INVALID_INPUT",
             "Provider message ID required",
           );
+        const deferred = !i.ok && i.deferred === true;
         await c.tx
           .update(replies)
           .set({
             status: i.ok
               ? "sent"
-              : i.deferred
+              : deferred
                 ? "queued"
                 : i.blocked
                   ? "cancelled"
                   : "uncertain",
             providerId: i.providerId ?? null,
-            error: i.ok
+            error: i.ok || deferred
               ? null
               : i.error ??
-                (i.deferred
-                  ? "Pre-send check deferred; retrying automatically."
-                  : i.blocked
-                    ? "Send stopped before provider submission because authority changed."
-                    : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
+                (i.blocked
+                  ? "Send stopped before provider submission because authority changed."
+                  : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
             version: r.version + 1,
           })
           .where(
@@ -890,7 +895,7 @@ export function installWorkerActions(
           r.id,
           i.ok
             ? "reply-sent"
-            : i.deferred
+            : deferred
               ? "reply-deferred"
               : i.blocked
                 ? "reply-cancelled"
@@ -1006,11 +1011,12 @@ export function installWorkerActions(
           nextSyncAt: schedule.nextSyncAt,
           consecutiveErrors: schedule.consecutiveErrors,
           syncRequested: preservePush || schedule.syncRequested,
-          error: i.ok
-            ? null
-            : (i.blocked || i.deferred) && i.replyId
-              ? m.error
-              : "Provider operation failed. Check the connection or reconcile the reply.",
+          error:
+            i.ok || (!i.ok && i.deferred)
+              ? null
+              : i.blocked && i.replyId
+                ? m.error
+                : "Provider operation failed. Check the connection or reconcile the reply.",
           version: m.version + 1,
         })
         .where(
