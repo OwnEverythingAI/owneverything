@@ -22,6 +22,8 @@
     "./server": "./src/server.ts",
     "./resend": "./src/resend-bulk.ts",
     "./unsubscribe": "./src/unsubscribe.ts",
+    "./webhooks": "./src/webhooks.ts",
+    "./credentials": "./src/credentials.ts",
     "./schema": "./src/schema.ts"
   },
   "files": [

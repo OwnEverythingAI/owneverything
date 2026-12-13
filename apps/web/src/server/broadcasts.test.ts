@@ -52,6 +52,10 @@ test("broadcasts catalog entry and role permissions enforce least privilege", ()
     !rolePermissions.owner.includes("broadcasts:mail"),
     "broadcasts:mail is strictly service-only",
   );
+  assert.ok(
+    !rolePermissions.owner.includes("broadcasts:ingest"),
+    "broadcasts:ingest is strictly service-only",
+  );
   assert.deepEqual(
     rolePermissions.editor.filter((p) => p.startsWith("broadcasts:")).sort(),
     ["broadcasts:read", "broadcasts:send", "broadcasts:write"],
