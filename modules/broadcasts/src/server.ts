@@ -1460,7 +1460,8 @@ export function createBroadcastsServerPlugin(
           if (
             ctx.actor.kind !== "service" &&
             ((input.proofKind as string) === "capture_doi" ||
-              input.sourceModule?.trim().toLowerCase() === "capture")
+              input.sourceModule?.trim().toLowerCase() === "capture" ||
+              input.consentSource.trim().toLowerCase().startsWith("capture:"))
           ) {
             throw new ActionError(
               "FORBIDDEN",
@@ -1488,7 +1489,8 @@ export function createBroadcastsServerPlugin(
           if (
             ctx.actor.kind !== "service" &&
             ((input.proofKind as string) === "capture_doi" ||
-              input.sourceModule?.trim().toLowerCase() === "capture")
+              input.sourceModule?.trim().toLowerCase() === "capture" ||
+              input.consentSource.trim().toLowerCase().startsWith("capture:"))
           ) {
             throw new ActionError(
               "FORBIDDEN",

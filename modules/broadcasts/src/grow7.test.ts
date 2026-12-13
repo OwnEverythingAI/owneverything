@@ -1622,8 +1622,8 @@ test(
     process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] =
       prevAppEncKey ?? randomBytes(32).toString("base64");
     try {
-      const org = `g7-fable-reg-${randomUUID()}`;
-      const orgDisabled = `g7-fable-dis-${randomUUID()}`;
+      const org = `g7-regress-${randomUUID()}`;
+      const orgDisabled = `g7-regress-dis-${randomUUID()}`;
       const ownerId = `owner-${randomUUID()}`;
       const agentId = `agent-${randomUUID()}`;
       await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
@@ -1690,12 +1690,12 @@ test(
       await platform.runtime.execute(
         "broadcasts.sender.register",
         {
-          senderKey: "sender-fable",
-          label: "Fable Sender",
+          senderKey: "sender-regress",
+          label: "Regression Sender",
           providerKind: "resend",
-          fromAddress: "fable@mail.grow7.test",
+          fromAddress: "regress@mail.grow7.test",
           dkimSelectors: ["resend"],
-          apiKey: "re_fable",
+          apiKey: "re_regress",
         },
         ownerP,
         randomUUID(),
@@ -1710,7 +1710,7 @@ test(
       ),
     );
 
-    // 1. consent.record rejects sourceModule: "capture" for non-service actors
+    // 1. consent.record rejects sourceModule: "capture" and consentSource: "capture:..." for non-service actors
     await assert.rejects(
       platform.runtime.execute(
         "broadcasts.consent.record",
@@ -1718,7 +1718,7 @@ test(
           email: "spoof@example.test",
           topicKey: "town_digest",
           proofKind: "api_double_opt_in",
-          consentSource: "capture:westport",
+          consentSource: "api:signup",
           sourceModule: "capture",
         },
         ownerP,
@@ -1726,6 +1726,53 @@ test(
       ),
       (err) => err instanceof ActionError && err.code === "FORBIDDEN",
     );
+    await assert.rejects(
+      platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email: "spoof2@example.test",
+          topicKey: "town_digest",
+          proofKind: "api_double_opt_in",
+          consentSource: "capture:westport",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Re-recording consent over an existing capture_doi record clears stale sourceModule/sourceRecordId
+    await platform.bus.publish({
+      id: randomUUID(),
+      type: "capture.submission.confirmed",
+      aggregateId: randomUUID(),
+      organizationId: org,
+      occurredAt: new Date().toISOString(),
+      actor: { kind: "service", id: "capture.test" },
+      payload: {
+        submissionId: randomUUID(),
+        formId: randomUUID(),
+        formSlug: "legacy-capture-form",
+        emailNormalized: "rerecord@example.test",
+      },
+    });
+    await platform.bus.drain();
+    const reRecorded = BroadcastConsentRecordView.parse(
+      await platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email: "rerecord@example.test",
+          topicKey: "*",
+          proofKind: "api_double_opt_in",
+          consentSource: "api:reconfirm",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(reRecorded.sourceModule, null);
+    assert.equal(reRecorded.sourceRecordId, null);
+    assert.equal(reRecorded.proofKind, "api_double_opt_in");
 
     // Agent calling consent.record is forced to pending_approval by alwaysRequireAgentApproval
     const consentPending = PendingApprovalOutcome.parse(

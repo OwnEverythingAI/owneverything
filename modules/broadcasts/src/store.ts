@@ -848,6 +848,8 @@ export async function upsertConsentRecordInTx(
       .set({
         proofKind: input.proofKind,
         consentSource: input.consentSource,
+        sourceModule: input.sourceModule ?? null,
+        sourceRecordId: input.sourceRecordId ?? null,
         confirmedAt: input.confirmedAt,
         updatedAt: input.now,
       })
