@@ -11,8 +11,41 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.6.0] - 2026-12-13
+
 ### Added
 
+- **Declarative Custom Modules** (ADR 0081). Owners create typed custom apps
+  (`workspace.customModule.*` and `workspace.customModule.record.*`) with
+  custom fields, status columns, agent actions, playbooks, and schema evolution
+  that preserves untouched legacy record values on edit and re-syncs record
+  `status` when `statusField` changes.
+- **Invoicing and Billing module** (ADR 0085, ADR 0087). Sequential invoices
+  with integer minor-unit line items (supporting 0-, 2-, and 3-decimal
+  currencies), hosted Stripe payment links with deterministic idempotency keys
+  and lifecycle deactivation, link-gated invoice emails, signed Stripe webhook
+  settlement, and durable `billing_unapplied_payments` reconciliation surfaced
+  in the Billing UI.
+- **Broadcasts, Outbound Sequences, Capture Forms, and Content Studio**
+  (ADR 0086, GROW-1 through GROW-8). Delivery safety and two-transaction email
+  chokepoint with send barriers and signed suppression reconciliation
+  (ADR 0084); isolated durable live suppression mirroring to the Control Plane
+  buffer (ADR 0087, `workspace_suppression_mirrors`); public form capture with
+  double opt-in and UTM attribution; Gmail idle/push sync and outbound
+  sequences with pacing and reply-stop; bulk broadcast transport, multi-segment
+  targeting, `/p/u/:token` one-click unsubscribe, and bounce circuit breaker;
+  and Light Content Studio with editorial calendar and memory grounding.
+- **Event-driven outbox, zero-idle-query workers, and unified scheduler**
+  (ADR 0082). Opt-in event-driven outbox and worker wake modes eliminate idle
+  database polling; DST-safe IANA cron scheduling, silent-tick gatekeepers, and
+  resumable approval checkpoints.
+- **Desktop cockpit and Local-to-Cloud migration.** Tauri v2 Paired Mode
+  cockpit, embedded Postgres 17 Local Mode, `pg_upgrade`, and transactional
+  `migrate-org` secret re-encryption with cloud-sandbox `ScriptRunner`.
+- **Hybrid MCP progressive disclosure and safe app defaults** (ADR 0077).
+  Hybrid tool discovery for Personal AI Connections, approval-gated app
+  enablement over MCP, and provider-neutral Inbox email adapters with alias
+  routing rules.
 - **Support email channel** (ADR 0080). A customer's email opens a ticket or
   joins the one it answers, and members and agents reply from the ticket's new
   conversation view. Sends are queued, rechecked and recorded as ADR 0036
