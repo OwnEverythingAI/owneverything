@@ -611,6 +611,14 @@ export function validateSafeDefaultValue(
       }
       return;
     }
+    case "outbound.defaultSendWindowTz":
+      if (!isValidIanaTimeZone(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultSendWindowTz" must be a valid IANA time zone',
+        );
+      }
+      return;
     default:
       throw new ActionError(
         "INVALID_INPUT",

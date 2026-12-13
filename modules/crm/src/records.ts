@@ -32,6 +32,8 @@ export const companyColumns = {
   industry: companyProfiles.industry,
   sizeBand: companyProfiles.sizeBand,
   address: companyProfiles.address,
+  phone: companyProfiles.phone,
+  placeId: companyProfiles.placeId,
   description: companyProfiles.description,
   faviconUrl: companyProfiles.faviconUrl,
   enrichedAt: companyProfiles.enrichedAt,
@@ -48,6 +50,8 @@ export function toCompany(row: Record<string, unknown>) {
     industry: row["industry"] ?? null,
     sizeBand: row["sizeBand"] ?? null,
     address: row["address"] ?? null,
+    phone: row["phone"] ?? null,
+    placeId: row["placeId"] ?? null,
     description: row["description"] ?? null,
     faviconUrl: row["faviconUrl"] ?? null,
     enrichedAt: row["enrichedAt"]

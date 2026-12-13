@@ -22,6 +22,7 @@ export const CATALOG_APP_IDS = [
   "capture",
   "billing",
   "broadcasts",
+  "outbound",
 ] as const;
 
 export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
@@ -221,6 +222,13 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         label: "Require deal approval",
         type: "boolean",
         description: "Require explicit approval attributes on won deals.",
+      },
+      {
+        key: "googlePlacesApiKey",
+        label: "Google Places API key",
+        type: "secret",
+        description:
+          "Optional Google Places API (New) key used by CRM company enrichment.",
       },
     ],
   },
@@ -690,6 +698,70 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         type: "secret",
         description:
           "HMAC secret used to sign one-click unsubscribe links. Stored encrypted.",
+      },
+    ],
+  },
+  {
+    id: "outbound",
+    name: "Outbound",
+    category: "revenue",
+    description:
+      "Approval-gated 1:1 outbound email sequences, multi-mailbox pacing, deliverability circuit breakers, and reply stop controls.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["outbound"],
+    permissions: [
+      "outbound:read",
+      "outbound:write",
+      "outbound:send",
+      "outbound:manage",
+      "outbound:run",
+    ],
+    fields: [
+      {
+        key: "defaultSendWindowTz",
+        label: "Default send window time zone",
+        type: "string",
+        safeDefault: true,
+        description: "Default IANA time zone for sequence send windows.",
+        placeholder: "UTC",
+      },
+      {
+        key: "allowTemplateApprovedSequences",
+        label: "Allow template-approved sequences",
+        type: "boolean",
+        description:
+          "Allow workspace owners to pre-approve sequence templates for automatic sending without per-email batch approval.",
+      },
+      {
+        key: "defaultDomainDailyCap",
+        label: "Default domain daily cap",
+        type: "string",
+        description: "Initial daily send cap per domain before ramp-up.",
+        placeholder: "10",
+      },
+      {
+        key: "dailyBounceLimitRate",
+        label: "Bounce rate circuit-breaker threshold",
+        type: "string",
+        description:
+          "Maximum rolling 7-day hard-bounce rate before pausing a domain or mailbox.",
+        placeholder: "0.03",
+      },
+      {
+        key: "dailyComplaintLimitRate",
+        label: "Complaint rate circuit-breaker threshold",
+        type: "string",
+        description:
+          "Maximum rolling 7-day spam complaint rate before pausing a domain or mailbox.",
+        placeholder: "0.001",
+      },
+      {
+        key: "emailWebhookSigningSecret",
+        label: "Outbound email webhook signing secret",
+        type: "secret",
+        description:
+          "Standard Webhooks signing secret (whsec_...) for POST /webhooks/email/outbound bounce and complaint feedback. Stored encrypted.",
       },
     ],
   },

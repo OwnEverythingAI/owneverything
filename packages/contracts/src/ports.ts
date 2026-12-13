@@ -1,4 +1,9 @@
-import type { CompanySizeBand, CrmEnrichmentTargetKind } from "./crm.ts";
+import type {
+  CompanySizeBand,
+  CrmEnrichmentAdapterKind,
+  CrmEnrichmentTargetKind,
+  PostalAddress,
+} from "./crm.ts";
 
 /**
  * Capability ports (ADR 0023). A port names a capability a plugin may provide
@@ -30,6 +35,9 @@ export interface CrmEnrichmentRequestInput {
   readonly targetKind: CrmEnrichmentTargetKind;
   readonly targetId: string;
   readonly domain: string;
+  readonly adapter?: CrmEnrichmentAdapterKind;
+  readonly query?: string;
+  readonly csvRow?: Readonly<Record<string, string>>;
   readonly existingName?: string;
   readonly existingEmail?: string;
 }
@@ -43,6 +51,9 @@ export interface CrmEnrichmentOutput {
   readonly description?: string;
   readonly industry?: string;
   readonly sizeBand?: CompanySizeBand;
+  readonly phone?: string;
+  readonly address?: PostalAddress;
+  readonly placeId?: string;
   readonly title?: string;
   readonly customAttributes?: Record<string, unknown>;
 }

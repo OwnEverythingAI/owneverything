@@ -71,6 +71,10 @@ const baseRolePermissions: RolePermissions = {
     "broadcasts:manage",
     "capture:read",
     "capture:write",
+    "outbound:read",
+    "outbound:write",
+    "outbound:send",
+    "outbound:manage",
     "email:read",
     "email:manage",
   ],
@@ -126,6 +130,9 @@ const baseRolePermissions: RolePermissions = {
     "broadcasts:send",
     "capture:read",
     "capture:write",
+    "outbound:read",
+    "outbound:write",
+    "outbound:send",
     "email:read",
   ],
   viewer: [
@@ -154,6 +161,7 @@ const baseRolePermissions: RolePermissions = {
     "billing:read",
     "broadcasts:read",
     "capture:read",
+    "outbound:read",
     "email:read",
   ],
 };
