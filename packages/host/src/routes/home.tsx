@@ -26,6 +26,7 @@ function Home() {
   const enabledModules = filterEnabledModules(
     host.modules,
     workspace.enabledApps,
+    workspace.customModules,
   );
   if (workspace.mode !== "demo" && enabledModules.some((module) => module.home))
     return <ContributedHome modules={enabledModules} />;

@@ -31,6 +31,7 @@ import {
 import { requireManagedAgent } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApps } from "./app-schema.ts";
+import { workspaceCustomModules } from "./custom-module-schema.ts";
 import { workspaceRole } from "./members.ts";
 import { validateOutboundUrlSyntax } from "../security/outbound.ts";
 
@@ -247,11 +248,13 @@ async function lockAppRow(
   return row;
 }
 
-async function acquireCatalogAppLimitLockInTx(
+/**
+ * Acquires the workspace-wide advisory lock for `OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS`
+ * and returns the configured limit, or `null` when no cap is configured.
+ */
+export async function acquireWorkspaceAppsLimitLockInTx(
   ctx: ActionContext,
-  entry: AppCatalogEntry,
 ): Promise<number | null> {
-  if (entry.starter) return null;
   const maxCatalogApps = resolveMaxEnabledCatalogApps();
   if (maxCatalogApps === null) return null;
   await ctx.tx.execute(
@@ -260,30 +263,68 @@ async function acquireCatalogAppLimitLockInTx(
   return maxCatalogApps;
 }
 
+async function countEnabledCatalogAndCustomModulesInTx(
+  tx: DbExecutor,
+  organizationId: string,
+): Promise<number> {
+  const enabledCatalogRows = await tx
+    .select({ appId: workspaceApps.appId })
+    .from(workspaceApps)
+    .where(
+      and(
+        eq(workspaceApps.organizationId, organizationId),
+        eq(workspaceApps.enabled, true),
+        inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
+      ),
+    );
+  const [enabledCustomRow] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(workspaceCustomModules)
+    .where(
+      and(
+        eq(workspaceCustomModules.organizationId, organizationId),
+        eq(workspaceCustomModules.enabled, true),
+      ),
+    );
+  return enabledCatalogRows.length + Number(enabledCustomRow?.count ?? 0);
+}
+
+/**
+ * Enforces `OWNEVERYTHING_MAX_ENABLED_CATALOG_APPS` across the combined count of
+ * enabled non-starter catalog apps (`CATALOG_APP_IDS`) and enabled custom modules.
+ */
+export async function enforceWorkspaceAppsLimitInTx(
+  ctx: ActionContext,
+): Promise<void> {
+  const maxCatalogApps = await acquireWorkspaceAppsLimitLockInTx(ctx);
+  if (maxCatalogApps === null) return;
+  const totalEnabled = await countEnabledCatalogAndCustomModulesInTx(
+    ctx.tx,
+    ctx.organizationId,
+  );
+  if (totalEnabled >= maxCatalogApps) {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Maximum enabled catalog apps limit reached for this workspace",
+    );
+  }
+}
+
+async function acquireCatalogAppLimitLockInTx(
+  ctx: ActionContext,
+  entry: AppCatalogEntry,
+): Promise<number | null> {
+  if (entry.starter) return null;
+  return acquireWorkspaceAppsLimitLockInTx(ctx);
+}
+
 async function enforceEnabledCatalogAppLimitInTx(
   ctx: ActionContext,
   entry: AppCatalogEntry,
   previousEnabled: boolean,
 ): Promise<void> {
   if (entry.starter || previousEnabled) return;
-  const maxCatalogApps = await acquireCatalogAppLimitLockInTx(ctx, entry);
-  if (maxCatalogApps === null) return;
-  const enabledCatalogRows = await ctx.tx
-    .select({ appId: workspaceApps.appId })
-    .from(workspaceApps)
-    .where(
-      and(
-        eq(workspaceApps.organizationId, ctx.organizationId),
-        eq(workspaceApps.enabled, true),
-        inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
-      ),
-    );
-  if (enabledCatalogRows.length >= maxCatalogApps) {
-    throw new ActionError(
-      "FORBIDDEN",
-      "Maximum enabled catalog apps limit reached for this workspace",
-    );
-  }
+  await enforceWorkspaceAppsLimitInTx(ctx);
 }
 
 export async function ensureWorkspaceAppEnabledInTx(
@@ -636,17 +677,11 @@ export function registerAppCatalogActions(
         } else if (enabled && !entry.starter && !currentEnabled) {
           const maxCatalogApps = resolveMaxEnabledCatalogApps();
           if (maxCatalogApps !== null) {
-            const enabledCatalogRows = await ctx.tx
-              .select({ appId: workspaceApps.appId })
-              .from(workspaceApps)
-              .where(
-                and(
-                  eq(workspaceApps.organizationId, ctx.organizationId),
-                  eq(workspaceApps.enabled, true),
-                  inArray(workspaceApps.appId, [...CATALOG_APP_IDS]),
-                ),
-              );
-            if (enabledCatalogRows.length >= maxCatalogApps) {
+            const totalEnabled = await countEnabledCatalogAndCustomModulesInTx(
+              ctx.tx,
+              ctx.organizationId,
+            );
+            if (totalEnabled >= maxCatalogApps) {
               warning =
                 "Approving will fail. Maximum enabled catalog apps limit reached for this workspace.";
             }

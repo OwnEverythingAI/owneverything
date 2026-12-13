@@ -6,6 +6,7 @@ export {
   HOST_MODULE_NAMES,
   defineWebHost,
   filterEnabledModules,
+  findModule,
   isModuleEnabled,
   useHostContext,
   type WebHost,
@@ -13,6 +14,7 @@ export {
   type HostRouteContext,
   type WorkspaceStatus,
 } from "./context.ts";
+export { createCustomWebModule } from "./custom-module-web.ts";
 export { composeModules } from "./compose.ts";
 export { rootRoute } from "./routes/root.tsx";
 export { homeRoute } from "./routes/home.tsx";
