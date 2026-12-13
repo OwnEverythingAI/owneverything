@@ -63,6 +63,8 @@ export const billingInvoices = pgTable(
       .$type<BillingPaymentLinkStatus>()
       .notNull()
       .default("none"),
+    paymentLinkRequestKey: text("payment_link_request_key"),
+    paymentLinkDeactivateId: text("payment_link_deactivate_id"),
     paymentLinkAttemptedByActorKind: text("payment_link_attempted_by_actor_kind"),
     paymentLinkAttemptedByActorId: text("payment_link_attempted_by_actor_id"),
     paymentLinkLeaseExpiresAt: text("payment_link_lease_expires_at"),
@@ -131,10 +133,29 @@ export const billingInvoices = pgTable(
       t.paymentLinkStatus,
       t.paymentLinkLeaseExpiresAt,
     ),
+    index("billing_invoices_deactivate_idx")
+      .on(t.organizationId, t.paymentLinkDeactivateId)
+      .where(sql`${t.paymentLinkDeactivateId} is not null`),
     check("billing_invoices_subtotal_chk", sql`${t.subtotalMinor} >= 0`),
     check("billing_invoices_total_chk", sql`${t.totalMinor} >= 0`),
     check("billing_invoices_paid_chk", sql`${t.paidMinor} >= 0`),
     check("billing_invoices_balance_due_chk", sql`${t.balanceDueMinor} >= 0`),
+    check(
+      "billing_invoices_balance_eq_chk",
+      sql`${t.balanceDueMinor} = ${t.totalMinor} - ${t.paidMinor}`,
+    ),
+    check(
+      "billing_invoices_status_chk",
+      sql`${t.status} in ('draft', 'sent', 'partially_paid', 'paid', 'void')`,
+    ),
+    check(
+      "billing_invoices_payment_link_status_chk",
+      sql`${t.paymentLinkStatus} in ('none', 'queued', 'created', 'failed')`,
+    ),
+    check(
+      "billing_invoices_email_status_chk",
+      sql`${t.emailStatus} in ('none', 'queued', 'sending', 'sent', 'rejected', 'failed', 'blocked')`,
+    ),
     check("billing_invoices_version_chk", sql`${t.version} >= 1`),
   ],
 );
@@ -174,5 +195,9 @@ export const billingPayments = pgTable(
       .on(t.organizationId, t.externalRef)
       .where(sql`${t.externalRef} is not null`),
     check("billing_payments_amount_chk", sql`${t.amountMinor} > 0`),
+    check(
+      "billing_payments_method_chk",
+      sql`${t.method} in ('manual', 'card', 'ach', 'wire', 'other')`,
+    ),
   ],
 );

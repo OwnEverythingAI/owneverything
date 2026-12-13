@@ -50,6 +50,11 @@ import { billingInvoices, billingPayments } from "./schema.ts";
 import { createBillingServerPlugin, invoicesForAgents } from "./server.ts";
 import { computeLineItems } from "./store.ts";
 import {
+  currencyFractionDigits,
+  formatMinorUnits,
+  parseMajorUnitsToMinor,
+} from "./currency.ts";
+import {
   MAX_BILLING_WEBHOOK_BYTES,
   createBillingWebhookHandler,
   signBillingWebhook,
@@ -134,6 +139,22 @@ test("invoicesForAgents presents concise rows by default and full rows for detai
   });
   assert.equal(detailed, samplePage);
   invoicesForAgents.output!.parse(detailed);
+});
+
+test("currency helpers respect 0, 2, and 3 decimal currencies (JPY, USD, KWD)", () => {
+  assert.equal(currencyFractionDigits("USD"), 2);
+  assert.equal(currencyFractionDigits("JPY"), 0);
+  assert.equal(currencyFractionDigits("KWD"), 3);
+
+  assert.equal(formatMinorUnits(1234, "USD"), "$12.34");
+  assert.equal(formatMinorUnits(1500, "JPY"), "¥1,500");
+  assert.match(formatMinorUnits(1500, "KWD"), /1\.500/);
+
+  assert.equal(parseMajorUnitsToMinor("12.34", "USD"), 1234);
+  assert.equal(parseMajorUnitsToMinor("1500", "JPY"), 1500);
+  assert.equal(parseMajorUnitsToMinor("15.5", "JPY"), null);
+  assert.equal(parseMajorUnitsToMinor("1.500", "KWD"), 1500);
+  assert.equal(parseMajorUnitsToMinor("1.5", "KWD"), 1500);
 });
 
 test("computeLineItems enforces exact integer minor-unit arithmetic and safe integer bounds", () => {
@@ -464,6 +485,144 @@ test("webhook enforces 1 MiB limit, raw-byte HMAC before JSON.parse, uniform 401
       }),
     );
     assert.equal(conflictRes.status, 409);
+
+    // Native Stripe events: checkout.session.completed, payment_intent.succeeded, and ignored events
+    mockOutcome = {
+      duplicate: false,
+      invoice: { id: invoiceId, status: "paid" },
+    };
+    const callsBeforeStripe = calls.length;
+
+    const csBody = JSON.stringify({
+      id: "evt_cs_1",
+      type: "checkout.session.completed",
+      created: 1800000000,
+      data: {
+        object: {
+          id: "cs_test_1",
+          payment_status: "paid",
+          payment_intent: "pi_from_cs_1",
+          amount_total: 5000,
+          currency: "usd",
+          metadata: { invoiceId },
+        },
+      },
+    });
+    const csRes = await enabledHandler(
+      new Request("https://example.test/api/billing/webhook", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signBillingWebhook(webhookSecret, ts, csBody),
+        },
+        body: csBody,
+      }),
+    );
+    assert.equal(csRes.status, 200);
+    assert.equal(calls.length, callsBeforeStripe + 1);
+    assert.deepEqual(calls.at(-1)!.input, {
+      invoiceId,
+      amountMinor: 5000,
+      currency: "USD",
+      method: "card",
+      externalRef: "pi_from_cs_1",
+      receivedAt: "2027-01-15T08:00:00.000Z",
+    });
+
+    const piBody = JSON.stringify({
+      id: "evt_pi_1",
+      type: "payment_intent.succeeded",
+      data: {
+        object: {
+          id: "pi_direct_1",
+          amount: 2500,
+          amount_received: 2500,
+          currency: "eur",
+          metadata: { invoiceId },
+        },
+      },
+    });
+    const piRes = await enabledHandler(
+      new Request("https://example.test/api/billing/webhook", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signBillingWebhook(webhookSecret, ts, piBody),
+        },
+        body: piBody,
+      }),
+    );
+    assert.equal(piRes.status, 200);
+    assert.deepEqual(calls.at(-1)!.input, {
+      invoiceId,
+      amountMinor: 2500,
+      currency: "EUR",
+      method: "card",
+      externalRef: "pi_direct_1",
+    });
+
+    const ignoredBody = JSON.stringify({
+      id: "evt_ignored_1",
+      type: "payment_link.created",
+      data: { object: { id: "plink_1" } },
+    });
+    const ignoredRes = await enabledHandler(
+      new Request("https://example.test/api/billing/webhook", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signBillingWebhook(webhookSecret, ts, ignoredBody),
+        },
+        body: ignoredBody,
+      }),
+    );
+    assert.equal(ignoredRes.status, 200);
+    assert.deepEqual(await ignoredRes.json(), { ok: true, ignored: true });
+
+    const unpaidCsBody = JSON.stringify({
+      id: "evt_cs_unpaid",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: "cs_unpaid",
+          payment_status: "unpaid",
+          amount_total: 5000,
+          currency: "usd",
+          metadata: { invoiceId },
+        },
+      },
+    });
+    const unpaidCsRes = await enabledHandler(
+      new Request("https://example.test/api/billing/webhook", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signBillingWebhook(webhookSecret, ts, unpaidCsBody),
+        },
+        body: unpaidCsBody,
+      }),
+    );
+    assert.equal(unpaidCsRes.status, 200);
+    assert.deepEqual(await unpaidCsRes.json(), { ok: true, ignored: true });
+
+    const missingMetaBody = JSON.stringify({
+      id: "evt_pi_bad",
+      type: "payment_intent.succeeded",
+      data: {
+        object: {
+          id: "pi_missing_meta",
+          amount_received: 2500,
+          currency: "usd",
+          metadata: {},
+        },
+      },
+    });
+    const missingMetaRes = await enabledHandler(
+      new Request("https://example.test/api/billing/webhook", {
+        method: "POST",
+        headers: {
+          "stripe-signature": signBillingWebhook(webhookSecret, ts, missingMetaBody),
+        },
+        body: missingMetaBody,
+      }),
+    );
+    assert.equal(missingMetaRes.status, 400);
   } finally {
     if (prevKey === undefined) delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
     else process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = prevKey;
@@ -871,11 +1030,46 @@ test(
     );
     assert.equal(pendingOutcome.status, "pending_approval");
 
+    // Zero-total invoice cannot be sent
+    const zeroDraft = BillingInvoiceView.parse(
+      await runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId,
+          currency: "USD",
+          recipientEmail: "ap@payco.example",
+          lineItems: [{ description: "Free", quantity: 1, unitAmountMinor: 0 }],
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+    );
+    await assert.rejects(
+      runtime.execute(
+        "billing.invoice.send",
+        { id: zeroDraft.id, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // expectedVersion mismatch rejected on send
+    await assert.rejects(
+      runtime.execute(
+        "billing.invoice.send",
+        { id: draft.id, expectedVersion: 99, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
     // Send as owner -> draft -> sent; draft update now blocked
     const sent = BillingInvoiceView.parse(
       await runtime.execute(
         "billing.invoice.send",
-        { id: draft.id, createPaymentLink: false },
+        { id: draft.id, expectedVersion: draft.version, createPaymentLink: false },
         ownerPrincipal,
         randomUUID(),
       ),
@@ -961,6 +1155,39 @@ test(
     )) as { invoice: BillingInvoiceView; duplicate: boolean };
     assert.equal(dup.duplicate, true);
     assert.equal(dup.invoice.paidMinor, 4000);
+
+    // Same externalRef on same invoice with DIFFERENT amountMinor -> CONFLICT
+    await assert.rejects(
+      runtime.execute(
+        "billing.invoice.recordPayment",
+        {
+          invoiceId: draft.id,
+          amountMinor: 5000,
+          currency: "USD",
+          method: "ach",
+          externalRef: "ach_001",
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // expectedVersion mismatch on recordPayment -> CONFLICT
+    await assert.rejects(
+      runtime.execute(
+        "billing.invoice.recordPayment",
+        {
+          invoiceId: draft.id,
+          expectedVersion: 1,
+          amountMinor: 1000,
+          currency: "USD",
+        },
+        ownerPrincipal,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
 
     // Voiding partially paid invoice is rejected
     await assert.rejects(
@@ -1060,23 +1287,44 @@ test(
       .insert(companies)
       .values({ organizationId: org, id: companyId, name: "Worker Co" });
 
-    // Local mock Stripe server
-    const stripeCalls: { url: string; auth: string | undefined; body: string }[] = [];
+    // Local mock Stripe server (2-step /v1/prices -> /v1/payment_links + deactivation)
+    const stripeCalls: {
+      url: string;
+      auth: string | undefined;
+      stripeVersion: string | undefined;
+      idempotencyKey: string | undefined;
+      body: string;
+    }[] = [];
     const stripeServer = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req as IncomingMessage) chunks.push(chunk as Buffer);
+      const url = req.url ?? "";
       stripeCalls.push({
-        url: req.url ?? "",
+        url,
         auth: req.headers.authorization,
+        stripeVersion:
+          typeof req.headers["stripe-version"] === "string"
+            ? req.headers["stripe-version"]
+            : undefined,
+        idempotencyKey:
+          typeof req.headers["idempotency-key"] === "string"
+            ? req.headers["idempotency-key"]
+            : undefined,
         body: Buffer.concat(chunks).toString("utf8"),
       });
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          id: "plink_stripe_test_1",
-          url: "https://pay.stripe.test/plink_stripe_test_1",
-        }),
-      );
+      if (url === "/v1/prices") {
+        res.end(JSON.stringify({ id: "price_stripe_test_1" }));
+      } else if (url === "/v1/payment_links") {
+        res.end(
+          JSON.stringify({
+            id: "plink_stripe_test_1",
+            url: "https://pay.stripe.test/plink_stripe_test_1",
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ id: "plink_stripe_test_1", active: false }));
+      }
     });
     await new Promise<void>((done) => stripeServer.listen(0, "127.0.0.1", done));
     const stripeBaseUrl = `http://127.0.0.1:${(stripeServer.address() as AddressInfo).port}`;
@@ -1205,21 +1453,15 @@ test(
         randomUUID(),
       );
 
-      // nextWakeAt <= now when queued
-      const wakeEmail = await emailLoop.nextWakeAt!({
-        db: connection.db,
-        organizationId: org,
-        ports: platformWithPorts.ports,
-      });
-      assert.ok(wakeEmail && wakeEmail.getTime() <= Date.now());
-      const wakeLink = await linkLoop.nextWakeAt!({
-        db: connection.db,
-        organizationId: org,
-        ports: platformWithPorts.ports,
-      });
-      assert.ok(wakeLink && wakeLink.getTime() <= Date.now());
-
-      // Run workers outside tx
+      // H1: emailLoop waits while paymentLinkStatus === "queued"!
+      assert.equal(
+        await emailLoop.nextWakeAt!({
+          db: connection.db,
+          organizationId: org,
+          ports: platformWithPorts.ports,
+        }),
+        null,
+      );
       const abort = new AbortController();
       assert.equal(
         await emailLoop.runOnce({
@@ -1229,10 +1471,16 @@ test(
           organizationId: org,
           signal: abort.signal,
         }),
-        true,
+        false,
       );
-      assert.equal(sentEmails.length, 1);
-      assert.equal(sentEmails[0]!.statusObservedInDb, "sending");
+      assert.equal(sentEmails.length, 0);
+
+      const wakeLink = await linkLoop.nextWakeAt!({
+        db: connection.db,
+        organizationId: org,
+        ports: platformWithPorts.ports,
+      });
+      assert.ok(wakeLink && wakeLink.getTime() <= Date.now());
 
       assert.equal(
         await linkLoop.runOnce({
@@ -1245,6 +1493,30 @@ test(
         true,
       );
       assert.equal(portLinksCalled.length, 1);
+
+      // Now emailLoop wakes and sends email WITH the payment link URL in the body!
+      const wakeEmail = await emailLoop.nextWakeAt!({
+        db: connection.db,
+        organizationId: org,
+        ports: platformWithPorts.ports,
+      });
+      assert.ok(wakeEmail && wakeEmail.getTime() <= Date.now());
+      assert.equal(
+        await emailLoop.runOnce({
+          db: connection.db,
+          runtime: platformWithPorts.runtime,
+          ports: platformWithPorts.ports,
+          organizationId: org,
+          signal: abort.signal,
+        }),
+        true,
+      );
+      assert.equal(sentEmails.length, 1);
+      assert.equal(sentEmails[0]!.statusObservedInDb, "sending");
+      assert.match(
+        sentEmails[0]!.message.text,
+        /https:\/\/payments\.example\.test\/pl_port_123/,
+      );
 
       const inv1After = BillingInvoiceDetailView.parse(
         await platformWithPorts.runtime.execute(
@@ -1320,7 +1592,7 @@ test(
       );
       assert.equal(inv2After.emailStatus, "blocked");
 
-      // Stripe HTTP fallback when PaymentsProviderPort is NOT composed
+      // Two-step Stripe HTTP fallback: /v1/prices -> /v1/payment_links + deactivation on partial payment
       const platformStripeOnly = createPlatform(connection.db, {
         stripeApiBaseUrl: stripeBaseUrl,
       });
@@ -1354,9 +1626,18 @@ test(
         organizationId: org,
         signal: abort.signal,
       });
-      assert.equal(stripeCalls.length, 1);
-      assert.equal(stripeCalls[0]!.url, "/v1/payment_links");
-      assert.equal(stripeCalls[0]!.auth, "Bearer sk_test_stripe_key_123");
+      assert.equal(stripeCalls.length, 2);
+      assert.equal(stripeCalls[0]!.url, "/v1/prices");
+      assert.equal(stripeCalls[0]!.stripeVersion, "2024-06-20");
+      assert.match(stripeCalls[0]!.idempotencyKey ?? "", /:price$/);
+      assert.equal(stripeCalls[1]!.url, "/v1/payment_links");
+      assert.equal(stripeCalls[1]!.stripeVersion, "2024-06-20");
+      assert.match(stripeCalls[1]!.idempotencyKey ?? "", /:link$/);
+      assert.equal(stripeCalls[1]!.auth, "Bearer sk_test_stripe_key_123");
+      const linkParams = new URLSearchParams(stripeCalls[1]!.body);
+      assert.equal(linkParams.get("line_items[0][price]"), "price_stripe_test_1");
+      assert.equal(linkParams.get("restrictions[completed_sessions][limit]"), "1");
+      assert.equal(linkParams.get("payment_intent_data[metadata][invoiceId]"), inv3.id);
 
       const inv3After = BillingInvoiceDetailView.parse(
         await platformStripeOnly.runtime.execute(
@@ -1371,7 +1652,57 @@ test(
         "https://pay.stripe.test/plink_stripe_test_1",
       );
 
-      // End-to-end signed webhook settlement against real Postgres + ActionRuntime
+      // Partial payment clears active link and queues deactivation
+      await platformStripeOnly.runtime.execute(
+        "billing.invoice.recordPayment",
+        {
+          invoiceId: inv3.id,
+          amountMinor: 2500,
+          currency: "USD",
+          method: "manual",
+          externalRef: "manual_partial_1",
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const inv3Partial = BillingInvoiceDetailView.parse(
+        await platformStripeOnly.runtime.execute(
+          "billing.invoice.get",
+          { id: inv3.id },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(inv3Partial.paymentLinkStatus, "none");
+      assert.equal(inv3Partial.paymentLinkUrl, null);
+      const wakeDeactivate = await stripeLinkLoop.nextWakeAt!({
+        db: connection.db,
+        organizationId: org,
+        ports: platformStripeOnly.ports,
+      });
+      assert.ok(wakeDeactivate && wakeDeactivate.getTime() <= Date.now());
+      assert.equal(
+        await stripeLinkLoop.runOnce({
+          db: connection.db,
+          runtime: platformStripeOnly.runtime,
+          ports: platformStripeOnly.ports,
+          organizationId: org,
+          signal: abort.signal,
+        }),
+        true,
+      );
+      assert.equal(stripeCalls.length, 3);
+      assert.equal(stripeCalls[2]!.url, "/v1/payment_links/plink_stripe_test_1");
+      assert.equal(stripeCalls[2]!.body, "active=false");
+      assert.equal(
+        await stripeLinkLoop.nextWakeAt!({
+          db: connection.db,
+          organizationId: org,
+          ports: platformStripeOnly.ports,
+        }),
+        null,
+      );
+
+      // End-to-end signed webhook settlement for remaining balance (5000)
       const webhookHandler = createBillingWebhookHandler(
         { runtime: platformStripeOnly.runtime, db: connection.db },
         { organizationId: org },
@@ -1379,7 +1710,7 @@ test(
       const hookBody = JSON.stringify({
         externalRef: "pi_e2e_1",
         invoiceId: inv3.id,
-        amountMinor: 7500,
+        amountMinor: 5000,
         currency: "USD",
         method: "card",
       });
@@ -1428,7 +1759,7 @@ test(
             eq(billingPayments.invoiceId, inv3.id),
           ),
         );
-      assert.equal(paymentCount?.count, 1);
+      assert.equal(paymentCount?.count, 2);
 
       // Disabling billing app -> webhook returns uniform 401
       await setWorkspaceAppEnabled(connection.db, org, "billing", false);
@@ -1664,7 +1995,42 @@ test(
       .find((l) => l.plugin === "billing" && l.id === "payment-links")!;
 
     const abort = new AbortController();
-    const [emailWorked, linkWorked] = await Promise.all([
+    // Under H1, emailLoop waits while paymentLinkStatus === "queued"
+    const [emailWaiting, linkWorked] = await Promise.all([
+      emailLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      }),
+      linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      }),
+    ]);
+    assert.equal(emailWaiting, false);
+    assert.equal(linkWorked, true);
+    assert.equal(linkCalls, 1);
+
+    // Partial payment clears link + queues deactivation while email is still queued; run BOTH workers concurrently on the same row
+    await platform.runtime.execute(
+      "billing.invoice.recordPayment",
+      {
+        invoiceId: draft.id,
+        amountMinor: 2000,
+        currency: "USD",
+        method: "manual",
+        externalRef: "conc_partial_1",
+      },
+      ownerPrincipal,
+      randomUUID(),
+    );
+
+    const [emailWorked, deactivateWorked] = await Promise.all([
       emailLoop.runOnce({
         db: connection.db,
         runtime: platform.runtime,
@@ -1682,9 +2048,8 @@ test(
     ]);
 
     assert.equal(emailWorked, true);
-    assert.equal(linkWorked, true);
+    assert.equal(deactivateWorked, true);
     assert.equal(emailCalls, 1);
-    assert.equal(linkCalls, 1);
 
     const detail = BillingInvoiceDetailView.parse(
       await platform.runtime.execute(
@@ -1694,8 +2059,75 @@ test(
       ),
     );
     assert.equal(detail.emailStatus, "sent");
-    assert.equal(detail.paymentLinkStatus, "created");
-    assert.equal(detail.paymentLinkUrl, "https://payments.example.test/pl_conc");
+    assert.equal(detail.paymentLinkStatus, "none");
+    assert.equal(detail.paymentLinkUrl, null);
+
+    // Also verify send with omitted createPaymentLink on an unconfigured provider sets paymentLinkStatus="none" and sends email immediately
+    const orgNoProvider = `billing-noprov-${randomUUID()}`;
+    await seedWorkspace(connection.db, orgNoProvider, [{ id: ownerId, role: "owner" }]);
+    const compNoProv = randomUUID();
+    await connection.db
+      .insert(companies)
+      .values({ organizationId: orgNoProvider, id: compNoProv, name: "NoProv Co" });
+    const platformNoProv = createPlatform(connection.db, { emailPort });
+    const noProvOwner: Principal = {
+      organizationId: orgNoProvider,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    await platformNoProv.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "billing",
+        config: { emailFromAddress: "billing@example.test" },
+        secrets: { emailApiKey: "mail_key_noprov" },
+      },
+      noProvOwner,
+      randomUUID(),
+    );
+    const invNoProv = BillingInvoiceView.parse(
+      await platformNoProv.runtime.execute(
+        "billing.invoice.create",
+        {
+          companyId: compNoProv,
+          currency: "USD",
+          recipientEmail: "noprov@example.test",
+          lineItems: [{ description: "Seat", quantity: 1, unitAmountMinor: 1000 }],
+        },
+        noProvOwner,
+        randomUUID(),
+      ),
+    );
+    const sentNoProv = BillingInvoiceView.parse(
+      await platformNoProv.runtime.execute(
+        "billing.invoice.send",
+        { id: invNoProv.id },
+        noProvOwner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(sentNoProv.paymentLinkStatus, "none");
+    const noProvEmailLoop = platformNoProv.workers
+      .list()
+      .find((l) => l.plugin === "billing" && l.id === "email-deliveries")!;
+    assert.equal(
+      await noProvEmailLoop.runOnce({
+        db: connection.db,
+        runtime: platformNoProv.runtime,
+        ports: platformNoProv.ports,
+        organizationId: orgNoProvider,
+        signal: abort.signal,
+      }),
+      true,
+    );
+    const noProvDetail = BillingInvoiceDetailView.parse(
+      await platformNoProv.runtime.execute(
+        "billing.invoice.get",
+        { id: invNoProv.id },
+        noProvOwner,
+      ),
+    );
+    assert.equal(noProvDetail.emailStatus, "sent");
 
     assert.equal(
       await emailLoop.nextWakeAt!({

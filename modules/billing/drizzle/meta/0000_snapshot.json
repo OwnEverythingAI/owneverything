@@ -1,5 +1,5 @@
 {
-  "id": "47718475-a85a-44f0-adf0-1dca17802cdb",
+  "id": "b513d9c6-4ab7-4c8a-828f-0a7afc2c1554",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -175,6 +175,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'none'"
+        },
+        "payment_link_request_key": {
+          "name": "payment_link_request_key",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "payment_link_deactivate_id": {
+          "name": "payment_link_deactivate_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "payment_link_attempted_by_actor_kind": {
           "name": "payment_link_attempted_by_actor_kind",
@@ -455,6 +467,28 @@
           "concurrently": false,
           "method": "btree",
           "with": {}
+        },
+        "billing_invoices_deactivate_idx": {
+          "name": "billing_invoices_deactivate_idx",
+          "columns": [
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "payment_link_deactivate_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"billing_invoices\".\"payment_link_deactivate_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
         }
       },
       "foreignKeys": {
@@ -516,6 +550,22 @@
         "billing_invoices_balance_due_chk": {
           "name": "billing_invoices_balance_due_chk",
           "value": "\"billing_invoices\".\"balance_due_minor\" >= 0"
+        },
+        "billing_invoices_balance_eq_chk": {
+          "name": "billing_invoices_balance_eq_chk",
+          "value": "\"billing_invoices\".\"balance_due_minor\" = \"billing_invoices\".\"total_minor\" - \"billing_invoices\".\"paid_minor\""
+        },
+        "billing_invoices_status_chk": {
+          "name": "billing_invoices_status_chk",
+          "value": "\"billing_invoices\".\"status\" in ('draft', 'sent', 'partially_paid', 'paid', 'void')"
+        },
+        "billing_invoices_payment_link_status_chk": {
+          "name": "billing_invoices_payment_link_status_chk",
+          "value": "\"billing_invoices\".\"payment_link_status\" in ('none', 'queued', 'created', 'failed')"
+        },
+        "billing_invoices_email_status_chk": {
+          "name": "billing_invoices_email_status_chk",
+          "value": "\"billing_invoices\".\"email_status\" in ('none', 'queued', 'sending', 'sent', 'rejected', 'failed', 'blocked')"
         },
         "billing_invoices_version_chk": {
           "name": "billing_invoices_version_chk",
@@ -684,6 +734,10 @@
         "billing_payments_amount_chk": {
           "name": "billing_payments_amount_chk",
           "value": "\"billing_payments\".\"amount_minor\" > 0"
+        },
+        "billing_payments_method_chk": {
+          "name": "billing_payments_method_chk",
+          "value": "\"billing_payments\".\"method\" in ('manual', 'card', 'ach', 'wire', 'other')"
         }
       },
       "isRLSEnabled": false

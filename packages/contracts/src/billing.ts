@@ -243,6 +243,7 @@ export type UpdateBillingInvoice = z.infer<typeof UpdateBillingInvoice>;
 
 export const SendBillingInvoice = z.strictObject({
   id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
   recipientEmail: BillingEmailAddress.optional(),
   recipientName: z.string().trim().min(1).max(200).optional(),
   createPaymentLink: z.boolean().optional(),
@@ -251,11 +252,13 @@ export type SendBillingInvoice = z.infer<typeof SendBillingInvoice>;
 
 export const CreateBillingPaymentLink = z.strictObject({
   id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
 });
 export type CreateBillingPaymentLink = z.infer<typeof CreateBillingPaymentLink>;
 
 export const RecordBillingPayment = z.strictObject({
   invoiceId: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
   amountMinor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   currency: BillingCurrency.optional(),
   method: BillingPaymentMethod.default("manual"),
@@ -267,6 +270,7 @@ export type RecordBillingPayment = z.infer<typeof RecordBillingPayment>;
 
 export const VoidBillingInvoice = z.strictObject({
   id: z.uuid(),
+  expectedVersion: z.number().int().positive().optional(),
   reason: z.string().trim().max(500).optional(),
 });
 export type VoidBillingInvoice = z.infer<typeof VoidBillingInvoice>;

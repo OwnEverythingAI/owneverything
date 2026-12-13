@@ -24,6 +24,11 @@ import {
   type ModulePageProps,
   type WebModule,
 } from "@owneverything/core/web";
+import {
+  currencyFractionDigits,
+  formatMinorUnits,
+  parseMajorUnitsToMinor,
+} from "./currency.ts";
 import { manifest } from "./index.ts";
 
 type InvoiceSummary = z.infer<typeof BillingInvoiceSummaryView>;
@@ -56,14 +61,7 @@ const STATUS_BADGE_CLASS: Record<InvoiceStatus, string> = {
 };
 
 function formatMoney(amountMinor: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-    }).format(amountMinor / 100);
-  } catch {
-    return `${(amountMinor / 100).toFixed(2)} ${currency}`;
-  }
+  return formatMinorUnits(amountMinor, currency);
 }
 
 function safePaymentHref(url: string | null): string | null {
@@ -118,12 +116,8 @@ function makeDraftLine(): DraftLineItem {
   };
 }
 
-function parseMajorToMinor(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) return null;
-  const [whole, frac = ""] = trimmed.split(".");
-  const minor = Number(whole) * 100 + Number(frac.padEnd(2, "0"));
-  return Number.isSafeInteger(minor) && minor >= 0 ? minor : null;
+function parseMajorToMinor(raw: string, currency: string): number | null {
+  return parseMajorUnitsToMinor(raw, currency);
 }
 
 function LiveBilling({
@@ -302,7 +296,7 @@ function LiveBilling({
     try {
       await actions.execute(
         "billing.invoice.createPaymentLink",
-        { id: invoice.id },
+        { id: invoice.id, expectedVersion: invoice.version },
         crypto.randomUUID(),
       );
       refresh();
@@ -330,7 +324,7 @@ function LiveBilling({
     try {
       await actions.execute(
         "billing.invoice.void",
-        { id: invoice.id },
+        { id: invoice.id, expectedVersion: invoice.version },
         crypto.randomUUID(),
       );
       refresh();
@@ -791,7 +785,7 @@ function CreateInvoiceForm({
     for (const line of lines) {
       const description = line.description.trim();
       const quantity = Number.parseInt(line.quantity, 10);
-      const unitAmountMinor = parseMajorToMinor(line.unitAmountMajor);
+      const unitAmountMinor = parseMajorToMinor(line.unitAmountMajor, currency.trim().toUpperCase());
       if (
         !description ||
         !Number.isSafeInteger(quantity) ||
@@ -1039,6 +1033,7 @@ function SendInvoiceForm({
         "billing.invoice.send",
         {
           id: invoice.id,
+          expectedVersion: invoice.version,
           recipientEmail: recipientEmail.trim(),
           ...(recipientName.trim()
             ? { recipientName: recipientName.trim() }
@@ -1122,8 +1117,9 @@ function RecordPaymentForm({
   setBusy(busy: boolean): void;
   onDone(saved: boolean): void;
 }) {
+  const fractionDigits = currencyFractionDigits(invoice.currency);
   const [amountMajor, setAmountMajor] = useState(
-    (invoice.balanceDueMinor / 100).toFixed(2),
+    (invoice.balanceDueMinor / 10 ** fractionDigits).toFixed(fractionDigits),
   );
   const [method, setMethod] = useState<PaymentMethod>("manual");
   const [externalRef, setExternalRef] = useState("");
@@ -1134,7 +1130,7 @@ function RecordPaymentForm({
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     if (busy) return;
-    const amountMinor = parseMajorToMinor(amountMajor);
+    const amountMinor = parseMajorToMinor(amountMajor, invoice.currency);
     if (amountMinor === null || amountMinor <= 0) {
       setError("Enter a positive payment amount.");
       return;
@@ -1146,6 +1142,7 @@ function RecordPaymentForm({
         "billing.invoice.recordPayment",
         {
           invoiceId: invoice.id,
+          expectedVersion: invoice.version,
           amountMinor,
           currency: invoice.currency,
           method,

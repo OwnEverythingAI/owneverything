@@ -307,13 +307,4 @@ export async function readBillingSettings(
   };
 }
 
-export function formatMinorUnits(amountMinor: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-    }).format(amountMinor / 100);
-  } catch {
-    return `${(amountMinor / 100).toFixed(2)} ${currency}`;
-  }
-}
+export { currencyFractionDigits, formatMinorUnits } from "./currency.ts";

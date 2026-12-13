@@ -362,6 +362,56 @@ test(
         await asOwner("billing.invoice.get", { id: agentInvoice.id }),
       );
       assert.equal(voided.status, "void");
+
+      // Stripe native checkout.session.completed event settles an open invoice over handleBillingWebhook.
+      const stripeDraft = BillingInvoiceView.parse(
+        await asEditor("billing.invoice.create", {
+          companyId: company.id,
+          recipientEmail: "stripe@acme.example.test",
+          lineItems: [
+            { description: "Stripe checkout", quantity: 1, unitAmountMinor: 10000 },
+          ],
+        }),
+      );
+      await asEditor("billing.invoice.send", {
+        id: stripeDraft.id,
+        expectedVersion: stripeDraft.version,
+        createPaymentLink: false,
+      });
+      const stripePayload = JSON.stringify({
+        id: `evt_${randomUUID()}`,
+        type: "checkout.session.completed",
+        created: ts,
+        data: {
+          object: {
+            id: `cs_${randomUUID()}`,
+            payment_status: "paid",
+            payment_intent: `pi_${randomUUID()}`,
+            amount_total: 10000,
+            currency: "usd",
+            metadata: { invoiceId: stripeDraft.id },
+          },
+        },
+      });
+      const stripeSig = signBillingWebhook(webhookSecret, ts, stripePayload);
+      const stripeResponse = await handleBillingWebhook(
+        new Request("https://workspace.example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "stripe-signature": stripeSig,
+          },
+          body: stripePayload,
+        }),
+        webhookWorkspace,
+      );
+      assert.equal(stripeResponse.status, 200);
+      assert.deepEqual(await stripeResponse.json(), {
+        ok: true,
+        duplicate: false,
+        invoiceId: stripeDraft.id,
+        status: "paid",
+      });
     } finally {
       await f.close();
     }

@@ -15270,6 +15270,14 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "kind": {
+            "default": "create",
+            "enum": [
+              "create",
+              "deactivate"
+            ],
+            "type": "string"
+          },
           "leaseToken": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -15291,91 +15299,120 @@
       "mutation": false,
       "output": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "anyOf": [
+        "oneOf": [
           {
             "additionalProperties": false,
             "properties": {
-              "from": {
-                "maxLength": 320,
-                "minLength": 1,
-                "type": "string"
-              },
-              "html": {
-                "maxLength": 100000,
-                "type": "string"
-              },
-              "idempotencyKey": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
-              "inReplyTo": {
-                "anyOf": [
-                  {
-                    "maxLength": 998,
+              "message": {
+                "additionalProperties": false,
+                "properties": {
+                  "from": {
+                    "maxLength": 320,
                     "minLength": 1,
-                    "pattern": "^[^\\r\\n]+$",
                     "type": "string"
                   },
-                  {
-                    "type": "null"
+                  "html": {
+                    "maxLength": 100000,
+                    "type": "string"
+                  },
+                  "idempotencyKey": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "inReplyTo": {
+                    "anyOf": [
+                      {
+                        "maxLength": 998,
+                        "minLength": 1,
+                        "pattern": "^[^\\r\\n]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "references": {
+                    "items": {
+                      "maxLength": 998,
+                      "minLength": 1,
+                      "pattern": "^[^\\r\\n]+$",
+                      "type": "string"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "replyToProviderMessageId": {
+                    "anyOf": [
+                      {
+                        "maxLength": 998,
+                        "minLength": 1,
+                        "pattern": "^[^\\r\\n]+$",
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "subject": {
+                    "maxLength": 998,
+                    "pattern": "^[^\\r\\n]*$",
+                    "type": "string"
+                  },
+                  "text": {
+                    "maxLength": 20000,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "format": "email",
+                    "maxLength": 254,
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                    "type": "string"
                   }
-                ]
-              },
-              "references": {
-                "items": {
-                  "maxLength": 998,
-                  "minLength": 1,
-                  "pattern": "^[^\\r\\n]+$",
-                  "type": "string"
                 },
-                "maxItems": 50,
-                "type": "array"
+                "required": [
+                  "from",
+                  "idempotencyKey",
+                  "inReplyTo",
+                  "references",
+                  "replyToProviderMessageId",
+                  "subject",
+                  "text",
+                  "to"
+                ],
+                "type": "object"
               },
-              "replyToProviderMessageId": {
-                "anyOf": [
-                  {
-                    "maxLength": 998,
-                    "minLength": 1,
-                    "pattern": "^[^\\r\\n]+$",
-                    "type": "string"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "subject": {
-                "maxLength": 998,
-                "pattern": "^[^\\r\\n]*$",
-                "type": "string"
-              },
-              "text": {
-                "maxLength": 20000,
-                "minLength": 1,
-                "type": "string"
-              },
-              "to": {
-                "format": "email",
-                "maxLength": 254,
-                "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
-                "type": "string"
+              "ok": {
+                "const": true,
+                "type": "boolean"
               }
             },
             "required": [
-              "from",
-              "idempotencyKey",
-              "inReplyTo",
-              "references",
-              "replyToProviderMessageId",
-              "subject",
-              "text",
-              "to"
+              "message",
+              "ok"
             ],
             "type": "object"
           },
           {
-            "type": "null"
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "maxLength": 64,
+                "type": "string"
+              },
+              "ok": {
+                "const": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "ok"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -15403,6 +15440,14 @@
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
                     "type": "string"
                   },
+                  "kind": {
+                    "default": "create",
+                    "enum": [
+                      "create",
+                      "deactivate"
+                    ],
+                    "type": "string"
+                  },
                   "leaseToken": {
                     "format": "uuid",
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -15416,6 +15461,7 @@
                 },
                 "required": [
                   "id",
+                  "kind",
                   "leaseToken",
                   "version"
                 ],
@@ -15446,6 +15492,14 @@
           "id": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "kind": {
+            "default": "create",
+            "enum": [
+              "create",
+              "deactivate"
+            ],
             "type": "string"
           },
           "leaseToken": {
@@ -15941,6 +15995,11 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "id": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -17049,6 +17108,11 @@
             "pattern": "^[A-Z]{3}$",
             "type": "string"
           },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "externalRef": {
             "maxLength": 200,
             "minLength": 1,
@@ -17460,6 +17524,11 @@
         "properties": {
           "createPaymentLink": {
             "type": "boolean"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
           },
           "id": {
             "format": "uuid",
@@ -18143,6 +18212,11 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
           "id": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -18435,6 +18509,14 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "kind": {
+            "default": "create",
+            "enum": [
+              "create",
+              "deactivate"
+            ],
+            "type": "string"
+          },
           "leaseToken": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -18474,11 +18556,6 @@
                 "minLength": 1,
                 "type": "string"
               },
-              "idempotencyKey": {
-                "maxLength": 200,
-                "minLength": 1,
-                "type": "string"
-              },
               "invoiceId": {
                 "format": "uuid",
                 "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -18488,20 +18565,80 @@
                 "maxLength": 64,
                 "minLength": 1,
                 "type": "string"
+              },
+              "kind": {
+                "const": "create",
+                "type": "string"
+              },
+              "ok": {
+                "const": true,
+                "type": "boolean"
+              },
+              "requestKey": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
               }
             },
             "required": [
               "amountMinor",
               "currency",
               "description",
-              "idempotencyKey",
               "invoiceId",
-              "invoiceNumber"
+              "invoiceNumber",
+              "kind",
+              "ok",
+              "requestKey"
             ],
             "type": "object"
           },
           {
-            "type": "null"
+            "additionalProperties": false,
+            "properties": {
+              "deactivateId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "invoiceId": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              "kind": {
+                "const": "deactivate",
+                "type": "string"
+              },
+              "ok": {
+                "const": true,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "deactivateId",
+              "invoiceId",
+              "kind",
+              "ok"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "maxLength": 64,
+                "type": "string"
+              },
+              "ok": {
+                "const": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "code",
+              "ok"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -18529,6 +18666,14 @@
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
                     "type": "string"
                   },
+                  "kind": {
+                    "default": "create",
+                    "enum": [
+                      "create",
+                      "deactivate"
+                    ],
+                    "type": "string"
+                  },
                   "leaseToken": {
                     "format": "uuid",
                     "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -18542,6 +18687,7 @@
                 },
                 "required": [
                   "id",
+                  "kind",
                   "leaseToken",
                   "version"
                 ],
@@ -18574,6 +18720,14 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "kind": {
+            "default": "create",
+            "enum": [
+              "create",
+              "deactivate"
+            ],
+            "type": "string"
+          },
           "leaseToken": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -18582,7 +18736,9 @@
           "outcome": {
             "enum": [
               "created",
-              "failed"
+              "failed",
+              "deactivated",
+              "deactivate_failed"
             ],
             "type": "string"
           },
@@ -18615,11 +18771,15 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "emailQueued": {
+            "type": "boolean"
+          },
           "recorded": {
             "type": "boolean"
           }
         },
         "required": [
+          "emailQueued",
           "recorded"
         ],
         "type": "object"

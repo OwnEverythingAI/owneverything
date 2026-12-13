@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   BillingInvoiceDetailView,
@@ -12,6 +12,7 @@ import {
   CreateBillingPaymentLink,
   GetBillingInvoice,
   ListBillingInvoices,
+  PaymentsProviderPort,
   RecordBillingPayment,
   SendBillingInvoice,
   UpdateBillingInvoice,
@@ -317,6 +318,7 @@ export function createBillingServerPlugin(
               and(
                 eq(billingInvoices.organizationId, organizationId),
                 eq(billingInvoices.emailStatus, "queued"),
+                ne(billingInvoices.paymentLinkStatus, "queued"),
               ),
             )
             .limit(1);
@@ -361,18 +363,21 @@ export function createBillingServerPlugin(
         },
         async nextWakeAt({ db, organizationId }) {
           if (!config.rolePermissions) return null;
-          const [queued] = await db
+          const [readyWork] = await db
             .select({ id: billingInvoices.id })
             .from(billingInvoices)
             .where(
               and(
                 eq(billingInvoices.organizationId, organizationId),
-                eq(billingInvoices.paymentLinkStatus, "queued"),
                 isNull(billingInvoices.paymentLinkLeaseToken),
+                or(
+                  eq(billingInvoices.paymentLinkStatus, "queued"),
+                  isNotNull(billingInvoices.paymentLinkDeactivateId),
+                ),
               ),
             )
             .limit(1);
-          if (queued) return new Date(0);
+          if (readyWork) return new Date(0);
 
           const [row] = await db
             .select({
@@ -382,7 +387,6 @@ export function createBillingServerPlugin(
             .where(
               and(
                 eq(billingInvoices.organizationId, organizationId),
-                eq(billingInvoices.paymentLinkStatus, "queued"),
                 isNotNull(billingInvoices.paymentLinkLeaseToken),
                 isNotNull(billingInvoices.paymentLinkLeaseExpiresAt),
               ),
@@ -726,10 +730,25 @@ export function createBillingServerPlugin(
         authorize: async (input, ctx) => {
           await resolveSendActor(ctx);
           const invoice = await loadInvoice(ctx, input.id);
+          if (
+            input.expectedVersion !== undefined &&
+            invoice.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
           if (invoice.status === "paid" || invoice.status === "void") {
             throw new ActionError(
               "CONFLICT",
               "Paid or voided invoices cannot be sent",
+            );
+          }
+          if (invoice.totalMinor <= 0) {
+            throw new ActionError(
+              "CONFLICT",
+              "Cannot send a zero-total invoice",
             );
           }
           if (
@@ -753,8 +772,15 @@ export function createBillingServerPlugin(
           const invoice = await loadInvoice(ctx, input.id);
           const recipient = input.recipientEmail ?? invoice.recipientEmail;
           let warning: string | null = null;
-          if (invoice.status === "paid" || invoice.status === "void") {
+          if (
+            input.expectedVersion !== undefined &&
+            invoice.version !== input.expectedVersion
+          ) {
+            warning = "Invoice version changed since request was made.";
+          } else if (invoice.status === "paid" || invoice.status === "void") {
             warning = `Invoice is ${invoice.status} and cannot be sent.`;
+          } else if (invoice.totalMinor <= 0) {
+            warning = "Zero-total invoices cannot be sent.";
           } else if (
             invoice.emailStatus === "queued" ||
             invoice.emailStatus === "sending"
@@ -773,10 +799,25 @@ export function createBillingServerPlugin(
         handler: async (input, ctx) => {
           const actor = await resolveSendActor(ctx);
           const current = await loadInvoice(ctx, input.id, true);
+          if (
+            input.expectedVersion !== undefined &&
+            current.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
           if (current.status === "paid" || current.status === "void") {
             throw new ActionError(
               "CONFLICT",
               "Paid or voided invoices cannot be sent",
+            );
+          }
+          if (current.totalMinor <= 0) {
+            throw new ActionError(
+              "CONFLICT",
+              "Cannot send a zero-total invoice",
             );
           }
           if (
@@ -798,8 +839,18 @@ export function createBillingServerPlugin(
           }
           const recipientName =
             input.recipientName ?? current.recipientName ?? null;
+          const settings = await billingConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const paymentProviderConfigured =
+            Boolean(context.ports.get(PaymentsProviderPort)) ||
+            settings.hasProviderApiKey;
+          const shouldCreateLink =
+            input.createPaymentLink === true ||
+            (input.createPaymentLink === undefined && paymentProviderConfigured);
           const queuePaymentLink =
-            input.createPaymentLink !== false &&
+            shouldCreateLink &&
             current.paymentLinkStatus !== "created" &&
             current.paymentLinkStatus !== "queued" &&
             current.balanceDueMinor > 0;
@@ -822,13 +873,19 @@ export function createBillingServerPlugin(
               ...(queuePaymentLink
                 ? {
                     paymentLinkStatus: "queued" as const,
+                    paymentLinkRequestKey: randomUUID(),
                     paymentLinkAttemptedByActorKind: actor.kind,
                     paymentLinkAttemptedByActorId: actor.id,
                     paymentLinkLeaseToken: null,
                     paymentLinkLeaseExpiresAt: null,
                     paymentLinkErrorCode: null,
                   }
-                : {}),
+                : !shouldCreateLink && current.paymentLinkStatus !== "created"
+                  ? {
+                      paymentLinkStatus: "none" as const,
+                      paymentLinkRequestKey: null,
+                    }
+                  : {}),
               version: current.version + 1,
               updatedAt: now,
             })
@@ -884,6 +941,15 @@ export function createBillingServerPlugin(
           await resolveSendActor(ctx);
           const invoice = await loadInvoice(ctx, input.id);
           if (
+            input.expectedVersion !== undefined &&
+            invoice.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+          if (
             invoice.status !== "sent" &&
             invoice.status !== "partially_paid"
           ) {
@@ -903,6 +969,11 @@ export function createBillingServerPlugin(
           const invoice = await loadInvoice(ctx, input.id);
           let warning: string | null = null;
           if (
+            input.expectedVersion !== undefined &&
+            invoice.version !== input.expectedVersion
+          ) {
+            warning = "Invoice version changed since request was made.";
+          } else if (
             invoice.status !== "sent" &&
             invoice.status !== "partially_paid"
           ) {
@@ -932,6 +1003,15 @@ export function createBillingServerPlugin(
           const actor = await resolveSendActor(ctx);
           const current = await loadInvoice(ctx, input.id, true);
           if (
+            input.expectedVersion !== undefined &&
+            current.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+          if (
             current.status !== "sent" &&
             current.status !== "partially_paid"
           ) {
@@ -958,6 +1038,7 @@ export function createBillingServerPlugin(
             .update(billingInvoices)
             .set({
               paymentLinkStatus: "queued",
+              paymentLinkRequestKey: randomUUID(),
               paymentLinkAttemptedByActorKind: actor.kind,
               paymentLinkAttemptedByActorId: actor.id,
               paymentLinkLeaseToken: null,
@@ -1070,10 +1151,14 @@ export function createBillingServerPlugin(
               )
               .limit(1);
             if (existingPayment) {
-              if (existingPayment.invoiceId !== current.id) {
+              if (
+                existingPayment.invoiceId !== current.id ||
+                existingPayment.amountMinor !== input.amountMinor ||
+                existingPayment.currency !== (input.currency ?? current.currency)
+              ) {
                 throw new ActionError(
                   "CONFLICT",
-                  "External payment reference belongs to another invoice",
+                  "External payment reference does not match the recorded payment",
                 );
               }
               return {
@@ -1082,6 +1167,16 @@ export function createBillingServerPlugin(
                 duplicate: true,
               };
             }
+          }
+
+          if (
+            input.expectedVersion !== undefined &&
+            current.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
           }
 
           if (
@@ -1151,6 +1246,16 @@ export function createBillingServerPlugin(
               balanceDueMinor: nextBalanceDueMinor,
               status: nextStatus,
               paidAt: nextPaidAt,
+              paymentLinkUrl: null,
+              paymentLinkStatus: "none",
+              paymentLinkProviderId: null,
+              paymentLinkRequestKey: null,
+              paymentLinkLeaseToken: null,
+              paymentLinkLeaseExpiresAt: null,
+              paymentLinkErrorCode: null,
+              ...(current.paymentLinkProviderId
+                ? { paymentLinkDeactivateId: current.paymentLinkProviderId }
+                : {}),
               version: current.version + 1,
               updatedAt: now,
             })
@@ -1233,6 +1338,11 @@ export function createBillingServerPlugin(
           const invoice = await loadInvoice(ctx, input.id);
           let warning: string | null = null;
           if (
+            input.expectedVersion !== undefined &&
+            invoice.version !== input.expectedVersion
+          ) {
+            warning = "Invoice version changed since request was made.";
+          } else if (
             invoice.status === "paid" ||
             invoice.status === "void" ||
             invoice.paidMinor > 0
@@ -1258,6 +1368,15 @@ export function createBillingServerPlugin(
         handler: async (input, ctx) => {
           const current = await loadInvoice(ctx, input.id, true);
           if (
+            input.expectedVersion !== undefined &&
+            current.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+          if (
             current.status === "paid" ||
             current.status === "void" ||
             current.paidMinor > 0
@@ -1278,12 +1397,15 @@ export function createBillingServerPlugin(
               ...(current.emailStatus === "queued"
                 ? { emailStatus: "none" as const }
                 : {}),
-              ...(current.paymentLinkStatus === "queued"
-                ? {
-                    paymentLinkStatus: "none" as const,
-                    paymentLinkLeaseToken: null,
-                    paymentLinkLeaseExpiresAt: null,
-                  }
+              paymentLinkUrl: null,
+              paymentLinkStatus: "none",
+              paymentLinkProviderId: null,
+              paymentLinkRequestKey: null,
+              paymentLinkLeaseToken: null,
+              paymentLinkLeaseExpiresAt: null,
+              paymentLinkErrorCode: null,
+              ...(current.paymentLinkProviderId
+                ? { paymentLinkDeactivateId: current.paymentLinkProviderId }
                 : {}),
               version: current.version + 1,
             })

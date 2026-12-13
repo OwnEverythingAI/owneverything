@@ -25,6 +25,15 @@ export const BillingWebhookPayload = z.strictObject({
 });
 export type BillingWebhookPayload = z.infer<typeof BillingWebhookPayload>;
 
+const StripeWebhookEnvelope = z.object({
+  id: z.string().min(1).max(200),
+  type: z.string().min(1).max(200),
+  created: z.number().int().nonnegative().optional(),
+  data: z.object({
+    object: z.record(z.string(), z.unknown()),
+  }),
+});
+
 const RecordPaymentOutcome = z.object({
   duplicate: z.boolean(),
   invoice: z.object({
@@ -41,6 +50,82 @@ function issues(error: z.ZodError) {
     path: issue.path.map(String).join(".") || "(body)",
     code: issue.code,
   }));
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function resolveStripeMetadataInvoiceId(obj: Record<string, unknown>): unknown {
+  const metadata = obj["metadata"];
+  if (!metadata || typeof metadata !== "object") return undefined;
+  return (metadata as Record<string, unknown>)["invoiceId"];
+}
+
+function normalizeStripeSettlement(
+  event: z.infer<typeof StripeWebhookEnvelope>,
+):
+  | { kind: "ignored" }
+  | { kind: "invalid"; error: z.ZodError }
+  | { kind: "settle"; payload: BillingWebhookPayload } {
+  const obj = event.data.object;
+  const receivedAt =
+    typeof event.created === "number"
+      ? new Date(event.created * 1000).toISOString()
+      : undefined;
+
+  if (event.type === "checkout.session.completed") {
+    if (obj["payment_status"] !== "paid") {
+      return { kind: "ignored" };
+    }
+    const paymentIntentRaw = obj["payment_intent"];
+    const paymentIntentId =
+      nonEmptyString(paymentIntentRaw) ??
+      (paymentIntentRaw && typeof paymentIntentRaw === "object"
+        ? nonEmptyString((paymentIntentRaw as Record<string, unknown>)["id"])
+        : undefined);
+    const externalRef = paymentIntentId ?? nonEmptyString(obj["id"]) ?? event.id;
+    const invoiceId = resolveStripeMetadataInvoiceId(obj);
+    const amountMinor = obj["amount_total"];
+    const currencyRaw = nonEmptyString(obj["currency"]);
+    const currency = currencyRaw ? currencyRaw.toUpperCase() : undefined;
+
+    const parsed = BillingWebhookPayload.safeParse({
+      externalRef,
+      invoiceId,
+      amountMinor,
+      currency,
+      method: "card",
+      ...(receivedAt ? { receivedAt } : {}),
+    });
+    return parsed.success
+      ? { kind: "settle", payload: parsed.data }
+      : { kind: "invalid", error: parsed.error };
+  }
+
+  if (event.type === "payment_intent.succeeded") {
+    const externalRef = nonEmptyString(obj["id"]);
+    const invoiceId = resolveStripeMetadataInvoiceId(obj);
+    const amountMinor = obj["amount_received"] ?? obj["amount"];
+    const currencyRaw = nonEmptyString(obj["currency"]);
+    const currency = currencyRaw ? currencyRaw.toUpperCase() : undefined;
+
+    const parsed = BillingWebhookPayload.safeParse({
+      externalRef,
+      invoiceId,
+      amountMinor,
+      currency,
+      method: "card",
+      ...(receivedAt ? { receivedAt } : {}),
+    });
+    return parsed.success
+      ? { kind: "settle", payload: parsed.data }
+      : { kind: "invalid", error: parsed.error };
+  }
+
+  return { kind: "ignored" };
 }
 
 export function signBillingWebhook(
@@ -211,12 +296,29 @@ export function createBillingWebhookHandler(
       return reply(400, { error: "Invalid JSON" });
     }
 
-    const payload = BillingWebhookPayload.safeParse(parsedJson);
-    if (!payload.success) {
-      return reply(400, {
-        error: "Invalid webhook payload",
-        issues: issues(payload.error),
-      });
+    let settlement: BillingWebhookPayload;
+    const stripeEvent = StripeWebhookEnvelope.safeParse(parsedJson);
+    if (stripeEvent.success) {
+      const normalized = normalizeStripeSettlement(stripeEvent.data);
+      if (normalized.kind === "ignored") {
+        return reply(200, { ok: true, ignored: true });
+      }
+      if (normalized.kind === "invalid") {
+        return reply(400, {
+          error: "Invalid webhook payload",
+          issues: issues(normalized.error),
+        });
+      }
+      settlement = normalized.payload;
+    } else {
+      const canonical = BillingWebhookPayload.safeParse(parsedJson);
+      if (!canonical.success) {
+        return reply(400, {
+          error: "Invalid webhook payload",
+          issues: issues(canonical.error),
+        });
+      }
+      settlement = canonical.data;
     }
 
     const principal = {
@@ -231,13 +333,13 @@ export function createBillingWebhookHandler(
         await platform.runtime.execute(
           "billing.invoice.recordPayment",
           {
-            invoiceId: payload.data.invoiceId,
-            amountMinor: payload.data.amountMinor,
-            currency: payload.data.currency,
-            method: payload.data.method ?? "card",
-            externalRef: payload.data.externalRef,
-            ...(payload.data.receivedAt
-              ? { receivedAt: payload.data.receivedAt }
+            invoiceId: settlement.invoiceId,
+            amountMinor: settlement.amountMinor,
+            currency: settlement.currency,
+            method: settlement.method ?? "card",
+            externalRef: settlement.externalRef,
+            ...(settlement.receivedAt
+              ? { receivedAt: settlement.receivedAt }
               : {}),
           },
           principal,

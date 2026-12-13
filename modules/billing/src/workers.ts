@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNotNull, isNull, lt } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, lt, ne } from "drizzle-orm";
 import { z } from "zod";
 import {
+  EmailAddress,
   EmailOutboundPort,
   EmailSendReceipt,
   OutboundEmail,
@@ -41,10 +42,14 @@ import {
   type InvoiceRow,
 } from "./store.ts";
 
+const STRIPE_API_VERSION = "2024-06-20";
+const PROVIDER_CALL_TIMEOUT_MS = LEASE_MARGIN_MS - 2_000;
+
 export const InvoiceClaim = z.strictObject({
   id: z.uuid(),
   leaseToken: z.uuid(),
   version: z.number().int().positive(),
+  kind: z.enum(["create", "deactivate"]).default("create"),
 });
 export type InvoiceClaim = z.infer<typeof InvoiceClaim>;
 
@@ -58,20 +63,44 @@ const FinishEmailDelivery = InvoiceClaim.extend({
   code: z.string().max(200).optional(),
 });
 
-const AuthorizedPaymentLinkRequest = z.strictObject({
+const AuthorizeEmailResult = z.discriminatedUnion("ok", [
+  z.strictObject({ ok: z.literal(true), message: OutboundEmail }),
+  z.strictObject({ ok: z.literal(false), code: z.string().max(64) }),
+]);
+
+const AuthorizedPaymentLinkCreate = z.strictObject({
+  ok: z.literal(true),
+  kind: z.literal("create"),
   invoiceId: z.uuid(),
   invoiceNumber: z.string().min(1).max(64),
   amountMinor: z.number().int().positive(),
   currency: z.string().regex(/^[A-Z]{3}$/),
   description: z.string().min(1).max(300),
-  idempotencyKey: z.string().min(1).max(200),
+  requestKey: z.string().min(1).max(200),
 });
 
+const AuthorizedPaymentLinkDeactivate = z.strictObject({
+  ok: z.literal(true),
+  kind: z.literal("deactivate"),
+  invoiceId: z.uuid(),
+  deactivateId: z.string().min(1).max(200),
+});
+
+const AuthorizePaymentLinkResult = z.union([
+  AuthorizedPaymentLinkCreate,
+  AuthorizedPaymentLinkDeactivate,
+  z.strictObject({ ok: z.literal(false), code: z.string().max(64) }),
+]);
+
 const FinishPaymentLink = InvoiceClaim.extend({
-  outcome: z.enum(["created", "failed"]),
+  outcome: z.enum(["created", "failed", "deactivated", "deactivate_failed"]),
   url: z.url({ protocol: /^https?$/ }).max(2000).optional(),
   providerId: z.string().min(1).max(200).optional(),
   code: z.string().max(200).optional(),
+});
+
+const StripePriceResponse = z.object({
+  id: z.string().min(1).max(200),
 });
 
 const StripePaymentLinkResponse = z.object({
@@ -88,6 +117,41 @@ function sanitizeProviderCode(raw: string | undefined, fallback: string): string
     .replace(/^_+|_+$/g, "");
   const parsed = ProviderCode.safeParse(normalized);
   return parsed.success ? parsed.data : fallback;
+}
+
+function buildBoundedSignal(externalSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(PROVIDER_CALL_TIMEOUT_MS);
+  return externalSignal
+    ? AbortSignal.any([externalSignal, timeoutSignal])
+    : timeoutSignal;
+}
+
+function raceWithSignal<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(
+      new StripePaymentLinkError("provider_timeout", "Provider call timed out"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(
+        new StripePaymentLinkError("provider_timeout", "Provider call timed out"),
+      );
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function actorHasBillingAuthority(
@@ -194,10 +258,13 @@ export function installBillingWorkerActions(
       return { ok: false as const, code: "unauthorized" };
     }
     const settings = await billingConfiguration(ctx.tx, ctx.organizationId);
-    if (!settings.emailFromAddress || !settings.hasEmailApiKey) {
-      return { ok: false as const, code: "missing_email_config" };
+    const validSender =
+      settings.emailFromAddress !== null &&
+      EmailAddress.safeParse(settings.emailFromAddress).success;
+    if (!validSender || !settings.hasEmailApiKey) {
+      return { ok: false as const, code: "sender_not_configured" };
     }
-    return { ok: true as const, from: settings.emailFromAddress };
+    return { ok: true as const, from: settings.emailFromAddress! };
   }
 
   async function paymentLinkEligible(invoice: InvoiceRow, ctx: ActionContext) {
@@ -244,6 +311,7 @@ export function installBillingWorkerActions(
           and(
             eq(billingInvoices.organizationId, ctx.organizationId),
             eq(billingInvoices.emailStatus, "queued"),
+            ne(billingInvoices.paymentLinkStatus, "queued"),
           ),
         )
         .limit(1);
@@ -302,7 +370,7 @@ export function installBillingWorkerActions(
             emailStatus: "failed",
             emailLeaseToken: null,
             emailLeaseExpiresAt: null,
-            emailErrorCode: "lease_expired",
+            emailErrorCode: "lease_expired_ambiguous",
             version: row.version + 1,
             updatedAt: now,
           })
@@ -322,6 +390,7 @@ export function installBillingWorkerActions(
           and(
             eq(billingInvoices.organizationId, ctx.organizationId),
             eq(billingInvoices.emailStatus, "queued"),
+            ne(billingInvoices.paymentLinkStatus, "queued"),
           ),
         )
         .orderBy(asc(billingInvoices.updatedAt), asc(billingInvoices.id))
@@ -329,7 +398,9 @@ export function installBillingWorkerActions(
 
       for (const candidate of queued) {
         const row = await loadInvoice(ctx, candidate.id, true);
-        if (row.emailStatus !== "queued") continue;
+        if (row.emailStatus !== "queued" || row.paymentLinkStatus === "queued") {
+          continue;
+        }
         touchRecord(ctx, { module: "billing", type: "invoice", id: row.id });
         const check = await emailSendable(row, ctx);
         if (!check.ok) {
@@ -377,6 +448,7 @@ export function installBillingWorkerActions(
             id: claimed.id,
             leaseToken,
             version: claimed.version,
+            kind: "create" as const,
           },
         };
       }
@@ -394,7 +466,7 @@ export function installBillingWorkerActions(
     agentInvocable: false,
     personalAiCallable: false,
     input: InvoiceClaim,
-    output: OutboundEmail.nullable(),
+    output: AuthorizeEmailResult,
     authorize: requireEmailWorker,
     handler: async (input, ctx) => {
       const [row] = await ctx.tx
@@ -414,10 +486,15 @@ export function installBillingWorkerActions(
         !row.emailLeaseExpiresAt ||
         row.emailLeaseExpiresAt < laterIso(LEASE_MARGIN_MS)
       ) {
-        return null;
+        return { ok: false as const, code: "lease_invalid" };
       }
       const check = await emailSendable(row, ctx);
-      if (!check.ok || !row.recipientEmail) return null;
+      if (!check.ok) {
+        return { ok: false as const, code: check.code };
+      }
+      if (!row.recipientEmail) {
+        return { ok: false as const, code: "missing_recipient" };
+      }
       const parsed = OutboundEmail.safeParse({
         from: check.from,
         to: row.recipientEmail,
@@ -428,7 +505,10 @@ export function installBillingWorkerActions(
         replyToProviderMessageId: null,
         idempotencyKey: `billing-invoice-${row.id}-v${row.version}`,
       });
-      return parsed.success ? parsed.data : null;
+      if (!parsed.success) {
+        return { ok: false as const, code: "invalid_message" };
+      }
+      return { ok: true as const, message: parsed.data };
     },
   });
 
@@ -510,7 +590,7 @@ export function installBillingWorkerActions(
   actions.register("billing", {
     name: "billing.paymentLink.pending",
     description:
-      "Check for queued invoice payment links or expired link leases.",
+      "Check for queued invoice payment links, pending deactivations, or expired link leases.",
     permission: "billing:mail",
     mutation: false,
     riskTier: "read",
@@ -520,6 +600,18 @@ export function installBillingWorkerActions(
     output: z.boolean(),
     authorize: requirePaymentLinkWorker,
     handler: async (_, ctx) => {
+      const [deactivatePending] = await ctx.tx
+        .select({ id: billingInvoices.id })
+        .from(billingInvoices)
+        .where(
+          and(
+            eq(billingInvoices.organizationId, ctx.organizationId),
+            isNotNull(billingInvoices.paymentLinkDeactivateId),
+            isNull(billingInvoices.paymentLinkLeaseToken),
+          ),
+        )
+        .limit(1);
+      if (deactivatePending) return true;
       const [queued] = await ctx.tx
         .select({ id: billingInvoices.id })
         .from(billingInvoices)
@@ -538,7 +630,6 @@ export function installBillingWorkerActions(
         .where(
           and(
             eq(billingInvoices.organizationId, ctx.organizationId),
-            eq(billingInvoices.paymentLinkStatus, "queued"),
             isNotNull(billingInvoices.paymentLinkLeaseToken),
             lt(billingInvoices.paymentLinkLeaseExpiresAt, nowIso()),
           ),
@@ -551,7 +642,7 @@ export function installBillingWorkerActions(
   actions.register("billing", {
     name: "billing.paymentLink.claim",
     description:
-      "Claim one queued payment link request with a durable lease.",
+      "Claim one queued payment link creation or deactivation with a durable lease.",
     permission: "billing:mail",
     mutation: true,
     riskTier: "admin",
@@ -566,7 +657,6 @@ export function installBillingWorkerActions(
         .where(
           and(
             eq(billingInvoices.organizationId, ctx.organizationId),
-            eq(billingInvoices.paymentLinkStatus, "queued"),
             isNotNull(billingInvoices.paymentLinkLeaseToken),
             lt(billingInvoices.paymentLinkLeaseExpiresAt, now),
           ),
@@ -575,7 +665,6 @@ export function installBillingWorkerActions(
       for (const candidate of expired) {
         const row = await loadInvoice(ctx, candidate.id, true);
         if (
-          row.paymentLinkStatus !== "queued" ||
           !row.paymentLinkLeaseToken ||
           !row.paymentLinkLeaseExpiresAt ||
           row.paymentLinkLeaseExpiresAt >= now
@@ -583,13 +672,68 @@ export function installBillingWorkerActions(
           continue;
         }
         touchRecord(ctx, { module: "billing", type: "invoice", id: row.id });
-        await ctx.tx
+        if (row.paymentLinkDeactivateId !== null) {
+          await ctx.tx
+            .update(billingInvoices)
+            .set({
+              paymentLinkLeaseToken: null,
+              paymentLinkLeaseExpiresAt: null,
+              version: row.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, row.id),
+                eq(billingInvoices.version, row.version),
+              ),
+            );
+        } else if (row.paymentLinkStatus === "queued") {
+          await ctx.tx
+            .update(billingInvoices)
+            .set({
+              paymentLinkStatus: "failed",
+              paymentLinkLeaseToken: null,
+              paymentLinkLeaseExpiresAt: null,
+              paymentLinkErrorCode: "lease_expired",
+              version: row.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, row.id),
+                eq(billingInvoices.version, row.version),
+              ),
+            );
+        }
+      }
+
+      const toDeactivate = await ctx.tx
+        .select()
+        .from(billingInvoices)
+        .where(
+          and(
+            eq(billingInvoices.organizationId, ctx.organizationId),
+            isNotNull(billingInvoices.paymentLinkDeactivateId),
+            isNull(billingInvoices.paymentLinkLeaseToken),
+          ),
+        )
+        .orderBy(asc(billingInvoices.updatedAt), asc(billingInvoices.id))
+        .limit(20);
+
+      for (const candidate of toDeactivate) {
+        const row = await loadInvoice(ctx, candidate.id, true);
+        if (!row.paymentLinkDeactivateId || row.paymentLinkLeaseToken) {
+          continue;
+        }
+        touchRecord(ctx, { module: "billing", type: "invoice", id: row.id });
+        const leaseToken = randomUUID();
+        const [claimed] = await ctx.tx
           .update(billingInvoices)
           .set({
-            paymentLinkStatus: "failed",
-            paymentLinkLeaseToken: null,
-            paymentLinkLeaseExpiresAt: null,
-            paymentLinkErrorCode: "lease_expired",
+            paymentLinkLeaseToken: leaseToken,
+            paymentLinkLeaseExpiresAt: laterIso(LEASE_MS),
             version: row.version + 1,
             updatedAt: now,
           })
@@ -599,7 +743,17 @@ export function installBillingWorkerActions(
               eq(billingInvoices.id, row.id),
               eq(billingInvoices.version, row.version),
             ),
-          );
+          )
+          .returning();
+        if (!claimed) continue;
+        return {
+          claim: {
+            id: claimed.id,
+            leaseToken,
+            version: claimed.version,
+            kind: "deactivate" as const,
+          },
+        };
       }
 
       const queued = await ctx.tx
@@ -666,6 +820,7 @@ export function installBillingWorkerActions(
             id: claimed.id,
             leaseToken,
             version: claimed.version,
+            kind: "create" as const,
           },
         };
       }
@@ -676,14 +831,14 @@ export function installBillingWorkerActions(
   actions.register("billing", {
     name: "billing.paymentLink.authorize",
     description:
-      "Recheck lease and authority immediately before creating a payment link.",
+      "Recheck lease and authority immediately before creating or deactivating a payment link.",
     permission: "billing:mail",
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
     personalAiCallable: false,
     input: InvoiceClaim,
-    output: AuthorizedPaymentLinkRequest.nullable(),
+    output: AuthorizePaymentLinkResult,
     authorize: requirePaymentLinkWorker,
     handler: async (input, ctx) => {
       const [row] = await ctx.tx
@@ -698,49 +853,115 @@ export function installBillingWorkerActions(
         .limit(1);
       if (
         !row ||
-        row.paymentLinkStatus !== "queued" ||
         row.paymentLinkLeaseToken !== input.leaseToken ||
         !row.paymentLinkLeaseExpiresAt ||
         row.paymentLinkLeaseExpiresAt < laterIso(LEASE_MARGIN_MS)
       ) {
-        return null;
+        return { ok: false as const, code: "lease_invalid" };
+      }
+
+      if (input.kind === "deactivate") {
+        if (!row.paymentLinkDeactivateId) {
+          return { ok: false as const, code: "nothing_to_deactivate" };
+        }
+        return {
+          ok: true as const,
+          kind: "deactivate" as const,
+          invoiceId: row.id,
+          deactivateId: row.paymentLinkDeactivateId,
+        };
+      }
+
+      if (row.paymentLinkStatus !== "queued") {
+        return { ok: false as const, code: "invalid_status" };
       }
       const check = await paymentLinkEligible(row, ctx);
-      if (!check.ok) return null;
-      const parsed = AuthorizedPaymentLinkRequest.safeParse({
+      if (!check.ok) {
+        return { ok: false as const, code: check.code };
+      }
+      const parsed = AuthorizedPaymentLinkCreate.safeParse({
+        ok: true,
+        kind: "create",
         invoiceId: row.id,
         invoiceNumber: row.invoiceNumber,
         amountMinor: row.balanceDueMinor,
         currency: row.currency,
         description: `Invoice ${row.invoiceNumber}`,
-        idempotencyKey: `billing-pl-${row.id}-${input.leaseToken}`,
+        requestKey:
+          row.paymentLinkRequestKey ?? `billing-pl-${row.id}-${input.leaseToken}`,
       });
-      return parsed.success ? parsed.data : null;
+      if (!parsed.success) {
+        return { ok: false as const, code: "invalid_request" };
+      }
+      return parsed.data;
     },
   });
 
   actions.register("billing", {
     name: "billing.paymentLink.finish",
-    description: "Record the outcome of a claimed payment link creation.",
+    description:
+      "Record the outcome of a claimed payment link creation or deactivation.",
     permission: "billing:mail",
     mutation: true,
     riskTier: "admin",
     input: FinishPaymentLink,
-    output: z.strictObject({ recorded: z.boolean() }),
+    output: z.strictObject({ recorded: z.boolean(), emailQueued: z.boolean() }),
     authorize: requirePaymentLinkWorker,
     handler: async (input, ctx) => {
       const row = await loadInvoice(ctx, input.id, true);
-      if (
-        row.paymentLinkStatus !== "queued" ||
-        row.paymentLinkLeaseToken !== input.leaseToken
-      ) {
+      if (row.paymentLinkLeaseToken !== input.leaseToken) {
         throw new ActionError(
           "CONFLICT",
           "Invoice payment link lease changed before completion",
         );
       }
+      if (
+        (input.outcome === "created" || input.outcome === "failed") &&
+        row.paymentLinkStatus !== "queued"
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "Invoice payment link status changed before completion",
+        );
+      }
+      if (
+        (input.outcome === "deactivated" ||
+          input.outcome === "deactivate_failed") &&
+        !row.paymentLinkDeactivateId
+      ) {
+        throw new ActionError(
+          "CONFLICT",
+          "Invoice payment link deactivation target missing",
+        );
+      }
+
       touchRecord(ctx, { module: "billing", type: "invoice", id: row.id });
       const now = nowIso();
+      if (input.outcome === "deactivated" || input.outcome === "deactivate_failed") {
+        const code =
+          input.outcome === "deactivate_failed"
+            ? sanitizeProviderCode(input.code, "deactivate_failed")
+            : row.paymentLinkErrorCode;
+        await ctx.tx
+          .update(billingInvoices)
+          .set({
+            paymentLinkDeactivateId: null,
+            paymentLinkLeaseToken: null,
+            paymentLinkLeaseExpiresAt: null,
+            paymentLinkErrorCode: code,
+            version: row.version + 1,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(billingInvoices.organizationId, ctx.organizationId),
+              eq(billingInvoices.id, row.id),
+              eq(billingInvoices.version, row.version),
+            ),
+          );
+        return { recorded: true, emailQueued: false };
+      }
+
       if (input.outcome === "created") {
         if (!input.url || !input.providerId) {
           throw new ActionError(
@@ -799,7 +1020,7 @@ export function installBillingWorkerActions(
             ),
           );
       }
-      return { recorded: true };
+      return { recorded: true, emailQueued: row.emailStatus === "queued" };
     },
   });
 }
@@ -828,33 +1049,37 @@ export async function runBillingEmailOnce(
     .parse(await call("billing.email.claim", {}));
   if (!claim) return true;
 
-  let apiKey: string | null = null;
-  let message: OutboundEmail | null = null;
-  try {
-    apiKey = (await readBillingSettings(platform.db, organizationId)).emailApiKey;
-    message = OutboundEmail.nullable().parse(
-      await call("billing.email.authorize", claim),
-    );
-  } catch {
-    // Stopped before calling the provider.
-  }
+  // Let transient DB errors propagate instead of marking email terminally blocked.
+  const settings = await readBillingSettings(platform.db, organizationId);
+  const auth = AuthorizeEmailResult.parse(
+    await call("billing.email.authorize", claim),
+  );
 
-  if (!apiKey || !message) {
+  if (!auth.ok) {
     await call("billing.email.finish", {
       ...claim,
       outcome: "blocked",
-      code: "unauthorized",
+      code: auth.code,
+    });
+    return true;
+  }
+  if (!settings.emailApiKey) {
+    await call("billing.email.finish", {
+      ...claim,
+      outcome: "blocked",
+      code: "sender_not_configured",
     });
     return true;
   }
 
   let sent: Awaited<ReturnType<typeof adapter.send>>;
   let receipt: EmailSendReceipt | null = null;
+  const sendSignal = buildBoundedSignal(options.signal);
   try {
     sent = await adapter.send({
-      credentials: { apiKey },
-      message,
-      ...(options.signal ? { signal: options.signal } : {}),
+      credentials: { apiKey: settings.emailApiKey },
+      message: auth.message,
+      signal: sendSignal,
     });
     if (sent.status === "sent") {
       receipt = EmailSendReceipt.parse(sent);
@@ -892,36 +1117,23 @@ class StripePaymentLinkError extends Error {
   }
 }
 
-async function createStripePaymentLink(
+async function postStripeForm(
+  baseUrl: string,
+  path: string,
   apiKey: string,
-  request: z.infer<typeof AuthorizedPaymentLinkRequest>,
-  options: { signal?: AbortSignal; baseUrl?: string } = {},
-): Promise<{ id: string; url: string }> {
-  const baseUrl = (options.baseUrl ?? "https://api.stripe.com").replace(
-    /\/+$/,
-    "",
-  );
-  const body = new URLSearchParams({
-    "line_items[0][price_data][currency]": request.currency.toLowerCase(),
-    "line_items[0][price_data][product_data][name]": request.description,
-    "line_items[0][price_data][unit_amount]": String(request.amountMinor),
-    "line_items[0][quantity]": "1",
-    "metadata[invoiceId]": request.invoiceId,
-    "metadata[invoiceNumber]": request.invoiceNumber,
-  });
-  const timeoutSignal = AbortSignal.timeout(15_000);
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, timeoutSignal])
-    : timeoutSignal;
-
+  body: URLSearchParams,
+  signal: AbortSignal,
+  idempotencyKey?: string,
+): Promise<{ status: number; json: unknown }> {
   let response: Response;
   try {
-    response = await fetch(`${baseUrl}/v1/payment_links`, {
+    response = await fetch(`${baseUrl}${path}`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/x-www-form-urlencoded",
-        "Idempotency-Key": request.idempotencyKey,
+        "Stripe-Version": STRIPE_API_VERSION,
+        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
       },
       body: body.toString(),
       redirect: "manual",
@@ -933,29 +1145,115 @@ async function createStripePaymentLink(
       "Stripe payment link request failed",
     );
   }
-  if (!response.ok) {
+  let json: unknown = null;
+  try {
+    json = await response.json();
+  } catch {
+    if (response.ok) {
+      throw new StripePaymentLinkError(
+        "stripe_invalid_response",
+        "Stripe returned invalid JSON",
+      );
+    }
+  }
+  return { status: response.status, json };
+}
+
+async function createStripePaymentLink(
+  apiKey: string,
+  request: z.infer<typeof AuthorizedPaymentLinkCreate>,
+  signal: AbortSignal,
+  baseUrlOption?: string,
+): Promise<{ id: string; url: string }> {
+  const baseUrl = (baseUrlOption ?? "https://api.stripe.com").replace(
+    /\/+$/,
+    "",
+  );
+
+  const priceBody = new URLSearchParams({
+    currency: request.currency.toLowerCase(),
+    unit_amount: String(request.amountMinor),
+    "product_data[name]": request.description,
+  });
+  const priceRes = await postStripeForm(
+    baseUrl,
+    "/v1/prices",
+    apiKey,
+    priceBody,
+    signal,
+    `${request.requestKey}:price`,
+  );
+  if (priceRes.status < 200 || priceRes.status >= 300) {
     throw new StripePaymentLinkError(
-      `stripe_http_${response.status}`,
-      `Stripe payment link HTTP ${response.status}`,
+      `stripe_http_${priceRes.status}`,
+      `Stripe price creation HTTP ${priceRes.status}`,
     );
   }
-  let parsedJson: unknown;
-  try {
-    parsedJson = await response.json();
-  } catch {
+  const price = StripePriceResponse.safeParse(priceRes.json);
+  if (!price.success) {
     throw new StripePaymentLinkError(
       "stripe_invalid_response",
-      "Stripe returned invalid JSON",
+      "Stripe price response missing id",
     );
   }
-  const parsed = StripePaymentLinkResponse.safeParse(parsedJson);
-  if (!parsed.success) {
+
+  const linkBody = new URLSearchParams({
+    "line_items[0][price]": price.data.id,
+    "line_items[0][quantity]": "1",
+    "restrictions[completed_sessions][limit]": "1",
+    "metadata[invoiceId]": request.invoiceId,
+    "metadata[invoiceNumber]": request.invoiceNumber,
+    "payment_intent_data[metadata][invoiceId]": request.invoiceId,
+  });
+  const linkRes = await postStripeForm(
+    baseUrl,
+    "/v1/payment_links",
+    apiKey,
+    linkBody,
+    signal,
+    `${request.requestKey}:link`,
+  );
+  if (linkRes.status < 200 || linkRes.status >= 300) {
+    throw new StripePaymentLinkError(
+      `stripe_http_${linkRes.status}`,
+      `Stripe payment link HTTP ${linkRes.status}`,
+    );
+  }
+  const link = StripePaymentLinkResponse.safeParse(linkRes.json);
+  if (!link.success) {
     throw new StripePaymentLinkError(
       "stripe_invalid_response",
       "Stripe payment link response missing id or url",
     );
   }
-  return parsed.data;
+  return link.data;
+}
+
+async function deactivateStripePaymentLink(
+  apiKey: string,
+  deactivateId: string,
+  signal: AbortSignal,
+  baseUrlOption?: string,
+): Promise<void> {
+  const baseUrl = (baseUrlOption ?? "https://api.stripe.com").replace(
+    /\/+$/,
+    "",
+  );
+  const body = new URLSearchParams({ active: "false" });
+  const res = await postStripeForm(
+    baseUrl,
+    `/v1/payment_links/${encodeURIComponent(deactivateId)}`,
+    apiKey,
+    body,
+    signal,
+  );
+  if ((res.status >= 200 && res.status < 300) || res.status === 404) {
+    return;
+  }
+  throw new StripePaymentLinkError(
+    `stripe_http_${res.status}`,
+    `Stripe payment link deactivation HTTP ${res.status}`,
+  );
 }
 
 export async function runBillingPaymentLinkOnce(
@@ -980,31 +1278,66 @@ export async function runBillingPaymentLinkOnce(
     .parse(await call("billing.paymentLink.claim", {}));
   if (!claim) return true;
 
-  let authorized: z.infer<typeof AuthorizedPaymentLinkRequest> | null = null;
-  let providerApiKey: string | null = null;
-  const adapter = platform.ports.get(PaymentsProviderPort);
-
-  try {
-    authorized = AuthorizedPaymentLinkRequest.nullable().parse(
-      await call("billing.paymentLink.authorize", claim),
-    );
-    if (!adapter && authorized) {
-      providerApiKey = (
-        await readBillingSettings(platform.db, organizationId)
-      ).providerApiKey;
+  // Let transient DB errors propagate instead of marking payment link failed.
+  const auth = AuthorizePaymentLinkResult.parse(
+    await call("billing.paymentLink.authorize", claim),
+  );
+  if (!auth.ok) {
+    if (claim.kind === "deactivate") {
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "deactivate_failed",
+        code: auth.code,
+      });
+    } else {
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "failed",
+        code: auth.code,
+      });
     }
-  } catch {
-    // Stopped before calling provider.
-  }
-
-  if (!authorized) {
-    await call("billing.paymentLink.finish", {
-      ...claim,
-      outcome: "failed",
-      code: "blocked",
-    });
     return true;
   }
+
+  const callSignal = buildBoundedSignal(options.signal);
+
+  if (auth.kind === "deactivate") {
+    const providerApiKey = (
+      await readBillingSettings(platform.db, organizationId)
+    ).providerApiKey;
+    if (!providerApiKey) {
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "deactivated",
+      });
+      return true;
+    }
+    try {
+      await deactivateStripePaymentLink(
+        providerApiKey,
+        auth.deactivateId,
+        callSignal,
+        options.stripeApiBaseUrl,
+      );
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "deactivated",
+      });
+    } catch (error) {
+      const code = coded.safeParse(error);
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "deactivate_failed",
+        code: code.success ? code.data.code : "deactivate_failed",
+      });
+    }
+    return true;
+  }
+
+  const adapter = platform.ports.get(PaymentsProviderPort);
+  const providerApiKey = adapter
+    ? null
+    : (await readBillingSettings(platform.db, organizationId)).providerApiKey;
 
   if (!adapter && !providerApiKey) {
     await call("billing.paymentLink.finish", {
@@ -1017,23 +1350,26 @@ export async function runBillingPaymentLinkOnce(
 
   try {
     const link = adapter
-      ? await adapter.createPaymentLink({
-          organizationId,
-          amountMinor: authorized.amountMinor,
-          currency: authorized.currency,
-          description: authorized.description,
-          idempotencyKey: authorized.idempotencyKey,
-          metadata: {
-            invoiceId: authorized.invoiceId,
-            invoiceNumber: authorized.invoiceNumber,
-          },
-        })
-      : await createStripePaymentLink(providerApiKey!, authorized, {
-          ...(options.signal ? { signal: options.signal } : {}),
-          ...(options.stripeApiBaseUrl
-            ? { baseUrl: options.stripeApiBaseUrl }
-            : {}),
-        });
+      ? await raceWithSignal(
+          adapter.createPaymentLink({
+            organizationId,
+            amountMinor: auth.amountMinor,
+            currency: auth.currency,
+            description: auth.description,
+            idempotencyKey: auth.requestKey,
+            metadata: {
+              invoiceId: auth.invoiceId,
+              invoiceNumber: auth.invoiceNumber,
+            },
+          }),
+          callSignal,
+        )
+      : await createStripePaymentLink(
+          providerApiKey!,
+          auth,
+          callSignal,
+          options.stripeApiBaseUrl,
+        );
     const validated = StripePaymentLinkResponse.parse(link);
     await call("billing.paymentLink.finish", {
       ...claim,

@@ -817,6 +817,12 @@ export function createPlatform(
 
     const routedActionNames: string[] = [];
     for (const actionName of actionNames) {
+      if (actionName === "billing.paymentLink.finish") {
+        if ((event.result as { emailQueued?: unknown } | null)?.emailQueued === true) {
+          wakeSpecificLoop("billing:email-deliveries");
+        }
+        continue;
+      }
       if (WORKER_STEP_ACTIONS.has(actionName)) {
         continue;
       }
