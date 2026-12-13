@@ -77,6 +77,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0078 | [An automation's call to an approve-by-default external tool waits for approval](0078-automations-honour-external-tool-approval.md) | A rule that invokes an `always_approve` external tool pauses in the Approvals Inbox, like an agent. |
 | 0080 | [Support's email channel on a provider-neutral mail port](0080-support-email-channel.md) | Email replies and inbound mail on tickets, the `email.outbound` port, AgentMail, and queued sends with reconciliation. |
 | 0081 | [Declarative Custom Modules (Zero-Build Workspace Mini-Apps)](0081-declarative-custom-modules.md) | Runtime-creatable, Postgres-backed workspace modules with typed fields, cards/board/table views, MCP actions, record agent triggers, and bundled Business Memory playbooks. |
+| 0084 | [Invoicing and billing module](0084-invoicing-and-billing-module.md) | Native `modules/billing` invoicing, integer minor-unit ledger, idle-safe email/payment-link workers, and signed payment webhook settlement. |
 
 ## UI Shell, Design System & Cross-Module UX
 

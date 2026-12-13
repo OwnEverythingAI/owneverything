@@ -79,7 +79,7 @@ test("filterCatalogApps filters by starter, category, and case-insensitive searc
   );
   assert.deepEqual(
     filterCatalogApps(apps, "", "revenue").map((a) => a.id),
-    ["crm"],
+    ["crm", "billing"],
   );
   // Matches by name, description, id, and category label
   assert.deepEqual(

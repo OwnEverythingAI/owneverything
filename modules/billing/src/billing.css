@@ -1,0 +1,77 @@
+/*
+ * Billing module styles. Shell, layout, list tables, badges, forms and notices
+ * come from the host design system; this file adds Billing-specific layout.
+ */
+
+.billing-page .billing-amount {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.billing-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.billing-detail-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.billing-detail-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.billing-detail-title h2 {
+  margin: 0;
+}
+
+.billing-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.billing-section {
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  padding: 16px;
+}
+
+.billing-section h3 {
+  margin: 0 0 12px;
+  font-size: var(--text-md);
+}
+
+.billing-line-item-row {
+  display: grid;
+  grid-template-columns: minmax(160px, 1fr) 90px 130px auto;
+  gap: 8px;
+  align-items: end;
+  margin-bottom: 8px;
+}
+
+.billing-dialog {
+  max-width: 680px;
+  width: min(680px, calc(100vw - 32px));
+}
+
+.billing-payment-link {
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+}
+
+@media (max-width: 700px) {
+  .billing-line-item-row {
+    grid-template-columns: 1fr 1fr;
+  }
+}

@@ -9,6 +9,7 @@ import { webModule as memory } from "@owneverything/mod-memory/web";
 import { webModule as ops } from "@owneverything/mod-ops/web";
 import { webModule as team } from "@owneverything/host/team";
 import { webModule as github } from "@owneverything/mod-github/web";
+import { webModule as billing } from "@owneverything/mod-billing/web";
 import { composeModules } from "@owneverything/host/compose";
 
 test("record sections extend another module's panel, compose without that module and reject duplicates", () => {
@@ -57,8 +58,9 @@ test("each built-in module can run alone, together, or neither", () => {
     [support],
     [documents],
     [messaging],
+    [billing],
     [team],
-    [crm, projects, support, documents, messaging, team],
+    [crm, projects, support, documents, messaging, billing, team],
   ]) {
     const composed = composeModules(modules);
     assert.deepEqual(
@@ -327,6 +329,7 @@ test("the reference composition and its stylesheets import cleanly in Node", asy
     "memory",
     "agents",
     "crm",
+    "billing",
     "support",
     "messaging",
     "calendar",

@@ -48,6 +48,8 @@ import {
   openAppSecrets,
   readAppSecrets,
   setWorkspaceAppEnabled,
+  validateSafeDefaultValue,
+  validateSafeDefaultsInput,
 } from "./apps.ts";
 import { workspacePlugin } from "./plugin.ts";
 
@@ -69,8 +71,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "reports",
     "automations",
     "remote-plugins",
+    "billing",
   ]);
-  assert.equal(APP_CATALOG.length, 14);
+  assert.equal(APP_CATALOG.length, 15);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -142,6 +145,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
   assert.deepEqual(safeDefaultKeys, [
     "agents.defaultModel",
     "automations.maxConcurrentRuns",
+    "billing.defaultCurrency",
+    "billing.defaultDueDays",
+    "billing.paymentTermsNote",
     "calendar.defaultTimeZone",
     "crm.defaultCurrency",
     "documents.defaultVisibility",
@@ -156,6 +162,70 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
         assert.notEqual(field.safeDefault, true, `${entry.id}.${field.key} must not be safeDefault`);
       }
     }
+  }
+});
+
+test("billing safeDefault validation accepts valid defaults and rejects non-safe fields and invalid values", () => {
+  assert.doesNotThrow(() => {
+    validateSafeDefaultValue("billing", "defaultCurrency", "USD");
+    validateSafeDefaultValue("billing", "defaultCurrency", "EUR");
+    validateSafeDefaultValue("billing", "defaultDueDays", "1");
+    validateSafeDefaultValue("billing", "defaultDueDays", "30");
+    validateSafeDefaultValue("billing", "defaultDueDays", "365");
+    validateSafeDefaultValue("billing", "paymentTermsNote", "Net 30");
+    validateSafeDefaultsInput({
+      appId: "billing",
+      defaults: {
+        defaultCurrency: "GBP",
+        defaultDueDays: "14",
+        paymentTermsNote: "Due within 14 days",
+      },
+    });
+    validateSafeDefaultsInput({
+      appId: "billing",
+      clearKeys: ["defaultCurrency", "defaultDueDays", "paymentTermsNote"],
+    });
+  });
+
+  for (const [key, value] of [
+    ["defaultCurrency", "usd"],
+    ["defaultCurrency", "US"],
+    ["defaultCurrency", "USDD"],
+    ["defaultCurrency", 123 as never],
+    ["defaultDueDays", "0"],
+    ["defaultDueDays", "-5"],
+    ["defaultDueDays", "01"],
+    ["defaultDueDays", "366"],
+    ["defaultDueDays", "30d"],
+    ["paymentTermsNote", ""],
+    ["paymentTermsNote", "   "],
+    ["paymentTermsNote", "Line 1\nLine 2"],
+    ["paymentTermsNote", "Line 1\rLine 2"],
+    ["paymentTermsNote", "Null\0Byte"],
+    ["paymentTermsNote", "x".repeat(401)],
+  ] as const) {
+    assert.throws(
+      () => validateSafeDefaultValue("billing", key, value),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      `${key}=${String(value)}`,
+    );
+  }
+
+  for (const bad of [
+    { appId: "billing" as const, defaults: { emailFromAddress: "billing@example.com" } },
+    { appId: "billing" as const, clearKeys: ["emailFromAddress"] },
+    { appId: "billing" as const, defaults: { emailApiKey: "secret-val" } },
+    { appId: "billing" as const, clearKeys: ["emailApiKey"] },
+    { appId: "billing" as const, defaults: { providerApiKey: "secret-val" } },
+    { appId: "billing" as const, clearKeys: ["providerApiKey"] },
+    { appId: "billing" as const, defaults: { providerWebhookSecret: "secret-val" } },
+    { appId: "billing" as const, clearKeys: ["providerWebhookSecret"] },
+  ]) {
+    assert.throws(
+      () => validateSafeDefaultsInput(bad),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      JSON.stringify(bad),
+    );
   }
 });
 
@@ -328,11 +398,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 10 catalog disabled (including remote-plugins).
+      // 1. Fresh org defaults: 4 starter enabled, 11 catalog disabled (including remote-plugins and billing).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 14);
+      assert.equal(initial.length, 15);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
@@ -959,7 +1029,7 @@ test(
         webhookSecret: secretSeed,
       });
 
-      // 3. configureDefaults validates all 9 safe defaults and clears cleanly.
+      // 3. configureDefaults validates all 12 safe defaults and clears cleanly.
       const validDefaults: Array<{ appId: string; defaults: Record<string, string> }> = [
         { appId: "projects", defaults: { defaultKeyPrefix: "ENG2" } },
         { appId: "documents", defaults: { defaultVisibility: "private" } },
@@ -969,6 +1039,14 @@ test(
         { appId: "github", defaults: { defaultOwner: "example-org" } },
         { appId: "ops", defaults: { defaultSourceKey: "prod-alerts" } },
         { appId: "automations", defaults: { maxConcurrentRuns: "25" } },
+        {
+          appId: "billing",
+          defaults: {
+            defaultCurrency: "GBP",
+            defaultDueDays: "14",
+            paymentTermsNote: "Net 14",
+          },
+        },
       ];
       for (const sample of validDefaults) {
         const res = WorkspaceAppView.parse(
@@ -1015,6 +1093,17 @@ test(
         { appId: "calendar", defaults: { defaultTimeZone: "Mars/Olympus" } },
         { appId: "github", defaults: { defaultOwner: "bad/owner" } },
         { appId: "automations", defaults: { maxConcurrentRuns: "101" } },
+        { appId: "billing", defaults: { emailFromAddress: "billing@example.com" } },
+        { appId: "billing", clearKeys: ["emailFromAddress"] },
+        { appId: "billing", defaults: { emailApiKey: "nope" } },
+        { appId: "billing", defaults: { providerApiKey: "nope" } },
+        { appId: "billing", defaults: { providerWebhookSecret: "nope" } },
+        { appId: "billing", defaults: { defaultCurrency: "usd" } },
+        { appId: "billing", defaults: { defaultDueDays: "0" } },
+        { appId: "billing", defaults: { defaultDueDays: "366" } },
+        { appId: "billing", defaults: { paymentTermsNote: "   " } },
+        { appId: "billing", defaults: { paymentTermsNote: "Line 1\nLine 2" } },
+        { appId: "billing", defaults: { paymentTermsNote: "x".repeat(401) } },
       ]) {
         await assert.rejects(
           runtime.execute(

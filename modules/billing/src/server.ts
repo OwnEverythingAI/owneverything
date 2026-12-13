@@ -1,0 +1,1325 @@
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { and, desc, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { z } from "zod";
+import {
+  BillingInvoiceDetailView,
+  BillingInvoicePage,
+  BillingInvoiceSummaryView,
+  BillingInvoiceView,
+  BillingPaymentView,
+  CreateBillingInvoice,
+  CreateBillingPaymentLink,
+  GetBillingInvoice,
+  ListBillingInvoices,
+  RecordBillingPayment,
+  SendBillingInvoice,
+  UpdateBillingInvoice,
+  VoidBillingInvoice,
+  EmailOutboundPort,
+  type ApprovalSummary,
+} from "@owneverything/contracts";
+import {
+  ActionError,
+  companies,
+  contacts,
+  requireWorkspaceMember,
+  workspaceRole,
+  type ActionContext,
+  type AgentPresentation,
+  type ServerPlugin,
+} from "@owneverything/core";
+import {
+  BILLING_WEBHOOK_SERVICE,
+  events,
+  manifest,
+} from "./index.ts";
+import { migrateBilling } from "./migrate.ts";
+import {
+  billingCounters,
+  billingInvoices,
+  billingPayments,
+} from "./schema.ts";
+import {
+  addDaysToIsoDate,
+  billingConfiguration,
+  computeLineItems,
+  eventPublisher,
+  formatMinorUnits,
+  invoiceTouches,
+  loadInvoice,
+  nowIso,
+  presentInvoice,
+  presentInvoiceDetail,
+  presentPayment,
+  todayIsoDate,
+  type BillingServerPluginConfig,
+  type InvoiceRow,
+} from "./store.ts";
+import {
+  installBillingWorkerActions,
+  runBillingEmailOnce,
+  runBillingPaymentLinkOnce,
+} from "./workers.ts";
+
+export {
+  BILLING_EMAIL_WORKER,
+  BILLING_PAYMENT_LINK_WORKER,
+  BILLING_WEBHOOK_SERVICE,
+  events,
+  manifest,
+} from "./index.ts";
+export type {
+  BillingRolePermissions,
+  BillingServerPluginConfig,
+} from "./store.ts";
+export { migrateBilling } from "./migrate.ts";
+export { runBillingEmailOnce, runBillingPaymentLinkOnce } from "./workers.ts";
+
+const CURSOR_PATTERN =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z)~([0-9a-f-]{36})$/;
+
+const RecordBillingPaymentResult = z.strictObject({
+  invoice: BillingInvoiceView,
+  payment: BillingPaymentView,
+  duplicate: z.boolean(),
+});
+
+const CONCISE_INVOICE_FIELDS = [
+  "id",
+  "invoiceNumber",
+  "companyId",
+  "contactId",
+  "status",
+  "currency",
+  "issueDate",
+  "dueDate",
+  "totalMinor",
+  "paidMinor",
+  "balanceDueMinor",
+  "paymentLinkStatus",
+  "emailStatus",
+  "version",
+  "updatedAt",
+] as const satisfies readonly (keyof z.infer<typeof BillingInvoiceSummaryView>)[];
+
+const AgentBillingInvoiceRow = BillingInvoiceView.partial().required({
+  id: true,
+  invoiceNumber: true,
+  companyId: true,
+  status: true,
+  currency: true,
+  issueDate: true,
+  dueDate: true,
+  totalMinor: true,
+  paidMinor: true,
+  balanceDueMinor: true,
+  paymentLinkStatus: true,
+  emailStatus: true,
+  version: true,
+  updatedAt: true,
+});
+
+const AgentBillingInvoicePage = z.strictObject({
+  rows: z.array(AgentBillingInvoiceRow),
+  nextCursor: z.string().nullable(),
+});
+
+type BillingInvoicePageValue = z.infer<typeof BillingInvoicePage>;
+
+/** Invoices as an AI client reads them over MCP (ADR 0076). */
+export const invoicesForAgents: AgentPresentation<
+  z.infer<typeof ListBillingInvoices>,
+  BillingInvoicePageValue
+> = {
+  defaults: { limit: 25 },
+  output: AgentBillingInvoicePage,
+  present(page, { detail }) {
+    if (detail === "detailed") return page;
+    return {
+      ...page,
+      rows: page.rows.map((row) =>
+        Object.fromEntries(
+          CONCISE_INVOICE_FIELDS.map((key) => [key, row[key]] as const).filter(
+            ([, value]) => value !== null && value !== undefined,
+          ),
+        ),
+      ),
+    };
+  },
+};
+
+async function requireMemberReader(ctx: ActionContext) {
+  if (ctx.actor.kind === "user") {
+    await requireWorkspaceMember(ctx);
+  }
+}
+
+async function requireMemberWriter(ctx: ActionContext) {
+  if (ctx.actor.kind === "user") {
+    const role = await requireWorkspaceMember(ctx);
+    if (role === "viewer") {
+      throw new ActionError("FORBIDDEN", "An owner or editor is required");
+    }
+  }
+}
+
+async function resolveSendActor(
+  ctx: ActionContext,
+): Promise<{ kind: string; id: string }> {
+  if (ctx.actor.kind === "user") {
+    const role = await requireWorkspaceMember(ctx);
+    if (role === "viewer") {
+      throw new ActionError("FORBIDDEN", "An owner or editor is required");
+    }
+    return { kind: "user", id: ctx.actor.id };
+  }
+  if (ctx.actor.kind === "agent") {
+    if (ctx.approvedBy) {
+      const approverRole = await workspaceRole(
+        ctx.tx,
+        ctx.organizationId,
+        ctx.approvedBy,
+      );
+      if (approverRole !== "owner" && approverRole !== "editor") {
+        throw new ActionError("FORBIDDEN", "An owner or editor must approve");
+      }
+      return { kind: "user", id: ctx.approvedBy };
+    }
+    return { kind: "agent", id: ctx.actor.id };
+  }
+  throw new ActionError(
+    "FORBIDDEN",
+    "A member or an approved agent must initiate invoice delivery",
+  );
+}
+
+async function verifyCompanyInOrg(
+  ctx: ActionContext,
+  companyId: string,
+): Promise<void> {
+  const [company] = await ctx.tx
+    .select({ id: companies.id })
+    .from(companies)
+    .where(
+      and(
+        eq(companies.organizationId, ctx.organizationId),
+        eq(companies.id, companyId),
+      ),
+    )
+    .limit(1);
+  if (!company) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "Company is not available in this workspace",
+    );
+  }
+}
+
+async function verifyContactInOrg(
+  ctx: ActionContext,
+  contactId: string | null | undefined,
+  companyId: string,
+): Promise<void> {
+  if (!contactId) return;
+  const [contact] = await ctx.tx
+    .select({ id: contacts.id, companyId: contacts.companyId })
+    .from(contacts)
+    .where(
+      and(
+        eq(contacts.organizationId, ctx.organizationId),
+        eq(contacts.id, contactId),
+      ),
+    )
+    .limit(1);
+  if (!contact) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "Contact is not available in this workspace",
+    );
+  }
+  if (contact.companyId && contact.companyId !== companyId) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "Contact belongs to a different company",
+    );
+  }
+}
+
+function buildSendApprovalSummary(
+  invoice: InvoiceRow,
+  recipientEmail: string | null,
+  createPaymentLink: boolean,
+  warning: string | null,
+): ApprovalSummary {
+  return {
+    record: { module: "billing", type: "invoice", id: invoice.id },
+    fields: [
+      { label: "Invoice", value: invoice.invoiceNumber },
+      {
+        label: "Recipient",
+        value: (recipientEmail ?? "Missing recipient email").slice(0, 500),
+      },
+      {
+        label: "Total",
+        value: formatMinorUnits(invoice.totalMinor, invoice.currency),
+      },
+      { label: "Due date", value: invoice.dueDate },
+      {
+        label: "Payment link",
+        value: createPaymentLink ? "Create if needed" : "Do not create",
+      },
+    ],
+    excerpt: invoice.note ? invoice.note.slice(0, 1500) : null,
+    excerptCut: Boolean(invoice.note && invoice.note.length > 1500),
+    warning: warning ? warning.slice(0, 300) : null,
+  };
+}
+
+export function createBillingServerPlugin(
+  config: BillingServerPluginConfig = {},
+): ServerPlugin {
+  return {
+    manifest,
+    migrate: migrateBilling,
+    migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
+    install(context) {
+      const { actions, bus } = context;
+      const publish = eventPublisher(bus);
+
+      installBillingWorkerActions(context, config, publish);
+
+      context.workers?.register(manifest.name, {
+        id: "email-deliveries",
+        description: "Send queued invoice emails outside DB transactions.",
+        idleIntervalMs: 2000,
+        busyIntervalMs: 250,
+        readiness({ ports }) {
+          if (!config.rolePermissions) {
+            return {
+              ready: false,
+              reason: "Billing was composed without the installation role map",
+            };
+          }
+          if (!ports.get(EmailOutboundPort)) {
+            return { ready: false, reason: "No email adapter is composed" };
+          }
+          return { ready: true };
+        },
+        async nextWakeAt({ db, organizationId, ports }) {
+          if (!config.rolePermissions || !ports.get(EmailOutboundPort)) {
+            return null;
+          }
+          const [queued] = await db
+            .select({ id: billingInvoices.id })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.emailStatus, "queued"),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+
+          const [row] = await db
+            .select({
+              nextLease: sql<string | null>`min(${billingInvoices.emailLeaseExpiresAt})`,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.emailStatus, "sending"),
+                isNotNull(billingInvoices.emailLeaseExpiresAt),
+              ),
+            );
+          if (!row?.nextLease) return null;
+          const ms = Date.parse(row.nextLease);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
+        runOnce: ({ runtime, db, ports, organizationId, signal }) =>
+          runBillingEmailOnce({ runtime, db, ports }, organizationId, {
+            signal,
+          }),
+      });
+
+      context.workers?.register(manifest.name, {
+        id: "payment-links",
+        description:
+          "Create hosted payment links for queued invoices outside DB transactions.",
+        idleIntervalMs: 2000,
+        busyIntervalMs: 250,
+        readiness() {
+          if (!config.rolePermissions) {
+            return {
+              ready: false,
+              reason: "Billing was composed without the installation role map",
+            };
+          }
+          return { ready: true };
+        },
+        async nextWakeAt({ db, organizationId }) {
+          if (!config.rolePermissions) return null;
+          const [queued] = await db
+            .select({ id: billingInvoices.id })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.paymentLinkStatus, "queued"),
+                isNull(billingInvoices.paymentLinkLeaseToken),
+              ),
+            )
+            .limit(1);
+          if (queued) return new Date(0);
+
+          const [row] = await db
+            .select({
+              nextLease: sql<string | null>`min(${billingInvoices.paymentLinkLeaseExpiresAt})`,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.paymentLinkStatus, "queued"),
+                isNotNull(billingInvoices.paymentLinkLeaseToken),
+                isNotNull(billingInvoices.paymentLinkLeaseExpiresAt),
+              ),
+            );
+          if (!row?.nextLease) return null;
+          const ms = Date.parse(row.nextLease);
+          return Number.isNaN(ms) ? null : new Date(ms);
+        },
+        runOnce: ({ runtime, db, ports, organizationId, signal }) =>
+          runBillingPaymentLinkOnce({ runtime, db, ports }, organizationId, {
+            signal,
+            ...(config.stripeApiBaseUrl
+              ? { stripeApiBaseUrl: config.stripeApiBaseUrl }
+              : {}),
+          }),
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.list",
+        description:
+          "List workspace invoices newest first with optional status/company filters.",
+        permission: "billing:read",
+        mutation: false,
+        riskTier: "read",
+        agent: invoicesForAgents,
+        input: ListBillingInvoices,
+        output: BillingInvoicePage,
+        authorize: async (_, ctx) => requireMemberReader(ctx),
+        handler: async (input, ctx) => {
+          let cursorClause: ReturnType<typeof or> | undefined;
+          if (input.cursor) {
+            const match = CURSOR_PATTERN.exec(input.cursor);
+            if (!match) {
+              throw new ActionError("INVALID_INPUT", "Invalid pagination cursor");
+            }
+            const [, updatedAt, id] = match;
+            cursorClause = or(
+              lt(billingInvoices.updatedAt, updatedAt!),
+              and(
+                eq(billingInvoices.updatedAt, updatedAt!),
+                lt(billingInvoices.id, id!),
+              ),
+            );
+          }
+
+          const rows = await ctx.tx
+            .select()
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                input.status ? eq(billingInvoices.status, input.status) : undefined,
+                input.companyId
+                  ? eq(billingInvoices.companyId, input.companyId)
+                  : undefined,
+                cursorClause,
+              ),
+            )
+            .orderBy(desc(billingInvoices.updatedAt), desc(billingInvoices.id))
+            .limit(input.limit + 1);
+
+          const hasMore = rows.length > input.limit;
+          const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
+          const last = pageRows[pageRows.length - 1];
+          const nextCursor =
+            hasMore && last ? `${last.updatedAt}~${last.id}` : null;
+
+          return {
+            rows: pageRows.map(presentInvoice),
+            nextCursor,
+          };
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.get",
+        description:
+          "Get a single workspace invoice with its line items and recorded payments.",
+        permission: "billing:read",
+        mutation: false,
+        riskTier: "read",
+        input: GetBillingInvoice,
+        output: BillingInvoiceDetailView,
+        authorize: async (_, ctx) => requireMemberReader(ctx),
+        handler: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.id);
+          const payments = await ctx.tx
+            .select()
+            .from(billingPayments)
+            .where(
+              and(
+                eq(billingPayments.organizationId, ctx.organizationId),
+                eq(billingPayments.invoiceId, invoice.id),
+              ),
+            )
+            .orderBy(
+              desc(billingPayments.receivedAt),
+              desc(billingPayments.id),
+            );
+          return presentInvoiceDetail(invoice, payments);
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.create",
+        description:
+          "Create a draft invoice with atomic sequential INV-N numbering and minor-unit line items.",
+        permission: "billing:write",
+        mutation: true,
+        riskTier: "internal_write",
+        agentInvocable: true,
+        input: CreateBillingInvoice,
+        output: BillingInvoiceView,
+        touches: invoiceTouches,
+        authorize: async (_, ctx) => requireMemberWriter(ctx),
+        handler: async (input, ctx) => {
+          await verifyCompanyInOrg(ctx, input.companyId);
+          await verifyContactInOrg(ctx, input.contactId, input.companyId);
+
+          const defaults = await billingConfiguration(
+            ctx.tx,
+            ctx.organizationId,
+          );
+          const currency = input.currency ?? defaults.defaultCurrency;
+          const issueDate = input.issueDate ?? todayIsoDate();
+          const dueDate =
+            input.dueDate ?? addDaysToIsoDate(issueDate, defaults.defaultDueDays);
+          if (dueDate < issueDate) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "dueDate must be on or after issueDate",
+            );
+          }
+
+          const note =
+            input.note !== undefined
+              ? input.note && input.note.trim()
+                ? input.note.trim()
+                : null
+              : defaults.paymentTermsNote;
+
+          const { lineItems, subtotalMinor, totalMinor } = computeLineItems(
+            input.lineItems,
+          );
+
+          const [counter] = await ctx.tx
+            .insert(billingCounters)
+            .values({
+              organizationId: ctx.organizationId,
+              counterKey: "invoice",
+              lastNumber: 1,
+            })
+            .onConflictDoUpdate({
+              target: [
+                billingCounters.organizationId,
+                billingCounters.counterKey,
+              ],
+              set: { lastNumber: sql`${billingCounters.lastNumber} + 1` },
+            })
+            .returning({ lastNumber: billingCounters.lastNumber });
+
+          const invoiceNumber = `INV-${counter!.lastNumber}`;
+          const now = nowIso();
+          const [created] = await ctx.tx
+            .insert(billingInvoices)
+            .values({
+              organizationId: ctx.organizationId,
+              id: randomUUID(),
+              invoiceNumber,
+              companyId: input.companyId,
+              contactId: input.contactId ?? null,
+              status: "draft",
+              currency,
+              issueDate,
+              dueDate,
+              subtotalMinor,
+              totalMinor,
+              paidMinor: 0,
+              balanceDueMinor: totalMinor,
+              lineItems,
+              note,
+              recipientEmail: input.recipientEmail ?? null,
+              recipientName: input.recipientName ?? null,
+              paymentLinkStatus: "none",
+              emailStatus: "none",
+              version: 1,
+              createdAt: now,
+              updatedAt: now,
+            })
+            .returning();
+
+          const view = presentInvoice(created!);
+          await publish(
+            "billing.invoice.created",
+            view.id,
+            {
+              invoiceId: view.id,
+              invoiceNumber: view.invoiceNumber,
+              companyId: view.companyId,
+              status: view.status,
+              currency: view.currency,
+              totalMinor: view.totalMinor,
+              version: view.version,
+            },
+            ctx,
+          );
+          return view;
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.update",
+        description:
+          "Update a draft invoice's metadata or line items with optional optimistic version check.",
+        permission: "billing:write",
+        mutation: true,
+        riskTier: "internal_write",
+        agentInvocable: true,
+        input: UpdateBillingInvoice,
+        output: BillingInvoiceView,
+        touches: invoiceTouches,
+        authorize: async (_, ctx) => requireMemberWriter(ctx),
+        handler: async (input, ctx) => {
+          const current = await loadInvoice(ctx, input.id, true);
+          if (current.status !== "draft") {
+            throw new ActionError(
+              "CONFLICT",
+              "Only draft invoices can be updated",
+            );
+          }
+          if (
+            input.expectedVersion !== undefined &&
+            current.version !== input.expectedVersion
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+
+          if (input.contactId !== undefined) {
+            await verifyContactInOrg(ctx, input.contactId, current.companyId);
+          }
+
+          const nextIssueDate = input.issueDate ?? current.issueDate;
+          const nextDueDate = input.dueDate ?? current.dueDate;
+          if (nextDueDate < nextIssueDate) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "dueDate must be on or after issueDate",
+            );
+          }
+
+          const computed = input.lineItems
+            ? computeLineItems(input.lineItems)
+            : {
+                lineItems: current.lineItems,
+                subtotalMinor: current.subtotalMinor,
+                totalMinor: current.totalMinor,
+              };
+
+          const now = nowIso();
+          const [updated] = await ctx.tx
+            .update(billingInvoices)
+            .set({
+              ...(input.contactId !== undefined
+                ? { contactId: input.contactId }
+                : {}),
+              ...(input.currency !== undefined
+                ? { currency: input.currency }
+                : {}),
+              issueDate: nextIssueDate,
+              dueDate: nextDueDate,
+              ...(input.recipientEmail !== undefined
+                ? { recipientEmail: input.recipientEmail }
+                : {}),
+              ...(input.recipientName !== undefined
+                ? { recipientName: input.recipientName }
+                : {}),
+              ...(input.note !== undefined
+                ? {
+                    note:
+                      input.note && input.note.trim()
+                        ? input.note.trim()
+                        : null,
+                  }
+                : {}),
+              lineItems: computed.lineItems,
+              subtotalMinor: computed.subtotalMinor,
+              totalMinor: computed.totalMinor,
+              balanceDueMinor: computed.totalMinor - current.paidMinor,
+              version: current.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, current.id),
+                eq(billingInvoices.version, current.version),
+              ),
+            )
+            .returning();
+
+          if (!updated) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+
+          const view = presentInvoice(updated);
+          await publish(
+            "billing.invoice.updated",
+            view.id,
+            {
+              invoiceId: view.id,
+              invoiceNumber: view.invoiceNumber,
+              status: view.status,
+              currency: view.currency,
+              totalMinor: view.totalMinor,
+              version: view.version,
+            },
+            ctx,
+          );
+          return view;
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.send",
+        description:
+          "Mark an invoice sent and queue outbound email (and optional payment link) for worker delivery.",
+        permission: "billing:send",
+        mutation: true,
+        riskTier: "external_effect",
+        agentInvocable: true,
+        alwaysRequireAgentApproval: true,
+        input: SendBillingInvoice,
+        output: BillingInvoiceView,
+        touches: invoiceTouches,
+        authorize: async (input, ctx) => {
+          await resolveSendActor(ctx);
+          const invoice = await loadInvoice(ctx, input.id);
+          if (invoice.status === "paid" || invoice.status === "void") {
+            throw new ActionError(
+              "CONFLICT",
+              "Paid or voided invoices cannot be sent",
+            );
+          }
+          if (
+            invoice.emailStatus === "queued" ||
+            invoice.emailStatus === "sending"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice email delivery is already queued or in progress",
+            );
+          }
+          const recipient = input.recipientEmail ?? invoice.recipientEmail;
+          if (!recipient) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Provide a recipientEmail before sending this invoice",
+            );
+          }
+        },
+        approvalSummary: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.id);
+          const recipient = input.recipientEmail ?? invoice.recipientEmail;
+          let warning: string | null = null;
+          if (invoice.status === "paid" || invoice.status === "void") {
+            warning = `Invoice is ${invoice.status} and cannot be sent.`;
+          } else if (
+            invoice.emailStatus === "queued" ||
+            invoice.emailStatus === "sending"
+          ) {
+            warning = "Email delivery is already queued or in progress.";
+          } else if (!recipient) {
+            warning = "Recipient email is missing.";
+          }
+          return buildSendApprovalSummary(
+            invoice,
+            recipient,
+            input.createPaymentLink !== false,
+            warning,
+          );
+        },
+        handler: async (input, ctx) => {
+          const actor = await resolveSendActor(ctx);
+          const current = await loadInvoice(ctx, input.id, true);
+          if (current.status === "paid" || current.status === "void") {
+            throw new ActionError(
+              "CONFLICT",
+              "Paid or voided invoices cannot be sent",
+            );
+          }
+          if (
+            current.emailStatus === "queued" ||
+            current.emailStatus === "sending"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice email delivery is already queued or in progress",
+            );
+          }
+          const recipientEmail =
+            input.recipientEmail ?? current.recipientEmail ?? null;
+          if (!recipientEmail) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Provide a recipientEmail before sending this invoice",
+            );
+          }
+          const recipientName =
+            input.recipientName ?? current.recipientName ?? null;
+          const queuePaymentLink =
+            input.createPaymentLink !== false &&
+            current.paymentLinkStatus !== "created" &&
+            current.paymentLinkStatus !== "queued" &&
+            current.balanceDueMinor > 0;
+          const now = nowIso();
+          const nextStatus = current.status === "draft" ? "sent" : current.status;
+
+          const [updated] = await ctx.tx
+            .update(billingInvoices)
+            .set({
+              status: nextStatus,
+              sentAt: current.sentAt ?? now,
+              recipientEmail,
+              recipientName,
+              emailStatus: "queued",
+              emailAttemptedByActorKind: actor.kind,
+              emailAttemptedByActorId: actor.id,
+              emailLeaseToken: null,
+              emailLeaseExpiresAt: null,
+              emailErrorCode: null,
+              ...(queuePaymentLink
+                ? {
+                    paymentLinkStatus: "queued" as const,
+                    paymentLinkAttemptedByActorKind: actor.kind,
+                    paymentLinkAttemptedByActorId: actor.id,
+                    paymentLinkLeaseToken: null,
+                    paymentLinkLeaseExpiresAt: null,
+                    paymentLinkErrorCode: null,
+                  }
+                : {}),
+              version: current.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, current.id),
+                eq(billingInvoices.version, current.version),
+              ),
+            )
+            .returning();
+
+          if (!updated) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+
+          const view = presentInvoice(updated);
+          await publish(
+            "billing.invoice.sent",
+            view.id,
+            {
+              invoiceId: view.id,
+              invoiceNumber: view.invoiceNumber,
+              companyId: view.companyId,
+              status: view.status,
+              currency: view.currency,
+              totalMinor: view.totalMinor,
+              balanceDueMinor: view.balanceDueMinor,
+              version: view.version,
+            },
+            ctx,
+          );
+          return view;
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.createPaymentLink",
+        description:
+          "Queue creation of a hosted payment link for a sent or partially paid invoice.",
+        permission: "billing:send",
+        mutation: true,
+        riskTier: "external_effect",
+        agentInvocable: true,
+        alwaysRequireAgentApproval: true,
+        input: CreateBillingPaymentLink,
+        output: BillingInvoiceView,
+        touches: invoiceTouches,
+        authorize: async (input, ctx) => {
+          await resolveSendActor(ctx);
+          const invoice = await loadInvoice(ctx, input.id);
+          if (
+            invoice.status !== "sent" &&
+            invoice.status !== "partially_paid"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Payment links require a sent or partially paid invoice",
+            );
+          }
+          if (invoice.balanceDueMinor <= 0) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice has no remaining balance due",
+            );
+          }
+        },
+        approvalSummary: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.id);
+          let warning: string | null = null;
+          if (
+            invoice.status !== "sent" &&
+            invoice.status !== "partially_paid"
+          ) {
+            warning = `Invoice is ${invoice.status}; payment link requires sent or partially paid status.`;
+          } else if (invoice.balanceDueMinor <= 0) {
+            warning = "Invoice has no remaining balance due.";
+          }
+          return {
+            record: { module: "billing", type: "invoice", id: invoice.id },
+            fields: [
+              { label: "Invoice", value: invoice.invoiceNumber },
+              {
+                label: "Balance due",
+                value: formatMinorUnits(
+                  invoice.balanceDueMinor,
+                  invoice.currency,
+                ),
+              },
+              { label: "Current link status", value: invoice.paymentLinkStatus },
+            ],
+            excerpt: null,
+            excerptCut: false,
+            warning,
+          };
+        },
+        handler: async (input, ctx) => {
+          const actor = await resolveSendActor(ctx);
+          const current = await loadInvoice(ctx, input.id, true);
+          if (
+            current.status !== "sent" &&
+            current.status !== "partially_paid"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Payment links require a sent or partially paid invoice",
+            );
+          }
+          if (current.balanceDueMinor <= 0) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice has no remaining balance due",
+            );
+          }
+          if (
+            current.paymentLinkStatus === "created" ||
+            current.paymentLinkStatus === "queued"
+          ) {
+            return presentInvoice(current);
+          }
+
+          const now = nowIso();
+          const [updated] = await ctx.tx
+            .update(billingInvoices)
+            .set({
+              paymentLinkStatus: "queued",
+              paymentLinkAttemptedByActorKind: actor.kind,
+              paymentLinkAttemptedByActorId: actor.id,
+              paymentLinkLeaseToken: null,
+              paymentLinkLeaseExpiresAt: null,
+              paymentLinkErrorCode: null,
+              version: current.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, current.id),
+                eq(billingInvoices.version, current.version),
+              ),
+            )
+            .returning();
+
+          if (!updated) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+          return presentInvoice(updated);
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.recordPayment",
+        description:
+          "Record a full or partial payment against a sent invoice with externalRef idempotency.",
+        permission: "billing:manage",
+        mutation: true,
+        riskTier: "external_effect",
+        agentInvocable: true,
+        alwaysRequireAgentApproval: true,
+        input: RecordBillingPayment,
+        output: RecordBillingPaymentResult,
+        touches: (_, out) => [
+          { module: "billing", type: "invoice", id: out.invoice.id },
+          { module: "crm", type: "company", id: out.invoice.companyId },
+        ],
+        authorize: async (_, ctx) => {
+          if (ctx.actor.kind === "service") {
+            if (ctx.actor.id !== BILLING_WEBHOOK_SERVICE) {
+              throw new ActionError(
+                "FORBIDDEN",
+                "Untrusted service actor for billing payment",
+              );
+            }
+            return;
+          }
+          await requireMemberWriter(ctx);
+        },
+        approvalSummary: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.invoiceId);
+          let warning: string | null = null;
+          if (
+            invoice.status === "draft" ||
+            invoice.status === "void" ||
+            invoice.status === "paid"
+          ) {
+            warning = `Invoice is ${invoice.status} and cannot accept payments.`;
+          } else if (
+            input.currency !== undefined &&
+            input.currency !== invoice.currency
+          ) {
+            warning = `Currency ${input.currency} does not match invoice currency ${invoice.currency}.`;
+          } else if (invoice.paidMinor + input.amountMinor > invoice.totalMinor) {
+            warning = "Payment amount exceeds remaining balance due.";
+          }
+          return {
+            record: { module: "billing", type: "invoice", id: invoice.id },
+            fields: [
+              { label: "Invoice", value: invoice.invoiceNumber },
+              {
+                label: "Amount",
+                value: formatMinorUnits(
+                  input.amountMinor,
+                  input.currency ?? invoice.currency,
+                ),
+              },
+              { label: "Method", value: input.method },
+              ...(input.externalRef
+                ? [{ label: "External ref", value: input.externalRef }]
+                : []),
+            ],
+            excerpt: input.note ? input.note.slice(0, 500) : null,
+            excerptCut: false,
+            warning: warning ? warning.slice(0, 300) : null,
+          };
+        },
+        handler: async (input, ctx) => {
+          if (input.externalRef) {
+            await ctx.tx.execute(
+              sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["billing_external_ref", ctx.organizationId, input.externalRef])}, 0))`,
+            );
+          }
+          const current = await loadInvoice(ctx, input.invoiceId, true);
+
+          if (input.externalRef) {
+            const [existingPayment] = await ctx.tx
+              .select()
+              .from(billingPayments)
+              .where(
+                and(
+                  eq(billingPayments.organizationId, ctx.organizationId),
+                  eq(billingPayments.externalRef, input.externalRef),
+                ),
+              )
+              .limit(1);
+            if (existingPayment) {
+              if (existingPayment.invoiceId !== current.id) {
+                throw new ActionError(
+                  "CONFLICT",
+                  "External payment reference belongs to another invoice",
+                );
+              }
+              return {
+                invoice: presentInvoice(current),
+                payment: presentPayment(existingPayment),
+                duplicate: true,
+              };
+            }
+          }
+
+          if (
+            current.status === "draft" ||
+            current.status === "void" ||
+            current.status === "paid"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              `Cannot record payment for ${current.status} invoice`,
+            );
+          }
+
+          if (
+            input.currency !== undefined &&
+            input.currency !== current.currency
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Payment currency does not match invoice currency",
+            );
+          }
+
+          if (
+            !Number.isSafeInteger(current.paidMinor + input.amountMinor) ||
+            current.paidMinor + input.amountMinor > current.totalMinor
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Payment amount exceeds remaining invoice balance",
+            );
+          }
+
+          const now = nowIso();
+          const receivedAt = input.receivedAt ?? now;
+          const nextPaidMinor = current.paidMinor + input.amountMinor;
+          const nextBalanceDueMinor = current.totalMinor - nextPaidMinor;
+          const nextStatus =
+            nextBalanceDueMinor === 0 ? "paid" : "partially_paid";
+          const nextPaidAt = nextBalanceDueMinor === 0 ? now : null;
+          const createdBy =
+            ctx.actor.kind === "user"
+              ? ctx.actor.id
+              : `${ctx.actor.kind}:${ctx.actor.id}`;
+
+          const [payment] = await ctx.tx
+            .insert(billingPayments)
+            .values({
+              organizationId: ctx.organizationId,
+              id: randomUUID(),
+              invoiceId: current.id,
+              amountMinor: input.amountMinor,
+              currency: current.currency,
+              method: input.method,
+              externalRef: input.externalRef ?? null,
+              note: input.note ?? null,
+              receivedAt,
+              createdBy,
+              createdAt: now,
+            })
+            .returning();
+
+          const [updated] = await ctx.tx
+            .update(billingInvoices)
+            .set({
+              paidMinor: nextPaidMinor,
+              balanceDueMinor: nextBalanceDueMinor,
+              status: nextStatus,
+              paidAt: nextPaidAt,
+              version: current.version + 1,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, current.id),
+                eq(billingInvoices.version, current.version),
+              ),
+            )
+            .returning();
+
+          if (!updated) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+
+          const invoiceView = presentInvoice(updated);
+          const paymentView = presentPayment(payment!);
+
+          await publish(
+            "billing.payment.recorded",
+            invoiceView.id,
+            {
+              paymentId: paymentView.id,
+              invoiceId: invoiceView.id,
+              invoiceNumber: invoiceView.invoiceNumber,
+              status: invoiceView.status,
+              amountMinor: paymentView.amountMinor,
+              paidMinor: invoiceView.paidMinor,
+              balanceDueMinor: invoiceView.balanceDueMinor,
+              currency: paymentView.currency,
+              method: paymentView.method,
+              version: invoiceView.version,
+            },
+            ctx,
+          );
+
+          if (invoiceView.status === "paid") {
+            await publish(
+              "billing.invoice.paid",
+              invoiceView.id,
+              {
+                invoiceId: invoiceView.id,
+                invoiceNumber: invoiceView.invoiceNumber,
+                companyId: invoiceView.companyId,
+                currency: invoiceView.currency,
+                totalMinor: invoiceView.totalMinor,
+                paidMinor: invoiceView.paidMinor,
+                version: invoiceView.version,
+              },
+              ctx,
+            );
+          }
+
+          return {
+            invoice: invoiceView,
+            payment: paymentView,
+            duplicate: false,
+          };
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.invoice.void",
+        description:
+          "Void an unpaid draft or sent invoice. Rejects paid or partially paid invoices.",
+        permission: "billing:manage",
+        mutation: true,
+        riskTier: "external_effect",
+        agentInvocable: true,
+        alwaysRequireAgentApproval: true,
+        input: VoidBillingInvoice,
+        output: BillingInvoiceView,
+        touches: invoiceTouches,
+        authorize: async (_, ctx) => requireMemberWriter(ctx),
+        approvalSummary: async (input, ctx) => {
+          const invoice = await loadInvoice(ctx, input.id);
+          let warning: string | null = null;
+          if (
+            invoice.status === "paid" ||
+            invoice.status === "void" ||
+            invoice.paidMinor > 0
+          ) {
+            warning =
+              "Paid, partially paid, or already voided invoices cannot be voided.";
+          }
+          return {
+            record: { module: "billing", type: "invoice", id: invoice.id },
+            fields: [
+              { label: "Invoice", value: invoice.invoiceNumber },
+              { label: "Status", value: invoice.status },
+              {
+                label: "Total",
+                value: formatMinorUnits(invoice.totalMinor, invoice.currency),
+              },
+            ],
+            excerpt: input.reason ? input.reason.slice(0, 500) : null,
+            excerptCut: false,
+            warning,
+          };
+        },
+        handler: async (input, ctx) => {
+          const current = await loadInvoice(ctx, input.id, true);
+          if (
+            current.status === "paid" ||
+            current.status === "void" ||
+            current.paidMinor > 0
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "Paid, partially paid, or already voided invoices cannot be voided",
+            );
+          }
+
+          const now = nowIso();
+          const [updated] = await ctx.tx
+            .update(billingInvoices)
+            .set({
+              status: "void",
+              voidedAt: now,
+              updatedAt: now,
+              ...(current.emailStatus === "queued"
+                ? { emailStatus: "none" as const }
+                : {}),
+              ...(current.paymentLinkStatus === "queued"
+                ? {
+                    paymentLinkStatus: "none" as const,
+                    paymentLinkLeaseToken: null,
+                    paymentLinkLeaseExpiresAt: null,
+                  }
+                : {}),
+              version: current.version + 1,
+            })
+            .where(
+              and(
+                eq(billingInvoices.organizationId, ctx.organizationId),
+                eq(billingInvoices.id, current.id),
+                eq(billingInvoices.version, current.version),
+              ),
+            )
+            .returning();
+
+          if (!updated) {
+            throw new ActionError(
+              "CONFLICT",
+              "Invoice changed; reload before continuing",
+            );
+          }
+
+          const view = presentInvoice(updated);
+          await publish(
+            "billing.invoice.voided",
+            view.id,
+            {
+              invoiceId: view.id,
+              invoiceNumber: view.invoiceNumber,
+              status: "void",
+              version: view.version,
+            },
+            ctx,
+          );
+          return view;
+        },
+      });
+    },
+  };
+}
+
+export const serverPlugin: ServerPlugin = createBillingServerPlugin();

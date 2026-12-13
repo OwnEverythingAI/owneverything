@@ -61,6 +61,10 @@ const baseRolePermissions: RolePermissions = {
     "support:write",
     "support:send",
     "support:manage",
+    "billing:read",
+    "billing:write",
+    "billing:send",
+    "billing:manage",
   ],
   editor: [
     "connection:read",
@@ -106,6 +110,9 @@ const baseRolePermissions: RolePermissions = {
     "support:read",
     "support:write",
     "support:send",
+    "billing:read",
+    "billing:write",
+    "billing:send",
   ],
   viewer: [
     "connection:read",
@@ -130,6 +137,7 @@ const baseRolePermissions: RolePermissions = {
     "activity:read",
     "project:read",
     "support:read",
+    "billing:read",
   ],
 };
 
