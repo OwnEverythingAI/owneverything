@@ -19,6 +19,7 @@ import {
   contactSuppressions,
   sendBarrierResolutions,
   workspaceReplayedSuppressions,
+  workspaceSuppressionMirrors,
 } from "../workspace/suppression-schema.ts";
 import { configurationRevisions } from "../configuration/schema.ts";
 import { companies, contacts, actionReceipts, actionFailures } from "./records.ts";
@@ -84,6 +85,7 @@ export const coreSchema = {
   workspaceNotificationDeliveries,
   sendBarrierResolutions,
   workspaceReplayedSuppressions,
+  workspaceSuppressionMirrors,
   managedAgents,
   managedAgentGrants,
   agentCredentials,

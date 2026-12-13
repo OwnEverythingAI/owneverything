@@ -33,6 +33,7 @@ import {
 import { billingInvoices } from "./schema.ts";
 import {
   billingConfiguration,
+  buildPaymentLinkRequestKey,
   formatMinorUnits,
   laterIso,
   LEASE_MARGIN_MS,
@@ -94,6 +95,7 @@ const AuthorizedPaymentLinkCreate = z.strictObject({
   amountMinor: z.number().int().positive(),
   currency: z.string().regex(/^[A-Z]{3}$/),
   description: z.string().min(1).max(300),
+  generation: z.number().int().nonnegative(),
   requestKey: z.string().min(1).max(200),
 });
 
@@ -265,6 +267,9 @@ export function installBillingWorkerActions(
     }
     if (invoice.status !== "sent" && invoice.status !== "partially_paid") {
       return { ok: false as const, code: "invalid_status" };
+    }
+    if (invoice.paymentLinkStatus === "failed") {
+      return { ok: false as const, code: "payment_link_failed" };
     }
     if (!invoice.recipientEmail) {
       return { ok: false as const, code: "missing_recipient" };
@@ -744,6 +749,12 @@ export function installBillingWorkerActions(
               paymentLinkLeaseToken: null,
               paymentLinkLeaseExpiresAt: null,
               paymentLinkErrorCode: "lease_expired",
+              ...(row.emailStatus === "queued"
+                ? {
+                    emailStatus: "blocked" as const,
+                    emailErrorCode: "payment_link_failed",
+                  }
+                : {}),
               version: row.version + 1,
               updatedAt: now,
             })
@@ -832,6 +843,12 @@ export function installBillingWorkerActions(
               paymentLinkLeaseToken: null,
               paymentLinkLeaseExpiresAt: null,
               paymentLinkErrorCode: check.code,
+              ...(row.emailStatus === "queued"
+                ? {
+                    emailStatus: "blocked" as const,
+                    emailErrorCode: "payment_link_failed",
+                  }
+                : {}),
               version: row.version + 1,
               updatedAt: now,
             })
@@ -935,8 +952,16 @@ export function installBillingWorkerActions(
         amountMinor: row.balanceDueMinor,
         currency: row.currency,
         description: `Invoice ${row.invoiceNumber}`,
+        generation: row.paymentLinkGeneration,
         requestKey:
-          row.paymentLinkRequestKey ?? `billing-pl-${row.id}-${input.leaseToken}`,
+          row.paymentLinkRequestKey ??
+          buildPaymentLinkRequestKey(
+            ctx.organizationId,
+            row.id,
+            row.balanceDueMinor,
+            row.currency,
+            row.paymentLinkGeneration,
+          ),
       });
       if (!parsed.success) {
         return { ok: false as const, code: "invalid_request" };
@@ -1057,6 +1082,12 @@ export function installBillingWorkerActions(
             paymentLinkLeaseToken: null,
             paymentLinkLeaseExpiresAt: null,
             paymentLinkErrorCode: code,
+            ...(row.emailStatus === "queued"
+              ? {
+                  emailStatus: "blocked" as const,
+                  emailErrorCode: "payment_link_failed",
+                }
+              : {}),
             version: row.version + 1,
             updatedAt: now,
           })
@@ -1068,7 +1099,10 @@ export function installBillingWorkerActions(
             ),
           );
       }
-      return { recorded: true, emailQueued: row.emailStatus === "queued" };
+      return {
+        recorded: true,
+        emailQueued: input.outcome === "created" && row.emailStatus === "queued",
+      };
     },
   });
 }
@@ -1500,12 +1534,55 @@ export async function runBillingPaymentLinkOnce(
           options.stripeApiBaseUrl,
         );
     const validated = StripePaymentLinkResponse.parse(link);
-    await call("billing.paymentLink.finish", {
-      ...claim,
-      outcome: "created",
-      providerId: validated.id,
-      url: validated.url,
-    });
+    try {
+      await call("billing.paymentLink.finish", {
+        ...claim,
+        outcome: "created",
+        providerId: validated.id,
+        url: validated.url,
+      });
+    } catch (finishError) {
+      if (finishError instanceof ActionError && finishError.code === "CONFLICT") {
+        // Invoice state or lease changed while creation was in flight.
+        // Only deactivate the Stripe link if the invoice is no longer eligible
+        // or moved to a newer paymentLinkGeneration; if our lease merely
+        // expired on the same generation, keep the link active so the retry
+        // reusing the same deterministic Idempotency-Key gets a live link.
+        if (!adapter && providerApiKey) {
+          const [latest] = await platform.db
+            .select({
+              status: billingInvoices.status,
+              paymentLinkGeneration: billingInvoices.paymentLinkGeneration,
+              paymentLinkProviderId: billingInvoices.paymentLinkProviderId,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.id, auth.invoiceId),
+              ),
+            )
+            .limit(1);
+          const shouldDeactivateOrphan =
+            !latest ||
+            latest.status === "void" ||
+            latest.status === "paid" ||
+            latest.paymentLinkGeneration !== auth.generation ||
+            (latest.paymentLinkProviderId !== null &&
+              latest.paymentLinkProviderId !== validated.id);
+          if (shouldDeactivateOrphan) {
+            await deactivateStripePaymentLink(
+              providerApiKey,
+              validated.id,
+              buildBoundedSignal(options.signal),
+              options.stripeApiBaseUrl,
+            ).catch(() => {});
+          }
+        }
+        return true;
+      }
+      throw finishError;
+    }
   } catch (error) {
     const code = coded.safeParse(error);
     await call("billing.paymentLink.finish", {

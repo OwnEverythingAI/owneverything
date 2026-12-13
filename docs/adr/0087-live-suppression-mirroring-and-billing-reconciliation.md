@@ -1,0 +1,35 @@
+# 0087. Live suppression mirroring, billing reconciliation, and custom module schema evolution
+
+- **Status:** Accepted
+- **Date:** 2026-12-13
+- **Extends:** ADR 0081 (Declarative Custom Modules), ADR 0084 (Send barrier and signed suppression reconciliation), ADR 0085 (Invoicing and billing module), ADR 0086 (Broadcast email campaigns and suppressions).
+
+## Context
+
+Hardening reviews of Custom Modules, Billing, and Broadcasts identified three operational gaps that matter once real workspaces run continuously on managed hosting:
+
+1. **Live-workspace opt-outs and database rollbacks.** ADR 0084 buffered suppressions while a workspace was frozen and replayed them on unfreeze or rollback via `workspace.suppression.reconcile`. However, an unsubscribe, hard bounce, or complaint recorded while a workspace is awake was persisted only inside the tenant database. A subsequent point-in-time database rollback could revert those rows without the Control Plane having a copy to replay.
+2. **Billing payment-link failure and unapplied webhook settlements.** When `billing.invoice.send` requested a hosted payment link and link creation failed, the invoice email worker still sent the email without a payment link. Additionally, if a customer paid a stale or voided link (or overpaid after a manual partial payment), the webhook rejected the settlement with HTTP 409 without storing a reconciliation record, and retrying after a payment-link lease expiry minted a new Stripe idempotency key.
+3. **Custom module schema evolution.** Removing a select option, changing a field type, or marking a field required blocked unrelated edits (such as title or status changes) on legacy records, and changing `statusField` left the indexed `status` column stale on existing rows.
+
+## Decision
+
+1. **`SuppressionMirrorPort` and isolated durable live-mirroring queue.**
+   - `@owneverything/contracts` defines the optional `SuppressionMirrorPort` (`"suppressions.mirror"`) and `SuppressionMirrorHttpBody` / `SuppressionMirrorHttpResult` contracts.
+   - `workspacePlugin` subscribes to `workspace.suppression.added` (skipping events emitted by service actor `suppression:reconcile` to prevent replay loops). When `SuppressionMirrorPort` is provided, the subscriber only enqueues `(organization_id, suppression_id)` into the isolated `workspace_suppression_mirrors` table via service-only `workspace.suppressionMirror.enqueue` (zero PII in outbox or queue, zero HTTP in the outbox transaction, and enqueue errors are caught so co-subscribers such as broadcasts sync are never blocked or dead-lettered).
+   - A dedicated `"suppression-mirror"` worker loop (`runSuppressionMirrorOnce`) claims due rows in short DB transactions, loads `contact_suppressions` and calls `SuppressionMirrorPort.mirrorSuppressions` strictly outside any DB transaction (filtering to active compliance email suppressions whose targets pass reconcile-grade validation), and retries transient errors with exponential backoff up to 8 attempts.
+   - `@owneverything/host/server` provides `createControlPlaneSuppressionMirrorPlugin`, explicitly gated on `OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED=1` alongside `OWNEVERYTHING_CONTROL_PLANE_URL` and `OWNEVERYTHING_TICK_SECRET`, with boot-safe outbound URL validation. Requests are signed with domain-separated `v2` timestamped HMAC (`context: "suppression-mirror"`) to `POST /api/internal/suppressions/mirror`, where the Control Plane stores encrypted targets with `replayedAt` populated (or `null` if a send barrier is already armed so an in-flight reconciliation drain replays them before clearing).
+2. **Billing reconciliation, link-failure gating, and deterministic idempotency keys.**
+   - `modules/billing` adds `billing_unapplied_payments` (`billing.payment.recordUnapplied`, `billing.unappliedPayment.list`, `billing.unappliedPayment.resolve`, metadata-only `billing.payment.unapplied` / `billing.payment.unappliedResolved`, and an open unapplied-payments panel in `modules/billing/src/web.tsx`) so verified inbound webhook settlements that conflict with invoice business state (`invoice_void`, `invoice_paid`, `invoice_draft`, `invoice_not_found`, `amount_exceeds_balance`, `currency_mismatch`, `external_ref_mismatch`, identified via structured `ActionError.details.unappliedReason`) are durably recorded idempotently instead of dropped on HTTP 409, while transient concurrency conflicts still return 409 for provider retry.
+   - If an invoice becomes void/paid or advances `paymentLinkGeneration` while a Stripe payment link creation call is in flight and `billing.paymentLink.finish` conflicts, the worker deactivates the orphaned Stripe payment link best-effort; if the conflict was solely a lease expiry on the same generation, the link stays active so the deterministic idempotency-key retry receives a live link.
+   - Whenever payment-link creation fails (`failed` / `lease_expired` / ineligible) while an invoice email is queued, `emailStatus` transitions atomically to `blocked` (`emailErrorCode: "payment_link_failed"`) and the email worker refuses to send without the requested link until the invoice is explicitly resent (or retried and resent).
+   - `billing_invoices.payment_link_generation` plus `buildPaymentLinkRequestKey` derive deterministic Stripe idempotency keys from `(organizationId, invoiceId, balanceDueMinor, currency, generation)`, keeping the exact same key across `lease_expired` retries and incrementing generation only on superseded/cancelled links or non-ambiguous failures.
+3. **Custom module schema evolution.**
+   - `validateCustomRecordData` accepts `touchedKeys`, derived server-side in `workspace.customModule.record.update` by diffing incoming values against stored values (so both sparse API updates and full-form UI edits preserve untouched legacy values after schema evolution while strictly validating modified fields).
+   - `workspace.customModule.update` locks the module row `FOR UPDATE` (serialized against `record.create` / `record.update` row locks) and atomically re-syncs `workspace_custom_records.status` and bumps `version` on rows whose status changes whenever `statusField` changes or is cleared.
+
+## Consequences
+
+- Once mirrored asynchronously to the Control Plane buffer (within the retry window), live compliance suppressions are replayed across tenant database rollbacks without blocking the outbox or placing email addresses in outbox payloads. If a rollback occurs before asynchronous delivery completes or after dead-letter exhaustion, that unsent suppression is not in the Control Plane buffer; conversely, a suppression revoked locally after mirroring may be re-asserted if a rollback reverts the contact row (fail-closed for compliance).
+- Verified Stripe webhooks that conflict with invoice business state are durably surfaced in the Billing UI for operator resolution instead of disappearing silently, invoice emails never race past failed payment-link creation, and lease-expiry retries remain idempotent at Stripe.
+- Owners can evolve custom module schemas and switch `statusField` without breaking full-form edits or racing concurrent record writes.

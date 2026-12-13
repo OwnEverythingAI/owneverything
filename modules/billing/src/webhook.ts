@@ -1,6 +1,10 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
-import { BillingCurrency, BillingPaymentMethod } from "@owneverything/contracts";
+import {
+  BillingCurrency,
+  BillingPaymentMethod,
+  BillingUnappliedPaymentReason,
+} from "@owneverything/contracts";
 import {
   ActionError,
   isAppEnabled,
@@ -41,6 +45,26 @@ const RecordPaymentOutcome = z.object({
     status: z.string(),
   }),
 });
+
+const RecordUnappliedOutcome = z.object({
+  duplicate: z.boolean(),
+  unappliedPayment: z.object({
+    id: z.uuid(),
+    invoiceId: z.uuid().nullable(),
+    reason: BillingUnappliedPaymentReason,
+  }),
+});
+
+function extractUnappliedReason(
+  error: ActionError,
+): BillingUnappliedPaymentReason | null {
+  const structured = BillingUnappliedPaymentReason.safeParse(
+    error.details?.["unappliedReason"],
+  );
+  if (structured.success) return structured.data;
+  if (error.code === "NOT_FOUND") return "invoice_not_found";
+  return null;
+}
 
 const reply = (status: number, body: object) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
@@ -353,6 +377,55 @@ export function createBillingWebhookHandler(
         status: outcome.invoice.status,
       });
     } catch (error) {
+      const reason =
+        error instanceof ActionError &&
+        (error.code === "CONFLICT" || error.code === "NOT_FOUND")
+          ? extractUnappliedReason(error)
+          : null;
+      if (reason) {
+        const unappliedKey = `billing.webhook.unapplied:${config.organizationId}:${createHash("sha256").update(raw).digest("hex")}`;
+        try {
+          const unapplied = RecordUnappliedOutcome.parse(
+            await platform.runtime.execute(
+              "billing.payment.recordUnapplied",
+              {
+                invoiceId: settlement.invoiceId,
+                externalRef: settlement.externalRef,
+                amountMinor: settlement.amountMinor,
+                currency: settlement.currency,
+                method: settlement.method ?? "card",
+                reason,
+                ...(settlement.receivedAt
+                  ? { receivedAt: settlement.receivedAt }
+                  : {}),
+              },
+              principal,
+              unappliedKey,
+            ),
+          );
+          return reply(200, {
+            ok: true,
+            unapplied: true,
+            duplicate: unapplied.duplicate,
+            unappliedPaymentId: unapplied.unappliedPayment.id,
+            invoiceId: unapplied.unappliedPayment.invoiceId,
+            reason: unapplied.unappliedPayment.reason,
+          });
+        } catch (unappliedError) {
+          if (unappliedError instanceof ActionError) {
+            const status = {
+              NOT_FOUND: 404,
+              FORBIDDEN: 403,
+              CONFLICT: 409,
+              INVALID_INPUT: 400,
+            }[unappliedError.code];
+            return reply(status, { error: unappliedError.message });
+          }
+          return reply(503, {
+            error: "Unapplied payment could not be recorded; retry",
+          });
+        }
+      }
       if (error instanceof ActionError) {
         const status = {
           NOT_FOUND: 404,

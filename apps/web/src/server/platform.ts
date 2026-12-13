@@ -17,7 +17,9 @@ import {
 import {
   corePlugins,
   createCloudScriptRunnerPlugin,
+  createControlPlaneSuppressionMirrorPlugin,
   createPlatform as createHostPlatform,
+  resolveControlPlaneSuppressionMirrorConfig,
   resolveUnsubscribeSecret,
   slackApprovalDeliveryPlugin,
 } from "@owneverything/host/server";
@@ -371,6 +373,8 @@ export function createDefaultPlugins(
   const agentMailApiUrl = env["OWNEVERYTHING_AGENTMAIL_API_URL"]?.trim();
   const approvalsInboxUrl = safePublicUrl(rawPublicUrl, "/approvals");
   const oauthBrokerConfig = resolveOAuthBrokerConfig(env);
+  const suppressionMirrorConfig =
+    resolveControlPlaneSuppressionMirrorConfig(env);
   const sandboxUrl = env["OWNEVERYTHING_SANDBOX_URL"]?.trim();
   const sandboxToken = env["OWNEVERYTHING_SANDBOX_TOKEN"]?.trim();
   const allowInsecureSandboxHttp =
@@ -495,6 +499,7 @@ export function createDefaultPlugins(
         : undefined,
     ),
     nangoOAuthBrokerPlugin(oauthBrokerConfig),
+    createControlPlaneSuppressionMirrorPlugin(suppressionMirrorConfig),
     createCloudScriptRunnerPlugin({
       ...(sandboxUrl ? { endpointUrl: sandboxUrl } : {}),
       ...(sandboxToken ? { token: sandboxToken } : {}),

@@ -67,8 +67,12 @@ export {
   BufferedSuppressionItem,
   ReconcileSuppressionsInput,
   ReconcileSuppressionsResult,
+  SuppressionMirrorHttpBody,
+  SuppressionMirrorHttpResult,
+  SuppressionMirrorPort,
   SuppressionReconcileHttpBody,
   SuppressionReplayPort,
+  type SuppressionMirrorAdapter,
   type SuppressionReplayAdapter,
 } from "./suppressions.ts";
 export * from "./outbound.ts";

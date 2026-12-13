@@ -45,6 +45,15 @@ export {
   type SuppressionReconcileHandlerOptions,
 } from "./suppressions.ts";
 export {
+  DEFAULT_SUPPRESSION_MIRROR_TIMEOUT_MS,
+  SUPPRESSION_MIRROR_SIGNATURE_CONTEXT,
+  controlPlaneSuppressionMirrorManifest,
+  createControlPlaneSuppressionMirrorAdapter,
+  createControlPlaneSuppressionMirrorPlugin,
+  resolveControlPlaneSuppressionMirrorConfig,
+  type ControlPlaneSuppressionMirrorConfig,
+} from "./suppression-mirror.ts";
+export {
   MAX_UNSUBSCRIBE_BODY_BYTES,
   PUBLIC_UNSUBSCRIBE_SERVICE,
   handlePublicUnsubscribe,

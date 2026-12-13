@@ -182,6 +182,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "capture:ingest",
   "capture:confirm",
   "suppression:reconcile",
+  "suppression:mirror",
   "email:dispatch",
   "outbound:run",
 ];

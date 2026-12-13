@@ -3,17 +3,24 @@ import { fileURLToPath } from "node:url";
 import { and, desc, eq, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  BillingCurrency,
   BillingInvoiceDetailView,
   BillingInvoicePage,
   BillingInvoiceSummaryView,
   BillingInvoiceView,
+  BillingPaymentMethod,
   BillingPaymentView,
+  BillingUnappliedPaymentPage,
+  BillingUnappliedPaymentReason,
+  BillingUnappliedPaymentView,
   CreateBillingInvoice,
   CreateBillingPaymentLink,
   GetBillingInvoice,
   ListBillingInvoices,
+  ListBillingUnappliedPayments,
   PaymentsProviderPort,
   RecordBillingPayment,
+  ResolveBillingUnappliedPayment,
   SendBillingInvoice,
   UpdateBillingInvoice,
   VoidBillingInvoice,
@@ -41,10 +48,12 @@ import {
   billingCounters,
   billingInvoices,
   billingPayments,
+  billingUnappliedPayments,
 } from "./schema.ts";
 import {
   addDaysToIsoDate,
   billingConfiguration,
+  buildPaymentLinkRequestKey,
   computeLineItems,
   eventPublisher,
   formatMinorUnits,
@@ -54,6 +63,7 @@ import {
   presentInvoice,
   presentInvoiceDetail,
   presentPayment,
+  presentUnappliedPayment,
   todayIsoDate,
   type BillingServerPluginConfig,
   type InvoiceRow,
@@ -925,6 +935,21 @@ export function createBillingServerPlugin(
             current.balanceDueMinor > 0;
           const now = nowIso();
           const nextStatus = current.status === "draft" ? "sent" : current.status;
+          const nextLinkGeneration =
+            queuePaymentLink &&
+            current.paymentLinkStatus === "failed" &&
+            current.paymentLinkErrorCode !== "lease_expired"
+              ? current.paymentLinkGeneration + 1
+              : current.paymentLinkGeneration;
+          const nextLinkRequestKey = queuePaymentLink
+            ? buildPaymentLinkRequestKey(
+                ctx.organizationId,
+                current.id,
+                current.balanceDueMinor,
+                current.currency,
+                nextLinkGeneration,
+              )
+            : null;
 
           const [updated] = await ctx.tx
             .update(billingInvoices)
@@ -942,7 +967,8 @@ export function createBillingServerPlugin(
               ...(queuePaymentLink
                 ? {
                     paymentLinkStatus: "queued" as const,
-                    paymentLinkRequestKey: randomUUID(),
+                    paymentLinkGeneration: nextLinkGeneration,
+                    paymentLinkRequestKey: nextLinkRequestKey,
                     paymentLinkAttemptedByActorKind: actor.kind,
                     paymentLinkAttemptedByActorId: actor.id,
                     paymentLinkLeaseToken: null,
@@ -952,7 +978,11 @@ export function createBillingServerPlugin(
                 : !shouldCreateLink && current.paymentLinkStatus !== "created"
                   ? {
                       paymentLinkStatus: "none" as const,
+                      paymentLinkGeneration: current.paymentLinkGeneration + 1,
                       paymentLinkRequestKey: null,
+                      paymentLinkLeaseToken: null,
+                      paymentLinkLeaseExpiresAt: null,
+                      paymentLinkErrorCode: null,
                     }
                   : {}),
               version: current.version + 1,
@@ -1103,11 +1133,24 @@ export function createBillingServerPlugin(
           }
 
           const now = nowIso();
+          const nextLinkGeneration =
+            current.paymentLinkStatus === "failed" &&
+            current.paymentLinkErrorCode !== "lease_expired"
+              ? current.paymentLinkGeneration + 1
+              : current.paymentLinkGeneration;
+          const nextLinkRequestKey = buildPaymentLinkRequestKey(
+            ctx.organizationId,
+            current.id,
+            current.balanceDueMinor,
+            current.currency,
+            nextLinkGeneration,
+          );
           const [updated] = await ctx.tx
             .update(billingInvoices)
             .set({
               paymentLinkStatus: "queued",
-              paymentLinkRequestKey: randomUUID(),
+              paymentLinkGeneration: nextLinkGeneration,
+              paymentLinkRequestKey: nextLinkRequestKey,
               paymentLinkAttemptedByActorKind: actor.kind,
               paymentLinkAttemptedByActorId: actor.id,
               paymentLinkLeaseToken: null,
@@ -1228,6 +1271,7 @@ export function createBillingServerPlugin(
                 throw new ActionError(
                   "CONFLICT",
                   "External payment reference does not match the recorded payment",
+                  { unappliedReason: "external_ref_mismatch" },
                 );
               }
               return {
@@ -1253,9 +1297,16 @@ export function createBillingServerPlugin(
             current.status === "void" ||
             current.status === "paid"
           ) {
+            const unappliedReason =
+              current.status === "void"
+                ? "invoice_void"
+                : current.status === "draft"
+                  ? "invoice_draft"
+                  : "invoice_paid";
             throw new ActionError(
               "CONFLICT",
               `Cannot record payment for ${current.status} invoice`,
+              { unappliedReason },
             );
           }
 
@@ -1266,6 +1317,7 @@ export function createBillingServerPlugin(
             throw new ActionError(
               "CONFLICT",
               "Payment currency does not match invoice currency",
+              { unappliedReason: "currency_mismatch" },
             );
           }
 
@@ -1276,11 +1328,14 @@ export function createBillingServerPlugin(
             throw new ActionError(
               "CONFLICT",
               "Payment amount exceeds remaining invoice balance",
+              { unappliedReason: "amount_exceeds_balance" },
             );
           }
 
           const now = nowIso();
-          const receivedAt = input.receivedAt ?? now;
+          const receivedAt = input.receivedAt
+            ? new Date(input.receivedAt).toISOString()
+            : now;
           const nextPaidMinor = current.paidMinor + input.amountMinor;
           const nextBalanceDueMinor = current.totalMinor - nextPaidMinor;
           const nextStatus =
@@ -1318,6 +1373,7 @@ export function createBillingServerPlugin(
               paymentLinkUrl: null,
               paymentLinkStatus: "none",
               paymentLinkProviderId: null,
+              paymentLinkGeneration: current.paymentLinkGeneration + 1,
               paymentLinkRequestKey: null,
               paymentLinkLeaseToken: null,
               paymentLinkLeaseExpiresAt: null,
@@ -1469,6 +1525,7 @@ export function createBillingServerPlugin(
               paymentLinkUrl: null,
               paymentLinkStatus: "none",
               paymentLinkProviderId: null,
+              paymentLinkGeneration: current.paymentLinkGeneration + 1,
               paymentLinkRequestKey: null,
               paymentLinkLeaseToken: null,
               paymentLinkLeaseExpiresAt: null,
@@ -1503,6 +1560,274 @@ export function createBillingServerPlugin(
               invoiceNumber: view.invoiceNumber,
               status: "void",
               version: view.version,
+            },
+            ctx,
+          );
+          return view;
+        },
+      });
+
+      const RecordUnappliedPaymentInput = z.strictObject({
+        invoiceId: z.uuid().nullable(),
+        externalRef: z.string().trim().min(1).max(200),
+        amountMinor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+        currency: BillingCurrency,
+        method: BillingPaymentMethod.default("card"),
+        reason: BillingUnappliedPaymentReason,
+        receivedAt: z.iso.datetime({ offset: true }).optional(),
+      });
+
+      const RecordUnappliedPaymentResult = z.strictObject({
+        unappliedPayment: BillingUnappliedPaymentView,
+        duplicate: z.boolean(),
+      });
+
+      actions.register("billing", {
+        name: "billing.payment.recordUnapplied",
+        description:
+          "Service-only: persist a verified inbound webhook payment that could not be applied to an invoice for operator reconciliation.",
+        permission: "billing:manage",
+        mutation: true,
+        riskTier: "admin",
+        agentInvocable: false,
+        personalAiCallable: false,
+        input: RecordUnappliedPaymentInput,
+        output: RecordUnappliedPaymentResult,
+        touches: (_, out) => [
+          {
+            module: "billing",
+            type: "unapplied_payment",
+            id: out.unappliedPayment.id,
+          },
+          ...(out.unappliedPayment.invoiceId
+            ? [
+                {
+                  module: "billing",
+                  type: "invoice",
+                  id: out.unappliedPayment.invoiceId,
+                },
+              ]
+            : []),
+        ],
+        authorize: async (_, ctx) => {
+          if (
+            ctx.actor.kind !== "service" ||
+            ctx.actor.id !== BILLING_WEBHOOK_SERVICE
+          ) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Billing webhook service required",
+            );
+          }
+        },
+        handler: async (input, ctx) => {
+          await ctx.tx.execute(
+            sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["billing_unapplied_ref", ctx.organizationId, input.externalRef])}, 0))`,
+          );
+
+          const [existing] = await ctx.tx
+            .select()
+            .from(billingUnappliedPayments)
+            .where(
+              and(
+                eq(billingUnappliedPayments.organizationId, ctx.organizationId),
+                eq(billingUnappliedPayments.externalRef, input.externalRef),
+              ),
+            )
+            .limit(1);
+
+          if (existing) {
+            if (
+              existing.invoiceId !== input.invoiceId ||
+              existing.amountMinor !== input.amountMinor ||
+              existing.currency !== input.currency
+            ) {
+              throw new ActionError(
+                "CONFLICT",
+                "External payment reference conflicts with an existing unapplied payment",
+              );
+            }
+            return {
+              unappliedPayment: presentUnappliedPayment(existing),
+              duplicate: true,
+            };
+          }
+
+          const now = nowIso();
+          const receivedAt = input.receivedAt
+            ? new Date(input.receivedAt).toISOString()
+            : now;
+          const [inserted] = await ctx.tx
+            .insert(billingUnappliedPayments)
+            .values({
+              organizationId: ctx.organizationId,
+              id: randomUUID(),
+              invoiceId: input.invoiceId,
+              externalRef: input.externalRef,
+              amountMinor: input.amountMinor,
+              currency: input.currency,
+              method: input.method,
+              reason: input.reason,
+              status: "open",
+              resolutionNote: null,
+              receivedAt,
+              createdAt: now,
+              updatedAt: now,
+              resolvedAt: null,
+              resolvedBy: null,
+            })
+            .returning();
+
+          const view = presentUnappliedPayment(inserted!);
+          await publish(
+            "billing.payment.unapplied",
+            view.id,
+            {
+              unappliedPaymentId: view.id,
+              invoiceId: view.invoiceId,
+              amountMinor: view.amountMinor,
+              currency: view.currency,
+              method: view.method,
+              reason: view.reason,
+            },
+            ctx,
+          );
+          return {
+            unappliedPayment: view,
+            duplicate: false,
+          };
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.unappliedPayment.list",
+        description:
+          "List unapplied inbound payments awaiting reconciliation or already resolved.",
+        permission: "billing:read",
+        mutation: false,
+        riskTier: "read",
+        agentInvocable: false,
+        personalAiCallable: false,
+        input: ListBillingUnappliedPayments,
+        output: BillingUnappliedPaymentPage,
+        authorize: async (_, ctx) => requireMemberReader(ctx),
+        handler: async (input, ctx) => {
+          let cursorClause: ReturnType<typeof or> | undefined;
+          if (input.cursor) {
+            const match = CURSOR_PATTERN.exec(input.cursor);
+            if (!match) {
+              throw new ActionError("INVALID_INPUT", "Invalid pagination cursor");
+            }
+            const [, receivedAt, id] = match;
+            cursorClause = or(
+              lt(billingUnappliedPayments.receivedAt, receivedAt!),
+              and(
+                eq(billingUnappliedPayments.receivedAt, receivedAt!),
+                lt(billingUnappliedPayments.id, id!),
+              ),
+            );
+          }
+
+          const rows = await ctx.tx
+            .select()
+            .from(billingUnappliedPayments)
+            .where(
+              and(
+                eq(billingUnappliedPayments.organizationId, ctx.organizationId),
+                input.status
+                  ? eq(billingUnappliedPayments.status, input.status)
+                  : undefined,
+                input.invoiceId
+                  ? eq(billingUnappliedPayments.invoiceId, input.invoiceId)
+                  : undefined,
+                cursorClause,
+              ),
+            )
+            .orderBy(
+              desc(billingUnappliedPayments.receivedAt),
+              desc(billingUnappliedPayments.id),
+            )
+            .limit(input.limit + 1);
+
+          const hasMore = rows.length > input.limit;
+          const pageRows = hasMore ? rows.slice(0, input.limit) : rows;
+          const last = pageRows[pageRows.length - 1];
+          const nextCursor =
+            hasMore && last ? `${last.receivedAt}~${last.id}` : null;
+
+          return {
+            rows: pageRows.map(presentUnappliedPayment),
+            nextCursor,
+          };
+        },
+      });
+
+      actions.register("billing", {
+        name: "billing.unappliedPayment.resolve",
+        description:
+          "Mark an unapplied inbound payment as resolved after refund or manual reconciliation.",
+        permission: "billing:manage",
+        mutation: true,
+        riskTier: "admin",
+        agentInvocable: false,
+        personalAiCallable: false,
+        input: ResolveBillingUnappliedPayment,
+        output: BillingUnappliedPaymentView,
+        touches: (_, out) => [
+          { module: "billing", type: "unapplied_payment", id: out.id },
+        ],
+        authorize: async (_, ctx) => requireMemberWriter(ctx),
+        handler: async (input, ctx) => {
+          const [existing] = await ctx.tx
+            .select()
+            .from(billingUnappliedPayments)
+            .where(
+              and(
+                eq(billingUnappliedPayments.organizationId, ctx.organizationId),
+                eq(billingUnappliedPayments.id, input.id),
+              ),
+            )
+            .for("update");
+          if (!existing) {
+            throw new ActionError(
+              "NOT_FOUND",
+              "Unapplied payment is not available in this workspace",
+            );
+          }
+          if (existing.status === "resolved") {
+            return presentUnappliedPayment(existing);
+          }
+          const now = nowIso();
+          const resolvedBy =
+            ctx.actor.kind === "user"
+              ? ctx.actor.id
+              : `${ctx.actor.kind}:${ctx.actor.id}`;
+          const [updated] = await ctx.tx
+            .update(billingUnappliedPayments)
+            .set({
+              status: "resolved",
+              resolutionNote: input.resolutionNote,
+              resolvedAt: now,
+              resolvedBy,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(billingUnappliedPayments.organizationId, ctx.organizationId),
+                eq(billingUnappliedPayments.id, existing.id),
+              ),
+            )
+            .returning();
+          const view = presentUnappliedPayment(updated!);
+          await publish(
+            "billing.payment.unappliedResolved",
+            view.id,
+            {
+              unappliedPaymentId: view.id,
+              invoiceId: view.invoiceId,
+              amountMinor: view.amountMinor,
+              currency: view.currency,
+              reason: view.reason,
             },
             ctx,
           );

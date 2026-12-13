@@ -9,6 +9,8 @@ import {
   BillingInvoiceDetailView,
   BillingInvoicePage,
   BillingInvoiceView,
+  BillingUnappliedPaymentPage,
+  BillingUnappliedPaymentView,
   EmailOutboundPort,
   PaymentsProviderPort,
   PendingApprovalOutcome,
@@ -2794,6 +2796,645 @@ test(
       else process.env["OWNEVERYTHING_SEND_BARRIER"] = prevBarrier2;
       if (prevBarrierToken2 === undefined) delete process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"];
       else process.env["OWNEVERYTHING_SEND_BARRIER_TOKEN"] = prevBarrierToken2;
+    }
+  },
+);
+
+test(
+  "hardening: unapplied webhook reconciliation (B2), link failure blocks email send (H1), stable idempotency key across lease expiry (M1), and orphan link deactivation",
+  { skip },
+  async () => {
+    const org = `org-billing-harden-${randomUUID().slice(0, 8)}`;
+    const ownerId = `owner-${randomUUID().slice(0, 8)}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const ownerPrincipal: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    const companyId = randomUUID();
+    await connection.db.insert(companies).values({
+      organizationId: org,
+      id: companyId,
+      name: "Hardening Co",
+    });
+
+    // Mock Stripe HTTP server capturing Idempotency-Key and deactivation calls
+    let failNextStripeCreate = false;
+    let voidInvoiceOnNextLinkCreate: { id: string } | null = null;
+    let onNextCreatePaymentLink: (() => Promise<void>) | null = null;
+    const stripePriceIdempotencyKeys: string[] = [];
+    const stripeLinkIdempotencyKeys: string[] = [];
+    const deactivatedLinkIds: string[] = [];
+    let stripeLinkCounter = 0;
+
+    let runtimeRef: ActionRuntime | null = null;
+    const stripeServer = createServer(async (req: IncomingMessage, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const url = req.url ?? "";
+      const idemKey = String(req.headers["idempotency-key"] ?? "");
+
+      if (req.method === "POST" && url === "/v1/prices") {
+        stripePriceIdempotencyKeys.push(idemKey);
+        if (failNextStripeCreate) {
+          failNextStripeCreate = false;
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "Bad gateway" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: `price_${stripePriceIdempotencyKeys.length}` }));
+        return;
+      }
+
+      if (req.method === "POST" && url === "/v1/payment_links") {
+        stripeLinkIdempotencyKeys.push(idemKey);
+        stripeLinkCounter += 1;
+        const plId = `plink_harden_${stripeLinkCounter}`;
+        if (voidInvoiceOnNextLinkCreate && runtimeRef) {
+          const targetId = voidInvoiceOnNextLinkCreate.id;
+          voidInvoiceOnNextLinkCreate = null;
+          await runtimeRef.execute(
+            "billing.invoice.void",
+            { id: targetId, reason: "Voided mid-flight" },
+            ownerPrincipal,
+            randomUUID(),
+          );
+        }
+        if (onNextCreatePaymentLink) {
+          const hook = onNextCreatePaymentLink;
+          onNextCreatePaymentLink = null;
+          await hook();
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: plId,
+            url: `https://buy.stripe.test/${plId}`,
+          }),
+        );
+        return;
+      }
+
+      const deactivateMatch = /^\/v1\/payment_links\/([^/]+)$/.exec(url);
+      if (req.method === "POST" && deactivateMatch) {
+        deactivatedLinkIds.push(decodeURIComponent(deactivateMatch[1]!));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: deactivateMatch[1], active: false }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => stripeServer.listen(0, "127.0.0.1", resolve));
+    const stripePort = (stripeServer.address() as AddressInfo).port;
+    const stripeApiBaseUrl = `http://127.0.0.1:${stripePort}`;
+
+    try {
+      const sentEmails: OutboundEmail[] = [];
+      const emailPort: EmailOutbound = {
+        provider: "custom",
+        async send(req) {
+          sentEmails.push(req.message);
+          return {
+            status: "sent" as const,
+            providerMessageId: `msg_${sentEmails.length}`,
+            internetMessageId: `<msg_${sentEmails.length}@example.test>`,
+            providerThreadId: null,
+          };
+        },
+      };
+
+      const platform = createPlatform(connection.db, {
+        emailPort,
+        stripeApiBaseUrl,
+      });
+      runtimeRef = platform.runtime;
+      await setWorkspaceAppEnabled(connection.db, org, "billing", true);
+      const webhookSecret = `whsec_${randomBytes(16).toString("hex")}`;
+      await platform.runtime.execute(
+        "workspace.app.configure",
+        {
+          appId: "billing",
+          config: { emailFromAddress: "billing@example.test" },
+          secrets: {
+            emailApiKey: "mail_key_harden",
+            providerApiKey: "sk_test_harden",
+            providerWebhookSecret: webhookSecret,
+          },
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      await platform.runtime.execute(
+        "workspace.email.sender.register",
+        {
+          senderKey: "billing:default",
+          module: "billing",
+          fromAddress: "billing@example.test",
+          mailLane: "transactional",
+          providerKind: "custom",
+          transport: "email.outbound",
+        },
+        ownerPrincipal,
+        randomUUID(),
+      );
+
+      const emailLoop = platform.workers.list().find((w) => w.id === "email-deliveries")!;
+      const linkLoop = platform.workers.list().find((w) => w.id === "payment-links")!;
+      const abort = new AbortController();
+
+      // 1. H1: When createPaymentLink fails, emailStatus becomes "blocked" (payment_link_failed) and NO email is sent.
+      const invFailLink = BillingInvoiceView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.create",
+          {
+            companyId,
+            currency: "USD",
+            recipientEmail: "h1@example.test",
+            lineItems: [{ description: "Plan", quantity: 1, unitAmountMinor: 5000 }],
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invFailLink.id, createPaymentLink: true },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      failNextStripeCreate = true;
+      await linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      });
+      const afterLinkFail = BillingInvoiceDetailView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.get",
+          { id: invFailLink.id },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(afterLinkFail.paymentLinkStatus, "failed");
+      assert.equal(afterLinkFail.emailStatus, "blocked");
+      const [failDbRow] = await connection.db
+        .select({ emailErrorCode: billingInvoices.emailErrorCode })
+        .from(billingInvoices)
+        .where(
+          and(
+            eq(billingInvoices.organizationId, org),
+            eq(billingInvoices.id, invFailLink.id),
+          ),
+        );
+      assert.equal(failDbRow?.emailErrorCode, "payment_link_failed");
+      assert.equal(
+        await emailLoop.runOnce({
+          db: connection.db,
+          runtime: platform.runtime,
+          ports: platform.ports,
+          organizationId: org,
+          signal: abort.signal,
+        }),
+        false,
+      );
+      assert.equal(sentEmails.length, 0);
+
+      // Explicitly resending with createPaymentLink: false clears failed link state and sends email.
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invFailLink.id, createPaymentLink: false },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      assert.equal(
+        await emailLoop.runOnce({
+          db: connection.db,
+          runtime: platform.runtime,
+          ports: platform.ports,
+          organizationId: org,
+          signal: abort.signal,
+        }),
+        true,
+      );
+      assert.equal(sentEmails.length, 1);
+
+      // 2. M1: Lease expiry + retry reuses the EXACT same deterministic Stripe Idempotency-Key;
+      //        after partial payment, new link uses a distinct Idempotency-Key.
+      const invIdem = BillingInvoiceView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.create",
+          {
+            companyId,
+            currency: "USD",
+            recipientEmail: "m1@example.test",
+            lineItems: [{ description: "Retainer", quantity: 1, unitAmountMinor: 10000 }],
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invIdem.id, createPaymentLink: true },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const linkPrincipal: Principal = {
+        organizationId: org,
+        actor: { kind: "service", id: BILLING_PAYMENT_LINK_WORKER },
+        permissions: ["billing:mail"],
+      };
+      const firstClaim = (await platform.runtime.execute(
+        "billing.paymentLink.claim",
+        {},
+        linkPrincipal,
+        randomUUID(),
+      )) as { claim: { id: string; leaseToken: string; version: number; kind: "create" } };
+      const firstAuth = (await platform.runtime.execute(
+        "billing.paymentLink.authorize",
+        firstClaim.claim,
+        linkPrincipal,
+      )) as { ok: true; requestKey: string };
+      assert.ok(firstAuth.requestKey.startsWith("billing-pl-"));
+
+      // Expire the lease -> claim marks link failed(lease_expired) AND blocks queued email
+      await connection.db
+        .update(billingInvoices)
+        .set({ paymentLinkLeaseExpiresAt: new Date(Date.now() - 60_000).toISOString() })
+        .where(
+          and(
+            eq(billingInvoices.organizationId, org),
+            eq(billingInvoices.id, invIdem.id),
+          ),
+        );
+      await platform.runtime.execute(
+        "billing.paymentLink.claim",
+        {},
+        linkPrincipal,
+        randomUUID(),
+      );
+      const [expiredRow] = await connection.db
+        .select({
+          paymentLinkStatus: billingInvoices.paymentLinkStatus,
+          paymentLinkErrorCode: billingInvoices.paymentLinkErrorCode,
+          emailStatus: billingInvoices.emailStatus,
+          emailErrorCode: billingInvoices.emailErrorCode,
+        })
+        .from(billingInvoices)
+        .where(
+          and(
+            eq(billingInvoices.organizationId, org),
+            eq(billingInvoices.id, invIdem.id),
+          ),
+        );
+      assert.equal(expiredRow?.paymentLinkStatus, "failed");
+      assert.equal(expiredRow?.paymentLinkErrorCode, "lease_expired");
+      assert.equal(expiredRow?.emailStatus, "blocked");
+      assert.equal(expiredRow?.emailErrorCode, "payment_link_failed");
+
+      // Re-queueing after lease_expired reuses the EXACT same requestKey!
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: invIdem.id },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const retryClaim = (await platform.runtime.execute(
+        "billing.paymentLink.claim",
+        {},
+        linkPrincipal,
+        randomUUID(),
+      )) as { claim: { id: string; leaseToken: string; version: number; kind: "create" } };
+      assert.notEqual(retryClaim.claim.leaseToken, firstClaim.claim.leaseToken);
+      const retryAuth = (await platform.runtime.execute(
+        "billing.paymentLink.authorize",
+        retryClaim.claim,
+        linkPrincipal,
+      )) as { ok: true; requestKey: string };
+      assert.equal(retryAuth.requestKey, firstAuth.requestKey);
+
+      // Finish creating the link, record partial payment -> link deactivated & next link gets a new requestKey
+      await platform.runtime.execute(
+        "billing.paymentLink.finish",
+        {
+          ...retryClaim.claim,
+          outcome: "created",
+          providerId: "plink_initial",
+          url: "https://buy.stripe.test/plink_initial",
+        },
+        linkPrincipal,
+        randomUUID(),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.recordPayment",
+        { invoiceId: invIdem.id, amountMinor: 4000, method: "manual" },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      // Run deactivation
+      await linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      });
+      assert.ok(deactivatedLinkIds.includes("plink_initial"));
+
+      await platform.runtime.execute(
+        "billing.invoice.createPaymentLink",
+        { id: invIdem.id },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const afterPartialClaim = (await platform.runtime.execute(
+        "billing.paymentLink.claim",
+        {},
+        linkPrincipal,
+        randomUUID(),
+      )) as { claim: { id: string; leaseToken: string; version: number; kind: "create" } };
+      const afterPartialAuth = (await platform.runtime.execute(
+        "billing.paymentLink.authorize",
+        afterPartialClaim.claim,
+        linkPrincipal,
+      )) as { ok: true; requestKey: string; amountMinor: number };
+      assert.equal(afterPartialAuth.amountMinor, 6000);
+      assert.notEqual(afterPartialAuth.requestKey, firstAuth.requestKey);
+
+      // 3. B2 (orphan deactivation): voiding invoice while Stripe creation is in flight deactivates the orphaned link!
+      const invOrphan = BillingInvoiceView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.create",
+          {
+            companyId,
+            currency: "USD",
+            recipientEmail: "orphan@example.test",
+            lineItems: [{ description: "Orphan test", quantity: 1, unitAmountMinor: 7500 }],
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invOrphan.id, createPaymentLink: true },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      voidInvoiceOnNextLinkCreate = { id: invOrphan.id };
+      await linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      });
+      assert.ok(
+        deactivatedLinkIds.some((id) => id.startsWith("plink_harden_")),
+        `Expected orphaned link to be deactivated, got: ${JSON.stringify(deactivatedLinkIds)}`,
+      );
+
+      // 4. B2 (unapplied payment reconciliation): Stripe webhook arriving for voided invoice and overpaid invoice
+      //    persists unapplied reconciliation records idempotently instead of dropping 409s!
+      const webhookHandler = createBillingWebhookHandler(
+        { runtime: platform.runtime, db: connection.db },
+        { organizationId: org },
+      );
+      const ts = Math.floor(Date.now() / 1000);
+      const voidedEventBody = JSON.stringify({
+        id: "evt_voided_1",
+        type: "checkout.session.completed",
+        created: ts,
+        data: {
+          object: {
+            id: "cs_voided_1",
+            payment_status: "paid",
+            payment_intent: "pi_voided_reconcile_1",
+            amount_total: 7500,
+            currency: "usd",
+            metadata: { invoiceId: invOrphan.id },
+          },
+        },
+      });
+      const resVoided = await webhookHandler(
+        new Request("https://example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "stripe-signature": signBillingWebhook(webhookSecret, ts, voidedEventBody),
+          },
+          body: voidedEventBody,
+        }),
+      );
+      assert.equal(resVoided.status, 200);
+      const voidedJson = (await resVoided.json()) as {
+        ok: boolean;
+        unapplied: boolean;
+        duplicate: boolean;
+        unappliedPaymentId: string;
+        reason: string;
+      };
+      assert.equal(voidedJson.ok, true);
+      assert.equal(voidedJson.unapplied, true);
+      assert.equal(voidedJson.duplicate, false);
+      assert.equal(voidedJson.reason, "invoice_void");
+
+      // Replay of same externalRef with a different delivery event hits handler idempotency (duplicate: true)
+      const voidedReplayBody = JSON.stringify({
+        id: "evt_voided_2",
+        type: "checkout.session.completed",
+        created: ts + 1,
+        data: {
+          object: {
+            id: "cs_voided_1",
+            payment_status: "paid",
+            payment_intent: "pi_voided_reconcile_1",
+            amount_total: 7500,
+            currency: "usd",
+            metadata: { invoiceId: invOrphan.id },
+          },
+        },
+      });
+      const resVoidedReplay = await webhookHandler(
+        new Request("https://example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "stripe-signature": signBillingWebhook(webhookSecret, ts, voidedReplayBody),
+          },
+          body: voidedReplayBody,
+        }),
+      );
+      assert.equal(resVoidedReplay.status, 200);
+      const voidedReplayJson = (await resVoidedReplay.json()) as {
+        unapplied: boolean;
+        duplicate: boolean;
+        unappliedPaymentId: string;
+      };
+      assert.equal(voidedReplayJson.unapplied, true);
+      assert.equal(voidedReplayJson.duplicate, true);
+      assert.equal(voidedReplayJson.unappliedPaymentId, voidedJson.unappliedPaymentId);
+
+      // Overpayment webhook after manual partial payment (invIdem has balanceDueMinor = 6000, webhook pays old 10000)
+      const overpayBody = JSON.stringify({
+        id: "evt_overpay_1",
+        type: "checkout.session.completed",
+        created: ts,
+        data: {
+          object: {
+            id: "cs_overpay_1",
+            payment_status: "paid",
+            payment_intent: "pi_overpay_reconcile_1",
+            amount_total: 10000,
+            currency: "usd",
+            metadata: { invoiceId: invIdem.id },
+          },
+        },
+      });
+      const resOverpay = await webhookHandler(
+        new Request("https://example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "stripe-signature": signBillingWebhook(webhookSecret, ts, overpayBody),
+          },
+          body: overpayBody,
+        }),
+      );
+      assert.equal(resOverpay.status, 200);
+      const overpayJson = (await resOverpay.json()) as {
+        unapplied: boolean;
+        reason: string;
+      };
+      assert.equal(overpayJson.unapplied, true);
+      assert.equal(overpayJson.reason, "amount_exceeds_balance");
+
+      // Operator can list and resolve unapplied payments
+      const openList = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open" },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(openList.rows.length, 2);
+
+      const resolved = BillingUnappliedPaymentView.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.resolve",
+          {
+            id: voidedJson.unappliedPaymentId,
+            resolutionNote: "Refunded via Stripe dashboard ref re_123",
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      assert.equal(resolved.status, "resolved");
+      assert.equal(resolved.resolutionNote, "Refunded via Stripe dashboard ref re_123");
+      assert.ok(resolved.resolvedAt);
+
+      const openAfterResolve = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open" },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(openAfterResolve.rows.length, 1);
+
+      // L-4: Canonical webhook payload with timezone offset normalizes receivedAt to .SSSZ UTC so pagination cursors work
+      const offsetBody = JSON.stringify({
+        externalRef: "pi_offset_ts_1",
+        invoiceId: invOrphan.id,
+        amountMinor: 1200,
+        currency: "USD",
+        method: "card",
+        receivedAt: "2026-04-15T14:30:00+02:00",
+      });
+      const resOffset = await webhookHandler(
+        new Request("https://example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "stripe-signature": signBillingWebhook(webhookSecret, ts, offsetBody),
+          },
+          body: offsetBody,
+        }),
+      );
+      assert.equal(resOffset.status, 200);
+      const page1 = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open", limit: 1 },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(page1.rows.length, 1);
+      assert.ok(page1.nextCursor, "Expected pagination cursor for second page");
+      const page2 = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open", limit: 1, cursor: page1.nextCursor },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(page2.rows.length, 1);
+      assert.equal(page2.rows[0]!.receivedAt, "2026-04-15T12:30:00.000Z");
+
+      // H-3: If a payment-link lease expires mid-flight on the SAME paymentLinkGeneration,
+      // finish CONFLICT must NOT deactivate the Stripe link so the retry with the same
+      // Idempotency-Key gets the live active link instead of a deactivated one.
+      const invLeaseRace = BillingInvoiceView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.create",
+          {
+            companyId,
+            currency: "USD",
+            recipientEmail: "leaserace@example.test",
+            lineItems: [{ description: "Lease Race", quantity: 1, unitAmountMinor: 5000 }],
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invLeaseRace.id, createPaymentLink: true },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const deactivatedBeforeLeaseRace = deactivatedLinkIds.length;
+      onNextCreatePaymentLink = async () => {
+        // Simulate lease expiring / being replaced while Stripe creation is in flight
+        // (same paymentLinkGeneration, invoice still sent & payable)
+        await connection.db.execute(
+          sql`update billing_invoices set payment_link_lease_token = null, payment_link_lease_expires_at = null where organization_id = ${org} and id = ${invLeaseRace.id}`,
+        );
+      };
+      await linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      });
+      assert.equal(
+        deactivatedLinkIds.length,
+        deactivatedBeforeLeaseRace,
+        "Lease-expiry conflict on the same generation must NOT deactivate the newly created Stripe link",
+      );
+    } finally {
+      await new Promise<void>((resolve) => stripeServer.close(() => resolve()));
     }
   },
 );

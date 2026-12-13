@@ -206,9 +206,11 @@ function validateSafeUrl(
 function validateRecordUrlFields(
   fields: readonly CustomModuleField[],
   data: CustomRecordData,
+  touchedKeys?: ReadonlySet<string>,
 ): void {
   for (const field of fields) {
     if (field.type !== "url") continue;
+    if (touchedKeys !== undefined && !touchedKeys.has(field.key)) continue;
     const value = data[field.key];
     if (typeof value === "string" && value.trim()) {
       validateSafeUrl(value, `Field "${field.label}"`);
@@ -277,10 +279,33 @@ async function findModuleBySlug(
   return row;
 }
 
+function isCustomFieldEmpty(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    value === "" ||
+    (Array.isArray(value) && value.length === 0)
+  );
+}
+
+function customFieldValuesEqual(stored: unknown, incoming: unknown): boolean {
+  if (isCustomFieldEmpty(stored) && isCustomFieldEmpty(incoming)) {
+    return true;
+  }
+  if (Array.isArray(stored) && Array.isArray(incoming)) {
+    return (
+      stored.length === incoming.length &&
+      stored.every((item, idx) => Object.is(item, incoming[idx]))
+    );
+  }
+  return Object.is(stored, incoming);
+}
+
 async function lockModuleBySlug(
   tx: DbExecutor,
   organizationId: string,
   slug: string,
+  lockMode: "update" | "share" = "update",
 ): Promise<ModuleRow | undefined> {
   const [row] = await tx
     .select()
@@ -291,7 +316,7 @@ async function lockModuleBySlug(
         eq(workspaceCustomModules.slug, slug),
       ),
     )
-    .for("update");
+    .for(lockMode);
   return row;
 }
 
@@ -534,10 +559,11 @@ export function registerCustomModuleActions(
     output: CustomModuleView,
     authorize: liveOwner,
     handler: async (input, ctx) => {
-      const existing = await findModuleBySlug(
+      const existing = await lockModuleBySlug(
         ctx.tx,
         ctx.organizationId,
         input.slug,
+        "update",
       );
       if (!existing) {
         throw new ActionError(
@@ -553,10 +579,11 @@ export function registerCustomModuleActions(
       }
 
       const nextFields = input.fields ?? existing.fieldsJson ?? [];
+      const prevStatusField = existing.statusField ?? null;
       const nextStatusField =
         input.statusField !== undefined
           ? input.statusField
-          : (existing.statusField ?? null);
+          : prevStatusField;
       if (nextStatusField) {
         const statusDef = nextFields.find((f) => f.key === nextStatusField);
         if (!statusDef || statusDef.type !== "select") {
@@ -605,6 +632,27 @@ export function registerCustomModuleActions(
           "CONFLICT",
           `Custom module "${input.slug}" changed concurrently`,
         );
+      }
+
+      if (nextStatusField !== prevStatusField) {
+        const nextStatusExpr =
+          nextStatusField === null
+            ? sql<string | null>`NULL::text`
+            : sql<string | null>`CASE WHEN jsonb_typeof(${workspaceCustomRecords.dataJson} -> ${nextStatusField}) = 'string' AND length(btrim(${workspaceCustomRecords.dataJson} ->> ${nextStatusField})) > 0 THEN btrim(${workspaceCustomRecords.dataJson} ->> ${nextStatusField}) ELSE NULL END`;
+        await ctx.tx
+          .update(workspaceCustomRecords)
+          .set({
+            status: nextStatusExpr,
+            version: sql`${workspaceCustomRecords.version} + 1`,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(workspaceCustomRecords.organizationId, ctx.organizationId),
+              eq(workspaceCustomRecords.moduleId, updated.id),
+              sql`${workspaceCustomRecords.status} IS DISTINCT FROM (${nextStatusExpr})`,
+            ),
+          );
       }
 
       await bus.publish(
@@ -747,10 +795,11 @@ export function registerCustomModuleActions(
     output: z.object({ id: z.string(), slug: z.string(), deleted: z.boolean() }),
     authorize: liveOwner,
     handler: async (input, ctx) => {
-      const existing = await findModuleBySlug(
+      const existing = await lockModuleBySlug(
         ctx.tx,
         ctx.organizationId,
         input.slug,
+        "update",
       );
       if (!existing) {
         throw new ActionError(
@@ -964,10 +1013,11 @@ export function registerCustomModuleActions(
     output: CustomModuleRecordView,
     authorize: liveMember,
     handler: async (input, ctx) => {
-      const mod = await findModuleBySlug(
+      const mod = await lockModuleBySlug(
         ctx.tx,
         ctx.organizationId,
         input.moduleSlug,
+        "update",
       );
       if (!mod) {
         throw new ActionError(
@@ -1094,10 +1144,11 @@ export function registerCustomModuleActions(
     output: CustomModuleRecordView,
     authorize: liveMember,
     handler: async (input, ctx) => {
-      const mod = await findModuleBySlug(
+      const mod = await lockModuleBySlug(
         ctx.tx,
         ctx.organizationId,
         input.moduleSlug,
+        "share",
       );
       if (!mod) {
         throw new ActionError(
@@ -1143,29 +1194,36 @@ export function registerCustomModuleActions(
           prunedExistingData[key] = value;
         }
       }
-      const mergedData: CustomRecordData = {
-        ...prunedExistingData,
-        ...(input.data ?? {}),
-      };
+      const mergedData: CustomRecordData = { ...prunedExistingData };
+      const touchedKeys = new Set<string>();
+      for (const [key, incomingVal] of Object.entries(input.data ?? {})) {
+        const storedVal = prunedExistingData[key];
+        if (!customFieldValuesEqual(storedVal, incomingVal)) {
+          mergedData[key] = incomingVal;
+          touchedKeys.add(key);
+        }
+      }
       let resolvedStatus: string | null =
         input.status !== undefined ? input.status : (existing.status ?? null);
       if (mod.statusField) {
         if (input.status !== undefined) {
-          mergedData[mod.statusField] = input.status;
-        } else if (
-          input.data &&
-          Object.prototype.hasOwnProperty.call(input.data, mod.statusField)
-        ) {
+          if (input.status !== (existing.status ?? null)) {
+            mergedData[mod.statusField] = input.status;
+            touchedKeys.add(mod.statusField);
+          }
+        } else if (touchedKeys.has(mod.statusField)) {
           const nextVal = mergedData[mod.statusField];
           resolvedStatus = typeof nextVal === "string" ? nextVal : null;
         }
       }
 
-      const validation = validateCustomRecordData(fields, mergedData);
+      const validation = validateCustomRecordData(fields, mergedData, {
+        touchedKeys,
+      });
       if (!validation.ok) {
         throw new ActionError("INVALID_INPUT", validation.message);
       }
-      validateRecordUrlFields(fields, validation.data);
+      validateRecordUrlFields(fields, validation.data, touchedKeys);
       if (mod.statusField) {
         const validatedStatus = validation.data[mod.statusField];
         resolvedStatus =

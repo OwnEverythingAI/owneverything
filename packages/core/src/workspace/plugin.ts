@@ -8,11 +8,12 @@ import {
   ListWorkspaceMembers,
   NotificationDeliveryPort,
   OutboundEmail,
+  SuppressionMirrorPort,
   SuppressionReplayPort,
   WorkspaceCompany,
   WorkspaceMember,
 } from "@owneverything/contracts";
-import type { ActionContext } from "../actions/registry.ts";
+import { ActionError, type ActionContext } from "../actions/registry.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
 import { companies } from "../db/records.ts";
 import { memberships, user } from "../auth/schema.ts";
@@ -35,7 +36,11 @@ import {
   earliestPendingInFlightClaim,
   reconcileExpiredEmailDispatches,
 } from "../email/chokepoint.ts";
-import { findActiveSuppression, suppressContactInTx } from "../email/suppressions.ts";
+import {
+  EMAIL_READ,
+  findActiveSuppression,
+  suppressContactInTx,
+} from "../email/suppressions.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
@@ -48,6 +53,12 @@ import {
   registerSuppressionActions as registerReconcileSuppressionActions,
   SUPPRESSION_RECONCILE,
 } from "./suppressions.ts";
+import {
+  registerSuppressionMirrorActions,
+  runSuppressionMirrorOnce,
+  suppressionMirrorPrincipal,
+} from "./suppression-mirror-worker.ts";
+import { workspaceSuppressionMirrors } from "./suppression-schema.ts";
 import { registerWorkspaceEmailActions } from "./email-actions.ts";
 
 /** People must still be members; service and agent principals are host-trusted. */
@@ -285,6 +296,111 @@ export const workspacePlugin: ServerPlugin = {
         );
       },
     );
+
+    // Durable live-workspace suppression mirroring (ADR 0087): when a
+    // `suppressions.mirror` adapter is installed, the subscriber only enqueues
+    // the suppression ID (zero PII, zero HTTP in the outbox tx) and isolates
+    // any enqueue error so co-subscribers like broadcasts sync are never
+    // blocked. The dedicated `suppression-mirror` worker performs the signed
+    // HTTP call out-of-band outside any DB transaction.
+    registerSuppressionMirrorActions(actions);
+    const MirrorableSuppressionAddedPayload = z.object({
+      id: z.uuid(),
+      matchKind: z.enum(["address", "domain"]),
+      scope: z.enum(["marketing_all", "outbound", "broadcast"]),
+      reason: z.string(),
+    });
+    bus.subscribe("workspace.suppression.added", async (event) => {
+      if (
+        event.actor.kind === "service" &&
+        event.actor.id === SUPPRESSION_RECONCILE
+      ) {
+        return;
+      }
+      if (!ports.get(SuppressionMirrorPort)) return;
+
+      const parsed = MirrorableSuppressionAddedPayload.safeParse(event.payload);
+      if (!parsed.success) return;
+      if (
+        parsed.data.reason !== "unsubscribe" &&
+        parsed.data.reason !== "hard_bounce" &&
+        parsed.data.reason !== "complaint"
+      ) {
+        return;
+      }
+
+      try {
+        await execute(
+          "workspace.suppressionMirror.enqueue",
+          { suppressionId: parsed.data.id },
+          suppressionMirrorPrincipal(event.organizationId),
+          `suppression-mirror:${event.id}`,
+        );
+      } catch (error) {
+        console.warn(
+          `[workspace] failed to enqueue suppression mirror for ${parsed.data.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    });
+    workers?.register(workspaceManifest.name, {
+      id: "suppression-mirror",
+      description:
+        "Mirror queued live compliance suppressions to the Control Plane buffer outside DB transactions.",
+      idleIntervalMs: 5000,
+      busyIntervalMs: 250,
+      wakeActions: [
+        "workspace.suppression.add",
+        "workspace.suppressionMirror.enqueue",
+      ],
+      readiness({ ports }) {
+        return ports.get(SuppressionMirrorPort)
+          ? { ready: true }
+          : {
+              ready: false,
+              reason: "No suppressions.mirror adapter is installed",
+            };
+      },
+      async nextWakeAt({ db, organizationId, ports }) {
+        if (!ports.get(SuppressionMirrorPort)) return null;
+        const [queued] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceSuppressionMirrors.nextAttemptAt})`,
+          })
+          .from(workspaceSuppressionMirrors)
+          .where(
+            and(
+              eq(workspaceSuppressionMirrors.organizationId, organizationId),
+              eq(workspaceSuppressionMirrors.status, "queued"),
+            ),
+          );
+        const [sending] = await db
+          .select({
+            nextLease: sql<Date | string | null>`min(${workspaceSuppressionMirrors.leaseExpiresAt})`,
+          })
+          .from(workspaceSuppressionMirrors)
+          .where(
+            and(
+              eq(workspaceSuppressionMirrors.organizationId, organizationId),
+              eq(workspaceSuppressionMirrors.status, "sending"),
+              isNotNull(workspaceSuppressionMirrors.leaseExpiresAt),
+            ),
+          );
+        const candidates = [queued?.nextAt, sending?.nextLease]
+          .map((value) => {
+            if (!value) return null;
+            const date = value instanceof Date ? value : new Date(value);
+            return Number.isNaN(date.getTime()) ? null : date;
+          })
+          .filter((date): date is Date => date !== null);
+        if (candidates.length === 0) return null;
+        return new Date(Math.min(...candidates.map((date) => date.getTime())));
+      },
+      runOnce({ db, ports, organizationId, signal }) {
+        return runSuppressionMirrorOnce({ db, ports }, organizationId, {
+          signal,
+        });
+      },
+    });
     workers?.register(workspaceManifest.name, {
       id: "notification-delivery",
       description:
