@@ -25,6 +25,7 @@ import { workspaceNotificationDeliveries } from "./notification-delivery-schema.
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
+import { registerCustomModuleActions } from "./custom-modules.ts";
 import { registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
 import { registerExternalAppActions } from "./external-apps.ts";
@@ -43,7 +44,7 @@ async function liveMember(_input: unknown, ctx: ActionContext) {
  */
 export const workspacePlugin: ServerPlugin = {
   manifest: workspaceManifest,
-  install({ actions, bus, configurations, schedules, ports, execute, workers }) {
+  install({ actions, bus, configurations, schedules, ports, execute, workers, prompts }) {
     actions.register("workspace", {
       name: "workspace.company.list",
       description:
@@ -99,6 +100,7 @@ export const workspacePlugin: ServerPlugin = {
     registerAgentIdentityActions(actions, bus);
     registerAuditActions({ actions, bus, configurations, schedules });
     registerAppCatalogActions(actions, bus);
+    registerCustomModuleActions(actions, bus, prompts);
     registerApprovalActions(actions, bus, ports);
     registerConnectionActions(actions, bus);
     registerExternalAppActions(actions, bus, ports);

@@ -46,6 +46,7 @@ export * from "./stats.ts";
 export * from "./reports.ts";
 export * from "./audit.ts";
 export * from "./apps.ts";
+export * from "./custom-modules.ts";
 export * from "./approvals.ts";
 export * from "./connections.ts";
 export * from "./scm.ts";

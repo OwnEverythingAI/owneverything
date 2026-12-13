@@ -29,6 +29,7 @@ test("every agent prompt names tools a Personal AI Connection can call, and stay
       "projects.planProject",
       "support.createTickets",
       "support.writeCannedReplies",
+      "workspace.createCustomModule",
     ]);
     for (const prompt of prompts) {
       const bare = prompt.render("");

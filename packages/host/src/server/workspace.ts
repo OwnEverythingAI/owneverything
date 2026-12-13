@@ -1,6 +1,11 @@
-import { STARTER_APP_IDS, type AppId } from "@owneverything/contracts";
+import {
+  STARTER_APP_IDS,
+  buildDemoCustomModules,
+  type AppId,
+  type CustomModuleSummary,
+} from "@owneverything/contracts";
 import type { Principal } from "@owneverything/core";
-import { listEnabledAppIds } from "@owneverything/core";
+import { listEnabledAppIds, listEnabledCustomModules } from "@owneverything/core";
 import {
   createAuth,
   readAuthConfig,
@@ -84,7 +89,32 @@ export function getWorkspace() {
 
 export async function workspaceStatus(headers: Headers) {
   const workspace = getWorkspace();
-  if (!workspace)
+  if (!workspace) {
+    const demoCustom = buildDemoCustomModules().modules.map(
+      ({
+        id,
+        slug,
+        name,
+        singularName,
+        keyPrefix,
+        description,
+        icon,
+        enabled,
+        defaultLayout,
+        statusField,
+      }): CustomModuleSummary => ({
+        id,
+        slug,
+        name,
+        singularName,
+        keyPrefix,
+        description,
+        icon,
+        enabled,
+        defaultLayout,
+        statusField,
+      }),
+    );
     return {
       mode: "demo" as const,
       setupRequired: false,
@@ -92,11 +122,14 @@ export async function workspaceStatus(headers: Headers) {
       access: false,
       permissions: [] as string[],
       enabledApps: [...STARTER_APP_IDS] as AppId[],
+      customModules: demoCustom,
     };
+  }
   const current = await workspace.auth.api.getSession({ headers });
   let permissions: readonly string[] = [];
   let access = false;
   let enabledApps: AppId[] = [];
+  let customModules: CustomModuleSummary[] = [];
   if (current) {
     try {
       permissions = (await workspace.principal(headers)).permissions;
@@ -105,6 +138,12 @@ export async function workspaceStatus(headers: Headers) {
         workspace.platform.db,
         workspace.config.organizationId,
       );
+      if (permissions.includes("custom-module:read")) {
+        customModules = await listEnabledCustomModules(
+          workspace.platform.db,
+          workspace.config.organizationId,
+        );
+      }
     } catch (error) {
       if (!(error instanceof AccessError)) throw error;
     }
@@ -116,6 +155,7 @@ export async function workspaceStatus(headers: Headers) {
     access,
     permissions,
     enabledApps,
+    customModules,
   };
 }
 

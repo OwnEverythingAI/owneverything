@@ -90,8 +90,13 @@ function Workspace() {
   const { workspace, host } = rootRoute.useRouteContext();
   const [queryClient] = useState(() => createWorkspaceQueryClient());
   const enabledModules = useMemo(
-    () => filterEnabledModules(host.modules, workspace.enabledApps),
-    [host.modules, workspace.enabledApps],
+    () =>
+      filterEnabledModules(
+        host.modules,
+        workspace.enabledApps,
+        workspace.customModules,
+      ),
+    [host.modules, workspace.enabledApps, workspace.customModules],
   );
   const path = useRouterState({ select: (s) => s.location.pathname });
   const composer = enabledModules.find(
