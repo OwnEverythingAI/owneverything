@@ -11,6 +11,7 @@ import { events as automations } from "@owneverything/mod-automations";
 import { events as remotePlugins } from "@owneverything/mod-remote-plugins";
 import { events as documents } from "@owneverything/mod-documents";
 import { events as support } from "@owneverything/mod-support";
+import { events as capture } from "@owneverything/mod-capture";
 
 export const installationOptions: InstallationOptions = {
   enabledModules: [
@@ -27,6 +28,7 @@ export const installationOptions: InstallationOptions = {
     "calendar",
     "reports",
     "automations",
+    "capture",
     "remote-plugins",
     "team",
   ],
@@ -43,5 +45,6 @@ export const installationOptions: InstallationOptions = {
     ...remotePlugins,
     ...documents,
     ...support,
+    ...capture,
   ],
 };

@@ -19,6 +19,7 @@ export const CATALOG_APP_IDS = [
   "reports",
   "automations",
   "remote-plugins",
+  "capture",
 ] as const;
 
 export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
@@ -512,6 +513,52 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         label: "Runner bearer token",
         type: "secret",
         description: "Shared token authenticating external runner callbacks.",
+      },
+    ],
+  },
+  {
+    id: "capture",
+    name: "Capture",
+    category: "revenue",
+    description:
+      "Public lead capture forms, double opt-in verification, UTM attribution, and idempotent CRM ingestion.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["capture"],
+    permissions: [
+      "capture:read",
+      "capture:write",
+      "capture:ingest",
+      "capture:confirm",
+    ],
+    fields: [
+      {
+        key: "defaultConfirmationFrom",
+        label: "Default confirmation sender",
+        type: "string",
+        description:
+          "Optional transactional email address used for double opt-in confirmations when a form omits one.",
+        placeholder: "noreply@example.com",
+      },
+      {
+        key: "allowedRedirectHosts",
+        label: "Allowed redirect hosts",
+        type: "string",
+        description:
+          "Comma-separated allowlisted HTTPS hostnames for post-submission booking redirects.",
+        placeholder: "cal.example.com, app.example.com",
+      },
+      {
+        key: "turnstileSiteKey",
+        label: "Turnstile site key",
+        type: "string",
+        description: "Optional Cloudflare Turnstile public site key.",
+      },
+      {
+        key: "turnstileSecretKey",
+        label: "Turnstile secret key",
+        type: "secret",
+        description: "Optional Cloudflare Turnstile secret key. Stored encrypted.",
       },
     ],
   },

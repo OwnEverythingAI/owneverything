@@ -11,6 +11,7 @@ import { events as automationsEvents } from "@owneverything/mod-automations";
 import { events as remotePluginEvents } from "@owneverything/mod-remote-plugins";
 import { events as documentEvents } from "@owneverything/mod-documents";
 import { events as supportEvents } from "@owneverything/mod-support";
+import { events as captureEvents } from "@owneverything/mod-capture";
 
 /** Every module's typed event list. A module with `defineEvent` events adds its `events` export here. */
 export const contractEvents: readonly EventDefinition[] = [
@@ -26,4 +27,5 @@ export const contractEvents: readonly EventDefinition[] = [
   ...remotePluginEvents,
   ...documentEvents,
   ...supportEvents,
+  ...captureEvents,
 ];

@@ -1,0 +1,32 @@
+/* Capture module styles */
+
+.capture-page .capture-dialog {
+  max-width: 560px;
+  width: calc(100vw - 32px);
+}
+
+.capture-form-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.capture-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.capture-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.capture-check input {
+  width: auto;
+  margin: 0;
+}
+
+.capture-slug code {
+  overflow-wrap: anywhere;
+}

@@ -170,6 +170,7 @@ test(
         "agents:agent-runs",
         "agents:managed-agent",
         "automations:scheduled-jobs",
+        "capture:doi-dispatch",
         "crm:enrich",
         "inbox:mailbox-sync",
         "memory:slack-reply",
@@ -197,10 +198,13 @@ test(
     assert.equal(inbox?.ready, false);
     assert.equal(remote?.enabled, false);
     assert.equal(remote?.ready, false);
-    // Support is a catalog app: its reply worker stays off until it is enabled.
+    // Support and Capture are catalog apps: their workers stay off until enabled.
     const support = statuses.find((s) => s.plugin === "support");
     assert.equal(support?.enabled, false);
     assert.equal(support?.ready, false);
+    const capture = statuses.find((s) => s.plugin === "capture");
+    assert.equal(capture?.enabled, false);
+    assert.equal(capture?.ready, false);
   },
 );
 

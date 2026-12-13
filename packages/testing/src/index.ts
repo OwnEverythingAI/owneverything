@@ -176,6 +176,8 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "notification:create",
   "notification:deliver",
   "audit:retain",
+  "capture:ingest",
+  "capture:confirm",
 ];
 
 /**

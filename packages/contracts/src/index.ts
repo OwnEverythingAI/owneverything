@@ -16,6 +16,8 @@ export * from "./projects.ts";
 export * from "./task-query.ts";
 export * from "./workspace-search.ts";
 export * from "./email.ts";
+export * from "./email-dispatch.ts";
+export * from "./capture.ts";
 export * from "./support.ts";
 export * from "./team.ts";
 export * from "./documents.ts";

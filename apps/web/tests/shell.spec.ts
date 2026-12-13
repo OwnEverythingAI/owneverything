@@ -23,6 +23,7 @@ const DISABLED_CATALOG_LABELS = [
   "Ops",
   "Reports",
   "Automations",
+  "Capture",
   "Remote Plugins",
 ] as const;
 
@@ -100,7 +101,7 @@ test("starter sidebar omits disabled catalog apps and /catalog renders read-only
 test("unknown module names and disabled catalog routes return 404 with a way home", async ({
   page,
 }) => {
-  for (const path of ["/unknown", "/projects/unknown", "/crm", "/support", "/messaging"]) {
+  for (const path of ["/unknown", "/projects/unknown", "/crm", "/support", "/messaging", "/capture"]) {
     const response = await page.goto(path);
     expect(response?.status()).toBe(404);
     await expect(
