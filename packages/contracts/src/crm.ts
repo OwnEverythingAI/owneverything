@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { CaptureUtmTouch } from "./capture.ts";
 import { Id } from "./entities.ts";
 
 /** Stable transport contracts: shared by UI adapters, plugins, and agents. */
@@ -730,3 +731,46 @@ export const CrmEnrichmentApplyInput = z.strictObject({
     })
     .optional(),
 });
+
+export const CrmLeadIngestInput = z.strictObject({
+  sourceModule: z.literal("capture"),
+  externalSubmissionId: z.uuid(),
+  formSlug: z.string().trim().min(1).max(64),
+  email: z.email().max(320),
+  displayName: z.string().trim().max(200).nullable().optional(),
+  companyName: z.string().trim().max(200).nullable().optional(),
+  companyDomain: CompanyDomain.nullable().optional(),
+  phone: z.string().trim().max(40).nullable().optional(),
+  title: z.string().trim().max(120).nullable().optional(),
+  noteText: z.string().max(8000).nullable().optional(),
+  untrustedText: z.literal(true).default(true),
+  targetListId: RecordId.nullable().optional(),
+  createDeal: z.boolean().default(false),
+  dealStageKey: PipelineStageKey.nullable().optional(),
+  dealValueMinor: z
+    .number()
+    .int()
+    .min(0)
+    .max(Number.MAX_SAFE_INTEGER)
+    .nullable()
+    .optional(),
+  dealCurrency: z
+    .string()
+    .regex(/^[A-Z]{3}$/)
+    .nullable()
+    .optional(),
+  firstTouch: CaptureUtmTouch.nullable().optional(),
+  lastTouch: CaptureUtmTouch.nullable().optional(),
+});
+export type CrmLeadIngestInput = z.infer<typeof CrmLeadIngestInput>;
+
+export const CrmLeadIngestResult = z.strictObject({
+  contactId: RecordId,
+  contactCreated: z.boolean(),
+  companyId: RecordId.nullable(),
+  companyCreated: z.boolean(),
+  dealId: RecordId.nullable(),
+  listEntryId: RecordId.nullable(),
+  alreadyIngested: z.boolean(),
+});
+export type CrmLeadIngestResult = z.infer<typeof CrmLeadIngestResult>;

@@ -29,6 +29,7 @@ const DISABLED_CATALOG_LABELS = [
   "Ops",
   "Reports",
   "Automations",
+  "Capture",
   "Remote Plugins",
 ] as const;
 
@@ -88,7 +89,7 @@ test("starter workspace defaults gate disabled catalog routes, nav items, home t
     views.getByRole("button", { name: "Reports", exact: true }),
   ).toHaveCount(0);
 
-  for (const path of ["/crm", "/support", "/messaging", "/calendar"]) {
+  for (const path of ["/crm", "/support", "/messaging", "/calendar", "/capture"]) {
     const response = await page.goto(path);
     expect(response?.status()).toBe(404);
     await expect(
@@ -128,7 +129,7 @@ test("App Catalog supports search, category filters, and zero-refresh 1-click en
     document.documentElement.dataset.catalogZeroRefresh = "alive";
   });
 
-  // All 14 catalog apps render with descriptions and initial state badges.
+  // All catalog apps render with descriptions and initial state badges.
   for (const entry of APP_CATALOG) {
     const card = page.locator(`[data-app-id="${entry.id}"]`);
     await expect(card).toBeVisible();

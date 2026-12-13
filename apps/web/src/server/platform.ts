@@ -2,6 +2,7 @@ import { hkdfSync } from "node:crypto";
 import { rolePermissions } from "./role-permissions.ts";
 import { contractEvents } from "./events.ts";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
+import { createCaptureServerPlugin } from "@owneverything/mod-capture/server";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
 import {
@@ -56,6 +57,41 @@ function safePublicUrl(
 }
 
 const INBOX_ENCRYPTION_HKDF_INFO = "owneverything:inbox:encryption-v1";
+const CAPTURE_TOKEN_HKDF_INFO = "owneverything:capture:token-v1";
+
+export function resolveCaptureTokenSecret(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const explicit = env["OWNEVERYTHING_CAPTURE_TOKEN_SECRET"]?.trim();
+  if (explicit) return explicit;
+  const authSecret = env["OWNEVERYTHING_AUTH_SECRET"]?.trim();
+  if (!authSecret) return undefined;
+  return Buffer.from(
+    hkdfSync(
+      "sha256",
+      Buffer.from(authSecret, "utf8"),
+      Buffer.alloc(0),
+      Buffer.from(CAPTURE_TOKEN_HKDF_INFO, "utf8"),
+      32,
+    ),
+  ).toString("hex");
+}
+
+export function resolveCapturePublicBaseUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const raw = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    return raw.replace(/\/+$/, "");
+  } catch {
+    return undefined;
+  }
+}
 
 function deriveInboxEncryptionKey(ikm: Buffer): string {
   return Buffer.from(
@@ -103,6 +139,8 @@ const inboxGmailPubSubTopic =
 const agentEncryptionKey =
   process.env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
 const rawPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
+const captureTokenSecret = resolveCaptureTokenSecret();
+const capturePublicBaseUrl = resolveCapturePublicBaseUrl();
 const localPort = /^\d+$/.test(process.env["PORT"]?.trim() ?? "")
   ? process.env["PORT"]!.trim()
   : "3000";
@@ -193,6 +231,11 @@ export const defaultPlugins: readonly ServerPlugin[] = [
   // Typed event-to-action rules (ADR 0043). They run with the responsible
   // member's current grants from this role map.
   createAutomationsPlugin({ rolePermissions, events: contractEvents }),
+  createCaptureServerPlugin({
+    rolePermissions,
+    ...(captureTokenSecret ? { tokenSecret: captureTokenSecret } : {}),
+    ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
+  }),
   // Remote plugins (ADR 0044). The local subprocess adapter is for development
   // only and is NOT isolation.
   createRemotePluginsServerPlugin({

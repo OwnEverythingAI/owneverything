@@ -69,8 +69,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "reports",
     "automations",
     "remote-plugins",
+    "capture",
   ]);
-  assert.equal(APP_CATALOG.length, 14);
+  assert.equal(APP_CATALOG.length, 15);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -328,11 +329,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 10 catalog disabled (including remote-plugins).
+      // 1. Fresh org defaults: 4 starter enabled, 11 catalog disabled (including remote-plugins and capture).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 14);
+      assert.equal(initial.length, 15);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
