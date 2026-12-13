@@ -35,7 +35,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "db:generate": "drizzle-kit generate",
-    "test": "node --import tsx --test 'src/*.test.ts'"
+    "test": "node --import tsx --test --test-concurrency=1 'src/*.test.ts'"
   },
   "dependencies": {
     "@phosphor-icons/react": "2.1.10",

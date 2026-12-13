@@ -20,6 +20,7 @@ export const CATALOG_APP_IDS = [
   "automations",
   "remote-plugins",
   "capture",
+  "billing",
 ] as const;
 
 export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
@@ -559,6 +560,78 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         label: "Turnstile secret key",
         type: "secret",
         description: "Optional Cloudflare Turnstile secret key. Stored encrypted.",
+      },
+    ],
+  },
+  {
+    id: "billing",
+    name: "Billing",
+    category: "revenue",
+    description:
+      "Invoices, minor-unit line items, payment links, outbound invoice email, and payment tracking.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["billing"],
+    permissions: [
+      "billing:read",
+      "billing:write",
+      "billing:send",
+      "billing:manage",
+      "billing:mail",
+    ],
+    fields: [
+      {
+        key: "defaultCurrency",
+        label: "Default currency",
+        type: "string",
+        safeDefault: true,
+        description: "Three-letter ISO currency code for new invoices.",
+        placeholder: "USD",
+      },
+      {
+        key: "defaultDueDays",
+        label: "Default due days",
+        type: "string",
+        safeDefault: true,
+        description: "Default number of days until new invoices are due.",
+        placeholder: "30",
+      },
+      {
+        key: "paymentTermsNote",
+        label: "Default payment terms note",
+        type: "string",
+        safeDefault: true,
+        description: "Default payment terms note applied to new invoices.",
+        placeholder: "Net 30",
+      },
+      {
+        key: "emailFromAddress",
+        label: "Invoice sender email",
+        type: "string",
+        description:
+          "Sender email address used when emailing invoices to customers.",
+        placeholder: "billing@example.com",
+      },
+      {
+        key: "emailApiKey",
+        label: "Email provider API key",
+        type: "secret",
+        description:
+          "API key used to send outbound invoice emails. Stored encrypted.",
+      },
+      {
+        key: "providerApiKey",
+        label: "Payment provider API key",
+        type: "secret",
+        description:
+          "API key used to create hosted payment links. Stored encrypted.",
+      },
+      {
+        key: "providerWebhookSecret",
+        label: "Payment webhook signing secret",
+        type: "secret",
+        description:
+          "Signing secret used to verify inbound payment webhook payloads. Stored encrypted.",
       },
     ],
   },

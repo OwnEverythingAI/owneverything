@@ -170,6 +170,8 @@ test(
         "agents:agent-runs",
         "agents:managed-agent",
         "automations:scheduled-jobs",
+        "billing:email-deliveries",
+        "billing:payment-links",
         "capture:doi-dispatch",
         "crm:enrich",
         "inbox:mailbox-sync",
@@ -202,6 +204,13 @@ test(
     const support = statuses.find((s) => s.plugin === "support");
     assert.equal(support?.enabled, false);
     assert.equal(support?.ready, false);
+    // Billing is a catalog app: both workers stay off until it is enabled.
+    const billingWorkers = statuses.filter((s) => s.plugin === "billing");
+    assert.equal(billingWorkers.length, 2);
+    for (const worker of billingWorkers) {
+      assert.equal(worker.enabled, false);
+      assert.equal(worker.ready, false);
+    }
     const capture = statuses.find((s) => s.plugin === "capture");
     assert.equal(capture?.enabled, false);
     assert.equal(capture?.ready, false);

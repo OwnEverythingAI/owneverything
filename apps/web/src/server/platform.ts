@@ -33,6 +33,7 @@ import { serverPlugin as ops } from "@owneverything/mod-ops/server";
 import { serverPlugin as github } from "@owneverything/mod-github/server";
 import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
 import { serverPlugin as reports } from "@owneverything/mod-reports/server";
+import { createBillingServerPlugin } from "@owneverything/mod-billing/server";
 import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
 import { localSubprocessRuntimePlugin } from "@owneverything/mod-remote-plugins/local";
@@ -320,6 +321,8 @@ export function createDefaultPlugins(
     createCalendarServerPlugin({ rolePermissions }),
     // Read-only operating reports over other modules' public read actions (ADR 0055).
     reports,
+    // Invoicing, payment links, outbound invoice email, and payment tracking (ADR 0085).
+    createBillingServerPlugin({ rolePermissions }),
     createInboxServerPlugin({
       rolePermissions,
       ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),

@@ -36,6 +36,7 @@ test(
         "automations",
         "capture",
         "remote-plugins",
+        "billing",
         "team",
       ]);
       assert.deepEqual(
@@ -48,6 +49,13 @@ test(
         "agents.management.changed",
         "agents.run.changed",
         "automations.configuration.published",
+        "billing.invoice.created",
+        "billing.invoice.paid",
+        "billing.invoice.sent",
+        "billing.invoice.updated",
+        "billing.invoice.voided",
+        "billing.payment.recorded",
+        "billing.paymentLink.ready",
         "calendar.attendance.changed",
         "calendar.calendar.changed",
         "calendar.event.changed",

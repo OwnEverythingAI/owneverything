@@ -27,6 +27,7 @@
     "@owneverything/mod-calendar": "workspace:*",
     "@owneverything/mod-reports": "workspace:*",
     "@owneverything/mod-automations": "workspace:*",
+    "@owneverything/mod-billing": "workspace:*",
     "@owneverything/mod-capture": "workspace:*",
     "@owneverything/mod-remote-plugins": "workspace:*"
   },

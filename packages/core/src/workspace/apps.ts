@@ -451,7 +451,7 @@ function validateConfigFieldValue(
   }
 }
 
-function validateSafeDefaultValue(
+export function validateSafeDefaultValue(
   appId: AppId,
   key: string,
   value: WorkspaceAppConfigValue,
@@ -559,6 +559,44 @@ function validateSafeDefaultValue(
       }
       return;
     }
+    case "billing.defaultCurrency":
+      if (!/^[A-Z]{3}$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultCurrency" must be a three-letter uppercase ISO currency code',
+        );
+      }
+      return;
+    case "billing.defaultDueDays": {
+      if (!/^[1-9]\d*$/.test(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultDueDays" must be a positive integer between 1 and 365',
+        );
+      }
+      const days = Number.parseInt(value, 10);
+      if (!Number.isSafeInteger(days) || days < 1 || days > 365) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultDueDays" must be a positive integer between 1 and 365',
+        );
+      }
+      return;
+    }
+    case "billing.paymentTermsNote": {
+      const trimmed = value.trim();
+      if (
+        trimmed.length < 1 ||
+        trimmed.length > 400 ||
+        /[\x00-\x1f\x7f]/.test(value)
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "paymentTermsNote" must be a single-line note between 1 and 400 characters',
+        );
+      }
+      return;
+    }
     default:
       throw new ActionError(
         "INVALID_INPUT",
@@ -567,7 +605,7 @@ function validateSafeDefaultValue(
   }
 }
 
-function validateSafeDefaultsInput(
+export function validateSafeDefaultsInput(
   input: z.infer<typeof ConfigureWorkspaceAppDefaults>,
 ): AppCatalogEntry {
   const entry = getAppCatalogEntry(input.appId);
