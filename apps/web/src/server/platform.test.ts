@@ -172,6 +172,7 @@ test(
         "automations:scheduled-jobs",
         "billing:email-deliveries",
         "billing:payment-links",
+        "broadcasts:delivery-dispatch",
         "capture:doi-dispatch",
         "crm:enrich",
         "inbox:mailbox-sync",
@@ -211,6 +212,10 @@ test(
       assert.equal(worker.enabled, false);
       assert.equal(worker.ready, false);
     }
+    // Broadcasts is a catalog app: its delivery worker stays off until enabled.
+    const broadcastsWorker = statuses.find((s) => s.plugin === "broadcasts");
+    assert.equal(broadcastsWorker?.enabled, false);
+    assert.equal(broadcastsWorker?.ready, false);
     const capture = statuses.find((s) => s.plugin === "capture");
     assert.equal(capture?.enabled, false);
     assert.equal(capture?.ready, false);

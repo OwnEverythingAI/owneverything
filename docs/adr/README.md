@@ -79,6 +79,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0080 | [Support's email channel on a provider-neutral mail port](0080-support-email-channel.md) | Email replies and inbound mail on tickets, the `email.outbound` port, AgentMail, and queued sends with reconciliation. |
 | 0081 | [Declarative Custom Modules (Zero-Build Workspace Mini-Apps)](0081-declarative-custom-modules.md) | Runtime-creatable, Postgres-backed workspace modules with typed fields, cards/board/table views, MCP actions, record agent triggers, and bundled Business Memory playbooks. |
 | 0085 | [Invoicing and billing module](0085-invoicing-and-billing-module.md) | Native `modules/billing` invoicing, integer minor-unit ledger, idle-safe email/payment-link workers, and signed payment webhook settlement. |
+| 0086 | [Broadcast email campaigns and suppressions](0086-broadcast-email-campaigns-and-suppressions.md) | Native `modules/broadcasts` campaigns, composed send-barrier and suppression checks, DB-tx-free idle-safe delivery worker, and RFC 8058 unsubscribe. |
 
 ## UI Shell, Design System & Cross-Module UX
 

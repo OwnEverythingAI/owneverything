@@ -21,6 +21,7 @@ export const CATALOG_APP_IDS = [
   "remote-plugins",
   "capture",
   "billing",
+  "broadcasts",
 ] as const;
 
 export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
@@ -632,6 +633,63 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         type: "secret",
         description:
           "Signing secret used to verify inbound payment webhook payloads. Stored encrypted.",
+      },
+    ],
+  },
+  {
+    id: "broadcasts",
+    name: "Broadcasts",
+    category: "communication",
+    description:
+      "Audience email campaigns, scheduled delivery, suppression lists, and one-click unsubscribe.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["broadcasts"],
+    permissions: [
+      "broadcasts:read",
+      "broadcasts:write",
+      "broadcasts:send",
+      "broadcasts:manage",
+      "broadcasts:mail",
+    ],
+    fields: [
+      {
+        key: "defaultFromName",
+        label: "Default sender name",
+        type: "string",
+        safeDefault: true,
+        description: "Default display name for campaign emails.",
+        placeholder: "Updates Team",
+      },
+      {
+        key: "defaultFromEmail",
+        label: "Default sender email",
+        type: "string",
+        description:
+          "Default sender email address used for campaign emails when a campaign omits one.",
+        placeholder: "updates@example.com",
+      },
+      {
+        key: "replyToEmail",
+        label: "Default reply-to email",
+        type: "string",
+        description:
+          "Optional default reply-to email address for campaign emails.",
+        placeholder: "replies@example.com",
+      },
+      {
+        key: "emailApiKey",
+        label: "Email provider API key",
+        type: "secret",
+        description:
+          "API key used to send outbound campaign emails. Stored encrypted.",
+      },
+      {
+        key: "unsubscribeSigningSecret",
+        label: "Unsubscribe link signing secret",
+        type: "secret",
+        description:
+          "HMAC secret used to sign one-click unsubscribe links. Stored encrypted.",
       },
     ],
   },

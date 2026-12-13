@@ -37,6 +37,7 @@ test(
         "capture",
         "remote-plugins",
         "billing",
+        "broadcasts",
         "team",
       ]);
       assert.deepEqual(
@@ -56,6 +57,15 @@ test(
         "billing.invoice.voided",
         "billing.payment.recorded",
         "billing.paymentLink.ready",
+        "broadcasts.campaign.cancelled",
+        "broadcasts.campaign.created",
+        "broadcasts.campaign.paused",
+        "broadcasts.campaign.scheduled",
+        "broadcasts.campaign.sending",
+        "broadcasts.campaign.sent",
+        "broadcasts.campaign.updated",
+        "broadcasts.suppression.added",
+        "broadcasts.suppression.removed",
         "calendar.attendance.changed",
         "calendar.calendar.changed",
         "calendar.event.changed",

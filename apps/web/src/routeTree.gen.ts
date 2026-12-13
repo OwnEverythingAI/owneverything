@@ -29,6 +29,7 @@ import { Route as ModuleRecordTypeRecordIdRouteImport } from './routes/$module_.
 import { Route as DotwellKnownOauthProtectedResourceSplatRouteImport } from './routes/[.]well-known.oauth-protected-resource.$'
 import { Route as ApiAuthSplatRouteImport } from './routes/api.auth.$'
 import { Route as ApiBillingWebhookRouteImport } from './routes/api.billing.webhook'
+import { Route as ApiBroadcastsUnsubscribeRouteImport } from './routes/api.broadcasts.unsubscribe'
 import { Route as ApiDocumentFilesIdRouteImport } from './routes/api.document-files.$id'
 import { Route as ApiGithubEventsRouteImport } from './routes/api.github.events'
 import { Route as ApiHooksHookTokenRouteImport } from './routes/api.hooks.$hookToken'
@@ -154,6 +155,12 @@ const ApiBillingWebhookRoute = ApiBillingWebhookRouteImport.update({
   path: '/api/billing/webhook',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBroadcastsUnsubscribeRoute =
+  ApiBroadcastsUnsubscribeRouteImport.update({
+    id: '/api/broadcasts/unsubscribe',
+    path: '/api/broadcasts/unsubscribe',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiDocumentFilesIdRoute = ApiDocumentFilesIdRouteImport.update({
   id: '/$id',
   path: '/$id',
@@ -274,6 +281,7 @@ export interface FileRoutesByFullPath {
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/billing/webhook': typeof ApiBillingWebhookRoute
+  '/api/broadcasts/unsubscribe': typeof ApiBroadcastsUnsubscribeRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
@@ -315,6 +323,7 @@ export interface FileRoutesByTo {
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/billing/webhook': typeof ApiBillingWebhookRoute
+  '/api/broadcasts/unsubscribe': typeof ApiBroadcastsUnsubscribeRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
@@ -357,6 +366,7 @@ export interface FileRoutesById {
   '/.well-known/oauth-protected-resource/$': typeof DotwellKnownOauthProtectedResourceSplatRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/billing/webhook': typeof ApiBillingWebhookRoute
+  '/api/broadcasts/unsubscribe': typeof ApiBroadcastsUnsubscribeRoute
   '/api/document-files/$id': typeof ApiDocumentFilesIdRoute
   '/api/github/events': typeof ApiGithubEventsRoute
   '/api/hooks/$hookToken': typeof ApiHooksHookTokenRoute
@@ -400,6 +410,7 @@ export interface FileRouteTypes {
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
     | '/api/billing/webhook'
+    | '/api/broadcasts/unsubscribe'
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
@@ -441,6 +452,7 @@ export interface FileRouteTypes {
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
     | '/api/billing/webhook'
+    | '/api/broadcasts/unsubscribe'
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
@@ -482,6 +494,7 @@ export interface FileRouteTypes {
     | '/.well-known/oauth-protected-resource/$'
     | '/api/auth/$'
     | '/api/billing/webhook'
+    | '/api/broadcasts/unsubscribe'
     | '/api/document-files/$id'
     | '/api/github/events'
     | '/api/hooks/$hookToken'
@@ -523,6 +536,7 @@ export interface RootRouteChildren {
   ModuleRecordTypeRecordIdRoute: typeof ModuleRecordTypeRecordIdRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiBillingWebhookRoute: typeof ApiBillingWebhookRoute
+  ApiBroadcastsUnsubscribeRoute: typeof ApiBroadcastsUnsubscribeRoute
   ApiGithubEventsRoute: typeof ApiGithubEventsRoute
   ApiHooksHookTokenRoute: typeof ApiHooksHookTokenRoute
   ApiInternalTickRoute: typeof ApiInternalTickRoute
@@ -679,6 +693,13 @@ declare module '@tanstack/react-router' {
       path: '/api/billing/webhook'
       fullPath: '/api/billing/webhook'
       preLoaderRoute: typeof ApiBillingWebhookRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/broadcasts/unsubscribe': {
+      id: '/api/broadcasts/unsubscribe'
+      path: '/api/broadcasts/unsubscribe'
+      fullPath: '/api/broadcasts/unsubscribe'
+      preLoaderRoute: typeof ApiBroadcastsUnsubscribeRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/document-files/$id': {
@@ -891,6 +912,7 @@ const rootRouteChildren: RootRouteChildren = {
   ModuleRecordTypeRecordIdRoute: ModuleRecordTypeRecordIdRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiBillingWebhookRoute: ApiBillingWebhookRoute,
+  ApiBroadcastsUnsubscribeRoute: ApiBroadcastsUnsubscribeRoute,
   ApiGithubEventsRoute: ApiGithubEventsRoute,
   ApiHooksHookTokenRoute: ApiHooksHookTokenRoute,
   ApiInternalTickRoute: ApiInternalTickRoute,

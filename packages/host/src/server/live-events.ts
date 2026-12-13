@@ -126,6 +126,7 @@ const NOOP_EMPTY_TOUCHED_ACTIONS = new Set([
   "agents.managed.validationClaim",
   "billing.email.claim",
   "billing.paymentLink.claim",
+  "broadcasts.delivery.claim",
   "inbox.worker.claim",
   "memory.worker.claim",
   "support.email.claim",
