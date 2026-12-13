@@ -7,6 +7,7 @@ import { healthResponse } from "./health.ts";
 import { liveEventHandlers } from "./live-events.ts";
 import { handleSetup } from "./setup.ts";
 import { handleSlackInteraction } from "./slack-interactions.ts";
+import { handleSuppressionReconcile } from "./suppressions.ts";
 import { handleTick } from "./tick.ts";
 
 type Handler = (context: { request: Request }) => Promise<Response>;
@@ -65,6 +66,14 @@ export const healthHandlers: { GET: () => Promise<Response> } = {
  */
 export const tickHandlers: { POST: Handler } = {
   POST: ({ request }) => handleTick(request, getWorkspace()),
+};
+
+/**
+ * Signed suppression reconciliation endpoint (`POST /api/internal/suppressions/reconcile`).
+ * Answers 503 until `OWNEVERYTHING_TICK_SECRET` is set.
+ */
+export const suppressionReconcileHandlers: { POST: Handler } = {
+  POST: ({ request }) => handleSuppressionReconcile(request, getWorkspace()),
 };
 
 /**

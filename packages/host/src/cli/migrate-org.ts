@@ -29,6 +29,8 @@ export interface RemapOrganizationOptions {
   targetKeys: EncryptionKeyBundle;
   /** Default true: clears auth_session, auth_verification, auth_rate_limit, and inbox_oauth_states. */
   clearEphemeralAuthState?: boolean;
+  /** Default false: allow re-encrypting secrets in place when sourceOrganizationId === targetOrganizationId. */
+  allowSameOrganization?: boolean;
 }
 
 export interface RemapOrganizationReport {
@@ -255,6 +257,9 @@ async function remapInTransaction(
 ): Promise<RemapOrganizationReport> {
   const { sourceOrganizationId, targetOrganizationId, sourceKeys, targetKeys } = options;
   const clearEphemeralAuthState = options.clearEphemeralAuthState !== false;
+  const sameOrganization =
+    sourceOrganizationId === targetOrganizationId &&
+    options.allowSameOrganization === true;
 
   // 1. Introspect all public BASE TABLEs and their columns.
   const schemaRows = await tx.execute(sql`
@@ -287,6 +292,41 @@ async function remapInTransaction(
   };
   const isUuidCol = (table: string, col: string): boolean =>
     tableColumns.get(table)?.get(col) === "uuid";
+
+  // Collect all public BASE TABLEs that have an `organization_id` column and
+  // lock them in deterministic sorted order BEFORE reading any secret columns
+  // so concurrent writers cannot insert/update ciphertexts under the old key
+  // between SELECT ... FOR UPDATE and LOCK TABLE.
+  const orgTables = [...tableColumns.entries()]
+    .filter(([, cols]) => cols.has("organization_id"))
+    .map(([tableName]) => tableName)
+    .sort();
+
+  for (const tableName of orgTables) {
+    await tx.execute(
+      sql.raw(
+        `LOCK TABLE "public".${quotePgIdent(tableName)} IN SHARE ROW EXCLUSIVE MODE`,
+      ),
+    );
+  }
+
+  const assertTargetOrganizationEmpty = async () => {
+    for (const tableName of orgTables) {
+      const existing = await tx.execute(
+        sql`SELECT 1 FROM "public".${sql.identifier(tableName)} WHERE "organization_id" = ${targetOrganizationId} LIMIT 1`,
+      );
+      if (existing.length > 0) {
+        throw new ActionError(
+          "CONFLICT",
+          `Target organization "${targetOrganizationId}" already exists in "${tableName}"`,
+        );
+      }
+    }
+  };
+
+  if (!sameOrganization) {
+    await assertTargetOrganizationEmpty();
+  }
 
   // 2. Pre-read & re-encrypt + round-trip verify all secret rows in memory BEFORE mutating organization_id.
   const pendingUpdates: PendingSecretUpdate[] = [];
@@ -694,81 +734,58 @@ async function remapInTransaction(
     }
   }
 
-  // Collect all public BASE TABLEs that have an `organization_id` column.
-  const orgTables = [...tableColumns.entries()]
-    .filter(([, cols]) => cols.has("organization_id"))
-    .map(([tableName]) => tableName)
-    .sort();
+  let savedForeignKeys: Array<{
+    tableName: string;
+    constraintName: string;
+    constraintDef: string;
+  }> = [];
 
-  const assertTargetOrganizationEmpty = async () => {
-    for (const tableName of orgTables) {
-      const existing = await tx.execute(
-        sql`SELECT 1 FROM "public".${sql.identifier(tableName)} WHERE "organization_id" = ${targetOrganizationId} LIMIT 1`,
+  if (!sameOrganization) {
+    // 3. Introspect & temporarily drop all public foreign key constraints (managed Postgres non-superuser role safe).
+    const fkRows = await tx.execute(sql`
+      SELECT
+        c.conname AS constraint_name,
+        cls.relname AS table_name,
+        pg_get_constraintdef(c.oid, true) AS constraint_def
+      FROM pg_constraint c
+      JOIN pg_class cls ON cls.oid = c.conrelid
+      JOIN pg_namespace n ON n.oid = cls.relnamespace
+      WHERE n.nspname = 'public'
+        AND c.contype = 'f'
+        AND c.conparentid = 0
+        AND cls.relkind IN ('r', 'p')
+      ORDER BY cls.relname, c.conname
+    `);
+
+    savedForeignKeys = fkRows.map((row) => ({
+      tableName: String(row["table_name"]),
+      constraintName: String(row["constraint_name"]),
+      constraintDef: String(row["constraint_def"]),
+    }));
+
+    for (const fk of savedForeignKeys) {
+      await tx.execute(
+        sql.raw(
+          `ALTER TABLE "public".${quotePgIdent(fk.tableName)} DROP CONSTRAINT ${quotePgIdent(fk.constraintName)}`,
+        ),
       );
-      if (existing.length > 0) {
-        throw new ActionError(
-          "CONFLICT",
-          `Target organization "${targetOrganizationId}" already exists in "${tableName}"`,
-        );
-      }
     }
-  };
-
-  // Fail fast with conflict if any table already has rows for targetOrganizationId.
-  await assertTargetOrganizationEmpty();
-
-  // 3. Introspect & temporarily drop all public foreign key constraints (managed Postgres non-superuser role safe).
-  const fkRows = await tx.execute(sql`
-    SELECT
-      c.conname AS constraint_name,
-      cls.relname AS table_name,
-      pg_get_constraintdef(c.oid, true) AS constraint_def
-    FROM pg_constraint c
-    JOIN pg_class cls ON cls.oid = c.conrelid
-    JOIN pg_namespace n ON n.oid = cls.relnamespace
-    WHERE n.nspname = 'public'
-      AND c.contype = 'f'
-      AND c.conparentid = 0
-      AND cls.relkind IN ('r', 'p')
-    ORDER BY cls.relname, c.conname
-  `);
-
-  const savedForeignKeys = fkRows.map((row) => ({
-    tableName: String(row["table_name"]),
-    constraintName: String(row["constraint_name"]),
-    constraintDef: String(row["constraint_def"]),
-  }));
-
-  for (const fk of savedForeignKeys) {
-    await tx.execute(
-      sql.raw(
-        `ALTER TABLE "public".${quotePgIdent(fk.tableName)} DROP CONSTRAINT ${quotePgIdent(fk.constraintName)}`,
-      ),
-    );
   }
 
-  // Lock all organization-scoped tables in deterministic order and re-verify target org emptiness before mutating.
-  for (const tableName of orgTables) {
-    await tx.execute(
-      sql.raw(
-        `LOCK TABLE "public".${quotePgIdent(tableName)} IN SHARE ROW EXCLUSIVE MODE`,
-      ),
-    );
-  }
-  await assertTargetOrganizationEmpty();
-
-  // 4. Dynamic organization_id remap across ALL public tables.
+  // 4. Dynamic organization_id remap across ALL public tables (skipped for in-place same-organization re-encryption).
   const rowsRemapped: Record<string, number> = {};
   const tablesUpdated: string[] = [];
 
-  for (const tableName of orgTables) {
-    const result = await tx.execute(
-      sql`UPDATE "public".${sql.identifier(tableName)} SET "organization_id" = ${targetOrganizationId} WHERE "organization_id" = ${sourceOrganizationId}`,
-    );
-    const count = affectedRowCount(result);
-    if (count > 0) {
-      rowsRemapped[tableName] = count;
-      tablesUpdated.push(tableName);
+  if (!sameOrganization) {
+    for (const tableName of orgTables) {
+      const result = await tx.execute(
+        sql`UPDATE "public".${sql.identifier(tableName)} SET "organization_id" = ${targetOrganizationId} WHERE "organization_id" = ${sourceOrganizationId}`,
+      );
+      const count = affectedRowCount(result);
+      if (count > 0) {
+        rowsRemapped[tableName] = count;
+        tablesUpdated.push(tableName);
+      }
     }
   }
 
@@ -874,7 +891,10 @@ export async function remapOrganizationAndReencryptSecrets(
   if (!options.targetOrganizationId || options.targetOrganizationId.trim().length === 0) {
     throw new ActionError("INVALID_INPUT", "targetOrganizationId must not be empty");
   }
-  if (options.sourceOrganizationId === options.targetOrganizationId) {
+  if (
+    !options.allowSameOrganization &&
+    options.sourceOrganizationId === options.targetOrganizationId
+  ) {
     throw new ActionError(
       "INVALID_INPUT",
       "sourceOrganizationId and targetOrganizationId must differ",

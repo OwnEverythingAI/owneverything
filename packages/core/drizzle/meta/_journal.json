@@ -162,6 +162,13 @@
       "when": 1797117730176,
       "tag": "0022_slow_lady_ursula",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797128689360,
+      "tag": "0023_sour_madame_masque",
+      "breakpoints": true
     }
   ]
 }

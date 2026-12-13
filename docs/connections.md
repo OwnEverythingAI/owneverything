@@ -17,7 +17,7 @@ OwnEverything separates **domain capability ports** in `@owneverything/contracts
 `OAuthBrokerPort` (`"connections.oauth-broker"`) abstracts OAuth authorization, code exchange, token refresh, and revocation behind two built-in patterns:
 
 1. **Direct OAuth (`createDirectOAuthBroker`):** Self-hosted installations supply their own OAuth `clientId` / `clientSecret` pairs and talk directly to provider token endpoints with zero extra services.
-2. **Nango Broker (`createNangoOAuthBroker` / `nangoOAuthBrokerPlugin`):** When `OWNEVERYTHING_NANGO_URL` and `OWNEVERYTHING_NANGO_SECRET_KEY` are configured on the server, `connections-nango` registers `OAuthBrokerPort` backed by a Nango instance (for example on a Managed Cloud control plane or an opt-in Compose profile). Master OAuth client secrets stay inside Nango while OwnEverything receives scoped access tokens.
+2. **Nango Broker (`createNangoOAuthBroker` / `nangoOAuthBrokerPlugin`):** When `OWNEVERYTHING_OAUTH_BROKER_URL` and `OWNEVERYTHING_OAUTH_BROKER_TOKEN` (preferred, or legacy `OWNEVERYTHING_NANGO_URL` and `OWNEVERYTHING_NANGO_SECRET_KEY`, without cross-pairing) are configured on the server, `connections-nango` registers `OAuthBrokerPort` backed by the OAuth broker (for example a Managed Cloud control plane or an opt-in Compose profile). Master OAuth client secrets stay inside the broker while OwnEverything receives scoped access tokens. HTTPS and public network targets are enforced by default: plain `http://` or private-network URLs log a warning and are skipped unless `OWNEVERYTHING_OAUTH_BROKER_ALLOW_INSECURE_HTTP=1` or `OWNEVERYTHING_OAUTH_BROKER_ALLOW_PRIVATE_NETWORK=1` is set.
 
 ## Domain-Shaped Capability Ports
 

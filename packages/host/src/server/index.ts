@@ -38,6 +38,11 @@ export { handleInboundHook, MAX_INBOUND_HOOK_BYTES } from "./hooks.ts";
 export { handleInvitation } from "./invitations.ts";
 export { handleSetup } from "./setup.ts";
 export {
+  MAX_SUPPRESSION_RECONCILE_BYTES,
+  handleSuppressionReconcile,
+  type SuppressionReconcileHandlerOptions,
+} from "./suppressions.ts";
+export {
   DEFAULT_TICK_BUDGET_MS,
   MAX_TICK_BYTES,
   handleTick,
@@ -107,5 +112,6 @@ export {
   liveEventHandlers,
   setupHandlers,
   slackInteractionHandlers,
+  suppressionReconcileHandlers,
   tickHandlers,
 } from "./routes.ts";

@@ -37,12 +37,14 @@ const ProviderCode = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/);
 const FinishReply = ReplyClaim.extend({
   /**
    * `sent`: the provider accepted it. `blocked`: stopped before the provider
-   * call. `rejected`: the provider refused the request, so nothing was sent.
-   * `failed`: the call started and its result is unknown.
+   * call. `deferred`: transient pre-submission check failure; release claim
+   * back to `queued`. `rejected`: the provider refused the request, so nothing
+   * was sent. `failed`: the call started and its result is unknown.
    */
-  outcome: z.enum(["sent", "blocked", "rejected", "failed"]),
+  outcome: z.enum(["sent", "blocked", "deferred", "rejected", "failed"]),
   receipt: EmailSendReceipt.optional(),
   code: z.string().max(200).optional(),
+  reason: z.string().max(500).optional(),
 });
 
 /**
@@ -305,11 +307,20 @@ export function installEmailWorkerActions(
           .update(tickets)
           .set({ updatedAt: at })
           .where(and(inWorkspace(ctx), eq(tickets.id, ticket.id)));
+      } else if (input.outcome === "deferred") {
+        await setMessage(publish, ctx, reply, {
+          ...lease,
+          status: "queued",
+          error:
+            input.reason ??
+            "Pre-send check deferred before submission; retrying automatically.",
+        });
       } else if (input.outcome === "blocked") {
         await setMessage(publish, ctx, reply, {
           ...lease,
           status: "cancelled",
           error:
+            input.reason ??
             "Stopped before sending: the ticket, the email channel or the sender's access changed. Review and send it again.",
         });
       } else if (input.outcome === "rejected") {

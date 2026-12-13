@@ -168,6 +168,7 @@ export const Claim = z.object({
 const finishInput = Claim.extend({
   ok: z.boolean(),
   blocked: z.boolean().default(false),
+  deferred: z.boolean().default(false),
   providerId: z.string().min(1).max(200).optional(),
   internetMessageId: z.string().max(998).nullable().optional(),
   providerThreadId: z.string().min(1).max(998).nullable().optional(),
@@ -859,14 +860,22 @@ export function installWorkerActions(
         await c.tx
           .update(replies)
           .set({
-            status: i.ok ? "sent" : i.blocked ? "cancelled" : "uncertain",
+            status: i.ok
+              ? "sent"
+              : i.deferred
+                ? "queued"
+                : i.blocked
+                  ? "cancelled"
+                  : "uncertain",
             providerId: i.providerId ?? null,
             error: i.ok
               ? null
               : i.error ??
-                (i.blocked
-                  ? "Send stopped before provider submission because authority changed."
-                  : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
+                (i.deferred
+                  ? "Pre-send check deferred; retrying automatically."
+                  : i.blocked
+                    ? "Send stopped before provider submission because authority changed."
+                    : "Send outcome uncertain. Check your mail provider before reconciling; no automatic retry."),
             version: r.version + 1,
           })
           .where(
@@ -879,7 +888,13 @@ export function installWorkerActions(
           bus,
           c,
           r.id,
-          i.ok ? "reply-sent" : i.blocked ? "reply-cancelled" : "reply-uncertain",
+          i.ok
+            ? "reply-sent"
+            : i.deferred
+              ? "reply-deferred"
+              : i.blocked
+                ? "reply-cancelled"
+                : "reply-uncertain",
           r.version + 1,
         );
         if (i.ok && i.providerId) {
@@ -960,7 +975,7 @@ export function installWorkerActions(
           ? computeNextGmailSyncAt({
               nowMs: Date.now(),
               ok: i.ok,
-              blocked: i.blocked,
+              blocked: i.blocked || i.deferred,
               isReplySend: Boolean(i.replyId),
               consecutiveErrors: m.consecutiveErrors,
               nextSyncAt: m.nextSyncAt,
@@ -972,7 +987,7 @@ export function installWorkerActions(
           : {
               nextSyncAt: m.nextSyncAt,
               consecutiveErrors:
-                i.ok || i.blocked ? 0 : m.consecutiveErrors + 1,
+                i.ok || i.blocked || i.deferred ? 0 : m.consecutiveErrors + 1,
               syncRequested: false,
               hasActiveWatch: false,
             };
@@ -980,6 +995,7 @@ export function installWorkerActions(
         m.provider === "gmail" &&
         !i.ok &&
         !i.blocked &&
+        !i.deferred &&
         !i.replyId &&
         hasFreshPushDuringLease(m);
       await c.tx
@@ -992,7 +1008,7 @@ export function installWorkerActions(
           syncRequested: preservePush || schedule.syncRequested,
           error: i.ok
             ? null
-            : i.blocked && i.replyId
+            : (i.blocked || i.deferred) && i.replyId
               ? m.error
               : "Provider operation failed. Check the connection or reconcile the reply.",
           version: m.version + 1,
