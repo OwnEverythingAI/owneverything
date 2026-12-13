@@ -37,18 +37,19 @@ function isLoopbackHostname(hostname: string): boolean {
 
 /**
  * Resolves the optional Control Plane suppression-mirror configuration from
- * environment variables (`OWNEVERYTHING_CONTROL_PLANE_URL` +
- * `OWNEVERYTHING_SUPPRESSION_MIRROR_SECRET` or `OWNEVERYTHING_TICK_SECRET`).
- * Returns `undefined` when unconfigured (e.g. standalone self-hosted installs).
+ * environment variables (`OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED=1` +
+ * `OWNEVERYTHING_CONTROL_PLANE_URL` + `OWNEVERYTHING_TICK_SECRET`).
+ * Returns `undefined` when unconfigured, disabled, or misconfigured so a bad
+ * URL never prevents platform startup.
  */
 export function resolveControlPlaneSuppressionMirrorConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): ControlPlaneSuppressionMirrorConfig | undefined {
+  if (env["OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED"]?.trim() !== "1") {
+    return undefined;
+  }
   const rawUrl = env["OWNEVERYTHING_CONTROL_PLANE_URL"]?.trim();
-  const rawSecret = (
-    env["OWNEVERYTHING_SUPPRESSION_MIRROR_SECRET"]?.trim() ||
-    env["OWNEVERYTHING_TICK_SECRET"]?.trim()
-  );
+  const rawSecret = env["OWNEVERYTHING_TICK_SECRET"]?.trim();
   if (!rawUrl || !rawSecret || rawSecret.length < 16) {
     return undefined;
   }
@@ -85,8 +86,23 @@ export function resolveControlPlaneSuppressionMirrorConfig(
     return undefined;
   }
 
+  const normalizedBase = rawUrl.replace(/\/+$/, "");
+  const endpointUrl = `${normalizedBase}/api/internal/suppressions/mirror`;
+  try {
+    validateOutboundUrlSyntax(endpointUrl, {
+      allowLoopbackHttp,
+      allowPrivateNetwork,
+      allowHttp: allowInsecureHttp,
+    });
+  } catch (error) {
+    console.warn(
+      `Ignoring OWNEVERYTHING_CONTROL_PLANE_URL (${parsed.origin}) for suppression mirroring: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return undefined;
+  }
+
   return {
-    baseUrl: rawUrl.replace(/\/+$/, ""),
+    baseUrl: normalizedBase,
     secret: rawSecret,
     allowLoopbackHttp,
     allowPrivateNetwork,
@@ -149,9 +165,11 @@ export function createControlPlaneSuppressionMirrorAdapter(
       });
 
       if (!response.ok) {
-        throw new Error(
+        const err = new Error(
           `Control Plane suppression mirror failed with HTTP ${response.status}`,
-        );
+        ) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
       }
 
       const json: unknown = await response.json().catch(() => null);

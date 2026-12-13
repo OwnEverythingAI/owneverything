@@ -195,6 +195,7 @@
         "billing.invoice.voided",
         "billing.payment.recorded",
         "billing.payment.unapplied",
+        "billing.payment.unappliedResolved",
         "billing.paymentLink.ready"
       ],
       "subscribes": []
@@ -1251,7 +1252,8 @@
         "workspace.suppression.get",
         "workspace.suppression.list",
         "workspace.suppression.reconcile",
-        "workspace.suppression.revoke"
+        "workspace.suppression.revoke",
+        "workspace.suppressionMirror.enqueue"
       ],
       "entities": [
         "customer",
@@ -1284,6 +1286,7 @@
         "person:write",
         "personal-token:self",
         "record-activity:read",
+        "suppression:mirror",
         "suppression:reconcile"
       ],
       "provides": [
@@ -19073,6 +19076,11 @@
                 "minLength": 1,
                 "type": "string"
               },
+              "generation": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
               "invoiceId": {
                 "format": "uuid",
                 "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -19101,6 +19109,7 @@
               "amountMinor",
               "currency",
               "description",
+              "generation",
               "invoiceId",
               "invoiceNumber",
               "kind",
@@ -153832,6 +153841,38 @@
         "type": "object"
       },
       "permission": "email:manage"
+    },
+    "workspace.suppressionMirror.enqueue": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "suppressionId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "suppressionId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "queued": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "queued"
+        ],
+        "type": "object"
+      },
+      "permission": "suppression:mirror"
     }
   },
   "attributes": {},
@@ -154378,6 +154419,60 @@
           "currency",
           "invoiceId",
           "method",
+          "reason",
+          "unappliedPaymentId"
+        ],
+        "type": "object"
+      }
+    },
+    "billing.payment.unappliedResolved": {
+      "payload": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "amountMinor": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "currency": {
+            "pattern": "^[A-Z]{3}$",
+            "type": "string"
+          },
+          "invoiceId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "enum": [
+              "invoice_paid",
+              "invoice_void",
+              "invoice_draft",
+              "invoice_not_found",
+              "amount_exceeds_balance",
+              "currency_mismatch",
+              "external_ref_mismatch"
+            ],
+            "type": "string"
+          },
+          "unappliedPaymentId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "amountMinor",
+          "currency",
+          "invoiceId",
           "reason",
           "unappliedPaymentId"
         ],

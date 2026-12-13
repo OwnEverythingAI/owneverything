@@ -359,6 +359,14 @@ export {
   type SuppressContactTxInput,
 } from "./email/suppressions.ts";
 export {
+  MAX_SUPPRESSION_MIRROR_ATTEMPTS,
+  SUPPRESSION_MIRROR_PERMISSION,
+  SUPPRESSION_MIRROR_SERVICE,
+  registerSuppressionMirrorActions,
+  runSuppressionMirrorOnce,
+  suppressionMirrorPrincipal,
+} from "./workspace/suppression-mirror-worker.ts";
+export {
   BULK_PROVIDERS,
   isApexOrRootDomain,
   registerSenderActions,

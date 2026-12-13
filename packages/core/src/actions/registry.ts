@@ -16,9 +16,15 @@ import { isAppEnabled } from "../workspace/app-enablement.ts";
 
 export class ActionError extends Error {
   readonly code: "NOT_FOUND" | "FORBIDDEN" | "CONFLICT" | "INVALID_INPUT";
-  constructor(code: ActionError["code"], message: string) {
+  readonly details?: Readonly<Record<string, unknown>> | undefined;
+  constructor(
+    code: ActionError["code"],
+    message: string,
+    details?: Readonly<Record<string, unknown>>,
+  ) {
     super(message);
     this.code = code;
+    this.details = details;
     this.name = "ActionError";
   }
 }

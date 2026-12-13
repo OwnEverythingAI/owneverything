@@ -55,17 +55,15 @@ const RecordUnappliedOutcome = z.object({
   }),
 });
 
-function classifyUnappliedReason(
+function extractUnappliedReason(
   error: ActionError,
-): BillingUnappliedPaymentReason {
+): BillingUnappliedPaymentReason | null {
+  const structured = BillingUnappliedPaymentReason.safeParse(
+    error.details?.["unappliedReason"],
+  );
+  if (structured.success) return structured.data;
   if (error.code === "NOT_FOUND") return "invoice_not_found";
-  const msg = error.message.toLowerCase();
-  if (msg.includes("void")) return "invoice_void";
-  if (msg.includes("draft")) return "invoice_draft";
-  if (msg.includes("paid")) return "invoice_paid";
-  if (msg.includes("currency")) return "currency_mismatch";
-  if (msg.includes("external payment reference")) return "external_ref_mismatch";
-  return "amount_exceeds_balance";
+  return null;
 }
 
 const reply = (status: number, body: object) =>
@@ -379,11 +377,12 @@ export function createBillingWebhookHandler(
         status: outcome.invoice.status,
       });
     } catch (error) {
-      if (
+      const reason =
         error instanceof ActionError &&
         (error.code === "CONFLICT" || error.code === "NOT_FOUND")
-      ) {
-        const reason = classifyUnappliedReason(error);
+          ? extractUnappliedReason(error)
+          : null;
+      if (reason) {
         const unappliedKey = `billing.webhook.unapplied:${config.organizationId}:${createHash("sha256").update(raw).digest("hex")}`;
         try {
           const unapplied = RecordUnappliedOutcome.parse(

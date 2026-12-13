@@ -136,6 +136,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
       ["workspace.notificationDelivery.authorize", "notification:deliver", false],
       ["workspace.notificationDelivery.finish", "notification:deliver", true],
       ["workspace.notificationDelivery.list", "approval:read", false],
+      ["workspace.suppressionMirror.enqueue", "suppression:mirror", true],
     ],
   );
   for (const permission of [

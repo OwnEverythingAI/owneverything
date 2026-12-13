@@ -1,8 +1,6 @@
 import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
-  BufferedSuppressionItem,
-  ContactSuppression,
   EmailDispatchCheckInput,
   EmailDispatchPort,
   EmailDispatchTransactionalInput,
@@ -55,6 +53,12 @@ import {
   registerSuppressionActions as registerReconcileSuppressionActions,
   SUPPRESSION_RECONCILE,
 } from "./suppressions.ts";
+import {
+  registerSuppressionMirrorActions,
+  runSuppressionMirrorOnce,
+  suppressionMirrorPrincipal,
+} from "./suppression-mirror-worker.ts";
+import { workspaceSuppressionMirrors } from "./suppression-schema.ts";
 import { registerWorkspaceEmailActions } from "./email-actions.ts";
 
 /** People must still be members; service and agent principals are host-trusted. */
@@ -294,10 +298,12 @@ export const workspacePlugin: ServerPlugin = {
     );
 
     // Durable live-workspace suppression mirroring (ADR 0087): when a
-    // `suppressions.mirror` adapter is installed, outbox delivery reads the
-    // normalized recipient outside DB transactions (keeping outbox payloads
-    // metadata-only / zero-PII) and mirrors compliance suppressions to the
-    // Control Plane buffer so Neon rollbacks never silently drop opt-outs.
+    // `suppressions.mirror` adapter is installed, the subscriber only enqueues
+    // the suppression ID (zero PII, zero HTTP in the outbox tx) and isolates
+    // any enqueue error so co-subscribers like broadcasts sync are never
+    // blocked. The dedicated `suppression-mirror` worker performs the signed
+    // HTTP call out-of-band outside any DB transaction.
+    registerSuppressionMirrorActions(actions);
     const MirrorableSuppressionAddedPayload = z.object({
       id: z.uuid(),
       matchKind: z.enum(["address", "domain"]),
@@ -305,9 +311,13 @@ export const workspacePlugin: ServerPlugin = {
       reason: z.string(),
     });
     bus.subscribe("workspace.suppression.added", async (event) => {
-      if (event.actor.id === SUPPRESSION_RECONCILE) return;
-      const mirrorPort = ports.get(SuppressionMirrorPort);
-      if (!mirrorPort) return;
+      if (
+        event.actor.kind === "service" &&
+        event.actor.id === SUPPRESSION_RECONCILE
+      ) {
+        return;
+      }
+      if (!ports.get(SuppressionMirrorPort)) return;
 
       const parsed = MirrorableSuppressionAddedPayload.safeParse(event.payload);
       if (!parsed.success) return;
@@ -319,51 +329,77 @@ export const workspacePlugin: ServerPlugin = {
         return;
       }
 
-      let suppression: ContactSuppression;
       try {
-        suppression = ContactSuppression.parse(
-          await execute(
-            "workspace.suppression.get",
-            { id: parsed.data.id },
-            {
-              organizationId: event.organizationId,
-              actor: { kind: "service", id: "workspace.suppression.mirror" },
-              permissions: [EMAIL_READ],
-            },
-          ),
+        await execute(
+          "workspace.suppressionMirror.enqueue",
+          { suppressionId: parsed.data.id },
+          suppressionMirrorPrincipal(event.organizationId),
+          `suppression-mirror:${event.id}`,
         );
       } catch (error) {
-        if (error instanceof ActionError && error.code === "NOT_FOUND") {
-          return;
-        }
-        throw error;
+        console.warn(
+          `[workspace] failed to enqueue suppression mirror for ${parsed.data.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
-
-      if (suppression.revokedAt !== null || suppression.channel !== "email") {
-        return;
-      }
-      if (
-        suppression.reason !== "unsubscribe" &&
-        suppression.reason !== "hard_bounce" &&
-        suppression.reason !== "complaint"
-      ) {
-        return;
-      }
-
-      const item = BufferedSuppressionItem.parse({
-        channel: "email",
-        matchKind: suppression.matchKind,
-        targetNormalized: suppression.targetNormalized,
-        scope: suppression.scope,
-        reason: suppression.reason,
-        sourceEventId: suppression.sourceEventId ?? `live:${suppression.id}`,
-        createdAt: suppression.createdAt,
-      });
-
-      await mirrorPort.mirrorSuppressions({
-        organizationId: event.organizationId,
-        suppressions: [item],
-      });
+    });
+    workers?.register(workspaceManifest.name, {
+      id: "suppression-mirror",
+      description:
+        "Mirror queued live compliance suppressions to the Control Plane buffer outside DB transactions.",
+      idleIntervalMs: 5000,
+      busyIntervalMs: 250,
+      wakeActions: [
+        "workspace.suppression.add",
+        "workspace.suppressionMirror.enqueue",
+      ],
+      readiness({ ports }) {
+        return ports.get(SuppressionMirrorPort)
+          ? { ready: true }
+          : {
+              ready: false,
+              reason: "No suppressions.mirror adapter is installed",
+            };
+      },
+      async nextWakeAt({ db, organizationId, ports }) {
+        if (!ports.get(SuppressionMirrorPort)) return null;
+        const [queued] = await db
+          .select({
+            nextAt: sql<Date | string | null>`min(${workspaceSuppressionMirrors.nextAttemptAt})`,
+          })
+          .from(workspaceSuppressionMirrors)
+          .where(
+            and(
+              eq(workspaceSuppressionMirrors.organizationId, organizationId),
+              eq(workspaceSuppressionMirrors.status, "queued"),
+            ),
+          );
+        const [sending] = await db
+          .select({
+            nextLease: sql<Date | string | null>`min(${workspaceSuppressionMirrors.leaseExpiresAt})`,
+          })
+          .from(workspaceSuppressionMirrors)
+          .where(
+            and(
+              eq(workspaceSuppressionMirrors.organizationId, organizationId),
+              eq(workspaceSuppressionMirrors.status, "sending"),
+              isNotNull(workspaceSuppressionMirrors.leaseExpiresAt),
+            ),
+          );
+        const candidates = [queued?.nextAt, sending?.nextLease]
+          .map((value) => {
+            if (!value) return null;
+            const date = value instanceof Date ? value : new Date(value);
+            return Number.isNaN(date.getTime()) ? null : date;
+          })
+          .filter((date): date is Date => date !== null);
+        if (candidates.length === 0) return null;
+        return new Date(Math.min(...candidates.map((date) => date.getTime())));
+      },
+      runOnce({ db, ports, organizationId, signal }) {
+        return runSuppressionMirrorOnce({ db, ports }, organizationId, {
+          signal,
+        });
+      },
     });
     workers?.register(workspaceManifest.name, {
       id: "notification-delivery",

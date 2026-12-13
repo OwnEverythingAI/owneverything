@@ -1307,21 +1307,60 @@ if (databaseUrl) {
     assert.equal(editedA.data["tier"], "legacy_p2");
     assert.equal(editedA.data["notes"], "plain text");
 
-    // Explicitly touching the evolved fields still enforces the new schema strictly.
+    // Full-form edit payloads (sending all fields, echoing legacy option + non-URL notes + null for absent required field + unchanged status) also succeed.
+    const editedFullForm = CustomModuleRecordView.parse(
+      await runtime.execute(
+        "workspace.customModule.record.update",
+        {
+          moduleSlug: "roadmap",
+          id: editedA.id,
+          expectedVersion: editedA.version,
+          title: "Legacy Item Edited via Full Form",
+          status: editedA.status,
+          data: {
+            stage: "active",
+            tier: "legacy_p2",
+            notes: "plain text",
+            owner_team: null,
+          },
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(editedFullForm.title, "Legacy Item Edited via Full Form");
+    assert.equal(editedFullForm.data["tier"], "legacy_p2");
+    assert.equal(editedFullForm.data["notes"], "plain text");
+
+    // Actually modifying an evolved field to an invalid value still enforces the new schema strictly.
     await assert.rejects(
       () =>
         runtime.execute(
           "workspace.customModule.record.update",
           {
             moduleSlug: "roadmap",
-            id: editedA.id,
-            expectedVersion: editedA.version,
-            data: { tier: "legacy_p2" },
+            id: editedFullForm.id,
+            expectedVersion: editedFullForm.version,
+            data: { tier: "bogus_tier" },
           },
           evoOwner,
           randomUUID(),
         ),
       (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
+    // Once a required field is populated, clearing it is rejected.
+    const withOwner = CustomModuleRecordView.parse(
+      await runtime.execute(
+        "workspace.customModule.record.update",
+        {
+          moduleSlug: "roadmap",
+          id: editedFullForm.id,
+          expectedVersion: editedFullForm.version,
+          data: { owner_team: "Platform" },
+        },
+        evoOwner,
+        randomUUID(),
+      ),
     );
     await assert.rejects(
       () =>
@@ -1329,8 +1368,8 @@ if (databaseUrl) {
           "workspace.customModule.record.update",
           {
             moduleSlug: "roadmap",
-            id: editedA.id,
-            expectedVersion: editedA.version,
+            id: withOwner.id,
+            expectedVersion: withOwner.version,
             data: { owner_team: "" },
           },
           evoOwner,
@@ -1339,7 +1378,8 @@ if (databaseUrl) {
       (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
     );
 
-    // Changing statusField from "stage" to "tier" re-syncs workspace_custom_records.status immediately.
+    // Changing statusField from "stage" to "tier" re-syncs workspace_custom_records.status and bumps version on changed rows.
+    const versionBeforeResync = withOwner.version;
     const evolvedMod2 = CustomModuleView.parse(
       await runtime.execute(
         "workspace.customModule.update",
@@ -1371,6 +1411,27 @@ if (databaseUrl) {
     assert.deepEqual(
       legacyRecords.map((r) => r.id),
       [recA.id],
+    );
+    assert.equal(
+      legacyRecords[0]!.version,
+      versionBeforeResync + 1,
+      "statusField re-sync must bump record version on changed rows",
+    );
+    // A stale update using the pre-resync version fails with CONFLICT instead of clobbering status.
+    await assert.rejects(
+      () =>
+        runtime.execute(
+          "workspace.customModule.record.update",
+          {
+            moduleSlug: "roadmap",
+            id: withOwner.id,
+            expectedVersion: versionBeforeResync,
+            title: "Stale update",
+          },
+          evoOwner,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "CONFLICT",
     );
 
     // Clearing statusField to null clears the status column across all records in the module.

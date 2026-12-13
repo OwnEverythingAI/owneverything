@@ -95,6 +95,7 @@ const AuthorizedPaymentLinkCreate = z.strictObject({
   amountMinor: z.number().int().positive(),
   currency: z.string().regex(/^[A-Z]{3}$/),
   description: z.string().min(1).max(300),
+  generation: z.number().int().nonnegative(),
   requestKey: z.string().min(1).max(200),
 });
 
@@ -951,6 +952,7 @@ export function installBillingWorkerActions(
         amountMinor: row.balanceDueMinor,
         currency: row.currency,
         description: `Invoice ${row.invoiceNumber}`,
+        generation: row.paymentLinkGeneration,
         requestKey:
           row.paymentLinkRequestKey ??
           buildPaymentLinkRequestKey(
@@ -1540,20 +1542,43 @@ export async function runBillingPaymentLinkOnce(
         url: validated.url,
       });
     } catch (finishError) {
-      if (
-        finishError instanceof ActionError &&
-        finishError.code === "CONFLICT" &&
-        !adapter &&
-        providerApiKey
-      ) {
-        // Invoice transitioned (e.g. voided or paid) while Stripe creation was in flight;
-        // deactivate the orphaned link best-effort so it cannot be paid.
-        await deactivateStripePaymentLink(
-          providerApiKey,
-          validated.id,
-          buildBoundedSignal(options.signal),
-          options.stripeApiBaseUrl,
-        ).catch(() => {});
+      if (finishError instanceof ActionError && finishError.code === "CONFLICT") {
+        // Invoice state or lease changed while creation was in flight.
+        // Only deactivate the Stripe link if the invoice is no longer eligible
+        // or moved to a newer paymentLinkGeneration; if our lease merely
+        // expired on the same generation, keep the link active so the retry
+        // reusing the same deterministic Idempotency-Key gets a live link.
+        if (!adapter && providerApiKey) {
+          const [latest] = await platform.db
+            .select({
+              status: billingInvoices.status,
+              paymentLinkGeneration: billingInvoices.paymentLinkGeneration,
+              paymentLinkProviderId: billingInvoices.paymentLinkProviderId,
+            })
+            .from(billingInvoices)
+            .where(
+              and(
+                eq(billingInvoices.organizationId, organizationId),
+                eq(billingInvoices.id, auth.invoiceId),
+              ),
+            )
+            .limit(1);
+          const shouldDeactivateOrphan =
+            !latest ||
+            latest.status === "void" ||
+            latest.status === "paid" ||
+            latest.paymentLinkGeneration !== auth.generation ||
+            (latest.paymentLinkProviderId !== null &&
+              latest.paymentLinkProviderId !== validated.id);
+          if (shouldDeactivateOrphan) {
+            await deactivateStripePaymentLink(
+              providerApiKey,
+              validated.id,
+              buildBoundedSignal(options.signal),
+              options.stripeApiBaseUrl,
+            ).catch(() => {});
+          }
+        }
         return true;
       }
       throw finishError;

@@ -2824,6 +2824,7 @@ test(
     // Mock Stripe HTTP server capturing Idempotency-Key and deactivation calls
     let failNextStripeCreate = false;
     let voidInvoiceOnNextLinkCreate: { id: string } | null = null;
+    let onNextCreatePaymentLink: (() => Promise<void>) | null = null;
     const stripePriceIdempotencyKeys: string[] = [];
     const stripeLinkIdempotencyKeys: string[] = [];
     const deactivatedLinkIds: string[] = [];
@@ -2862,6 +2863,11 @@ test(
             ownerPrincipal,
             randomUUID(),
           );
+        }
+        if (onNextCreatePaymentLink) {
+          const hook = onNextCreatePaymentLink;
+          onNextCreatePaymentLink = null;
+          await hook();
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -3345,6 +3351,88 @@ test(
         ),
       );
       assert.equal(openAfterResolve.rows.length, 1);
+
+      // L-4: Canonical webhook payload with timezone offset normalizes receivedAt to .SSSZ UTC so pagination cursors work
+      const offsetBody = JSON.stringify({
+        externalRef: "pi_offset_ts_1",
+        invoiceId: invOrphan.id,
+        amountMinor: 1200,
+        currency: "USD",
+        method: "card",
+        receivedAt: "2026-04-15T14:30:00+02:00",
+      });
+      const resOffset = await webhookHandler(
+        new Request("https://example.test/api/billing/webhook", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "stripe-signature": signBillingWebhook(webhookSecret, ts, offsetBody),
+          },
+          body: offsetBody,
+        }),
+      );
+      assert.equal(resOffset.status, 200);
+      const page1 = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open", limit: 1 },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(page1.rows.length, 1);
+      assert.ok(page1.nextCursor, "Expected pagination cursor for second page");
+      const page2 = BillingUnappliedPaymentPage.parse(
+        await platform.runtime.execute(
+          "billing.unappliedPayment.list",
+          { status: "open", limit: 1, cursor: page1.nextCursor },
+          ownerPrincipal,
+        ),
+      );
+      assert.equal(page2.rows.length, 1);
+      assert.equal(page2.rows[0]!.receivedAt, "2026-04-15T12:30:00.000Z");
+
+      // H-3: If a payment-link lease expires mid-flight on the SAME paymentLinkGeneration,
+      // finish CONFLICT must NOT deactivate the Stripe link so the retry with the same
+      // Idempotency-Key gets the live active link instead of a deactivated one.
+      const invLeaseRace = BillingInvoiceView.parse(
+        await platform.runtime.execute(
+          "billing.invoice.create",
+          {
+            companyId,
+            currency: "USD",
+            recipientEmail: "leaserace@example.test",
+            lineItems: [{ description: "Lease Race", quantity: 1, unitAmountMinor: 5000 }],
+          },
+          ownerPrincipal,
+          randomUUID(),
+        ),
+      );
+      await platform.runtime.execute(
+        "billing.invoice.send",
+        { id: invLeaseRace.id, createPaymentLink: true },
+        ownerPrincipal,
+        randomUUID(),
+      );
+      const deactivatedBeforeLeaseRace = deactivatedLinkIds.length;
+      onNextCreatePaymentLink = async () => {
+        // Simulate lease expiring / being replaced while Stripe creation is in flight
+        // (same paymentLinkGeneration, invoice still sent & payable)
+        await connection.db.execute(
+          sql`update billing_invoices set payment_link_lease_token = null, payment_link_lease_expires_at = null where organization_id = ${org} and id = ${invLeaseRace.id}`,
+        );
+      };
+      await linkLoop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: abort.signal,
+      });
+      assert.equal(
+        deactivatedLinkIds.length,
+        deactivatedBeforeLeaseRace,
+        "Lease-expiry conflict on the same generation must NOT deactivate the newly created Stripe link",
+      );
     } finally {
       await new Promise<void>((resolve) => stripeServer.close(() => resolve()));
     }

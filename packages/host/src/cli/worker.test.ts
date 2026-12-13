@@ -135,8 +135,8 @@ test(
       assert.ok(Array.isArray(parsedNoOrg.failures));
       assert.equal(parsedNoOrg.organizationId, null);
       assert.equal(parsedNoOrg.embeddedWorker, true);
-      // Core's delivery + email-reconcile loops plus the two test loops.
-      assert.equal(parsedNoOrg.workers.length, 4);
+      // Core's suppression-mirror + delivery + email-reconcile loops plus the two test loops.
+      assert.equal(parsedNoOrg.workers.length, 5);
 
       const onceNoOrg = await captureLogs(() => runWorkerCli(host, ["once"]));
       const parsedOnceNoOrg = JSON.parse(onceNoOrg.join("\n"));
@@ -158,7 +158,8 @@ test(
           ready: w.ready,
         })),
         [
-          // Core is always enabled; delivery needs an adapter while email-reconcile is ready.
+          // Core is always enabled; suppression-mirror and delivery need adapters while email-reconcile is ready.
+          { plugin: "workspace", id: "suppression-mirror", enabled: true, ready: false },
           { plugin: "workspace", id: "notification-delivery", enabled: true, ready: false },
           { plugin: "workspace", id: "email-reconcile", enabled: true, ready: true },
           { plugin: "inbox", id: "mailbox-sync", enabled: false, ready: false },
@@ -177,6 +178,7 @@ test(
           status: w.status,
         })),
         [
+          { plugin: "workspace", id: "suppression-mirror", status: "skipped_unconfigured" },
           { plugin: "workspace", id: "notification-delivery", status: "skipped_unconfigured" },
           { plugin: "workspace", id: "email-reconcile", status: "idle" },
           { plugin: "inbox", id: "mailbox-sync", status: "skipped_disabled" },

@@ -16,6 +16,7 @@ import {
   coreSchema,
   createDb,
   migrateCore,
+  runSuppressionMirrorOnce,
   verifyContextTimestampedHmac,
   type Db,
   type Principal,
@@ -30,10 +31,19 @@ import {
 
 const DATABASE_URL = process.env["DATABASE_URL"];
 
-test("resolveControlPlaneSuppressionMirrorConfig enforces secret length and HTTPS rules", () => {
+test("resolveControlPlaneSuppressionMirrorConfig requires opt-in flag, secret length, HTTPS, and boot-safe outbound URL validation", () => {
   assert.equal(resolveControlPlaneSuppressionMirrorConfig({}), undefined);
+  // Without explicit opt-in flag, returns undefined even when URL + tick secret are set
   assert.equal(
     resolveControlPlaneSuppressionMirrorConfig({
+      OWNEVERYTHING_CONTROL_PLANE_URL: "https://cloud.example.test",
+      OWNEVERYTHING_TICK_SECRET: "tick_secret_0123456789abcdef",
+    }),
+    undefined,
+  );
+  assert.equal(
+    resolveControlPlaneSuppressionMirrorConfig({
+      OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED: "1",
       OWNEVERYTHING_CONTROL_PLANE_URL: "https://cloud.example.test",
       OWNEVERYTHING_TICK_SECRET: "short",
     }),
@@ -41,13 +51,24 @@ test("resolveControlPlaneSuppressionMirrorConfig enforces secret length and HTTP
   );
   assert.equal(
     resolveControlPlaneSuppressionMirrorConfig({
+      OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED: "1",
       OWNEVERYTHING_CONTROL_PLANE_URL: "http://cloud.example.test",
+      OWNEVERYTHING_TICK_SECRET: "tick_secret_0123456789abcdef",
+    }),
+    undefined,
+  );
+  // Private/loopback IP without allow flags returns undefined (never crashes boot!)
+  assert.equal(
+    resolveControlPlaneSuppressionMirrorConfig({
+      OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED: "1",
+      OWNEVERYTHING_CONTROL_PLANE_URL: "https://10.0.0.5",
       OWNEVERYTHING_TICK_SECRET: "tick_secret_0123456789abcdef",
     }),
     undefined,
   );
 
   const httpsCfg = resolveControlPlaneSuppressionMirrorConfig({
+    OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED: "1",
     OWNEVERYTHING_CONTROL_PLANE_URL: "https://cloud.example.test/",
     OWNEVERYTHING_TICK_SECRET: "tick_secret_0123456789abcdef",
   });
@@ -55,15 +76,15 @@ test("resolveControlPlaneSuppressionMirrorConfig enforces secret length and HTTP
   assert.equal(httpsCfg.baseUrl, "https://cloud.example.test");
   assert.equal(httpsCfg.secret, "tick_secret_0123456789abcdef");
 
-  const dedicatedCfg = resolveControlPlaneSuppressionMirrorConfig({
+  const loopbackTestCfg = resolveControlPlaneSuppressionMirrorConfig({
+    OWNEVERYTHING_SUPPRESSION_MIRROR_ENABLED: "1",
     OWNEVERYTHING_CONTROL_PLANE_URL: "http://127.0.0.1:4000",
-    OWNEVERYTHING_SUPPRESSION_MIRROR_SECRET: "mirror_secret_0123456789abcdef",
     OWNEVERYTHING_TICK_SECRET: "tick_secret_0123456789abcdef",
     NODE_ENV: "test",
   });
-  assert.ok(dedicatedCfg);
-  assert.equal(dedicatedCfg.secret, "mirror_secret_0123456789abcdef");
-  assert.equal(dedicatedCfg.allowLoopbackHttp, true);
+  assert.ok(loopbackTestCfg);
+  assert.equal(loopbackTestCfg.secret, "tick_secret_0123456789abcdef");
+  assert.equal(loopbackTestCfg.allowLoopbackHttp, true);
 });
 
 test("createControlPlaneSuppressionMirrorAdapter signs v2 HMAC requests and throws on HTTP errors", async () => {
@@ -170,12 +191,14 @@ if (DATABASE_URL) {
     await close();
   });
 
-  test("workspacePlugin mirrors live compliance suppressions via outbox (zero PII in outbox, skips manual_dnc & reconcile loop, retries 503)", async () => {
+  test("workspacePlugin enqueues live compliance suppressions without HTTP in outbox tx, isolates co-subscribers, and worker mirrors & retries out-of-band", async () => {
     const orgId = `org-mirror-e2e-${randomUUID().slice(0, 8)}`;
     const secret = "live_mirror_e2e_secret_0123456789abcdef";
     await db.delete(coreSchema.outbox);
+    await db.delete(coreSchema.workspaceSuppressionMirrors);
     let failFirstRequest = true;
     let totalHttpAttempts = 0;
+    const coSubscriberSeen: string[] = [];
     const mirroredPayloads: Array<{
       organizationId: string;
       suppressions: Array<{
@@ -268,6 +291,12 @@ if (DATABASE_URL) {
       };
       workspacePlugin.install(installCtx);
       mirrorPlugin.install(installCtx);
+      // Register a co-subscriber (analogous to broadcasts.suppression.syncWorkspace) AFTER workspacePlugin
+      bus.subscribe<{ id: string }>("workspace.suppression.added", async (event) => {
+        if (event.organizationId === orgId) {
+          coSubscriberSeen.push(event.payload.id);
+        }
+      });
 
       const servicePrincipal: Principal = {
         organizationId: orgId,
@@ -302,11 +331,33 @@ if (DATABASE_URL) {
         "Outbox payload must remain metadata-only (zero PII)",
       );
 
-      // First drain hits 503 -> outbox reschedules; second drain succeeds!
+      // Outbox drain ONLY enqueues into workspace_suppression_mirrors (zero HTTP inside outbox tx!)
+      // and co-subscribers execute cleanly immediately even while Control Plane will return 503.
       await bus.drain();
-      if (mirroredPayloads.length === 0) {
-        await bus.drain();
-      }
+      assert.equal(totalHttpAttempts, 0, "Outbox drain must never perform mirror HTTP inside the outbox tx");
+      assert.equal(coSubscriberSeen.length, 1, "Co-subscribers must receive workspace.suppression.added immediately");
+
+      const queuedRows = await db
+        .select()
+        .from(coreSchema.workspaceSuppressionMirrors)
+        .where(eq(coreSchema.workspaceSuppressionMirrors.organizationId, orgId));
+      assert.equal(queuedRows.length, 1);
+      assert.equal(queuedRows[0]!.status, "queued");
+
+      // Worker pass 1 hits 503 -> backs off as queued; pass 2 (after backoff window) succeeds!
+      let clockMs = Date.now();
+      const ran1 = await runSuppressionMirrorOnce({ db, ports }, orgId, {
+        now: () => new Date(clockMs),
+      });
+      assert.equal(ran1, true);
+      assert.equal(totalHttpAttempts, 1);
+      assert.equal(mirroredPayloads.length, 0);
+
+      clockMs += 10_000;
+      const ran2 = await runSuppressionMirrorOnce({ db, ports }, orgId, {
+        now: () => new Date(clockMs),
+      });
+      assert.equal(ran2, true);
       assert.equal(totalHttpAttempts, 2);
       assert.equal(mirroredPayloads.length, 1);
       assert.equal(mirroredPayloads[0]!.organizationId, orgId);
@@ -320,7 +371,7 @@ if (DATABASE_URL) {
         /^live:/,
       );
 
-      // 2. manual_dnc is NOT mirrored to Control Plane compliance buffer.
+      // 2. manual_dnc is NOT enqueued or mirrored to Control Plane compliance buffer.
       await runtime.execute(
         "workspace.suppression.add",
         {
@@ -333,6 +384,9 @@ if (DATABASE_URL) {
         randomUUID(),
       );
       await bus.drain();
+      await runSuppressionMirrorOnce({ db, ports }, orgId, {
+        now: () => new Date(clockMs + 10_000),
+      });
       assert.equal(mirroredPayloads.length, 1);
 
       // 3. Replayed suppressions from workspace.suppression.reconcile do NOT ping-pong back.
@@ -360,6 +414,9 @@ if (DATABASE_URL) {
         randomUUID(),
       );
       await bus.drain();
+      await runSuppressionMirrorOnce({ db, ports }, orgId, {
+        now: () => new Date(clockMs + 20_000),
+      });
       assert.equal(mirroredPayloads.length, 1);
     } finally {
       await new Promise<void>((resolve) => mockServer.close(() => resolve()));

@@ -113,3 +113,44 @@ export const contactSuppressions = pgTable(
     ),
   ],
 );
+
+/**
+ * Isolated durable queue for mirroring live compliance suppressions to the
+ * Control Plane buffer (ADR 0087). Stores only `(organization_id, suppression_id)`
+ * with zero PII; the dedicated `suppression-mirror` worker resolves the target
+ * and performs the signed HTTP call outside any DB transaction.
+ */
+export const workspaceSuppressionMirrors = pgTable(
+  "workspace_suppression_mirrors",
+  {
+    organizationId: text("organization_id").notNull(),
+    suppressionId: uuid("suppression_id").notNull(),
+    status: text("status", {
+      enum: ["queued", "sending", "mirrored", "failed"],
+    })
+      .notNull()
+      .default("queued"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    leaseToken: uuid("lease_token"),
+    leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    mirroredAt: timestamp("mirrored_at", { withTimezone: true }),
+  },
+  (t) => [
+    primaryKey({ columns: [t.organizationId, t.suppressionId] }),
+    index("workspace_suppression_mirrors_due_idx").on(
+      t.organizationId,
+      t.status,
+      t.nextAttemptAt,
+    ),
+  ],
+);

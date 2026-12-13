@@ -442,4 +442,14 @@ export const billingEvents = [
       reason: BillingUnappliedPaymentReason,
     }),
   ),
+  defineEvent(
+    "billing.payment.unappliedResolved",
+    z.strictObject({
+      unappliedPaymentId: z.uuid(),
+      invoiceId: z.uuid().nullable(),
+      amountMinor: z.number().int().positive(),
+      currency: BillingCurrency,
+      reason: BillingUnappliedPaymentReason,
+    }),
+  ),
 ] as const;

@@ -14,6 +14,8 @@ import {
   BillingInvoiceStatus,
   BillingInvoiceSummaryView,
   BillingPaymentMethod,
+  BillingUnappliedPaymentPage,
+  BillingUnappliedPaymentView,
   CompanyRecord,
 } from "@owneverything/contracts";
 import {
@@ -35,6 +37,17 @@ type InvoiceSummary = z.infer<typeof BillingInvoiceSummaryView>;
 type InvoiceDetail = z.infer<typeof BillingInvoiceDetailView>;
 type InvoiceStatus = z.infer<typeof BillingInvoiceStatus>;
 type PaymentMethod = z.infer<typeof BillingPaymentMethod>;
+type UnappliedPayment = z.infer<typeof BillingUnappliedPaymentView>;
+
+const UNAPPLIED_REASON_LABELS: Record<UnappliedPayment["reason"], string> = {
+  invoice_not_found: "Invoice not found",
+  invoice_void: "Invoice voided",
+  invoice_paid: "Already paid",
+  invoice_draft: "Invoice still draft",
+  currency_mismatch: "Currency mismatch",
+  amount_exceeds_balance: "Overpayment",
+  external_ref_mismatch: "Reference mismatch",
+};
 
 const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
 const PAGE_SIZE = 50;
@@ -137,8 +150,15 @@ function LiveBilling({
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
+  const [unappliedPayments, setUnappliedPayments] = useState<UnappliedPayment[]>(
+    [],
+  );
   const [dialogMode, setDialogMode] = useState<
-    null | { kind: "create" } | { kind: "send"; invoice: InvoiceDetail } | { kind: "payment"; invoice: InvoiceDetail }
+    | null
+    | { kind: "create" }
+    | { kind: "send"; invoice: InvoiceDetail }
+    | { kind: "payment"; invoice: InvoiceDetail }
+    | { kind: "resolve-unapplied"; payment: UnappliedPayment }
   >(null);
   const [dialogOpened, setDialogOpened] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -225,6 +245,24 @@ function LiveBilling({
   }, [actions, activeStatus, revision]);
 
   useEffect(() => {
+    let cancelled = false;
+    void actions
+      .execute("billing.unappliedPayment.list", {
+        status: "open",
+        limit: 25,
+      })
+      .then((value) => {
+        if (cancelled) return;
+        const page = BillingUnappliedPaymentPage.parse(value);
+        setUnappliedPayments(page.rows as UnappliedPayment[]);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, revision]);
+
+  useEffect(() => {
     if (!activeInvoiceId) {
       setSelected(null);
       setDetailError("");
@@ -276,7 +314,11 @@ function LiveBilling({
   }
 
   function openDialog(
-    mode: { kind: "create" } | { kind: "send"; invoice: InvoiceDetail } | { kind: "payment"; invoice: InvoiceDetail },
+    mode:
+      | { kind: "create" }
+      | { kind: "send"; invoice: InvoiceDetail }
+      | { kind: "payment"; invoice: InvoiceDetail }
+      | { kind: "resolve-unapplied"; payment: UnappliedPayment },
   ) {
     setDialogMode(mode);
     setDialogOpened((v) => v + 1);
@@ -627,6 +669,72 @@ function LiveBilling({
         </div>
       ) : (
         <>
+          {unappliedPayments.length > 0 && (
+            <section
+              className="billing-section"
+              aria-labelledby="billing-unapplied-title"
+            >
+              <p className="notice warning" role="status" id="billing-unapplied-title">
+                {unappliedPayments.length} unapplied inbound{" "}
+                {unappliedPayments.length === 1 ? "payment" : "payments"}{" "}
+                requiring reconciliation (refund or manual resolution).
+              </p>
+              <table className="list-table">
+                <thead>
+                  <tr>
+                    <th>Received</th>
+                    <th>Reason</th>
+                    <th>External ref</th>
+                    <th className="billing-amount">Amount</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {unappliedPayments.map((payment) => (
+                    <tr key={payment.id}>
+                      <td>{formatDateTime(payment.receivedAt)}</td>
+                      <td>
+                        <span className="badge warning">
+                          {UNAPPLIED_REASON_LABELS[payment.reason]}
+                        </span>
+                      </td>
+                      <td>{payment.externalRef}</td>
+                      <td className="billing-amount">
+                        {formatMoney(payment.amountMinor, payment.currency)}
+                      </td>
+                      <td>
+                        <div className="toolbar-actions">
+                          {payment.invoiceId && (
+                            <button
+                              type="button"
+                              className="quiet"
+                              onClick={() =>
+                                updateView({ invoiceId: payment.invoiceId ?? undefined })
+                              }
+                            >
+                              View invoice
+                            </button>
+                          )}
+                          {canManage && (
+                            <button
+                              type="button"
+                              className="quiet"
+                              disabled={saving}
+                              onClick={() =>
+                                openDialog({ kind: "resolve-unapplied", payment })
+                              }
+                            >
+                              Resolve
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
           <div className="view-body" aria-busy={busy}>
             {rows.length > 0 && (
               <table className="list-table">
@@ -715,7 +823,9 @@ function LiveBilling({
             ? "New invoice"
             : dialogMode?.kind === "send"
               ? "Send invoice"
-              : "Record payment"
+              : dialogMode?.kind === "resolve-unapplied"
+                ? "Resolve unapplied payment"
+                : "Record payment"
         }
         onCancel={(e) => {
           if (saving) e.preventDefault();
@@ -746,6 +856,16 @@ function LiveBilling({
             key={dialogOpened}
             actions={actions}
             invoice={dialogMode.invoice}
+            busy={saving}
+            setBusy={setSaving}
+            onDone={closeDialog}
+          />
+        )}
+        {dialogMode?.kind === "resolve-unapplied" && (
+          <ResolveUnappliedPaymentForm
+            key={dialogOpened}
+            actions={actions}
+            payment={dialogMode.payment}
             busy={saving}
             setBusy={setSaving}
             onDone={closeDialog}
@@ -1221,6 +1341,88 @@ function RecordPaymentForm({
         </button>
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Recording…" : "Record payment"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function ResolveUnappliedPaymentForm({
+  actions,
+  payment,
+  busy,
+  setBusy,
+  onDone,
+}: {
+  actions: ActionClient;
+  payment: UnappliedPayment;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onDone: (saved: boolean) => void;
+}) {
+  const [resolutionNote, setResolutionNote] = useState("");
+  const [error, setError] = useState("");
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (busy) return;
+    const trimmed = resolutionNote.trim();
+    if (!trimmed) {
+      setError("Enter a resolution note (for example, refund ID or manual credit).");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      await actions.execute(
+        "billing.unappliedPayment.resolve",
+        { id: payment.id, resolutionNote: trimmed },
+        crypto.randomUUID(),
+      );
+      onDone(true);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="dialog-form" onSubmit={(e) => void submit(e)}>
+      <h2>Resolve unapplied payment</h2>
+      <p>
+        {formatMoney(payment.amountMinor, payment.currency)} ({payment.externalRef}) —{" "}
+        {UNAPPLIED_REASON_LABELS[payment.reason]}.
+      </p>
+      <div className="form-fields">
+        <label>
+          Resolution note
+          <textarea
+            rows={3}
+            required
+            placeholder="e.g. Refunded via Stripe re_123 or credited to invoice INV-0042"
+            value={resolutionNote}
+            onChange={(e) => setResolutionNote(e.target.value)}
+            disabled={busy}
+          />
+        </label>
+      </div>
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={busy}
+          onClick={() => onDone(false)}
+        >
+          Cancel
+        </button>
+        <button type="submit" className="primary" disabled={busy}>
+          {busy ? "Resolving…" : "Mark resolved"}
         </button>
       </div>
     </form>

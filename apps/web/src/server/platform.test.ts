@@ -201,6 +201,7 @@ test(
         "support:email-replies",
         "workspace:email-reconcile",
         "workspace:notification-delivery",
+        "workspace:suppression-mirror",
       ],
     );
     // No valid public URL, so no Slack adapter: the core delivery loop is

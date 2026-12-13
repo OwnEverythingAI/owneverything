@@ -50,6 +50,7 @@ export const workspaceManifest: PluginManifest = {
     "connection:manage",
     "personal-token:self",
     "suppression:reconcile",
+    "suppression:mirror",
     "email:read",
     "email:manage",
     "email:dispatch",
@@ -179,6 +180,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.audit.configuration.publish",
     "workspace.audit.retention.apply",
     "workspace.suppression.reconcile",
+    "workspace.suppressionMirror.enqueue",
   ],
   provides: [EmailDispatchPort.key, SuppressionReplayPort.key],
 };

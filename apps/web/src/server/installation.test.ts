@@ -59,6 +59,7 @@ test(
         "billing.invoice.voided",
         "billing.payment.recorded",
         "billing.payment.unapplied",
+        "billing.payment.unappliedResolved",
         "billing.paymentLink.ready",
         "broadcasts.audience.changed",
         "broadcasts.campaign.cancelled",

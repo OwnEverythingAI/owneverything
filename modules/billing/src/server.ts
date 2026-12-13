@@ -978,7 +978,11 @@ export function createBillingServerPlugin(
                 : !shouldCreateLink && current.paymentLinkStatus !== "created"
                   ? {
                       paymentLinkStatus: "none" as const,
+                      paymentLinkGeneration: current.paymentLinkGeneration + 1,
                       paymentLinkRequestKey: null,
+                      paymentLinkLeaseToken: null,
+                      paymentLinkLeaseExpiresAt: null,
+                      paymentLinkErrorCode: null,
                     }
                   : {}),
               version: current.version + 1,
@@ -1267,6 +1271,7 @@ export function createBillingServerPlugin(
                 throw new ActionError(
                   "CONFLICT",
                   "External payment reference does not match the recorded payment",
+                  { unappliedReason: "external_ref_mismatch" },
                 );
               }
               return {
@@ -1292,9 +1297,16 @@ export function createBillingServerPlugin(
             current.status === "void" ||
             current.status === "paid"
           ) {
+            const unappliedReason =
+              current.status === "void"
+                ? "invoice_void"
+                : current.status === "draft"
+                  ? "invoice_draft"
+                  : "invoice_paid";
             throw new ActionError(
               "CONFLICT",
               `Cannot record payment for ${current.status} invoice`,
+              { unappliedReason },
             );
           }
 
@@ -1305,6 +1317,7 @@ export function createBillingServerPlugin(
             throw new ActionError(
               "CONFLICT",
               "Payment currency does not match invoice currency",
+              { unappliedReason: "currency_mismatch" },
             );
           }
 
@@ -1315,11 +1328,14 @@ export function createBillingServerPlugin(
             throw new ActionError(
               "CONFLICT",
               "Payment amount exceeds remaining invoice balance",
+              { unappliedReason: "amount_exceeds_balance" },
             );
           }
 
           const now = nowIso();
-          const receivedAt = input.receivedAt ?? now;
+          const receivedAt = input.receivedAt
+            ? new Date(input.receivedAt).toISOString()
+            : now;
           const nextPaidMinor = current.paidMinor + input.amountMinor;
           const nextBalanceDueMinor = current.totalMinor - nextPaidMinor;
           const nextStatus =
@@ -1638,7 +1654,9 @@ export function createBillingServerPlugin(
           }
 
           const now = nowIso();
-          const receivedAt = input.receivedAt ?? now;
+          const receivedAt = input.receivedAt
+            ? new Date(input.receivedAt).toISOString()
+            : now;
           const [inserted] = await ctx.tx
             .insert(billingUnappliedPayments)
             .values({
@@ -1800,7 +1818,20 @@ export function createBillingServerPlugin(
               ),
             )
             .returning();
-          return presentUnappliedPayment(updated!);
+          const view = presentUnappliedPayment(updated!);
+          await publish(
+            "billing.payment.unappliedResolved",
+            view.id,
+            {
+              unappliedPaymentId: view.id,
+              invoiceId: view.invoiceId,
+              amountMinor: view.amountMinor,
+              currency: view.currency,
+              reason: view.reason,
+            },
+            ctx,
+          );
+          return view;
         },
       });
     },
