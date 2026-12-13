@@ -1,5 +1,5 @@
 {
-  "id": "cc471905-d7fe-42e0-8053-ecf16f00653f",
+  "id": "593cb8ce-20bd-497e-95cf-454860450e74",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -177,6 +177,18 @@
         },
         "created_by_actor_id": {
           "name": "created_by_actor_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sent_by_actor_kind": {
+          "name": "sent_by_actor_kind",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sent_by_actor_id": {
+          "name": "sent_by_actor_id",
           "type": "text",
           "primaryKey": false,
           "notNull": false

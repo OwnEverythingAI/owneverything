@@ -273,7 +273,7 @@ test(
       );
       assert.equal(afterPostSuppressions.rows[0]?.reason, "unsubscribe");
 
-      // Idempotent JSON POST replay keeps single normalized suppression.
+      // Idempotent JSON POST replay of the same token returns the cached result and keeps single normalized suppression.
       const replayPost = await handleBroadcastUnsubscribe(
         new Request(
           "https://workspace.example.test/api/broadcasts/unsubscribe",
@@ -290,8 +290,38 @@ test(
         ok: true,
         suppressed: true,
         email: "reader@acme.example.test",
+        alreadySuppressed: false,
+      });
+
+      // A new token for the same address (without campaignId) executes and reports alreadySuppressed: true.
+      const secondToken = await signCampaignUnsubscribeToken(f.platform.db, {
+        organizationId: f.organizationId,
+        email: "reader@acme.example.test",
+      });
+      const secondPost = await handleBroadcastUnsubscribe(
+        new Request(
+          "https://workspace.example.test/api/broadcasts/unsubscribe",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ token: secondToken }),
+          },
+        ),
+        unsubscribeWorkspace,
+      );
+      assert.equal(secondPost.status, 200);
+      assert.deepEqual(await secondPost.json(), {
+        ok: true,
+        suppressed: true,
+        email: "reader@acme.example.test",
         alreadySuppressed: true,
       });
+      assert.equal(
+        BroadcastSuppressionPage.parse(
+          await asOwner("broadcasts.suppression.list", {}),
+        ).rows.length,
+        1,
+      );
 
       // Autonomous agent approval gating on send and schedule.
       const agentId = `agent:broadcasts-${randomUUID().slice(0, 8)}`;
@@ -380,6 +410,23 @@ test(
       assert.equal(sendingCampaign.status, "sending");
       assert.equal(sendingCampaign.recipientCount, 1);
       assert.equal(sendingCampaign.queuedCount, 1);
+
+      // broadcasts.suppression.remove also forces pending_approval for agents.
+      const pendingSuppressionRemove = PendingApprovalOutcome.parse(
+        await asAgent("broadcasts.suppression.remove", {
+          email: "reader@acme.example.test",
+        }),
+      );
+      assert.equal(pendingSuppressionRemove.status, "pending_approval");
+      const suppressionRemoveApproval = WorkspaceApproval.parse(
+        await asOwner("workspace.approval.get", {
+          id: pendingSuppressionRemove.approvalId,
+        }),
+      );
+      assert.equal(
+        suppressionRemoveApproval.action,
+        "broadcasts.suppression.remove",
+      );
     } finally {
       await f.close();
     }

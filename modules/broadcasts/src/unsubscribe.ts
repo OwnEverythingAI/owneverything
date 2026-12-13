@@ -1,10 +1,11 @@
-import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import {
   ActionError,
   UnsubscribeTokenClaims,
   isAppEnabled,
   normalizeSuppressionTarget,
+  parseUnsubscribeSecrets,
   signUnsubscribeToken,
   verifyUnsubscribeToken,
   type ActionRuntime,
@@ -143,6 +144,21 @@ export async function signCampaignUnsubscribeToken(
 ): Promise<string> {
   const settings = await readBroadcastsSettings(db, input.organizationId);
   if (settings.unsubscribeSigningSecret) {
+    if (parseUnsubscribeSecrets(settings.unsubscribeSigningSecret)) {
+      return signUnsubscribeToken(
+        {
+          organizationId: input.organizationId,
+          subject: input.email,
+          kind: "address",
+          scope: "broadcast",
+          ...(input.campaignId ? { campaignId: input.campaignId } : {}),
+          ...(input.issuedAtSeconds !== undefined
+            ? { issuedAtSeconds: input.issuedAtSeconds }
+            : {}),
+        },
+        settings.unsubscribeSigningSecret,
+      );
+    }
     const normalized = normalizeSuppressionTarget(input.email, "address");
     if (!normalized) {
       throw new ActionError("INVALID_INPUT", "Invalid unsubscribe email");
@@ -188,6 +204,80 @@ export async function signCampaignUnsubscribeToken(
   }
 }
 
+function validateVerifiedClaims(
+  verified: VerifyUnsubscribeTokenResult,
+): VerifyUnsubscribeTokenResult {
+  if (!verified.ok) return verified;
+  if (verified.claims.kind !== "address") {
+    return { ok: false, reason: "Invalid unsubscribe token kind" };
+  }
+  if (
+    verified.claims.scope !== "broadcast" &&
+    verified.claims.scope !== "marketing_all"
+  ) {
+    return { ok: false, reason: "Invalid unsubscribe token scope" };
+  }
+  return verified;
+}
+
+function verifyWithRawWorkspaceSecret(
+  workspaceSecret: string,
+  organizationId: string,
+  token: string,
+): VerifyUnsubscribeTokenResult {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) {
+    return { ok: false, reason: "Malformed unsubscribe token" };
+  }
+  const [version, payloadB64Url, sigB64Url] = parts;
+  if (
+    version !== WORKSPACE_TOKEN_VERSION ||
+    !payloadB64Url ||
+    !sigB64Url ||
+    !TOKEN_PART_PATTERN.test(payloadB64Url) ||
+    !TOKEN_PART_PATTERN.test(sigB64Url)
+  ) {
+    return { ok: false, reason: "Malformed unsubscribe token" };
+  }
+
+  const actualSig = Buffer.from(sigB64Url, "base64url");
+  if (actualSig.toString("base64url") !== sigB64Url) {
+    return { ok: false, reason: "Malformed unsubscribe token" };
+  }
+  const expectedSig = computeWorkspaceSignature(workspaceSecret, payloadB64Url);
+  if (
+    actualSig.length !== expectedSig.length ||
+    !timingSafeEqual(actualSig, expectedSig)
+  ) {
+    return { ok: false, reason: "Invalid unsubscribe token signature" };
+  }
+
+  const payloadBytes = Buffer.from(payloadB64Url, "base64url");
+  if (payloadBytes.toString("base64url") !== payloadB64Url) {
+    return { ok: false, reason: "Malformed unsubscribe token" };
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(payloadBytes.toString("utf8"));
+  } catch {
+    return { ok: false, reason: "Invalid unsubscribe token payload" };
+  }
+
+  const parsed = UnsubscribeTokenClaims.safeParse(rawJson);
+  if (!parsed.success) {
+    return { ok: false, reason: "Invalid unsubscribe token claims" };
+  }
+  if (parsed.data.org !== organizationId) {
+    return { ok: false, reason: "Unsubscribe token tenant mismatch" };
+  }
+  return validateVerifiedClaims({
+    ok: true,
+    version: WORKSPACE_TOKEN_VERSION,
+    claims: parsed.data,
+  });
+}
+
 export async function verifyCampaignUnsubscribeToken(
   db: DbExecutor,
   organizationId: string,
@@ -195,82 +285,55 @@ export async function verifyCampaignUnsubscribeToken(
   secretEnv: string | undefined = process.env["OWNEVERYTHING_UNSUBSCRIBE_SECRET"],
 ): Promise<VerifyUnsubscribeTokenResult> {
   let workspaceSecret: string | null = null;
+  let workspaceSecretError = false;
   try {
     const settings = await readBroadcastsSettings(db, organizationId);
     workspaceSecret = settings.unsubscribeSigningSecret;
   } catch {
+    workspaceSecretError = true;
+  }
+
+  let lastFailure: VerifyUnsubscribeTokenResult | null = null;
+  if (workspaceSecret) {
+    if (parseUnsubscribeSecrets(workspaceSecret)) {
+      const ringVerified = validateVerifiedClaims(
+        verifyUnsubscribeToken(token, {
+          expectedOrganizationId: organizationId,
+          secretEnv: workspaceSecret,
+        }),
+      );
+      if (ringVerified.ok) return ringVerified;
+      lastFailure = ringVerified;
+    } else {
+      const rawVerified = verifyWithRawWorkspaceSecret(
+        workspaceSecret,
+        organizationId,
+        token,
+      );
+      if (rawVerified.ok) return rawVerified;
+      lastFailure = rawVerified;
+    }
+  }
+
+  // Rotation-safe fallback to environment ring when workspace secret is absent,
+  // unreadable, or rotated after previously emailed links were issued.
+  const effectiveEnvSecret =
+    secretEnv ?? process.env["OWNEVERYTHING_UNSUBSCRIBE_SECRET"];
+  if (parseUnsubscribeSecrets(effectiveEnvSecret)) {
+    const envVerified = validateVerifiedClaims(
+      verifyUnsubscribeToken(token, {
+        expectedOrganizationId: organizationId,
+        secretEnv: effectiveEnvSecret,
+      }),
+    );
+    if (envVerified.ok) return envVerified;
+    return lastFailure ?? envVerified;
+  }
+
+  if (workspaceSecretError) {
     return { ok: false, reason: "Unsubscribe signing secret is unavailable" };
   }
-
-  if (workspaceSecret) {
-    const parts = token.trim().split(".");
-    if (parts.length !== 3) {
-      return { ok: false, reason: "Malformed unsubscribe token" };
-    }
-    const [version, payloadB64Url, sigB64Url] = parts;
-    if (
-      version !== WORKSPACE_TOKEN_VERSION ||
-      !payloadB64Url ||
-      !sigB64Url ||
-      !TOKEN_PART_PATTERN.test(payloadB64Url) ||
-      !TOKEN_PART_PATTERN.test(sigB64Url)
-    ) {
-      return { ok: false, reason: "Malformed unsubscribe token" };
-    }
-
-    const actualSig = Buffer.from(sigB64Url, "base64url");
-    if (actualSig.toString("base64url") !== sigB64Url) {
-      return { ok: false, reason: "Malformed unsubscribe token" };
-    }
-    const expectedSig = computeWorkspaceSignature(
-      workspaceSecret,
-      payloadB64Url,
-    );
-    if (
-      actualSig.length !== expectedSig.length ||
-      !timingSafeEqual(actualSig, expectedSig)
-    ) {
-      return { ok: false, reason: "Invalid unsubscribe token signature" };
-    }
-
-    const payloadBytes = Buffer.from(payloadB64Url, "base64url");
-    if (payloadBytes.toString("base64url") !== payloadB64Url) {
-      return { ok: false, reason: "Malformed unsubscribe token" };
-    }
-
-    let rawJson: unknown;
-    try {
-      rawJson = JSON.parse(payloadBytes.toString("utf8"));
-    } catch {
-      return { ok: false, reason: "Invalid unsubscribe token payload" };
-    }
-
-    const parsed = UnsubscribeTokenClaims.safeParse(rawJson);
-    if (!parsed.success) {
-      return { ok: false, reason: "Invalid unsubscribe token claims" };
-    }
-    if (parsed.data.org !== organizationId) {
-      return { ok: false, reason: "Unsubscribe token tenant mismatch" };
-    }
-    if (parsed.data.kind !== "address") {
-      return { ok: false, reason: "Invalid unsubscribe token kind" };
-    }
-    return {
-      ok: true,
-      version: WORKSPACE_TOKEN_VERSION,
-      claims: parsed.data,
-    };
-  }
-
-  const verified = verifyUnsubscribeToken(token, {
-    expectedOrganizationId: organizationId,
-    secretEnv,
-  });
-  if (!verified.ok) return verified;
-  if (verified.claims.kind !== "address") {
-    return { ok: false, reason: "Invalid unsubscribe token kind" };
-  }
-  return verified;
+  return lastFailure ?? { ok: false, reason: "Unsubscribe secret is not configured" };
 }
 
 async function readBoundedBody(
@@ -461,6 +524,7 @@ export function createBroadcastUnsubscribeHandler(
       }
 
       try {
+        const idempotencyKey = `unsub:${createHash("sha256").update(JSON.stringify([config.organizationId, verified.claims.cid ?? "global", verified.claims.sub])).digest("hex")}`;
         const result = UnsubscribePublicResult.parse(
           await platform.runtime.execute(
             "broadcasts.suppression.unsubscribePublic",
@@ -470,7 +534,7 @@ export function createBroadcastUnsubscribeHandler(
               actor: { kind: "service", id: BROADCASTS_UNSUBSCRIBE_SERVICE },
               permissions: ["broadcasts:mail"],
             },
-            randomUUID(),
+            idempotencyKey,
           ),
         );
         return wantsJson(request)

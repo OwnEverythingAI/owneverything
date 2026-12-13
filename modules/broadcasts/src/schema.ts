@@ -59,6 +59,8 @@ export const broadcastCampaigns = pgTable(
     version: integer("version").notNull().default(1),
     createdByActorKind: text("created_by_actor_kind"),
     createdByActorId: text("created_by_actor_id"),
+    sentByActorKind: text("sent_by_actor_kind"),
+    sentByActorId: text("sent_by_actor_id"),
     createdAt: at("created_at").notNull(),
     updatedAt: at("updated_at").notNull(),
   },

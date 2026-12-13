@@ -35,6 +35,7 @@ import {
   resolveAppEncryptionKey,
   sealAppSecrets,
   setWorkspaceAppEnabled,
+  signUnsubscribeToken,
   workspaceReplayedSuppressions,
   type Db,
   type Principal,
@@ -380,6 +381,82 @@ test("unsubscribe token signing/verification uses workspace secret first, falls 
     if (envVerified.ok) {
       assert.equal(envVerified.claims.sub, "bob@example.com");
     }
+
+    // H1: Adding/rotating workspace secret STILL verifies previously issued env token (rotation-safe)
+    const rotatedVerified = await verifyCampaignUnsubscribeToken(
+      wsDb,
+      "org-unsub",
+      envToken,
+      envSecret,
+    );
+    assert.equal(rotatedVerified.ok, true);
+    if (rotatedVerified.ok) {
+      assert.equal(rotatedVerified.claims.sub, "bob@example.com");
+    }
+
+    // H1: Workspace ring v2:...,v1:... verifies both v1 and v2 tokens
+    const k1 = randomBytes(32).toString("base64url");
+    const k2 = randomBytes(32).toString("base64url");
+    const wsRingV1 = createMockBroadcastsDb({
+      enabled: true,
+      unsubscribeSigningSecret: `v1:${k1}`,
+    });
+    const wsRingV2 = createMockBroadcastsDb({
+      enabled: true,
+      unsubscribeSigningSecret: `v2:${k2},v1:${k1}`,
+    });
+    const ringTokenV1 = await signCampaignUnsubscribeToken(wsRingV1, {
+      organizationId: "org-unsub",
+      email: "Ring@Example.com",
+      campaignId,
+    });
+    assert.ok(ringTokenV1.startsWith("v1."));
+    const ringVerifiedV1 = await verifyCampaignUnsubscribeToken(
+      wsRingV2,
+      "org-unsub",
+      ringTokenV1,
+    );
+    assert.equal(ringVerifiedV1.ok, true);
+
+    // L3: Scope validation accepts "broadcast" and "marketing_all", rejects "outbound"
+    const mktToken = signUnsubscribeToken(
+      {
+        organizationId: "org-unsub",
+        subject: "mkt@example.com",
+        kind: "address",
+        scope: "marketing_all",
+        campaignId,
+      },
+      envSecret,
+    );
+    assert.equal(
+      (
+        await verifyCampaignUnsubscribeToken(
+          unconfiguredDb,
+          "org-unsub",
+          mktToken,
+          envSecret,
+        )
+      ).ok,
+      true,
+    );
+    const outboundToken = signUnsubscribeToken(
+      {
+        organizationId: "org-unsub",
+        subject: "out@example.com",
+        kind: "address",
+        scope: "outbound",
+        campaignId,
+      },
+      envSecret,
+    );
+    const outboundRes = await verifyCampaignUnsubscribeToken(
+      unconfiguredDb,
+      "org-unsub",
+      outboundToken,
+      envSecret,
+    );
+    assert.equal(outboundRes.ok, false);
   } finally {
     if (prevEncKey === undefined)
       delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
@@ -400,15 +477,20 @@ test("unsubscribe HTTP handler enforces read-only GET, XSS escaping, 16 KiB POST
       enabled: true,
       unsubscribeSigningSecret: "ws-unsub-handler-secret-1234567890",
     });
-    const calls: Array<{ action: string; input: unknown; principal: unknown }> =
-      [];
+    const calls: Array<{
+      action: string;
+      input: unknown;
+      principal: unknown;
+      idempotencyKey: string | undefined;
+    }> = [];
     const runtime = {
       async execute(
         action: string,
         input: unknown,
         principal: unknown,
+        idempotencyKey?: string,
       ) {
-        calls.push({ action, input, principal });
+        calls.push({ action, input, principal, idempotencyKey });
         return {
           ok: true,
           email: "reader@example.test",
@@ -421,10 +503,11 @@ test("unsubscribe HTTP handler enforces read-only GET, XSS escaping, 16 KiB POST
       { runtime, db },
       { organizationId: "org-unsub" },
     );
+    const campaignIdForToken = randomUUID();
     const token = await signCampaignUnsubscribeToken(db, {
       organizationId: "org-unsub",
       email: "Reader@Example.TEST",
-      campaignId: randomUUID(),
+      campaignId: campaignIdForToken,
     });
 
     // GET renders CSP-friendly confirmation form and executes ZERO mutations
@@ -509,6 +592,8 @@ test("unsubscribe HTTP handler enforces read-only GET, XSS escaping, 16 KiB POST
     assert.equal(rfcRes.status, 200);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.action, "broadcasts.suppression.unsubscribePublic");
+    assert.match(calls[0]!.idempotencyKey ?? "", /^unsub:[0-9a-f]{64}$/);
+    assert.ok((calls[0]!.idempotencyKey ?? "").length <= 200);
     assert.deepEqual(calls[0]!.principal, {
       organizationId: "org-unsub",
       actor: { kind: "service", id: BROADCASTS_UNSUBSCRIBE_SERVICE },
@@ -534,6 +619,29 @@ test("unsubscribe HTTP handler enforces read-only GET, XSS escaping, 16 KiB POST
       alreadySuppressed: true,
     });
     assert.equal(calls.length, 2);
+
+    // 180-char valid email address keeps idempotencyKey <= 200 chars (fixed 70 chars)
+    const longEmail180 = `${"a".repeat(64)}@${"b".repeat(50)}.${"c".repeat(51)}.example.test`;
+    assert.equal(longEmail180.length, 180);
+    const longEmailToken = await signCampaignUnsubscribeToken(db, {
+      organizationId: "org-unsub",
+      email: longEmail180,
+      campaignId: campaignIdForToken,
+    });
+    const longEmailRes = await handler(
+      new Request(
+        `https://workspace.example.test/api/broadcasts/unsubscribe?token=${encodeURIComponent(longEmailToken)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: "List-Unsubscribe=One-Click",
+        },
+      ),
+    );
+    assert.equal(longEmailRes.status, 200);
+    assert.equal(calls.length, 3);
+    assert.equal((calls[2]!.idempotencyKey ?? "").length, 70);
+    assert.match(calls[2]!.idempotencyKey ?? "", /^unsub:[0-9a-f]{64}$/);
 
     // Disabled app returns 404 without calling runtime
     const disabledHandler = createBroadcastUnsubscribeHandler(
@@ -568,7 +676,7 @@ test("unsubscribe HTTP handler enforces read-only GET, XSS escaping, 16 KiB POST
       ).status,
       404,
     );
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
 
     // Unsupported HTTP method -> 405
     assert.equal(
@@ -1688,7 +1796,7 @@ test(
       assert.equal(supRow.reason, "unsubscribe");
       assert.equal(supRow.campaignId, campUnsub.id);
 
-      // Idempotent second POST
+      // Idempotent second POST replays receipt cleanly without duplicating DB suppression
       const postUnsubRes2 = await unsubHandler(
         new Request(authorized.unsubscribeUrl, {
           method: "POST",
@@ -1702,7 +1810,28 @@ test(
         }),
       );
       assert.equal(postUnsubRes2.status, 200);
-      assert.equal((await postUnsubRes2.json()).alreadySuppressed, true);
+      const postUnsubJson2 = (await postUnsubRes2.json()) as {
+        ok: boolean;
+        suppressed: boolean;
+        email: string;
+      };
+      assert.equal(postUnsubJson2.ok, true);
+      assert.equal(postUnsubJson2.suppressed, true);
+      assert.equal(postUnsubJson2.email, "unsubflow@launch.test");
+      assert.equal(
+        (
+          await connection.db
+            .select()
+            .from(broadcastSuppressions)
+            .where(
+              and(
+                eq(broadcastSuppressions.organizationId, org),
+                eq(broadcastSuppressions.email, "unsubflow@launch.test"),
+              ),
+            )
+        ).length,
+        1,
+      );
 
       // Clean up the claimed delivery before finishing
       await platform.runtime.execute(
@@ -2071,6 +2200,704 @@ test(
         );
       assert.ok(envSupRow);
       assert.equal(envSupRow.reason, "unsubscribe");
+
+      // 12. Review regressions (B1, H2, L6, M1, M3/L7, M4, L5)
+      const reviewOrg = `bcast-review-${randomUUID()}`;
+      const rOwner = `r-owner-${randomUUID()}`;
+      const rEditor = `r-editor-${randomUUID()}`;
+      const rEditor2 = `r-editor2-${randomUUID()}`;
+      await seedWorkspace(connection.db, reviewOrg, [
+        { id: rOwner, role: "owner" },
+        { id: rEditor, role: "editor" },
+        { id: rEditor2, role: "editor" },
+      ]);
+      const rCompany = randomUUID();
+      await connection.db.insert(companies).values({
+        organizationId: reviewOrg,
+        id: rCompany,
+        name: "Relay Co",
+      });
+      const rContactLive = randomUUID();
+      const rContactDelete = randomUUID();
+      const rContactKeep = randomUUID();
+      await connection.db.insert(contacts).values([
+        {
+          organizationId: reviewOrg,
+          id: rContactLive,
+          displayName: "Live Contact",
+          email: "live-relay@example.test",
+          companyId: rCompany,
+          attributes: { emailOptIn: true },
+        },
+        {
+          organizationId: reviewOrg,
+          id: rContactDelete,
+          displayName: "Delete Contact",
+          email: "delete-relay@example.test",
+          companyId: rCompany,
+          attributes: { emailOptIn: true },
+        },
+        {
+          organizationId: reviewOrg,
+          id: rContactKeep,
+          displayName: "Keep Contact",
+          email: "keep-relay@example.test",
+          companyId: rCompany,
+          attributes: {},
+        },
+      ]);
+
+      let adapterBehavior: "send" | "throw" | "reject" = "send";
+      const relayPort: EmailOutbound = {
+        provider: "relay-mock",
+        async send({ message }) {
+          if (adapterBehavior === "throw") {
+            throw Object.assign(new Error("transient timeout"), {
+              code: "provider_timeout",
+            });
+          }
+          if (adapterBehavior === "reject") {
+            return { status: "rejected", code: "bad_recipient" };
+          }
+          sentEmails.push({ message, observedStatus: "sending" });
+          return {
+            status: "sent",
+            providerMessageId: `<relay-${randomUUID()}@mock.test>`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      };
+      const relayPlatform = createPlatform(connection.db, {
+        emailPort: relayPort,
+        publicUrl: "https://relay.example.test",
+      });
+      const rOwnerP: Principal = {
+        organizationId: reviewOrg,
+        actor: { kind: "user", id: rOwner },
+        permissions: [...rolePermissions.owner],
+      };
+      const rEditorP: Principal = {
+        organizationId: reviewOrg,
+        actor: { kind: "user", id: rEditor },
+        permissions: [...rolePermissions.editor],
+      };
+      const rEditor2P: Principal = {
+        organizationId: reviewOrg,
+        actor: { kind: "user", id: rEditor2 },
+        permissions: [...rolePermissions.editor],
+      };
+      const rAgentP: Principal = {
+        organizationId: reviewOrg,
+        actor: { kind: "agent", id: "agent-relay" },
+        permissions: [...rolePermissions.owner],
+        autonomyPolicy: {
+          read: "auto",
+          internal_write: "auto",
+          external_effect: "auto",
+          admin: "deny",
+          actionOverrides: {},
+        },
+      };
+      const rWorkerP: Principal = {
+        organizationId: reviewOrg,
+        actor: { kind: "service", id: BROADCASTS_EMAIL_WORKER },
+        permissions: ["broadcasts:mail"],
+      };
+      const rLoop = relayPlatform.workers
+        .list()
+        .find((l) => l.plugin === "broadcasts" && l.id === "delivery-dispatch")!;
+
+      await relayPlatform.runtime.execute(
+        "workspace.app.configure",
+        {
+          appId: "broadcasts",
+          config: { defaultFromEmail: "news@relay.example.test" },
+          secrets: {
+            emailApiKey: "mail-key-relay",
+            unsubscribeSigningSecret: "ws-secret-relay-0123456789abcdef",
+          },
+        },
+        rOwnerP,
+        randomUUID(),
+      );
+
+      // B1: update locked strictly to "draft" (scheduled campaign cannot be edited)
+      const b1Camp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "B1 Draft",
+            subject: "B1 Subject",
+            bodyMarkdown: "Original body",
+          },
+          rEditorP,
+          randomUUID(),
+        ),
+      );
+      const b1Sched = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.schedule",
+          {
+            id: b1Camp.id,
+            scheduledAt: new Date(Date.now() + 300_000).toISOString(),
+            expectedVersion: b1Camp.version,
+          },
+          rEditor2P,
+          randomUUID(),
+        ),
+      );
+      await assert.rejects(
+        relayPlatform.runtime.execute(
+          "broadcasts.campaign.update",
+          { id: b1Sched.id, subject: "Sneaky edit" },
+          rEditorP,
+          randomUUID(),
+        ),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "CONFLICT" &&
+          /Only draft campaigns can be edited/i.test(err.message),
+      );
+
+      // M3 + L7: createdBy stays rEditor while sentBy is rEditor2; downgrading rEditor does NOT block rEditor2's send!
+      const [b1DbRow] = await connection.db
+        .select()
+        .from(broadcastCampaigns)
+        .where(
+          and(
+            eq(broadcastCampaigns.organizationId, reviewOrg),
+            eq(broadcastCampaigns.id, b1Sched.id),
+          ),
+        );
+      assert.equal(b1DbRow?.createdByActorId, rEditor);
+      assert.equal(b1DbRow?.sentByActorId, rEditor2);
+
+      // Downgrade original creator rEditor -> viewer; promote scheduled campaign as rEditor2
+      await connection.db.execute(
+        sql`update memberships set role = 'viewer' where organization_id = ${reviewOrg} and user_id = ${rEditor}`,
+      );
+      await connection.db
+        .update(broadcastCampaigns)
+        .set({ scheduledAt: new Date(Date.now() - 1000) })
+        .where(
+          and(
+            eq(broadcastCampaigns.organizationId, reviewOrg),
+            eq(broadcastCampaigns.id, b1Sched.id),
+          ),
+        );
+
+      // Run claim -> promotes scheduled campaign & snapshots all 3 contacts, claiming the first one
+      const promotedClaim = (await relayPlatform.runtime.execute(
+        "broadcasts.delivery.claim",
+        {},
+        rWorkerP,
+        randomUUID(),
+      )) as {
+        claim: {
+          id: string;
+          campaignId: string;
+          leaseToken: string;
+          attempts: number;
+        } | null;
+      };
+      assert.ok(promotedClaim.claim);
+      // Finish the first claimed delivery cleanly so we test opt-out/delete on the remaining queued rows
+      await relayPlatform.runtime.execute(
+        "broadcasts.delivery.finish",
+        { ...promotedClaim.claim, outcome: "requeue", code: "requeue_for_test" },
+        rWorkerP,
+        randomUUID(),
+      );
+
+      // M3: Deleting contact in Postgres succeeds cleanly with ON DELETE SET NULL ("contact_id")!
+      await connection.db
+        .delete(contacts)
+        .where(
+          and(
+            eq(contacts.organizationId, reviewOrg),
+            eq(contacts.id, rContactDelete),
+          ),
+        );
+      const [delivAfterContactDelete] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.campaignId, b1Sched.id),
+            eq(broadcastDeliveries.email, "delete-relay@example.test"),
+          ),
+        );
+      assert.ok(delivAfterContactDelete);
+      assert.equal(delivAfterContactDelete.contactId, null);
+      assert.equal(delivAfterContactDelete.organizationId, reviewOrg);
+
+      // M1: Opt-out rContactLive in live contacts AFTER snapshot & BEFORE worker sends
+      await connection.db
+        .update(contacts)
+        .set({ attributes: { emailOptIn: true, emailOptOut: true } })
+        .where(
+          and(
+            eq(contacts.organizationId, reviewOrg),
+            eq(contacts.id, rContactLive),
+          ),
+        );
+
+      // Drain b1Sched with worker loop: live-relay is suppressed (M1), keep-relay & delete-relay (contactId null) deliver via rEditor2's grants (L7)!
+      while (
+        await rLoop.runOnce({
+          db: connection.db,
+          runtime: relayPlatform.runtime,
+          ports: relayPlatform.ports,
+          organizationId: reviewOrg,
+          signal: abort.signal,
+        })
+      ) {
+        // drain
+      }
+
+      const [delivLiveOptOut] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.campaignId, b1Sched.id),
+            eq(broadcastDeliveries.email, "live-relay@example.test"),
+          ),
+        );
+      assert.equal(delivLiveOptOut?.status, "suppressed");
+      assert.equal(delivLiveOptOut?.errorCode, "contact_opted_out");
+
+      const b1AfterDrain = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.get",
+          { id: b1Sched.id },
+          rOwnerP,
+        ),
+      );
+      assert.equal(b1AfterDrain.status, "sent");
+      assert.equal(b1AfterDrain.sentCount, 2);
+      assert.equal(b1AfterDrain.suppressedCount, 1);
+
+      // M4: Transient retry backoff up to 3 attempts (1st throw -> queued +30s, 2nd throw -> queued +60s, 3rd throw -> terminal failed)
+      const retryContactId = randomUUID();
+      await connection.db.insert(contacts).values({
+        organizationId: reviewOrg,
+        id: retryContactId,
+        displayName: "Retry Contact",
+        email: "retry-relay@example.test",
+        companyId: rCompany,
+        attributes: { emailOptIn: true },
+      });
+      const m4Camp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "M4 Retry",
+            subject: "Retry test",
+            bodyMarkdown: "Body",
+            audienceFilter: { requireEmailOptIn: true },
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: m4Camp.id },
+        rOwnerP,
+        randomUUID(),
+      );
+
+      adapterBehavior = "throw";
+      // Attempt 1 -> queued with nextAttemptAt ~ +30s
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      const [afterAtt1] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.campaignId, m4Camp.id),
+          ),
+        );
+      assert.equal(afterAtt1?.status, "queued");
+      assert.equal(afterAtt1?.attempts, 1);
+      assert.ok(afterAtt1?.nextAttemptAt && afterAtt1.nextAttemptAt.getTime() > Date.now() + 15_000);
+
+      // nextWakeAt sees future nextAttemptAt for delayed retry
+      const wakeRetry1 = await rLoop.nextWakeAt!({
+        db: connection.db,
+        organizationId: reviewOrg,
+        ports: relayPlatform.ports,
+      });
+      assert.ok(wakeRetry1 && wakeRetry1.getTime() > Date.now() + 15_000);
+
+      // Backdate nextAttemptAt -> Attempt 2 throws -> queued with nextAttemptAt ~ +60s
+      await connection.db
+        .update(broadcastDeliveries)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.id, afterAtt1!.id),
+          ),
+        );
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      const [afterAtt2] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.id, afterAtt1!.id),
+          ),
+        );
+      assert.equal(afterAtt2?.status, "queued");
+      assert.equal(afterAtt2?.attempts, 2);
+      assert.ok(afterAtt2?.nextAttemptAt && afterAtt2.nextAttemptAt.getTime() > Date.now() + 45_000);
+
+      // Backdate nextAttemptAt -> Attempt 3 throws -> terminal "failed", campaign "sent"
+      await connection.db
+        .update(broadcastDeliveries)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.id, afterAtt1!.id),
+          ),
+        );
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      const [afterAtt3] = await connection.db
+        .select()
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.id, afterAtt1!.id),
+          ),
+        );
+      assert.equal(afterAtt3?.status, "failed");
+      assert.equal(afterAtt3?.attempts, 3);
+      assert.equal(afterAtt3?.nextAttemptAt, null);
+      const m4CampFinal = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.get",
+          { id: m4Camp.id },
+          rOwnerP,
+        ),
+      );
+      assert.equal(m4CampFinal.status, "sent");
+      assert.equal(m4CampFinal.failedCount, 1);
+
+      // M4b: Transient failure on attempt 1, then adapter succeeds on attempt 2 -> status "sent"
+      const m4bCamp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "M4 Retry Succeeds",
+            subject: "Retry success test",
+            bodyMarkdown: "Body",
+            audienceFilter: { requireEmailOptIn: true },
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: m4bCamp.id },
+        rOwnerP,
+        randomUUID(),
+      );
+      adapterBehavior = "throw";
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      await connection.db
+        .update(broadcastDeliveries)
+        .set({ nextAttemptAt: new Date(Date.now() - 1000) })
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, reviewOrg),
+            eq(broadcastDeliveries.campaignId, m4bCamp.id),
+          ),
+        );
+      adapterBehavior = "send";
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      const m4bCampFinal = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.get",
+          { id: m4bCamp.id },
+          rOwnerP,
+        ),
+      );
+      assert.equal(m4bCampFinal.status, "sent");
+      assert.equal(m4bCampFinal.sentCount, 1);
+      assert.equal(m4bCampFinal.failedCount, 0);
+
+      // M4: 4xx rejected goes terminal on attempt 1 without retry
+      adapterBehavior = "reject";
+      const rejectCamp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "M4 Reject",
+            subject: "Reject test",
+            bodyMarkdown: "Body",
+            audienceFilter: { requireEmailOptIn: true },
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: rejectCamp.id },
+        rOwnerP,
+        randomUUID(),
+      );
+      await rLoop.runOnce({
+        db: connection.db,
+        runtime: relayPlatform.runtime,
+        ports: relayPlatform.ports,
+        organizationId: reviewOrg,
+        signal: abort.signal,
+      });
+      const rejectCampAfter = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.get",
+          { id: rejectCamp.id },
+          rOwnerP,
+        ),
+      );
+      assert.equal(rejectCampAfter.status, "sent");
+      assert.equal(rejectCampAfter.rejectedCount, 1);
+
+      // H2 + L6: suppression.remove requires agent approval; non-existent remove emits NO event; precedence preserves complaint/hard_bounce; added event is { id, reason } only
+      const observedEvents: Array<{ type: string; payload: unknown }> = [];
+      const unsubAdded = relayPlatform.bus.subscribe(
+        "broadcasts.suppression.added",
+        async (event) => {
+          observedEvents.push({ type: event.type, payload: event.payload });
+        },
+      );
+      const unsubRemoved = relayPlatform.bus.subscribe(
+        "broadcasts.suppression.removed",
+        async (event) => {
+          observedEvents.push({ type: event.type, payload: event.payload });
+        },
+      );
+
+      const compSup = BroadcastSuppressionView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.suppression.add",
+          {
+            email: "precedence@example.test",
+            reason: "complaint",
+            source: "isp_feedback",
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      assert.equal(compSup.reason, "complaint");
+
+      // Attempt lower-precedence manual & unsubscribe updates -> complaint MUST remain preserved!
+      const afterManual = BroadcastSuppressionView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.suppression.add",
+          {
+            email: "precedence@example.test",
+            reason: "manual",
+            source: "manual_override",
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      assert.equal(afterManual.reason, "complaint");
+
+      const agentRemoveIntercept = PendingApprovalOutcome.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.suppression.remove",
+          { email: "precedence@example.test" },
+          rAgentP,
+          randomUUID(),
+        ),
+      );
+      assert.equal(agentRemoveIntercept.status, "pending_approval");
+
+      // Removing non-existent email emits NO broadcasts.suppression.removed event
+      const removeMissing = (await relayPlatform.runtime.execute(
+        "broadcasts.suppression.remove",
+        { email: "never-existed@example.test" },
+        rOwnerP,
+        randomUUID(),
+      )) as { removed: boolean };
+      assert.equal(removeMissing.removed, false);
+
+      assert.equal(
+        observedEvents.filter((e) => e.type === "broadcasts.suppression.removed").length,
+        0,
+      );
+      const addedEvts = observedEvents.filter(
+        (e) => e.type === "broadcasts.suppression.added",
+      );
+      assert.ok(addedEvts.length >= 1);
+      for (const evt of addedEvts) {
+        const keys = Object.keys(evt.payload as Record<string, unknown>).sort();
+        assert.deepEqual(keys, ["id", "reason"]);
+      }
+      unsubAdded.unsubscribe();
+      unsubRemoved.unsubscribe();
+
+      // M3: Deleting broadcast_campaigns succeeds with ON DELETE SET NULL ("campaign_id") on broadcast_suppressions!
+      const fkUnsubToken = await signCampaignUnsubscribeToken(
+        connection.db,
+        {
+          organizationId: reviewOrg,
+          email: "fk-camp@example.test",
+          campaignId: rejectCamp.id,
+        },
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.suppression.unsubscribePublic",
+        { token: fkUnsubToken },
+        {
+          organizationId: reviewOrg,
+          actor: { kind: "service", id: BROADCASTS_UNSUBSCRIBE_SERVICE },
+          permissions: ["broadcasts:mail"],
+        },
+        randomUUID(),
+      );
+      await connection.db
+        .delete(broadcastCampaigns)
+        .where(
+          and(
+            eq(broadcastCampaigns.organizationId, reviewOrg),
+            eq(broadcastCampaigns.id, rejectCamp.id),
+          ),
+        );
+      const [supAfterCampDelete] = await connection.db
+        .select()
+        .from(broadcastSuppressions)
+        .where(
+          and(
+            eq(broadcastSuppressions.organizationId, reviewOrg),
+            eq(broadcastSuppressions.email, "fk-camp@example.test"),
+          ),
+        );
+      assert.ok(supAfterCampDelete);
+      assert.equal(supAfterCampDelete.campaignId, null);
+      assert.equal(supAfterCampDelete.organizationId, reviewOrg);
+
+      // L2 Postgres integration: 180-char email address succeeds via POST /api/broadcasts/unsubscribe (hashed idempotencyKey <= 200 chars)
+      const longEmail180Pg = `${"x".repeat(64)}@${"y".repeat(50)}.${"z".repeat(51)}.example.test`;
+      assert.equal(longEmail180Pg.length, 180);
+      const longTokenPg = await signCampaignUnsubscribeToken(
+        connection.db,
+        {
+          organizationId: reviewOrg,
+          email: longEmail180Pg,
+          campaignId: m4bCamp.id,
+        },
+      );
+      const relayUnsubHandler = createBroadcastUnsubscribeHandler(
+        { runtime: relayPlatform.runtime, db: connection.db },
+        { organizationId: reviewOrg },
+      );
+      const longPostPg = await relayUnsubHandler(
+        new Request(
+          `https://relay.example.test/api/broadcasts/unsubscribe?token=${encodeURIComponent(longTokenPg)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: "List-Unsubscribe=One-Click",
+          },
+        ),
+      );
+      assert.equal(longPostPg.status, 200);
+      const [longSupPg] = await connection.db
+        .select()
+        .from(broadcastSuppressions)
+        .where(
+          and(
+            eq(broadcastSuppressions.organizationId, reviewOrg),
+            eq(broadcastSuppressions.email, longEmail180Pg),
+          ),
+        );
+      assert.ok(longSupPg);
+      assert.equal(longSupPg.reason, "unsubscribe");
+
+      // L5: nextBroadcastsWakeAt returns null immediately when broadcasts app is disabled
+      const disabledCheckCamp = BroadcastCampaignView.parse(
+        await relayPlatform.runtime.execute(
+          "broadcasts.campaign.create",
+          {
+            name: "L5 Disabled",
+            subject: "L5",
+            bodyMarkdown: "Body",
+          },
+          rOwnerP,
+          randomUUID(),
+        ),
+      );
+      await relayPlatform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        {
+          id: disabledCheckCamp.id,
+          scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        rOwnerP,
+        randomUUID(),
+      );
+      assert.ok(
+        await rLoop.nextWakeAt!({
+          db: connection.db,
+          organizationId: reviewOrg,
+          ports: relayPlatform.ports,
+        }),
+      );
+      await setWorkspaceAppEnabled(connection.db, reviewOrg, "broadcasts", false);
+      assert.equal(
+        await rLoop.nextWakeAt!({
+          db: connection.db,
+          organizationId: reviewOrg,
+          ports: relayPlatform.ports,
+        }),
+        null,
+      );
     } finally {
       if (prevBarrier === undefined)
         delete process.env["OWNEVERYTHING_SEND_BARRIER"];

@@ -420,7 +420,7 @@ async function loadSuppressedSetForEmails(
   return suppressed;
 }
 
-function isContactOptedOut(
+export function isContactOptedOut(
   attributes: Record<string, unknown>,
   requireEmailOptIn: boolean,
 ): boolean {
@@ -670,6 +670,16 @@ export async function computeCampaignDeliveryCounts(
   };
 }
 
+const SUPPRESSION_PRECEDENCE: Record<
+  "unsubscribe" | "hard_bounce" | "complaint" | "manual",
+  number
+> = {
+  complaint: 4,
+  hard_bounce: 3,
+  unsubscribe: 2,
+  manual: 1,
+};
+
 export async function upsertBroadcastSuppressionInTx(
   tx: DbExecutor,
   input: {
@@ -724,12 +734,36 @@ export async function upsertBroadcastSuppressionInTx(
     }
   }
 
+  const [lockedExisting] = existing
+    ? [existing]
+    : await tx
+        .select()
+        .from(broadcastSuppressions)
+        .where(
+          and(
+            eq(broadcastSuppressions.organizationId, input.organizationId),
+            eq(broadcastSuppressions.email, normalized),
+          ),
+        )
+        .limit(1);
+
+  const shouldUpgrade =
+    !lockedExisting ||
+    SUPPRESSION_PRECEDENCE[input.reason] >=
+      SUPPRESSION_PRECEDENCE[lockedExisting.reason];
+
   const [updated] = await tx
     .update(broadcastSuppressions)
     .set({
-      reason: input.reason,
-      source: input.source,
-      ...(input.campaignId !== null ? { campaignId: input.campaignId } : {}),
+      ...(shouldUpgrade
+        ? {
+            reason: input.reason,
+            source: input.source,
+            ...(input.campaignId !== null
+              ? { campaignId: input.campaignId }
+              : {}),
+          }
+        : {}),
       updatedAt: input.now,
     })
     .where(

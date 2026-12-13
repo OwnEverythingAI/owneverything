@@ -20,6 +20,7 @@ import {
 import {
   ActionError,
   assertSendBarrierCleared,
+  contacts,
   isAppEnabled,
   isSendBarrierBlocked,
   managedAgents,
@@ -41,10 +42,12 @@ import {
   PROVIDER_CALL_TIMEOUT_MS,
   broadcastsConfiguration,
   computeCampaignDeliveryCounts,
+  isContactOptedOut,
   isRecipientSuppressed,
   isUnsubscribeSecretConfigured,
   laterDate,
   loadCampaign,
+  normalizeEmail,
   nowDate,
   readBroadcastsSettings,
   snapshotCampaignDeliveriesInTx,
@@ -314,12 +317,20 @@ export function installBroadcastsWorkerActions(
             : "campaign_not_sending",
       };
     }
+    const senderKind =
+      campaign.sentByActorKind ??
+      delivery.attemptedByActorKind ??
+      campaign.createdByActorKind;
+    const senderId =
+      campaign.sentByActorId ??
+      delivery.attemptedByActorId ??
+      campaign.createdByActorId;
     const authorized = await actorHasBroadcastsAuthority(
       ctx.tx,
       ctx.organizationId,
       rolePermissions,
-      delivery.attemptedByActorKind,
-      delivery.attemptedByActorId,
+      senderKind,
+      senderId,
       "broadcasts:send",
     );
     if (!authorized) {
@@ -353,6 +364,35 @@ export function installBroadcastsWorkerActions(
         outcome: "blocked",
         code: "unsubscribe_secret_missing",
       };
+    }
+    if (delivery.contactId) {
+      const [contact] = await ctx.tx
+        .select({
+          email: contacts.email,
+          attributes: contacts.attributes,
+        })
+        .from(contacts)
+        .where(
+          and(
+            eq(contacts.organizationId, ctx.organizationId),
+            eq(contacts.id, delivery.contactId),
+          ),
+        )
+        .limit(1);
+      const attrs =
+        contact?.attributes && typeof contact.attributes === "object"
+          ? contact.attributes
+          : {};
+      if (
+        !contact ||
+        normalizeEmail(contact.email ?? "") !== delivery.email ||
+        isContactOptedOut(
+          attrs,
+          campaign.audienceFilter?.requireEmailOptIn === true,
+        )
+      ) {
+        return { ok: false, outcome: "suppressed", code: "contact_opted_out" };
+      }
     }
     if (
       await isRecipientSuppressed(ctx.tx, ctx.organizationId, delivery.email)
@@ -502,6 +542,7 @@ export function installBroadcastsWorkerActions(
               status: "failed",
               leaseToken: null,
               leaseExpiresAt: null,
+              nextAttemptAt: null,
               errorCode: "lease_expired_ambiguous",
               errorMessage: "Delivery lease expired before completion",
               updatedAt: now,
@@ -529,7 +570,7 @@ export function installBroadcastsWorkerActions(
         }
       }
 
-      // 2. Promote due "scheduled" campaigns -> snapshot deliveries inside tx
+      // 2. Promote due "scheduled" campaigns -> snapshot deliveries inside tx (deterministic ascending id lock order)
       const dueCampaigns = await ctx.tx
         .select({ id: broadcastCampaigns.id })
         .from(broadcastCampaigns)
@@ -540,7 +581,7 @@ export function installBroadcastsWorkerActions(
             lte(broadcastCampaigns.scheduledAt, now),
           ),
         )
-        .orderBy(asc(broadcastCampaigns.scheduledAt), asc(broadcastCampaigns.id))
+        .orderBy(asc(broadcastCampaigns.id))
         .limit(10);
 
       for (const candidate of dueCampaigns) {
@@ -571,12 +612,16 @@ export function installBroadcastsWorkerActions(
           ctx.organizationId,
         );
         const fromEmail = campaign.fromEmail ?? settings.defaultFromEmail;
+        const senderKind =
+          campaign.sentByActorKind ?? campaign.createdByActorKind;
+        const senderId =
+          campaign.sentByActorId ?? campaign.createdByActorId;
         const actorOk = await actorHasBroadcastsAuthority(
           ctx.tx,
           ctx.organizationId,
           rolePermissions,
-          campaign.createdByActorKind,
-          campaign.createdByActorId,
+          senderKind,
+          senderId,
           "broadcasts:send",
         );
         const hasUnsubSecret = await isUnsubscribeSecretConfigured(
@@ -629,8 +674,8 @@ export function installBroadcastsWorkerActions(
         }
 
         const actor = {
-          kind: campaign.createdByActorKind ?? "user",
-          id: campaign.createdByActorId ?? "system",
+          kind: senderKind ?? "user",
+          id: senderId ?? "system",
         };
         await snapshotCampaignDeliveriesInTx(
           ctx.tx,
@@ -731,7 +776,11 @@ export function installBroadcastsWorkerActions(
             ),
           ),
         )
-        .orderBy(asc(broadcastDeliveries.createdAt), asc(broadcastDeliveries.id))
+        .orderBy(
+          asc(broadcastDeliveries.campaignId),
+          asc(broadcastDeliveries.createdAt),
+          asc(broadcastDeliveries.id),
+        )
         .limit(20);
 
       for (const candidate of candidates) {
@@ -1051,6 +1100,32 @@ export function installBroadcastsWorkerActions(
               eq(broadcastDeliveries.id, row.id),
             ),
           );
+      } else if (
+        input.outcome === "failed" &&
+        input.code !== "lease_expired_ambiguous" &&
+        row.attempts < 3
+      ) {
+        const backoffMs = 30_000 * 2 ** Math.max(0, row.attempts - 1);
+        await ctx.tx
+          .update(broadcastDeliveries)
+          .set({
+            status: "queued",
+            leaseToken: null,
+            leaseExpiresAt: null,
+            nextAttemptAt: laterDate(backoffMs),
+            errorCode: sanitizeProviderCode(
+              input.code,
+              "transient_retry_pending",
+            ),
+            errorMessage: input.message ? input.message.slice(0, 1000) : null,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(broadcastDeliveries.organizationId, ctx.organizationId),
+              eq(broadcastDeliveries.id, row.id),
+            ),
+          );
       } else {
         const code = sanitizeProviderCode(input.code, input.outcome);
         await ctx.tx
@@ -1059,6 +1134,7 @@ export function installBroadcastsWorkerActions(
             status: input.outcome,
             leaseToken: null,
             leaseExpiresAt: null,
+            nextAttemptAt: null,
             errorCode: code,
             errorMessage: input.message ? input.message.slice(0, 1000) : null,
             updatedAt: now,
@@ -1185,6 +1261,9 @@ export async function nextBroadcastsWakeAt({
   ports: PortRegistry;
 }): Promise<Date | null> {
   if (!ports.get(EmailOutboundPort)) {
+    return null;
+  }
+  if (!(await isAppEnabled(db, organizationId, "broadcasts"))) {
     return null;
   }
   if (await isSendBarrierBlocked(db, organizationId)) {

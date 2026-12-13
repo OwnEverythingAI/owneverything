@@ -26,6 +26,8 @@ CREATE TABLE "broadcast_campaigns" (
 	"version" integer DEFAULT 1 NOT NULL,
 	"created_by_actor_kind" text,
 	"created_by_actor_id" text,
+	"sent_by_actor_kind" text,
+	"sent_by_actor_id" text,
 	"created_at" timestamp with time zone NOT NULL,
 	"updated_at" timestamp with time zone NOT NULL,
 	CONSTRAINT "broadcast_campaigns_pk" PRIMARY KEY("organization_id","id"),
@@ -80,8 +82,8 @@ CREATE TABLE "broadcast_suppressions" (
 );
 --> statement-breakpoint
 ALTER TABLE "broadcast_deliveries" ADD CONSTRAINT "broadcast_deliveries_campaign_fk" FOREIGN KEY ("organization_id","campaign_id") REFERENCES "public"."broadcast_campaigns"("organization_id","id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "broadcast_deliveries" ADD CONSTRAINT "broadcast_deliveries_contact_fk" FOREIGN KEY ("organization_id","contact_id") REFERENCES "public"."contacts"("organization_id","id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
-ALTER TABLE "broadcast_suppressions" ADD CONSTRAINT "broadcast_suppressions_campaign_fk" FOREIGN KEY ("organization_id","campaign_id") REFERENCES "public"."broadcast_campaigns"("organization_id","id") ON DELETE set null ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "broadcast_deliveries" ADD CONSTRAINT "broadcast_deliveries_contact_fk" FOREIGN KEY ("organization_id","contact_id") REFERENCES "public"."contacts"("organization_id","id") ON DELETE SET NULL ("contact_id") ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "broadcast_suppressions" ADD CONSTRAINT "broadcast_suppressions_campaign_fk" FOREIGN KEY ("organization_id","campaign_id") REFERENCES "public"."broadcast_campaigns"("organization_id","id") ON DELETE SET NULL ("campaign_id") ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "broadcast_campaigns_status_scheduled_idx" ON "broadcast_campaigns" USING btree ("organization_id","status","scheduled_at");--> statement-breakpoint
 CREATE INDEX "broadcast_campaigns_updated_idx" ON "broadcast_campaigns" USING btree ("organization_id","updated_at","id");--> statement-breakpoint
 CREATE UNIQUE INDEX "broadcast_deliveries_campaign_email_uidx" ON "broadcast_deliveries" USING btree ("organization_id","campaign_id","email");--> statement-breakpoint

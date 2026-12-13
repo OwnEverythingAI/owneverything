@@ -691,9 +691,7 @@ function LiveBroadcasts({
                   </span>
                 </div>
                 <div className="broadcasts-detail-actions">
-                  {canWrite &&
-                    (selected.status === "draft" ||
-                      selected.status === "scheduled") && (
+                  {canWrite && selected.status === "draft" && (
                       <button
                         type="button"
                         className="quiet"

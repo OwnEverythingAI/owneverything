@@ -201,7 +201,7 @@ export type GetBroadcastCampaign = z.infer<typeof GetBroadcastCampaign>;
 export const CreateBroadcastCampaign = z.strictObject({
   name: z.string().trim().min(1).max(200),
   subject: BroadcastSingleLineSubject,
-  bodyMarkdown: z.string().trim().min(1).max(50000),
+  bodyMarkdown: z.string().trim().min(1).max(18000),
   bodyText: z.string().trim().min(1).max(50000).nullable().optional(),
   fromName: BroadcastSenderName.nullable().optional(),
   fromEmail: BroadcastEmailAddress.nullable().optional(),
@@ -215,7 +215,7 @@ export const UpdateBroadcastCampaign = z.strictObject({
   expectedVersion: z.number().int().positive().optional(),
   name: z.string().trim().min(1).max(200).optional(),
   subject: BroadcastSingleLineSubject.optional(),
-  bodyMarkdown: z.string().trim().min(1).max(50000).optional(),
+  bodyMarkdown: z.string().trim().min(1).max(18000).optional(),
   bodyText: z.string().trim().min(1).max(50000).nullable().optional(),
   fromName: BroadcastSenderName.nullable().optional(),
   fromEmail: BroadcastEmailAddress.nullable().optional(),
@@ -355,8 +355,8 @@ export const broadcastsEvents = [
   defineEvent(
     "broadcasts.suppression.added",
     z.strictObject({
+      id: z.uuid(),
       reason: BroadcastSuppressionReason,
-      source: z.string().max(200).nullable(),
     }),
   ),
   defineEvent(

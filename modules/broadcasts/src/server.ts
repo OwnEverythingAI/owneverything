@@ -514,7 +514,7 @@ export function createBroadcastsServerPlugin(
       actions.register("broadcasts", {
         name: "broadcasts.campaign.update",
         description:
-          "Update a draft or scheduled broadcast campaign with optional optimistic version check.",
+          "Update a draft broadcast campaign with optional optimistic version check.",
         permission: "broadcasts:write",
         mutation: true,
         riskTier: "internal_write",
@@ -527,10 +527,10 @@ export function createBroadcastsServerPlugin(
         authorize: async (_, ctx) => requireMemberWriter(ctx),
         handler: async (input, ctx) => {
           const current = await loadCampaign(ctx, input.id, true);
-          if (current.status !== "draft" && current.status !== "scheduled") {
+          if (current.status !== "draft") {
             throw new ActionError(
               "CONFLICT",
-              "Only draft or scheduled campaigns can be updated",
+              "Only draft campaigns can be edited",
             );
           }
           if (
@@ -735,8 +735,8 @@ export function createBroadcastsServerPlugin(
             .set({
               status: "scheduled",
               scheduledAt,
-              createdByActorKind: actor.kind,
-              createdByActorId: actor.id,
+              sentByActorKind: actor.kind,
+              sentByActorId: actor.id,
               version: current.version + 1,
               updatedAt: now,
             })
@@ -904,6 +904,8 @@ export function createBroadcastsServerPlugin(
               startedAt: current.startedAt ?? now,
               sentAt: nextStatus === "sent" ? now : null,
               pausedAt: null,
+              sentByActorKind: actor.kind,
+              sentByActorId: actor.id,
               recipientCount: counts.recipientCount,
               queuedCount: counts.queuedCount,
               sentCount: counts.sentCount,
@@ -1358,8 +1360,8 @@ export function createBroadcastsServerPlugin(
             "broadcasts.suppression.added",
             row.id,
             {
+              id: row.id,
               reason: row.reason,
-              source: row.source,
             },
             ctx,
           );
@@ -1373,12 +1375,49 @@ export function createBroadcastsServerPlugin(
           "Remove a normalized email address from the workspace broadcast suppression list.",
         permission: "broadcasts:manage",
         mutation: true,
-        riskTier: "internal_write",
+        riskTier: "external_effect",
         agentInvocable: true,
+        alwaysRequireAgentApproval: true,
         input: RemoveBroadcastSuppression,
         output: z.strictObject({ removed: z.boolean() }),
         touches: () => [{ module: "broadcasts", type: "suppression", id: "" }],
         authorize: async (_, ctx) => requireMemberManager(ctx),
+        approvalSummary: async (input, ctx) => {
+          const normalized = normalizeEmail(input.email);
+          const [existing] = await ctx.tx
+            .select({
+              id: broadcastSuppressions.id,
+              reason: broadcastSuppressions.reason,
+              source: broadcastSuppressions.source,
+            })
+            .from(broadcastSuppressions)
+            .where(
+              and(
+                eq(broadcastSuppressions.organizationId, ctx.organizationId),
+                eq(broadcastSuppressions.email, normalized),
+              ),
+            )
+            .limit(1);
+          return {
+            record: null,
+            fields: [
+              { label: "Action", value: "Remove broadcast suppression" },
+              { label: "Email", value: normalized },
+              {
+                label: "Current reason",
+                value: existing ? existing.reason : "Not currently suppressed",
+              },
+            ],
+            excerpt: null,
+            excerptCut: false,
+            warning: existing
+              ? existing.reason === "complaint" ||
+                existing.reason === "hard_bounce"
+                ? `Recipient is suppressed due to ${existing.reason}; removing allows future campaign sends.`
+                : null
+              : "No matching suppression entry exists for this address.",
+          };
+        },
         handler: async (input, ctx) => {
           const normalized = normalizeEmail(input.email);
           const deleted = await ctx.tx
@@ -1391,12 +1430,14 @@ export function createBroadcastsServerPlugin(
             )
             .returning({ id: broadcastSuppressions.id });
           const removed = deleted.length > 0;
-          await publish(
-            "broadcasts.suppression.removed",
-            deleted[0]?.id ?? randomUUID(),
-            { removed },
-            ctx,
-          );
+          if (removed) {
+            await publish(
+              "broadcasts.suppression.removed",
+              deleted[0]!.id,
+              { removed: true },
+              ctx,
+            );
+          }
           return { removed };
         },
       });
@@ -1474,8 +1515,8 @@ export function createBroadcastsServerPlugin(
             "broadcasts.suppression.added",
             row.id,
             {
+              id: row.id,
               reason: row.reason,
-              source: row.source,
             },
             ctx,
           );
