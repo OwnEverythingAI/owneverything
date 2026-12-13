@@ -413,6 +413,46 @@ export function registerSuppressionActions(
   }
 
   actions.register("workspace", {
+    name: "workspace.suppression.get",
+    description: "Fetch an email contact suppression record by ID.",
+    permission: EMAIL_READ,
+    mutation: false,
+    riskTier: "read",
+    agentInvocable: false,
+    personalAiCallable: false,
+    input: z.strictObject({ id: z.uuid() }),
+    output: ContactSuppression,
+    authorize: liveMember,
+    handler: async (input, ctx) => {
+      const [row] = await ctx.tx
+        .select()
+        .from(contactSuppressions)
+        .where(
+          and(
+            eq(contactSuppressions.organizationId, ctx.organizationId),
+            eq(contactSuppressions.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (row) return viewSuppression(row);
+
+      const [replayed] = await ctx.tx
+        .select()
+        .from(workspaceReplayedSuppressions)
+        .where(
+          and(
+            eq(workspaceReplayedSuppressions.organizationId, ctx.organizationId),
+            eq(workspaceReplayedSuppressions.id, input.id),
+          ),
+        )
+        .limit(1);
+      if (replayed) return viewReplayedSuppression(replayed);
+
+      throw new ActionError("NOT_FOUND", "Suppression not found");
+    },
+  });
+
+  actions.register("workspace", {
     name: "workspace.suppression.list",
     description: "List email contact and domain suppressions, newest first.",
     permission: EMAIL_READ,

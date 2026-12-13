@@ -8,6 +8,13 @@
       "when": 1797138094451,
       "tag": "0000_sloppy_the_liberteens",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797144712876,
+      "tag": "0001_old_rhino",
+      "breakpoints": true
     }
   ]
 }

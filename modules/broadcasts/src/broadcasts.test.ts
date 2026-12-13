@@ -87,18 +87,35 @@ test("broadcasts manifest declares permissions, actions, and metadata-only event
     "broadcasts:send",
     "broadcasts:manage",
     "broadcasts:mail",
+    "broadcasts:ingest",
   ]) {
     assert.ok(manifest.permissions.includes(perm), `Missing ${perm}`);
   }
   for (const action of [
+    "broadcasts.sender.register",
+    "broadcasts.sender.verifyDns",
+    "broadcasts.sender.update",
+    "broadcasts.sender.list",
+    "broadcasts.audience.create",
+    "broadcasts.audience.update",
+    "broadcasts.audience.list",
+    "broadcasts.audience.preview",
+    "broadcasts.consent.record",
+    "broadcasts.consent.revoke",
+    "broadcasts.consent.list",
+    "broadcasts.consent.syncCapture",
+    "broadcasts.suppression.syncWorkspace",
     "broadcasts.campaign.list",
     "broadcasts.campaign.get",
     "broadcasts.campaign.create",
     "broadcasts.campaign.update",
     "broadcasts.campaign.previewAudience",
+    "broadcasts.campaign.prepareAudience",
+    "broadcasts.campaign.saveAudienceSnapshot",
     "broadcasts.campaign.schedule",
     "broadcasts.campaign.send",
     "broadcasts.campaign.pause",
+    "broadcasts.campaign.resume",
     "broadcasts.campaign.cancel",
     "broadcasts.delivery.list",
     "broadcasts.suppression.list",
@@ -109,6 +126,10 @@ test("broadcasts manifest declares permissions, actions, and metadata-only event
     "broadcasts.delivery.claim",
     "broadcasts.delivery.authorize",
     "broadcasts.delivery.finish",
+    "broadcasts.delivery.claimBatch",
+    "broadcasts.delivery.finishBatch",
+    "broadcasts.webhook.ingest",
+    "broadcasts.webhook.list",
   ]) {
     assert.ok(manifest.actions.includes(action), `Missing ${action}`);
   }
