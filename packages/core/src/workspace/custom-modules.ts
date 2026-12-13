@@ -206,9 +206,11 @@ function validateSafeUrl(
 function validateRecordUrlFields(
   fields: readonly CustomModuleField[],
   data: CustomRecordData,
+  touchedKeys?: ReadonlySet<string>,
 ): void {
   for (const field of fields) {
     if (field.type !== "url") continue;
+    if (touchedKeys !== undefined && !touchedKeys.has(field.key)) continue;
     const value = data[field.key];
     if (typeof value === "string" && value.trim()) {
       validateSafeUrl(value, `Field "${field.label}"`);
@@ -553,10 +555,11 @@ export function registerCustomModuleActions(
       }
 
       const nextFields = input.fields ?? existing.fieldsJson ?? [];
+      const prevStatusField = existing.statusField ?? null;
       const nextStatusField =
         input.statusField !== undefined
           ? input.statusField
-          : (existing.statusField ?? null);
+          : prevStatusField;
       if (nextStatusField) {
         const statusDef = nextFields.find((f) => f.key === nextStatusField);
         if (!statusDef || statusDef.type !== "select") {
@@ -605,6 +608,23 @@ export function registerCustomModuleActions(
           "CONFLICT",
           `Custom module "${input.slug}" changed concurrently`,
         );
+      }
+
+      if (nextStatusField !== prevStatusField) {
+        await ctx.tx
+          .update(workspaceCustomRecords)
+          .set({
+            status:
+              nextStatusField === null
+                ? null
+                : sql<string | null>`CASE WHEN jsonb_typeof(${workspaceCustomRecords.dataJson} -> ${nextStatusField}) = 'string' AND length(btrim(${workspaceCustomRecords.dataJson} ->> ${nextStatusField})) > 0 THEN btrim(${workspaceCustomRecords.dataJson} ->> ${nextStatusField}) ELSE NULL END`,
+          })
+          .where(
+            and(
+              eq(workspaceCustomRecords.organizationId, ctx.organizationId),
+              eq(workspaceCustomRecords.moduleId, updated.id),
+            ),
+          );
       }
 
       await bus.publish(
@@ -1147,11 +1167,13 @@ export function registerCustomModuleActions(
         ...prunedExistingData,
         ...(input.data ?? {}),
       };
+      const touchedKeys = new Set<string>(Object.keys(input.data ?? {}));
       let resolvedStatus: string | null =
         input.status !== undefined ? input.status : (existing.status ?? null);
       if (mod.statusField) {
         if (input.status !== undefined) {
           mergedData[mod.statusField] = input.status;
+          touchedKeys.add(mod.statusField);
         } else if (
           input.data &&
           Object.prototype.hasOwnProperty.call(input.data, mod.statusField)
@@ -1161,11 +1183,13 @@ export function registerCustomModuleActions(
         }
       }
 
-      const validation = validateCustomRecordData(fields, mergedData);
+      const validation = validateCustomRecordData(fields, mergedData, {
+        touchedKeys,
+      });
       if (!validation.ok) {
         throw new ActionError("INVALID_INPUT", validation.message);
       }
-      validateRecordUrlFields(fields, validation.data);
+      validateRecordUrlFields(fields, validation.data, touchedKeys);
       if (mod.statusField) {
         const validatedStatus = validation.data[mod.statusField];
         resolvedStatus =

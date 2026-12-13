@@ -1,6 +1,8 @@
 import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  BufferedSuppressionItem,
+  ContactSuppression,
   EmailDispatchCheckInput,
   EmailDispatchPort,
   EmailDispatchTransactionalInput,
@@ -8,11 +10,12 @@ import {
   ListWorkspaceMembers,
   NotificationDeliveryPort,
   OutboundEmail,
+  SuppressionMirrorPort,
   SuppressionReplayPort,
   WorkspaceCompany,
   WorkspaceMember,
 } from "@owneverything/contracts";
-import type { ActionContext } from "../actions/registry.ts";
+import { ActionError, type ActionContext } from "../actions/registry.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
 import { companies } from "../db/records.ts";
 import { memberships, user } from "../auth/schema.ts";
@@ -35,7 +38,11 @@ import {
   earliestPendingInFlightClaim,
   reconcileExpiredEmailDispatches,
 } from "../email/chokepoint.ts";
-import { findActiveSuppression, suppressContactInTx } from "../email/suppressions.ts";
+import {
+  EMAIL_READ,
+  findActiveSuppression,
+  suppressContactInTx,
+} from "../email/suppressions.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
 import { registerAppCatalogActions } from "./apps.ts";
@@ -285,6 +292,79 @@ export const workspacePlugin: ServerPlugin = {
         );
       },
     );
+
+    // Durable live-workspace suppression mirroring (ADR 0087): when a
+    // `suppressions.mirror` adapter is installed, outbox delivery reads the
+    // normalized recipient outside DB transactions (keeping outbox payloads
+    // metadata-only / zero-PII) and mirrors compliance suppressions to the
+    // Control Plane buffer so Neon rollbacks never silently drop opt-outs.
+    const MirrorableSuppressionAddedPayload = z.object({
+      id: z.uuid(),
+      matchKind: z.enum(["address", "domain"]),
+      scope: z.enum(["marketing_all", "outbound", "broadcast"]),
+      reason: z.string(),
+    });
+    bus.subscribe("workspace.suppression.added", async (event) => {
+      if (event.actor.id === SUPPRESSION_RECONCILE) return;
+      const mirrorPort = ports.get(SuppressionMirrorPort);
+      if (!mirrorPort) return;
+
+      const parsed = MirrorableSuppressionAddedPayload.safeParse(event.payload);
+      if (!parsed.success) return;
+      if (
+        parsed.data.reason !== "unsubscribe" &&
+        parsed.data.reason !== "hard_bounce" &&
+        parsed.data.reason !== "complaint"
+      ) {
+        return;
+      }
+
+      let suppression: ContactSuppression;
+      try {
+        suppression = ContactSuppression.parse(
+          await execute(
+            "workspace.suppression.get",
+            { id: parsed.data.id },
+            {
+              organizationId: event.organizationId,
+              actor: { kind: "service", id: "workspace.suppression.mirror" },
+              permissions: [EMAIL_READ],
+            },
+          ),
+        );
+      } catch (error) {
+        if (error instanceof ActionError && error.code === "NOT_FOUND") {
+          return;
+        }
+        throw error;
+      }
+
+      if (suppression.revokedAt !== null || suppression.channel !== "email") {
+        return;
+      }
+      if (
+        suppression.reason !== "unsubscribe" &&
+        suppression.reason !== "hard_bounce" &&
+        suppression.reason !== "complaint"
+      ) {
+        return;
+      }
+
+      const item = BufferedSuppressionItem.parse({
+        channel: "email",
+        matchKind: suppression.matchKind,
+        targetNormalized: suppression.targetNormalized,
+        scope: suppression.scope,
+        reason: suppression.reason,
+        sourceEventId: suppression.sourceEventId ?? `live:${suppression.id}`,
+        createdAt: suppression.createdAt,
+      });
+
+      await mirrorPort.mirrorSuppressions({
+        organizationId: event.organizationId,
+        suppressions: [item],
+      });
+    });
     workers?.register(workspaceManifest.name, {
       id: "notification-delivery",
       description:

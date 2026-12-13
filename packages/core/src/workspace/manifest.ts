@@ -78,7 +78,7 @@ export const workspaceManifest: PluginManifest = {
     "workspace.email.dispatch.uncertain",
     "workspace.email.barrier.cleared",
   ],
-  subscribes: ["workspace.approval.requested"],
+  subscribes: ["workspace.approval.requested", "workspace.suppression.added"],
   actions: [
     "workspace.company.list",
     "workspace.member.list",

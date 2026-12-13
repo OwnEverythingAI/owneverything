@@ -77,3 +77,37 @@ export const SuppressionReconcileHttpBody = z.strictObject({
 export type SuppressionReconcileHttpBody = z.infer<
   typeof SuppressionReconcileHttpBody
 >;
+
+export interface SuppressionMirrorAdapter {
+  mirrorSuppressions(input: {
+    organizationId: string;
+    suppressions: readonly BufferedSuppressionItem[];
+  }): Promise<{ bufferedCount: number }>;
+}
+
+/**
+ * Capability port allowing a host or Control Plane adapter to durably mirror
+ * live workspace email suppressions (unsubscribes, hard bounces, complaints)
+ * outside database transactions so they survive tenant database rollbacks.
+ */
+export const SuppressionMirrorPort = definePort<SuppressionMirrorAdapter>(
+  "suppressions.mirror",
+  "experimental",
+);
+
+export const SuppressionMirrorHttpBody = z.strictObject({
+  organizationId: Id,
+  suppressions: z.array(BufferedSuppressionItem).min(1).max(500),
+});
+export type SuppressionMirrorHttpBody = z.infer<
+  typeof SuppressionMirrorHttpBody
+>;
+
+export const SuppressionMirrorHttpResult = z.strictObject({
+  ok: z.literal(true),
+  bufferedCount: z.number().int().nonnegative(),
+  totalReceived: z.number().int().nonnegative(),
+});
+export type SuppressionMirrorHttpResult = z.infer<
+  typeof SuppressionMirrorHttpResult
+>;

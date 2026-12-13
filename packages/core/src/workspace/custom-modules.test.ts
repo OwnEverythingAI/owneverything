@@ -1140,4 +1140,258 @@ if (databaseUrl) {
       (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
     );
   });
+
+  test("schema evolution preserves unrelated record edits and re-syncs status column when statusField changes (M2)", async () => {
+    const evoOrgId = `org-cm-evo-${randomUUID().slice(0, 8)}`;
+    const evoOwnerId = `user-cm-evo-owner-${randomUUID().slice(0, 8)}`;
+    const now = new Date();
+    await db.insert(user).values({
+      id: evoOwnerId,
+      name: "Evo Owner",
+      email: `${evoOwnerId}@example.test`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await setMembership(db, evoOrgId, evoOwnerId, "owner");
+    const evoOwner: Principal = {
+      organizationId: evoOrgId,
+      actor: { kind: "user", id: evoOwnerId },
+      permissions: ["app:manage", "custom-module:read", "custom-module:write"],
+    };
+
+    const createdMod = CustomModuleView.parse(
+      await runtime.execute(
+        "workspace.customModule.create",
+        {
+          slug: "roadmap",
+          name: "Roadmap",
+          singularName: "Item",
+          keyPrefix: "ROAD",
+          statusField: "stage",
+          fields: [
+            {
+              key: "stage",
+              label: "Stage",
+              type: "select",
+              required: true,
+              showInCard: true,
+              options: [
+                { value: "backlog", label: "Backlog" },
+                { value: "active", label: "Active" },
+                { value: "shipped", label: "Shipped" },
+              ],
+            },
+            {
+              key: "tier",
+              label: "Tier",
+              type: "select",
+              required: false,
+              showInCard: true,
+              options: [
+                { value: "p0", label: "P0" },
+                { value: "p1", label: "P1" },
+                { value: "legacy_p2", label: "Legacy P2" },
+              ],
+            },
+            {
+              key: "notes",
+              label: "Notes",
+              type: "text",
+              required: false,
+              showInCard: false,
+            },
+          ],
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+
+    const recA = CustomModuleRecordView.parse(
+      await runtime.execute(
+        "workspace.customModule.record.create",
+        {
+          moduleSlug: "roadmap",
+          title: "Item A",
+          data: { stage: "backlog", tier: "legacy_p2", notes: "plain text" },
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+    const recB = CustomModuleRecordView.parse(
+      await runtime.execute(
+        "workspace.customModule.record.create",
+        {
+          moduleSlug: "roadmap",
+          title: "Item B",
+          data: { stage: "active", tier: "p0" },
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(recA.status, "backlog");
+    assert.equal(recB.status, "active");
+
+    // Evolve schema: remove select option "legacy_p2", change "notes" to url, and add a new required field "owner_team".
+    const evolvedMod1 = CustomModuleView.parse(
+      await runtime.execute(
+        "workspace.customModule.update",
+        {
+          slug: "roadmap",
+          expectedVersion: createdMod.version,
+          fields: [
+            {
+              key: "stage",
+              label: "Stage",
+              type: "select",
+              required: true,
+              showInCard: true,
+              options: [
+                { value: "backlog", label: "Backlog" },
+                { value: "active", label: "Active" },
+                { value: "shipped", label: "Shipped" },
+              ],
+            },
+            {
+              key: "tier",
+              label: "Tier",
+              type: "select",
+              required: false,
+              showInCard: true,
+              options: [
+                { value: "p0", label: "P0" },
+                { value: "p1", label: "P1" },
+              ],
+            },
+            {
+              key: "notes",
+              label: "Notes URL",
+              type: "url",
+              required: false,
+              showInCard: false,
+            },
+            {
+              key: "owner_team",
+              label: "Owner Team",
+              type: "text",
+              required: true,
+              showInCard: true,
+            },
+          ],
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+
+    // Unrelated title/status edits on recA succeed despite legacy tier, non-URL notes, and missing new required field.
+    const editedA = CustomModuleRecordView.parse(
+      await runtime.execute(
+        "workspace.customModule.record.update",
+        {
+          moduleSlug: "roadmap",
+          id: recA.id,
+          expectedVersion: recA.version,
+          title: "Item A (renamed)",
+          status: "active",
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(editedA.title, "Item A (renamed)");
+    assert.equal(editedA.status, "active");
+    assert.equal(editedA.data["tier"], "legacy_p2");
+    assert.equal(editedA.data["notes"], "plain text");
+
+    // Explicitly touching the evolved fields still enforces the new schema strictly.
+    await assert.rejects(
+      () =>
+        runtime.execute(
+          "workspace.customModule.record.update",
+          {
+            moduleSlug: "roadmap",
+            id: editedA.id,
+            expectedVersion: editedA.version,
+            data: { tier: "legacy_p2" },
+          },
+          evoOwner,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
+    await assert.rejects(
+      () =>
+        runtime.execute(
+          "workspace.customModule.record.update",
+          {
+            moduleSlug: "roadmap",
+            id: editedA.id,
+            expectedVersion: editedA.version,
+            data: { owner_team: "" },
+          },
+          evoOwner,
+          randomUUID(),
+        ),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
+
+    // Changing statusField from "stage" to "tier" re-syncs workspace_custom_records.status immediately.
+    const evolvedMod2 = CustomModuleView.parse(
+      await runtime.execute(
+        "workspace.customModule.update",
+        {
+          slug: "roadmap",
+          expectedVersion: evolvedMod1.version,
+          statusField: "tier",
+        },
+        evoOwner,
+        randomUUID(),
+      ),
+    );
+    assert.equal(evolvedMod2.statusField, "tier");
+
+    const p0Records = (await runtime.execute(
+      "workspace.customModule.record.list",
+      { moduleSlug: "roadmap", status: "p0" },
+      evoOwner,
+    )) as CustomModuleRecordView[];
+    assert.deepEqual(
+      p0Records.map((r) => r.id),
+      [recB.id],
+    );
+    const legacyRecords = (await runtime.execute(
+      "workspace.customModule.record.list",
+      { moduleSlug: "roadmap", status: "legacy_p2" },
+      evoOwner,
+    )) as CustomModuleRecordView[];
+    assert.deepEqual(
+      legacyRecords.map((r) => r.id),
+      [recA.id],
+    );
+
+    // Clearing statusField to null clears the status column across all records in the module.
+    await runtime.execute(
+      "workspace.customModule.update",
+      {
+        slug: "roadmap",
+        expectedVersion: evolvedMod2.version,
+        statusField: null,
+      },
+      evoOwner,
+      randomUUID(),
+    );
+    const afterClear = (await runtime.execute(
+      "workspace.customModule.record.list",
+      { moduleSlug: "roadmap" },
+      evoOwner,
+    )) as CustomModuleRecordView[];
+    assert.deepEqual(
+      afterClear.map((r) => r.status),
+      [null, null],
+    );
+  });
 }

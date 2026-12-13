@@ -414,13 +414,134 @@ export function defaultKeyPrefixForSlug(slug: string): string {
   return letters.length >= 2 ? letters : "MOD";
 }
 
+function validateSingleCustomFieldValue(
+  field: CustomModuleField,
+  value: CustomRecordDataValue,
+): { ok: true; value: CustomRecordDataValue } | { ok: false; message: string } {
+  switch (field.type) {
+    case "text":
+    case "longtext": {
+      if (typeof value !== "string") {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be text`,
+        };
+      }
+      const trimmed = value.trim();
+      if (trimmed.length > (field.type === "longtext" ? 4000 : 300)) {
+        return {
+          ok: false,
+          message: `Field "${field.label}" is too long`,
+        };
+      }
+      return { ok: true, value: trimmed };
+    }
+    case "url": {
+      if (typeof value !== "string") {
+        return { ok: false, message: `Field "${field.label}" must be a URL` };
+      }
+      const trimmed = value.trim();
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          return {
+            ok: false,
+            message: `Field "${field.label}" must start with http:// or https://`,
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be a valid URL`,
+        };
+      }
+      return { ok: true, value: trimmed };
+    }
+    case "date": {
+      if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be a YYYY-MM-DD date`,
+        };
+      }
+      return { ok: true, value: value.trim() };
+    }
+    case "number": {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be a finite number`,
+        };
+      }
+      return { ok: true, value };
+    }
+    case "boolean": {
+      if (typeof value !== "boolean") {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be true or false`,
+        };
+      }
+      return { ok: true, value };
+    }
+    case "select": {
+      if (typeof value !== "string") {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be one of its allowed options`,
+        };
+      }
+      const allowed = new Set((field.options ?? []).map((o) => o.value));
+      if (!allowed.has(value)) {
+        return {
+          ok: false,
+          message: `Field "${field.label}" has invalid option "${value}"`,
+        };
+      }
+      return { ok: true, value };
+    }
+    case "multiselect": {
+      if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+        return {
+          ok: false,
+          message: `Field "${field.label}" must be a list of allowed options`,
+        };
+      }
+      const allowed = new Set((field.options ?? []).map((o) => o.value));
+      const deduped: string[] = [];
+      for (const item of value) {
+        if (!allowed.has(item)) {
+          return {
+            ok: false,
+            message: `Field "${field.label}" has invalid option "${item}"`,
+          };
+        }
+        if (!deduped.includes(item)) deduped.push(item);
+      }
+      return { ok: true, value: deduped };
+    }
+  }
+}
+
+export interface ValidateCustomRecordDataOptions {
+  /**
+   * When supplied (on partial record updates), only keys present in
+   * `touchedKeys` are strictly enforced against required/type/option rules.
+   * Untouched legacy values stored prior to schema evolution are preserved
+   * as-is so unrelated edits (e.g. title or status changes) do not fail.
+   */
+  readonly touchedKeys?: ReadonlySet<string> | undefined;
+}
+
 /** Validate and normalize a custom record's `data` map against its module's field schema. */
 export function validateCustomRecordData(
   fields: readonly CustomModuleField[],
   rawData: Readonly<Record<string, CustomRecordDataValue>>,
+  options?: ValidateCustomRecordDataOptions,
 ): { ok: true; data: CustomRecordData } | { ok: false; message: string } {
   const fieldMap = new Map(fields.map((f) => [f.key, f]));
   const normalized: CustomRecordData = {};
+  const touchedKeys = options?.touchedKeys;
 
   for (const key of Object.keys(rawData)) {
     if (!fieldMap.has(key)) {
@@ -429,6 +550,7 @@ export function validateCustomRecordData(
   }
 
   for (const field of fields) {
+    const isTouched = touchedKeys === undefined || touchedKeys.has(field.key);
     const value = rawData[field.key];
     const empty =
       value === undefined ||
@@ -437,121 +559,19 @@ export function validateCustomRecordData(
       (Array.isArray(value) && value.length === 0);
 
     if (empty) {
-      if (field.required) {
+      if (field.required && isTouched) {
         return { ok: false, message: `Field "${field.label}" is required` };
       }
       continue;
     }
 
-    switch (field.type) {
-      case "text":
-      case "longtext": {
-        if (typeof value !== "string") {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be text`,
-          };
-        }
-        const trimmed = value.trim();
-        if (trimmed.length > (field.type === "longtext" ? 4000 : 300)) {
-          return {
-            ok: false,
-            message: `Field "${field.label}" is too long`,
-          };
-        }
-        normalized[field.key] = trimmed;
-        break;
-      }
-      case "url": {
-        if (typeof value !== "string") {
-          return { ok: false, message: `Field "${field.label}" must be a URL` };
-        }
-        const trimmed = value.trim();
-        try {
-          const parsed = new URL(trimmed);
-          if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-            return {
-              ok: false,
-              message: `Field "${field.label}" must start with http:// or https://`,
-            };
-          }
-        } catch {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be a valid URL`,
-          };
-        }
-        normalized[field.key] = trimmed;
-        break;
-      }
-      case "date": {
-        if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be a YYYY-MM-DD date`,
-          };
-        }
-        normalized[field.key] = value.trim();
-        break;
-      }
-      case "number": {
-        if (typeof value !== "number" || !Number.isFinite(value)) {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be a finite number`,
-          };
-        }
-        normalized[field.key] = value;
-        break;
-      }
-      case "boolean": {
-        if (typeof value !== "boolean") {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be true or false`,
-          };
-        }
-        normalized[field.key] = value;
-        break;
-      }
-      case "select": {
-        if (typeof value !== "string") {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be one of its allowed options`,
-          };
-        }
-        const allowed = new Set((field.options ?? []).map((o) => o.value));
-        if (!allowed.has(value)) {
-          return {
-            ok: false,
-            message: `Field "${field.label}" has invalid option "${value}"`,
-          };
-        }
-        normalized[field.key] = value;
-        break;
-      }
-      case "multiselect": {
-        if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
-          return {
-            ok: false,
-            message: `Field "${field.label}" must be a list of allowed options`,
-          };
-        }
-        const allowed = new Set((field.options ?? []).map((o) => o.value));
-        const deduped: string[] = [];
-        for (const item of value) {
-          if (!allowed.has(item)) {
-            return {
-              ok: false,
-              message: `Field "${field.label}" has invalid option "${item}"`,
-            };
-          }
-          if (!deduped.includes(item)) deduped.push(item);
-        }
-        normalized[field.key] = deduped;
-        break;
-      }
+    const checked = validateSingleCustomFieldValue(field, value);
+    if (checked.ok) {
+      normalized[field.key] = checked.value;
+    } else if (isTouched) {
+      return checked;
+    } else {
+      normalized[field.key] = value;
     }
   }
 

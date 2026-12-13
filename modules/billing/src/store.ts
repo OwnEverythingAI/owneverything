@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   BILLING_SETTINGS,
@@ -6,6 +6,7 @@ import {
   BillingInvoiceSummaryView,
   BillingInvoiceView,
   BillingPaymentView,
+  BillingUnappliedPaymentView,
   type BillingLineItem,
   type BillingLineItemInput,
 } from "@owneverything/contracts";
@@ -17,7 +18,11 @@ import {
   type DbExecutor,
   type EventBus,
 } from "@owneverything/core";
-import { billingInvoices, billingPayments } from "./schema.ts";
+import {
+  billingInvoices,
+  billingPayments,
+  billingUnappliedPayments,
+} from "./schema.ts";
 
 export const LEASE_MS = 60_000;
 export const LEASE_MARGIN_MS = 30_000;
@@ -33,6 +38,34 @@ export interface BillingServerPluginConfig {
 
 export type InvoiceRow = typeof billingInvoices.$inferSelect;
 export type PaymentRow = typeof billingPayments.$inferSelect;
+export type UnappliedPaymentRow = typeof billingUnappliedPayments.$inferSelect;
+
+/**
+ * Deterministic Stripe idempotency key derived from stable invoice payment
+ * state and generation counter (never from per-claim lease tokens).
+ */
+export function buildPaymentLinkRequestKey(
+  organizationId: string,
+  invoiceId: string,
+  balanceDueMinor: number,
+  currency: string,
+  generation: number,
+): string {
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        "billing-pl-v1",
+        organizationId,
+        invoiceId,
+        balanceDueMinor,
+        currency,
+        generation,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 48);
+  return `billing-pl-${digest}`;
+}
 
 export const nowIso = () => new Date().toISOString();
 export const laterIso = (ms: number) => new Date(Date.now() + ms).toISOString();
@@ -145,6 +178,27 @@ export function presentPayment(row: PaymentRow): BillingPaymentView {
     receivedAt: row.receivedAt,
     createdBy: row.createdBy,
     createdAt: row.createdAt,
+  });
+}
+
+export function presentUnappliedPayment(
+  row: UnappliedPaymentRow,
+): BillingUnappliedPaymentView {
+  return BillingUnappliedPaymentView.parse({
+    id: row.id,
+    invoiceId: row.invoiceId,
+    externalRef: row.externalRef,
+    amountMinor: row.amountMinor,
+    currency: row.currency,
+    method: row.method,
+    reason: row.reason,
+    status: row.status,
+    resolutionNote: row.resolutionNote,
+    receivedAt: row.receivedAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    resolvedAt: row.resolvedAt,
+    resolvedBy: row.resolvedBy,
   });
 }
 

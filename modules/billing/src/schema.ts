@@ -19,6 +19,8 @@ import type {
   BillingLineItem,
   BillingPaymentLinkStatus,
   BillingPaymentMethod,
+  BillingUnappliedPaymentReason,
+  BillingUnappliedPaymentStatus,
 } from "@owneverything/contracts";
 
 export const billingCounters = pgTable(
@@ -63,6 +65,7 @@ export const billingInvoices = pgTable(
       .$type<BillingPaymentLinkStatus>()
       .notNull()
       .default("none"),
+    paymentLinkGeneration: integer("payment_link_generation").notNull().default(0),
     paymentLinkRequestKey: text("payment_link_request_key"),
     paymentLinkDeactivateId: text("payment_link_deactivate_id"),
     paymentLinkAttemptedByActorKind: text("payment_link_attempted_by_actor_kind"),
@@ -198,6 +201,60 @@ export const billingPayments = pgTable(
     check(
       "billing_payments_method_chk",
       sql`${t.method} in ('manual', 'card', 'ach', 'wire', 'other')`,
+    ),
+  ],
+);
+
+export const billingUnappliedPayments = pgTable(
+  "billing_unapplied_payments",
+  {
+    organizationId: text("organization_id").notNull(),
+    id: uuid("id").notNull(),
+    invoiceId: uuid("invoice_id"),
+    externalRef: text("external_ref").notNull(),
+    amountMinor: bigint("amount_minor", { mode: "number" }).notNull(),
+    currency: text("currency").notNull(),
+    method: text("method").$type<BillingPaymentMethod>().notNull(),
+    reason: text("reason").$type<BillingUnappliedPaymentReason>().notNull(),
+    status: text("status")
+      .$type<BillingUnappliedPaymentStatus>()
+      .notNull()
+      .default("open"),
+    resolutionNote: text("resolution_note"),
+    receivedAt: text("received_at").notNull(),
+    createdAt: text("created_at").notNull(),
+    updatedAt: text("updated_at").notNull(),
+    resolvedAt: text("resolved_at"),
+    resolvedBy: text("resolved_by"),
+  },
+  (t) => [
+    primaryKey({
+      name: "billing_unapplied_payments_pk",
+      columns: [t.organizationId, t.id],
+    }),
+    uniqueIndex("billing_unapplied_payments_external_ref_uidx").on(
+      t.organizationId,
+      t.externalRef,
+    ),
+    index("billing_unapplied_payments_status_idx").on(
+      t.organizationId,
+      t.status,
+      t.receivedAt,
+      t.id,
+    ),
+    index("billing_unapplied_payments_invoice_idx").on(
+      t.organizationId,
+      t.invoiceId,
+      t.id,
+    ),
+    check("billing_unapplied_payments_amount_chk", sql`${t.amountMinor} > 0`),
+    check(
+      "billing_unapplied_payments_method_chk",
+      sql`${t.method} in ('manual', 'card', 'ach', 'wire', 'other')`,
+    ),
+    check(
+      "billing_unapplied_payments_status_chk",
+      sql`${t.status} in ('open', 'resolved')`,
     ),
   ],
 );

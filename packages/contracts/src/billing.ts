@@ -19,6 +19,24 @@ export const BillingPaymentMethod = z.enum([
 ]);
 export type BillingPaymentMethod = z.infer<typeof BillingPaymentMethod>;
 
+export const BillingUnappliedPaymentReason = z.enum([
+  "invoice_paid",
+  "invoice_void",
+  "invoice_draft",
+  "invoice_not_found",
+  "amount_exceeds_balance",
+  "currency_mismatch",
+  "external_ref_mismatch",
+]);
+export type BillingUnappliedPaymentReason = z.infer<
+  typeof BillingUnappliedPaymentReason
+>;
+
+export const BillingUnappliedPaymentStatus = z.enum(["open", "resolved"]);
+export type BillingUnappliedPaymentStatus = z.infer<
+  typeof BillingUnappliedPaymentStatus
+>;
+
 export const BillingPaymentLinkStatus = z.enum([
   "none",
   "queued",
@@ -275,6 +293,52 @@ export const VoidBillingInvoice = z.strictObject({
 });
 export type VoidBillingInvoice = z.infer<typeof VoidBillingInvoice>;
 
+export const BillingUnappliedPaymentView = z.strictObject({
+  id: z.uuid(),
+  invoiceId: z.uuid().nullable(),
+  externalRef: z.string().min(1).max(200),
+  amountMinor: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  currency: BillingCurrency,
+  method: BillingPaymentMethod,
+  reason: BillingUnappliedPaymentReason,
+  status: BillingUnappliedPaymentStatus,
+  resolutionNote: z.string().max(500).nullable(),
+  receivedAt: z.iso.datetime({ offset: true }),
+  createdAt: z.iso.datetime({ offset: true }),
+  updatedAt: z.iso.datetime({ offset: true }),
+  resolvedAt: z.iso.datetime({ offset: true }).nullable(),
+  resolvedBy: z.string().nullable(),
+});
+export type BillingUnappliedPaymentView = z.infer<
+  typeof BillingUnappliedPaymentView
+>;
+
+export const BillingUnappliedPaymentPage = z.strictObject({
+  rows: z.array(BillingUnappliedPaymentView),
+  nextCursor: z.string().nullable(),
+});
+export type BillingUnappliedPaymentPage = z.infer<
+  typeof BillingUnappliedPaymentPage
+>;
+
+export const ListBillingUnappliedPayments = z.strictObject({
+  status: BillingUnappliedPaymentStatus.optional(),
+  invoiceId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(100).default(50),
+  cursor: z.string().max(200).optional(),
+});
+export type ListBillingUnappliedPayments = z.infer<
+  typeof ListBillingUnappliedPayments
+>;
+
+export const ResolveBillingUnappliedPayment = z.strictObject({
+  id: z.uuid(),
+  resolutionNote: z.string().trim().min(1).max(500),
+});
+export type ResolveBillingUnappliedPayment = z.infer<
+  typeof ResolveBillingUnappliedPayment
+>;
+
 export const BILLING_SETTINGS = {
   defaultCurrency: "defaultCurrency",
   defaultDueDays: "defaultDueDays",
@@ -365,6 +429,17 @@ export const billingEvents = [
       invoiceNumber: z.string().min(1).max(64),
       status: z.literal("void"),
       version: z.number().int().positive(),
+    }),
+  ),
+  defineEvent(
+    "billing.payment.unapplied",
+    z.strictObject({
+      unappliedPaymentId: z.uuid(),
+      invoiceId: z.uuid().nullable(),
+      amountMinor: z.number().int().positive(),
+      currency: BillingCurrency,
+      method: BillingPaymentMethod,
+      reason: BillingUnappliedPaymentReason,
     }),
   ),
 ] as const;
