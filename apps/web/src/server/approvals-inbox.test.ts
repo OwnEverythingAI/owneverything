@@ -554,6 +554,10 @@ test(
         title: "Role Scope Doc",
         body: "Hello",
       })) as { id: string };
+      await asOwner("workspace.customModule.create", {
+        slug: "ideas",
+        name: "Ideas",
+      });
 
       const workspace: McpWorkspace = {
         config: { organizationId, baseURL: "https://workspace.example.test" },
@@ -585,6 +589,10 @@ test(
 
       try {
         for (const role of ["owner", "editor", "viewer"] as const) {
+          const customRecord = (await asOwner("workspace.customModule.record.create", {
+            moduleSlug: "ideas",
+            title: `Role Scope Idea ${role}`,
+          })) as { id: string };
           const agentId = `agent:role-${role}-${randomUUID().slice(0, 8)}`;
           const reg = (await asOwner("workspace.agent.register", {
             agentId,
@@ -620,11 +628,34 @@ test(
           try {
             const { tools } = await client.listTools();
             assert.ok(
-              tools.length >= 10 && tools.length <= 45,
-              `Expected 10-45 starter tools for ${role}, got ${tools.length}: ${tools.map((t) => t.name).join(", ")}`,
+              tools.length >= 10 && tools.length <= 55,
+              `Expected 10-55 starter tools for ${role}, got ${tools.length}: ${tools.map((t) => t.name).join(", ")}`,
             );
             const argsByTool: Record<string, Record<string, unknown>> = {
               workspace_company_list: {},
+              workspace_customModule_list: {},
+              workspace_customModule_get: { slug: "ideas" },
+              workspace_customModule_record_list: { moduleSlug: "ideas" },
+              workspace_customModule_record_get: {
+                moduleSlug: "ideas",
+                id: customRecord.id,
+              },
+              workspace_customModule_record_create: {
+                retryKey: randomUUID(),
+                input: {
+                  moduleSlug: "ideas",
+                  title: `Custom record by ${role}`,
+                },
+              },
+              workspace_customModule_record_update: {
+                retryKey: randomUUID(),
+                input: {
+                  moduleSlug: "ideas",
+                  id: customRecord.id,
+                  expectedVersion: 1,
+                  title: `Updated by ${role}`,
+                },
+              },
               workspace_app_enable: {
                 retryKey: randomUUID(),
                 input: { appId: "crm" },

@@ -24,7 +24,7 @@ import {
   type PluginManifest,
 } from "@owneverything/contracts";
 import type { ActionClient, WebModule } from "@owneverything/core/web";
-import { CatalogContent } from "./catalog.tsx";
+import { CatalogContent, customModuleCreatedNotice } from "./catalog.tsx";
 import { defineWebHost, filterEnabledModules, findModule } from "./context.ts";
 import { CustomModuleBuilderDialog } from "./custom-module-builder.tsx";
 import {
@@ -32,6 +32,7 @@ import {
   buildPlaybookMemoryEntryPayload,
   buildTriggerAgentRunPayload,
   buildUpdateRecordDataPayload,
+  confirmWithFallback,
   createEmptyDraft,
   draftFromRecord,
   parseActiveAgentProfiles,
@@ -386,7 +387,45 @@ test("CatalogContent SSR exposes Custom modules view and New module action witho
   assert.match(customViewHtml, /<h1 id="catalog-title"[^>]*>Custom modules<\/h1>/);
   assert.match(customViewHtml, /data-custom-module-slug="ideas"/);
   assert.match(customViewHtml, /href="\/ideas"/);
+  assert.doesNotMatch(customViewHtml, /New module<\/button>/);
   assert.doesNotMatch(customViewHtml, /role="switch"/);
+
+  // Viewer and non-owner editor roles without app:manage must not see "New module".
+  for (const [roleName, perms] of [
+    ["viewer", ["custom-module:read"]],
+    ["editor", ["custom-module:read", "custom-module:write"]],
+  ] as const) {
+    const roleClient: ActionClient = {
+      permissions: [...perms],
+      async execute() {
+        return [];
+      },
+    };
+    for (const view of ["all", "custom"] as const) {
+      const roleHtml = renderToStaticMarkup(
+        createElement(CatalogContent, {
+          workspace: {
+            mode: "local",
+            setupRequired: false,
+            user: { id: `u-${roleName}`, name: roleName },
+            access: true,
+            permissions: [...roleClient.permissions],
+            enabledApps: [...STARTER_APP_IDS],
+            customModules: [],
+          },
+          actions: roleClient,
+          Dialog: "dialog",
+          navigation: { render: () => null, close() {} },
+          viewState: { value: { view }, replace() {} },
+        }),
+      );
+      assert.doesNotMatch(
+        roleHtml,
+        /New module<\/button>/,
+        `expected New module to be hidden for ${roleName} on view=${view}`,
+      );
+    }
+  }
 
   const ownerHtml = renderToStaticMarkup(
     createElement(CatalogContent, {
@@ -794,5 +833,69 @@ test("buildUpdateRecordDataPayload maps cleared optional fields to null or [] so
       status: "open",
       flag: false,
     });
+  }
+});
+
+test("confirmWithFallback prompts via window.confirm when confirm prop is omitted, and customModuleCreatedNotice reflects live vs demo mode", async () => {
+  assert.equal(
+    customModuleCreatedNotice("Ideas Triage", "ideas", true),
+    'Created custom module "Ideas Triage" at /ideas.',
+  );
+  assert.equal(
+    customModuleCreatedNotice("Ideas Triage", "ideas", false),
+    'Previewed custom module "Ideas Triage" in demo mode (changes are not persisted).',
+  );
+
+  // Uses provided confirm callback first.
+  let calledCustom = false;
+  assert.equal(
+    await confirmWithFallback(
+      async () => {
+        calledCustom = true;
+        return false;
+      },
+      { title: "Delete?", message: "Confirm delete" },
+    ),
+    false,
+  );
+  assert.equal(calledCustom, true);
+
+  // Without confirm or window, refuses destructive action safely.
+  assert.equal(
+    await confirmWithFallback(undefined, {
+      title: "Delete?",
+      message: "Confirm delete",
+    }),
+    false,
+  );
+
+  // When window.confirm is present and confirm prop is omitted, delegates to window.confirm.
+  const prevWindow = globalThis.window;
+  let confirmPrompt = "";
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      confirm(message: string) {
+        confirmPrompt = message;
+        return true;
+      },
+    },
+  });
+  try {
+    const ok = await confirmWithFallback(undefined, {
+      title: "Delete IDEA-1?",
+      message: "Permanent removal",
+    });
+    assert.equal(ok, true);
+    assert.equal(confirmPrompt, "Delete IDEA-1?\n\nPermanent removal");
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: prevWindow,
+      });
+    }
   }
 });

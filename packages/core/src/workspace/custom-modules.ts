@@ -249,6 +249,16 @@ async function liveOwner(_input: unknown, ctx: ActionContext) {
   }
 }
 
+function isPgUniqueViolation(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (code === "23505") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 async function findModuleBySlug(
   tx: DbExecutor,
   organizationId: string,
@@ -329,7 +339,7 @@ export function registerCustomModuleActions(
       "List declarative custom modules configured in this workspace, including their field schemas, record counts, agent actions, and bundled playbooks.",
     permission: CUSTOM_MODULE_READ,
     mutation: false,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "read",
     agent: customModuleListForAgents,
     input: ListCustomModulesInput,
@@ -374,7 +384,7 @@ export function registerCustomModuleActions(
       "Read a single declarative custom module definition by slug, including its field schema, agent actions, and bundled playbook.",
     permission: CUSTOM_MODULE_READ,
     mutation: false,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "read",
     input: GetCustomModuleInput,
     output: CustomModuleView,
@@ -440,30 +450,53 @@ export function registerCustomModuleActions(
       const id = randomUUID();
       const keyPrefix =
         input.keyPrefix ?? defaultKeyPrefixForSlug(input.slug);
-      const [inserted] = await ctx.tx
-        .insert(workspaceCustomModules)
-        .values({
-          id,
-          organizationId: ctx.organizationId,
-          slug: input.slug,
-          name: input.name,
-          singularName: input.singularName,
-          keyPrefix,
-          description: input.description,
-          icon: input.icon,
-          enabled: input.enabled,
-          defaultLayout: input.defaultLayout,
-          statusField: input.statusField ?? null,
-          fieldsJson: input.fields,
-          agentActionsJson: input.agentActions,
-          playbookJson: input.playbook ?? null,
-          automationTemplateJson: input.automationTemplate ?? null,
-          nextSequence: 1,
-          version: 1,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .returning();
+      let inserted: ModuleRow | undefined;
+      try {
+        [inserted] = await ctx.tx
+          .insert(workspaceCustomModules)
+          .values({
+            id,
+            organizationId: ctx.organizationId,
+            slug: input.slug,
+            name: input.name,
+            singularName: input.singularName,
+            keyPrefix,
+            description: input.description,
+            icon: input.icon,
+            enabled: input.enabled,
+            defaultLayout: input.defaultLayout,
+            statusField: input.statusField ?? null,
+            fieldsJson: input.fields,
+            agentActionsJson: input.agentActions,
+            playbookJson: input.playbook ?? null,
+            automationTemplateJson: input.automationTemplate ?? null,
+            nextSequence: 1,
+            version: 1,
+            createdAt: now,
+            updatedAt: now,
+          })
+          .onConflictDoNothing({
+            target: [
+              workspaceCustomModules.organizationId,
+              workspaceCustomModules.slug,
+            ],
+          })
+          .returning();
+      } catch (cause) {
+        if (isPgUniqueViolation(cause)) {
+          throw new ActionError(
+            "CONFLICT",
+            `Custom module "${input.slug}" already exists`,
+          );
+        }
+        throw cause;
+      }
+      if (!inserted) {
+        throw new ActionError(
+          "CONFLICT",
+          `Custom module "${input.slug}" already exists`,
+        );
+      }
 
       await bus.publish(
         {
@@ -775,7 +808,7 @@ export function registerCustomModuleActions(
       "List records in an enabled declarative custom module, with optional status, tag, and search filters. Ordered newest first.",
     permission: CUSTOM_MODULE_READ,
     mutation: false,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "read",
     agent: customRecordListForAgents,
     input: ListCustomRecordsInput,
@@ -808,7 +841,8 @@ export function registerCustomModuleActions(
         conditions.push(eq(workspaceCustomRecords.status, input.status));
       }
       if (input.search) {
-        const pattern = `%${input.search}%`;
+        const escaped = input.search.replace(/[\\%_]/g, "\\$&");
+        const pattern = `%${escaped}%`;
         conditions.push(
           or(
             ilike(workspaceCustomRecords.title, pattern),
@@ -870,7 +904,7 @@ export function registerCustomModuleActions(
       "Read a single record in an enabled declarative custom module by id or key.",
     permission: CUSTOM_MODULE_READ,
     mutation: false,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "read",
     input: GetCustomRecordInput,
     output: CustomModuleRecordView,
@@ -924,7 +958,7 @@ export function registerCustomModuleActions(
     permission: CUSTOM_MODULE_WRITE,
     mutation: true,
     agentInvocable: true,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "internal_write",
     input: CreateCustomRecordInput,
     output: CustomModuleRecordView,
@@ -1054,7 +1088,7 @@ export function registerCustomModuleActions(
     permission: CUSTOM_MODULE_WRITE,
     mutation: true,
     agentInvocable: true,
-    managedAgentCallable: false,
+    managedAgentCallable: true,
     riskTier: "internal_write",
     input: UpdateCustomRecordInput,
     output: CustomModuleRecordView,

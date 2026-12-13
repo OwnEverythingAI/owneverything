@@ -92,6 +92,7 @@ import {
 } from "./catalog-model.ts";
 import { useHostContext, type WorkspaceStatus } from "./context.ts";
 import { CustomModuleBuilderDialog } from "./custom-module-builder.tsx";
+import { confirmWithFallback } from "./custom-module-page.tsx";
 import { iconForCustomModule } from "./custom-module-icons.ts";
 import { WorkspaceDialog } from "./shell/workspace-dialog.tsx";
 
@@ -859,6 +860,16 @@ function OneTimeWebhookSecretBanner({
       </div>
     </section>
   );
+}
+
+export function customModuleCreatedNotice(
+  name: string,
+  slug: string,
+  isLive: boolean,
+): string {
+  return isLive
+    ? `Created custom module "${name}" at /${slug}.`
+    : `Previewed custom module "${name}" in demo mode (changes are not persisted).`;
 }
 
 export interface CatalogContentProps {
@@ -2014,18 +2025,14 @@ export function CatalogContent({
 
   async function deleteCustomModule(mod: CustomModuleView) {
     if (!actions || !canManage || busyAppId) return;
-    if (
-      confirm &&
-      !(await confirm({
-        title: `Delete ${mod.name}?`,
-        message: `This permanently deletes the /${mod.slug} custom module and all ${mod.recordCount ?? 0} stored records.`,
-        confirmLabel: `Delete ${mod.name}`,
-        cancelLabel: "Keep module",
-        tone: "danger",
-      }))
-    ) {
-      return;
-    }
+    const confirmed = await confirmWithFallback(confirm, {
+      title: `Delete ${mod.name}?`,
+      message: `This permanently deletes the /${mod.slug} custom module and all ${mod.recordCount ?? 0} stored records.`,
+      confirmLabel: `Delete ${mod.name}`,
+      cancelLabel: "Keep module",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     setBusyAppId(`custom:${mod.slug}`);
     setError("");
     setNotice("");
@@ -2178,15 +2185,17 @@ export function CatalogContent({
           Install external app
         </button>
       )}
-      <button
-        type="button"
-        className="primary"
-        disabled={controlsDisabled}
-        onClick={() => setBuilderOpen(true)}
-      >
-        <Plus size={14} weight="bold" aria-hidden="true" />
-        New module
-      </button>
+      {canManage && (
+        <button
+          type="button"
+          className="primary"
+          disabled={controlsDisabled}
+          onClick={() => setBuilderOpen(true)}
+        >
+          <Plus size={14} weight="bold" aria-hidden="true" />
+          New module
+        </button>
+      )}
     </>
   );
   const categoryFilter = viewCategories.size > 1 && (
@@ -3885,7 +3894,7 @@ export function CatalogContent({
       )}
 
       <CustomModuleBuilderDialog
-        open={builderOpen}
+        open={canManage && builderOpen}
         Dialog={Dialog}
         actions={actions}
         existingSlugs={existingCustomSlugs}
@@ -3898,7 +3907,11 @@ export function CatalogContent({
           );
           await onInvalidate?.();
           setNotice(
-            `Created custom module "${created.name}" at /${created.slug}.`,
+            customModuleCreatedNotice(
+              created.name,
+              created.slug,
+              Boolean(actions),
+            ),
           );
         }}
       />
@@ -3918,9 +3931,7 @@ function CatalogPage(props: ModulePageProps) {
       confirm={props.confirm}
       navigation={props.navigation}
       viewState={props.viewState}
-      onInvalidate={() => {
-        void router.invalidate();
-      }}
+      onInvalidate={() => router.invalidate()}
     />
   );
 }

@@ -16,6 +16,7 @@ import {
 import {
   errorText,
   formatDateTime,
+  type ConfirmationRequest,
   type ModulePageProps,
 } from "@owneverything/core/web";
 import { AskAi } from "@owneverything/ui";
@@ -276,6 +277,19 @@ function MultiselectCustomInput({
       }}
     />
   );
+}
+
+export async function confirmWithFallback(
+  confirm: ModulePageProps["confirm"],
+  request: ConfirmationRequest,
+): Promise<boolean> {
+  if (confirm) {
+    return confirm(request);
+  }
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    return Boolean(window.confirm(`${request.title}\n\n${request.message}`));
+  }
+  return false;
 }
 
 export interface CustomModulePageProps extends ModulePageProps {
@@ -706,17 +720,13 @@ export function CustomModulePage({
 
   async function deleteRecord(record: CustomModuleRecordView) {
     if (!canWrite || busyRecordId) return;
-    if (
-      confirm &&
-      !(await confirm({
-        title: `Delete ${record.key}?`,
-        message: `"${record.title}" will be permanently removed from ${activeModule.name}.`,
-        confirmLabel: "Delete",
-        tone: "danger",
-      }))
-    ) {
-      return;
-    }
+    const confirmed = await confirmWithFallback(confirm, {
+      title: `Delete ${record.key}?`,
+      message: `"${record.title}" will be permanently removed from ${activeModule.name}.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!confirmed) return;
     if (!actions) {
       setRecords((prev) => prev.filter((item) => item.id !== record.id));
       setNotice(`Removed ${record.key} from local demo preview.`);
