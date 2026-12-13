@@ -87,6 +87,7 @@ export class PostgresOutboxEventBus implements EventBus {
   #drainRequestedWhileDraining = false;
   #pendingRetryCheck = false;
   #sawFailureInLastDrain = false;
+  #warnedAntiSpin = false;
 
   constructor(db: Db, options: OutboxOptions = {}) {
     this.#db = db;
@@ -230,6 +231,7 @@ export class PostgresOutboxEventBus implements EventBus {
     this.#drainRequestedWhileDraining = false;
     this.#pendingRetryCheck = false;
     this.#notifyScheduled = false;
+    this.#warnedAntiSpin = false;
     if (this.#bootTimer) {
       clearTimeout(this.#bootTimer);
       this.#bootTimer = undefined;
@@ -304,7 +306,14 @@ export class PostgresOutboxEventBus implements EventBus {
   /** Deliver every pending row that is due. Returns the number of rows processed. */
   drain(): Promise<number> {
     if (this.#draining) return this.#draining;
-    this.#draining = this.#drainOnce().finally(() => {
+    this.#draining = this.#drainOnce()
+      .then((processed) => {
+        if (processed > 0) {
+          this.#warnedAntiSpin = false;
+        }
+        return processed;
+      })
+      .finally(() => {
       this.#draining = undefined;
       if (
         this.#started &&
@@ -368,6 +377,9 @@ export class PostgresOutboxEventBus implements EventBus {
 
           try {
             processed = await this.drain();
+            if (processed > 0) {
+              this.#warnedAntiSpin = false;
+            }
           } catch (error) {
             transientError = true;
             console.error(
@@ -443,11 +455,19 @@ export class PostgresOutboxEventBus implements EventBus {
           const targetMs = nextAt.getTime();
           if (targetMs <= nowMs) {
             if (processed === 0 && consecutiveZeroDueLoops >= 1) {
-              this.#armRetryTimer(nowMs + Math.max(25, this.#opts.pollIntervalMs));
+              const backoffMs = Math.max(25, this.#opts.pollIntervalMs);
+              if (!this.#warnedAntiSpin) {
+                this.#warnedAntiSpin = true;
+                console.warn(
+                  `Outbox event-driven cycle saw due rows with 0 processed across ${consecutiveZeroDueLoops + 1} consecutive loops; backing off to ${backoffMs}ms retry timer`,
+                );
+              }
+              this.#armRetryTimer(nowMs + backoffMs);
               break;
             }
             consecutiveZeroDueLoops =
               processed === 0 ? consecutiveZeroDueLoops + 1 : 0;
+            checkPendingRetries = true;
             continue;
           }
 

@@ -1646,5 +1646,141 @@ test(
       ),
       (err) => err instanceof ActionError && err.code === "FORBIDDEN",
     );
+
+    // claimResume fails closed on service actors and on agents missing/mismatching runId.
+    const autoAgentId = `agent:cp-auto-${randomUUID().slice(0, 8)}`;
+    await runtime.execute(
+      "workspace.agent.register",
+      {
+        agentId: autoAgentId,
+        name: "Auto Checkpoint Agent",
+        description: "Requests and resumes checkpoints",
+        responsibleUserId: editor.actor.id,
+        autonomyPolicy: {
+          ...DEFAULT_AGENT_AUTONOMY_POLICY,
+          internal_write: "auto",
+        },
+      },
+      owner,
+      randomUUID(),
+    );
+    const runBoundAgent: Principal = {
+      organizationId,
+      actor: { kind: "agent", id: autoAgentId, runId: "run-resume-1" },
+      permissions: [APPROVAL_CHECKPOINT],
+    };
+    const runlessAgent: Principal = {
+      organizationId,
+      actor: { kind: "agent", id: autoAgentId },
+      permissions: [APPROVAL_CHECKPOINT],
+    };
+
+    const runBoundCp = RequestApprovalCheckpointResult.parse(
+      await runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint, reason: "Run-bound gate" },
+        runBoundAgent,
+        randomUUID(),
+      ),
+    );
+    const runBoundApproved = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.approve",
+        { id: runBoundCp.approvalId, expectedVersion: 1 },
+        owner,
+        randomUUID(),
+      ),
+    );
+
+    // External registered MCP agent without runId can request a checkpoint (stamped with identity.ownerUserId).
+    const nullRunCp = RequestApprovalCheckpointResult.parse(
+      await runtime.execute(
+        "workspace.approval.requestCheckpoint",
+        { checkpoint: sampleCheckpoint, reason: "Runless MCP gate" },
+        runlessAgent,
+        randomUUID(),
+      ),
+    );
+    const nullRunCpRow = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.get",
+        { id: nullRunCp.approvalId },
+        owner,
+      ),
+    );
+    assert.equal(nullRunCpRow.checkpoint?.ownerUserId, editor.actor.id);
+    const nullRunApproved = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.approve",
+        { id: nullRunCp.approvalId, expectedVersion: 1 },
+        owner,
+        randomUUID(),
+      ),
+    );
+
+    // Service actor is always rejected (even if id matches row.agentId).
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: runBoundCp.approvalId, expectedVersion: runBoundApproved.version },
+        {
+          organizationId,
+          actor: { kind: "service", id: autoAgentId },
+          permissions: [APPROVAL_CHECKPOINT],
+        },
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Agent missing runId is rejected even when row.runId is null (no null === null match).
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: nullRunCp.approvalId, expectedVersion: nullRunApproved.version },
+        runlessAgent,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Agent with mismatched runId is rejected.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.claimResume",
+        { id: runBoundCp.approvalId, expectedVersion: runBoundApproved.version },
+        {
+          organizationId,
+          actor: { kind: "agent", id: autoAgentId, runId: "run-resume-other" },
+          permissions: [APPROVAL_CHECKPOINT],
+        },
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Originating agent with matching runId claims resume cleanly.
+    const agentClaimed = ClaimApprovalCheckpointResumeResult.parse(
+      await runtime.execute(
+        "workspace.approval.claimResume",
+        { id: runBoundCp.approvalId, expectedVersion: runBoundApproved.version },
+        runBoundAgent,
+        randomUUID(),
+      ),
+    );
+    assert.equal(agentClaimed.approvalId, runBoundCp.approvalId);
+    assert.equal(agentClaimed.version, runBoundApproved.version + 1);
+
+    // Owning user (identity.ownerUserId) CAN claim resume on a runless MCP agent checkpoint.
+    const ownerClaimedRunless = ClaimApprovalCheckpointResumeResult.parse(
+      await runtime.execute(
+        "workspace.approval.claimResume",
+        { id: nullRunCp.approvalId, expectedVersion: nullRunApproved.version },
+        editor,
+        randomUUID(),
+      ),
+    );
+    assert.equal(ownerClaimedRunless.approvalId, nullRunCp.approvalId);
+    assert.equal(ownerClaimedRunless.version, nullRunApproved.version + 1);
   },
 );

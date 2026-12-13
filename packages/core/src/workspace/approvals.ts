@@ -1006,6 +1006,11 @@ export function registerApprovalActions(
             "Only workspace owners and editors can claim checkpoint resumes",
           );
         }
+      } else if (ctx.actor.kind !== "agent") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace members or the originating agent run can claim checkpoint resumes",
+        );
       }
     },
     handler: async (input, ctx) => {
@@ -1045,18 +1050,21 @@ export function registerApprovalActions(
             "Only the checkpoint owner or a workspace owner can claim resume",
           );
         }
-      } else {
+      } else if (ctx.actor.kind === "agent") {
         const matchesAgent = row.agentId === ctx.actor.id;
         const matchesRun =
-          ctx.actor.kind === "agent"
-            ? row.runId === (ctx.actor.runId ?? null)
-            : true;
+          Boolean(ctx.actor.runId) && row.runId === ctx.actor.runId;
         if (!matchesAgent || !matchesRun) {
           throw new ActionError(
             "FORBIDDEN",
             "Checkpoint belongs to a different agent or run",
           );
         }
+      } else {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace members or the originating agent run can claim checkpoint resumes",
+        );
       }
 
       if (row.version !== input.expectedVersion) {

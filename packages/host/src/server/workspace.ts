@@ -15,7 +15,11 @@ import {
   type RolePermissions,
   type WorkspaceAuth,
 } from "@owneverything/core/auth";
-import { createPlatform } from "./platform.ts";
+import {
+  createPlatform,
+  resolveOutboxAndWorkerMode,
+  type OutboxAndWorkerMode,
+} from "./platform.ts";
 import { configuredServerHost, type ServerHost } from "./host.ts";
 import { workspaceSetupAvailable } from "@owneverything/core/auth/setup";
 import { announceWorkspaceSetup } from "./setup.ts";
@@ -54,20 +58,24 @@ export function createWorkspace(
   };
 }
 
+export { resolveOutboxAndWorkerMode, type OutboxAndWorkerMode };
+
 let workspace: Workspace | undefined;
 export function getWorkspace() {
   if (workspace === undefined) {
     workspace = createWorkspace(process.env, configuredServerHost());
     if (workspace) {
       const platform = workspace.platform;
-      if (process.env["OWNEVERYTHING_EMBEDDED_WORKER"] !== "0") {
-        platform.events.start({ mode: "event-driven" });
+      const workerMode = resolveOutboxAndWorkerMode(process.env);
+      console.info(`[workspace] Embedded worker mode: ${workerMode}`);
+      if (workerMode !== "off") {
+        platform.events.start({ mode: workerMode });
         platform.jobs.start(workspace.config.organizationId, {
-          mode: "event-driven",
+          mode: workerMode,
         });
         if (process.env["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"] !== "0") {
           platform.workers.start(workspace.config.organizationId, {
-            mode: "event-driven",
+            mode: workerMode,
           });
         }
       }

@@ -7,7 +7,12 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { PLUGIN_API_VERSION } from "@owneverything/contracts";
 import { setWorkspaceAppEnabled, type ServerPlugin } from "@owneverything/core";
-import { corePlugins, createPlatform, defineServerHost } from "../server/index.ts";
+import {
+  corePlugins,
+  createPlatform,
+  defineServerHost,
+  resolveOutboxAndWorkerMode,
+} from "../server/index.ts";
 import { runWorkerCli } from "./worker.ts";
 
 const execFileAsync = promisify(execFile);
@@ -232,15 +237,78 @@ test(
   },
 );
 
+test("resolveOutboxAndWorkerMode resolves off, poll, and event-driven modes cleanly", () => {
+  assert.equal(resolveOutboxAndWorkerMode({}), "poll");
+  assert.equal(
+    resolveOutboxAndWorkerMode({ OWNEVERYTHING_EMBEDDED_WORKER: "1" }),
+    "event-driven",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({ OWNEVERYTHING_OUTBOX_MODE: "event-driven" }),
+    "event-driven",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({ OWNEVERYTHING_OUTBOX_MODE: "poll" }),
+    "poll",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({
+      OWNEVERYTHING_EMBEDDED_WORKER: "1",
+      OWNEVERYTHING_OUTBOX_MODE: "poll",
+    }),
+    "poll",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({ OWNEVERYTHING_EMBEDDED_WORKER: "0" }),
+    "off",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({
+      OWNEVERYTHING_EMBEDDED_WORKER: "0",
+      OWNEVERYTHING_OUTBOX_MODE: "event-driven",
+    }),
+    "off",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({
+      OWNEVERYTHING_EMBEDDED_WORKER: "0",
+      OWNEVERYTHING_OUTBOX_MODE: "poll",
+    }),
+    "off",
+  );
+  assert.equal(
+    resolveOutboxAndWorkerMode({
+      OWNEVERYTHING_EMBEDDED_WORKER: "",
+      OWNEVERYTHING_OUTBOX_MODE: "",
+    }),
+    "poll",
+  );
+  assert.throws(
+    () =>
+      resolveOutboxAndWorkerMode({
+        OWNEVERYTHING_EMBEDDED_WORKER: "true",
+      }),
+    /Invalid OWNEVERYTHING_EMBEDDED_WORKER/,
+  );
+  assert.throws(
+    () =>
+      resolveOutboxAndWorkerMode({
+        OWNEVERYTHING_OUTBOX_MODE: "polling",
+      }),
+    /Invalid OWNEVERYTHING_OUTBOX_MODE/,
+  );
+});
+
 test(
-  "getWorkspace starts embedded worker loops by default and skips them when OWNEVERYTHING_EMBEDDED_WORKER=0 or OWNEVERYTHING_EMBEDDED_WORKER_LOOPS=0",
+  "getWorkspace starts embedded worker in resolved mode (event-driven, poll, or off)",
   { skip },
   async () => {
     const script = `
       import { randomUUID } from "node:crypto";
       import { setTimeout as sleep } from "node:timers/promises";
       import { PLUGIN_API_VERSION } from "@owneverything/contracts";
-      import { corePlugins, configureServerHost, createPlatform, defineServerHost, getWorkspace } from "./src/server/index.ts";
+      import { PostgresOutboxEventBus } from "@owneverything/core";
+      import { corePlugins, configureServerHost, createPlatform, defineServerHost, getWorkspace, resolveOutboxAndWorkerMode } from "./src/server/index.ts";
 
       let workerTicked = false;
       let eventHandled = false;
@@ -271,21 +339,36 @@ test(
 
       configureServerHost(host);
       const ws = getWorkspace();
-      await ws.platform.db.transaction(async (tx) => {
-        await ws.platform.events.publish(
-          {
-            id: randomUUID(),
-            type: "test.embedded.ping",
-            aggregateId: randomUUID(),
-            organizationId: ws.config.organizationId,
-            actor: { kind: "service", id: "worker-test" },
-            occurredAt: new Date().toISOString(),
-            payload: {},
-          },
-          { tx },
-        );
-      });
-      const expectEvents = process.env["OWNEVERYTHING_EMBEDDED_WORKER"] !== "0";
+      const mode = resolveOutboxAndWorkerMode(process.env);
+      if (process.env["TEST_EXTERNAL_PUBLISH"] === "1") {
+        // Simulate a separate CLI process inserting into outbox without calling ws.platform.events.notify().
+        const externalBus = new PostgresOutboxEventBus(ws.platform.db);
+        await externalBus.publish({
+          id: randomUUID(),
+          type: "test.embedded.ping",
+          aggregateId: randomUUID(),
+          organizationId: ws.config.organizationId,
+          actor: { kind: "service", id: "external-cli-test" },
+          occurredAt: new Date().toISOString(),
+          payload: {},
+        });
+      } else {
+        await ws.platform.db.transaction(async (tx) => {
+          await ws.platform.events.publish(
+            {
+              id: randomUUID(),
+              type: "test.embedded.ping",
+              aggregateId: randomUUID(),
+              organizationId: ws.config.organizationId,
+              actor: { kind: "service", id: "worker-test" },
+              occurredAt: new Date().toISOString(),
+              payload: {},
+            },
+            { tx },
+          );
+        });
+      }
+      const expectEvents = mode !== "off";
       const expectLoops =
         expectEvents && process.env["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"] !== "0";
       const startedAt = Date.now();
@@ -300,11 +383,11 @@ test(
         if (positiveDone && negativeDone) break;
         await sleep(25);
       }
-      console.log(JSON.stringify({ ticked: workerTicked, eventHandled }));
+      console.log(JSON.stringify({ mode, ticked: workerTicked, eventHandled }));
       await ws.platform.close();
     `;
 
-    const baseEnv = {
+    const baseEnv: NodeJS.ProcessEnv = {
       ...process.env,
       DATABASE_URL: url!,
       OWNEVERYTHING_AUTH_MODE: "local",
@@ -312,6 +395,23 @@ test(
       OWNEVERYTHING_AUTH_SECRET: "embedded-worker-test-secret-at-least-32-chars",
       OWNEVERYTHING_ORGANIZATION_ID: randomUUID(),
     };
+    delete baseEnv["OWNEVERYTHING_EMBEDDED_WORKER"];
+    delete baseEnv["OWNEVERYTHING_OUTBOX_MODE"];
+    delete baseEnv["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"];
+
+    // Unset env defaults to "poll" so external CLI outbox inserts are delivered.
+    const unsetDefaultRun = await execFileAsync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        cwd: new URL("../..", import.meta.url),
+        env: { ...baseEnv, TEST_EXTERNAL_PUBLISH: "1" },
+      },
+    );
+    assert.deepEqual(
+      JSON.parse(unsetDefaultRun.stdout.trim().split("\n").pop()!),
+      { mode: "poll", ticked: true, eventHandled: true },
+    );
 
     const enabledRun = await execFileAsync(
       process.execPath,
@@ -323,7 +423,25 @@ test(
     );
     assert.deepEqual(
       JSON.parse(enabledRun.stdout.trim().split("\n").pop()!),
-      { ticked: true, eventHandled: true },
+      { mode: "event-driven", ticked: true, eventHandled: true },
+    );
+
+    const explicitPollOverrideRun = await execFileAsync(
+      process.execPath,
+      ["--import", "tsx", "--input-type=module", "-e", script],
+      {
+        cwd: new URL("../..", import.meta.url),
+        env: {
+          ...baseEnv,
+          OWNEVERYTHING_EMBEDDED_WORKER: "1",
+          OWNEVERYTHING_OUTBOX_MODE: "poll",
+          TEST_EXTERNAL_PUBLISH: "1",
+        },
+      },
+    );
+    assert.deepEqual(
+      JSON.parse(explicitPollOverrideRun.stdout.trim().split("\n").pop()!),
+      { mode: "poll", ticked: true, eventHandled: true },
     );
 
     const disabledRun = await execFileAsync(
@@ -336,7 +454,7 @@ test(
     );
     assert.deepEqual(
       JSON.parse(disabledRun.stdout.trim().split("\n").pop()!),
-      { ticked: false, eventHandled: false },
+      { mode: "off", ticked: false, eventHandled: false },
     );
 
     const loopsDisabledRun = await execFileAsync(
@@ -353,7 +471,7 @@ test(
     );
     assert.deepEqual(
       JSON.parse(loopsDisabledRun.stdout.trim().split("\n").pop()!),
-      { ticked: false, eventHandled: true },
+      { mode: "event-driven", ticked: false, eventHandled: true },
     );
   },
 );

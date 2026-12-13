@@ -953,3 +953,120 @@ test(
     }
   },
 );
+
+test("PostgresOutboxEventBus emits a single console.warn per anti-spin degradation and resets on progress or stop", async () => {
+  const pastDue = new Date("2026-01-01T00:00:00Z");
+  const now = new Date("2026-01-01T00:00:05Z");
+  const fakeRow = {
+    id: "evt-antispin-1",
+    organizationId: "org-1",
+    aggregateId: "agg-1",
+    type: "t.antispin",
+    occurredAt: pastDue,
+    actor: { kind: "user", id: "u-1" },
+    payload: {},
+    attempts: 0,
+    nextAttemptAt: pastDue,
+    deliveredAt: null,
+    deadLetteredAt: null,
+    lastError: null,
+  };
+
+  let returnRow = false;
+  let selectCalls = 0;
+  let deliveredCount = 0;
+
+  const fakeDb = {
+    select(fields?: Record<string, unknown>) {
+      if (fields && "nextAt" in fields) {
+        selectCalls += 1;
+      }
+      return {
+        from() {
+          return {
+            where() {
+              return Promise.resolve([{ nextAt: pastDue }]);
+            },
+          };
+        },
+      };
+    },
+    async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+      const fakeTx = {
+        select() {
+          return {
+            from() {
+              return {
+                where() {
+                  return {
+                    orderBy() {
+                      return {
+                        limit() {
+                          return {
+                            for: async () => {
+                              if (!returnRow) return [];
+                              returnRow = false;
+                              return [fakeRow];
+                            },
+                          };
+                        },
+                      };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+        update() {
+          return {
+            set() {
+              return {
+                where: async () => [],
+              };
+            },
+          };
+        },
+      };
+      return fn(fakeTx);
+    },
+  } as unknown as Db;
+
+  const warnings: string[] = [];
+  const origWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+
+  const bus = new PostgresOutboxEventBus(fakeDb, {
+    mode: "event-driven",
+    pollIntervalMs: 25,
+    now: () => now,
+  });
+  bus.subscribe("t.antispin", async () => {
+    deliveredCount += 1;
+  });
+
+  try {
+    bus.start({ mode: "event-driven" });
+    await waitFor(() => selectCalls >= 4, 2000);
+    assert.equal(warnings.length, 1);
+
+    // A non-zero drain resets the warning latch for future degradations.
+    returnRow = true;
+    await waitFor(() => deliveredCount === 1, 2000);
+    const selectsAfterProgress = selectCalls;
+    await waitFor(() => selectCalls >= selectsAfterProgress + 3, 2000);
+    assert.equal(warnings.length, 2);
+
+    // stop()/dispose() also resets the warning latch.
+    await bus.stop();
+    const selectsBeforeRestart = selectCalls;
+    bus.start({ mode: "event-driven" });
+    await waitFor(() => selectCalls >= selectsBeforeRestart + 2, 2000);
+    assert.equal(warnings.length, 3);
+  } finally {
+    console.warn = origWarn;
+    await bus.dispose();
+  }
+});
