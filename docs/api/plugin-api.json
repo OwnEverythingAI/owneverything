@@ -404,12 +404,14 @@
     "inbox": {
       "actions": [
         "inbox.email.ingest",
+        "inbox.gmail.notifyPush",
         "inbox.mailbox.configureWebhook",
         "inbox.mailbox.create",
         "inbox.mailbox.disconnect",
         "inbox.mailbox.sync",
         "inbox.mailbox.update",
         "inbox.mailbox.updateAliases",
+        "inbox.message.compose",
         "inbox.oauth.complete",
         "inbox.oauth.consume",
         "inbox.oauth.start",
@@ -43447,6 +43449,52 @@
       },
       "permission": "inbox:run"
     },
+    "inbox.gmail.notifyPush": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "emailAddress": {
+            "format": "email",
+            "maxLength": 254,
+            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+            "type": "string"
+          },
+          "historyId": {
+            "pattern": "^\\d{1,40}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "emailAddress",
+          "historyId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "matched": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "triggered": {
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "matched",
+          "triggered"
+        ],
+        "type": "object"
+      },
+      "permission": "inbox:run"
+    },
     "inbox.mailbox.configureWebhook": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -43982,6 +44030,95 @@
         "type": "object"
       },
       "permission": "inbox:manage"
+    },
+    "inbox.message.compose": {
+      "agentInvocable": true,
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "body": {
+            "maxLength": 20000,
+            "minLength": 1,
+            "type": "string"
+          },
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "fromAddress": {
+            "anyOf": [
+              {
+                "format": "email",
+                "maxLength": 254,
+                "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "mailboxId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "subject": {
+            "maxLength": 998,
+            "minLength": 1,
+            "type": "string"
+          },
+          "to": {
+            "format": "email",
+            "maxLength": 254,
+            "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "body",
+          "mailboxId",
+          "subject",
+          "to"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "threadId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "threadId",
+          "version"
+        ],
+        "type": "object"
+      },
+      "permission": "inbox:send"
     },
     "inbox.oauth.complete": {
       "input": {
@@ -44707,6 +44844,15 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "mailboxProvider": {
+            "enum": [
+              "gmail",
+              "agentmail",
+              "resend",
+              "cloudflare"
+            ],
+            "type": "string"
+          },
           "messages": {
             "items": {
               "additionalProperties": false,
@@ -44825,6 +44971,14 @@
                   "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
                   "type": "string"
                 },
+                "kind": {
+                  "default": "reply",
+                  "enum": [
+                    "reply",
+                    "compose"
+                  ],
+                  "type": "string"
+                },
                 "providerId": {
                   "type": [
                     "string",
@@ -44867,6 +45021,7 @@
                 "error",
                 "fromAddress",
                 "id",
+                "kind",
                 "providerId",
                 "status",
                 "subject",
@@ -45615,6 +45770,17 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "internetMessageId": {
+            "anyOf": [
+              {
+                "maxLength": 998,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "leaseToken": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -45627,6 +45793,18 @@
             "maxLength": 200,
             "minLength": 1,
             "type": "string"
+          },
+          "providerThreadId": {
+            "anyOf": [
+              {
+                "maxLength": 998,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "replyId": {
             "anyOf": [
@@ -45778,6 +45956,20 @@
                       "minLength": 1,
                       "type": "string"
                     },
+                    "inReplyTo": {
+                      "anyOf": [
+                        {
+                          "maxLength": 998,
+                          "minLength": 1,
+                          "pattern": "^[^\\r\\n]+$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "default": null
+                    },
                     "internetMessageId": {
                       "anyOf": [
                         {
@@ -45791,6 +45983,17 @@
                     },
                     "outbound": {
                       "type": "boolean"
+                    },
+                    "references": {
+                      "default": [],
+                      "items": {
+                        "maxLength": 998,
+                        "minLength": 1,
+                        "pattern": "^[^\\r\\n]+$",
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
                     },
                     "sentAt": {
                       "format": "date-time",
@@ -45856,6 +46059,25 @@
                 "type": "null"
               }
             ]
+          },
+          "watch": {
+            "properties": {
+              "expiration": {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              "topicName": {
+                "maxLength": 500,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "expiration",
+              "topicName"
+            ],
+            "type": "object"
           }
         },
         "required": [
@@ -119841,6 +120063,31 @@
           "from": {
             "type": "string"
           },
+          "fromAddress": {
+            "anyOf": [
+              {
+                "format": "email",
+                "maxLength": 254,
+                "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fromDomain": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inReplyTo": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "mailboxId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -119856,6 +120103,18 @@
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
+          },
+          "providerThreadId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "references": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "routeTag": {
             "type": [
@@ -119877,9 +120136,14 @@
         },
         "required": [
           "from",
+          "fromAddress",
+          "fromDomain",
+          "inReplyTo",
           "mailboxId",
           "matchedAlias",
           "messageId",
+          "providerThreadId",
+          "references",
           "routeTag",
           "subject",
           "threadId",

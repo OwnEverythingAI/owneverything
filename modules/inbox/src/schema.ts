@@ -45,6 +45,11 @@ export const mailboxes = pgTable(
     syncRequested: boolean("sync_requested").notNull().default(false),
     nextSyncAt: text("next_sync_at").notNull(),
     lastSyncedAt: text("last_synced_at"),
+    consecutiveErrors: integer("consecutive_errors").notNull().default(0),
+    watchExpiration: text("watch_expiration"),
+    watchTopicName: text("watch_topic_name"),
+    lastPushAt: text("last_push_at"),
+    pushedHistoryId: text("pushed_history_id"),
     error: text("error"),
     leaseToken: uuid("lease_token"),
     leaseExpiresAt: text("lease_expires_at"),
@@ -161,6 +166,9 @@ export const replies = pgTable(
     id: uuid("id").notNull(),
     mailboxId: uuid("mailbox_id").notNull(),
     threadId: uuid("thread_id").notNull(),
+    kind: text("kind", { enum: ["reply", "compose"] })
+      .notNull()
+      .default("reply"),
     to: text("to").notNull(),
     fromAddress: text("from_address"),
     body: text("body").notNull(),

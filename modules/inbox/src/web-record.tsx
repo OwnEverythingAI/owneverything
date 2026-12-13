@@ -398,15 +398,20 @@ export function InboxRecord(props: RecordPageProps) {
           >
             Reload conversation
           </button>
-          <a
-            className="button-link"
-            target="_blank"
-            rel="noreferrer"
-            href={`https://mail.google.com/mail/u/0/#all/${encodeURIComponent(t.providerId)}`}
-          >
-            Open in Gmail
-            <ArrowSquareOut size={14} aria-hidden="true" />
-          </a>
+          {detail.mailboxProvider === "gmail" &&
+            !t.providerId.startsWith("compose:") &&
+            !t.providerId.startsWith("<") &&
+            !t.providerId.includes("@") && (
+              <a
+                className="button-link"
+                target="_blank"
+                rel="noreferrer"
+                href={`https://mail.google.com/mail/u/0/#all/${encodeURIComponent(t.providerId)}`}
+              >
+                Open in Gmail
+                <ArrowSquareOut size={14} aria-hidden="true" />
+              </a>
+            )}
         </div>
       </header>
       <div className="inbox-record-grid">

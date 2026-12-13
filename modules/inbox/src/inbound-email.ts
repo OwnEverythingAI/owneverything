@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
 import {
-  EmailAddress,
   InboundEmail,
+  InboxMessageReceivedPayload,
   IngestInboxEmail,
   IngestInboxEmailResult,
   type InboxEmailProvider,
@@ -18,9 +18,13 @@ import {
 import { changed, mailbox, now } from "./access.ts";
 import {
   addressDomain,
+  cleanMessageId,
   isMailboxOwnedAddress,
   matchAliasRule,
+  parseReferences,
+  senderAddress,
 } from "./routing.ts";
+export { senderAddress } from "./routing.ts";
 import { mailboxes, messages, threads, tombstones } from "./schema.ts";
 
 export const INBOX_EMAIL_INBOUND = "inbox.inbound";
@@ -71,15 +75,6 @@ const line = (max: number) =>
 const isInternetMessageId = (value: string) =>
   /^<[^<>\s]+@[^<>\s]+>$/.test(value);
 
-const cleanMessageId = (value: string | undefined | null): string | null =>
-  value && value.length <= 998 && !/[\r\n]/.test(value) ? value : null;
-
-export function senderAddress(from: string): string | null {
-  const bracketed = /<([^<>\s]+)>\s*$/.exec(from.trim());
-  const address = EmailAddress.safeParse((bracketed?.[1] ?? from).trim());
-  return address.success ? address.data.toLowerCase() : null;
-}
-
 function normalizeAddressList(value: unknown): string[] {
   if (!value) return [];
   if (typeof value === "string") {
@@ -126,24 +121,6 @@ function headerMap(rawHeaders: unknown): Record<string, string> {
     }
   }
   return map;
-}
-
-function parseReferences(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return value
-      .filter((entry): entry is string => typeof entry === "string")
-      .map(cleanMessageId)
-      .filter((id): id is string => id !== null)
-      .slice(-100);
-  }
-  if (typeof value === "string") {
-    return value
-      .split(/\s+/)
-      .map((part) => cleanMessageId(part.trim()))
-      .filter((id): id is string => id !== null)
-      .slice(-100);
-  }
-  return [];
 }
 
 function parseDateIso(value: unknown, fallbackNowMs: number): string {
@@ -757,23 +734,54 @@ export function installInboundEmail({
         threadAssigneeId,
       } = resolvedThread;
 
-      await c.tx.insert(messages).values({
-        organizationId: c.organizationId,
-        id: messageId,
-        mailboxId: m.id,
-        threadId,
-        providerId: mail.providerMessageId,
-        from: mail.from,
-        to: toDisplay,
-        deliveredTo: deliveredToValue,
-        subject: mail.subject,
-        text: mail.text,
-        sentAt: mail.sentAt,
-        direction: "inbound",
-        deleted: false,
-        internetMessageId: mail.internetMessageId,
-        hasAttachments: mail.hasAttachments,
-      });
+      const [insertedMessage] = await c.tx
+        .insert(messages)
+        .values({
+          organizationId: c.organizationId,
+          id: messageId,
+          mailboxId: m.id,
+          threadId,
+          providerId: mail.providerMessageId,
+          from: mail.from,
+          to: toDisplay,
+          deliveredTo: deliveredToValue,
+          subject: mail.subject,
+          text: mail.text,
+          sentAt: mail.sentAt,
+          direction: "inbound",
+          deleted: false,
+          internetMessageId: mail.internetMessageId,
+          hasAttachments: mail.hasAttachments,
+        })
+        .onConflictDoNothing({
+          target: [
+            messages.organizationId,
+            messages.mailboxId,
+            messages.providerId,
+          ],
+        })
+        .returning({ id: messages.id });
+
+      if (!insertedMessage) {
+        const [existing] = await c.tx
+          .select({ id: messages.id, threadId: messages.threadId })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, c.organizationId),
+              eq(messages.mailboxId, m.id),
+              eq(messages.providerId, mail.providerMessageId),
+            ),
+          )
+          .limit(1);
+        return {
+          outcome: "duplicate" as const,
+          threadId: existing?.threadId ?? threadId,
+          messageId: existing?.id ?? null,
+          matchedAlias: null,
+          routeTag: null,
+        };
+      }
 
       await c.tx
         .update(mailboxes)
@@ -794,16 +802,21 @@ export function installInboundEmail({
           organizationId: c.organizationId,
           occurredAt,
           actor: c.actor,
-          payload: {
+          payload: InboxMessageReceivedPayload.parse({
             mailboxId: m.id,
             threadId,
-            messageId,
+            messageId: insertedMessage.id,
             from: mail.from,
+            fromAddress: mail.fromAddress,
+            fromDomain: addressDomain(mail.fromAddress),
             to: toDisplay,
             subject: mail.subject,
+            inReplyTo: mail.inReplyTo,
+            references: mail.references,
+            providerThreadId: mail.providerThreadId,
             matchedAlias: threadMatchedAlias,
             routeTag: threadRouteTag,
-          },
+          }),
         },
         { tx: c.tx },
       );

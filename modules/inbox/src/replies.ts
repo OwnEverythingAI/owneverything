@@ -3,11 +3,14 @@ import { and, eq, desc } from "drizzle-orm";
 import { z } from "zod";
 import { ActionError, type ServerPlugin } from "@owneverything/core";
 import {
+  ComposeInboxMessage,
   InboxChange,
+  InboxComposeResult,
   InboxResult,
   ReplyContent,
 } from "@owneverything/contracts";
 import {
+  accessForActor,
   active,
   actorMailboxUserId,
   canSendFromMailbox,
@@ -19,7 +22,7 @@ import {
   threadForActor,
 } from "./access.ts";
 import { isMailboxOwnedAddress } from "./routing.ts";
-import { messages, replies } from "./schema.ts";
+import { messages, replies, threads } from "./schema.ts";
 export function installReplies({
   actions,
   bus,
@@ -42,7 +45,7 @@ export function installReplies({
       await threadForActor(i.threadId, c, true);
       if (i.id) {
         const { r } = await replyForActor(i.id, c);
-        if (r.threadId !== i.threadId) throw conflict();
+        if (r.threadId !== i.threadId || r.kind !== "reply") throw conflict();
       }
     },
     handler: async (i, c) => {
@@ -75,6 +78,7 @@ export function installReplies({
         const { r } = await replyForActor(id, c);
         if (
           r.version !== i.expectedVersion ||
+          r.kind !== "reply" ||
           !["draft", "cancelled"].includes(r.status)
         )
           throw conflict();
@@ -144,6 +148,143 @@ export function installReplies({
         });
       }
       return changed(bus, c, id, "reply-draft", version);
+    },
+  });
+  actions.register("inbox", {
+    name: "inbox.message.compose",
+    description:
+      "Save a new outbound message draft on a new thread for separate human approval; does not send email.",
+    permission: "inbox:send",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: true,
+    input: ComposeInboxMessage,
+    output: InboxComposeResult,
+    touches: (_, out) => [{ module: "inbox", type: "thread", id: out.threadId }],
+    authorize: async (i, c) => {
+      await accessForActor(i.mailboxId, c, true);
+      if (i.id) {
+        const { r } = await replyForActor(i.id, c);
+        if (r.mailboxId !== i.mailboxId || r.kind !== "compose") {
+          throw conflict();
+        }
+      }
+    },
+    handler: async (i, c) => {
+      const m = await accessForActor(i.mailboxId, c, true, true);
+      let validatedFrom: string | null | undefined;
+      if (i.fromAddress !== undefined) {
+        if (i.fromAddress === null) {
+          validatedFrom = null;
+        } else {
+          const normalized = i.fromAddress.trim().toLowerCase();
+          if (
+            !isMailboxOwnedAddress(
+              m.email,
+              m.aliasesJson ?? [],
+              normalized,
+            )
+          ) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Choose the mailbox address or an active alias on this mailbox",
+            );
+          }
+          validatedFrom = normalized;
+        }
+      }
+
+      const timestamp = now();
+      if (i.id) {
+        const { r, t } = await replyForActor(i.id, c, true);
+        if (
+          r.mailboxId !== m.id ||
+          r.kind !== "compose" ||
+          r.version !== i.expectedVersion ||
+          !["draft", "cancelled"].includes(r.status)
+        ) {
+          throw conflict();
+        }
+        const nextVersion = r.version + 1;
+        await c.tx
+          .update(replies)
+          .set({
+            to: i.to,
+            ...(validatedFrom !== undefined
+              ? { fromAddress: validatedFrom }
+              : {}),
+            subject: i.subject,
+            body: i.body,
+            status: "draft",
+            approvedAt: null,
+            approvedBy: null,
+            error: null,
+            version: nextVersion,
+          })
+          .where(
+            and(
+              eq(replies.organizationId, c.organizationId),
+              eq(replies.id, r.id),
+            ),
+          );
+        const [existingMsg] = await c.tx
+          .select({ id: messages.id })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.organizationId, c.organizationId),
+              eq(messages.threadId, t.id),
+            ),
+          )
+          .limit(1);
+        if (!existingMsg) {
+          await c.tx
+            .update(threads)
+            .set({
+              subject: i.subject,
+              snippet: i.body.slice(0, 200),
+              updatedAt: timestamp,
+              version: t.version + 1,
+            })
+            .where(
+              and(
+                eq(threads.organizationId, c.organizationId),
+                eq(threads.id, t.id),
+              ),
+            );
+        }
+        await changed(bus, c, r.id, "compose-draft", nextVersion);
+        return { id: r.id, threadId: t.id, version: nextVersion };
+      }
+
+      const threadId = randomUUID();
+      const replyId = randomUUID();
+      await c.tx.insert(threads).values({
+        organizationId: c.organizationId,
+        id: threadId,
+        mailboxId: m.id,
+        providerId: `compose:${threadId}`,
+        subject: i.subject,
+        snippet: i.body.slice(0, 200),
+        status: "open",
+        version: 1,
+        updatedAt: timestamp,
+      });
+      await c.tx.insert(replies).values({
+        organizationId: c.organizationId,
+        id: replyId,
+        mailboxId: m.id,
+        threadId,
+        kind: "compose",
+        to: i.to,
+        fromAddress: validatedFrom ?? null,
+        subject: i.subject,
+        body: i.body,
+        inReplyTo: null,
+        createdAt: timestamp,
+      });
+      await changed(bus, c, replyId, "compose-draft", 1);
+      return { id: replyId, threadId, version: 1 };
     },
   });
   actions.register("inbox", {

@@ -19,8 +19,14 @@ import { credentialKey, openCredential } from "./credentials.ts";
 import { resendEmailOutbound } from "./resend.ts";
 import { Claim } from "./worker-actions.ts";
 
+function sanitizeSubject(subject: string): string {
+  return (
+    subject.replace(/[\r\n]+/g, " ").trim().slice(0, 998) || "Your message"
+  );
+}
+
 function replySubject(subject: string): string {
-  const line = subject.replace(/[\r\n]+/g, " ").trim() || "Your message";
+  const line = sanitizeSubject(subject);
   return (/^re:/i.test(line) ? line : `Re: ${line}`).slice(0, 998);
 }
 
@@ -28,7 +34,12 @@ export async function runInboxOnce(
   platform: { runtime: ActionRuntime; db: Db; ports: PortRegistry },
   organizationId: string,
   encryptionKey: string,
-  options: { resendOutbound?: EmailOutbound; signal?: AbortSignal } = {},
+  options: {
+    resendOutbound?: EmailOutbound;
+    signal?: AbortSignal;
+    gmailPubSubTopic?: string;
+    gmailWatchRenewBeforeMs?: number;
+  } = {},
 ): Promise<boolean> {
   const gmailAdapter = platform.ports.get(InboxProviderPort);
   const agentMailAdapter = platform.ports.get(EmailOutboundPort);
@@ -101,13 +112,18 @@ export async function runInboxOnce(
           m.id,
           m.credentialVersion,
         );
+        const gmailThreadId =
+          r.kind === "compose" || t.providerId.startsWith("compose:")
+            ? null
+            : t.providerId;
         const sent = await gmailAdapter.send({
           refreshToken,
           expectedEmail: m.email,
-          threadId: t.providerId,
+          threadId: gmailThreadId,
           replyId: r.id,
           to: r.to,
-          subject: r.subject,
+          subject:
+            r.kind === "compose" ? sanitizeSubject(r.subject) : r.subject,
           body: r.body,
           inReplyTo: r.inReplyTo,
           authorize: async () =>
@@ -117,7 +133,12 @@ export async function runInboxOnce(
           ...claim,
           ok: sent !== null,
           blocked: sent === null,
-          ...(sent ? { providerId: sent.id } : {}),
+          ...(sent
+            ? {
+                providerId: sent.id,
+                ...(sent.threadId ? { providerThreadId: sent.threadId } : {}),
+              }
+            : {}),
         });
       } else {
         const outbound =
@@ -165,7 +186,10 @@ export async function runInboxOnce(
               ? (m.providerInboxId ?? r.fromAddress ?? m.email)
               : (r.fromAddress ?? m.email),
           to: r.to,
-          subject: replySubject(r.subject),
+          subject:
+            r.kind === "compose"
+              ? sanitizeSubject(r.subject)
+              : replySubject(r.subject),
           text: r.body,
           inReplyTo: r.inReplyTo ?? null,
           references: r.inReplyTo ? [r.inReplyTo] : [],
@@ -183,6 +207,8 @@ export async function runInboxOnce(
             ...claim,
             ok: true,
             providerId: receipt.providerMessageId,
+            internetMessageId: receipt.internetMessageId,
+            providerThreadId: receipt.providerThreadId,
           });
         } else if (sent.status === "rejected") {
           await call("inbox.worker.finish", {
@@ -219,9 +245,41 @@ export async function runInboxOnce(
           cursor: m.cursor,
         }),
       );
+      let watchUpdate: { topicName: string; expiration: string } | undefined;
+      const topic = options.gmailPubSubTopic?.trim();
+      if (topic && gmailAdapter.watch) {
+        const renewBeforeMs =
+          options.gmailWatchRenewBeforeMs ?? 24 * 60 * 60 * 1000;
+        const expMs = m.watchExpiration
+          ? Date.parse(m.watchExpiration)
+          : Number.NaN;
+        const needsWatch =
+          !m.watchExpiration ||
+          m.watchTopicName !== topic ||
+          Number.isNaN(expMs) ||
+          expMs - Date.now() <= renewBeforeMs;
+        if (needsWatch) {
+          try {
+            const watchResult = await gmailAdapter.watch({
+              refreshToken,
+              expectedEmail: m.email,
+              topicName: topic,
+            });
+            watchUpdate = {
+              topicName: topic,
+              expiration: watchResult.expiration,
+            };
+          } catch {
+            console.warn(
+              `Gmail watch registration failed for mailbox ${m.id}; falling back to idle reconciliation`,
+            );
+          }
+        }
+      }
       const syncResult = (await call("inbox.worker.sync", {
         ...claim,
         page,
+        ...(watchUpdate ? { watch: watchUpdate } : {}),
       })) as {
         applied: boolean;
       };
