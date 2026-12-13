@@ -39,6 +39,7 @@ test(
         "remote-plugins",
         "billing",
         "broadcasts",
+        "studio",
         "team",
       ]);
       assert.deepEqual(
@@ -112,6 +113,13 @@ test(
         "remote-plugins.app.changed",
         "remote-plugins.plugin.changed",
         "remote-plugins.run.changed",
+        "studio.campaign.changed",
+        "studio.draft.changed",
+        "studio.draft.exported",
+        "studio.learning.promoted",
+        "studio.learning.proposed",
+        "studio.learning.rejected",
+        "studio.utm_link.changed",
         "support.cannedReply.changed",
         "support.message.changed",
         "support.message.received",

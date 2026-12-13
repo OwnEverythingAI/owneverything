@@ -14,7 +14,7 @@ import {
   StudioDraftRecord,
   StudioLearningPromotionRecord,
   StudioUtmLinkRecord,
-} from "./contracts.ts";
+} from "@owneverything/contracts";
 import {
   studioCampaigns,
   studioDrafts,

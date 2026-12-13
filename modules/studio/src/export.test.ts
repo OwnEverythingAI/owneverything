@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { StudioDraftRecord } from "./contracts.ts";
+import type { StudioDraftRecord } from "@owneverything/contracts";
 import {
   buildExportFilename,
   exportDraft,

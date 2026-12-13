@@ -21,9 +21,26 @@ import { z } from "zod";
 import {
   CaptureFormRecord,
   ListMemoryEntriesResult,
+  ListStudioCalendarResult,
+  ListStudioCampaignsResult,
+  ListStudioDraftsResult,
+  ListStudioLearningsResult,
+  ListStudioUtmLinksResult,
   MemoryEntryKind,
   MemoryScopeKind,
+  StudioCampaignRecord,
+  StudioCampaignStatus,
+  StudioChannel,
+  StudioDraftRecord,
+  StudioDraftStatus,
+  StudioExportFormat,
+  StudioFormat,
+  StudioLearningPromotionRecord,
+  StudioPromotionStatus,
+  StudioUtmDestinationType,
   type MemoryEntry,
+  type StudioMemoryRefInput,
+  type StudioUtmLinkRecord,
 } from "@owneverything/contracts";
 import {
   errorText,
@@ -35,25 +52,6 @@ import {
   type RecordPageProps,
   type WebModule,
 } from "@owneverything/core/web";
-import {
-  ListStudioCalendarResult,
-  ListStudioCampaignsResult,
-  ListStudioDraftsResult,
-  ListStudioLearningsResult,
-  ListStudioUtmLinksResult,
-  StudioCampaignRecord,
-  StudioCampaignStatus,
-  StudioChannel,
-  StudioDraftRecord,
-  StudioDraftStatus,
-  StudioExportFormat,
-  StudioFormat,
-  StudioLearningPromotionRecord,
-  StudioPromotionStatus,
-  StudioUtmDestinationType,
-  type StudioMemoryRefInput,
-  type StudioUtmLinkRecord,
-} from "./contracts.ts";
 import { exportDraft } from "./export.ts";
 import { manifest } from "./index.ts";
 import { assembleUtmUrl } from "./utm-shared.ts";

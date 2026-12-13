@@ -15,6 +15,7 @@ import { events as billingEvents } from "@owneverything/mod-billing";
 import { events as broadcastsEvents } from "@owneverything/mod-broadcasts";
 import { events as captureEvents } from "@owneverything/mod-capture";
 import { events as outboundEvents } from "@owneverything/mod-outbound";
+import { events as studioEvents } from "@owneverything/mod-studio";
 
 /** Every module's typed event list. A module with `defineEvent` events adds its `events` export here. */
 export const contractEvents: readonly EventDefinition[] = [
@@ -34,4 +35,5 @@ export const contractEvents: readonly EventDefinition[] = [
   ...broadcastsEvents,
   ...captureEvents,
   ...outboundEvents,
+  ...studioEvents,
 ];

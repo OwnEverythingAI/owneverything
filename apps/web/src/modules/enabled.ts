@@ -15,6 +15,7 @@ import { webModule as billing } from "@owneverything/mod-billing/web";
 import { webModule as broadcasts } from "@owneverything/mod-broadcasts/web";
 import { webModule as capture } from "@owneverything/mod-capture/web";
 import { webModule as outbound } from "@owneverything/mod-outbound/web";
+import { webModule as studio } from "@owneverything/mod-studio/web";
 import { webModule as remotePlugins } from "@owneverything/mod-remote-plugins/web";
 import { webModule as team } from "@owneverything/host/team";
 import { webModule as notifications } from "@owneverything/host/notifications";
@@ -44,6 +45,7 @@ export const webHost = defineWebHost({
     automations,
     capture,
     outbound,
+    studio,
     remotePlugins,
     approvals,
     catalog,

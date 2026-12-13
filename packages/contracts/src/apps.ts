@@ -23,6 +23,7 @@ export const CATALOG_APP_IDS = [
   "billing",
   "broadcasts",
   "outbound",
+  "studio",
 ] as const;
 
 export const ALL_APP_IDS = [...STARTER_APP_IDS, ...CATALOG_APP_IDS] as const;
@@ -770,6 +771,43 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         type: "secret",
         description:
           "Standard Webhooks signing secret (whsec_...) for POST /webhooks/email/outbound bounce and complaint feedback. Stored encrypted.",
+      },
+    ],
+  },
+  {
+    id: "studio",
+    name: "Studio",
+    category: "revenue",
+    description:
+      "Memory-grounded multi-channel drafting, editorial calendar, UTM link builder, manual export, and reviewed memory learnings.",
+    starter: false,
+    defaultEnabled: false,
+    pluginNames: ["studio"],
+    permissions: ["studio:read", "studio:write", "studio:promote"],
+    fields: [
+      {
+        key: "defaultTimeZone",
+        label: "Default time zone",
+        type: "string",
+        safeDefault: true,
+        description: "Default IANA time zone for new Studio drafts.",
+        placeholder: "UTC",
+      },
+      {
+        key: "defaultUtmSource",
+        label: "Default UTM source",
+        type: "string",
+        safeDefault: true,
+        description: "Default utm_source value suggested for Studio UTM links.",
+        placeholder: "newsletter",
+      },
+      {
+        key: "allowedLandingHosts",
+        label: "Allowed landing hosts",
+        type: "string",
+        description:
+          "Comma-separated allowlisted HTTPS hostnames for Studio landing URL UTM links.",
+        placeholder: "example.com, app.example.com",
       },
     ],
   },

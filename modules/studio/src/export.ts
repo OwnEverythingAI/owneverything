@@ -3,7 +3,7 @@ import {
   type StudioChannel,
   type StudioDraftRecord,
   type StudioExportFormat,
-} from "./contracts.ts";
+} from "@owneverything/contracts";
 
 const EXTENSION_BY_FORMAT: Record<StudioExportFormat, string> = {
   markdown: "md",

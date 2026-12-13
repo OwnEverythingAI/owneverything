@@ -1,9 +1,10 @@
-import { MemoryEntry, MemoryThread } from "@owneverything/contracts";
-import type { ActionContext, ActionRegistry } from "@owneverything/core";
 import {
+  MemoryEntry,
+  MemoryThread,
   StudioMemoryRefSnapshot,
   type StudioMemoryRefInput,
-} from "./contracts.ts";
+} from "@owneverything/contracts";
+import type { ActionContext, ActionRegistry } from "@owneverything/core";
 
 export async function resolveMemorySnapshots(
   actions: Pick<ActionRegistry, "invoke">,

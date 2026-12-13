@@ -5,11 +5,21 @@ import { and, eq } from "drizzle-orm";
 import {
   CaptureFormRecord,
   CreateMemoryEntry,
+  ExportStudioDraftResult,
   GetCaptureForm,
   GetMemoryEntry,
+  ListStudioCalendarResult,
+  ListStudioCampaignsResult,
+  ListStudioDraftsResult,
+  ListStudioLearningsResult,
+  ListStudioUtmLinksResult,
   MemoryEntry,
   MemoryThread,
   PLUGIN_API_VERSION,
+  StudioCampaignRecord,
+  StudioDraftRecord,
+  StudioLearningPromotionRecord,
+  StudioUtmLinkRecord,
   WorkspaceApproval,
 } from "@owneverything/contracts";
 import {
@@ -31,18 +41,6 @@ import {
   skipWithoutDatabase,
 } from "@owneverything/testing";
 import { z } from "zod";
-import {
-  ExportStudioDraftResult,
-  ListStudioCalendarResult,
-  ListStudioCampaignsResult,
-  ListStudioDraftsResult,
-  ListStudioLearningsResult,
-  ListStudioUtmLinksResult,
-  StudioCampaignRecord,
-  StudioDraftRecord,
-  StudioLearningPromotionRecord,
-  StudioUtmLinkRecord,
-} from "./contracts.ts";
 import { studioDrafts, studioLearningPromotions } from "./schema.ts";
 import { createStudioServerPlugin, serverPlugin } from "./server.ts";
 
@@ -482,7 +480,7 @@ test(
         await withMigrationAdvisoryLock(process.env["DATABASE_URL"]!, () =>
           createTestPlatform({
             plugins: [workspacePlugin, memory.plugin, capture.plugin, studioNoBaseUrl],
-            enableApps: ["memory", "capture"],
+            enableApps: ["memory", "capture", "studio"],
           }),
         );
       try {
@@ -513,7 +511,7 @@ test(
       () =>
         createTestPlatform({
           plugins: [workspacePlugin, memory.plugin, capture.plugin, studio],
-          enableApps: ["memory", "capture"],
+          enableApps: ["memory", "capture", "studio"],
         }),
     );
 
@@ -737,12 +735,21 @@ test(
         "INVALID_INPUT",
       );
 
-      await platform.db.insert(workspaceApps).values({
-        organizationId,
-        appId: "studio",
-        enabled: true,
-        configJson: { allowedLandingHosts: "acme.example" },
-      });
+      await platform.db
+        .insert(workspaceApps)
+        .values({
+          organizationId,
+          appId: "studio",
+          enabled: true,
+          configJson: { allowedLandingHosts: "acme.example" },
+        })
+        .onConflictDoUpdate({
+          target: [workspaceApps.organizationId, workspaceApps.appId],
+          set: {
+            enabled: true,
+            configJson: { allowedLandingHosts: "acme.example" },
+          },
+        });
 
       await expectActionError(
         asOwner("studio.utmLink.create", {
@@ -781,6 +788,7 @@ test(
       // Cross-org isolation: another workspace cannot see campaign or UTM link
       const otherOrgId = randomUUID();
       await setWorkspaceAppEnabled(platform.db, otherOrgId, "capture", true);
+      await setWorkspaceAppEnabled(platform.db, otherOrgId, "studio", true);
       const otherOwner = await createMember(platform, otherOrgId, "owner", {
         rolePermissions: STUDIO_ROLE_PERMISSIONS,
       });
@@ -824,7 +832,7 @@ test(
       () =>
         createTestPlatform({
           plugins: [workspacePlugin, memory.plugin, capture.plugin, studio],
-          enableApps: ["memory", "capture"],
+          enableApps: ["memory", "capture", "studio"],
         }),
     );
 
@@ -1118,7 +1126,7 @@ test(
       () =>
         createTestPlatform({
           plugins: [workspacePlugin, memory.plugin, capture.plugin, studio],
-          enableApps: ["memory", "capture"],
+          enableApps: ["memory", "capture", "studio"],
         }),
     );
 

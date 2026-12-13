@@ -1,9 +1,9 @@
 import {
   PLUGIN_API_VERSION,
+  studioEvents,
   type EventDefinition,
   type PluginManifest,
 } from "@owneverything/contracts";
-import { studioEvents } from "./contracts.ts";
 
 export * from "./contracts.ts";
 export const events: readonly EventDefinition[] = studioEvents;

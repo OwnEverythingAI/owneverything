@@ -619,6 +619,27 @@ export function validateSafeDefaultValue(
         );
       }
       return;
+    case "studio.defaultTimeZone":
+      if (!isValidIanaTimeZone(value)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultTimeZone" must be a valid IANA time zone',
+        );
+      }
+      return;
+    case "studio.defaultUtmSource": {
+      if (
+        value.length < 1 ||
+        value.length > 120 ||
+        /[\x00-\x1f\x7f\s]/.test(value)
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultUtmSource" must be 1–120 non-whitespace characters without control characters',
+        );
+      }
+      return;
+    }
     default:
       throw new ActionError(
         "INVALID_INPUT",

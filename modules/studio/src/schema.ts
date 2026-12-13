@@ -13,8 +13,6 @@ import type {
   MemoryActorKind,
   MemoryEntryKind,
   MemoryScopeKind,
-} from "@owneverything/contracts";
-import type {
   StudioCampaignStatus,
   StudioChannel,
   StudioDraftBodyJson,
@@ -23,7 +21,7 @@ import type {
   StudioMemoryRefSnapshot,
   StudioPromotionStatus,
   StudioUtmDestinationType,
-} from "./contracts.ts";
+} from "@owneverything/contracts";
 
 const at = (name: string) =>
   timestamp(name, { withTimezone: true, mode: "date" });
