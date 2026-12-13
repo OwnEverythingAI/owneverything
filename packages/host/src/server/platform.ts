@@ -839,6 +839,14 @@ export function createPlatform(
         wakeSpecificLoop("workspace:notification-delivery");
         continue;
       }
+      if (actionName === "inbox.gmail.notifyPush") {
+        const triggered = (event.result as { triggered?: unknown } | null)
+          ?.triggered;
+        if (typeof triggered === "number" && triggered > 0) {
+          wakeSpecificLoop("inbox:mailbox-sync");
+        }
+        continue;
+      }
       if (
         event.action === "agents.run.trigger" &&
         actionName === "agents.run.trigger" &&

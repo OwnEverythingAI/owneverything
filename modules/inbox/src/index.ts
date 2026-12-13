@@ -57,6 +57,7 @@ export const manifest: PluginManifest = {
     "inbox.thread.createTicket",
     "inbox.thread.createTask",
     "inbox.reply.save",
+    "inbox.message.compose",
     "inbox.reply.approve",
     "inbox.reply.cancel",
     "inbox.reply.reconcile",
@@ -65,5 +66,6 @@ export const manifest: PluginManifest = {
     "inbox.worker.authorize",
     "inbox.worker.sync",
     "inbox.worker.finish",
+    "inbox.gmail.notifyPush",
   ],
 };

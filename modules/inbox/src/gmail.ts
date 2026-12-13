@@ -16,7 +16,11 @@ import {
   googleToken,
   type GoogleConfig,
 } from "./google-http.ts";
+import { cleanMessageId, parseReferences } from "./routing.ts";
 const Item = z.object({ id: z.string().min(1).max(200) });
+const SendItem = Item.extend({
+  threadId: z.string().min(1).max(200).optional(),
+});
 const Part = z.object({
   mimeType: z.string().optional(),
   filename: z.string().optional(),
@@ -79,6 +83,8 @@ export function parseGoogleMessage(
     internetMessageId: /^<[^<>\r\n]{1,900}>$/.test(header("message-id"))
       ? header("message-id")
       : null,
+    inReplyTo: cleanMessageId(header("in-reply-to")),
+    references: parseReferences(header("references")),
     outbound: m.labelIds?.includes("SENT") ?? false,
     hasAttachments: attachments,
   });
@@ -311,12 +317,48 @@ export function gmailProvider(config: GoogleConfig): InboxProvider {
         AbortSignal.timeout(60000),
       );
       if (!(await input.authorize())) return null;
-      return Item.parse(
+      const parsed = SendItem.parse(
         await get("messages/send", {
           method: "POST",
-          body: JSON.stringify({ raw, threadId: input.threadId }),
+          body: JSON.stringify(
+            input.threadId ? { raw, threadId: input.threadId } : { raw },
+          ),
         }),
       );
+      return {
+        id: parsed.id,
+        threadId: parsed.threadId ?? null,
+      };
+    },
+    async watch(input) {
+      const { get } = await session(
+        input.refreshToken,
+        input.expectedEmail,
+        AbortSignal.timeout(30000),
+      );
+      const res = z
+        .object({
+          historyId: z.string().min(1),
+          expiration: z.union([z.string(), z.number()]),
+        })
+        .parse(
+          await get("watch", {
+            method: "POST",
+            body: JSON.stringify({
+              topicName: input.topicName,
+              labelIds: ["SPAM", "TRASH"],
+              labelFilterBehavior: "exclude",
+            }),
+          }),
+        );
+      const expMs = Number(res.expiration);
+      if (!Number.isFinite(expMs)) {
+        throw new Error("Invalid watch expiration");
+      }
+      return {
+        historyId: res.historyId,
+        expiration: new Date(expMs).toISOString(),
+      };
     },
   };
 }

@@ -81,6 +81,41 @@ export function addressDomain(address: string | null | undefined): string | null
   return at > 0 ? address.trim().toLowerCase().slice(at + 1) : null;
 }
 
+export function senderAddress(from: string): string | null {
+  const bracketed = /<([^<>\s]+)>\s*$/.exec(from.trim());
+  const address = EmailAddress.safeParse((bracketed?.[1] ?? from).trim());
+  return address.success ? address.data.toLowerCase() : null;
+}
+
+export function cleanMessageId(
+  value: string | undefined | null,
+): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 998 || /[\r\n]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function parseReferences(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .filter((entry): entry is string => typeof entry === "string")
+      .map(cleanMessageId)
+      .filter((id): id is string => id !== null)
+      .slice(-100);
+  }
+  if (typeof value === "string") {
+    return value
+      .split(/\s+/)
+      .map((part) => cleanMessageId(part))
+      .filter((id): id is string => id !== null)
+      .slice(-100);
+  }
+  return [];
+}
+
 function ruleMatchesAddress(
   patternRaw: string,
   address: string,

@@ -36,6 +36,7 @@ import { Route as ApiOidcUserinfoRouteImport } from './routes/api.oidc.userinfo'
 import { Route as ApiSlackEventsRouteImport } from './routes/api.slack.events'
 import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
+import { Route as ApiInboxGmailPushRouteImport } from './routes/api.inbox.gmail.push'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
 import { Route as ApiMcpOauthAuthorizeRouteImport } from './routes/api.mcp.oauth.authorize'
 import { Route as ApiMcpOauthRegisterRouteImport } from './routes/api.mcp.oauth.register'
@@ -184,6 +185,11 @@ const ApiCalendarFeedsTokenRoute = ApiCalendarFeedsTokenRouteImport.update({
   path: '/api/calendar/feeds/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiInboxGmailPushRoute = ApiInboxGmailPushRouteImport.update({
+  id: '/api/inbox/gmail/push',
+  path: '/api/inbox/gmail/push',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiInboxGoogleCallbackRoute = ApiInboxGoogleCallbackRouteImport.update({
   id: '/api/inbox/google/callback',
   path: '/api/inbox/google/callback',
@@ -250,6 +256,7 @@ export interface FileRoutesByFullPath {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
@@ -286,6 +293,7 @@ export interface FileRoutesByTo {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
@@ -323,6 +331,7 @@ export interface FileRoutesById {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
+  '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
   '/api/mcp/oauth/authorize': typeof ApiMcpOauthAuthorizeRoute
   '/api/mcp/oauth/register': typeof ApiMcpOauthRegisterRoute
@@ -361,6 +370,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
@@ -397,6 +407,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
@@ -433,6 +444,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/api/calendar/feeds/$token'
+    | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
     | '/api/mcp/oauth/authorize'
     | '/api/mcp/oauth/register'
@@ -468,6 +480,7 @@ export interface RootRouteChildren {
   ApiSlackEventsRoute: typeof ApiSlackEventsRoute
   ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
+  ApiInboxGmailPushRoute: typeof ApiInboxGmailPushRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
@@ -665,6 +678,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiCalendarFeedsTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/inbox/gmail/push': {
+      id: '/api/inbox/gmail/push'
+      path: '/api/inbox/gmail/push'
+      fullPath: '/api/inbox/gmail/push'
+      preLoaderRoute: typeof ApiInboxGmailPushRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/inbox/google/callback': {
       id: '/api/inbox/google/callback'
       path: '/api/inbox/google/callback'
@@ -786,6 +806,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSlackEventsRoute: ApiSlackEventsRoute,
   ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
+  ApiInboxGmailPushRoute: ApiInboxGmailPushRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,

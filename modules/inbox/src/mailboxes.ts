@@ -46,6 +46,12 @@ export interface InboxConfig {
   googleClientId?: string;
   callbackUrl?: string;
   resendOutbound?: EmailOutbound;
+  gmailIdleSyncIntervalMs?: number;
+  gmailWatchReconcileIntervalMs?: number;
+  gmailWatchRenewBeforeMs?: number;
+  gmailErrorBackoffBaseMs?: number;
+  gmailErrorBackoffMaxMs?: number;
+  gmailPubSubTopic?: string;
 }
 
 async function validateAliases(
@@ -312,6 +318,11 @@ export function installMailboxes(
             ...(i.aliases !== undefined ? { aliasesJson: i.aliases } : {}),
             ...(i.memberIds !== undefined ? { memberIds: nextMemberIds } : {}),
             ...(i.enabled !== undefined ? { enabled: i.enabled } : {}),
+            consecutiveErrors: 0,
+            watchExpiration: null,
+            watchTopicName: null,
+            lastPushAt: null,
+            pushedHistoryId: null,
             syncRequested: false,
             error: null,
             version: m.version + 1,
@@ -486,6 +497,11 @@ export function installMailboxes(
           webhookSecretEncrypted: null,
           apiKeyEncrypted: null,
           credentialVersion: m.credentialVersion + 1,
+          consecutiveErrors: 0,
+          watchExpiration: null,
+          watchTopicName: null,
+          lastPushAt: null,
+          pushedHistoryId: null,
           syncRequested: false,
           enabled: false,
           error: null,
@@ -719,6 +735,11 @@ export function installMailboxes(
             m.credentialVersion + 1,
           ),
           credentialVersion: m.credentialVersion + 1,
+          consecutiveErrors: 0,
+          watchExpiration: null,
+          watchTopicName: null,
+          lastPushAt: null,
+          pushedHistoryId: null,
           enabled: true,
           syncRequested: true,
           error: null,

@@ -865,7 +865,10 @@ test(
       );
 
       // Ensure encrypted columns exist in DB and are distinct from plaintext.
-      const [rawRow] = await f.db.select().from(mailboxes);
+      const [rawRow] = await f.db
+        .select()
+        .from(mailboxes)
+        .where(sql`${mailboxes.id} = ${mb.id}`);
       assert.ok(rawRow?.webhookSecretEncrypted && rawRow.webhookSecretEncrypted !== "whsec_rotated");
       assert.ok(rawRow?.apiKeyEncrypted && rawRow.apiKeyEncrypted !== "re_key_1");
 
@@ -907,7 +910,10 @@ test(
         f.owner,
         randomUUID(),
       );
-      const [rowAfterIdentity] = await f.db.select().from(mailboxes);
+      const [rowAfterIdentity] = await f.db
+        .select()
+        .from(mailboxes)
+        .where(sql`${mailboxes.id} = ${mb.id}`);
       assert.equal(rowAfterIdentity?.credentialVersion, credBefore + 1);
 
       // Changing providerInboxId alone also increments credentialVersion.
@@ -928,7 +934,10 @@ test(
         f.owner,
         randomUUID(),
       );
-      const [rowAfterPidChange] = await f.db.select().from(mailboxes);
+      const [rowAfterPidChange] = await f.db
+        .select()
+        .from(mailboxes)
+        .where(sql`${mailboxes.id} = ${mb.id}`);
       assert.equal(rowAfterPidChange?.credentialVersion, credBefore + 2);
       // Restore am_inbox_123 for remaining assertions (which also increments credentialVersion).
       await f.runtime.execute(

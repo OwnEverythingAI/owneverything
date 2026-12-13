@@ -98,6 +98,8 @@ const inboxCallbackUrl = safePublicUrl(
   process.env["OWNEVERYTHING_PUBLIC_URL"],
   "/api/inbox/google/callback",
 );
+const inboxGmailPubSubTopic =
+  process.env["OWNEVERYTHING_INBOX_GMAIL_PUBSUB_TOPIC"]?.trim();
 const agentEncryptionKey =
   process.env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
 const rawPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
@@ -166,6 +168,9 @@ export const defaultPlugins: readonly ServerPlugin[] = [
     ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),
     ...(inboxGoogleClientId ? { googleClientId: inboxGoogleClientId } : {}),
     ...(inboxCallbackUrl ? { callbackUrl: inboxCallbackUrl } : {}),
+    ...(inboxGmailPubSubTopic
+      ? { gmailPubSubTopic: inboxGmailPubSubTopic }
+      : {}),
   }),
   gmailInboxPlugin(
     inboxGoogleClientId && inboxGoogleClientSecret
