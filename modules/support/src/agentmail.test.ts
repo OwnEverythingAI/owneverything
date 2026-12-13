@@ -193,6 +193,55 @@ test("a conversation that began with another provider keeps its threading header
   });
 });
 
+test("non-reply sends forward optional RFC 8058 headers and merge safely with threading headers", async () => {
+  const mail = adapter();
+  await mail.send({
+    credentials,
+    message: {
+      ...message,
+      headers: {
+        "List-Unsubscribe": "<https://workspace.example.test/api/broadcasts/unsubscribe?token=abc>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+      },
+    },
+  });
+  assert.equal(seen[0]!.url, "/v0/inboxes/support%40example.test/messages/send");
+  assert.deepEqual((seen[0]!.body as { headers: unknown }).headers, {
+    "List-Unsubscribe": "<https://workspace.example.test/api/broadcasts/unsubscribe?token=abc>",
+    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+  });
+
+  // Empty headers object omits the headers key completely.
+  await mail.send({
+    credentials,
+    message: {
+      ...message,
+      headers: {},
+    },
+  });
+  assert.equal("headers" in (seen[1]!.body as Record<string, unknown>), false);
+
+  // Merged with In-Reply-To / References when both are provided.
+  await mail.send({
+    credentials,
+    message: {
+      ...message,
+      inReplyTo: "<other2@mail.example.net>",
+      references: ["<other1@mail.example.net>"],
+      headers: {
+        "List-Unsubscribe": "<https://workspace.example.test/api/broadcasts/unsubscribe?token=xyz>",
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+      },
+    },
+  });
+  assert.deepEqual((seen[2]!.body as { headers: unknown }).headers, {
+    "List-Unsubscribe": "<https://workspace.example.test/api/broadcasts/unsubscribe?token=xyz>",
+    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    "In-Reply-To": "<other2@mail.example.net>",
+    References: "<other1@mail.example.net> <other2@mail.example.net>",
+  });
+});
+
 test("an outright refusal is rejected with a fixed code and never echoes provider text", async () => {
   const mail = adapter();
   for (const [status, code] of [

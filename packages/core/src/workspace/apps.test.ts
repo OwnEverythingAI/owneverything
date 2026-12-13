@@ -73,8 +73,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "remote-plugins",
     "capture",
     "billing",
+    "broadcasts",
   ]);
-  assert.equal(APP_CATALOG.length, 16);
+  assert.equal(APP_CATALOG.length, 17);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -149,6 +150,7 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "billing.defaultCurrency",
     "billing.defaultDueDays",
     "billing.paymentTermsNote",
+    "broadcasts.defaultFromName",
     "calendar.defaultTimeZone",
     "crm.defaultCurrency",
     "documents.defaultVisibility",
@@ -221,6 +223,57 @@ test("billing safeDefault validation accepts valid defaults and rejects non-safe
     { appId: "billing" as const, clearKeys: ["providerApiKey"] },
     { appId: "billing" as const, defaults: { providerWebhookSecret: "secret-val" } },
     { appId: "billing" as const, clearKeys: ["providerWebhookSecret"] },
+  ]) {
+    assert.throws(
+      () => validateSafeDefaultsInput(bad),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      JSON.stringify(bad),
+    );
+  }
+});
+
+test("broadcasts safeDefault validation accepts valid defaults and rejects non-safe fields and invalid values", () => {
+  assert.doesNotThrow(() => {
+    validateSafeDefaultValue("broadcasts", "defaultFromName", "Updates Team");
+    validateSafeDefaultValue("broadcasts", "defaultFromName", "Product Updates");
+    validateSafeDefaultsInput({
+      appId: "broadcasts",
+      defaults: { defaultFromName: "Updates Team" },
+    });
+    validateSafeDefaultsInput({
+      appId: "broadcasts",
+      clearKeys: ["defaultFromName"],
+    });
+  });
+
+  for (const [key, value] of [
+    ["defaultFromName", ""],
+    ["defaultFromName", "   "],
+    ["defaultFromName", "Line 1\nLine 2"],
+    ["defaultFromName", "Line 1\rLine 2"],
+    ["defaultFromName", "Null\0Byte"],
+    ["defaultFromName", "Tab\tName"],
+    ["defaultFromName", "Updates <evil@example.com>"],
+    ["defaultFromName", "updates@example.com"],
+    ["defaultFromName", "x".repeat(121)],
+    ["defaultFromName", 123 as never],
+  ] as const) {
+    assert.throws(
+      () => validateSafeDefaultValue("broadcasts", key, value),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      `${key}=${String(value)}`,
+    );
+  }
+
+  for (const bad of [
+    { appId: "broadcasts" as const, defaults: { defaultFromEmail: "updates@example.com" } },
+    { appId: "broadcasts" as const, clearKeys: ["defaultFromEmail"] },
+    { appId: "broadcasts" as const, defaults: { replyToEmail: "replies@example.com" } },
+    { appId: "broadcasts" as const, clearKeys: ["replyToEmail"] },
+    { appId: "broadcasts" as const, defaults: { emailApiKey: "secret-val" } },
+    { appId: "broadcasts" as const, clearKeys: ["emailApiKey"] },
+    { appId: "broadcasts" as const, defaults: { unsubscribeSigningSecret: "secret-val" } },
+    { appId: "broadcasts" as const, clearKeys: ["unsubscribeSigningSecret"] },
   ]) {
     assert.throws(
       () => validateSafeDefaultsInput(bad),
@@ -399,11 +452,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 12 catalog disabled (including remote-plugins, capture, and billing).
+      // 1. Fresh org defaults: 4 starter enabled, 13 catalog disabled (including remote-plugins, capture, billing, and broadcasts).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 16);
+      assert.equal(initial.length, 17);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
@@ -1030,7 +1083,7 @@ test(
         webhookSecret: secretSeed,
       });
 
-      // 3. configureDefaults validates all 12 safe defaults and clears cleanly.
+      // 3. configureDefaults validates all 13 safe defaults and clears cleanly.
       const validDefaults: Array<{ appId: string; defaults: Record<string, string> }> = [
         { appId: "projects", defaults: { defaultKeyPrefix: "ENG2" } },
         { appId: "documents", defaults: { defaultVisibility: "private" } },
@@ -1048,6 +1101,7 @@ test(
             paymentTermsNote: "Net 14",
           },
         },
+        { appId: "broadcasts", defaults: { defaultFromName: "Updates Team" } },
       ];
       for (const sample of validDefaults) {
         const res = WorkspaceAppView.parse(
@@ -1108,6 +1162,16 @@ test(
         { appId: "billing", defaults: { paymentTermsNote: "   " } },
         { appId: "billing", defaults: { paymentTermsNote: "Line 1\nLine 2" } },
         { appId: "billing", defaults: { paymentTermsNote: "x".repeat(401) } },
+        { appId: "broadcasts", defaults: { defaultFromEmail: "updates@example.com" } },
+        { appId: "broadcasts", clearKeys: ["defaultFromEmail"] },
+        { appId: "broadcasts", defaults: { replyToEmail: "replies@example.com" } },
+        { appId: "broadcasts", defaults: { emailApiKey: "nope" } },
+        { appId: "broadcasts", defaults: { unsubscribeSigningSecret: "nope" } },
+        { appId: "broadcasts", defaults: { defaultFromName: "   " } },
+        { appId: "broadcasts", defaults: { defaultFromName: "Bad <bad@example.com>" } },
+        { appId: "broadcasts", defaults: { defaultFromName: "bad@example.com" } },
+        { appId: "broadcasts", defaults: { defaultFromName: "Line 1\nLine 2" } },
+        { appId: "broadcasts", defaults: { defaultFromName: "x".repeat(121) } },
       ]) {
         await assert.rejects(
           runtime.execute(

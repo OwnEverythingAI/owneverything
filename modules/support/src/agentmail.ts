@@ -119,6 +119,21 @@ export function agentMail(options: AgentMailOptions = {}): EmailOutbound {
       )
         return { status: "rejected", code: "invalid_request" };
       const inbox = `/v0/inboxes/${encodeURIComponent(message.from)}/messages`;
+      const sendHeaders: Record<string, string> = {};
+      if (message.headers?.["List-Unsubscribe"] !== undefined) {
+        sendHeaders["List-Unsubscribe"] = message.headers["List-Unsubscribe"];
+      }
+      if (message.headers?.["List-Unsubscribe-Post"] !== undefined) {
+        sendHeaders["List-Unsubscribe-Post"] =
+          message.headers["List-Unsubscribe-Post"];
+      }
+      // Only when the conversation began with another provider.
+      if (message.inReplyTo) {
+        sendHeaders["In-Reply-To"] = message.inReplyTo;
+        sendHeaders["References"] = [...message.references, message.inReplyTo]
+          .filter((id, index, all) => all.indexOf(id) === index)
+          .join(" ");
+      }
       // AgentMail's message ID is the Message-ID header, so replying to it
       // lets AgentMail thread the reply and set In-Reply-To and References.
       // The reply endpoint takes no subject: AgentMail derives it from the
@@ -134,16 +149,8 @@ export function agentMail(options: AgentMailOptions = {}): EmailOutbound {
               to: [message.to],
               subject: message.subject,
               text: message.text,
-              // Only when the conversation began with another provider.
-              ...(message.inReplyTo
-                ? {
-                    headers: {
-                      "In-Reply-To": message.inReplyTo,
-                      References: [...message.references, message.inReplyTo]
-                        .filter((id, index, all) => all.indexOf(id) === index)
-                        .join(" "),
-                    },
-                  }
+              ...(Object.keys(sendHeaders).length > 0
+                ? { headers: sendHeaders }
                 : {}),
             },
           };

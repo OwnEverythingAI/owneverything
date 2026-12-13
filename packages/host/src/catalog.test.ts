@@ -100,7 +100,7 @@ test("filterCatalogApps filters by starter, category, and case-insensitive searc
   );
   assert.deepEqual(
     filterCatalogApps(apps, "Communication", "all").map((a) => a.id),
-    ["messaging", "inbox"],
+    ["messaging", "inbox", "broadcasts"],
   );
 });
 

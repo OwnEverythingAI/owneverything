@@ -78,6 +78,9 @@ importers:
       '@owneverything/mod-billing':
         specifier: workspace:*
         version: link:../../modules/billing
+      '@owneverything/mod-broadcasts':
+        specifier: workspace:*
+        version: link:../../modules/broadcasts
       '@owneverything/mod-calendar':
         specifier: workspace:*
         version: link:../../modules/calendar
@@ -269,6 +272,40 @@ importers:
         version: 4.23.15
 
   modules/billing:
+    dependencies:
+      '@owneverything/contracts':
+        specifier: workspace:*
+        version: link:../../packages/contracts
+      '@owneverything/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@owneverything/ui':
+        specifier: workspace:*
+        version: link:../../packages/ui
+      '@phosphor-icons/react':
+        specifier: 2.1.10
+        version: 2.1.10(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      drizzle-orm:
+        specifier: 0.45.4
+        version: 0.45.4(@opentelemetry/api@1.10.0)(kysely@0.29.7)(postgres@3.4.9)
+      zod:
+        specifier: ^4.0.0
+        version: 4.6.7
+    devDependencies:
+      '@types/react':
+        specifier: 19.3.0
+        version: 19.3.0
+      drizzle-kit:
+        specifier: 0.31.11
+        version: 0.31.11
+      react:
+        specifier: 19.3.1
+        version: 19.3.1
+      tsx:
+        specifier: 4.23.15
+        version: 4.23.15
+
+  modules/broadcasts:
     dependencies:
       '@owneverything/contracts':
         specifier: workspace:*

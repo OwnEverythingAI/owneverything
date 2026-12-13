@@ -34,6 +34,7 @@ import { serverPlugin as github } from "@owneverything/mod-github/server";
 import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
 import { serverPlugin as reports } from "@owneverything/mod-reports/server";
 import { createBillingServerPlugin } from "@owneverything/mod-billing/server";
+import { createBroadcastsServerPlugin } from "@owneverything/mod-broadcasts/server";
 import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
 import { localSubprocessRuntimePlugin } from "@owneverything/mod-remote-plugins/local";
@@ -86,7 +87,11 @@ export function resolveCapturePublicBaseUrl(
   if (!raw) return undefined;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password
+    ) {
       return undefined;
     }
     return raw.replace(/\/+$/, "");
@@ -323,6 +328,11 @@ export function createDefaultPlugins(
     reports,
     // Invoicing, payment links, outbound invoice email, and payment tracking (ADR 0085).
     createBillingServerPlugin({ rolePermissions }),
+    // Audience email campaigns, scheduled delivery, suppression lists, and one-click unsubscribe (ADR 0086).
+    createBroadcastsServerPlugin({
+      rolePermissions,
+      ...(capturePublicBaseUrl ? { publicUrl: capturePublicBaseUrl } : {}),
+    }),
     createInboxServerPlugin({
       rolePermissions,
       ...(inboxEncryptionKey ? { encryptionKey: inboxEncryptionKey } : {}),

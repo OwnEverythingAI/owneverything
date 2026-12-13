@@ -12,6 +12,7 @@ import { webModule as calendar } from "@owneverything/mod-calendar/web";
 import { webModule as reports } from "@owneverything/mod-reports/web";
 import { webModule as automations } from "@owneverything/mod-automations/web";
 import { webModule as billing } from "@owneverything/mod-billing/web";
+import { webModule as broadcasts } from "@owneverything/mod-broadcasts/web";
 import { webModule as capture } from "@owneverything/mod-capture/web";
 import { webModule as remotePlugins } from "@owneverything/mod-remote-plugins/web";
 import { webModule as team } from "@owneverything/host/team";
@@ -31,6 +32,7 @@ export const webHost = defineWebHost({
     agents,
     crm,
     billing,
+    broadcasts,
     support,
     messaging,
     calendar,

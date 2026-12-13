@@ -57,6 +57,8 @@ const WORKER_STEP_ACTIONS = new Set([
   "billing.email.finish",
   "billing.paymentLink.claim",
   "billing.paymentLink.finish",
+  "broadcasts.delivery.claim",
+  "broadcasts.delivery.finish",
   "agents.managed.heartbeat",
   "agents.managed.validationClaim",
   "agents.managed.validationFinish",

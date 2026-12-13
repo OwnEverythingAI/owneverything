@@ -46,6 +46,17 @@ export const OutboundEmail = z.strictObject({
    * send, never a promise that the provider deduplicates.
    */
   idempotencyKey: z.string().min(1).max(200),
+  /** Optional RFC 8058 unsubscribe headers for broadcast or transactional mail. */
+  headers: z
+    .strictObject({
+      "List-Unsubscribe": z
+        .string()
+        .max(1000)
+        .regex(/^[^\r\n]*$/, "Use a single line")
+        .optional(),
+      "List-Unsubscribe-Post": z.literal("List-Unsubscribe=One-Click").optional(),
+    })
+    .optional(),
 });
 export type OutboundEmail = z.infer<typeof OutboundEmail>;
 

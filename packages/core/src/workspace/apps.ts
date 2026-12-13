@@ -597,6 +597,20 @@ export function validateSafeDefaultValue(
       }
       return;
     }
+    case "broadcasts.defaultFromName": {
+      const trimmed = value.trim();
+      if (
+        trimmed.length < 1 ||
+        trimmed.length > 120 ||
+        /[\x00-\x1f\x7f<>@]/.test(value)
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          'Safe default "defaultFromName" must be a single-line display name between 1 and 120 characters without angle brackets or "@"',
+        );
+      }
+      return;
+    }
     default:
       throw new ActionError(
         "INVALID_INPUT",

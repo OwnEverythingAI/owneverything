@@ -173,6 +173,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "support:sla",
   "support:mail",
   "billing:mail",
+  "broadcasts:mail",
   "calendar:remind",
   "notification:create",
   "notification:deliver",
@@ -209,7 +210,7 @@ export function defaultRolePermissions(
       ![
         "team:manage", "configuration:publish",
         "agents:manage", "agent:manage", "app:manage", "approval:read", "approval:manage", "memory:configure",
-        "inbox:manage", "support:manage", "billing:manage", "ops:configure", "github:configure", "remote-plugins:manage",
+        "inbox:manage", "support:manage", "billing:manage", "broadcasts:manage", "ops:configure", "github:configure", "remote-plugins:manage",
         "remote-plugins:read", "audit:read",
       ].includes(permission),
   );
