@@ -26,6 +26,7 @@ export const DISABLED_CATALOG_LABELS = [
   "Reports",
   "Automations",
   "Capture",
+  "Outbound",
   "Remote Plugins",
 ];
 
@@ -40,6 +41,7 @@ export const CATALOG_APP_IDS = [
   "reports",
   "automations",
   "capture",
+  "outbound",
   "remote-plugins",
 ];
 

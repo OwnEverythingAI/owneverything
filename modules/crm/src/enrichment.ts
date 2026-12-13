@@ -8,15 +8,15 @@ import {
   CrmEnrichmentListInput,
   CrmEnrichmentPort,
   CrmEnrichmentRequestInputSchema,
-  type CrmEnrichmentAdapter,
-  type CrmEnrichmentOutput,
+  type CrmEnrichmentAdapterKind,
 } from "@owneverything/contracts";
 import {
   ActionError,
   companies,
   contacts,
+  readAppSecrets,
   requireWorkspaceMember,
-  safeOutboundFetch,
+  scrubSecrets,
   validateOutboundUrlSyntax,
   type Principal,
   type ServerPlugin,
@@ -28,6 +28,13 @@ import {
   syncAttributeValues,
   validateAndMergeCustomAttributes,
 } from "./custom-attributes.ts";
+import {
+  createBuiltinCrmEnrichmentAdapter,
+  createMultiCrmEnrichmentAdapter,
+  parseDomainMetadataHtml,
+  resolveCrmEnrichmentAdapterKind,
+  validateHttpOrHttpsUrl,
+} from "./enrichment-adapters.ts";
 import { domainKey, SYSTEM_OBJECT_IDS } from "./records.ts";
 import {
   iso,
@@ -36,15 +43,40 @@ import {
   requireTargetPermission,
 } from "./shared.ts";
 
-const MAX_HTML_BYTES = 131_072; // 128 KB
-const FETCH_TIMEOUT_MS = 4000;
+export {
+  createBuiltinCrmEnrichmentAdapter,
+  parseDomainMetadataHtml,
+  validateHttpOrHttpsUrl,
+};
+
+function hasText(v: string | null | undefined): v is string {
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function pickNonOverwriteText(
+  existing: string | null | undefined,
+  incoming: string | null | undefined,
+): string | null {
+  if (hasText(existing)) return existing;
+  if (hasText(incoming)) return incoming.trim();
+  return null;
+}
+
+function hasAddress(addr: Record<string, string> | null | undefined): boolean {
+  if (!addr) return false;
+  return Object.values(addr).some(
+    (v) => typeof v === "string" && v.trim().length > 0,
+  );
+}
 
 function toEnrichmentJob(row: typeof crmEnrichmentJobs.$inferSelect) {
   return CrmEnrichmentJob.parse({
     id: row.id,
     targetKind: row.targetKind,
     targetId: row.targetId,
-    domain: row.domain,
+    domain: row.domain ?? null,
+    adapter: row.adapter,
+    query: row.query ?? null,
     status: row.status,
     attempts: row.attempts,
     error: row.error,
@@ -54,171 +86,8 @@ function toEnrichmentJob(row: typeof crmEnrichmentJobs.$inferSelect) {
   });
 }
 
-export function validateHttpOrHttpsUrl(
-  rawUrl: string | undefined,
-  baseUrl?: string,
-): string | undefined {
-  if (!rawUrl) return undefined;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return undefined;
-  try {
-    const resolved = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
-    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
-      return undefined;
-    }
-    return resolved.toString();
-  } catch {
-    return undefined;
-  }
-}
-
-function decodeHtmlEntities(raw: string): string {
-  return raw
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function extractAttr(tag: string, attr: string): string | undefined {
-  const re = new RegExp(
-    `\\b${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`,
-    "i",
-  );
-  const m = re.exec(tag);
-  return m?.[1] ?? m?.[2] ?? m?.[3];
-}
-
-export function parseDomainMetadataHtml(
-  html: string,
-  domain: string,
-  baseUrl: string,
-): Omit<CrmEnrichmentOutput, "provider" | "domain" | "websiteUrl"> {
-  let siteName: string | undefined;
-  let description: string | undefined;
-  let faviconUrl: string | undefined;
-
-  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
-  const pageTitle = titleMatch?.[1] ? decodeHtmlEntities(titleMatch[1]) : undefined;
-
-  const metaTags = html.match(/<meta\b[^>]*>/gi) ?? [];
-  for (const tag of metaTags) {
-    const prop = extractAttr(tag, "property")?.toLowerCase();
-    const name = extractAttr(tag, "name")?.toLowerCase();
-    const content = extractAttr(tag, "content");
-    if (!content) continue;
-    const decoded = decodeHtmlEntities(content);
-    if (!decoded) continue;
-
-    if (prop === "og:site_name" && !siteName) {
-      siteName = decoded.slice(0, 200);
-    } else if (
-      (name === "description" || prop === "og:description") &&
-      !description
-    ) {
-      description = decoded.slice(0, 2000);
-    }
-  }
-
-  const linkTags = html.match(/<link\b[^>]*>/gi) ?? [];
-  for (const tag of linkTags) {
-    const rel = extractAttr(tag, "rel")?.toLowerCase() ?? "";
-    const tokens = rel.split(/\s+/).filter(Boolean);
-    if (
-      tokens.includes("icon") ||
-      tokens.includes("apple-touch-icon") ||
-      rel === "shortcut icon"
-    ) {
-      const href = extractAttr(tag, "href");
-      const safe = validateHttpOrHttpsUrl(href, baseUrl);
-      if (safe) {
-        faviconUrl = safe;
-        break;
-      }
-    }
-  }
-
-  const resolvedName = siteName ?? (pageTitle ? pageTitle.slice(0, 200) : undefined);
-
-  return {
-    ...(resolvedName ? { name: resolvedName } : {}),
-    ...(description ? { description } : {}),
-    ...(faviconUrl ? { faviconUrl } : {}),
-    ...(siteName ? {} : { customAttributes: {} }),
-  };
-}
-
-async function readBoundedText(
-  res: Response,
-  maxBytes = MAX_HTML_BYTES,
-): Promise<string> {
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value || value.byteLength === 0) continue;
-      const remaining = maxBytes - total;
-      if (remaining <= 0) break;
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining));
-        total += remaining;
-        break;
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    await reader.cancel().catch(() => {});
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
-}
-
-export function createBuiltinCrmEnrichmentAdapter(
-  options: { fetchFn?: typeof safeOutboundFetch } = {},
-): CrmEnrichmentAdapter {
-  const fetchFn = options.fetchFn ?? safeOutboundFetch;
-  return {
-    id: "builtin-domain-metadata",
-    async enrich(input) {
-      const normalized = domainKey(input.domain);
-      const websiteUrl = `https://${normalized}`;
-      const res = await fetchFn(websiteUrl, {
-        method: "GET",
-        headers: {
-          accept: "text/html,application/xhtml+xml",
-          "user-agent": "OwnEverything-CRM-Enrichment/1.0",
-        },
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-      });
-      if (!res.ok) {
-        throw new Error(`Enrichment fetch returned HTTP ${res.status}`);
-      }
-      const html = await readBoundedText(res, MAX_HTML_BYTES);
-      const parsed = parseDomainMetadataHtml(html, normalized, websiteUrl);
-      const safeWebsite = validateHttpOrHttpsUrl(websiteUrl) ?? websiteUrl;
-      return {
-        provider: "builtin-domain-metadata",
-        domain: normalized,
-        websiteUrl: safeWebsite,
-        ...(parsed.faviconUrl ? { faviconUrl: parsed.faviconUrl } : {}),
-        ...(parsed.name ? { name: parsed.name } : {}),
-        ...(parsed.description ? { description: parsed.description } : {}),
-      };
-    },
-  };
+export interface InstallEnrichmentOptions {
+  readonly googlePlacesApiKey?: string | undefined;
 }
 
 export function installEnrichment({
@@ -226,13 +95,12 @@ export function installEnrichment({
   bus,
   ports,
   workers,
-}: Parameters<ServerPlugin["install"]>[0]) {
-  const defaultAdapter = createBuiltinCrmEnrichmentAdapter();
-
+  googlePlacesApiKey,
+}: Parameters<ServerPlugin["install"]>[0] & InstallEnrichmentOptions) {
   actions.register("crm", {
     name: "crm.enrichment.request",
     description:
-      "Queue an asynchronous domain enrichment job for a company or contact (no outbound HTTP inside the transaction).",
+      "Queue an asynchronous enrichment job (domain_html, csv, or google_places) for a company or contact (no outbound HTTP inside the transaction).",
     permission: "customer:write",
     mutation: true,
     riskTier: "external_effect",
@@ -289,28 +157,83 @@ export function installEnrichment({
         }
       }
 
-      if (!rawDomain) {
-        throw new ActionError(
-          "INVALID_INPUT",
-          "Provide a domain or email address before requesting enrichment",
-        );
-      }
+      const effectiveAdapter = resolveCrmEnrichmentAdapterKind(input);
+      let storedDomain: string | null = null;
+      let storedQuery: string | null = null;
+      let storedCsvRow: Record<string, string> | null = null;
 
-      const normalized = domainKey(rawDomain);
-      const parsedDomain = CompanyDomain.safeParse(normalized);
-      if (!parsedDomain.success) {
-        throw new ActionError("INVALID_INPUT", "Invalid domain for enrichment");
-      }
-
-      try {
-        validateOutboundUrlSyntax(`https://${parsedDomain.data}`, {
-          allowHttp: false,
-        });
-      } catch (err) {
-        throw new ActionError(
-          "INVALID_INPUT",
-          err instanceof Error ? err.message : "Blocked enrichment domain",
+      if (effectiveAdapter === "domain_html") {
+        if (!rawDomain) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Provide a domain or email address before requesting enrichment",
+          );
+        }
+        const normalized = domainKey(rawDomain);
+        const parsedDomain = CompanyDomain.safeParse(normalized);
+        if (!parsedDomain.success) {
+          throw new ActionError("INVALID_INPUT", "Invalid domain for enrichment");
+        }
+        try {
+          validateOutboundUrlSyntax(`https://${parsedDomain.data}`, {
+            allowHttp: false,
+          });
+        } catch (err) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            err instanceof Error ? err.message : "Blocked enrichment domain",
+          );
+        }
+        storedDomain = parsedDomain.data;
+      } else if (effectiveAdapter === "csv") {
+        const hasCsvRow = Boolean(
+          input.csvRow && Object.keys(input.csvRow).length > 0,
         );
+        if (!hasCsvRow && !rawDomain) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Provide csvRow or a domain before requesting CSV enrichment",
+          );
+        }
+        if (rawDomain) {
+          const parsedDomain = CompanyDomain.safeParse(domainKey(rawDomain));
+          if (parsedDomain.success) {
+            storedDomain = parsedDomain.data;
+          }
+        }
+        storedCsvRow = input.csvRow ?? null;
+      } else {
+        // google_places
+        const trimmedQuery = input.query?.trim() || null;
+        if (rawDomain) {
+          const parsedDomain = CompanyDomain.safeParse(domainKey(rawDomain));
+          if (!parsedDomain.success) {
+            if (input.domain) {
+              throw new ActionError("INVALID_INPUT", "Invalid domain for enrichment");
+            }
+          } else {
+            if (input.domain) {
+              try {
+                validateOutboundUrlSyntax(`https://${parsedDomain.data}`, {
+                  allowHttp: false,
+                });
+              } catch (err) {
+                throw new ActionError(
+                  "INVALID_INPUT",
+                  err instanceof Error ? err.message : "Blocked enrichment domain",
+                );
+              }
+            }
+            storedDomain = parsedDomain.data;
+          }
+        }
+        if (!trimmedQuery && !storedDomain) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Provide a query or domain before requesting Google Places enrichment",
+          );
+        }
+        storedQuery = trimmedQuery;
       }
 
       const [active] = await ctx.tx
@@ -338,7 +261,10 @@ export function installEnrichment({
           id: jobId,
           targetKind: input.targetKind,
           targetId: input.targetId,
-          domain: parsedDomain.data,
+          domain: storedDomain,
+          adapter: effectiveAdapter,
+          query: storedQuery,
+          csvRow: storedCsvRow,
           status: "pending",
           attempts: 0,
           leaseExpiresAt: null,
@@ -381,6 +307,7 @@ export function installEnrichment({
             targetKind: job.targetKind,
             targetId: job.targetId,
             domain: job.domain,
+            adapter: job.adapter,
           },
         },
         { tx: ctx.tx },
@@ -423,7 +350,7 @@ export function installEnrichment({
   actions.register("crm", {
     name: "crm.enrichment.apply",
     description:
-      "Service-only action invoked by the enrichment worker to persist fetched domain metadata.",
+      "Service-only action invoked by the enrichment worker to persist fetched metadata without overwriting existing trusted fields.",
     permission: "customer:write",
     mutation: true,
     riskTier: "internal_write",
@@ -461,7 +388,7 @@ export function installEnrichment({
           .update(crmEnrichmentJobs)
           .set({
             status: "failed",
-            error: (input.error ?? "Enrichment failed").slice(0, 500),
+            error: scrubSecrets(input.error ?? "Enrichment failed").slice(0, 500),
             leaseExpiresAt: null,
             completedAt: now,
           })
@@ -554,14 +481,33 @@ export function installEnrichment({
           }
         }
 
-        const nextDomain = profile?.domain ?? (out.domain || job.domain);
+        const outDomainCandidate = hasText(out.domain)
+          ? CompanyDomain.safeParse(domainKey(out.domain))
+          : null;
+        const validatedOutDomain = outDomainCandidate?.success
+          ? outDomainCandidate.data
+          : null;
+        const nextDomain =
+          pickNonOverwriteText(profile?.domain, validatedOutDomain) ??
+          (hasText(job.domain) ? job.domain : null);
+        const nextAddress = hasAddress(profile?.address)
+          ? profile!.address
+          : out.address && hasAddress(out.address)
+            ? out.address
+            : null;
         const nextValues = {
           domain: nextDomain,
           domainKey: nextDomain ? domainKey(nextDomain) : null,
-          industry: profile?.industry ?? out.industry ?? null,
+          industry: pickNonOverwriteText(profile?.industry, out.industry),
           sizeBand: profile?.sizeBand ?? out.sizeBand ?? null,
-          description: out.description ?? profile?.description ?? null,
-          faviconUrl: safeFavicon ?? profile?.faviconUrl ?? null,
+          address: nextAddress,
+          phone: pickNonOverwriteText(profile?.phone, out.phone),
+          placeId: pickNonOverwriteText(profile?.placeId, out.placeId),
+          description: pickNonOverwriteText(
+            profile?.description,
+            out.description,
+          ),
+          faviconUrl: pickNonOverwriteText(profile?.faviconUrl, safeFavicon),
           enrichedAt: now,
           attributes: mergedAttrs,
         };
@@ -659,7 +605,7 @@ export function installEnrichment({
         }
 
         const nextValues = {
-          title: profile?.title ?? out.title ?? null,
+          title: pickNonOverwriteText(profile?.title, out.title),
           enrichedAt: now,
           attributes: mergedAttrs,
         };
@@ -748,7 +694,7 @@ export function installEnrichment({
   workers?.register("crm", {
     id: "enrich",
     description:
-      "Polls pending CRM enrichment jobs, fetches domain metadata outside DB transactions, and applies results.",
+      "Polls pending CRM enrichment jobs, fetches enrichment metadata outside DB transactions, and applies results.",
     idleIntervalMs: 500,
     busyIntervalMs: 50,
     readiness: () => ({ ready: true }),
@@ -773,7 +719,7 @@ export function installEnrichment({
     runOnce: async (workerCtx) => {
       const claimed = await workerCtx.db.transaction(async (tx) => {
         const rows = (await tx.execute(sql`
-          select id, target_kind, target_id, domain
+          select id, target_kind, target_id, domain, adapter, query, csv_row
           from ${crmEnrichmentJobs}
           where organization_id = ${workerCtx.organizationId}
             and (status = 'pending' or (status = 'running' and lease_expires_at < now()))
@@ -784,7 +730,10 @@ export function installEnrichment({
           id: string;
           target_kind: "company" | "contact";
           target_id: string;
-          domain: string;
+          domain: string | null;
+          adapter: string;
+          query: string | null;
+          csv_row: Record<string, string> | null;
         }>;
         const job = rows[0];
         if (!job) return null;
@@ -835,7 +784,23 @@ export function installEnrichment({
         existingEmail = ct?.email ?? undefined;
       }
 
-      const adapter = (workerCtx.ports ?? ports)?.get(CrmEnrichmentPort) ?? defaultAdapter;
+      const defaultMultiAdapter = createMultiCrmEnrichmentAdapter({
+        googlePlaces: {
+          resolveApiKey: async (orgId) => {
+            try {
+              const secrets = await readAppSecrets(workerCtx.db, orgId, "crm");
+              const fromSecrets = secrets["googlePlacesApiKey"]?.trim();
+              if (fromSecrets) return fromSecrets;
+            } catch {
+              // Fall back to static config when workspace secret decryption is unavailable.
+            }
+            return googlePlacesApiKey?.trim() || undefined;
+          },
+        },
+      });
+      const adapter =
+        (workerCtx.ports ?? ports)?.get(CrmEnrichmentPort) ??
+        defaultMultiAdapter;
       const service: Principal = {
         organizationId: workerCtx.organizationId,
         actor: { kind: "service", id: "crm.enrichment" },
@@ -847,7 +812,10 @@ export function installEnrichment({
           organizationId: workerCtx.organizationId,
           targetKind: claimed.target_kind,
           targetId: claimed.target_id,
-          domain: claimed.domain,
+          domain: claimed.domain ?? "",
+          adapter: claimed.adapter as CrmEnrichmentAdapterKind,
+          ...(claimed.query ? { query: claimed.query } : {}),
+          ...(claimed.csv_row ? { csvRow: claimed.csv_row } : {}),
           ...(existingName ? { existingName } : {}),
           ...(existingEmail ? { existingEmail } : {}),
         });
@@ -862,10 +830,14 @@ export function installEnrichment({
           randomUUID(),
         );
       } catch (err) {
-        const message =
+        const rawMessage =
           err instanceof Error && err.message.trim()
-            ? err.message.trim().slice(0, 500)
+            ? err.message.trim()
             : "Enrichment failed";
+        const message = scrubSecrets(rawMessage, [googlePlacesApiKey]).slice(
+          0,
+          500,
+        );
         await workerCtx.runtime.execute(
           "crm.enrichment.apply",
           {

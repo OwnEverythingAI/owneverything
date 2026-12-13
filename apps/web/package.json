@@ -30,6 +30,7 @@
     "@owneverything/mod-billing": "workspace:*",
     "@owneverything/mod-broadcasts": "workspace:*",
     "@owneverything/mod-capture": "workspace:*",
+    "@owneverything/mod-outbound": "workspace:*",
     "@owneverything/mod-remote-plugins": "workspace:*"
   },
   "devDependencies": {

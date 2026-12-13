@@ -74,8 +74,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "capture",
     "billing",
     "broadcasts",
+    "outbound",
   ]);
-  assert.equal(APP_CATALOG.length, 17);
+  assert.equal(APP_CATALOG.length, 18);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -156,6 +157,7 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "documents.defaultVisibility",
     "github.defaultOwner",
     "ops.defaultSourceKey",
+    "outbound.defaultSendWindowTz",
     "projects.defaultKeyPrefix",
     "support.defaultSlaHours",
   ]);
@@ -452,11 +454,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 13 catalog disabled (including remote-plugins, capture, billing, and broadcasts).
+      // 1. Fresh org defaults: 4 starter enabled, 14 catalog disabled (including remote-plugins, capture, billing, broadcasts, and outbound).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 17);
+      assert.equal(initial.length, 18);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
@@ -1083,7 +1085,7 @@ test(
         webhookSecret: secretSeed,
       });
 
-      // 3. configureDefaults validates all 13 safe defaults and clears cleanly.
+      // 3. configureDefaults validates all 14 safe defaults and clears cleanly.
       const validDefaults: Array<{ appId: string; defaults: Record<string, string> }> = [
         { appId: "projects", defaults: { defaultKeyPrefix: "ENG2" } },
         { appId: "documents", defaults: { defaultVisibility: "private" } },
@@ -1102,6 +1104,7 @@ test(
           },
         },
         { appId: "broadcasts", defaults: { defaultFromName: "Updates Team" } },
+        { appId: "outbound", defaults: { defaultSendWindowTz: "America/New_York" } },
       ];
       for (const sample of validDefaults) {
         const res = WorkspaceAppView.parse(
@@ -1172,6 +1175,11 @@ test(
         { appId: "broadcasts", defaults: { defaultFromName: "bad@example.com" } },
         { appId: "broadcasts", defaults: { defaultFromName: "Line 1\nLine 2" } },
         { appId: "broadcasts", defaults: { defaultFromName: "x".repeat(121) } },
+        { appId: "outbound", defaults: { defaultSendWindowTz: "Mars/Olympus" } },
+        { appId: "outbound", defaults: { allowTemplateApprovedSequences: true } },
+        { appId: "outbound", defaults: { defaultDomainDailyCap: "100" } },
+        { appId: "outbound", defaults: { dailyBounceLimitRate: "0.1" } },
+        { appId: "outbound", defaults: { dailyComplaintLimitRate: "0.05" } },
       ]) {
         await assert.rejects(
           runtime.execute(

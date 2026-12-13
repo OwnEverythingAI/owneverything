@@ -30,6 +30,7 @@ const DISABLED_CATALOG_LABELS = [
   "Reports",
   "Automations",
   "Capture",
+  "Outbound",
   "Remote Plugins",
 ] as const;
 
@@ -89,7 +90,7 @@ test("starter workspace defaults gate disabled catalog routes, nav items, home t
     views.getByRole("button", { name: "Reports", exact: true }),
   ).toHaveCount(0);
 
-  for (const path of ["/crm", "/support", "/messaging", "/calendar", "/capture"]) {
+  for (const path of ["/crm", "/support", "/messaging", "/calendar", "/capture", "/outbound"]) {
     const response = await page.goto(path);
     expect(response?.status()).toBe(404);
     await expect(

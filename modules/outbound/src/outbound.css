@@ -1,0 +1,68 @@
+/* Outbound module styles */
+
+.outbound-page .outbound-dialog {
+  max-width: 640px;
+  width: calc(100vw - 32px);
+}
+
+.outbound-form-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.outbound-form-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 12px;
+}
+
+.outbound-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.outbound-check input {
+  width: auto;
+  margin: 0;
+}
+
+.outbound-mailbox-pool {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border, #d8dce3);
+  border-radius: 8px;
+}
+
+.outbound-steps-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.outbound-step-card {
+  border: 1px solid var(--border, #d8dce3);
+  border-radius: 8px;
+  padding: 12px;
+  display: grid;
+  gap: 6px;
+}
+
+.outbound-step-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.outbound-plain-body {
+  white-space: pre-wrap;
+  font-family: inherit;
+  margin: 0;
+}
+
+.outbound-mono {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  overflow-wrap: anywhere;
+}

@@ -109,6 +109,7 @@ export const PostalAddress = z.strictObject({
   postalCode: addressLine(20),
   country: addressLine(80),
 });
+export type PostalAddress = z.infer<typeof PostalAddress>;
 /**
  * `allow` (default) creates regardless of possible duplicates. `reject` fails
  * with CONFLICT when a company shares the normalized domain or a contact
@@ -121,6 +122,8 @@ const companyProfileInput = {
   industry: optionalText(80).optional(),
   sizeBand: CompanySizeBand.nullable().optional(),
   address: PostalAddress.nullable().optional(),
+  phone: optionalText(40).optional(),
+  placeId: optionalText(200).optional(),
   description: optionalText(2000).optional(),
   customAttributes: CrmCustomAttributes.optional(),
   /** Read-only; accepted so a read record can be sent back, and ignored. */
@@ -133,6 +136,8 @@ const companyProfileOutput = {
   industry: z.string().nullable(),
   sizeBand: CompanySizeBand.nullable(),
   address: PostalAddress.nullable(),
+  phone: z.string().nullable().optional(),
+  placeId: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
   faviconUrl: z.string().nullable().optional(),
   enrichedAt: z.iso.datetime({ offset: true }).nullable().optional(),
@@ -685,6 +690,13 @@ export const CrmExportCsvResult = z.strictObject({
 
 export const CrmEnrichmentTargetKind = z.enum(["company", "contact"]);
 export type CrmEnrichmentTargetKind = z.infer<typeof CrmEnrichmentTargetKind>;
+export const CrmEnrichmentAdapterKind = z.enum([
+  "auto",
+  "domain_html",
+  "google_places",
+  "csv",
+]);
+export type CrmEnrichmentAdapterKind = z.infer<typeof CrmEnrichmentAdapterKind>;
 export const CrmEnrichmentStatus = z.enum([
   "pending",
   "running",
@@ -695,7 +707,9 @@ export const CrmEnrichmentJob = z.strictObject({
   id: RecordId,
   targetKind: CrmEnrichmentTargetKind,
   targetId: RecordId,
-  domain: z.string(),
+  domain: z.string().nullable(),
+  adapter: CrmEnrichmentAdapterKind.default("domain_html"),
+  query: z.string().nullable().default(null),
   status: CrmEnrichmentStatus,
   attempts: z.number().int().min(0),
   error: z.string().nullable(),
@@ -707,6 +721,9 @@ export const CrmEnrichmentRequestInputSchema = z.strictObject({
   targetKind: CrmEnrichmentTargetKind,
   targetId: RecordId,
   domain: CompanyDomain.optional(),
+  adapter: CrmEnrichmentAdapterKind.default("auto"),
+  query: z.string().trim().min(1).max(200).optional(),
+  csvRow: z.record(z.string().max(80), z.string().max(1000)).optional(),
 });
 export const CrmEnrichmentListInput = z.strictObject({
   targetKind: CrmEnrichmentTargetKind,
@@ -719,13 +736,16 @@ export const CrmEnrichmentApplyInput = z.strictObject({
   output: z
     .strictObject({
       provider: z.string(),
-      domain: z.string(),
+      domain: z.string().optional(),
       websiteUrl: z.string().optional(),
       faviconUrl: z.string().optional(),
       name: z.string().optional(),
       description: z.string().optional(),
       industry: z.string().optional(),
       sizeBand: CompanySizeBand.optional(),
+      phone: z.string().max(40).optional(),
+      address: PostalAddress.optional(),
+      placeId: z.string().max(200).optional(),
       title: z.string().optional(),
       customAttributes: CrmCustomAttributes.optional(),
     })

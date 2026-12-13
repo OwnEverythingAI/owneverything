@@ -98,6 +98,15 @@ export {
   serializeRfc4180Csv,
 } from "./csv.ts";
 export { createBuiltinCrmEnrichmentAdapter } from "./enrichment.ts";
+export {
+  createCsvCrmEnrichmentAdapter,
+  createGooglePlacesCrmEnrichmentAdapter,
+  createMultiCrmEnrichmentAdapter,
+} from "./enrichment-adapters.ts";
+
+export interface CrmConfig {
+  readonly googlePlacesApiKey?: string | undefined;
+}
 
 type Install = Parameters<ServerPlugin["install"]>[0];
 
@@ -108,7 +117,8 @@ export function registerCrmActions(
   bus: EventBus,
   context: Partial<
     Pick<Install, "configurations" | "workers" | "ports" | "execute">
-  > = {},
+  > &
+    CrmConfig = {},
 ) {
   const install = {
     actions: registry,
@@ -127,7 +137,10 @@ export function registerCrmActions(
   installCustomObjectsAndAttributes(install);
   installLists(install);
   installCsv(install);
-  installEnrichment(install);
+  installEnrichment({
+    ...install,
+    googlePlacesApiKey: context.googlePlacesApiKey,
+  });
   installIngest(install);
   const changed = (ctx: ActionContext, entity: string, record: { id: string; version: number }) =>
     publishChanged(bus, ctx, entity, record);
@@ -230,6 +243,10 @@ export function registerCrmActions(
         input.sizeBand === undefined ? (existing?.sizeBand ?? null) : input.sizeBand,
       address:
         input.address === undefined ? (existing?.address ?? null) : input.address,
+      phone:
+        input.phone === undefined ? (existing?.phone ?? null) : input.phone || null,
+      placeId:
+        input.placeId === undefined ? (existing?.placeId ?? null) : input.placeId || null,
       description:
         input.description === undefined
           ? (existing?.description ?? null)
@@ -1040,12 +1057,19 @@ export { migrateCrm } from "./migrate.ts";
 import { prompts } from "./ask-ai.ts";
 import { DealWon, manifest } from "./index.ts";
 import { migrateCrm } from "./migrate.ts";
-export const serverPlugin: ServerPlugin = {
-  manifest,
-  install: (context) => {
-    for (const prompt of prompts) context.prompts?.register("crm", prompt);
-    registerCrmActions(context.actions, context.attributes, context.bus, context);
-  },
-  migrate: migrateCrm,
-  migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-};
+export function createCrmServerPlugin(config: CrmConfig = {}): ServerPlugin {
+  return {
+    manifest,
+    install: (context) => {
+      for (const prompt of prompts) context.prompts?.register("crm", prompt);
+      registerCrmActions(context.actions, context.attributes, context.bus, {
+        ...context,
+        googlePlacesApiKey: config.googlePlacesApiKey,
+      });
+    },
+    migrate: migrateCrm,
+    migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
+  };
+}
+
+export const serverPlugin: ServerPlugin = createCrmServerPlugin();

@@ -3,6 +3,7 @@ import { rolePermissions } from "./role-permissions.ts";
 import { contractEvents } from "./events.ts";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
 import { createCaptureServerPlugin } from "@owneverything/mod-capture/server";
+import { createOutboundServerPlugin } from "@owneverything/mod-outbound/server";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
 import {
@@ -18,7 +19,7 @@ import {
   createPlatform as createHostPlatform,
   slackApprovalDeliveryPlugin,
 } from "@owneverything/host/server";
-import { serverPlugin as crm } from "@owneverything/mod-crm/server";
+import { createCrmServerPlugin } from "@owneverything/mod-crm/server";
 import { serverPlugin as projects } from "@owneverything/mod-projects/server";
 import { createSupportServerPlugin } from "@owneverything/mod-support/server";
 import { agentMailPlugin } from "@owneverything/mod-support/agentmail";
@@ -269,6 +270,10 @@ export function createDefaultPlugins(
     env["OWNEVERYTHING_INBOX_GMAIL_PUBSUB_TOPIC"]?.trim();
   const agentEncryptionKey =
     env["OWNEVERYTHING_AGENT_ENCRYPTION_KEY"]?.trim();
+  const outboundEncryptionKey =
+    env["OWNEVERYTHING_OUTBOUND_ENCRYPTION_KEY"]?.trim();
+  const googlePlacesApiKey =
+    env["OWNEVERYTHING_GOOGLE_PLACES_API_KEY"]?.trim();
   const rawPublicUrl = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
   const captureTokenSecret = resolveCaptureTokenSecret(env);
   const capturePublicBaseUrl = resolveCapturePublicBaseUrl(env);
@@ -293,7 +298,9 @@ export function createDefaultPlugins(
 
   return [
     ...corePlugins,
-    crm,
+    createCrmServerPlugin(
+      googlePlacesApiKey ? { googlePlacesApiKey } : undefined,
+    ),
     projects,
     // The role map lets the reply worker recheck a sender's grants (ADR 0080).
     createSupportServerPlugin({ rolePermissions }),
@@ -369,6 +376,10 @@ export function createDefaultPlugins(
       rolePermissions,
       ...(captureTokenSecret ? { tokenSecret: captureTokenSecret } : {}),
       ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
+    }),
+    createOutboundServerPlugin({
+      rolePermissions,
+      ...(outboundEncryptionKey ? { encryptionKey: outboundEncryptionKey } : {}),
     }),
     // Remote plugins (ADR 0044). The local subprocess adapter is for development
     // only and is NOT isolation.

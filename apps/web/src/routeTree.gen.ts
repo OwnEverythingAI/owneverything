@@ -38,6 +38,7 @@ import { Route as ApiOidcUserinfoRouteImport } from './routes/api.oidc.userinfo'
 import { Route as ApiSlackEventsRouteImport } from './routes/api.slack.events'
 import { Route as ApiSlackInteractionsRouteImport } from './routes/api.slack.interactions'
 import { Route as PFSlugRouteImport } from './routes/p.f.$slug'
+import { Route as WebhooksEmailOutboundRouteImport } from './routes/webhooks.email.outbound'
 import { Route as ApiCalendarFeedsTokenRouteImport } from './routes/api.calendar.feeds.$token'
 import { Route as ApiInboxGmailPushRouteImport } from './routes/api.inbox.gmail.push'
 import { Route as ApiInboxGoogleCallbackRouteImport } from './routes/api.inbox.google.callback'
@@ -201,6 +202,11 @@ const PFSlugRoute = PFSlugRouteImport.update({
   path: '/p/f/$slug',
   getParentRoute: () => rootRouteImport,
 } as any)
+const WebhooksEmailOutboundRoute = WebhooksEmailOutboundRouteImport.update({
+  id: '/webhooks/email/outbound',
+  path: '/webhooks/email/outbound',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiCalendarFeedsTokenRoute = ApiCalendarFeedsTokenRouteImport.update({
   id: '/api/calendar/feeds/$token',
   path: '/api/calendar/feeds/$token',
@@ -290,6 +296,7 @@ export interface FileRoutesByFullPath {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
+  '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
@@ -332,6 +339,7 @@ export interface FileRoutesByTo {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
+  '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
@@ -375,6 +383,7 @@ export interface FileRoutesById {
   '/api/slack/events': typeof ApiSlackEventsRoute
   '/api/slack/interactions': typeof ApiSlackInteractionsRoute
   '/p/f/$slug': typeof PFSlugRouteWithChildren
+  '/webhooks/email/outbound': typeof WebhooksEmailOutboundRoute
   '/api/calendar/feeds/$token': typeof ApiCalendarFeedsTokenRoute
   '/api/inbox/gmail/push': typeof ApiInboxGmailPushRoute
   '/api/inbox/google/callback': typeof ApiInboxGoogleCallbackRoute
@@ -419,6 +428,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/p/f/$slug'
+    | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
@@ -461,6 +471,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/p/f/$slug'
+    | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
@@ -503,6 +514,7 @@ export interface FileRouteTypes {
     | '/api/slack/events'
     | '/api/slack/interactions'
     | '/p/f/$slug'
+    | '/webhooks/email/outbound'
     | '/api/calendar/feeds/$token'
     | '/api/inbox/gmail/push'
     | '/api/inbox/google/callback'
@@ -544,6 +556,7 @@ export interface RootRouteChildren {
   ApiSlackEventsRoute: typeof ApiSlackEventsRoute
   ApiSlackInteractionsRoute: typeof ApiSlackInteractionsRoute
   PFSlugRoute: typeof PFSlugRouteWithChildren
+  WebhooksEmailOutboundRoute: typeof WebhooksEmailOutboundRoute
   ApiCalendarFeedsTokenRoute: typeof ApiCalendarFeedsTokenRoute
   ApiInboxGmailPushRoute: typeof ApiInboxGmailPushRoute
   ApiInboxGoogleCallbackRoute: typeof ApiInboxGoogleCallbackRoute
@@ -758,6 +771,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PFSlugRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/webhooks/email/outbound': {
+      id: '/webhooks/email/outbound'
+      path: '/webhooks/email/outbound'
+      fullPath: '/webhooks/email/outbound'
+      preLoaderRoute: typeof WebhooksEmailOutboundRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/calendar/feeds/$token': {
       id: '/api/calendar/feeds/$token'
       path: '/api/calendar/feeds/$token'
@@ -920,6 +940,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSlackEventsRoute: ApiSlackEventsRoute,
   ApiSlackInteractionsRoute: ApiSlackInteractionsRoute,
   PFSlugRoute: PFSlugRouteWithChildren,
+  WebhooksEmailOutboundRoute: WebhooksEmailOutboundRoute,
   ApiCalendarFeedsTokenRoute: ApiCalendarFeedsTokenRoute,
   ApiInboxGmailPushRoute: ApiInboxGmailPushRoute,
   ApiInboxGoogleCallbackRoute: ApiInboxGoogleCallbackRoute,

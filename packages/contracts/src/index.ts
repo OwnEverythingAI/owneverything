@@ -70,4 +70,5 @@ export {
   SuppressionReplayPort,
   type SuppressionReplayAdapter,
 } from "./suppressions.ts";
+export * from "./outbound.ts";
 export * from "./catalog/index.ts";

@@ -182,6 +182,7 @@ export const SERVICE_ONLY_PERMISSIONS: readonly string[] = [
   "capture:confirm",
   "suppression:reconcile",
   "email:dispatch",
+  "outbound:run",
 ];
 
 /**
@@ -212,7 +213,7 @@ export function defaultRolePermissions(
         "team:manage", "configuration:publish",
         "agents:manage", "agent:manage", "app:manage", "approval:read", "approval:manage", "memory:configure",
         "inbox:manage", "support:manage", "billing:manage", "broadcasts:manage", "ops:configure", "github:configure", "remote-plugins:manage",
-        "remote-plugins:read", "audit:read", "email:manage",
+        "outbound:manage", "remote-plugins:read", "audit:read", "email:manage",
       ].includes(permission),
   );
   const viewer = editor.filter(

@@ -22,6 +22,13 @@
       "when": 1796690060090,
       "tag": "0002_colossal_zeigeist",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797132186480,
+      "tag": "0003_redundant_darkstar",
+      "breakpoints": true
     }
   ]
 }

@@ -34,6 +34,7 @@ import { corePlugins, createPlatform as createHostPlatform } from "@owneverythin
 import { createAgentsServerPlugin } from "@owneverything/mod-agents/server";
 import { createCalendarServerPlugin } from "@owneverything/mod-calendar/server";
 import { serverPlugin as crm } from "@owneverything/mod-crm/server";
+import { createOutboundServerPlugin } from "@owneverything/mod-outbound/server";
 import { createRemotePluginsServerPlugin } from "@owneverything/mod-remote-plugins/server";
 import { externalToolExecutions } from "@owneverything/mod-remote-plugins/schema";
 import { createSupportServerPlugin } from "@owneverything/mod-support/server";
@@ -150,6 +151,8 @@ test(
         env: {
           ...process.env,
           OWNEVERYTHING_AGENT_ENCRYPTION_KEY: "",
+          OWNEVERYTHING_OUTBOUND_ENCRYPTION_KEY: "",
+          OWNEVERYTHING_GOOGLE_PLACES_API_KEY: "",
           OWNEVERYTHING_INBOX_ENCRYPTION_KEY: "",
           OWNEVERYTHING_INBOX_GOOGLE_CLIENT_ID: "",
           OWNEVERYTHING_INBOX_GOOGLE_CLIENT_SECRET: "",
@@ -185,6 +188,7 @@ test(
         "crm:enrich",
         "inbox:mailbox-sync",
         "memory:slack-reply",
+        "outbound:sequence-dispatch",
         "remote-plugins:external-app-webhooks",
         "remote-plugins:external-tool-executions",
         "remote-plugins:remote-runs",
@@ -228,6 +232,9 @@ test(
     const capture = statuses.find((s) => s.plugin === "capture");
     assert.equal(capture?.enabled, false);
     assert.equal(capture?.ready, false);
+    const outboundWorker = statuses.find((s) => s.plugin === "outbound");
+    assert.equal(outboundWorker?.enabled, false);
+    assert.equal(outboundWorker?.ready, false);
   },
 );
 
@@ -1136,6 +1143,86 @@ test(
       queries.reset();
       await sleep(500);
       assert.equal(queries.getCount(), 0, "post-reconcile email-reconcile must return to 0 idle DB queries");
+    } finally {
+      await platform.close();
+    }
+  },
+);
+
+test(
+  "outbound:sequence-dispatch issues zero DB queries while idle in event-driven mode",
+  skipWithoutDatabase(),
+  async () => {
+    const organizationId = randomUUID();
+    const encryptionKey = randomBytes(32).toString("base64");
+    const mockOutboundAdapter: EmailOutbound = {
+      provider: "agentmail",
+      async send() {
+        return {
+          status: "sent",
+          providerMessageId: `<msg-${randomUUID()}@out.example.test>`,
+          internetMessageId: `<msg-${randomUUID()}@out.example.test>`,
+          providerThreadId: `thr-${randomUUID()}`,
+        };
+      },
+    };
+    const mailPortPlugin: ServerPlugin = {
+      manifest: {
+        name: "test-outbound-mail-idle",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [EmailOutboundPort.key],
+      },
+      install({ ports }) {
+        ports.provide(
+          "test-outbound-mail-idle",
+          EmailOutboundPort,
+          mockOutboundAdapter,
+        );
+      },
+    };
+    const platform = createHostPlatform(
+      process.env["DATABASE_URL"]!,
+      [
+        ...corePlugins,
+        crm,
+        mailPortPlugin,
+        createOutboundServerPlugin({ rolePermissions, encryptionKey }),
+      ],
+      { pollIntervalMs: 60_000 },
+    );
+    const queries = instrumentClientQueries(platform.db);
+    try {
+      await platform.migrate();
+      await enableApps(platform, organizationId, ["crm", "outbound"]);
+      await createMember(platform, organizationId, "owner", {
+        rolePermissions,
+      });
+      await platform.db.delete(coreSchema.outbox);
+
+      platform.events.start({ mode: "event-driven" });
+      platform.workers.start(organizationId, { mode: "event-driven" });
+
+      const statuses = await platform.workers.inspect(organizationId);
+      const outboundLoop = statuses.find(
+        (s) => s.plugin === "outbound" && s.id === "sequence-dispatch",
+      );
+      assert.equal(outboundLoop?.enabled, true);
+      assert.equal(outboundLoop?.ready, true);
+
+      await sleep(250);
+      queries.reset();
+      await sleep(1000);
+      assert.equal(
+        queries.getCount(),
+        0,
+        "enabled outbound:sequence-dispatch must issue 0 DB queries while idle",
+      );
     } finally {
       await platform.close();
     }
