@@ -4,7 +4,7 @@ import {
   type AppId,
   type CustomModuleSummary,
 } from "@owneverything/contracts";
-import type { Principal } from "@owneverything/core";
+import type { OutboxMode, Principal } from "@owneverything/core";
 import { listEnabledAppIds, listEnabledCustomModules } from "@owneverything/core";
 import {
   createAuth,
@@ -54,20 +54,48 @@ export function createWorkspace(
   };
 }
 
+export type OutboxAndWorkerMode = "off" | OutboxMode;
+
+/**
+ * Resolves the embedded outbox and worker scheduling mode from environment variables:
+ * - `OWNEVERYTHING_EMBEDDED_WORKER=0` disables the embedded worker (`"off"`).
+ * - `OWNEVERYTHING_OUTBOX_MODE=poll` forces `"poll"` mode even when `OWNEVERYTHING_EMBEDDED_WORKER=1`.
+ * - `OWNEVERYTHING_OUTBOX_MODE=event-driven` or `OWNEVERYTHING_EMBEDDED_WORKER=1` selects `"event-driven"`.
+ * - Bare self-host with both unset defaults to `"poll"` so multi-process CLI writers never strand outbox rows.
+ */
+export function resolveOutboxAndWorkerMode(
+  env: NodeJS.ProcessEnv,
+): OutboxAndWorkerMode {
+  if (env["OWNEVERYTHING_EMBEDDED_WORKER"] === "0") {
+    return "off";
+  }
+  if (env["OWNEVERYTHING_OUTBOX_MODE"] === "poll") {
+    return "poll";
+  }
+  if (
+    env["OWNEVERYTHING_OUTBOX_MODE"] === "event-driven" ||
+    env["OWNEVERYTHING_EMBEDDED_WORKER"] === "1"
+  ) {
+    return "event-driven";
+  }
+  return "poll";
+}
+
 let workspace: Workspace | undefined;
 export function getWorkspace() {
   if (workspace === undefined) {
     workspace = createWorkspace(process.env, configuredServerHost());
     if (workspace) {
       const platform = workspace.platform;
-      if (process.env["OWNEVERYTHING_EMBEDDED_WORKER"] !== "0") {
-        platform.events.start({ mode: "event-driven" });
+      const workerMode = resolveOutboxAndWorkerMode(process.env);
+      if (workerMode !== "off") {
+        platform.events.start({ mode: workerMode });
         platform.jobs.start(workspace.config.organizationId, {
-          mode: "event-driven",
+          mode: workerMode,
         });
         if (process.env["OWNEVERYTHING_EMBEDDED_WORKER_LOOPS"] !== "0") {
           platform.workers.start(workspace.config.organizationId, {
-            mode: "event-driven",
+            mode: workerMode,
           });
         }
       }

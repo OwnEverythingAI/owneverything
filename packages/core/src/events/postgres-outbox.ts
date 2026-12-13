@@ -87,6 +87,7 @@ export class PostgresOutboxEventBus implements EventBus {
   #drainRequestedWhileDraining = false;
   #pendingRetryCheck = false;
   #sawFailureInLastDrain = false;
+  #warnedAntiSpin = false;
 
   constructor(db: Db, options: OutboxOptions = {}) {
     this.#db = db;
@@ -230,6 +231,7 @@ export class PostgresOutboxEventBus implements EventBus {
     this.#drainRequestedWhileDraining = false;
     this.#pendingRetryCheck = false;
     this.#notifyScheduled = false;
+    this.#warnedAntiSpin = false;
     if (this.#bootTimer) {
       clearTimeout(this.#bootTimer);
       this.#bootTimer = undefined;
@@ -368,6 +370,9 @@ export class PostgresOutboxEventBus implements EventBus {
 
           try {
             processed = await this.drain();
+            if (processed > 0) {
+              this.#warnedAntiSpin = false;
+            }
           } catch (error) {
             transientError = true;
             console.error(
@@ -443,11 +448,18 @@ export class PostgresOutboxEventBus implements EventBus {
           const targetMs = nextAt.getTime();
           if (targetMs <= nowMs) {
             if (processed === 0 && consecutiveZeroDueLoops >= 1) {
+              if (!this.#warnedAntiSpin) {
+                this.#warnedAntiSpin = true;
+                console.warn(
+                  "Outbox event-driven cycle saw due rows with 0 processed across consecutive loops; backing off to retry timer",
+                );
+              }
               this.#armRetryTimer(nowMs + Math.max(25, this.#opts.pollIntervalMs));
               break;
             }
             consecutiveZeroDueLoops =
               processed === 0 ? consecutiveZeroDueLoops + 1 : 0;
+            checkPendingRetries = true;
             continue;
           }
 

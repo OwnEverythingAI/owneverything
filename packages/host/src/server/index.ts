@@ -9,7 +9,9 @@ export { createPlatform, type Platform } from "./platform.ts";
 export {
   createWorkspace,
   getWorkspace,
+  resolveOutboxAndWorkerMode,
   workspaceStatus,
+  type OutboxAndWorkerMode,
   type Workspace,
   type WorkspaceStatus,
 } from "./workspace.ts";

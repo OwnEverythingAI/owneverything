@@ -2,6 +2,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
   ClaimApprovalCheckpointResumeResult,
   ClaimPairedScheduledRunsResult,
@@ -34,6 +35,7 @@ import {
   type ServerPlugin,
 } from "@owneverything/core";
 import { workspacePlugin } from "@owneverything/core/workspace";
+import { serviceId } from "./index.ts";
 import { scheduledJobs, scheduledRuns } from "./schema.ts";
 import {
   createAutomationsPlugin,
@@ -150,7 +152,15 @@ async function seedMember(
   };
 }
 
-function buildModuleHarness(scriptPlugin?: ServerPlugin) {
+function buildModuleHarness(
+  scriptPlugin?: ServerPlugin,
+  extraPlugins: readonly ServerPlugin[] = [],
+  grants: {
+    readonly owner: readonly string[];
+    readonly editor: readonly string[];
+    readonly viewer: readonly string[];
+  } = rolePermissions,
+) {
   const plugins = new PluginRegistry();
   const configurations = new ConfigurationRegistry();
   const actions = new ActionRegistry(plugins);
@@ -159,12 +169,13 @@ function buildModuleHarness(scriptPlugin?: ServerPlugin) {
   const ports = new PortRegistry(plugins);
   const workers = new WorkerLoopRegistry(plugins);
   const runtime = new ActionRuntime(db, actions, bus, ports);
-  const automations = createAutomationsPlugin({ rolePermissions });
+  const automations = createAutomationsPlugin({ rolePermissions: grants });
 
   for (const plugin of [
     workspacePlugin,
     automations,
     ...(scriptPlugin ? [scriptPlugin] : []),
+    ...extraPlugins,
   ]) {
     plugins.register(plugin.manifest);
     plugin.install({
@@ -388,6 +399,7 @@ test(
     const pairedRun = ScheduledJobRun.parse(
       await callAs(ownerA)("automations.schedule.trigger", { id: pairedJob.id }),
     );
+    assert.equal(pairedRun.leaseToken, null);
 
     // Viewer denied, Owner B & Editor see 0 on claimPaired, and list redacts prompt/scriptConfig for non-owners.
     await assert.rejects(
@@ -495,6 +507,7 @@ test(
       }),
     );
     assert.equal(pausedPaired.status, "paused_approval");
+    assert.equal(pausedPaired.leaseToken, null);
 
     const approved = WorkspaceApproval.parse(
       await callAs(ownerA)("workspace.approval.approve", {
@@ -534,6 +547,7 @@ test(
       }),
     );
     assert.equal(completed.status, "succeeded");
+    assert.equal(completed.leaseToken, null);
     assert.equal(completed.stdoutSummary, "Deployed successfully");
     // Non-owner cannot read paired stdoutSummary via runs list.
     const runsAsOwnerB = ScheduledJobRunList.parse(
@@ -911,5 +925,190 @@ test(
     );
     assert.equal(finished.status, "succeeded");
     assert.equal(finished.stdoutSummary, "All 3 steps finished");
+  },
+);
+
+test(
+  "scheduled jobs attribute agents.run.trigger with actor.automation and minimal grants, hide leaseToken outside claimPaired, and reject spoofed approvalId on fresh runs",
+  { skip },
+  async () => {
+    const capturedTriggers: Array<{
+      actor: Principal["actor"];
+      permissions: readonly string[];
+    }> = [];
+    const mockAgentsPlugin: ServerPlugin = {
+      manifest: {
+        name: "agents",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: ["agents:manage"],
+        publishes: [],
+        subscribes: [],
+        actions: ["agents.run.trigger"],
+      },
+      install({ actions }) {
+        actions.register("agents", {
+          name: "agents.run.trigger",
+          description: "Test agent run trigger",
+          permission: "agents:manage",
+          mutation: true,
+          riskTier: "external_effect",
+          input: z.strictObject({
+            agentId: z.string(),
+            triggerKind: z.string(),
+            promptContext: z.string(),
+            triggerRef: z.string().optional(),
+          }),
+          output: z.object({ id: z.string() }),
+          handler: async (_input, ctx) => {
+            capturedTriggers.push({
+              actor: ctx.actor,
+              permissions: ctx.permissions,
+            });
+            return { id: randomUUID() };
+          },
+        });
+      },
+    };
+
+    const grants = {
+      owner: [...rolePermissions.owner, "agents:manage"],
+      editor: rolePermissions.editor,
+      viewer: rolePermissions.viewer,
+    } as const;
+    const { runtime, ports } = buildModuleHarness(
+      undefined,
+      [mockAgentsPlugin],
+      grants,
+    );
+    const organizationId = `sched-hardening-${randomUUID()}`;
+    await setWorkspaceAppEnabled(db, organizationId, "automations", true);
+    await setWorkspaceAppEnabled(db, organizationId, "agents", true);
+
+    const owner = await seedMember(organizationId, "owner");
+    const ownerPrincipal: Principal = {
+      ...owner,
+      permissions: [...grants.owner],
+    };
+    const callAs =
+      (principal: Principal) => (name: string, input: unknown) =>
+        runtime.execute(name, input, principal, randomUUID());
+
+    // 1. Fresh paired_desktop run rejects spoofed approvalId with CONFLICT (no run.approvalId === null bypass).
+    const pairedAgentJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Paired Agent Trigger",
+        scheduleKind: "once",
+        delaySeconds: 300,
+        mode: "script",
+        executionTarget: "paired_desktop",
+        agentId: "agent:paired-check",
+        scriptConfig: { commandId: "paired-check" },
+      }),
+    );
+    const triggeredPaired = ScheduledJobRun.parse(
+      await callAs(ownerPrincipal)("automations.schedule.trigger", {
+        id: pairedAgentJob.id,
+      }),
+    );
+    assert.equal(triggeredPaired.leaseToken, null);
+
+    const claimed = ClaimPairedScheduledRunsResult.parse(
+      await callAs(ownerPrincipal)("automations.schedule.claimPaired", {}),
+    );
+    assert.equal(claimed.runs.length, 1);
+    const leaseToken = claimed.runs[0]!.run.leaseToken!;
+    assert.ok(leaseToken);
+
+    await assert.rejects(
+      callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+        runId: triggeredPaired.id,
+        leaseToken,
+        approvalId: randomUUID(),
+        exitCode: 0,
+        stdout: "Spoofed approval completion",
+      }),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Legitimate paired gatekeeper completion triggers agents.run.trigger with actor.automation + ["agents:manage"].
+    const pairedReported = ScheduledJobRun.parse(
+      await callAs(ownerPrincipal)("automations.schedule.reportPaired", {
+        runId: triggeredPaired.id,
+        leaseToken,
+        exitCode: 0,
+        stdout: "Anomaly detected",
+      }),
+    );
+    assert.equal(pairedReported.status, "succeeded");
+    assert.equal(pairedReported.leaseToken, null);
+    assert.ok(pairedReported.agentRunId);
+    assert.equal(capturedTriggers.length, 1);
+    assert.deepEqual(capturedTriggers[0]!.permissions, ["agents:manage"]);
+    assert.deepEqual(capturedTriggers[0]!.actor, {
+      kind: "user",
+      id: ownerPrincipal.actor.id,
+      automation: {
+        id: pairedAgentJob.id,
+        revisionId: `schedule:v${pairedAgentJob.version}`,
+      },
+    });
+
+    // 2. Cloud dispatch returns leaseToken: null, and triggerAgentForJob passes actor.automation + ["agents:manage"].
+    const cloudDispatchJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Cloud Dispatch Lease Check",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        mode: "agent",
+        executionTarget: "cloud",
+        agentId: "agent:cloud-dispatch",
+        prompt: "Check lease view",
+      }),
+    );
+    const workerPrincipal: Principal = {
+      organizationId,
+      actor: { kind: "service", id: serviceId },
+      permissions: ["automations:run"],
+    };
+    const dispatched = (await runtime.execute(
+      "automations.schedule.dispatch",
+      {},
+      workerPrincipal,
+      `dispatch-check:${randomUUID()}`,
+    )) as { claimedCount: number; cloudRuns: Array<{ run: ScheduledJobRun }> };
+    assert.equal(dispatched.claimedCount, 1);
+    assert.equal(dispatched.cloudRuns.length, 1);
+    assert.equal(dispatched.cloudRuns[0]!.run.scheduleId, cloudDispatchJob.id);
+    assert.equal(dispatched.cloudRuns[0]!.run.leaseToken, null);
+
+    // Run a second cloud agent job through runScheduledJobsOnce -> triggerAgentForJob.
+    const cloudAgentJob = ScheduledJob.parse(
+      await callAs(ownerPrincipal)("automations.schedule.create", {
+        name: "Cloud Agent Trigger",
+        scheduleKind: "once",
+        runAt: new Date(Date.now() - 5000).toISOString(),
+        mode: "agent",
+        executionTarget: "cloud",
+        agentId: "agent:cloud-runner",
+        prompt: "Run cloud check",
+      }),
+    );
+    const worked = await runScheduledJobsOnce(
+      { db, runtime, ports, grants },
+      organizationId,
+    );
+    assert.equal(worked, true);
+    assert.equal(capturedTriggers.length, 2);
+    assert.deepEqual(capturedTriggers[1]!.permissions, ["agents:manage"]);
+    assert.deepEqual(capturedTriggers[1]!.actor, {
+      kind: "user",
+      id: ownerPrincipal.actor.id,
+      automation: {
+        id: cloudAgentJob.id,
+        revisionId: `schedule:v${cloudAgentJob.version}`,
+      },
+    });
   },
 );

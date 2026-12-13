@@ -176,7 +176,10 @@ export function scheduledJobView(row: ScheduledJobRow): ScheduledJob {
   };
 }
 
-export function scheduledRunView(row: ScheduledRunRow): ScheduledJobRun {
+export function scheduledRunView(
+  row: ScheduledRunRow,
+  includeLeaseToken = false,
+): ScheduledJobRun {
   return {
     id: row.id,
     scheduleId: row.scheduleId,
@@ -191,7 +194,7 @@ export function scheduledRunView(row: ScheduledRunRow): ScheduledJobRun {
     exitCode: row.exitCode ?? null,
     stdoutSummary: row.stdoutSummary ?? null,
     error: row.error ?? null,
-    leaseToken: row.leaseToken ?? null,
+    leaseToken: includeLeaseToken ? (row.leaseToken ?? null) : null,
     leaseExpiresAt: row.leaseExpiresAt ?? null,
     startedAt: row.startedAt ?? null,
     finishedAt: row.finishedAt ?? null,
@@ -1307,7 +1310,7 @@ export function installScheduledJobActions(options: {
           );
         if (!jobRow) continue;
         claimed.push({
-          run: scheduledRunView(updatedRun),
+          run: scheduledRunView(updatedRun, true),
           job: scheduledJobView(jobRow),
         });
       }
@@ -1382,34 +1385,46 @@ export function installScheduledJobActions(options: {
 
       if (
         input.approvalId !== undefined &&
-        run.approvalId !== null &&
         input.approvalId !== run.approvalId
       ) {
         if (!input.pausedForApproval) {
           throw new ActionError(
             "CONFLICT",
-            "approvalId does not match the paused run's checkpoint approvalId",
+            "approvalId does not match the run's checkpoint approvalId",
           );
         }
-        const [prevApproval] = await ctx.tx
-          .select({
-            status: workspaceApprovals.status,
-            checkpointState: workspaceApprovals.checkpointState,
-          })
-          .from(workspaceApprovals)
-          .where(
-            and(
-              eq(workspaceApprovals.organizationId, ctx.organizationId),
-              eq(workspaceApprovals.id, run.approvalId),
-            ),
-          );
-        if (
-          prevApproval?.status !== "approved" ||
-          prevApproval.checkpointState !== "resumed"
-        ) {
+        if (run.status === "paused_approval") {
+          if (run.approvalId === null) {
+            throw new ActionError(
+              "CONFLICT",
+              "approvalId does not match the paused run's checkpoint approvalId",
+            );
+          }
+          const [prevApproval] = await ctx.tx
+            .select({
+              status: workspaceApprovals.status,
+              checkpointState: workspaceApprovals.checkpointState,
+            })
+            .from(workspaceApprovals)
+            .where(
+              and(
+                eq(workspaceApprovals.organizationId, ctx.organizationId),
+                eq(workspaceApprovals.id, run.approvalId),
+              ),
+            );
+          if (
+            prevApproval?.status !== "approved" ||
+            prevApproval.checkpointState !== "resumed"
+          ) {
+            throw new ActionError(
+              "CONFLICT",
+              "approvalId does not match the paused run's checkpoint approvalId",
+            );
+          }
+        } else if (run.approvalId !== null) {
           throw new ActionError(
             "CONFLICT",
-            "approvalId does not match the paused run's checkpoint approvalId",
+            "approvalId does not match the run's checkpoint approvalId",
           );
         }
       }
@@ -1585,8 +1600,15 @@ export function installScheduledJobActions(options: {
                   },
                   {
                     organizationId: ctx.organizationId,
-                    actor: { kind: "user", id: job.responsibleMemberId },
-                    permissions: [...memberPermissions],
+                    actor: {
+                      kind: "user",
+                      id: job.responsibleMemberId,
+                      automation: {
+                        id: job.id,
+                        revisionId: `schedule:v${job.version}`,
+                      },
+                    },
+                    permissions: ["agents:manage"],
                     tx: sp,
                   },
                 ),
@@ -2194,8 +2216,15 @@ export async function runScheduledJobsOnce(
       },
       {
         organizationId,
-        actor: { kind: "user", id: job.responsibleMemberId },
-        permissions: [...permissions],
+        actor: {
+          kind: "user",
+          id: job.responsibleMemberId,
+          automation: {
+            id: job.id,
+            revisionId: `schedule:v${job.version}`,
+          },
+        },
+        permissions: ["agents:manage"],
       },
       `schedule-agent:${run.id}`,
     )) as { id: string };

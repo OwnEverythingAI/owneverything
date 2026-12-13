@@ -83,7 +83,7 @@ modified applied SQL or a database ahead of the supplied code fails preflight.
 No automatic down migrations or uninstall deletion. Keep a tested backup/build
 pair and prefer forward fixes. See [plugin upgrades](plugins.md#upgrade-checklist).
 
-The web process runs the unified worker (outbox, scheduled jobs, and enabled-app loops) embedded by default. For a dedicated worker process, set `OWNEVERYTHING_EMBEDDED_WORKER=0` on the web process and run the same composition with `pnpm worker`. See [worker operations](projects-and-onboarding.md#deployment-and-worker-operations).
+The web process runs the unified worker (outbox, scheduled jobs, and enabled-app loops) embedded by default unless `OWNEVERYTHING_EMBEDDED_WORKER=0`. Docker Compose (`deploy/docker-compose.yml`) and managed single-tenant Fly Machines set `OWNEVERYTHING_EMBEDDED_WORKER=1`, which enables single-writer `"event-driven"` mode (zero idle DB queries). Bare self-hosted Node processes where both `OWNEVERYTHING_EMBEDDED_WORKER` and `OWNEVERYTHING_OUTBOX_MODE` are unset default to `"poll"` mode so multi-process CLI writers (`pnpm crm`, `pnpm mcp`, seed scripts) never strand outbox writes; set `OWNEVERYTHING_OUTBOX_MODE=poll` to force polling even when `OWNEVERYTHING_EMBEDDED_WORKER=1`, or `OWNEVERYTHING_OUTBOX_MODE=event-driven` to opt in explicitly. For a dedicated worker process, set `OWNEVERYTHING_EMBEDDED_WORKER=0` on the web process and run the same composition with `pnpm worker`. See [worker operations](projects-and-onboarding.md#deployment-and-worker-operations).
 
 Support uses the same app, database, and worker composition. Apply its module-owned
 migration before deploying; see the [Support deployment guide](support.md#deployment-and-validation).
