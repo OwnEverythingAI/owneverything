@@ -4,6 +4,7 @@ import { contractEvents } from "./events.ts";
 import { createAutomationsPlugin } from "@owneverything/mod-automations/server";
 import { createCaptureServerPlugin } from "@owneverything/mod-capture/server";
 import { createOutboundServerPlugin } from "@owneverything/mod-outbound/server";
+import { createStudioServerPlugin } from "@owneverything/mod-studio/server";
 import { createInboxServerPlugin } from "@owneverything/mod-inbox/server";
 import { gmailInboxPlugin } from "@owneverything/mod-inbox/gmail";
 import {
@@ -470,6 +471,10 @@ export function createDefaultPlugins(
     createOutboundServerPlugin({
       rolePermissions,
       ...(outboundEncryptionKey ? { encryptionKey: outboundEncryptionKey } : {}),
+    }),
+    createStudioServerPlugin({
+      rolePermissions,
+      ...(capturePublicBaseUrl ? { publicBaseUrl: capturePublicBaseUrl } : {}),
     }),
     // Remote plugins (ADR 0044). The local subprocess adapter is for development
     // only and is NOT isolation.

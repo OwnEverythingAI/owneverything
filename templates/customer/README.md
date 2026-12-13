@@ -231,6 +231,19 @@ To add Capture (public lead forms, double opt-in, and UTM attribution):
    `OWNEVERYTHING_TRUST_REAL_IP=1`, or `OWNEVERYTHING_TRUST_FORWARDED_FOR=1`
    when running behind a reverse proxy to enable per-IP rate-limit buckets.
 
+To add Studio (memory-grounded drafting, editorial calendar, UTM builder, manual export, and reviewed memory learnings):
+
+1. Add `"@owneverything/mod-studio": "workspace:*"` (or the exact platform
+   version) to `package.json`.
+2. Append `createStudioServerPlugin({ rolePermissions, publicBaseUrl })` from
+   `@owneverything/mod-studio/server` to `plugins` in `src/composition/server.ts`.
+   Grant `studio:read` to every role, and `studio:write` and `studio:promote`
+   to owners and editors.
+3. Append `webModule` from `@owneverything/mod-studio/web` in
+   `src/composition/web.ts`; add `"studio"` and `events` from
+   `@owneverything/mod-studio` to `src/composition/installation.ts` and
+   `scripts/api-snapshot.ts`.
+
 ## Independent plugin packages
 
 For separately released plugins, use `plugins.json` and `pnpm plugins prepare`

@@ -15,6 +15,7 @@ import { events as billing } from "@owneverything/mod-billing";
 import { events as broadcasts } from "@owneverything/mod-broadcasts";
 import { events as capture } from "@owneverything/mod-capture";
 import { events as outbound } from "@owneverything/mod-outbound";
+import { events as studio } from "@owneverything/mod-studio";
 
 export const installationOptions: InstallationOptions = {
   enabledModules: [
@@ -36,6 +37,7 @@ export const installationOptions: InstallationOptions = {
     "remote-plugins",
     "billing",
     "broadcasts",
+    "studio",
     "team",
   ],
   events: [
@@ -55,5 +57,6 @@ export const installationOptions: InstallationOptions = {
     ...broadcasts,
     ...capture,
     ...outbound,
+    ...studio,
   ],
 };

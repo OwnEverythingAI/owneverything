@@ -156,6 +156,8 @@ const TARGET_RECORD_ID_KEYS = [
   "batchId",
   "audienceId",
   "broadcastSenderId",
+  "promotionId",
+  "draftId",
 ] as const;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

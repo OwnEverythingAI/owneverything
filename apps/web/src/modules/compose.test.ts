@@ -12,6 +12,7 @@ import { webModule as github } from "@owneverything/mod-github/web";
 import { webModule as billing } from "@owneverything/mod-billing/web";
 import { webModule as broadcasts } from "@owneverything/mod-broadcasts/web";
 import { webModule as outbound } from "@owneverything/mod-outbound/web";
+import { webModule as studio } from "@owneverything/mod-studio/web";
 import { composeModules } from "@owneverything/host/compose";
 
 test("record sections extend another module's panel, compose without that module and reject duplicates", () => {
@@ -63,8 +64,9 @@ test("each built-in module can run alone, together, or neither", () => {
     [billing],
     [broadcasts],
     [outbound],
+    [studio],
     [team],
-    [crm, projects, support, documents, messaging, billing, broadcasts, outbound, team],
+    [crm, projects, support, documents, messaging, billing, broadcasts, outbound, studio, team],
   ]) {
     const composed = composeModules(modules);
     assert.deepEqual(
@@ -345,6 +347,7 @@ test("the reference composition and its stylesheets import cleanly in Node", asy
     "automations",
     "capture",
     "outbound",
+    "studio",
     "remote-plugins",
   ])
     assert.ok(names.includes(name), `${name} is composed`);

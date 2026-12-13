@@ -75,8 +75,9 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "billing",
     "broadcasts",
     "outbound",
+    "studio",
   ]);
-  assert.equal(APP_CATALOG.length, 18);
+  assert.equal(APP_CATALOG.length, 19);
   for (const id of STARTER_APP_IDS) {
     const entry = getAppCatalogEntry(id);
     assert.ok(entry);
@@ -159,6 +160,8 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "ops.defaultSourceKey",
     "outbound.defaultSendWindowTz",
     "projects.defaultKeyPrefix",
+    "studio.defaultTimeZone",
+    "studio.defaultUtmSource",
     "support.defaultSlaHours",
   ]);
   for (const entry of APP_CATALOG) {
@@ -276,6 +279,55 @@ test("broadcasts safeDefault validation accepts valid defaults and rejects non-s
     { appId: "broadcasts" as const, clearKeys: ["emailApiKey"] },
     { appId: "broadcasts" as const, defaults: { unsubscribeSigningSecret: "secret-val" } },
     { appId: "broadcasts" as const, clearKeys: ["unsubscribeSigningSecret"] },
+  ]) {
+    assert.throws(
+      () => validateSafeDefaultsInput(bad),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      JSON.stringify(bad),
+    );
+  }
+});
+
+test("studio safeDefault validation accepts valid defaults and rejects non-safe fields and invalid values", () => {
+  assert.doesNotThrow(() => {
+    validateSafeDefaultValue("studio", "defaultTimeZone", "UTC");
+    validateSafeDefaultValue("studio", "defaultTimeZone", "America/New_York");
+    validateSafeDefaultValue("studio", "defaultUtmSource", "newsletter");
+    validateSafeDefaultValue("studio", "defaultUtmSource", "linkedin-organic");
+    validateSafeDefaultsInput({
+      appId: "studio",
+      defaults: {
+        defaultTimeZone: "Europe/London",
+        defaultUtmSource: "weekly_digest",
+      },
+    });
+    validateSafeDefaultsInput({
+      appId: "studio",
+      clearKeys: ["defaultTimeZone", "defaultUtmSource"],
+    });
+  });
+
+  for (const [key, value] of [
+    ["defaultTimeZone", ""],
+    ["defaultTimeZone", "Not/A_Zone"],
+    ["defaultUtmSource", ""],
+    ["defaultUtmSource", "   "],
+    ["defaultUtmSource", "with spaces"],
+    ["defaultUtmSource", "line\nbreak"],
+    ["defaultUtmSource", "null\0byte"],
+    ["defaultUtmSource", "x".repeat(121)],
+    ["defaultUtmSource", 123 as never],
+  ] as const) {
+    assert.throws(
+      () => validateSafeDefaultValue("studio", key, value),
+      (err: unknown) => err instanceof ActionError && err.code === "INVALID_INPUT",
+      `${key}=${String(value)}`,
+    );
+  }
+
+  for (const bad of [
+    { appId: "studio" as const, defaults: { allowedLandingHosts: "example.com" } },
+    { appId: "studio" as const, clearKeys: ["allowedLandingHosts"] },
   ]) {
     assert.throws(
       () => validateSafeDefaultsInput(bad),
@@ -454,11 +506,11 @@ test(
         permissions,
       });
 
-      // 1. Fresh org defaults: 4 starter enabled, 14 catalog disabled (including remote-plugins, capture, billing, broadcasts, and outbound).
+      // 1. Fresh org defaults: 4 starter enabled, 15 catalog disabled (including remote-plugins, capture, billing, broadcasts, outbound, and studio).
       const initial = z
         .array(WorkspaceAppView)
         .parse(await runtime.execute("workspace.app.list", {}, asUser(ownerId)));
-      assert.equal(initial.length, 18);
+      assert.equal(initial.length, 19);
       assert.deepEqual(
         initial.filter((a) => a.enabled).map((a) => a.id),
         ["projects", "documents", "memory", "agents"],
