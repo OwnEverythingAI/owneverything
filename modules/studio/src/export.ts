@@ -187,7 +187,9 @@ function renderMarkdownExport(draft: StudioDraftRecord): string {
     for (const ref of draft.memoryRefs) {
       const singleLineExcerpt = ref.excerpt.replace(/\s+/g, " ").trim();
       lines.push(
-        `- [${ref.kind}] ${ref.title} (v${ref.version}): ${singleLineExcerpt}`,
+        singleLineExcerpt
+          ? `- [${ref.kind}] ${ref.title} (v${ref.version}): ${singleLineExcerpt}`
+          : `- [${ref.kind}] ${ref.title} (v${ref.version})`,
       );
     }
   }

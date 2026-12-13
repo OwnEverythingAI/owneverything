@@ -10,6 +10,7 @@ import {
   ExportStudioDraftResult,
   ListMemoryEntriesResult,
   ListStudioCalendarResult,
+  ListStudioDraftsResult,
   MemoryEntry,
   MemoryResult,
   PendingApprovalOutcome,
@@ -230,12 +231,14 @@ test(
           },
         }),
       );
-      await asOwner("memory.brief.approve", {
-        id: thread.id,
-        expectedVersion: savedBrief.version,
-        sourceVersion: thread.sourceVersion,
-        agentId: allowedAgentId,
-      });
+      const approvedBrief = MemoryResult.parse(
+        await asOwner("memory.brief.approve", {
+          id: thread.id,
+          expectedVersion: savedBrief.version,
+          sourceVersion: thread.sourceVersion,
+          agentId: allowedAgentId,
+        }),
+      );
 
       const asAllowedAgent = call(
         f.platform,
@@ -417,7 +420,105 @@ test(
         }),
       );
       assert.equal(draft.memoryRefs.length, 2);
+      assert.equal(draft.memoryRefs[1]?.excerpt, "");
       assert.equal(draft.utmUrl, utmLink.builtUrl);
+
+      // Blocked agent (without access to allowedAgentId's brief) receives redacted brief across get/list/calendar/export
+      const blockedGet = StudioDraftRecord.parse(
+        await asBlockedAgent("studio.draft.get", { id: draft.id }),
+      );
+      assert.equal(
+        blockedGet.memoryRefs[0]?.title,
+        "Enterprise buyers ask for auditability",
+      );
+      assert.equal(
+        blockedGet.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(blockedGet.memoryRefs[1]?.excerpt, "");
+
+      const blockedList = ListStudioDraftsResult.parse(
+        await asBlockedAgent("studio.draft.list", { channel: "x" }),
+      );
+      assert.equal(
+        blockedList.rows[0]?.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(blockedList.rows[0]?.memoryRefs[1]?.excerpt, "");
+
+      const blockedCalendar = ListStudioCalendarResult.parse(
+        await asBlockedAgent("studio.calendar.list", {
+          startAt: "2026-12-01T00:00:00Z",
+          endAt: "2026-12-31T23:59:59Z",
+        }),
+      );
+      assert.equal(
+        blockedCalendar.scheduled[0]?.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(blockedCalendar.scheduled[0]?.memoryRefs[1]?.excerpt, "");
+
+      for (const fmt of ["markdown", "json"] as const) {
+        const blockedExport = ExportStudioDraftResult.parse(
+          await asBlockedAgent("studio.draft.export", {
+            id: draft.id,
+            format: fmt,
+          }),
+        );
+        assert.equal(
+          blockedExport.content.includes("Q4 Capture + Studio Brief"),
+          false,
+        );
+        assert.equal(
+          blockedExport.content.includes("Explain UTM attribution end to end."),
+          false,
+        );
+        assert.ok(
+          blockedExport.content.includes("Restricted memory reference"),
+        );
+      }
+
+      // Principal with studio:read but WITHOUT memory:read sees ALL memoryRefs redacted
+      const asStudioOnlyViewer = call(f.platform, {
+        organizationId: f.organizationId,
+        actor: viewer.principal.actor,
+        permissions: ["studio:read"],
+      });
+      const studioOnlyGet = StudioDraftRecord.parse(
+        await asStudioOnlyViewer("studio.draft.get", { id: draft.id }),
+      );
+      assert.equal(
+        studioOnlyGet.memoryRefs[0]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(studioOnlyGet.memoryRefs[0]?.excerpt, "");
+      assert.equal(
+        studioOnlyGet.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(studioOnlyGet.memoryRefs[1]?.excerpt, "");
+      for (const fmt of ["markdown", "json"] as const) {
+        const studioOnlyExport = ExportStudioDraftResult.parse(
+          await asStudioOnlyViewer("studio.draft.export", {
+            id: draft.id,
+            format: fmt,
+          }),
+        );
+        assert.equal(
+          studioOnlyExport.content.includes(
+            "Enterprise buyers ask for auditability",
+          ),
+          false,
+        );
+        assert.equal(
+          studioOnlyExport.content.includes("Prospects convert 2x faster"),
+          false,
+        );
+        assert.equal(
+          studioOnlyExport.content.includes("Q4 Capture + Studio Brief"),
+          false,
+        );
+      }
 
       // Invalid timezone / missing scheduledFor fails INVALID_INPUT
       await expectActionError(
@@ -727,6 +828,24 @@ test(
           ),
         );
       assert.equal(dbPromotion?.status, "promoted");
+
+      // Revoking the brief via memory.brief.revoke causes studio.draft.get to redact the revoked brief snapshot
+      await asOwner("memory.brief.revoke", {
+        id: thread.id,
+        expectedVersion: approvedBrief.version,
+      });
+      const draftAfterRevoke = StudioDraftRecord.parse(
+        await asOwner("studio.draft.get", { id: draft.id }),
+      );
+      assert.equal(
+        draftAfterRevoke.memoryRefs[0]?.title,
+        "Enterprise buyers ask for auditability",
+      );
+      assert.equal(
+        draftAfterRevoke.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(draftAfterRevoke.memoryRefs[1]?.excerpt, "");
     } finally {
       await f.close();
     }

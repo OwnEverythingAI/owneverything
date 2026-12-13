@@ -50,7 +50,10 @@ import {
 } from "@owneverything/core";
 import { exportDraft } from "./export.ts";
 import { events, manifest, studioEvents } from "./index.ts";
-import { resolveMemorySnapshots } from "./memory-grounding.ts";
+import {
+  redactUnauthorizedMemoryRefs,
+  resolveMemorySnapshots,
+} from "./memory-grounding.ts";
 import { migrateStudio } from "./migrate.ts";
 import {
   studioCampaigns,
@@ -1053,7 +1056,13 @@ export function createStudioServerPlugin(
             );
           }
 
-          const record = toStudioDraftRecord(updated);
+          const rawRecord = toStudioDraftRecord(updated);
+          const record =
+            input.memoryRefs === undefined
+              ? (
+                  await redactUnauthorizedMemoryRefs(actions, ctx, [rawRecord])
+                )[0]!
+              : rawRecord;
           await bus.publish(
             {
               id: randomUUID(),
@@ -1099,7 +1108,10 @@ export function createStudioServerPlugin(
           if (!row) {
             throw new ActionError("NOT_FOUND", "Studio draft not found");
           }
-          return toStudioDraftRecord(row);
+          const [redacted] = await redactUnauthorizedMemoryRefs(actions, ctx, [
+            toStudioDraftRecord(row),
+          ]);
+          return redacted!;
         },
       });
 
@@ -1134,8 +1146,13 @@ export function createStudioServerPlugin(
             .orderBy(asc(studioDrafts.id))
             .limit(input.limit + 1);
           const page = rows.slice(0, input.limit);
+          const redactedRows = await redactUnauthorizedMemoryRefs(
+            actions,
+            ctx,
+            page.map(toStudioDraftRecord),
+          );
           return {
-            rows: page.map(toStudioDraftRecord),
+            rows: redactedRows,
             nextAfter: rows.length > input.limit ? page.at(-1)!.id : null,
           };
         },
@@ -1186,7 +1203,8 @@ export function createStudioServerPlugin(
                   : ne(studioDrafts.status, "archived"),
               ),
             )
-            .orderBy(asc(studioDrafts.scheduledFor), asc(studioDrafts.id));
+            .orderBy(asc(studioDrafts.scheduledFor), asc(studioDrafts.id))
+            .limit(500);
 
           const unscheduledRows = input.includeUnscheduled
             ? await ctx.tx
@@ -1215,9 +1233,13 @@ export function createStudioServerPlugin(
                 .limit(50)
             : [];
 
+          const combined = await redactUnauthorizedMemoryRefs(actions, ctx, [
+            ...scheduledRows.map(toStudioDraftRecord),
+            ...unscheduledRows.map(toStudioDraftRecord),
+          ]);
           return {
-            scheduled: scheduledRows.map(toStudioDraftRecord),
-            unscheduled: unscheduledRows.map(toStudioDraftRecord),
+            scheduled: combined.slice(0, scheduledRows.length),
+            unscheduled: combined.slice(scheduledRows.length),
           };
         },
       });
@@ -1245,7 +1267,10 @@ export function createStudioServerPlugin(
           if (!row) {
             throw new ActionError("NOT_FOUND", "Studio draft not found");
           }
-          return exportDraft(toStudioDraftRecord(row), input.format);
+          const [redacted] = await redactUnauthorizedMemoryRefs(actions, ctx, [
+            toStudioDraftRecord(row),
+          ]);
+          return exportDraft(redacted!, input.format);
         },
       });
 
@@ -1315,24 +1340,26 @@ export function createStudioServerPlugin(
             );
           }
 
-          const record = toStudioDraftRecord(updated);
+          const [record] = await redactUnauthorizedMemoryRefs(actions, ctx, [
+            toStudioDraftRecord(updated),
+          ]);
           await bus.publish(
             {
               id: randomUUID(),
               type: "studio.draft.exported",
               organizationId: ctx.organizationId,
               actor: ctx.actor,
-              aggregateId: record.id,
+              aggregateId: record!.id,
               occurredAt: now.toISOString(),
               payload: {
-                id: record.id,
-                channel: record.channel,
-                version: record.version,
+                id: record!.id,
+                channel: record!.channel,
+                version: record!.version,
               },
             },
             { tx: ctx.tx },
           );
-          return record;
+          return record!;
         },
       });
 

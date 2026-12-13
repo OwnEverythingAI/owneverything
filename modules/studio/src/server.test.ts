@@ -294,6 +294,17 @@ function createMemoryTestHarness() {
       briefs.set(id, brief);
       return brief;
     },
+    revokeBrief(id: string) {
+      const brief = briefs.get(id);
+      if (brief) {
+        brief.approved = false;
+        brief.approvedSourceVersion = null;
+        brief.approvedBy = null;
+        brief.approvedAt = null;
+        brief.agentId = null;
+        brief.version += 1;
+      }
+    },
     entriesForOrg(organizationId: string) {
       return [...entries.values()].filter(
         (e) => e.organizationId === organizationId,
@@ -960,6 +971,96 @@ test(
       assert.equal(scheduledA.memoryRefs[0]?.title, "Win-Loss Insight");
       assert.equal(scheduledA.memoryRefs[0]?.version, 3);
       assert.equal(scheduledA.memoryRefs[1]?.title, "Agent A Brief");
+      assert.equal(scheduledA.memoryRefs[1]?.excerpt, "");
+
+      // Unauthorized agent (agent-b) sees entry unredacted but Agent A's brief redacted across get/list/calendar/export
+      const asAgentB = call(
+        platform,
+        agentPrincipal(
+          organizationId,
+          ["studio:read", "studio:write", "memory:read"],
+          "agent-b",
+        ),
+      );
+      const agentBGet = StudioDraftRecord.parse(
+        await asAgentB("studio.draft.get", { id: scheduledA.id }),
+      );
+      assert.equal(agentBGet.memoryRefs[0]?.title, "Win-Loss Insight");
+      assert.equal(agentBGet.memoryRefs[1]?.title, "Restricted memory reference");
+      assert.equal(agentBGet.memoryRefs[1]?.excerpt, "");
+
+      const agentBList = ListStudioDraftsResult.parse(
+        await asAgentB("studio.draft.list", { channel: "x" }),
+      );
+      assert.equal(
+        agentBList.rows[0]?.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(agentBList.rows[0]?.memoryRefs[1]?.excerpt, "");
+
+      const agentBCalendar = ListStudioCalendarResult.parse(
+        await asAgentB("studio.calendar.list", {
+          startAt: "2026-12-01T00:00:00Z",
+          endAt: "2026-12-31T23:59:59Z",
+        }),
+      );
+      const calDraftB = agentBCalendar.scheduled.find(
+        (d) => d.id === scheduledA.id,
+      )!;
+      assert.equal(
+        calDraftB.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(calDraftB.memoryRefs[1]?.excerpt, "");
+
+      for (const fmt of ["markdown", "json"] as const) {
+        const expB = ExportStudioDraftResult.parse(
+          await asAgentB("studio.draft.export", {
+            id: scheduledA.id,
+            format: fmt,
+          }),
+        );
+        assert.equal(expB.content.includes("Agent A Brief"), false);
+        assert.equal(
+          expB.content.includes("Buyers want deterministic attribution"),
+          false,
+        );
+        assert.ok(expB.content.includes("Restricted memory reference"));
+      }
+
+      // Principal with studio:read but WITHOUT memory:read sees ALL memoryRefs redacted
+      const asStudioOnly = call(platform, {
+        organizationId,
+        actor: viewer.principal.actor,
+        permissions: ["studio:read"],
+      });
+      const studioOnlyGet = StudioDraftRecord.parse(
+        await asStudioOnly("studio.draft.get", { id: scheduledA.id }),
+      );
+      assert.equal(
+        studioOnlyGet.memoryRefs[0]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(studioOnlyGet.memoryRefs[0]?.excerpt, "");
+      assert.equal(
+        studioOnlyGet.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(studioOnlyGet.memoryRefs[1]?.excerpt, "");
+      for (const fmt of ["markdown", "json"] as const) {
+        const expOnly = ExportStudioDraftResult.parse(
+          await asStudioOnly("studio.draft.export", {
+            id: scheduledA.id,
+            format: fmt,
+          }),
+        );
+        assert.equal(expOnly.content.includes("Win-Loss Insight"), false);
+        assert.equal(
+          expOnly.content.includes("clear setup timelines"),
+          false,
+        );
+        assert.equal(expOnly.content.includes("Agent A Brief"), false);
+      }
 
       const scheduledEarlier = StudioDraftRecord.parse(
         await asOwner("studio.draft.create", {
@@ -1105,6 +1206,18 @@ test(
       assert.ok(
         outboxAfterMark.some((e) => e.type === "studio.draft.exported"),
       );
+
+      // Revoking the brief causes studio.draft.get to redact the revoked brief snapshot even for owner
+      memory.revokeBrief(briefForAgentA.id);
+      const afterRevoke = StudioDraftRecord.parse(
+        await asOwner("studio.draft.get", { id: scheduledA.id }),
+      );
+      assert.equal(afterRevoke.memoryRefs[0]?.title, "Win-Loss Insight");
+      assert.equal(
+        afterRevoke.memoryRefs[1]?.title,
+        "Restricted memory reference",
+      );
+      assert.equal(afterRevoke.memoryRefs[1]?.excerpt, "");
     } finally {
       await close();
     }
