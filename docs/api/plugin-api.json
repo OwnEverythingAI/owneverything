@@ -25968,6 +25968,18 @@
             "maxLength": 200,
             "type": "string"
           },
+          "dispatchId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -26095,6 +26107,18 @@
                 "code": {
                   "maxLength": 200,
                   "type": "string"
+                },
+                "dispatchId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "id": {
                   "format": "uuid",
@@ -28428,47 +28452,71 @@
     "broadcasts.suppression.syncWorkspace": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "additionalProperties": false,
-        "properties": {
-          "matchKind": {
-            "enum": [
-              "address",
-              "domain"
+        "anyOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "sourceEventId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "suppressionId": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "sourceEventId",
+              "suppressionId"
             ],
-            "type": "string"
+            "type": "object"
           },
-          "reason": {
-            "maxLength": 120,
-            "minLength": 1,
-            "type": "string"
-          },
-          "scope": {
-            "enum": [
-              "marketing_all",
-              "broadcast",
-              "outbound"
+          {
+            "additionalProperties": false,
+            "properties": {
+              "matchKind": {
+                "enum": [
+                  "address",
+                  "domain"
+                ],
+                "type": "string"
+              },
+              "reason": {
+                "maxLength": 120,
+                "minLength": 1,
+                "type": "string"
+              },
+              "scope": {
+                "enum": [
+                  "marketing_all",
+                  "broadcast",
+                  "outbound"
+                ],
+                "type": "string"
+              },
+              "sourceEventId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "targetNormalized": {
+                "maxLength": 320,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "matchKind",
+              "reason",
+              "scope",
+              "sourceEventId",
+              "targetNormalized"
             ],
-            "type": "string"
-          },
-          "sourceEventId": {
-            "maxLength": 200,
-            "minLength": 1,
-            "type": "string"
-          },
-          "targetNormalized": {
-            "maxLength": 320,
-            "minLength": 1,
-            "type": "string"
+            "type": "object"
           }
-        },
-        "required": [
-          "matchKind",
-          "reason",
-          "scope",
-          "sourceEventId",
-          "targetNormalized"
-        ],
-        "type": "object"
+        ]
       },
       "mutation": true,
       "output": {

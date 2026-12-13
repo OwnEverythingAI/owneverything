@@ -178,6 +178,17 @@ export const broadcastConsentRecords = pgTable(
   ],
 );
 
+export interface FrozenBroadcastAudience {
+  id: string;
+  topicKey: string;
+  crmListId: string | null;
+  crmFilterJson: z.infer<typeof CrmFilterGroup> | null;
+  geoFilterJson: BroadcastGeoFilter | null;
+  tagFilterJson: BroadcastTagFilter | null;
+  captureFormSlugs: string[];
+  requireDoubleOptIn: boolean;
+}
+
 export const broadcastCampaigns = pgTable(
   "broadcast_campaigns",
   {
@@ -202,6 +213,9 @@ export const broadcastCampaigns = pgTable(
       .default({}),
     audienceSnapshotJson: jsonb("audience_snapshot_json").$type<
       SegmentedRecipientCandidate[] | null
+    >(),
+    frozenAudienceJson: jsonb("frozen_audience_json").$type<
+      FrozenBroadcastAudience | null
     >(),
     status: text("status")
       .$type<BroadcastCampaignStatus>()

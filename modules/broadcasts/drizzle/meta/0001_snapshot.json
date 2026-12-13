@@ -1,5 +1,5 @@
 {
-  "id": "dffc44c3-bc6e-4fb6-b303-e12a06626326",
+  "id": "77bdc4a1-9e67-4586-ba3c-dc1a541c286e",
   "prevId": "593cb8ce-20bd-497e-95cf-454860450e74",
   "version": "7",
   "dialect": "postgresql",
@@ -266,6 +266,12 @@
         },
         "audience_snapshot_json": {
           "name": "audience_snapshot_json",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "frozen_audience_json": {
+          "name": "frozen_audience_json",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

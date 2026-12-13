@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, asc, count, desc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -95,6 +95,7 @@ import {
   broadcastSenders,
   broadcastSuppressions,
   broadcastWebhookEvents,
+  type FrozenBroadcastAudience,
 } from "./schema.ts";
 import {
   prepareSegmentationSnapshot,
@@ -102,6 +103,7 @@ import {
 } from "./segmentation.ts";
 import {
   broadcastsConfiguration,
+  buildFrozenAudienceSnapshot,
   computeCampaignDeliveryCounts,
   eventPublisher,
   findBroadcastSenderForCampaign,
@@ -119,6 +121,7 @@ import {
   presentSuppression,
   presentWebhookEvent,
   resolveCampaignAudience,
+  resolveCampaignAudienceConfig,
   resolveSegmentedAudienceCandidatesInTx,
   revokeConsentRecordsInTx,
   snapshotCampaignDeliveriesInTx,
@@ -290,13 +293,19 @@ const SyncCaptureConfirmedInput = z.strictObject({
   emailNormalized: z.string().trim().min(3).max(320),
 });
 
-const SyncWorkspaceSuppressionInput = z.strictObject({
-  matchKind: z.enum(["address", "domain"]),
-  targetNormalized: z.string().trim().min(1).max(320),
-  scope: z.enum(["marketing_all", "broadcast", "outbound"]),
-  reason: z.string().trim().min(1).max(120),
-  sourceEventId: z.string().trim().min(1).max(200),
-});
+const SyncWorkspaceSuppressionInput = z.union([
+  z.strictObject({
+    suppressionId: z.uuid(),
+    sourceEventId: z.string().trim().min(1).max(200),
+  }),
+  z.strictObject({
+    matchKind: z.enum(["address", "domain"]),
+    targetNormalized: z.string().trim().min(1).max(320),
+    scope: z.enum(["marketing_all", "broadcast", "outbound"]),
+    reason: z.string().trim().min(1).max(120),
+    sourceEventId: z.string().trim().min(1).max(200),
+  }),
+]);
 
 const CaptureConfirmedEventPayload = z.strictObject({
   submissionId: z.string().min(1),
@@ -539,12 +548,35 @@ async function assertBroadcastSendPrerequisites(
   return fromEmail;
 }
 
+function buildBroadcastApprovalPreviewBody(campaign: CampaignRow): string {
+  const rawMarkdown = campaign.bodyMarkdown.trim();
+  const rawText = campaign.bodyText?.trim() ?? null;
+  if (campaign.bodyHtml !== null) {
+    const parts = [
+      `HTML body:\n${campaign.bodyHtml}`,
+      `Markdown body:\n${campaign.bodyMarkdown}`,
+    ];
+    if (rawText !== null && rawText !== rawMarkdown) {
+      parts.push(`Plain-text alternative:\n${rawText}`);
+    }
+    return parts.join("\n\n");
+  }
+  if (rawText !== null && rawText !== rawMarkdown) {
+    return `HTML (rendered from Markdown):\n${rawMarkdown}\n\nPlain-text alternative:\n${rawText}`;
+  }
+  return campaign.bodyMarkdown;
+}
+
 function buildCampaignApprovalSummary(
   campaign: CampaignRow,
   actionLabel: string,
   extraFields: Array<{ label: string; value: string }>,
   warning: string | null,
 ): ApprovalSummary {
+  const excerptSource =
+    campaign.bodyHtml !== null
+      ? buildBroadcastApprovalPreviewBody(campaign)
+      : campaign.bodyMarkdown;
   return {
     record: { module: "broadcasts", type: "campaign", id: campaign.id },
     fields: [
@@ -553,19 +585,10 @@ function buildCampaignApprovalSummary(
       { label: "Subject", value: campaign.subject.slice(0, 500) },
       ...extraFields,
     ],
-    excerpt: campaign.bodyMarkdown.slice(0, 1500),
-    excerptCut: campaign.bodyMarkdown.length > 1500,
+    excerpt: excerptSource.slice(0, 1500),
+    excerptCut: excerptSource.length > 1500,
     warning: warning ? warning.slice(0, 300) : null,
   };
-}
-
-function buildBroadcastApprovalPreviewBody(campaign: CampaignRow): string {
-  const rawMarkdown = campaign.bodyMarkdown.trim();
-  const rawText = campaign.bodyText?.trim() ?? null;
-  if (rawText !== null && rawText !== rawMarkdown) {
-    return `HTML (rendered from Markdown):\n${rawMarkdown}\n\nPlain-text alternative:\n${rawText}`;
-  }
-  return campaign.bodyMarkdown;
 }
 
 function isBroadcastDisabledError(err: unknown): boolean {
@@ -1426,13 +1449,52 @@ export function createBroadcastsServerPlugin(
         mutation: true,
         riskTier: "internal_write",
         agentInvocable: true,
+        alwaysRequireAgentApproval: true,
         input: RecordBroadcastConsent,
         output: BroadcastConsentRecordView,
         touches: (_, out) => [
           { module: "broadcasts", type: "consent_record", id: out.id },
         ],
-        authorize: async (_, ctx) => requireMemberWriter(ctx),
+        authorize: async (input, ctx) => {
+          await requireMemberWriter(ctx);
+          if (
+            ctx.actor.kind !== "service" &&
+            ((input.proofKind as string) === "capture_doi" ||
+              input.sourceModule?.trim().toLowerCase() === "capture")
+          ) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Only the capture sync service can record capture_doi consent",
+            );
+          }
+        },
+        approvalSummary: async (input) => ({
+          record: null,
+          fields: [
+            { label: "Action", value: "Record broadcast consent" },
+            { label: "Email", value: normalizeEmail(input.email).slice(0, 500) },
+            { label: "Topic", value: input.topicKey.slice(0, 500) },
+            { label: "Proof kind", value: input.proofKind },
+            {
+              label: "Consent source",
+              value: input.consentSource.slice(0, 500),
+            },
+          ],
+          excerpt: null,
+          excerptCut: false,
+          warning: null,
+        }),
         handler: async (input, ctx) => {
+          if (
+            ctx.actor.kind !== "service" &&
+            ((input.proofKind as string) === "capture_doi" ||
+              input.sourceModule?.trim().toLowerCase() === "capture")
+          ) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Only the capture sync service can record capture_doi consent",
+            );
+          }
           const now = nowDate();
           const email = normalizeEmail(input.email);
           const { row } = await upsertConsentRecordInTx(ctx.tx, bus, {
@@ -1614,46 +1676,87 @@ export function createBroadcastsServerPlugin(
           }
         },
         handler: async (input, ctx) => {
+          let matchKind: "address" | "domain";
+          let targetNormalized: string;
+          let scope: "marketing_all" | "broadcast" | "outbound";
+          let reason: string;
+
+          if ("suppressionId" in input) {
+            let suppression: z.infer<typeof ContactSuppression> | null = null;
+            try {
+              suppression = ContactSuppression.nullable().parse(
+                await actions.invoke(
+                  "workspace.suppression.get",
+                  { id: input.suppressionId },
+                  ctx,
+                ),
+              );
+            } catch (err) {
+              if (err instanceof ActionError && err.code === "NOT_FOUND") {
+                return { revokedCount: 0, mirroredAddress: false };
+              }
+              throw err;
+            }
+            if (!suppression || suppression.revokedAt !== null) {
+              return { revokedCount: 0, mirroredAddress: false };
+            }
+            if (
+              suppression.scope !== "marketing_all" &&
+              suppression.scope !== "broadcast"
+            ) {
+              return { revokedCount: 0, mirroredAddress: false };
+            }
+            matchKind = suppression.matchKind;
+            targetNormalized = suppression.targetNormalized;
+            scope = suppression.scope;
+            reason = suppression.reason;
+          } else {
+            matchKind = input.matchKind;
+            targetNormalized = input.targetNormalized;
+            scope = input.scope;
+            reason = input.reason;
+          }
+
           const now = nowDate();
           await acquireEmailRecipientLock(
             ctx.tx,
             ctx.organizationId,
-            input.targetNormalized,
+            targetNormalized,
           );
           const { revokedCount } = await revokeConsentRecordsInTx(
             ctx.tx,
             bus,
             {
               organizationId: ctx.organizationId,
-              matchKind: input.matchKind,
-              target: input.targetNormalized,
-              reason: `workspace_suppression_${input.reason}`,
+              matchKind,
+              target: targetNormalized,
+              reason: `workspace_suppression_${reason}`,
               actor: ctx.actor,
               now,
-              recordMarkerIfNone: input.matchKind === "address",
+              recordMarkerIfNone: matchKind === "address",
             },
           );
 
           let mirroredAddress = false;
           if (
-            input.matchKind === "address" &&
-            EmailAddress.safeParse(input.targetNormalized).success
+            matchKind === "address" &&
+            EmailAddress.safeParse(targetNormalized).success
           ) {
             const mappedReason =
-              input.reason === "hard_bounce"
+              reason === "hard_bounce"
                 ? ("hard_bounce" as const)
-                : input.reason === "complaint"
+                : reason === "complaint"
                   ? ("complaint" as const)
-                  : input.reason === "manual_dnc"
+                  : reason === "manual_dnc"
                     ? ("manual" as const)
                     : ("unsubscribe" as const);
             const { row, alreadyExisted } = await upsertBroadcastSuppressionInTx(
               ctx.tx,
               {
                 organizationId: ctx.organizationId,
-                email: input.targetNormalized,
+                email: targetNormalized,
                 reason: mappedReason,
-                source: `workspace_suppression:${input.scope}`,
+                source: `workspace_suppression:${scope}`,
                 campaignId: null,
                 createdBy: null,
                 now,
@@ -1929,14 +2032,14 @@ export function createBroadcastsServerPlugin(
             audienceId?: string | null;
             topicKey?: string;
             audienceSnapshotJson?: null;
-            audienceEvaluatedAt?: null;
+            frozenAudienceJson?: null;
           } = {};
           if (input.audienceId !== undefined) {
             if (input.audienceId === null) {
               nextAudiencePatch = {
                 audienceId: null,
                 audienceSnapshotJson: null,
-                audienceEvaluatedAt: null,
+                frozenAudienceJson: null,
               };
             } else {
               const audience = await loadAudience(
@@ -1950,7 +2053,7 @@ export function createBroadcastsServerPlugin(
                   ? { topicKey: audience.topicKey }
                   : {}),
                 audienceSnapshotJson: null,
-                audienceEvaluatedAt: null,
+                frozenAudienceJson: null,
               };
             }
           }
@@ -2065,7 +2168,7 @@ export function createBroadcastsServerPlugin(
       actions.register("broadcasts", {
         name: "broadcasts.campaign.prepareAudience",
         description:
-          "Run out-of-transaction CRM segmentation and store a frozen candidate snapshot on a draft/scheduled campaign.",
+          "Run out-of-transaction CRM segmentation and store a frozen candidate snapshot on a draft campaign.",
         permission: "broadcasts:write",
         mutation: true,
         riskTier: "internal_write",
@@ -2086,7 +2189,9 @@ export function createBroadcastsServerPlugin(
               ),
             )
             .limit(1);
-          if (!campaign || !campaign.audienceId) return null;
+          if (!campaign || campaign.status !== "draft" || !campaign.audienceId) {
+            return null;
+          }
           const [audience] = await db
             .select()
             .from(broadcastAudiences)
@@ -2116,7 +2221,7 @@ export function createBroadcastsServerPlugin(
         authorize: async (_, ctx) => requireMemberWriter(ctx),
         handler: async (input, ctx) => {
           const current = await loadCampaign(ctx, input.id, true);
-          if (current.status !== "draft" && current.status !== "scheduled") {
+          if (current.status !== "draft") {
             throw new ActionError(
               "CONFLICT",
               `Cannot prepare audience for campaign in status "${current.status}"`,
@@ -2241,30 +2346,32 @@ export function createBroadcastsServerPlugin(
             .returning();
 
           if (current.audienceId) {
-            const audience = await loadAudience(
+            const audience = await resolveCampaignAudienceConfig(
               ctx.tx,
               ctx.organizationId,
-              current.audienceId,
+              current,
             );
-            const resolved = await resolveSegmentedAudienceCandidatesInTx(
-              ctx.tx,
-              ctx.organizationId,
-              audience,
-              input.candidates,
-            );
-            await ctx.tx
-              .update(broadcastAudiences)
-              .set({
-                estimatedCount: resolved.eligible.length,
-                lastEvaluatedAt: evaluatedAt,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(broadcastAudiences.organizationId, ctx.organizationId),
-                  eq(broadcastAudiences.id, audience.id),
-                ),
+            if (audience) {
+              const resolved = await resolveSegmentedAudienceCandidatesInTx(
+                ctx.tx,
+                ctx.organizationId,
+                audience,
+                input.candidates,
               );
+              await ctx.tx
+                .update(broadcastAudiences)
+                .set({
+                  estimatedCount: resolved.eligible.length,
+                  lastEvaluatedAt: evaluatedAt,
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(broadcastAudiences.organizationId, ctx.organizationId),
+                    eq(broadcastAudiences.id, audience.id),
+                  ),
+                );
+            }
           }
 
           const campaignAfterSave = saved!;
@@ -2389,16 +2496,11 @@ export function createBroadcastsServerPlugin(
           if (!campaign || !campaign.audienceId || campaign.audienceSnapshotJson) {
             return null;
           }
-          const [audience] = await db
-            .select()
-            .from(broadcastAudiences)
-            .where(
-              and(
-                eq(broadcastAudiences.organizationId, organizationId),
-                eq(broadcastAudiences.id, campaign.audienceId),
-              ),
-            )
-            .limit(1);
+          const audience = await resolveCampaignAudienceConfig(
+            db,
+            organizationId,
+            campaign,
+          ).catch(() => null);
           if (!audience) return null;
           return prepareSegmentationSnapshot({
             execute,
@@ -2447,12 +2549,17 @@ export function createBroadcastsServerPlugin(
           const campaign = await loadCampaign(ctx, input.id);
           let sendableText = "0";
           if (campaign.audienceId) {
-            const audience = await loadAudience(
+            const audience = await resolveCampaignAudienceConfig(
+              ctx.tx,
+              ctx.organizationId,
+              campaign,
+            );
+            const liveAudience = await loadAudience(
               ctx.tx,
               ctx.organizationId,
               campaign.audienceId,
-            );
-            if (campaign.audienceSnapshotJson) {
+            ).catch(() => null);
+            if (audience && campaign.audienceSnapshotJson) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
@@ -2461,7 +2568,7 @@ export function createBroadcastsServerPlugin(
               );
               sendableText = String(resolved.eligible.length);
             } else {
-              sendableText = `~${audience.estimatedCount} (segmented)`;
+              sendableText = `~${liveAudience?.estimatedCount ?? 0} (segmented)`;
             }
           } else {
             const audience = await resolveCampaignAudience(
@@ -2513,12 +2620,27 @@ export function createBroadcastsServerPlugin(
           );
           let recipientSummary = "";
           if (campaign.audienceId) {
-            const audience = await loadAudience(
+            const audience = await resolveCampaignAudienceConfig(
+              ctx.tx,
+              ctx.organizationId,
+              campaign,
+            );
+            const liveAudience = await loadAudience(
               ctx.tx,
               ctx.organizationId,
               campaign.audienceId,
-            );
-            recipientSummary = `~${audience.estimatedCount} segmented recipients · scheduled ${input.scheduledAt}`;
+            ).catch(() => null);
+            if (audience && campaign.audienceSnapshotJson) {
+              const resolved = await resolveSegmentedAudienceCandidatesInTx(
+                ctx.tx,
+                ctx.organizationId,
+                audience,
+                campaign.audienceSnapshotJson,
+              );
+              recipientSummary = `${resolved.eligible.length} sendable recipients (${resolved.suppressedCount} suppressed) · scheduled ${input.scheduledAt}`;
+            } else {
+              recipientSummary = `~${liveAudience?.estimatedCount ?? 0} segmented recipients · scheduled ${input.scheduledAt}`;
+            }
           } else {
             const audience = await resolveCampaignAudience(
               ctx.tx,
@@ -2572,6 +2694,23 @@ export function createBroadcastsServerPlugin(
             throw new ActionError("INVALID_INPUT", "Invalid scheduledAt timestamp");
           }
 
+          let frozenAudiencePatch: {
+            frozenAudienceJson?: FrozenBroadcastAudience;
+            topicKey?: string;
+          } = {};
+          if (current.audienceId && !current.frozenAudienceJson) {
+            const audience = await loadAudience(
+              ctx.tx,
+              ctx.organizationId,
+              current.audienceId,
+            );
+            const frozen = buildFrozenAudienceSnapshot(audience);
+            frozenAudiencePatch = {
+              frozenAudienceJson: frozen,
+              topicKey: frozen.topicKey,
+            };
+          }
+
           const prepared = ctx.prepared as SegmentationSnapshotResult | null;
           const now = nowDate();
           const [updated] = await ctx.tx
@@ -2582,6 +2721,7 @@ export function createBroadcastsServerPlugin(
               pausedAt: null,
               sentByActorKind: actor.kind,
               sentByActorId: actor.id,
+              ...frozenAudiencePatch,
               ...(prepared && current.audienceId && !current.audienceSnapshotJson
                 ? {
                     audienceSnapshotJson: [...prepared.candidates],
@@ -2651,16 +2791,11 @@ export function createBroadcastsServerPlugin(
           if (!campaign || !campaign.audienceId || campaign.audienceSnapshotJson) {
             return null;
           }
-          const [audience] = await db
-            .select()
-            .from(broadcastAudiences)
-            .where(
-              and(
-                eq(broadcastAudiences.organizationId, organizationId),
-                eq(broadcastAudiences.id, campaign.audienceId),
-              ),
-            )
-            .limit(1);
+          const audience = await resolveCampaignAudienceConfig(
+            db,
+            organizationId,
+            campaign,
+          ).catch(() => null);
           if (!audience) return null;
           return prepareSegmentationSnapshot({
             execute,
@@ -2719,12 +2854,17 @@ export function createBroadcastsServerPlugin(
           const campaign = await loadCampaign(ctx, input.id);
           let recipientsSummary = "0 sendable";
           if (campaign.audienceId) {
-            const audience = await loadAudience(
+            const audience = await resolveCampaignAudienceConfig(
+              ctx.tx,
+              ctx.organizationId,
+              campaign,
+            );
+            const liveAudience = await loadAudience(
               ctx.tx,
               ctx.organizationId,
               campaign.audienceId,
-            );
-            if (campaign.audienceSnapshotJson) {
+            ).catch(() => null);
+            if (audience && campaign.audienceSnapshotJson) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
@@ -2733,7 +2873,7 @@ export function createBroadcastsServerPlugin(
               );
               recipientsSummary = `${resolved.eligible.length} sendable (${resolved.suppressedCount} suppressed, ${resolved.missingConsentCount} unconfirmed)`;
             } else {
-              recipientsSummary = `~${audience.estimatedCount} segmented`;
+              recipientsSummary = `~${liveAudience?.estimatedCount ?? 0} segmented`;
             }
           } else {
             const audience = await resolveCampaignAudience(
@@ -2793,12 +2933,17 @@ export function createBroadcastsServerPlugin(
           );
           let recipientSummary = "";
           if (campaign.audienceId) {
-            const audience = await loadAudience(
+            const audience = await resolveCampaignAudienceConfig(
+              ctx.tx,
+              ctx.organizationId,
+              campaign,
+            );
+            const liveAudience = await loadAudience(
               ctx.tx,
               ctx.organizationId,
               campaign.audienceId,
-            );
-            if (campaign.audienceSnapshotJson) {
+            ).catch(() => null);
+            if (audience && campaign.audienceSnapshotJson) {
               const resolved = await resolveSegmentedAudienceCandidatesInTx(
                 ctx.tx,
                 ctx.organizationId,
@@ -2807,7 +2952,7 @@ export function createBroadcastsServerPlugin(
               );
               recipientSummary = `${resolved.eligible.length} sendable recipients (${resolved.suppressedCount} suppressed)`;
             } else {
-              recipientSummary = `~${audience.estimatedCount} segmented recipients`;
+              recipientSummary = `~${liveAudience?.estimatedCount ?? 0} segmented recipients`;
             }
           } else {
             const audience = await resolveCampaignAudience(
@@ -2870,15 +3015,37 @@ export function createBroadcastsServerPlugin(
           const now = nowDate();
           const prepared = ctx.prepared as SegmentationSnapshotResult | null;
           let workingCampaign: CampaignRow = current;
+
+          let frozenAudiencePatch: {
+            frozenAudienceJson?: FrozenBroadcastAudience;
+            topicKey?: string;
+          } = {};
+          if (current.audienceId && !current.frozenAudienceJson) {
+            const audience = await loadAudience(
+              ctx.tx,
+              ctx.organizationId,
+              current.audienceId,
+            );
+            const frozen = buildFrozenAudienceSnapshot(audience);
+            frozenAudiencePatch = {
+              frozenAudienceJson: frozen,
+              topicKey: frozen.topicKey,
+            };
+          }
+
           if (
-            prepared &&
-            current.audienceId &&
-            !current.audienceSnapshotJson
+            (prepared && current.audienceId && !current.audienceSnapshotJson) ||
+            frozenAudiencePatch.frozenAudienceJson
           ) {
             const [withSnapshot] = await ctx.tx
               .update(broadcastCampaigns)
               .set({
-                audienceSnapshotJson: [...prepared.candidates],
+                ...(prepared &&
+                current.audienceId &&
+                !current.audienceSnapshotJson
+                  ? { audienceSnapshotJson: [...prepared.candidates] }
+                  : {}),
+                ...frozenAudiencePatch,
                 updatedAt: now,
               })
               .where(
@@ -3200,23 +3367,58 @@ export function createBroadcastsServerPlugin(
             ctx.organizationId,
             current.id,
           );
-          const awaitingSnapshot =
-            current.audienceId !== null && current.audienceSnapshotJson === null;
-          const allDone =
-            !awaitingSnapshot &&
-            counts.recipientCount > 0 &&
-            counts.queuedCount === 0 &&
-            counts.sendingCount === 0;
-          const nextStatus = allDone
-            ? ("sent" as const)
-            : ("sending" as const);
           const now = nowDate();
+          let nextStatus: "scheduled" | "sending" | "sent";
+          if (counts.recipientCount === 0) {
+            if (
+              current.scheduledAt !== null &&
+              current.scheduledAt > now &&
+              current.startedAt === null
+            ) {
+              nextStatus = "scheduled";
+            } else {
+              nextStatus = "sending";
+            }
+          } else {
+            const awaitingSnapshot =
+              current.audienceId !== null &&
+              current.audienceSnapshotJson === null;
+            const allDone =
+              !awaitingSnapshot &&
+              counts.queuedCount === 0 &&
+              counts.sendingCount === 0;
+            nextStatus = allDone ? "sent" : "sending";
+          }
+
+          if (nextStatus === "sending") {
+            await ctx.tx
+              .update(broadcastDeliveries)
+              .set({
+                nextAttemptAt: now,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(broadcastDeliveries.organizationId, ctx.organizationId),
+                  eq(broadcastDeliveries.campaignId, current.id),
+                  eq(broadcastDeliveries.status, "queued"),
+                  inArray(broadcastDeliveries.errorCode, [
+                    "campaign_paused",
+                    "circuit_breaker",
+                  ]),
+                ),
+              );
+          }
 
           const [updated] = await ctx.tx
             .update(broadcastCampaigns)
             .set({
               status: nextStatus,
               pausedAt: null,
+              startedAt:
+                nextStatus === "scheduled"
+                  ? current.startedAt
+                  : (current.startedAt ?? now),
               sentAt: nextStatus === "sent" ? (current.sentAt ?? now) : null,
               sentByActorKind: actor.kind,
               sentByActorId: actor.id,
@@ -3249,29 +3451,43 @@ export function createBroadcastsServerPlugin(
           }
 
           const view = presentCampaign(updated);
-          await publish(
-            nextStatus === "sent"
-              ? "broadcasts.campaign.sent"
-              : "broadcasts.campaign.sending",
-            view.id,
-            nextStatus === "sent"
-              ? {
-                  campaignId: view.id,
-                  status: "sent",
-                  recipientCount: counts.recipientCount,
-                  sentCount: counts.sentCount,
-                  suppressedCount: counts.suppressedCount,
-                  failedCount: counts.failedCount,
-                  version: view.version,
-                }
-              : {
-                  campaignId: view.id,
-                  status: "sending",
-                  recipientCount: counts.recipientCount,
-                  version: view.version,
-                },
-            ctx,
-          );
+          if (nextStatus === "scheduled") {
+            await publish(
+              "broadcasts.campaign.scheduled",
+              view.id,
+              {
+                campaignId: view.id,
+                status: "scheduled",
+                scheduledAt: current.scheduledAt!.toISOString(),
+                version: view.version,
+              },
+              ctx,
+            );
+          } else {
+            await publish(
+              nextStatus === "sent"
+                ? "broadcasts.campaign.sent"
+                : "broadcasts.campaign.sending",
+              view.id,
+              nextStatus === "sent"
+                ? {
+                    campaignId: view.id,
+                    status: "sent",
+                    recipientCount: counts.recipientCount,
+                    sentCount: counts.sentCount,
+                    suppressedCount: counts.suppressedCount,
+                    failedCount: counts.failedCount,
+                    version: view.version,
+                  }
+                : {
+                    campaignId: view.id,
+                    status: "sending",
+                    recipientCount: counts.recipientCount,
+                    version: view.version,
+                  },
+              ctx,
+            );
+          }
           return view;
         },
       });
@@ -3801,6 +4017,82 @@ export function createBroadcastsServerPlugin(
             ...new Set(input.recipientEmails.map(normalizeEmail)),
           ].sort((a, b) => a.localeCompare(b));
 
+          // Fast path for ignored events (delivered/opened/soft bounces): dedupe in broadcast_webhook_events without heavy locks
+          if (input.kind === "ignored") {
+            const [insertedEvent] = await ctx.tx
+              .insert(broadcastWebhookEvents)
+              .values({
+                organizationId: ctx.organizationId,
+                id: randomUUID(),
+                provider: input.provider,
+                sourceEventId: input.sourceEventId,
+                eventType: input.eventType,
+                payloadHash: input.payloadHash,
+                recipientEmails,
+                providerMessageId: input.providerMessageId ?? null,
+                outcome: "ignored",
+                processedAt: now,
+              })
+              .onConflictDoNothing()
+              .returning();
+
+            if (!insertedEvent) {
+              const [existing] = await ctx.tx
+                .select({
+                  id: broadcastWebhookEvents.id,
+                  outcome: broadcastWebhookEvents.outcome,
+                })
+                .from(broadcastWebhookEvents)
+                .where(
+                  and(
+                    eq(
+                      broadcastWebhookEvents.organizationId,
+                      ctx.organizationId,
+                    ),
+                    or(
+                      and(
+                        eq(broadcastWebhookEvents.provider, input.provider),
+                        eq(
+                          broadcastWebhookEvents.sourceEventId,
+                          input.sourceEventId,
+                        ),
+                      ),
+                      eq(broadcastWebhookEvents.payloadHash, input.payloadHash),
+                    ),
+                  ),
+                )
+                .limit(1);
+              return {
+                ok: true as const,
+                duplicate: true,
+                outcome: existing?.outcome ?? ("ignored" as const),
+                webhookEventId: existing?.id ?? null,
+                suppressedCount: 0,
+                circuitBreakerTripped: false,
+              };
+            }
+
+            await publish(
+              "broadcasts.webhook.processed",
+              insertedEvent.id,
+              {
+                webhookEventId: insertedEvent.id,
+                provider: input.provider,
+                sourceEventId: input.sourceEventId,
+                outcome: "ignored",
+              },
+              ctx,
+            );
+            return {
+              ok: true as const,
+              duplicate: false,
+              outcome: "ignored" as const,
+              webhookEventId: insertedEvent.id,
+              suppressedCount: 0,
+              circuitBreakerTripped: false,
+            };
+          }
+
           // 1. Non-locking pre-reads to gather candidate deliveries & sender before acquiring locks
           const candidateDeliveries =
             input.providerMessageId && recipientEmails.length > 0
@@ -3846,8 +4138,58 @@ export function createBroadcastsServerPlugin(
                     )
                 : [];
 
+          // Always derive sender from delivery -> campaign first, falling back to input.senderId only if none exists
           let preSender: SenderRow | null = null;
-          if (input.senderId) {
+          if (candidateDeliveries.length > 0) {
+            const deliveryCampaignIds = [
+              ...new Set(candidateDeliveries.map((d) => d.campaignId)),
+            ].sort((a, b) => a.localeCompare(b));
+            for (const campId of deliveryCampaignIds) {
+              const [camp] = await ctx.tx
+                .select({
+                  broadcastSenderId: broadcastCampaigns.broadcastSenderId,
+                  fromEmail: broadcastCampaigns.fromEmail,
+                })
+                .from(broadcastCampaigns)
+                .where(
+                  and(
+                    eq(broadcastCampaigns.organizationId, ctx.organizationId),
+                    eq(broadcastCampaigns.id, campId),
+                  ),
+                )
+                .limit(1);
+              if (camp?.broadcastSenderId) {
+                const [s] = await ctx.tx
+                  .select()
+                  .from(broadcastSenders)
+                  .where(
+                    and(
+                      eq(broadcastSenders.organizationId, ctx.organizationId),
+                      eq(broadcastSenders.id, camp.broadcastSenderId),
+                    ),
+                  )
+                  .limit(1);
+                if (s) {
+                  preSender = s;
+                  break;
+                }
+              } else if (camp?.fromEmail) {
+                const s = await findBroadcastSenderForCampaign(
+                  ctx.tx,
+                  ctx.organizationId,
+                  {
+                    broadcastSenderId: camp.broadcastSenderId,
+                    fromEmail: camp.fromEmail,
+                  },
+                );
+                if (s) {
+                  preSender = s;
+                  break;
+                }
+              }
+            }
+          }
+          if (!preSender && input.senderId) {
             const [byId] = await ctx.tx
               .select()
               .from(broadcastSenders)
@@ -3863,44 +4205,6 @@ export function createBroadcastsServerPlugin(
               .limit(1);
             preSender = byId ?? null;
           }
-          if (!preSender && candidateDeliveries.length > 0) {
-            const firstCampId = candidateDeliveries[0]!.campaignId;
-            const [camp] = await ctx.tx
-              .select({
-                broadcastSenderId: broadcastCampaigns.broadcastSenderId,
-                fromEmail: broadcastCampaigns.fromEmail,
-              })
-              .from(broadcastCampaigns)
-              .where(
-                and(
-                  eq(broadcastCampaigns.organizationId, ctx.organizationId),
-                  eq(broadcastCampaigns.id, firstCampId),
-                ),
-              )
-              .limit(1);
-            if (camp?.broadcastSenderId) {
-              const [s] = await ctx.tx
-                .select()
-                .from(broadcastSenders)
-                .where(
-                  and(
-                    eq(broadcastSenders.organizationId, ctx.organizationId),
-                    eq(broadcastSenders.id, camp.broadcastSenderId),
-                  ),
-                )
-                .limit(1);
-              preSender = s ?? null;
-            } else if (camp?.fromEmail) {
-              preSender = await findBroadcastSenderForCampaign(
-                ctx.tx,
-                ctx.organizationId,
-                {
-                  broadcastSenderId: camp.broadcastSenderId,
-                  fromEmail: camp.fromEmail,
-                },
-              );
-            }
-          }
 
           const preActiveSenderCampaigns = preSender
             ? await ctx.tx
@@ -3909,7 +4213,13 @@ export function createBroadcastsServerPlugin(
                 .where(
                   and(
                     eq(broadcastCampaigns.organizationId, ctx.organizationId),
-                    eq(broadcastCampaigns.broadcastSenderId, preSender.id),
+                    or(
+                      eq(broadcastCampaigns.broadcastSenderId, preSender.id),
+                      and(
+                        isNull(broadcastCampaigns.broadcastSenderId),
+                        sql`lower(${broadcastCampaigns.fromEmail}) = ${normalizeEmail(preSender.fromAddress)}`,
+                      ),
+                    ),
                     inArray(broadcastCampaigns.status, [
                       "sending",
                       "scheduled",
@@ -3996,10 +4306,6 @@ export function createBroadcastsServerPlugin(
               : [];
 
           // 4. Deduplicate webhook delivery atomically
-          const outcome =
-            input.kind === "ignored"
-              ? ("ignored" as const)
-              : ("processed" as const);
           const [insertedEvent] = await ctx.tx
             .insert(broadcastWebhookEvents)
             .values({
@@ -4011,7 +4317,7 @@ export function createBroadcastsServerPlugin(
               payloadHash: input.payloadHash,
               recipientEmails,
               providerMessageId: input.providerMessageId ?? null,
-              outcome,
+              outcome: "processed",
               processedAt: now,
             })
             .onConflictDoNothing()
@@ -4046,30 +4352,8 @@ export function createBroadcastsServerPlugin(
             return {
               ok: true as const,
               duplicate: true,
-              outcome: existing?.outcome ?? outcome,
+              outcome: existing?.outcome ?? ("processed" as const),
               webhookEventId: existing?.id ?? null,
-              suppressedCount: 0,
-              circuitBreakerTripped: false,
-            };
-          }
-
-          if (input.kind === "ignored") {
-            await publish(
-              "broadcasts.webhook.processed",
-              insertedEvent.id,
-              {
-                webhookEventId: insertedEvent.id,
-                provider: input.provider,
-                sourceEventId: input.sourceEventId,
-                outcome: "ignored",
-              },
-              ctx,
-            );
-            return {
-              ok: true as const,
-              duplicate: false,
-              outcome: "ignored" as const,
-              webhookEventId: insertedEvent.id,
               suppressedCount: 0,
               circuitBreakerTripped: false,
             };
@@ -4084,15 +4368,37 @@ export function createBroadcastsServerPlugin(
             ...new Set(lockedDeliveries.map((d) => d.campaignId)),
           ].sort((a, b) => a.localeCompare(b));
 
+          const allDeliveriesAlreadyRecorded =
+            lockedDeliveries.length > 0 &&
+            lockedDeliveries.every((d) => d.feedbackKind !== null);
+          const occurredAtDate = input.occurredAt
+            ? new Date(input.occurredAt)
+            : null;
+          const hasValidOccurredAt =
+            occurredAtDate !== null && !Number.isNaN(occurredAtDate.getTime());
+          const isPreResetEvent =
+            lockedSender?.cbResetAt != null &&
+            (lockedDeliveries.length > 0
+              ? lockedDeliveries.every(
+                  (d) => (d.sentAt ?? d.createdAt) < lockedSender.cbResetAt!,
+                )
+              : hasValidOccurredAt
+                ? occurredAtDate < lockedSender.cbResetAt
+                : false);
+          const isPostResetFeedback =
+            !allDeliveriesAlreadyRecorded && !isPreResetEvent;
+
           let suppressedCount = 0;
-          for (const email of recipientEmails) {
+          for (let i = 0; i < recipientEmails.length; i += 1) {
+            const email = recipientEmails[i]!;
+            const recipientSourceEventId = `${input.sourceEventId}:${i}:${createHash("sha256").update(email).digest("hex").slice(0, 12)}`;
             await suppressContactInTx(ctx.tx, bus, {
               organizationId: ctx.organizationId,
               matchKind: "address",
               target: email,
               scope: "marketing_all",
               reason: suppressionReason,
-              sourceEventId: input.sourceEventId,
+              sourceEventId: recipientSourceEventId,
               createdAt: now,
               actor: { kind: "service", id: BROADCASTS_WEBHOOK_SERVICE },
             });
@@ -4133,12 +4439,16 @@ export function createBroadcastsServerPlugin(
                 : delivery.status === "bounced"
                   ? ("bounced" as const)
                   : ("sent" as const);
+            const deliveryFeedbackEventId =
+              lockedDeliveries.length > 1
+                ? `${input.sourceEventId}:${delivery.id}`
+                : input.sourceEventId;
             await ctx.tx
               .update(broadcastDeliveries)
               .set({
                 status: nextStatus,
                 feedbackKind,
-                feedbackEventId: input.sourceEventId,
+                feedbackEventId: deliveryFeedbackEventId,
                 feedbackRecordedAt: now,
                 errorCode: feedbackKind,
                 updatedAt: now,
@@ -4183,168 +4493,125 @@ export function createBroadcastsServerPlugin(
           if (lockedSender) {
             const deltaBounced = feedbackKind === "hard_bounce" ? 1 : 0;
             const deltaComplained = feedbackKind === "complaint" ? 1 : 0;
-            const nextBouncedTotal =
-              lockedSender.bouncedCountTotal + deltaBounced;
-            const nextComplainedTotal =
-              lockedSender.complainedCountTotal + deltaComplained;
 
-            const coreFeedback = await recordEmailDeliveryFeedback(ctx.tx, bus, {
-              organizationId: ctx.organizationId,
-              senderId: lockedSender.emailSenderId,
-              kind: feedbackKind,
-              now,
-            });
-
-            const windowCutoff = computeRollingWindowCutoff(
-              now,
-              CIRCUIT_BREAKER_WINDOW_DAYS,
-              lockedSender.cbResetAt,
-            );
-            const [rollingRow] = await ctx.tx
-              .select({
-                sentCount: sql<number>`count(*) filter (where ${broadcastDeliveries.status} in ('sent', 'bounced'))`,
-                bouncedCount: sql<number>`count(*) filter (where ${broadcastDeliveries.status} = 'bounced' or ${broadcastDeliveries.feedbackKind} = 'hard_bounce')`,
-                complainedCount: sql<number>`count(*) filter (where ${broadcastDeliveries.feedbackKind} = 'complaint')`,
-              })
-              .from(broadcastDeliveries)
-              .innerJoin(
-                broadcastCampaigns,
-                and(
-                  eq(
-                    broadcastCampaigns.organizationId,
-                    broadcastDeliveries.organizationId,
-                  ),
-                  eq(broadcastCampaigns.id, broadcastDeliveries.campaignId),
-                ),
-              )
-              .where(
-                and(
-                  eq(broadcastDeliveries.organizationId, ctx.organizationId),
-                  eq(broadcastCampaigns.broadcastSenderId, lockedSender.id),
-                  sql`coalesce(${broadcastDeliveries.sentAt}, ${broadcastDeliveries.updatedAt}) >= ${windowCutoff.toISOString()}::timestamptz`,
-                ),
-              );
-
-            const rollingSent = Number(rollingRow?.sentCount ?? 0);
-            const rollingBounced = Number(rollingRow?.bouncedCount ?? 0);
-            const rollingComplained = Number(rollingRow?.complainedCount ?? 0);
-
-            const postResetSent = Math.max(
-              0,
-              lockedSender.sentCountTotal - lockedSender.cbResetSentTotal,
-            );
-            const postResetBounced = Math.max(
-              0,
-              nextBouncedTotal - lockedSender.cbResetBouncedTotal,
-            );
-            const postResetComplained = Math.max(
-              0,
-              nextComplainedTotal - lockedSender.cbResetComplainedTotal,
-            );
-
-            const evalResult = evaluateBroadcastCircuitBreaker({
-              sentCountTotal: Math.max(lockedSender.sentCountTotal, rollingSent),
-              bouncedCountTotal: Math.max(nextBouncedTotal, rollingBounced),
-              complainedCountTotal: Math.max(
-                nextComplainedTotal,
-                rollingComplained,
-              ),
-              cbResetSentTotal: lockedSender.cbResetSentTotal,
-              cbResetBouncedTotal: lockedSender.cbResetBouncedTotal,
-              cbResetComplainedTotal: lockedSender.cbResetComplainedTotal,
-              rolling7dSent: rollingSent,
-              rolling7dBounced: rollingBounced,
-              rolling7dComplained: rollingComplained,
-            });
-
-            circuitBreakerTripped =
-              coreFeedback.tripped || evalResult.tripped;
-
-            const tripReason =
-              evalResult.reason ??
-              `Email sender circuit breaker tripped (${feedbackKind})`;
-
-            if (circuitBreakerTripped && !coreFeedback.tripped) {
-              await tripEmailSenderCircuitBreakerInTx(ctx.tx, bus, {
-                organizationId: ctx.organizationId,
-                senderId: lockedSender.emailSenderId,
-                reason: tripReason,
-                now,
-                bounceRate: Math.max(
-                  coreFeedback.bounceRate,
-                  evalResult.bounceRate,
-                ),
-                complaintRate: Math.max(
-                  coreFeedback.complaintRate,
-                  evalResult.complaintRate,
-                ),
-              });
-            }
-
-            await ctx.tx
-              .update(broadcastSenders)
-              .set({
-                bouncedCountTotal: nextBouncedTotal,
-                complainedCountTotal: nextComplainedTotal,
-                ...(circuitBreakerTripped
-                  ? {
-                      status: "paused_circuit_breaker" as const,
-                      circuitBreakerPaused: true,
-                      circuitBreakerReason: tripReason,
-                      pausedAt: lockedSender.pausedAt ?? now,
-                      version: lockedSender.version + 1,
-                    }
-                  : {}),
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(broadcastSenders.organizationId, ctx.organizationId),
-                  eq(broadcastSenders.id, lockedSender.id),
-                ),
-              );
-
-            if (circuitBreakerTripped) {
-              for (const camp of lockedCampaigns) {
-                if (
-                  camp.broadcastSenderId === lockedSender.id &&
-                  (camp.status === "sending" || camp.status === "scheduled")
-                ) {
-                  const nextCampVersion = camp.version + 1;
-                  await ctx.tx
-                    .update(broadcastCampaigns)
-                    .set({
-                      status: "paused_circuit_breaker",
-                      pausedAt: now,
-                      version: nextCampVersion,
-                      updatedAt: now,
-                    })
-                    .where(
-                      and(
-                        eq(broadcastCampaigns.organizationId, ctx.organizationId),
-                        eq(broadcastCampaigns.id, camp.id),
-                      ),
-                    );
-                  await publish(
-                    "broadcasts.campaign.paused",
-                    camp.id,
-                    {
-                      campaignId: camp.id,
-                      status: "paused_circuit_breaker",
-                      version: nextCampVersion,
-                    },
-                    ctx,
+            if (!isPostResetFeedback) {
+              if (isPreResetEvent && !allDeliveriesAlreadyRecorded) {
+                await ctx.tx
+                  .update(broadcastSenders)
+                  .set({
+                    bouncedCountTotal:
+                      lockedSender.bouncedCountTotal + deltaBounced,
+                    complainedCountTotal:
+                      lockedSender.complainedCountTotal + deltaComplained,
+                    cbResetBouncedTotal:
+                      lockedSender.cbResetBouncedTotal + deltaBounced,
+                    cbResetComplainedTotal:
+                      lockedSender.cbResetComplainedTotal + deltaComplained,
+                    updatedAt: now,
+                  })
+                  .where(
+                    and(
+                      eq(broadcastSenders.organizationId, ctx.organizationId),
+                      eq(broadcastSenders.id, lockedSender.id),
+                    ),
                   );
-                }
               }
+            } else {
+              const nextBouncedTotal =
+                lockedSender.bouncedCountTotal + deltaBounced;
+              const nextComplainedTotal =
+                lockedSender.complainedCountTotal + deltaComplained;
 
-              await publish(
-                "broadcasts.circuit_breaker.tripped",
-                lockedSender.id,
+              const coreFeedback = await recordEmailDeliveryFeedback(
+                ctx.tx,
+                bus,
                 {
-                  senderId: lockedSender.id,
-                  emailSenderId: lockedSender.emailSenderId,
+                  organizationId: ctx.organizationId,
+                  senderId: lockedSender.emailSenderId,
+                  kind: feedbackKind,
+                  now,
+                },
+              );
+
+              const normalizedSenderFrom = normalizeEmail(
+                lockedSender.fromAddress,
+              );
+              const windowCutoff = computeRollingWindowCutoff(
+                now,
+                CIRCUIT_BREAKER_WINDOW_DAYS,
+                lockedSender.cbResetAt,
+              );
+              const [rollingRow] = await ctx.tx
+                .select({
+                  sentCount: sql<number>`count(*) filter (where ${broadcastDeliveries.status} in ('sent', 'bounced'))`,
+                  bouncedCount: sql<number>`count(*) filter (where ${broadcastDeliveries.status} = 'bounced' or ${broadcastDeliveries.feedbackKind} = 'hard_bounce')`,
+                  complainedCount: sql<number>`count(*) filter (where ${broadcastDeliveries.feedbackKind} = 'complaint')`,
+                })
+                .from(broadcastDeliveries)
+                .innerJoin(
+                  broadcastCampaigns,
+                  and(
+                    eq(
+                      broadcastCampaigns.organizationId,
+                      broadcastDeliveries.organizationId,
+                    ),
+                    eq(broadcastCampaigns.id, broadcastDeliveries.campaignId),
+                  ),
+                )
+                .where(
+                  and(
+                    eq(broadcastDeliveries.organizationId, ctx.organizationId),
+                    or(
+                      eq(
+                        broadcastCampaigns.broadcastSenderId,
+                        lockedSender.id,
+                      ),
+                      and(
+                        isNull(broadcastCampaigns.broadcastSenderId),
+                        sql`lower(${broadcastCampaigns.fromEmail}) = ${normalizedSenderFrom}`,
+                      ),
+                    ),
+                    sql`coalesce(${broadcastDeliveries.sentAt}, ${broadcastDeliveries.updatedAt}) >= ${windowCutoff.toISOString()}::timestamptz`,
+                  ),
+                );
+
+              const rollingSent = Number(rollingRow?.sentCount ?? 0);
+              const rollingBounced = Number(rollingRow?.bouncedCount ?? 0);
+              const rollingComplained = Number(
+                rollingRow?.complainedCount ?? 0,
+              );
+
+              const evalResult = evaluateBroadcastCircuitBreaker({
+                sentCountTotal: Math.max(
+                  lockedSender.sentCountTotal,
+                  rollingSent,
+                ),
+                bouncedCountTotal: Math.max(nextBouncedTotal, rollingBounced),
+                complainedCountTotal: Math.max(
+                  nextComplainedTotal,
+                  rollingComplained,
+                ),
+                cbResetSentTotal: lockedSender.cbResetSentTotal,
+                cbResetBouncedTotal: lockedSender.cbResetBouncedTotal,
+                cbResetComplainedTotal: lockedSender.cbResetComplainedTotal,
+                rolling7dSent: rollingSent,
+                rolling7dBounced: rollingBounced,
+                rolling7dComplained: rollingComplained,
+              });
+
+              circuitBreakerTripped =
+                coreFeedback.tripped || evalResult.tripped;
+
+              const tripReason =
+                evalResult.reason ??
+                `Email sender circuit breaker tripped (${feedbackKind})`;
+
+              if (circuitBreakerTripped && !coreFeedback.tripped) {
+                await tripEmailSenderCircuitBreakerInTx(ctx.tx, bus, {
+                  organizationId: ctx.organizationId,
+                  senderId: lockedSender.emailSenderId,
                   reason: tripReason,
+                  now,
                   bounceRate: Math.max(
                     coreFeedback.bounceRate,
                     evalResult.bounceRate,
@@ -4353,9 +4620,93 @@ export function createBroadcastsServerPlugin(
                     coreFeedback.complaintRate,
                     evalResult.complaintRate,
                   ),
-                },
-                ctx,
-              );
+                });
+              }
+
+              await ctx.tx
+                .update(broadcastSenders)
+                .set({
+                  bouncedCountTotal: nextBouncedTotal,
+                  complainedCountTotal: nextComplainedTotal,
+                  ...(circuitBreakerTripped
+                    ? {
+                        status: "paused_circuit_breaker" as const,
+                        circuitBreakerPaused: true,
+                        circuitBreakerReason: tripReason,
+                        pausedAt: lockedSender.pausedAt ?? now,
+                        version: lockedSender.version + 1,
+                      }
+                    : {}),
+                  updatedAt: now,
+                })
+                .where(
+                  and(
+                    eq(broadcastSenders.organizationId, ctx.organizationId),
+                    eq(broadcastSenders.id, lockedSender.id),
+                  ),
+                );
+
+              if (circuitBreakerTripped) {
+                for (const camp of lockedCampaigns) {
+                  const matchesSender =
+                    camp.broadcastSenderId === lockedSender.id ||
+                    (camp.broadcastSenderId === null &&
+                      camp.fromEmail !== null &&
+                      normalizeEmail(camp.fromEmail) === normalizedSenderFrom);
+                  if (
+                    matchesSender &&
+                    (camp.status === "sending" || camp.status === "scheduled")
+                  ) {
+                    const nextCampVersion = camp.version + 1;
+                    await ctx.tx
+                      .update(broadcastCampaigns)
+                      .set({
+                        status: "paused_circuit_breaker",
+                        pausedAt: now,
+                        version: nextCampVersion,
+                        updatedAt: now,
+                      })
+                      .where(
+                        and(
+                          eq(
+                            broadcastCampaigns.organizationId,
+                            ctx.organizationId,
+                          ),
+                          eq(broadcastCampaigns.id, camp.id),
+                        ),
+                      );
+                    await publish(
+                      "broadcasts.campaign.paused",
+                      camp.id,
+                      {
+                        campaignId: camp.id,
+                        status: "paused_circuit_breaker",
+                        version: nextCampVersion,
+                      },
+                      ctx,
+                    );
+                  }
+                }
+
+                await publish(
+                  "broadcasts.circuit_breaker.tripped",
+                  lockedSender.id,
+                  {
+                    senderId: lockedSender.id,
+                    emailSenderId: lockedSender.emailSenderId,
+                    reason: tripReason,
+                    bounceRate: Math.max(
+                      coreFeedback.bounceRate,
+                      evalResult.bounceRate,
+                    ),
+                    complaintRate: Math.max(
+                      coreFeedback.complaintRate,
+                      evalResult.complaintRate,
+                    ),
+                  },
+                  ctx,
+                );
+              }
             }
           }
 
@@ -4486,38 +4837,11 @@ export function createBroadcastsServerPlugin(
           return;
         }
 
-        let suppression: z.infer<typeof ContactSuppression> | null = null;
-        try {
-          suppression = ContactSuppression.nullable().parse(
-            await execute(
-              "workspace.suppression.get",
-              { id: parsed.data.id },
-              {
-                organizationId: event.organizationId,
-                actor: {
-                  kind: "service",
-                  id: BROADCASTS_CONSENT_SYNC_SERVICE,
-                },
-                permissions: ["email:read"],
-              },
-            ),
-          );
-        } catch (err) {
-          if (err instanceof ActionError && err.code === "NOT_FOUND") {
-            return;
-          }
-          throw err;
-        }
-        if (!suppression || suppression.revokedAt !== null) return;
-
         try {
           await execute(
             "broadcasts.suppression.syncWorkspace",
             {
-              matchKind: suppression.matchKind,
-              targetNormalized: suppression.targetNormalized,
-              scope: suppression.scope,
-              reason: suppression.reason,
+              suppressionId: parsed.data.id,
               sourceEventId: event.id,
             },
             {
@@ -4526,7 +4850,7 @@ export function createBroadcastsServerPlugin(
                 kind: "service",
                 id: BROADCASTS_CONSENT_SYNC_SERVICE,
               },
-              permissions: ["broadcasts:mail"],
+              permissions: ["broadcasts:mail", "email:read"],
             },
             `broadcasts:ws_sup:${event.id}`,
           );

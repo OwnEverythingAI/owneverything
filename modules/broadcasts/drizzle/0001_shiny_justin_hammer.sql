@@ -97,6 +97,7 @@ ALTER TABLE "broadcast_campaigns" ADD COLUMN "topic_key" text DEFAULT '*' NOT NU
 ALTER TABLE "broadcast_campaigns" ADD COLUMN "preview_text" text;--> statement-breakpoint
 ALTER TABLE "broadcast_campaigns" ADD COLUMN "body_html" text;--> statement-breakpoint
 ALTER TABLE "broadcast_campaigns" ADD COLUMN "audience_snapshot_json" jsonb;--> statement-breakpoint
+ALTER TABLE "broadcast_campaigns" ADD COLUMN "frozen_audience_json" jsonb;--> statement-breakpoint
 ALTER TABLE "broadcast_campaigns" ADD COLUMN "complained_count" integer DEFAULT 0 NOT NULL;--> statement-breakpoint
 ALTER TABLE "broadcast_deliveries" ADD COLUMN "consent_record_id" uuid;--> statement-breakpoint
 ALTER TABLE "broadcast_deliveries" ADD COLUMN "variables_json" jsonb DEFAULT '{}'::jsonb NOT NULL;--> statement-breakpoint

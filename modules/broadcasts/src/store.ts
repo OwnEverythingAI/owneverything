@@ -37,6 +37,7 @@ import {
   broadcastSenders,
   broadcastSuppressions,
   broadcastWebhookEvents,
+  type FrozenBroadcastAudience,
 } from "./schema.ts";
 import { evaluateConsentEligibility } from "./segmentation.ts";
 
@@ -367,6 +368,36 @@ export async function findBroadcastSenderForCampaign(
     return byFrom ?? null;
   }
   return null;
+}
+
+export function buildFrozenAudienceSnapshot(
+  audience: AudienceRow,
+): FrozenBroadcastAudience {
+  return {
+    id: audience.id,
+    topicKey: audience.topicKey,
+    crmListId: audience.crmListId ?? null,
+    crmFilterJson: audience.crmFilterJson ?? null,
+    geoFilterJson: audience.geoFilterJson ?? null,
+    tagFilterJson: audience.tagFilterJson ?? null,
+    captureFormSlugs: [...(audience.captureFormSlugs ?? [])],
+    requireDoubleOptIn: audience.requireDoubleOptIn,
+  };
+}
+
+export async function resolveCampaignAudienceConfig(
+  db: DbExecutor,
+  organizationId: string,
+  campaign: Pick<CampaignRow, "audienceId" | "frozenAudienceJson">,
+): Promise<FrozenBroadcastAudience | null> {
+  if (campaign.frozenAudienceJson) {
+    return campaign.frozenAudienceJson;
+  }
+  if (!campaign.audienceId) {
+    return null;
+  }
+  const audience = await loadAudience(db, organizationId, campaign.audienceId);
+  return buildFrozenAudienceSnapshot(audience);
 }
 
 export async function loadAudience(
@@ -1185,7 +1216,10 @@ export async function resolveCampaignAudience(
 export async function resolveSegmentedAudienceCandidatesInTx(
   tx: DbExecutor,
   organizationId: string,
-  audience: AudienceRow,
+  audience: Pick<
+    AudienceRow,
+    "topicKey" | "captureFormSlugs" | "requireDoubleOptIn"
+  >,
   candidates: readonly SegmentedRecipientCandidate[],
 ): Promise<{
   eligible: ResolvedAudienceRecipient[];
@@ -1283,7 +1317,9 @@ export async function snapshotCampaignDeliveriesInTx(
   let recipients: ResolvedAudienceRecipient[] = [];
 
   if (campaign.audienceId) {
-    const audience = await loadAudience(tx, organizationId, campaign.audienceId);
+    const audience =
+      campaign.frozenAudienceJson ??
+      (await loadAudience(tx, organizationId, campaign.audienceId));
     const snapshot = campaign.audienceSnapshotJson ?? [];
     const resolved = await resolveSegmentedAudienceCandidatesInTx(
       tx,

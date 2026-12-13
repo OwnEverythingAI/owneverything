@@ -12,6 +12,7 @@ import {
   BroadcastConsentRecordPage,
   BroadcastDeliveryPage,
   BroadcastSenderView,
+  BroadcastSuppressionPage,
   BroadcastWebhookEventPage,
   BroadcastWebhookIngestResult,
   ContactRecord,
@@ -23,6 +24,7 @@ import {
   WorkspaceApproval,
 } from "@owneverything/contracts";
 import {
+  ActionError,
   clearRecipientMxCache,
   emailDispatches,
   emailSenders,
@@ -1985,6 +1987,658 @@ test(
       assert.equal(beforeIdlePending, false);
       controller.abort();
       await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      clearRecipientMxCache();
+      await f.close();
+      await mockResend.close();
+    }
+  },
+);
+
+/* ─────── GROW-7 Security & Correctness Regressions ─────── */
+
+test(
+  "GROW-7 security regressions: omitted target ID injection guard, consent.record capture_doi/agent gate, bodyHtml approval preview, and prepareAudience draft-only guard",
+  skipWithoutDatabase(),
+  async () => {
+    const encKey = makeEncKey();
+    const unsubRing = makeUnsubRing();
+    const mockResend = await startMockResendServer();
+
+    const f = await createTestPlatform({
+      plugins: createDefaultPlugins({
+        ...process.env,
+        NODE_ENV: "test",
+        OWNEVERYTHING_PUBLIC_URL: "https://gov2.example.test",
+        OWNEVERYTHING_BROADCASTS_ENCRYPTION_KEY: encKey,
+        OWNEVERYTHING_UNSUBSCRIBE_SECRET: unsubRing,
+        OWNEVERYTHING_RESEND_API_URL: mockResend.baseUrl,
+      }),
+    });
+
+    try {
+      const owner1 = await createMember(f.platform, f.organizationId, "owner", {
+        rolePermissions,
+      });
+      const owner2 = await createMember(f.platform, f.organizationId, "owner", {
+        rolePermissions,
+      });
+      const asOwner1 = call(f.platform, owner1.principal);
+      const asOwner2 = call(f.platform, owner2.principal);
+
+      await asOwner1("workspace.app.enable", { appId: "crm" });
+      await asOwner1("workspace.app.enable", { appId: "broadcasts" });
+
+      const sender = BroadcastSenderView.parse(
+        await asOwner1("broadcasts.sender.register", {
+          senderKey: "gov2-sender",
+          label: "Gov2 Sender",
+          providerKind: "resend",
+          fromAddress: "news@mail.gov2.example.test",
+          apiKey: `key_${randomBytes(12).toString("hex")}`,
+        }),
+      );
+      await withDnsResolver(verifiedSubdomainDns, () =>
+        asOwner1("broadcasts.sender.verifyDns", {
+          id: sender.id,
+          expectedVersion: sender.version,
+        }),
+      );
+
+      await asOwner1("crm.contact.create", {
+        displayName: "Gov2 Reader",
+        email: "gov2-reader@example.test",
+      });
+      await asOwner1("broadcasts.consent.record", {
+        email: "gov2-reader@example.test",
+        topicKey: "*",
+        proofKind: "api_double_opt_in",
+        consentSource: "grow7-reg",
+      });
+      const aud = BroadcastAudienceView.parse(
+        await asOwner1("broadcasts.audience.create", {
+          name: "Gov2 Aud",
+          slug: "gov2-aud",
+          topicKey: "*",
+        }),
+      );
+
+      // 1. consent.record rejects manual capture_doi and sourceModule: "capture" from user & agent
+      await assert.rejects(
+        asOwner1("broadcasts.consent.record", {
+          email: "spoofed-doi@example.test",
+          topicKey: "*",
+          proofKind: "capture_doi",
+          consentSource: "manual-spoof",
+        }),
+        (err) =>
+          (err instanceof ActionError &&
+            (err.code === "INVALID_INPUT" || err.code === "FORBIDDEN")) ||
+          (err instanceof Error && /proofKind|capture_doi/i.test(err.message)),
+      );
+      await assert.rejects(
+        asOwner1("broadcasts.consent.record", {
+          email: "spoofed-module@example.test",
+          topicKey: "*",
+          proofKind: "api_double_opt_in",
+          consentSource: "manual-spoof",
+          sourceModule: "capture",
+        }),
+        (err) =>
+          err instanceof ActionError &&
+          (err.code === "INVALID_INPUT" || err.code === "FORBIDDEN"),
+      );
+
+      // Agent with DEFAULT_AGENT_AUTONOMY_POLICY (internal_write: "auto", external_effect: "approve")
+      const defaultAgentId = `agent:default-${randomUUID().slice(0, 8)}`;
+      await asOwner1("workspace.agent.register", {
+        agentId: defaultAgentId,
+        name: "Default Policy Agent",
+        responsibleUserId: owner1.userId,
+        autonomyPolicy: DEFAULT_AGENT_AUTONOMY_POLICY,
+      });
+      const asDefaultAgent = call(
+        f.platform,
+        agentPrincipal(
+          f.organizationId,
+          ["broadcasts:read", "broadcasts:write", "broadcasts:send"],
+          defaultAgentId,
+          `run-${randomUUID().slice(0, 8)}`,
+        ),
+      );
+
+      // Agent also rejected on capture_doi / sourceModule: "capture" before creating approval
+      await assert.rejects(
+        asDefaultAgent("broadcasts.consent.record", {
+          email: "agent-spoof@example.test",
+          topicKey: "*",
+          proofKind: "capture_doi",
+          consentSource: "agent-spoof",
+        }),
+        (err) =>
+          (err instanceof ActionError &&
+            (err.code === "INVALID_INPUT" || err.code === "FORBIDDEN")) ||
+          (err instanceof Error && /proofKind|capture_doi/i.test(err.message)),
+      );
+      await assert.rejects(
+        asDefaultAgent("broadcasts.consent.record", {
+          email: "agent-spoof-mod@example.test",
+          topicKey: "*",
+          proofKind: "api_double_opt_in",
+          consentSource: "agent-spoof",
+          sourceModule: "capture",
+        }),
+        (err) =>
+          err instanceof ActionError &&
+          (err.code === "INVALID_INPUT" || err.code === "FORBIDDEN"),
+      );
+
+      // Valid agent consent.record requires approval!
+      const consentPending = PendingApprovalOutcome.parse(
+        await asDefaultAgent("broadcasts.consent.record", {
+          email: "agent-consent@example.test",
+          topicKey: "*",
+          proofKind: "api_double_opt_in",
+          consentSource: "agent-verified",
+        }),
+      );
+      assert.equal(consentPending.status, "pending_approval");
+
+      // 2. Approval assertNoTargetIdSwap rejects injecting omitted audienceId / broadcastSenderId
+      const gatingAgentId = `agent:gate-${randomUUID().slice(0, 8)}`;
+      await asOwner1("workspace.agent.register", {
+        agentId: gatingAgentId,
+        name: "Write Approval Agent",
+        responsibleUserId: owner1.userId,
+        autonomyPolicy: {
+          ...DEFAULT_AGENT_AUTONOMY_POLICY,
+          internal_write: "approve",
+        },
+      });
+      const asGatingAgent = call(
+        f.platform,
+        agentPrincipal(
+          f.organizationId,
+          ["broadcasts:read", "broadcasts:write", "broadcasts:send"],
+          gatingAgentId,
+          `run-${randomUUID().slice(0, 8)}`,
+        ),
+      );
+
+      const createPending = PendingApprovalOutcome.parse(
+        await asGatingAgent("broadcasts.campaign.create", {
+          name: "No-Target Draft",
+          subject: "Draft Subject",
+          bodyMarkdown: "Draft body.",
+        }),
+      );
+      assert.equal(createPending.status, "pending_approval");
+
+      // Injecting omitted audienceId or broadcastSenderId via edit -> CONFLICT
+      await expectActionError(
+        asOwner2("workspace.approval.edit", {
+          id: createPending.approvalId,
+          expectedVersion: 1,
+          input: {
+            name: "No-Target Draft",
+            subject: "Draft Subject",
+            bodyMarkdown: "Draft body.",
+            audienceId: aud.id,
+          },
+        }),
+        "CONFLICT",
+        /target record identifier/i,
+      );
+      await expectActionError(
+        asOwner2("workspace.approval.edit", {
+          id: createPending.approvalId,
+          expectedVersion: 1,
+          input: {
+            name: "No-Target Draft",
+            subject: "Draft Subject",
+            bodyMarkdown: "Draft body.",
+            broadcastSenderId: sender.id,
+          },
+        }),
+        "CONFLICT",
+        /target record identifier/i,
+      );
+
+      // Injecting omitted audienceId or broadcastSenderId via approve({ input }) -> CONFLICT
+      await expectActionError(
+        asOwner2("workspace.approval.approve", {
+          id: createPending.approvalId,
+          expectedVersion: 1,
+          input: {
+            name: "No-Target Draft",
+            subject: "Draft Subject",
+            bodyMarkdown: "Draft body.",
+            audienceId: aud.id,
+          },
+        }),
+        "CONFLICT",
+        /target record identifier/i,
+      );
+      await expectActionError(
+        asOwner2("workspace.approval.approve", {
+          id: createPending.approvalId,
+          expectedVersion: 1,
+          input: {
+            name: "No-Target Draft",
+            subject: "Draft Subject",
+            bodyMarkdown: "Draft body.",
+            broadcastSenderId: sender.id,
+          },
+        }),
+        "CONFLICT",
+        /target record identifier/i,
+      );
+
+      // 3. bodyHtml appears in approval preview when set, and prepareAudience rejects non-draft campaigns
+      const htmlContent = "<p>Custom <strong>HTML</strong> Preview Body</p>";
+      const htmlCamp = BroadcastCampaignView.parse(
+        await asOwner1("broadcasts.campaign.create", {
+          name: "HTML Preview Campaign",
+          subject: "HTML Subject",
+          bodyMarkdown: "Markdown fallback body",
+          bodyHtml: htmlContent,
+          broadcastSenderId: sender.id,
+          audienceId: aud.id,
+        }),
+      );
+      const htmlSendPending = PendingApprovalOutcome.parse(
+        await asDefaultAgent("broadcasts.campaign.send", {
+          id: htmlCamp.id,
+          expectedVersion: htmlCamp.version,
+        }),
+      );
+      const htmlApproval = WorkspaceApproval.parse(
+        await asOwner1("workspace.approval.get", {
+          id: htmlSendPending.approvalId,
+        }),
+      );
+      assert.ok(htmlApproval.renderedPreview);
+      assert.ok(
+        htmlApproval.renderedPreview.body.includes(htmlContent),
+        `Expected renderedPreview.body to include bodyHtml, got: ${htmlApproval.renderedPreview.body}`,
+      );
+
+      // Schedule a draft campaign -> prepareAudience rejects non-draft status
+      const schedCamp = BroadcastCampaignView.parse(
+        await asOwner1("broadcasts.campaign.create", {
+          name: "Scheduled Guard Camp",
+          subject: "Scheduled Subject",
+          bodyMarkdown: "Scheduled body.",
+          broadcastSenderId: sender.id,
+          audienceId: aud.id,
+        }),
+      );
+      await asOwner1("broadcasts.campaign.schedule", {
+        id: schedCamp.id,
+        scheduledAt: new Date(Date.now() + 300_000).toISOString(),
+        expectedVersion: schedCamp.version,
+      });
+      await expectActionError(
+        asOwner1("broadcasts.campaign.prepareAudience", {
+          id: schedCamp.id,
+        }),
+        "CONFLICT",
+      );
+    } finally {
+      clearRecipientMxCache();
+      await f.close();
+      await mockResend.close();
+    }
+  },
+);
+
+test(
+  "GROW-7 webhook regressions: shared-secret multi-sender attribution, multi-recipient core suppression persistence, and delayed pre-reset bounce isolation",
+  skipWithoutDatabase(),
+  async () => {
+    const encKey = makeEncKey();
+    const unsubRing = makeUnsubRing();
+    const sharedWebhookSecret = makeWhsec();
+    const delayedSenderSecret = makeWhsec();
+    const mockResend = await startMockResendServer();
+
+    const f = await createTestPlatform({
+      plugins: createDefaultPlugins({
+        ...process.env,
+        NODE_ENV: "test",
+        OWNEVERYTHING_PUBLIC_URL: "https://wh2.example.test",
+        OWNEVERYTHING_BROADCASTS_ENCRYPTION_KEY: encKey,
+        OWNEVERYTHING_UNSUBSCRIBE_SECRET: unsubRing,
+        OWNEVERYTHING_RESEND_API_URL: mockResend.baseUrl,
+      }),
+    });
+
+    try {
+      const owner = await createMember(f.platform, f.organizationId, "owner", {
+        rolePermissions,
+      });
+      const asOwner = call(f.platform, owner.principal);
+      const ws = asWorkspace(f.organizationId, f.platform);
+      const webhookUrl = "https://wh2.example.test/webhooks/email/broadcasts";
+
+      await asOwner("workspace.app.enable", { appId: "crm" });
+      await asOwner("workspace.app.enable", { appId: "broadcasts" });
+
+      // 1. Two senders sharing the same webhook secret: bounce for sender B's delivery trips/charges sender B (NOT sender A)
+      const senderA = BroadcastSenderView.parse(
+        await asOwner("broadcasts.sender.register", {
+          senderKey: "shared-a",
+          label: "Shared Sender A",
+          providerKind: "resend",
+          fromAddress: "a@mail.wh2.example.test",
+          apiKey: `key_${randomBytes(12).toString("hex")}`,
+          webhookSecret: sharedWebhookSecret,
+        }),
+      );
+      const senderB = BroadcastSenderView.parse(
+        await asOwner("broadcasts.sender.register", {
+          senderKey: "shared-b",
+          label: "Shared Sender B",
+          providerKind: "resend",
+          fromAddress: "b@mail.wh2.example.test",
+          apiKey: `key_${randomBytes(12).toString("hex")}`,
+          webhookSecret: sharedWebhookSecret,
+        }),
+      );
+      await withDnsResolver(verifiedSubdomainDns, async () => {
+        await asOwner("broadcasts.sender.verifyDns", {
+          id: senderA.id,
+          expectedVersion: senderA.version,
+        });
+        await asOwner("broadcasts.sender.verifyDns", {
+          id: senderB.id,
+          expectedVersion: senderB.version,
+        });
+      });
+
+      const sharedAud = BroadcastAudienceView.parse(
+        await asOwner("broadcasts.audience.create", {
+          name: "Shared Secret Audience",
+          slug: "shared-secret-aud",
+          topicKey: "shared_topic",
+        }),
+      );
+      for (let i = 0; i < 25; i += 1) {
+        const email = `shared-${String(i).padStart(2, "0")}@example.test`;
+        await asOwner("crm.contact.create", { displayName: email, email });
+        await asOwner("broadcasts.consent.record", {
+          email,
+          topicKey: "shared_topic",
+          proofKind: "api_double_opt_in",
+          consentSource: "grow7-shared",
+        });
+      }
+
+      const campB = BroadcastCampaignView.parse(
+        await asOwner("broadcasts.campaign.create", {
+          name: "Sender B Campaign",
+          subject: "Sender B Subject",
+          bodyMarkdown: "Hello from Sender B.",
+          broadcastSenderId: senderB.id,
+          audienceId: sharedAud.id,
+          topicKey: "shared_topic",
+        }),
+      );
+      await asOwner("broadcasts.campaign.prepareAudience", { id: campB.id });
+      const campBReady = BroadcastCampaignView.parse(
+        await asOwner("broadcasts.campaign.get", { id: campB.id }),
+      );
+      await asOwner("broadcasts.campaign.send", {
+        id: campB.id,
+        expectedVersion: campBReady.version,
+      });
+
+      await withDnsResolver(verifiedSubdomainDns, async () => {
+        for (let i = 0; i < 4; i += 1) {
+          const results = await f.platform.workers.runOnce(f.organizationId);
+          const bcast = results.find((r) => r.plugin === "broadcasts");
+          if (bcast?.status !== "ran") break;
+        }
+      });
+
+      const campBDeliveries = BroadcastDeliveryPage.parse(
+        await asOwner("broadcasts.delivery.list", { campaignId: campB.id }),
+      );
+      assert.equal(campBDeliveries.rows.length, 25);
+      const targetB = campBDeliveries.rows[0]!;
+      assert.ok(targetB.providerMessageId);
+
+      // Bounce signed with sharedWebhookSecret (no organizationId in payload) for Sender B's delivery
+      const sharedBounceRes = await handleBroadcastEmailWebhook(
+        makeSignedWebhookRequest(webhookUrl, sharedWebhookSecret, {
+          type: "email.bounced",
+          data: {
+            email_id: targetB.providerMessageId,
+            to: [targetB.email],
+            bounce: { type: "hard" },
+          },
+        }),
+        ws,
+        { encryptionKey: encKey, env: {} },
+      );
+      assert.equal(sharedBounceRes.status, 200);
+      const sharedBounceOut = BroadcastWebhookIngestResult.parse(
+        await sharedBounceRes.json(),
+      );
+      assert.equal(sharedBounceOut.circuitBreakerTripped, true);
+
+      const sendersAfterShared = (
+        (await asOwner("broadcasts.sender.list", {})) as {
+          rows: BroadcastSenderView[];
+        }
+      ).rows;
+      const senderAAfter = sendersAfterShared.find((s) => s.id === senderA.id)!;
+      const senderBAfter = sendersAfterShared.find((s) => s.id === senderB.id)!;
+      assert.equal(senderBAfter.status, "paused_circuit_breaker");
+      assert.equal(senderBAfter.circuitBreakerPaused, true);
+      assert.equal(senderBAfter.bouncedCountTotal, 1);
+      assert.equal(senderAAfter.status, "active");
+      assert.equal(senderAAfter.circuitBreakerPaused, false);
+      assert.equal(senderAAfter.bouncedCountTotal, 0);
+
+      const coreSendersAfterShared = EmailSenderPage.parse(
+        await asOwner("workspace.email.sender.list", {}),
+      );
+      assert.equal(
+        coreSendersAfterShared.rows.find(
+          (s) => s.id === senderB.emailSenderId,
+        )?.status,
+        "paused_circuit_breaker",
+      );
+      assert.equal(
+        coreSendersAfterShared.rows.find(
+          (s) => s.id === senderA.emailSenderId,
+        )?.status,
+        "active",
+      );
+
+      // 2. Multi-recipient webhook event writes core contact_suppressions rows for ALL recipients
+      const multiEmails = [
+        "multi-recip-1@example.test",
+        "multi-recip-2@example.test",
+        "multi-recip-3@example.test",
+      ];
+      const multiRes = await handleBroadcastEmailWebhook(
+        makeSignedWebhookRequest(webhookUrl, sharedWebhookSecret, {
+          type: "email.bounced",
+          data: {
+            email_id: `re_multi_${randomUUID()}`,
+            to: multiEmails,
+            bounce: { type: "hard" },
+          },
+        }),
+        ws,
+        { encryptionKey: encKey, env: {} },
+      );
+      assert.equal(multiRes.status, 200);
+      const multiOut = BroadcastWebhookIngestResult.parse(await multiRes.json());
+      assert.equal(multiOut.suppressedCount, 3);
+
+      const coreSuppsAfterMulti = ContactSuppressionPage.parse(
+        await asOwner("workspace.suppression.list", { limit: 100 }),
+      );
+      const coreTargets = new Set(
+        coreSuppsAfterMulti.rows.map((r) => r.targetNormalized),
+      );
+      for (const email of multiEmails) {
+        assert.equal(
+          coreTargets.has(email),
+          true,
+          `Expected core contact_suppressions to contain ${email}`,
+        );
+      }
+      const bcastSuppsAfterMulti = BroadcastSuppressionPage.parse(
+        await asOwner("broadcasts.suppression.list", { limit: 100 }),
+      );
+      const bcastTargets = new Set(bcastSuppsAfterMulti.rows.map((r) => r.email));
+      for (const email of multiEmails) {
+        assert.equal(bcastTargets.has(email), true);
+      }
+
+      // 3. Delayed pre-reset bounce webhook (sentAt < cbResetAt) does not re-trip circuit breaker after reset
+      const delayedSender = BroadcastSenderView.parse(
+        await asOwner("broadcasts.sender.register", {
+          senderKey: "delayed-cb",
+          label: "Delayed CB Sender",
+          providerKind: "resend",
+          fromAddress: "delayed@mail.wh2.example.test",
+          apiKey: `key_${randomBytes(12).toString("hex")}`,
+          webhookSecret: delayedSenderSecret,
+        }),
+      );
+      await withDnsResolver(verifiedSubdomainDns, () =>
+        asOwner("broadcasts.sender.verifyDns", {
+          id: delayedSender.id,
+          expectedVersion: delayedSender.version,
+        }),
+      );
+
+      const delayedAud = BroadcastAudienceView.parse(
+        await asOwner("broadcasts.audience.create", {
+          name: "Delayed CB Audience",
+          slug: "delayed-cb-aud",
+          topicKey: "delayed_topic",
+        }),
+      );
+      for (let i = 0; i < 25; i += 1) {
+        const email = `delayed-${String(i).padStart(2, "0")}@example.test`;
+        await asOwner("crm.contact.create", { displayName: email, email });
+        await asOwner("broadcasts.consent.record", {
+          email,
+          topicKey: "delayed_topic",
+          proofKind: "api_double_opt_in",
+          consentSource: "grow7-delayed",
+        });
+      }
+
+      const delayedCamp = BroadcastCampaignView.parse(
+        await asOwner("broadcasts.campaign.create", {
+          name: "Delayed CB Campaign",
+          subject: "Delayed CB Subject",
+          bodyMarkdown: "Delayed CB body.",
+          broadcastSenderId: delayedSender.id,
+          audienceId: delayedAud.id,
+          topicKey: "delayed_topic",
+        }),
+      );
+      await asOwner("broadcasts.campaign.prepareAudience", {
+        id: delayedCamp.id,
+      });
+      const delayedCampReady = BroadcastCampaignView.parse(
+        await asOwner("broadcasts.campaign.get", { id: delayedCamp.id }),
+      );
+      await asOwner("broadcasts.campaign.send", {
+        id: delayedCamp.id,
+        expectedVersion: delayedCampReady.version,
+      });
+
+      await withDnsResolver(verifiedSubdomainDns, async () => {
+        for (let i = 0; i < 4; i += 1) {
+          const results = await f.platform.workers.runOnce(f.organizationId);
+          const bcast = results.find((r) => r.plugin === "broadcasts");
+          if (bcast?.status !== "ran") break;
+        }
+      });
+
+      const delayedDeliveries = BroadcastDeliveryPage.parse(
+        await asOwner("broadcasts.delivery.list", { campaignId: delayedCamp.id }),
+      );
+      assert.equal(delayedDeliveries.rows.length, 25);
+      const preResetDelivery1 = delayedDeliveries.rows[0]!;
+      const preResetDelivery2 = delayedDeliveries.rows[1]!;
+
+      // First bounce trips the circuit breaker (1/25 = 4% > 3%)
+      const tripRes = await handleBroadcastEmailWebhook(
+        makeSignedWebhookRequest(webhookUrl, delayedSenderSecret, {
+          type: "email.bounced",
+          data: {
+            email_id: preResetDelivery1.providerMessageId,
+            to: [preResetDelivery1.email],
+            bounce: { type: "hard" },
+          },
+        }),
+        ws,
+        { encryptionKey: encKey, env: {} },
+      );
+      assert.equal(tripRes.status, 200);
+      assert.equal(
+        BroadcastWebhookIngestResult.parse(await tripRes.json())
+          .circuitBreakerTripped,
+        true,
+      );
+
+      // Ensure cbResetAt > preResetDelivery2.sentAt, then reset the circuit breaker
+      await new Promise((r) => setTimeout(r, 25));
+      const trippedView = (
+        (await asOwner("broadcasts.sender.list", {})) as {
+          rows: BroadcastSenderView[];
+        }
+      ).rows.find((s) => s.id === delayedSender.id)!;
+      assert.equal(trippedView.status, "paused_circuit_breaker");
+
+      const resetView = BroadcastSenderView.parse(
+        await asOwner("broadcasts.sender.update", {
+          id: delayedSender.id,
+          expectedVersion: trippedView.version,
+          resetCircuitBreaker: true,
+          reason: "Reset before delayed bounce arrives",
+        }),
+      );
+      assert.equal(resetView.status, "active");
+      assert.ok(resetView.cbResetAt);
+
+      // Delayed bounce for a delivery sent BEFORE cbResetAt must suppress recipient without re-tripping CB!
+      const delayedBounceRes = await handleBroadcastEmailWebhook(
+        makeSignedWebhookRequest(webhookUrl, delayedSenderSecret, {
+          type: "email.bounced",
+          data: {
+            email_id: preResetDelivery2.providerMessageId,
+            to: [preResetDelivery2.email],
+            bounce: { type: "hard" },
+          },
+        }),
+        ws,
+        { encryptionKey: encKey, env: {} },
+      );
+      assert.equal(delayedBounceRes.status, 200);
+      const delayedBounceOut = BroadcastWebhookIngestResult.parse(
+        await delayedBounceRes.json(),
+      );
+      assert.equal(delayedBounceOut.suppressedCount, 1);
+      assert.equal(delayedBounceOut.circuitBreakerTripped, false);
+
+      const senderAfterDelayed = (
+        (await asOwner("broadcasts.sender.list", {})) as {
+          rows: BroadcastSenderView[];
+        }
+      ).rows.find((s) => s.id === delayedSender.id)!;
+      assert.equal(senderAfterDelayed.status, "active");
+      assert.equal(senderAfterDelayed.circuitBreakerPaused, false);
     } finally {
       clearRecipientMxCache();
       await f.close();

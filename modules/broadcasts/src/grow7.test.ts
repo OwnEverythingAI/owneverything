@@ -54,9 +54,13 @@ import {
   migrateBroadcasts,
 } from "./server.ts";
 import {
+  broadcastCampaigns,
   broadcastConsentRecords,
+  broadcastDeliveries,
   broadcastSenders,
+  broadcastSuppressions,
 } from "./schema.ts";
+import { nextBroadcastsWakeAt } from "./workers.ts";
 import { openSenderSecret, resolveBroadcastsEncryptionKey } from "./credentials.ts";
 import { computeRollingWindowCutoff } from "./webhooks.ts";
 
@@ -145,7 +149,7 @@ function buildGrow7Platform(
   db: Db,
   options: {
     encryptionKey?: string;
-    unsubscribeSecret?: string;
+    unsubscribeSecret?: string | undefined;
     publicUrl?: string;
     onBatchSend?: (batch: CapturedBatch) => Promise<void> | void;
   } = {},
@@ -336,14 +340,16 @@ function buildGrow7Platform(
 
   const encKey = options.encryptionKey ?? randomBytes(32).toString("base64");
   const unsubSecret =
-    options.unsubscribeSecret ?? `v1:${randomBytes(32).toString("base64url")}`;
+    "unsubscribeSecret" in options
+      ? options.unsubscribeSecret
+      : `v1:${randomBytes(32).toString("base64url")}`;
   const publicUrl = options.publicUrl ?? "https://app.grow7.test";
 
   const broadcastsPlugin = createBroadcastsServerPlugin({
     rolePermissions,
     publicUrl,
     encryptionKey: encKey,
-    unsubscribeSecret: unsubSecret,
+    ...(unsubSecret ? { unsubscribeSecret: unsubSecret } : {}),
   });
 
   plugins.register(workspacePlugin.manifest);
@@ -427,7 +433,7 @@ test(
         {
           senderKey: "broadcasts-apex",
           label: "Apex Domain",
-          fromAddress: "news@grow7apex.com",
+          fromAddress: "news@example.test",
         },
         ownerP,
         randomUUID(),
@@ -1182,7 +1188,7 @@ test(
         randomUUID(),
       ),
     );
-    assert.equal(camp2Resumed.status, "sending");
+    assert.equal(camp2Resumed.status, "scheduled");
 
     const outboxRows = await connection.db
       .select({ type: coreSchema.outbox.type })
@@ -1192,5 +1198,873 @@ test(
       outboxRows.some((r) => r.type === "broadcasts.circuit_breaker.tripped"),
       true,
     );
+  },
+);
+
+test(
+  "GROW-7 regressions: webhook sender derivation, multi-recipient suppression & feedbackEventId, pre-reset CB guard, ignored fast-path, and dispatchId/internetMessageId persistence",
+  { skip },
+  async () => {
+    const org = `g7-wb-reg-${randomUUID()}`;
+    const ownerId = `owner-${randomUUID()}`;
+    await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+
+    const platform = buildGrow7Platform(connection.db);
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    // Register two senders (A and B)
+    const senderA = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-a",
+          label: "Sender A",
+          providerKind: "resend",
+          fromAddress: "a@mail.grow7.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_a",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const senderB = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-b",
+          label: "Sender B",
+          providerKind: "resend",
+          fromAddress: "b@mail.grow7.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_b",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    for (const s of [senderA, senderB]) {
+      await withDnsResolver(verifiedDns, () =>
+        platform.runtime.execute(
+          "broadcasts.sender.verifyDns",
+          { id: s.id },
+          ownerP,
+          randomUUID(),
+        ),
+      );
+    }
+
+    // Seed 22 contacts so >=20 sends threshold applies
+    for (let i = 0; i < 22; i += 1) {
+      await connection.db.insert(contacts).values({
+        organizationId: org,
+        id: randomUUID(),
+        displayName: `Reg User ${i}`,
+        email: `reg-${i}@domain.test`,
+        attributes: { emailOptIn: true },
+        version: 1,
+      });
+    }
+
+    // Campaign 1 on senderA
+    const camp1 = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Sender A Camp",
+          subject: "Reg 1",
+          bodyMarkdown: "Body 1",
+          broadcastSenderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: camp1.id },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Campaign 2 on legacy fromEmail matching senderA (broadcastSenderId: null), scheduled in future
+    const campLegacy = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Legacy FromEmail Camp",
+          subject: "Legacy",
+          bodyMarkdown: "Legacy body",
+          fromEmail: "A@MAIL.GROW7.TEST",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.schedule",
+      {
+        id: campLegacy.id,
+        scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const loop = platform.workers
+      .list()
+      .find((w) => w.id === "delivery-dispatch")!;
+    clearRecipientMxCache();
+    await withDnsResolver(verifiedDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+
+    // Verify dispatchId and internetMessageId are persisted on broadcast_deliveries
+    const delivs = BroadcastDeliveryPage.parse(
+      await platform.runtime.execute(
+        "broadcasts.delivery.list",
+        { campaignId: camp1.id, limit: 50 },
+        ownerP,
+      ),
+    );
+    assert.equal(delivs.rows.length, 22);
+    for (const d of delivs.rows) {
+      assert.ok(d.dispatchId, "dispatchId should be persisted");
+      assert.ok(d.internetMessageId, "internetMessageId should be persisted");
+    }
+
+    // Also verify expireStaleLeasesAndSyncDispatchesInTx syncs dispatchId & internetMessageId
+    const syncDelivId = randomUUID();
+    const syncDispatchId = randomUUID();
+    const syncCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Sync Dispatch Camp",
+          subject: "Sync",
+          bodyMarkdown: "Body",
+          broadcastSenderId: senderB.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const oldTime = new Date(Date.now() - 120_000);
+    await connection.db.insert(broadcastDeliveries).values({
+      organizationId: org,
+      id: syncDelivId,
+      campaignId: syncCamp.id,
+      email: "sync-check@domain.test",
+      status: "sending",
+      attempts: 1,
+      leaseToken: randomUUID(),
+      leaseExpiresAt: oldTime,
+      createdAt: oldTime,
+      updatedAt: oldTime,
+    });
+    await connection.db.insert(coreSchema.emailDispatches).values({
+      organizationId: org,
+      id: syncDispatchId,
+      idempotencyKey: `broadcast-${syncCamp.id}-${syncDelivId}-a1`,
+      senderId: senderB.emailSenderId,
+      sourceModule: "broadcasts",
+      sourceRecordId: syncCamp.id,
+      mailLane: "broadcast_bulk",
+      transport: "email.bulk",
+      fromAddress: senderB.fromAddress,
+      recipientNormalized: "sync-check@domain.test",
+      recipientDomain: "domain.test",
+      subject: "Sync",
+      status: "accepted",
+      provider: "resend",
+      providerMessageId: "pm_sync_1",
+      internetMessageId: "<sync-1@mail.grow7.test>",
+      claimedAt: oldTime,
+      acceptedAt: oldTime,
+      completedAt: oldTime,
+    });
+    await platform.runtime.execute(
+      "broadcasts.delivery.claimBatch",
+      { maxBatchSize: 10 },
+      {
+        organizationId: org,
+        actor: { kind: "service", id: "broadcasts.delivery.worker" },
+        permissions: ["broadcasts:mail"],
+      },
+      randomUUID(),
+    );
+    const [syncedDeliv] = await connection.db
+      .select()
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, syncDelivId),
+        ),
+      );
+    assert.equal(syncedDeliv?.status, "sent");
+    assert.equal(syncedDeliv?.dispatchId, syncDispatchId);
+    assert.equal(syncedDeliv?.internetMessageId, "<sync-1@mail.grow7.test>");
+
+    // Ignored webhook event fast-path & dedupe
+    const ignoredRes = BroadcastWebhookIngestResult.parse(
+      await platform.runtime.execute(
+        "broadcasts.webhook.ingest",
+        {
+          provider: "resend",
+          sourceEventId: "evt_delivered_1",
+          eventType: "email.delivered",
+          payloadHash: createHash("sha256").update("delivered-1").digest("hex"),
+          kind: "ignored",
+          recipientEmails: [delivs.rows[0]!.email],
+          providerMessageId: delivs.rows[0]!.providerMessageId,
+          senderId: null,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(ignoredRes.outcome, "ignored");
+    assert.equal(ignoredRes.duplicate, false);
+
+    // Multi-recipient webhook with wrong/spoofed input.senderId = senderB.id -> derives senderA from providerMessageId,
+    // suppresses BOTH recipients in contact_suppressions, sets distinct feedbackEventIds on BOTH deliveries,
+    // trips senderA CB (not senderB), and pauses campLegacy (matching fromEmail)!
+    const sharedProviderMsgId = `shared_msg_${randomUUID()}`;
+    const d0 = delivs.rows[0]!;
+    const d1 = delivs.rows[1]!;
+    await connection.db
+      .update(broadcastDeliveries)
+      .set({ providerMessageId: sharedProviderMsgId })
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, d0.id),
+        ),
+      );
+    await connection.db
+      .update(broadcastDeliveries)
+      .set({ providerMessageId: sharedProviderMsgId })
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, d1.id),
+        ),
+      );
+
+    const multiRes = BroadcastWebhookIngestResult.parse(
+      await platform.runtime.execute(
+        "broadcasts.webhook.ingest",
+        {
+          provider: "resend",
+          sourceEventId: "evt_multi_bounce_1",
+          eventType: "email.bounced",
+          payloadHash: createHash("sha256").update("multi-1").digest("hex"),
+          kind: "hard_bounce",
+          recipientEmails: [d0.email, d1.email],
+          providerMessageId: sharedProviderMsgId,
+          senderId: senderB.id, // Wrong input.senderId: delivery campaign belongs to senderA!
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(multiRes.suppressedCount, 2);
+    assert.equal(multiRes.circuitBreakerTripped, true);
+
+    // Both recipients suppressed in core contact_suppressions!
+    const coreSups = await connection.db
+      .select()
+      .from(coreSchema.contactSuppressions)
+      .where(eq(coreSchema.contactSuppressions.organizationId, org));
+    const coreSupTargets = new Set(coreSups.map((r) => r.targetNormalized));
+    assert.equal(coreSupTargets.has(d0.email), true);
+    assert.equal(coreSupTargets.has(d1.email), true);
+
+    // Both deliveries have distinct feedbackEventId values
+    const updatedTwo = await connection.db
+      .select()
+      .from(broadcastDeliveries)
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          sql`${broadcastDeliveries.id} in (${d0.id}, ${d1.id})`,
+        ),
+      );
+    assert.equal(updatedTwo.length, 2);
+    assert.notEqual(
+      updatedTwo[0]!.feedbackEventId,
+      updatedTwo[1]!.feedbackEventId,
+    );
+
+    // Sender A tripped, Sender B untouched, and campLegacy (fromEmail match) paused!
+    const sendersAfter = (await platform.runtime.execute(
+      "broadcasts.sender.list",
+      {},
+      ownerP,
+    )) as { rows: BroadcastSenderView[] };
+    const sAAfter = sendersAfter.rows.find((s) => s.id === senderA.id)!;
+    const sBAfter = sendersAfter.rows.find((s) => s.id === senderB.id)!;
+    assert.equal(sAAfter.status, "paused_circuit_breaker");
+    assert.equal(sBAfter.status, "active");
+
+    const campLegacyAfter = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: campLegacy.id },
+        ownerP,
+      ),
+    );
+    assert.equal(campLegacyAfter.status, "paused_circuit_breaker");
+
+    // Reset senderA circuit breaker, then ingest a delayed pre-reset webhook for d2 (sent before cbResetAt)
+    const sAReset = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.update",
+        {
+          id: senderA.id,
+          expectedVersion: sAAfter.version,
+          resetCircuitBreaker: true,
+          reason: "Reset for delayed webhook test",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(sAReset.status, "active");
+
+    // Backdate d2 sentAt strictly before cbResetAt to simulate delayed pre-reset feedback
+    const d2 = delivs.rows[2]!;
+    await connection.db
+      .update(broadcastDeliveries)
+      .set({
+        sentAt: new Date(new Date(sAReset.cbResetAt!).getTime() - 60_000),
+      })
+      .where(
+        and(
+          eq(broadcastDeliveries.organizationId, org),
+          eq(broadcastDeliveries.id, d2.id),
+        ),
+      );
+
+    const delayedPreReset = BroadcastWebhookIngestResult.parse(
+      await platform.runtime.execute(
+        "broadcasts.webhook.ingest",
+        {
+          provider: "resend",
+          sourceEventId: "evt_pre_reset_bounce",
+          eventType: "email.bounced",
+          payloadHash: createHash("sha256").update("pre-reset-1").digest("hex"),
+          kind: "hard_bounce",
+          recipientEmails: [d2.email],
+          providerMessageId: d2.providerMessageId,
+          senderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(delayedPreReset.suppressedCount, 1);
+    assert.equal(delayedPreReset.circuitBreakerTripped, false);
+
+    // Since-reset delta remains 0 and senderA stays active
+    const sendersPostPreReset = (await platform.runtime.execute(
+      "broadcasts.sender.list",
+      {},
+      ownerP,
+    )) as { rows: BroadcastSenderView[] };
+    const sAAfterPreReset = sendersPostPreReset.rows.find(
+      (s) => s.id === senderA.id,
+    )!;
+    assert.equal(sAAfterPreReset.status, "active");
+    assert.equal(
+      sAAfterPreReset.bouncedCountTotal - sAAfterPreReset.cbResetBouncedTotal,
+      0,
+    );
+
+    // Already-recorded delivery (d0 already has feedbackKind="hard_bounce") with a new eventId does NOT increment CB or trip CB
+    const duplicateDeliveryFeedback = BroadcastWebhookIngestResult.parse(
+      await platform.runtime.execute(
+        "broadcasts.webhook.ingest",
+        {
+          provider: "resend",
+          sourceEventId: "evt_already_recorded_comp",
+          eventType: "email.complained",
+          payloadHash: createHash("sha256").update("already-rec-1").digest("hex"),
+          kind: "complaint",
+          recipientEmails: [d0.email],
+          providerMessageId: sharedProviderMsgId,
+          senderId: senderA.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(duplicateDeliveryFeedback.circuitBreakerTripped, false);
+  },
+);
+
+test(
+  "GROW-7 regressions: bodyHtml approval preview, consent.record hardening, frozen audience on schedule/send, prepareAudience draft-only, empty resume -> sent, idle-loop backoff, consent_revoked wildcard on audience=null, and per-app unsubscribe preserves /api/broadcasts/unsubscribe",
+  { skip },
+  async () => {
+    const prevAppEncKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+    process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] =
+      prevAppEncKey ?? randomBytes(32).toString("base64");
+    try {
+      const org = `g7-fable-reg-${randomUUID()}`;
+      const orgDisabled = `g7-fable-dis-${randomUUID()}`;
+      const ownerId = `owner-${randomUUID()}`;
+      const agentId = `agent-${randomUUID()}`;
+      await seedWorkspace(connection.db, org, [{ id: ownerId, role: "owner" }]);
+      await setWorkspaceAppEnabled(connection.db, orgDisabled, "broadcasts", false);
+
+      // Configure platform WITHOUT platform unsubscribeSecret/unsubscribeSecretEnv so only per-app secret is used
+      const platform = buildGrow7Platform(connection.db, {
+        unsubscribeSecret: undefined,
+      });
+
+      // Disabled workspace receiving workspace.suppression.added returns cleanly without mutating
+      await platform.bus.publish({
+        id: randomUUID(),
+        type: "workspace.suppression.added",
+        aggregateId: randomUUID(),
+        organizationId: orgDisabled,
+        occurredAt: new Date().toISOString(),
+        actor: { kind: "user", id: ownerId },
+        payload: {
+          id: randomUUID(),
+          matchKind: "address",
+          scope: "marketing_all",
+          reason: "unsubscribe",
+        },
+      });
+      await platform.bus.drain();
+      const disabledSups = await connection.db
+        .select()
+        .from(broadcastSuppressions)
+        .where(eq(broadcastSuppressions.organizationId, orgDisabled));
+      assert.equal(disabledSups.length, 0);
+    const ownerP: Principal = {
+      organizationId: org,
+      actor: { kind: "user", id: ownerId },
+      permissions: [...rolePermissions.owner],
+    };
+    await connection.db.execute(
+      sql`insert into managed_agents (organization_id, agent_id, owner_user_id, enabled, created_at, updated_at)
+          values (${org}, ${agentId}, ${ownerId}, true, now(), now())
+          on conflict do nothing`,
+    );
+    const agentP: Principal = {
+      organizationId: org,
+      actor: { kind: "agent", id: agentId },
+      permissions: [...rolePermissions.owner],
+    };
+
+    // Configure per-app unsubscribeSigningSecret only
+    await platform.runtime.execute(
+      "workspace.app.configure",
+      {
+        appId: "broadcasts",
+        config: { defaultFromEmail: "news@mail.grow7.test" },
+        secrets: {
+          emailApiKey: "re_per_app_key",
+          unsubscribeSigningSecret: `v1:${randomBytes(32).toString("base64url")}`,
+        },
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    const sender = BroadcastSenderView.parse(
+      await platform.runtime.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: "sender-fable",
+          label: "Fable Sender",
+          providerKind: "resend",
+          fromAddress: "fable@mail.grow7.test",
+          dkimSelectors: ["resend"],
+          apiKey: "re_fable",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await withDnsResolver(verifiedDns, () =>
+      platform.runtime.execute(
+        "broadcasts.sender.verifyDns",
+        { id: sender.id },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    // 1. consent.record rejects sourceModule: "capture" for non-service actors
+    await assert.rejects(
+      platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email: "spoof@example.test",
+          topicKey: "town_digest",
+          proofKind: "api_double_opt_in",
+          consentSource: "capture:westport",
+          sourceModule: "capture",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "FORBIDDEN",
+    );
+
+    // Agent calling consent.record is forced to pending_approval by alwaysRequireAgentApproval
+    const consentPending = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.consent.record",
+        {
+          email: "agent-consent@example.test",
+          topicKey: "town_digest",
+          proofKind: "api_double_opt_in",
+          consentSource: "api:signup",
+        },
+        agentP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(consentPending.status, "pending_approval");
+
+    // 2. bodyHtml included in approvalPreview and approvalSummary excerpt
+    const htmlCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "HTML Preview Camp",
+          subject: "HTML Subject",
+          bodyMarkdown: "Fallback markdown body",
+          bodyText: "Plain text alt body",
+          bodyHtml: "<p><strong>Rendered HTML Preview Body</strong></p>",
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const htmlPending = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: htmlCamp.id },
+        agentP,
+        randomUUID(),
+      ),
+    );
+    const htmlApproval = (await platform.runtime.execute(
+      "workspace.approval.get",
+      { id: htmlPending.approvalId },
+      ownerP,
+    )) as {
+      summary: { excerpt: string | null };
+      renderedPreview: { body: string } | null;
+    };
+    assert.match(
+      htmlApproval.renderedPreview?.body ?? "",
+      /<strong>Rendered HTML Preview Body<\/strong>/,
+    );
+    assert.match(htmlApproval.renderedPreview?.body ?? "", /Fallback markdown body/);
+    assert.match(
+      htmlApproval.summary.excerpt ?? "",
+      /<strong>Rendered HTML Preview Body<\/strong>/,
+    );
+
+    // 3. Frozen audience on schedule & prepareAudience restricted to draft only
+    await connection.db.insert(contacts).values({
+      organizationId: org,
+      id: randomUUID(),
+      displayName: "Westport Subscriber",
+      email: "wp-sub@example.test",
+      attributes: { town: "Westport", tags: ["digest"] },
+      version: 1,
+    });
+    await platform.bus.publish({
+      id: randomUUID(),
+      type: "capture.submission.confirmed",
+      aggregateId: randomUUID(),
+      organizationId: org,
+      occurredAt: new Date().toISOString(),
+      actor: { kind: "service", id: "capture.test" },
+      payload: {
+        submissionId: randomUUID(),
+        formId: randomUUID(),
+        formSlug: "wp-form-a",
+        emailNormalized: "wp-sub@example.test",
+      },
+    });
+    await platform.bus.drain();
+
+    const aud = BroadcastAudienceView.parse(
+      await platform.runtime.execute(
+        "broadcasts.audience.create",
+        {
+          name: "Frozen Aud",
+          slug: "frozen-aud",
+          topicKey: "town_digest",
+          geoFilter: { cities: ["Westport"], townAttributeKey: "town" },
+          captureFormSlugs: ["wp-form-a"],
+          requireDoubleOptIn: true,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+
+    const schedCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Frozen Sched Camp",
+          subject: "Frozen",
+          bodyMarkdown: "Frozen body",
+          broadcastSenderId: sender.id,
+          audienceId: aud.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const pastSchedule = new Date(Date.now() - 5_000).toISOString();
+    const scheduled = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: schedCamp.id, scheduledAt: pastSchedule },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(scheduled.status, "scheduled");
+
+    // prepareAudience on scheduled campaign is rejected with CONFLICT
+    await assert.rejects(
+      platform.runtime.execute(
+        "broadcasts.campaign.prepareAudience",
+        { id: schedCamp.id },
+        ownerP,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
+    );
+
+    // Mutate audience AFTER schedule to require a different captureFormSlug ("other-form") & disable DOI
+    await platform.runtime.execute(
+      "broadcasts.audience.update",
+      {
+        id: aud.id,
+        expectedVersion: aud.version,
+        topicKey: "other_topic",
+        captureFormSlugs: ["other-form"],
+      },
+      ownerP,
+      randomUUID(),
+    );
+
+    // Run worker -> frozenAudienceJson preserves wp-form-a & town_digest so wp-sub@example.test STILL sends,
+    // and per-app unsubscribe secret preserves /api/broadcasts/unsubscribe?token=... (NOT /p/u/)!
+    const loop = platform.workers
+      .list()
+      .find((w) => w.id === "delivery-dispatch")!;
+    clearRecipientMxCache();
+    await withDnsResolver(verifiedDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    assert.equal(platform.sentBatches.length, 1);
+    assert.equal(
+      platform.sentBatches[0]!.message.recipients[0]!.to,
+      "wp-sub@example.test",
+    );
+    const legacyUnsubHdr =
+      platform.sentBatches[0]!.message.recipients[0]!.headers?.[
+        "List-Unsubscribe"
+      ] ?? "";
+    assert.match(
+      legacyUnsubHdr,
+      /\/api\/broadcasts\/unsubscribe\?token=/,
+    );
+    assert.equal(legacyUnsubHdr.includes("/p/u/"), false);
+
+    // 4. Resume paused un-snapshotted campaign with past scheduledAt and 0 eligible recipients -> transitions cleanly to "sent"
+    const emptyCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Empty Resume Camp",
+          subject: "Empty",
+          bodyMarkdown: "Body",
+          broadcastSenderId: sender.id,
+          audienceFilter: { companyIds: [] },
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const emptySched = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.schedule",
+        { id: emptyCamp.id, scheduledAt: pastSchedule },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const emptyPaused = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.pause",
+        { id: emptyCamp.id, expectedVersion: emptySched.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    const emptyResumed = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.resume",
+        { id: emptyCamp.id, expectedVersion: emptyPaused.version },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(emptyResumed.status, "sending");
+
+    await withDnsResolver(verifiedDns, () =>
+      loop.runOnce({
+        db: connection.db,
+        runtime: platform.runtime,
+        ports: platform.ports,
+        organizationId: org,
+        signal: new AbortController().signal,
+      }),
+    );
+    const emptyAfterWorker = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: emptyCamp.id },
+        ownerP,
+      ),
+    );
+    assert.equal(emptyAfterWorker.status, "sent");
+
+    // 5. Consent consistency on audience=null campaigns: wildcard "*" revocation blocks topic campaign
+    await platform.runtime.execute(
+      "broadcasts.consent.revoke",
+      { email: "wp-sub@example.test", reason: "wildcard_revoke" },
+      ownerP,
+      randomUUID(),
+    );
+    const wildcardCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Wildcard Consent Check",
+          subject: "Consent",
+          bodyMarkdown: "Body",
+          broadcastSenderId: sender.id,
+          topicKey: "town_digest",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await platform.runtime.execute(
+      "broadcasts.campaign.send",
+      { id: wildcardCamp.id },
+      ownerP,
+      randomUUID(),
+    );
+    const wildcardDelivs = BroadcastDeliveryPage.parse(
+      await platform.runtime.execute(
+        "broadcasts.delivery.list",
+        { campaignId: wildcardCamp.id, limit: 10 },
+        ownerP,
+      ),
+    );
+    assert.equal(wildcardDelivs.rows.length, 0);
+
+    // 6. Idle-loop spin elimination: paused sender defers queued deliveries by 5m and nextBroadcastsWakeAt returns future date
+    const spinCamp = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Spin Guard Camp",
+          subject: "Spin",
+          bodyMarkdown: "Body",
+          broadcastSenderId: sender.id,
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    await connection.db
+      .update(broadcastCampaigns)
+      .set({ status: "sending", recipientCount: 1, queuedCount: 1 })
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, org),
+          eq(broadcastCampaigns.id, spinCamp.id),
+        ),
+      );
+    const spinDelivId = randomUUID();
+    const pastNow = new Date(Date.now() - 10_000);
+    await connection.db.insert(broadcastDeliveries).values({
+      organizationId: org,
+      id: spinDelivId,
+      campaignId: spinCamp.id,
+      email: "spin@example.test",
+      status: "queued",
+      attempts: 0,
+      nextAttemptAt: pastNow,
+      createdAt: pastNow,
+      updatedAt: pastNow,
+    });
+    await connection.db
+      .update(broadcastSenders)
+      .set({ status: "paused_circuit_breaker", circuitBreakerPaused: true })
+      .where(
+        and(
+          eq(broadcastSenders.organizationId, org),
+          eq(broadcastSenders.id, sender.id),
+        ),
+      );
+    const spinRan = await loop.runOnce({
+      db: connection.db,
+      runtime: platform.runtime,
+      ports: platform.ports,
+      organizationId: org,
+      signal: new AbortController().signal,
+    });
+    assert.equal(spinRan, false);
+    const wakeAt = await nextBroadcastsWakeAt({
+      db: connection.db,
+      organizationId: org,
+      ports: platform.ports,
+    });
+    assert.ok(wakeAt && wakeAt.getTime() > Date.now() + 4 * 60_000);
+    } finally {
+      if (prevAppEncKey === undefined) {
+        delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      } else {
+        process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = prevAppEncKey;
+      }
+    }
   },
 );

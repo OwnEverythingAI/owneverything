@@ -9,6 +9,7 @@ import {
   EMAIL_MANAGE,
   isAppEnabled,
   readAppSecrets,
+  verifyStandardWebhook,
 } from "@owneverything/core";
 import { getWorkspace, type Workspace } from "@owneverything/host/server";
 import {
@@ -20,6 +21,7 @@ import { BROADCASTS_WEBHOOK_SERVICE } from "@owneverything/mod-broadcasts/server
 import { createBroadcastUnsubscribeHandler } from "@owneverything/mod-broadcasts/unsubscribe";
 import {
   MAX_BROADCAST_WEBHOOK_BYTES,
+  extractStandardWebhookHeaders,
   verifyAndNormalizeBroadcastWebhook,
   type WebhookSecretCandidate,
 } from "@owneverything/mod-broadcasts/webhooks";
@@ -158,6 +160,8 @@ export async function handleBroadcastEmailWebhook(
       ),
     );
 
+  const senderSecretEntries: Array<{ secret: string; senderId: string }> = [];
+  const tokenOwners = new Map<string, Set<string>>();
   if (senderRows.length > 0) {
     try {
       const encKey = resolveBroadcastsEncryptionKey(options.encryptionKey, env);
@@ -172,13 +176,17 @@ export async function handleBroadcastEmailWebhook(
             row.credentialVersion,
             "webhook_secret",
           ).trim();
-          if (decrypted) {
-            candidateSecrets.push({
-              secret: decrypted,
-              scope: "sender",
-              organizationId,
-              senderId: row.id,
-            });
+          if (!decrypted) continue;
+          for (const part of decrypted.split(",")) {
+            const token = part.trim();
+            if (!token) continue;
+            senderSecretEntries.push({ secret: token, senderId: row.id });
+            let owners = tokenOwners.get(token);
+            if (!owners) {
+              owners = new Set<string>();
+              tokenOwners.set(token, owners);
+            }
+            owners.add(row.id);
           }
         } catch {
           // Skip sender secrets that cannot be decrypted under the active key.
@@ -186,6 +194,27 @@ export async function handleBroadcastEmailWebhook(
       }
     } catch {
       // Broadcasts encryption key not configured; fall back to workspace/global secrets.
+    }
+  }
+
+  const seenSharedTokens = new Set<string>();
+  for (const entry of senderSecretEntries) {
+    const owners = tokenOwners.get(entry.secret);
+    if (owners && owners.size > 1) {
+      if (seenSharedTokens.has(entry.secret)) continue;
+      seenSharedTokens.add(entry.secret);
+      candidateSecrets.push({
+        secret: entry.secret,
+        scope: "sender",
+        organizationId,
+      });
+    } else {
+      candidateSecrets.push({
+        secret: entry.secret,
+        scope: "sender",
+        organizationId,
+        senderId: entry.senderId,
+      });
     }
   }
 
@@ -238,6 +267,31 @@ export async function handleBroadcastEmailWebhook(
       error: "Webhook tenant does not match workspace",
       code: "TENANT_MISMATCH",
     });
+  }
+
+  let uniqueSenderId: string | undefined = verified.senderId ?? undefined;
+  if (uniqueSenderId) {
+    const hdrs = extractStandardWebhookHeaders(request.headers);
+    if (hdrs.id && hdrs.timestamp && hdrs.signature) {
+      const matchedSenders = new Set<string>();
+      for (const entry of senderSecretEntries) {
+        if (
+          verifyStandardWebhook({
+            secret: entry.secret,
+            id: hdrs.id,
+            timestamp: hdrs.timestamp,
+            signature: hdrs.signature,
+            rawBody: bounded.raw,
+            ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+          })
+        ) {
+          matchedSenders.add(entry.senderId);
+          if (matchedSenders.size > 1) break;
+        }
+      }
+      uniqueSenderId =
+        matchedSenders.size === 1 ? [...matchedSenders][0] : undefined;
+    }
   }
 
   const recordDisabledFallback = async (): Promise<Response> => {
@@ -311,7 +365,7 @@ export async function handleBroadcastEmailWebhook(
             recipientEmails: verified.event.recipientEmails,
             providerMessageId: verified.event.providerMessageId,
             occurredAt: verified.event.occurredAt,
-            senderId: verified.senderId,
+            ...(uniqueSenderId ? { senderId: uniqueSenderId } : {}),
           },
           {
             organizationId,

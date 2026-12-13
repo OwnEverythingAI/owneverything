@@ -170,7 +170,10 @@ function assertNoTargetIdSwap(
     return;
   }
   for (const key of TARGET_RECORD_ID_KEYS) {
-    if (originalInput[key] !== undefined && editedInput[key] !== originalInput[key]) {
+    if (
+      (originalInput[key] !== undefined || editedInput[key] !== undefined) &&
+      editedInput[key] !== originalInput[key]
+    ) {
       throw new ActionError(
         "CONFLICT",
         `Cannot swap target record identifier "${key}" when editing an approval`,

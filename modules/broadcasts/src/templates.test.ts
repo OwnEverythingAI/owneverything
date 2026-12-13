@@ -21,13 +21,13 @@ function makeUnsubscribeSecret(): string {
 
 test("isRootApexDomain and validateBroadcastSubdomain enforce subdomain-only policy", () => {
   assert.equal(isRootApexDomain("example.com"), true);
-  assert.equal(isRootApexDomain("nearmytown.com."), true);
+  assert.equal(isRootApexDomain("example.test."), true);
   assert.equal(isRootApexDomain("example.co.uk"), true);
   assert.equal(isRootApexDomain("updates.example.com"), false);
-  assert.equal(isRootApexDomain("digest.nearmytown.com"), false);
+  assert.equal(isRootApexDomain("digest.example.test"), false);
   assert.equal(isRootApexDomain("mail.example.co.uk"), false);
 
-  const apexErr = validateBroadcastSubdomain("newsletter@nearmytown.com");
+  const apexErr = validateBroadcastSubdomain("newsletter@example.test");
   assert.equal(apexErr.ok, false);
 
   const ccApexErr = validateBroadcastSubdomain("news@example.co.uk");
@@ -36,10 +36,10 @@ test("isRootApexDomain and validateBroadcastSubdomain enforce subdomain-only pol
   const invalidErr = validateBroadcastSubdomain("localhost");
   assert.equal(invalidErr.ok, false);
 
-  const validSub = validateBroadcastSubdomain("Digest@Digest.NearMyTown.com");
+  const validSub = validateBroadcastSubdomain("Digest@Digest.Example.Test");
   assert.deepEqual(validSub, {
     ok: true,
-    domainNormalized: "digest.nearmytown.com",
+    domainNormalized: "digest.example.test",
   });
 
   assert.equal(
@@ -136,13 +136,13 @@ test("buildRfc8058UnsubscribeHeaders mints verifiable List-Unsubscribe and List-
     organizationId: "org_golden",
     recipientEmail: "Reader@Example.COM",
     campaignId: "camp_123",
-    publicBaseUrl: "https://mail.nearmytown.com///",
+    publicBaseUrl: "https://mail.example.test///",
     unsubscribeSecret: secret,
     issuedAtSeconds: 1_700_000_000,
   });
 
   assert.equal(headers["List-Unsubscribe-Post"], "List-Unsubscribe=One-Click");
-  const match = /^<(https:\/\/mail\.nearmytown\.com\/p\/u\/([^>]+))>$/.exec(
+  const match = /^<(https:\/\/mail\.example\.test\/p\/u\/([^>]+))>$/.exec(
     headers["List-Unsubscribe"],
   );
   assert.ok(match, `unexpected List-Unsubscribe: ${headers["List-Unsubscribe"]}`);

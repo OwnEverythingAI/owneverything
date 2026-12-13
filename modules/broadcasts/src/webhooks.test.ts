@@ -247,6 +247,75 @@ test("normalizeBroadcastWebhookEvent ignores soft/transient bounces and delivery
   });
   assert.equal(delivered.kind, "ignored");
   assert.equal(delivered.outcome, "ignored");
+
+  const tempBounce = normalizeBroadcastWebhookEvent({
+    payload: {
+      type: "email.bounced",
+      data: {
+        email_id: "re_temp",
+        to: ["temp2@example.com"],
+        bounce: { type: "Temporary" },
+      },
+    },
+    rawBody: '{"temp":1}',
+    webhookId: "evt_temp",
+  });
+  assert.equal(tempBounce.kind, "ignored");
+  assert.equal(tempBounce.outcome, "ignored");
+});
+
+test("verifyAndNormalizeBroadcastWebhook leaves senderId null when multiple senders share the same webhook secret", () => {
+  const sharedSecret = makeWhsec();
+  const req = makeSignedRequest(sharedSecret, {
+    type: "email.bounced",
+    data: {
+      email_id: "re_shared",
+      to: ["bounce@example.test"],
+      bounce: { type: "hard" },
+    },
+  });
+
+  const sharedRes = verifyAndNormalizeBroadcastWebhook({
+    rawBody: req.rawBody,
+    headers: req.headers,
+    candidateSecrets: [
+      {
+        secret: sharedSecret,
+        scope: "sender",
+        organizationId: "org_shared",
+        senderId: "snd_1",
+      },
+      {
+        secret: sharedSecret,
+        scope: "sender",
+        organizationId: "org_shared",
+        senderId: "snd_2",
+      },
+    ],
+  });
+  assert.equal(sharedRes.ok, true);
+  if (sharedRes.ok) {
+    assert.equal(sharedRes.organizationId, "org_shared");
+    assert.equal(sharedRes.senderId, null);
+  }
+
+  // Same sender appearing twice via rotated secret entries still attributes to that single sender
+  const singleSenderRotatedRes = verifyAndNormalizeBroadcastWebhook({
+    rawBody: req.rawBody,
+    headers: req.headers,
+    candidateSecrets: [
+      {
+        secret: `${sharedSecret}, ${sharedSecret}`,
+        scope: "sender",
+        organizationId: "org_shared",
+        senderId: "snd_only",
+      },
+    ],
+  });
+  assert.equal(singleSenderRotatedRes.ok, true);
+  if (singleSenderRotatedRes.ok) {
+    assert.equal(singleSenderRotatedRes.senderId, "snd_only");
+  }
 });
 
 test("evaluateBroadcastCircuitBreaker enforces >=20 sends and >3% bounce / >0.1% complaint across cumulative and 7-day rolling window with cbResetAt clamp", () => {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   and,
   asc,
+  count,
   eq,
   inArray,
   isNotNull,
@@ -50,6 +51,7 @@ import {
   broadcastDeliveries,
   broadcastSenders,
   broadcastSuppressions,
+  type FrozenBroadcastAudience,
 } from "./schema.ts";
 import {
   evaluateConsentEligibility,
@@ -66,7 +68,6 @@ import {
   isRecipientSuppressed,
   isUnsubscribeSecretConfigured,
   laterDate,
-  loadAudience,
   loadBroadcastSender,
   loadCampaign,
   loadConsentMapForEmails,
@@ -74,6 +75,7 @@ import {
   normalizeEmail,
   nowDate,
   readBroadcastsSettings,
+  resolveCampaignAudienceConfig,
   snapshotCampaignDeliveriesInTx,
   type AudienceRow,
   type BroadcastsEventPublisher,
@@ -170,6 +172,7 @@ export const FinishDelivery = DeliveryClaim.extend({
     "blocked",
     "requeue",
   ]),
+  dispatchId: z.uuid().nullable().optional(),
   receipt: EmailSendReceipt.optional(),
   code: z.string().max(200).optional(),
   message: z.string().max(1000).optional(),
@@ -188,6 +191,7 @@ export const FinishDeliveryBatchItem = z.strictObject({
     "blocked",
     "requeue",
   ]),
+  dispatchId: z.uuid().nullable().optional(),
   receipt: EmailSendReceipt.optional(),
   code: z.string().max(200).optional(),
   message: z.string().max(1000).optional(),
@@ -558,13 +562,9 @@ async function resolvePublicOrLegacyUnsubscribeUrl(
     return { ok: false, code: "public_url_not_configured" };
   }
 
-  const settings = await readBroadcastsSettings(db, organizationId);
   const explicitEnvRing =
     config.unsubscribeSecret ?? process.env["OWNEVERYTHING_UNSUBSCRIBE_SECRET"];
   const explicitEnvOk = Boolean(parseUnsubscribeSecrets(explicitEnvRing));
-  const settingsRingOk = Boolean(
-    parseUnsubscribeSecrets(settings.unsubscribeSigningSecret ?? undefined),
-  );
   const configEnvRingOk = Boolean(
     parseUnsubscribeSecrets(config.unsubscribeSecretEnv),
   );
@@ -578,11 +578,9 @@ async function resolvePublicOrLegacyUnsubscribeUrl(
   if (preferPublicEndpoint) {
     const ringSecret = explicitEnvOk
       ? explicitEnvRing!
-      : settingsRingOk
-        ? settings.unsubscribeSigningSecret!
-        : configEnvRingOk
-          ? config.unsubscribeSecretEnv!
-          : null;
+      : configEnvRingOk
+        ? config.unsubscribeSecretEnv!
+        : null;
 
     if (ringSecret) {
       try {
@@ -642,7 +640,9 @@ async function applyDeliveryOutcomeUpdate(
       .update(broadcastDeliveries)
       .set({
         status: "sent",
+        dispatchId: input.dispatchId ?? row.dispatchId,
         providerMessageId: input.receipt.providerMessageId,
+        internetMessageId: input.receipt.internetMessageId ?? null,
         sentAt: now,
         leaseToken: null,
         leaseExpiresAt: null,
@@ -663,6 +663,9 @@ async function applyDeliveryOutcomeUpdate(
       .update(broadcastDeliveries)
       .set({
         status: "queued",
+        ...(input.dispatchId !== undefined
+          ? { dispatchId: input.dispatchId }
+          : {}),
         leaseToken: null,
         leaseExpiresAt: null,
         nextAttemptAt: nextAt,
@@ -689,6 +692,9 @@ async function applyDeliveryOutcomeUpdate(
       .update(broadcastDeliveries)
       .set({
         status: "queued",
+        ...(input.dispatchId !== undefined
+          ? { dispatchId: input.dispatchId }
+          : {}),
         leaseToken: null,
         leaseExpiresAt: null,
         nextAttemptAt: laterDate(backoffMs),
@@ -708,6 +714,9 @@ async function applyDeliveryOutcomeUpdate(
       .update(broadcastDeliveries)
       .set({
         status: input.outcome,
+        ...(input.dispatchId !== undefined
+          ? { dispatchId: input.dispatchId }
+          : {}),
         leaseToken: null,
         leaseExpiresAt: null,
         nextAttemptAt: null,
@@ -865,7 +874,7 @@ export function installBroadcastsWorkerActions(
 
   async function checkRecipientSendableInTx(
     campaign: CampaignRow,
-    audience: AudienceRow | null,
+    audience: FrozenBroadcastAudience | AudienceRow | null,
     delivery: DeliveryRow,
     ctx: ActionContext,
     suppressedEmails: ReadonlySet<string>,
@@ -903,15 +912,19 @@ export function installBroadcastsWorkerActions(
         };
       }
     } else {
-      if (suppressed) {
-        return { ok: false, outcome: "suppressed", code: "suppressed" };
-      }
-      if (
-        consentRecords.some(
-          (r) => r.topicKey === campaign.topicKey && r.status === "revoked",
-        )
-      ) {
-        return { ok: false, outcome: "suppressed", code: "consent_revoked" };
+      const consentEval = evaluateConsentEligibility({
+        topicKey: campaign.topicKey,
+        captureFormSlugs: [],
+        requireDoubleOptIn: false,
+        suppressed,
+        consentRecords,
+      });
+      if (!consentEval.eligible) {
+        return {
+          ok: false,
+          outcome: "suppressed",
+          code: consentEval.reason,
+        };
       }
     }
 
@@ -971,9 +984,11 @@ export function installBroadcastsWorkerActions(
     if (!campaignCheck.ok) {
       return campaignCheck;
     }
-    const audience = campaign.audienceId
-      ? await loadAudience(ctx.tx, ctx.organizationId, campaign.audienceId)
-      : null;
+    const audience = await resolveCampaignAudienceConfig(
+      ctx.tx,
+      ctx.organizationId,
+      campaign,
+    );
     const normalizedRecipient = normalizeEmail(delivery.email);
     const suppressed = await isRecipientSuppressed(
       ctx.tx,
@@ -1095,7 +1110,9 @@ export function installBroadcastsWorkerActions(
             .update(broadcastDeliveries)
             .set({
               status: "sent",
+              dispatchId: dispatch.id,
               providerMessageId: dispatch.providerMessageId,
+              internetMessageId: dispatch.internetMessageId,
               sentAt: dispatch.completedAt ?? now,
               leaseToken: null,
               leaseExpiresAt: null,
@@ -1117,6 +1134,7 @@ export function installBroadcastsWorkerActions(
               .update(broadcastDeliveries)
               .set({
                 status: "queued",
+                dispatchId: dispatch.id,
                 leaseToken: null,
                 leaseExpiresAt: null,
                 nextAttemptAt: laterDate(60_000),
@@ -1134,6 +1152,7 @@ export function installBroadcastsWorkerActions(
               .update(broadcastDeliveries)
               .set({
                 status: "rejected",
+                dispatchId: dispatch.id,
                 leaseToken: null,
                 leaseExpiresAt: null,
                 nextAttemptAt: null,
@@ -1163,6 +1182,7 @@ export function installBroadcastsWorkerActions(
               .update(broadcastDeliveries)
               .set({
                 status: "suppressed",
+                dispatchId: dispatch.id,
                 leaseToken: null,
                 leaseExpiresAt: null,
                 nextAttemptAt: null,
@@ -1186,6 +1206,7 @@ export function installBroadcastsWorkerActions(
               .update(broadcastDeliveries)
               .set({
                 status: "queued",
+                dispatchId: dispatch.id,
                 leaseToken: null,
                 leaseExpiresAt: null,
                 nextAttemptAt:
@@ -1206,6 +1227,7 @@ export function installBroadcastsWorkerActions(
               .update(broadcastDeliveries)
               .set({
                 status: "blocked",
+                dispatchId: dispatch.id,
                 leaseToken: null,
                 leaseExpiresAt: null,
                 nextAttemptAt: null,
@@ -1228,6 +1250,7 @@ export function installBroadcastsWorkerActions(
             .update(broadcastDeliveries)
             .set({
               status: "failed",
+              ...(dispatch ? { dispatchId: dispatch.id } : {}),
               leaseToken: null,
               leaseExpiresAt: null,
               nextAttemptAt: null,
@@ -1502,6 +1525,66 @@ export function installBroadcastsWorkerActions(
     return anyPromoted;
   }
 
+  async function snapshotUnpopulatedSendingCampaignsInTx(
+    ctx: ActionContext,
+    now: Date,
+  ): Promise<boolean> {
+    const candidates = await ctx.tx
+      .select({ id: broadcastCampaigns.id })
+      .from(broadcastCampaigns)
+      .where(
+        and(
+          eq(broadcastCampaigns.organizationId, ctx.organizationId),
+          eq(broadcastCampaigns.status, "sending"),
+          eq(broadcastCampaigns.recipientCount, 0),
+          or(
+            isNull(broadcastCampaigns.audienceId),
+            isNotNull(broadcastCampaigns.audienceSnapshotJson),
+          ),
+        ),
+      )
+      .orderBy(asc(broadcastCampaigns.id))
+      .limit(10);
+
+    let anySnapshotted = false;
+    for (const candidate of candidates) {
+      const campaign = await loadCampaign(ctx, candidate.id, true);
+      if (campaign.status !== "sending" || campaign.recipientCount !== 0) {
+        continue;
+      }
+      if (campaign.audienceId !== null && campaign.audienceSnapshotJson === null) {
+        continue;
+      }
+
+      const [existingCountRow] = await ctx.tx
+        .select({ total: count() })
+        .from(broadcastDeliveries)
+        .where(
+          and(
+            eq(broadcastDeliveries.organizationId, ctx.organizationId),
+            eq(broadcastDeliveries.campaignId, campaign.id),
+          ),
+        );
+      if (Number(existingCountRow?.total ?? 0) === 0) {
+        const actor = {
+          kind:
+            campaign.sentByActorKind ?? campaign.createdByActorKind ?? "user",
+          id: campaign.sentByActorId ?? campaign.createdByActorId ?? "system",
+        };
+        await snapshotCampaignDeliveriesInTx(
+          ctx.tx,
+          ctx.organizationId,
+          campaign,
+          actor,
+          now,
+        );
+      }
+      await recalculateAndMaybeFinalizeCampaign(ctx, publish, campaign.id, now);
+      anySnapshotted = true;
+    }
+    return anySnapshotted;
+  }
+
   actions.register("broadcasts", {
     name: "broadcasts.delivery.pending",
     description:
@@ -1536,8 +1619,13 @@ export function installBroadcastsWorkerActions(
           and(
             eq(broadcastCampaigns.organizationId, ctx.organizationId),
             eq(broadcastCampaigns.status, "sending"),
-            isNotNull(broadcastCampaigns.audienceId),
-            isNull(broadcastCampaigns.audienceSnapshotJson),
+            or(
+              and(
+                isNotNull(broadcastCampaigns.audienceId),
+                isNull(broadcastCampaigns.audienceSnapshotJson),
+              ),
+              eq(broadcastCampaigns.recipientCount, 0),
+            ),
           ),
         )
         .limit(1);
@@ -1646,6 +1734,7 @@ export function installBroadcastsWorkerActions(
         .orderBy(
           asc(broadcastDeliveries.campaignId),
           asc(broadcastDeliveries.createdAt),
+          asc(broadcastDeliveries.email),
           asc(broadcastDeliveries.id),
         )
         .limit(20);
@@ -1982,6 +2071,9 @@ export function installBroadcastsWorkerActions(
       if (await promoteDueScheduledCampaignsInTx(ctx, now)) {
         progressed = true;
       }
+      if (await snapshotUnpopulatedSendingCampaignsInTx(ctx, now)) {
+        progressed = true;
+      }
 
       const candidateRows = await ctx.tx
         .select({
@@ -2014,6 +2106,7 @@ export function installBroadcastsWorkerActions(
         .orderBy(
           asc(broadcastDeliveries.campaignId),
           asc(broadcastDeliveries.createdAt),
+          asc(broadcastDeliveries.email),
           asc(broadcastDeliveries.id),
         )
         .limit(400);
@@ -2058,6 +2151,13 @@ export function installBroadcastsWorkerActions(
 
         if (lockedRows.length === 0) continue;
 
+        lockedRows.sort(
+          (a, b) =>
+            a.createdAt.getTime() - b.createdAt.getTime() ||
+            a.email.localeCompare(b.email) ||
+            a.id.localeCompare(b.id),
+        );
+
         const campaignCheck = await checkCampaignSendableInTx(
           campaign,
           lockedRows[0]!,
@@ -2067,7 +2167,26 @@ export function installBroadcastsWorkerActions(
 
         if (!campaignCheck.ok) {
           if (campaignCheck.outcome === "requeue") {
-            // Campaign-wide pause/barrier/circuit-breaker: skip without terminally failing queued rows
+            // Campaign-wide pause/barrier/circuit-breaker/dns_not_verified: defer due queued rows so worker does not spin every 2s
+            const retryAt = laterDate(5 * 60_000);
+            await ctx.tx
+              .update(broadcastDeliveries)
+              .set({
+                nextAttemptAt: retryAt,
+                errorCode: sanitizeProviderCode(campaignCheck.code, "requeued"),
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(broadcastDeliveries.organizationId, ctx.organizationId),
+                  eq(broadcastDeliveries.campaignId, campaign.id),
+                  eq(broadcastDeliveries.status, "queued"),
+                  or(
+                    isNull(broadcastDeliveries.nextAttemptAt),
+                    lte(broadcastDeliveries.nextAttemptAt, now),
+                  ),
+                ),
+              );
             continue;
           }
           for (const row of lockedRows) {
@@ -2097,9 +2216,11 @@ export function installBroadcastsWorkerActions(
           continue;
         }
 
-        const audience = campaign.audienceId
-          ? await loadAudience(ctx.tx, ctx.organizationId, campaign.audienceId)
-          : null;
+        const audience = await resolveCampaignAudienceConfig(
+          ctx.tx,
+          ctx.organizationId,
+          campaign,
+        );
 
         const firstRenderedSubject = renderSubjectLine(
           campaign.subject,
@@ -2455,11 +2576,12 @@ export async function runBroadcastsDeliveryOnce(
 
   for (const campaign of pendingSnapshotCampaigns) {
     if (!campaign.audienceId) continue;
-    const audience = await loadAudience(
+    const audience = await resolveCampaignAudienceConfig(
       platform.db,
       organizationId,
-      campaign.audienceId,
+      campaign,
     );
+    if (!audience) continue;
     const snapshot = await prepareSegmentationSnapshot({
       execute: (...args) => platform.runtime.execute(...args),
       organizationId,
@@ -2595,6 +2717,12 @@ export async function runBroadcastsDeliveryOnce(
     return true;
   }
 
+  bulkRecipients.sort((a, b) =>
+    claimByKey
+      .get(a.idempotencyKey)!
+      .id.localeCompare(claimByKey.get(b.idempotencyKey)!.id),
+  );
+
   const sendSignal = buildBoundedSignal(options.signal);
   const deferKey = `${organizationId}:${batch.campaignId}`;
 
@@ -2707,23 +2835,15 @@ export async function runBroadcastsDeliveryOnce(
           normalizedRecipient,
         ]);
         const consentRecords = consentMap.get(normalizedRecipient) ?? [];
-        if (batch.audienceId) {
-          const consentEval = evaluateConsentEligibility({
-            topicKey: batch.topicKey,
-            captureFormSlugs: batch.captureFormSlugs,
-            requireDoubleOptIn: batch.requireDoubleOptIn,
-            suppressed: false,
-            consentRecords,
-          });
-          if (!consentEval.eligible) {
-            return { ok: false, reason: consentEval.reason };
-          }
-        } else if (
-          consentRecords.some(
-            (r) => r.topicKey === batch.topicKey && r.status === "revoked",
-          )
-        ) {
-          return { ok: false, reason: "consent_revoked" };
+        const consentEval = evaluateConsentEligibility({
+          topicKey: batch.topicKey,
+          captureFormSlugs: batch.audienceId ? batch.captureFormSlugs : [],
+          requireDoubleOptIn: batch.audienceId ? batch.requireDoubleOptIn : false,
+          suppressed: false,
+          consentRecords,
+        });
+        if (!consentEval.eligible) {
+          return { ok: false, reason: consentEval.reason };
         }
 
         if (delivery.contactId) {
@@ -2842,6 +2962,7 @@ export async function runBroadcastsDeliveryOnce(
         id: claimItem.id,
         leaseToken: claimItem.leaseToken,
         outcome: "sent",
+        dispatchId: outcome.dispatchId,
         receipt: {
           providerMessageId: outcome.providerMessageId,
           internetMessageId: outcome.internetMessageId,
@@ -2859,6 +2980,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "requeue",
+          dispatchId: outcome.dispatchId,
           code: "send_barrier_active",
         });
       } else if (reason === "campaign_paused") {
@@ -2866,6 +2988,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "requeue",
+          dispatchId: outcome.dispatchId,
           code: "campaign_paused",
         });
       } else if (reason === "quota_exceeded") {
@@ -2873,6 +2996,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "requeue",
+          dispatchId: outcome.dispatchId,
           code: "quota_exceeded",
           nextAttemptAt: nextUtcMidnightIso(),
         });
@@ -2886,6 +3010,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "requeue",
+          dispatchId: outcome.dispatchId,
           code: reason,
           nextAttemptAt: laterDate(5 * 60_000).toISOString(),
         });
@@ -2899,6 +3024,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "suppressed",
+          dispatchId: outcome.dispatchId,
           code: reason,
         });
         anyAcceptedOrTerminal = true;
@@ -2907,6 +3033,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "blocked",
+          dispatchId: outcome.dispatchId,
           code: reason,
         });
         anyAcceptedOrTerminal = true;
@@ -2920,6 +3047,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "requeue",
+          dispatchId: outcome.dispatchId,
           code: "rate_limited",
           nextAttemptAt: laterDate(60_000).toISOString(),
         });
@@ -2928,6 +3056,7 @@ export async function runBroadcastsDeliveryOnce(
           id: claimItem.id,
           leaseToken: claimItem.leaseToken,
           outcome: "rejected",
+          dispatchId: outcome.dispatchId,
           code: outcome.code,
         });
         anyAcceptedOrTerminal = true;
@@ -2939,6 +3068,7 @@ export async function runBroadcastsDeliveryOnce(
       id: claimItem.id,
       leaseToken: claimItem.leaseToken,
       outcome: "failed",
+      dispatchId: outcome.dispatchId,
       code: `ambiguous_${sanitizeProviderCode(outcome.errorCode, "uncertain")}`,
     });
     anyAcceptedOrTerminal = true;
@@ -2994,8 +3124,13 @@ export async function nextBroadcastsWakeAt({
       and(
         eq(broadcastCampaigns.organizationId, organizationId),
         eq(broadcastCampaigns.status, "sending"),
-        isNotNull(broadcastCampaigns.audienceId),
-        isNull(broadcastCampaigns.audienceSnapshotJson),
+        or(
+          and(
+            isNotNull(broadcastCampaigns.audienceId),
+            isNull(broadcastCampaigns.audienceSnapshotJson),
+          ),
+          eq(broadcastCampaigns.recipientCount, 0),
+        ),
       ),
     );
 

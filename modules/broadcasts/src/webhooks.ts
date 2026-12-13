@@ -18,6 +18,7 @@ export const CIRCUIT_BREAKER_WINDOW_DAYS = 7;
 
 const SOFT_BOUNCE_TYPES = new Set([
   "transient",
+  "temporary",
   "soft",
   "soft_bounce",
   "softbounce",
@@ -474,8 +475,19 @@ export function verifyAndNormalizeBroadcastWebhook(
     };
   }
 
+  const senderMatches = matches.filter((m) => m.scope === "sender");
+  const matchedSenderIds = [
+    ...new Set(
+      senderMatches
+        .map((m) => m.senderId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+  const attributedSenderId =
+    matchedSenderIds.length === 1 ? matchedSenderIds[0]! : null;
+
   const scopedMatch =
-    matches.find((m) => m.scope === "sender") ??
+    senderMatches[0] ??
     matches.find((m) => m.scope === "workspace") ??
     matches[0]!;
 
@@ -582,7 +594,7 @@ export function verifyAndNormalizeBroadcastWebhook(
   return {
     ok: true,
     organizationId: resolvedOrganizationId,
-    senderId: scopedMatch.senderId ?? null,
+    senderId: attributedSenderId,
     matchedScope: scopedMatch.scope,
     event,
   };
