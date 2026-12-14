@@ -1,12 +1,12 @@
 # OwnEverything
 
-**The open-source, AI-native business framework.**
+**Software is free now. The open-source, AI-native business OS.**
 
-Frontier models keep leaping ahead, so OwnEverything gives your business the deterministic layer underneath: one Postgres 17 schema (CRM, projects, support, docs, and structured Business Memory), typed MCP actions, delegated agent permissions, an Approvals Inbox, and an audit trail. Run it out of the box in two containers (`app` + `postgres`) with Claude, Codex, Gemini, or any HTTP MCP client, unlock applications at runtime with zero rebuilds, and extend it without forking.
+Frontier models keep leaping ahead, so OwnEverything gives your business the deterministic layer underneath: one Postgres 17 schema (19 built-in apps across CRM, projects, support, docs, capture, outbound, broadcasts, billing, content studio, and structured Business Memory + Declarative Custom Modules), Hybrid MCP actions, delegated agent permissions, an Approvals Inbox, and an audit trail. Run it out of the box in two containers (`app` + `postgres`), via the Tauri Desktop app (Local Postgres 17 mode), or 1-click on Render with Claude, ChatGPT/Codex, Gemini, or any HTTP MCP client—unlocking apps at runtime with zero rebuilds and extending without forking.
 
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/OwnEverythingAI/owneverything)
 
-> **Status: v0.5.0 (Apache 2.0).** Starter installations ship with **Projects**, **Documents**, **Memory**, and **Agents** alongside **Workspace Pulse**, **App Catalog**, **Approvals Inbox**, **Notifications**, **Audit**, and **Team**. Ten additional built-in applications (**CRM**, **Support**, **Messaging**, **Calendar**, **Inbox**, **GitHub**, **Ops**, **Reports**, **Automations**, and **Remote Plugins**) unlock in one click from `/catalog` at runtime.
+> **Status: v0.6.0 (Apache 2.0).** Starter installations ship with **Projects**, **Documents**, **Memory**, and **Agents** alongside **Workspace Pulse**, **App Catalog**, **Approvals Inbox**, **Notifications**, **Audit**, **Team**, and **Declarative Custom Modules**. Fifteen additional built-in applications (**CRM**, **Support**, **Capture**, **Outbound**, **Broadcasts**, **Billing**, **Studio**, **Messaging**, **Calendar**, **Inbox**, **GitHub**, **Ops**, **Reports**, **Automations**, and **Remote Plugins**) unlock in one click from `/catalog` at runtime.
 
 ---
 
@@ -18,12 +18,13 @@ OwnEverything consolidates the stack onto **one owned foundation**:
 
 | Capability | Replaces | Built-in in OwnEverything |
 | --- | --- | --- |
-| **CRM & Pipeline** | HubSpot / Pipedrive | Companies, contacts, deals, Kanban stages, forecasts, activity timelines |
-| **Projects & Work** | Linear / Asana | Projects, tasks, workflow statuses, saved views, request intake |
-| **Support & Inbox** | Zendesk / Help Scout | Ticket queues, SLA timers, merges, shared Gmail inbox with approved sends |
+| **CRM & Pipeline** | HubSpot / Attio | Companies, contacts, deals, custom objects & lists, Kanban stages, forecasts, activity timelines |
+| **Projects & Work** | Linear / Asana | Projects, cycles, milestones, triage, saved views, issue comments, dependencies |
+| **Support & Inbox** | Zendesk / Help Scout / Front | Ticket queues, SLA timers, merges, customer email replies, Gmail & AgentMail inbox sync with approved sends |
+| **Capture, Outbound & Broadcasts** | Typeform / Instantly / Mailchimp | Public lead forms (double opt-in + UTM), safe 1:1 sequences with reply-stop & pacing, bulk newsletters with RFC 8058 one-click unsubscribe |
+| **Billing & Content Studio** | Stripe Invoicing / Buffer | Invoices with Stripe payment links & reconciliation, memory-grounded multi-channel drafting, editorial calendar, UTM builder |
 | **Docs & Shared Memory** | Notion / Confluence | Collaborative pages, files, structured Business Memory (`fact`, `decision`, `playbook`, `learning`), guided **Interview me** onboarding |
-| **Agent OS & Approvals** | Siloed AI bots | Builtin (`anthropic`, `openai`, `google`, `openai_compatible`, `ollama`), webhook, and CLI runners with curated model pricing, USD spend caps, and a non-blocking **Approvals Inbox** |
-| **MCP & External Apps** | Brittle glue scripts | Role- and app-scoped `POST /api/mcp` for external AI assistants, plus 1-click `app.json` external apps |
+| **Agent OS, Custom Modules & MCP** | Siloed AI bots & glue | Declarative Custom Modules, builtin/webhook/CLI agent runners with USD spend caps, non-blocking **Approvals Inbox**, Hybrid `POST /api/mcp`, and 1-click `app.json` integration packs |
 
 ### Core architectural guarantees
 
@@ -78,12 +79,13 @@ Click **Deploy to Render** above (backed by [`render.yaml`](render.yaml)) to pro
 
 ```text
 apps/web            Reference installation: TanStack Start + React 19 + Nitro server, runtime gating, unified worker.
-packages/host       Web shell, Workspace Pulse, App Catalog, Approvals Inbox, Audit, Notifications, Team, CLI/backup tools.
-packages/core       ActionRuntime, PostgresOutboxEventBus, workspace_apps, workspace_approvals, auth, audit.
+apps/desktop        Tauri v2 Desktop app: Paired Mode cockpit + embedded Postgres 17 Local Mode + Local-to-Cloud migration.
+packages/host       Web shell, Workspace Pulse, App Catalog, Approvals Inbox, Audit, Notifications, Team, Custom Modules, CLI/backup tools.
+packages/core       ActionRuntime, PostgresOutboxEventBus, two-tx email dispatch chokepoint, workspace_apps, workspace_approvals, auth, audit.
 packages/contracts  Leaf Zod schemas for actions, events, AgentRunner, Business Memory, app.json manifests.
-packages/mcp        HTTP (POST /api/mcp) & stdio MCP server exposing role-/app-scoped tools (oe_agent_ / oe_run_).
+packages/mcp        HTTP (POST /api/mcp) & stdio Hybrid MCP server with progressive tool disclosure (oe_agent_ / oe_run_).
 modules/*           Starter: projects, documents, memory, agents.
-                    Catalog: crm, support, messaging, calendar, inbox, github, ops, reports, automations, remote-plugins.
+                    Catalog: crm, support, capture, outbound, broadcasts, billing, studio, messaging, calendar, inbox, github, ops, reports, automations, remote-plugins.
 examples/           Reference extensions (examples/reference-external-app/, examples/onboarding-handoff/).
 templates/customer  Downstream customer repository template aligned to PLUGIN_API_VERSION 0.5.0.
 deploy/             Two-container Docker Compose (app + postgres), Dockerfile, production runbook.
