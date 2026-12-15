@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-memory",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "OwnEverything Memory module: opt-in conversation capture, reviewed source-linked implementation briefs and human-approved replies to the source thread.",
   "license": "Apache-2.0",
   "type": "module",
