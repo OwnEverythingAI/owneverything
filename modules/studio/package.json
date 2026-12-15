@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-studio",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "OwnEverything Light Content Studio: memory-grounded multi-channel drafting, visual editorial calendar, UTM link builder, manual copy/export, and deliberate memory learning promotion.",
   "license": "Apache-2.0",
   "type": "module",

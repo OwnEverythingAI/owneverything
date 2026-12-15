@@ -11,6 +11,8 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.7.0] - 2026-12-15
+
 ### Added
 
 - **Hosting-console sign-in and billing link** (ADR 0088). Optional
@@ -785,6 +787,8 @@ maintainer procedure in `CONTRIBUTING.md`.
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/OwnEverythingAI/owneverything/releases/tag/v0.5.0

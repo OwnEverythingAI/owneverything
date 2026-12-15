@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-calendar",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "OwnEverything Calendar module: a shared team calendar, private personal calendars, events, attendance, reminders and read-only feeds.",
   "license": "Apache-2.0",
   "type": "module",
