@@ -11,6 +11,25 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.7.1] - 2026-12-15
+
+### Added
+
+- **Dedicated secondary outreach root domains (`outbound_1to1`)**. Workspace
+  senders on the `outbound_1to1` lane can now opt into
+  `dedicatedSecondaryDomain` for standalone outreach root domains while
+  enforcing strict Public Suffix List isolation from primary and transactional
+  domains.
+- **AgentMail / SES DNS preflight**. Added provider-scoped custom `MAIL FROM`
+  (`mail.<domain>`) SPF + MX validation and default `agentmail` DKIM selector
+  checking for `agentmail` senders.
+
+### Changed
+
+- **Outbound mailbox setup UX**. Replaced the raw core sender UUID input with a
+  sender selector dropdown, inline sender registration, one-click DNS
+  verification, and a copyable outbound delivery webhook URL.
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
@@ -787,7 +806,8 @@ maintainer procedure in `CONTRIBUTING.md`.
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.0...v0.5.1

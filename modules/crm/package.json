@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-crm",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "OwnEverything CRM module: customers, contacts and deals.",
   "license": "Apache-2.0",
   "type": "module",

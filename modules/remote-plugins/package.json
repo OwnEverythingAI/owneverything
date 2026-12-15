@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-remote-plugins",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "OwnEverything Remote Plugins module: reviewed manifests, durable runs and a credentialed gateway for code that runs outside the application.",
   "license": "Apache-2.0",
   "type": "module",

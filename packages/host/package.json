@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/host",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "The OwnEverything web shell, server handlers, platform factory, and operator CLIs. A customer repository composes it.",
   "license": "Apache-2.0",
   "type": "module",
