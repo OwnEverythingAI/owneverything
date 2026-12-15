@@ -104,8 +104,10 @@ export function verifyConsoleSignInToken(
   if (claims.aud !== config.baseURL) return null;
   if (claims.exp <= now) return null;
   if (claims.iat > now + CLOCK_SKEW_SECONDS) return null;
-  if (claims.exp - now > CONSOLE_SIGN_IN_MAX_TTL_SECONDS + CLOCK_SKEW_SECONDS)
-    return null;
+  // The lifetime is the token's own, from issue to expiry: an old token with a
+  // far-off expiry is refused even in its last valid minute.
+  if (claims.exp <= claims.iat) return null;
+  if (claims.exp - claims.iat > CONSOLE_SIGN_IN_MAX_TTL_SECONDS) return null;
   return claims;
 }
 
@@ -113,6 +115,16 @@ export type ConsoleSignInFailure =
   | "link_expired"
   | "no_matching_account"
   | "account_conflict";
+
+/**
+ * `auth_account.account_id` for a console user. Namespaced by the console's
+ * origin, as company OIDC subjects are by their authority: pointing an
+ * installation at a different console must not let a reused subject there
+ * inherit a member linked under the old one.
+ */
+export function consoleAccountId(consoleUrl: string, subject: string): string {
+  return JSON.stringify([consoleUrl, subject]);
+}
 
 export class ConsoleSignInError extends Error {
   readonly code: ConsoleSignInFailure;
@@ -132,6 +144,9 @@ export async function redeemConsoleSignIn(
   config: AuthConfig,
   claims: ConsoleSignInClaims,
 ): Promise<{ userId: string; created: boolean }> {
+  if (!config.console?.signIn)
+    throw new Error("Console sign-in is not enabled for this installation");
+  const accountId = consoleAccountId(config.console.url, claims.sub);
   return db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`team:${config.organizationId}`}, 0))`,
@@ -184,7 +199,7 @@ export async function redeemConsoleSignIn(
         id: randomUUID(),
         userId,
         providerId: CONSOLE_ACCOUNT_PROVIDER,
-        accountId: claims.sub,
+        accountId,
         createdAt: now,
         updatedAt: now,
       });
@@ -195,7 +210,7 @@ export async function redeemConsoleSignIn(
       .where(
         and(
           eq(account.providerId, CONSOLE_ACCOUNT_PROVIDER),
-          eq(account.accountId, claims.sub),
+          eq(account.accountId, accountId),
         ),
       )
       .limit(1);
@@ -263,8 +278,13 @@ const FAILURE_STATUS = {
  * Better Auth plugin, registered only when console sign-in is enabled. Both
  * endpoints are served under the existing `/api/auth/*` route.
  */
-export function consoleSignIn(options: { db: Db; config: AuthConfig }) {
-  const { db, config } = options;
+export function consoleSignIn(options: {
+  db: Db;
+  config: AuthConfig;
+  /** Sessions issued under another sign-in policy may not add a credential. */
+  policyVersion: string;
+}) {
+  const { db, config, policyVersion } = options;
   return {
     id: "console-sign-in",
     endpoints: {
@@ -340,6 +360,26 @@ export function consoleSignIn(options: { db: Db; config: AuthConfig }) {
               message: `Use ${minPasswordLength} to ${maxPasswordLength} characters.`,
             });
           const userId = ctx.context.session.user.id;
+          // A permanent credential is only for a current member, on a session
+          // issued under today's sign-in policy: the same bar as every action.
+          const [member] = await db
+            .select({ userId: memberships.userId })
+            .from(memberships)
+            .where(
+              and(
+                eq(memberships.organizationId, config.organizationId),
+                eq(memberships.userId, userId),
+              ),
+            )
+            .limit(1);
+          const sessionPolicy = (
+            ctx.context.session.session as { policyVersion?: string }
+          ).policyVersion;
+          if (!member || sessionPolicy !== policyVersion)
+            throw new APIError("UNAUTHORIZED", {
+              code: "sign_in_again",
+              message: "Sign in again to set a password.",
+            });
           const accounts = await ctx.context.internalAdapter.findAccounts(userId);
           const credential = accounts.find(
             (entry) => entry.providerId === "credential",
@@ -355,12 +395,21 @@ export function consoleSignIn(options: { db: Db; config: AuthConfig }) {
               password,
             });
           else
-            await ctx.context.internalAdapter.linkAccount({
-              userId,
-              providerId: "credential",
-              accountId: userId,
-              password,
-            });
+            try {
+              await ctx.context.internalAdapter.linkAccount({
+                userId,
+                providerId: "credential",
+                accountId: userId,
+                password,
+              });
+            } catch (error) {
+              // Two requests at once: the unique credential index let one win.
+              if (await memberLacksPassword(db, userId)) throw error;
+              throw new APIError("BAD_REQUEST", {
+                code: "password_already_set",
+                message: "This account already has a password.",
+              });
+            }
           return ctx.json({ status: true });
         },
       ),

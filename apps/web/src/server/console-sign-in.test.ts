@@ -7,6 +7,7 @@ import { createAuth, requirePrincipal, type AuthConfig } from "@owneverything/co
 import { resetLocalPassword } from "@owneverything/core/auth/admin";
 import {
   CONSOLE_ACCOUNT_PROVIDER,
+  consoleAccountId,
   memberLacksPassword,
   signConsoleSignInToken,
 } from "@owneverything/core/auth/console-sign-in";
@@ -153,7 +154,8 @@ test("a console token claims an unclaimed workspace once, signs its owner in, an
       .where(eq(coreSchema.account.userId, member!.userId));
     assert.deepEqual(
       accounts.map((row) => [row.providerId, row.accountId, row.password]),
-      [[CONSOLE_ACCOUNT_PROVIDER, sub, null]],
+      // Linked under this console's origin, not the bare subject.
+      [[CONSOLE_ACCOUNT_PROVIDER, consoleAccountId(consoleUrl, sub), null]],
     );
     assert.equal(await memberLacksPassword(platform.db, member!.userId), true);
 
@@ -185,6 +187,16 @@ test("a console token claims an unclaimed workspace once, signs its owner in, an
     assert.equal(stranger.status, 403);
     assert.equal(((await stranger.json()) as { code?: string }).code, "no_matching_account");
     assert.equal(stranger.headers.get("set-cookie"), null);
+
+    // The same subject at a different console is a different person: with no
+    // matching email it gets nothing, and with one it is linked afresh.
+    const moved: AuthConfig = { ...config, console: { url: "https://other-console.example.test", signIn: true } };
+    const elsewhere = workspace(platform, moved);
+    const reused = await post(elsewhere, "console/sign-in", {
+      token: token(moved, { email: `${randomUUID()}@example.test`, sub }),
+    });
+    assert.equal(reused.status, 403);
+    assert.equal(((await reused.json()) as { code?: string }).code, "no_matching_account");
 
     // Optional local password: set once, then it signs in like any other.
     assert.equal((await post(current, "console/set-password", { newPassword: "Console-test-password-1" })).status, 401);
@@ -271,6 +283,54 @@ test("the operator can give a console-only member a password after moving off th
   }
 });
 
+test("a member who lost access cannot add a password with a session that outlived it", { skip: !url }, async () => {
+  const platform = createPlatform(url!);
+  try {
+    await platform.migrate();
+    const config = policy(true);
+    const current = workspace(platform, config);
+    const claimed = await post(current, "console/sign-in", {
+      token: token(config, { email: `${randomUUID()}@example.test`, sub: `console-${randomUUID()}` }),
+    });
+    assert.equal(claimed.status, 200);
+    const cookie = cookieOf(claimed);
+    const [member] = await platform.db.select().from(coreSchema.memberships)
+      .where(eq(coreSchema.memberships.organizationId, config.organizationId));
+    // Membership removed without the usual session revocation.
+    await platform.db.delete(coreSchema.memberships).where(
+      and(
+        eq(coreSchema.memberships.organizationId, config.organizationId),
+        eq(coreSchema.memberships.userId, member!.userId),
+      ),
+    );
+    const refused = await post(current, "console/set-password", { newPassword: "Console-test-password-1" }, cookie);
+    assert.equal(refused.status, 401);
+    assert.equal(((await refused.json()) as { code?: string }).code, "sign_in_again");
+    assert.equal(await memberLacksPassword(platform.db, member!.userId), true);
+  } finally {
+    await platform.close();
+  }
+});
+
+test("one token presented twice at the same moment signs in once", { skip: !url }, async () => {
+  const platform = createPlatform(url!);
+  try {
+    await platform.migrate();
+    const config = policy(true);
+    const current = workspace(platform, config);
+    const same = token(config, { email: `${randomUUID()}@example.test`, sub: `console-${randomUUID()}` });
+    const responses = await Promise.all(
+      [same, same, same].map((value) => post(current, "console/sign-in", { token: value })),
+    );
+    assert.deepEqual(responses.map((response) => response.status).sort(), [200, 401, 401]);
+    assert.equal(responses.filter((response) => response.headers.get("set-cookie")).length, 1);
+    assert.equal((await platform.db.select().from(coreSchema.memberships)
+      .where(eq(coreSchema.memberships.organizationId, config.organizationId))).length, 1);
+  } finally {
+    await platform.close();
+  }
+});
+
 test("two first sign-ins at once claim the workspace exactly once", { skip: !url }, async () => {
   const platform = createPlatform(url!);
   try {
@@ -290,9 +350,11 @@ test("two first sign-ins at once claim the workspace exactly once", { skip: !url
     assert.equal(members.length, 1);
     const bodies = (await Promise.all(responses.map((response) => response.json()))) as Array<{ created?: boolean }>;
     assert.equal(bodies.filter((body) => body.created === true).length, 1);
-    // Whoever lost the race is either the same owner (signed in) or shut out.
-    assert.ok(responses.every((response) => response.status === 200 || response.status === 403));
-    assert.ok(responses.some((response) => response.status === 403));
+    // Both of the owner's tabs are signed in; the rival is signed in only if
+    // it won the race, in which case the owner's tabs are the ones shut out.
+    const [first, second, other] = responses.map((response) => response.status);
+    assert.equal(first, second);
+    assert.deepEqual([first, other].sort(), [200, 403]);
   } finally {
     await platform.close();
   }
@@ -308,6 +370,10 @@ test("console sign-in attempts are rate limited per address", { skip: !url }, as
       statuses.push((await post(current, "console/sign-in", { token: "not-a-token" })).status);
     assert.deepEqual(statuses.slice(0, 10), Array(10).fill(401));
     assert.equal(statuses[10], 429);
+    // Another address is unaffected while the first is still limited.
+    const other = workspace(platform, current.config);
+    assert.equal((await post(other, "console/sign-in", { token: "not-a-token" })).status, 401);
+    assert.equal((await post(current, "console/sign-in", { token: "not-a-token" })).status, 429);
   } finally {
     await platform.close();
   }

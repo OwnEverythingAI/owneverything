@@ -70,6 +70,33 @@ test("console sign-in tokens are bound to one installation, one origin and a sho
     exp: claims.iat + CONSOLE_SIGN_IN_MAX_TTL_SECONDS + 600,
   });
   assert.equal(verify({}, now, longLived), null);
+  // Lifetime is measured from issue to expiry, not from "now": a day-old token
+  // is refused in its last minute, exactly five minutes is allowed, one second
+  // more is not, and an expiry at or before issue is never valid.
+  const dayOld = signConsoleSignInToken(config, {
+    ...claims,
+    iat: claims.iat - 86_400,
+    exp: claims.iat + 60,
+  });
+  assert.equal(verify({}, now, dayOld), null);
+  const exactlyMax = signConsoleSignInToken(config, {
+    ...claims,
+    exp: claims.iat + CONSOLE_SIGN_IN_MAX_TTL_SECONDS,
+  });
+  assert.ok(verify({}, now, exactlyMax));
+  const oneOver = signConsoleSignInToken(config, {
+    ...claims,
+    exp: claims.iat + CONSOLE_SIGN_IN_MAX_TTL_SECONDS + 1,
+  });
+  assert.equal(verify({}, now, oneOver), null);
+  const inverted = signConsoleSignInToken(config, {
+    ...claims,
+    iat: claims.iat + 30,
+    exp: claims.iat + 10,
+  });
+  assert.equal(verify({}, now, inverted), null);
+  const instant = signConsoleSignInToken(config, { ...claims, iat: claims.exp });
+  assert.equal(verify({}, now, instant), null);
   const extraClaim = signConsoleSignInToken(config, {
     ...claims,
     role: "owner",

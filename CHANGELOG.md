@@ -25,7 +25,8 @@ maintainer procedure in `CONTRIBUTING.md`.
 ### Changed
 
 - `pnpm auth reset-password` creates a local credential for a member who has
-  none, instead of failing.
+  none, instead of failing. This applies to every installation, including
+  company-SSO members in `both` mode.
 
 ## [0.6.0] - 2026-12-13
 

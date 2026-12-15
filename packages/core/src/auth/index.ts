@@ -96,7 +96,9 @@ export function createAuth(
           ]
         : []),
       // Off unless the operator names a hosting console and enables its sign-in.
-      ...(config.console?.signIn ? [consoleSignIn({ db, config })] : []),
+      ...(config.console?.signIn
+        ? [consoleSignIn({ db, config, policyVersion })]
+        : []),
     ],
   });
   return Object.assign(auth, { policyVersion });
