@@ -1,0 +1,1 @@
+ALTER TABLE "email_senders" ADD COLUMN "dedicated_secondary_domain" boolean DEFAULT false NOT NULL;

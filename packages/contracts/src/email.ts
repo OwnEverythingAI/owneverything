@@ -246,6 +246,7 @@ export const EmailSender = z.strictObject({
   providerKind: EmailProviderKind,
   transport: EmailTransportKind,
   isRootDomain: z.boolean(),
+  dedicatedSecondaryDomain: z.boolean().default(false),
   status: EmailSenderStatus,
   dailyCap: z.number().int().positive(),
   rampStage: z.number().int().positive(),
@@ -269,6 +270,7 @@ export const RegisterEmailSender = z.strictObject({
   providerKind: EmailProviderKind,
   transport: EmailTransportKind,
   isRootDomain: z.boolean().optional(),
+  dedicatedSecondaryDomain: z.boolean().optional(),
   dkimSelectors: z.array(z.string().trim().min(1).max(63)).max(10).optional(),
   dailyCap: z.number().int().min(1).max(100_000).optional(),
 });

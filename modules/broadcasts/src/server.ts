@@ -778,6 +778,7 @@ export function createBroadcastsServerPlugin(
           const [row] = await db
             .select({
               domainNormalized: broadcastSenders.domainNormalized,
+              providerKind: broadcastSenders.providerKind,
               dkimSelectors: broadcastSenders.dkimSelectors,
             })
             .from(broadcastSenders)
@@ -792,6 +793,7 @@ export function createBroadcastsServerPlugin(
           const selectors =
             input.dkimSelectors ?? row.dkimSelectors ?? [];
           return verifySenderDnsPreflight(row.domainNormalized, {
+            providerKind: row.providerKind,
             ...(selectors.length > 0 ? { dkimSelectors: selectors } : {}),
           });
         },

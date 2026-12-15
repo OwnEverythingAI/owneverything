@@ -2923,3 +2923,235 @@ test(
     assert.equal(sentEmails[1]?.message.text, "Updated Body Template.");
   },
 );
+
+test(
+  "PROD-26: dedicated secondary outreach root domain works end-to-end with AgentMail DNS, outbound mailbox registration, and sequence dispatch",
+  { skip },
+  async () => {
+    const platform = testPlatform!.platform;
+    sentEmails.length = 0;
+    mxLookupDomains.length = 0;
+    blockedMxDomains.clear();
+    nextOutboundOutcome = { kind: "sent" };
+    clearRecipientMxCache();
+    resetSendBarrierCacheForTests();
+    sharedNow = new Date("2026-12-10T10:00:00.000Z");
+    const org = randomUUID();
+    await platform.db
+      .insert(coreSchema.workspaceApps)
+      .values([
+        {
+          organizationId: org,
+          appId: "crm",
+          enabled: true,
+          configJson: {},
+          secretKeys: [],
+          version: 1,
+        },
+        {
+          organizationId: org,
+          appId: "outbound",
+          enabled: true,
+          configJson: { allowTemplateApprovedSequences: true },
+          secretKeys: [],
+          version: 1,
+        },
+      ])
+      .onConflictDoNothing();
+
+    const owner = (await createMember(platform, org, "owner")).principal;
+    const ownerCall = call(platform, owner);
+    const { withDnsResolver } = await import("@owneverything/core");
+
+    const secondaryDomain = "tryowneverything.test";
+    const fromAddress = `jack@${secondaryDomain}`;
+    const agentMailMxLookups: string[] = [];
+    const agentMailDns: DnsResolver = {
+      async resolveTxt(host) {
+        if (host === secondaryDomain) {
+          throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+        }
+        if (host === `mail.${secondaryDomain}`) {
+          return [["v=spf1 include:amazonses.com -all"]];
+        }
+        if (host === `agentmail._domainkey.${secondaryDomain}`) {
+          return [["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+        }
+        if (host === `_dmarc.${secondaryDomain}`) {
+          return [["v=DMARC1; p=none;"]];
+        }
+        throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+      },
+      async resolveMx(host) {
+        agentMailMxLookups.push(host);
+        if (host === secondaryDomain) {
+          return [
+            { exchange: "inbound-smtp.us-east-1.amazonaws.com", priority: 10 },
+          ];
+        }
+        if (host === `mail.${secondaryDomain}`) {
+          return [
+            { exchange: "feedback-smtp.us-east-1.amazonses.com", priority: 10 },
+          ];
+        }
+        if (host === "buyer.test") {
+          return [{ exchange: "mx.buyer.test", priority: 10 }];
+        }
+        return [];
+      },
+    };
+
+    const prevPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"];
+    process.env["OWNEVERYTHING_PUBLIC_URL"] = "https://oehq.owneverything.test";
+    try {
+      const sender = EmailSender.parse(
+        await ownerCall("workspace.email.sender.register", {
+          senderKey: `outbound:${fromAddress}`,
+          module: "outbound",
+          fromAddress,
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: ("email" + ".outbound") as EmailTransportKind,
+          dedicatedSecondaryDomain: true,
+        }),
+      );
+      assert.equal(sender.isRootDomain, true);
+      assert.equal(sender.dedicatedSecondaryDomain, true);
+      assert.equal(sender.status, "pending_dns");
+
+      const verified = EmailSender.parse(
+        await withDnsResolver(agentMailDns, () =>
+          ownerCall("workspace.email.sender.verifyDns", {
+            id: sender.id,
+            expectedVersion: sender.version,
+          }),
+        ),
+      );
+      assert.equal(verified.status, "active");
+      assert.equal(verified.dnsStatus?.ok, true);
+      assert.ok(agentMailMxLookups.includes(`mail.${secondaryDomain}`));
+
+      // Defense-in-depth: mailbox registration rejects dedicated secondary root if it conflicts with OWNEVERYTHING_ROOT_DOMAINS.
+      const prevRoots = process.env["OWNEVERYTHING_ROOT_DOMAINS"];
+      process.env["OWNEVERYTHING_ROOT_DOMAINS"] = secondaryDomain;
+      try {
+        await expectActionError(
+          ownerCall("outbound.mailbox.register", {
+            emailSenderId: verified.id,
+            label: "Blocked Conflict",
+            providerKind: "agentmail",
+            fromAddress,
+          }),
+          "INVALID_INPUT",
+          /configured workspace root domain/i,
+        );
+      } finally {
+        if (prevRoots === undefined) {
+          delete process.env["OWNEVERYTHING_ROOT_DOMAINS"];
+        } else {
+          process.env["OWNEVERYTHING_ROOT_DOMAINS"] = prevRoots;
+        }
+      }
+
+      // Reject linking an inbox.mail transport sender to an outbound mailbox.
+      const inboxTransportSender = EmailSender.parse(
+        await ownerCall("workspace.email.sender.register", {
+          senderKey: `outbound:inbox-transport-${randomUUID().slice(0, 6)}`,
+          module: "inbox",
+          fromAddress: "rep@inbox-only.acme.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "inbox.mail",
+        }),
+      );
+      await expectActionError(
+        ownerCall("outbound.mailbox.register", {
+          emailSenderId: inboxTransportSender.id,
+          label: "Bad Transport",
+          providerKind: "agentmail",
+          fromAddress: "rep@inbox-only.acme.test",
+        }),
+        "INVALID_INPUT",
+      );
+
+      const mailbox = OutboundMailboxView.parse(
+        await ownerCall("outbound.mailbox.register", {
+          emailSenderId: verified.id,
+          label: "Jack Secondary Outreach",
+          providerKind: "agentmail",
+          fromAddress,
+          apiKey: "am_live_secondary_secret",
+          minSpacingSeconds: 10,
+          enabled: true,
+        }),
+      );
+      assert.equal(mailbox.fromAddress, fromAddress);
+      assert.equal(mailbox.domainNormalized, secondaryDomain);
+
+      const seq = OutboundSequence.parse(
+        await ownerCall("outbound.sequence.create", {
+          name: "Secondary Root Domain Seq",
+          senderMailboxIds: [mailbox.id],
+          approvalMode: "template_approved",
+          minJitterSeconds: 0,
+          maxJitterSeconds: 0,
+          sendWindowStartHour: 0,
+          sendWindowEndHour: 24,
+          sendWindowTz: "UTC",
+        }),
+      );
+      await ownerCall("outbound.sequence.step.upsert", {
+        sequenceId: seq.id,
+        stepOrder: 1,
+        delayDays: 0,
+        delayHours: 0,
+        subjectTemplate: "Hi {{firstName}}",
+        bodyTemplate: "Reaching out from a dedicated secondary outreach domain.",
+        replyInThread: true,
+      });
+      const seqAfterStep = OutboundSequence.parse(
+        await ownerCall("outbound.sequence.get", { id: seq.id }),
+      );
+      const seqApproved = OutboundSequence.parse(
+        await ownerCall("outbound.sequence.approveTemplate", {
+          id: seq.id,
+          expectedVersion: seqAfterStep.version,
+        }),
+      );
+      await ownerCall("outbound.sequence.setStatus", {
+        id: seq.id,
+        expectedVersion: seqApproved.version,
+        status: "active",
+      });
+
+      const lead = seedCrmContact({
+        displayName: "Taylor Buyer",
+        email: "taylor@buyer.test",
+      });
+      await ownerCall("outbound.sequence.enrollContacts", {
+        sequenceId: seq.id,
+        contactIds: [lead.id],
+      });
+      await ownerCall("outbound.sequence.prepareBatch", {
+        sequenceId: seq.id,
+      });
+
+      const dispatched = await runOutboundSequenceOnce(platform, org, {
+        encryptionKey,
+        dnsResolver: agentMailDns,
+        now: nowFn,
+        rng: fixedRng,
+      });
+      assert.equal(dispatched, true);
+      assert.equal(sentEmails.length, 1);
+      assert.equal(sentEmails[0]?.message.from, fromAddress);
+      assert.equal(sentEmails[0]?.message.to, "taylor@buyer.test");
+    } finally {
+      if (prevPublicUrl === undefined) {
+        delete process.env["OWNEVERYTHING_PUBLIC_URL"];
+      } else {
+        process.env["OWNEVERYTHING_PUBLIC_URL"] = prevPublicUrl;
+      }
+    }
+  },
+);

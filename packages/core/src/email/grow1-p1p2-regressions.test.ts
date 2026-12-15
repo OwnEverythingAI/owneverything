@@ -34,6 +34,7 @@ import {
   workspaceReplayedSuppressions,
 } from "../workspace/suppression-schema.ts";
 import { SUPPRESSION_RECONCILE } from "../workspace/suppressions.ts";
+import { workspaceApps } from "../workspace/app-schema.ts";
 import { workspaceApprovals } from "../workspace/approval-schema.ts";
 import {
   emailBarrierClears,
@@ -2210,5 +2211,421 @@ test(
       },
     });
     assert.equal(sendAfterRevokedReconcile.status, "accepted");
+  },
+);
+
+test(
+  "PROD-26: dedicated secondary outreach root domains on outbound_1to1 honor primary/transactional isolation and AgentMail DNS",
+  { skip: !DATABASE_URL },
+  async () => {
+    const database = db!;
+    const { bus, ports, runtime } = buildCoreHarness(database);
+    const { organizationId, ownerId } = await seedOrgAndUsers(database);
+
+    const ownerPrincipal: Principal = {
+      organizationId,
+      actor: { kind: "user", id: ownerId },
+      permissions: ["email:read", "email:manage"],
+    };
+    const execMut = (actionName: string, input: unknown) =>
+      runtime.execute(actionName, input, ownerPrincipal, randomUUID());
+
+    const prevPublicUrl = process.env["OWNEVERYTHING_PUBLIC_URL"];
+    const prevRootDomains = process.env["OWNEVERYTHING_ROOT_DOMAINS"];
+    process.env["OWNEVERYTHING_PUBLIC_URL"] = "https://app.primarybrand.test";
+    process.env["OWNEVERYTHING_ROOT_DOMAINS"] = "configured-primary.test";
+    try {
+      // 0. Seed legacy enabled Support app inbox on legacy-support.test.
+      await database
+        .insert(workspaceApps)
+        .values({
+          organizationId,
+          appId: "support",
+          enabled: true,
+          configJson: { emailInbox: "support@legacy-support.test" },
+          secretKeys: [],
+          version: 1,
+        })
+        .onConflictDoNothing();
+
+      // 1. Register a transactional sender on txbrand.test subdomain.
+      await execMut("workspace.email.sender.register", {
+        senderKey: `tx:${randomUUID().slice(0, 6)}`,
+        module: "support",
+        fromAddress: "support@mail.txbrand.test",
+        mailLane: "transactional",
+        providerKind: "agentmail",
+        transport: "email.outbound",
+      });
+
+      // 2. Reject root domain on outbound_1to1 when dedicatedSecondaryDomain is omitted/false,
+      //    including multi-label PSL public suffixes like com.my.
+      for (const addr of ["jack@trybrand.test", "jack@brand.com.my"]) {
+        await assert.rejects(
+          execMut("workspace.email.sender.register", {
+            senderKey: `out-root-noflag-${randomUUID().slice(0, 6)}`,
+            module: "outbound",
+            fromAddress: addr,
+            mailLane: "outbound_1to1",
+            providerKind: "agentmail",
+            transport: "email.outbound",
+          }),
+          (err: unknown) =>
+            err instanceof ActionError &&
+            err.code === "INVALID_INPUT" &&
+            /root\/apex domain/.test(err.message),
+        );
+      }
+
+      // 3. Reject broadcast_bulk on brand.com.my and with dedicatedSecondaryDomain: true.
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `bulk-psl-${randomUUID().slice(0, 6)}`,
+          module: "broadcasts",
+          fromAddress: "news@brand.com.my",
+          mailLane: "broadcast_bulk",
+          providerKind: "resend",
+          transport: "email.bulk",
+        }),
+        (err: unknown) =>
+          err instanceof ActionError && err.code === "INVALID_INPUT",
+      );
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `bulk-sec-${randomUUID().slice(0, 6)}`,
+          module: "broadcasts",
+          fromAddress: "news@trybrand.test",
+          mailLane: "broadcast_bulk",
+          providerKind: "resend",
+          transport: "email.bulk",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError && err.code === "INVALID_INPUT",
+      );
+
+      // 3b. Reject dedicatedSecondaryDomain: true on ordinary subdomains (even if caller asserts isRootDomain: true).
+      for (const extra of [{}, { isRootDomain: true }] as const) {
+        await assert.rejects(
+          execMut("workspace.email.sender.register", {
+            senderKey: `out-sub-sec-${randomUUID().slice(0, 6)}`,
+            module: "outbound",
+            fromAddress: "jack@out.trybrand.test",
+            mailLane: "outbound_1to1",
+            providerKind: "agentmail",
+            transport: "email.outbound",
+            dedicatedSecondaryDomain: true,
+            ...extra,
+          }),
+          (err: unknown) =>
+            err instanceof ActionError && err.code === "INVALID_INPUT",
+        );
+      }
+
+      // 4. Reject dedicatedSecondaryDomain matching OWNEVERYTHING_PUBLIC_URL,
+      //    OWNEVERYTHING_ROOT_DOMAINS, malformed public URL, or legacy Support inbox.
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `out-primary-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: "jack@primarybrand.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /workspace primary domain/i.test(err.message),
+      );
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `out-configured-root-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: "jack@configured-primary.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /configured workspace root domain/i.test(err.message),
+      );
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `out-legacy-support-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: "jack@legacy-support.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /Support inbox/i.test(err.message),
+      );
+      process.env["OWNEVERYTHING_PUBLIC_URL"] = "not-a-valid-url";
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `out-malformed-url-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: "jack@trybrand.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /malformed/i.test(err.message),
+      );
+      process.env["OWNEVERYTHING_PUBLIC_URL"] = "https://app.primarybrand.test";
+
+      // 5. Reject dedicatedSecondaryDomain matching a transactional sender's org domain.
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `out-tx-overlap-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: "jack@txbrand.test",
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "INVALID_INPUT" &&
+          /transactional sender/i.test(err.message),
+      );
+
+      // 5b. Concurrent transactional + dedicated secondary outreach registrations on the
+      //     same org domain serialize on the org-domain advisory lock: exactly one commits.
+      const raceDomain = `race-${randomUUID().slice(0, 6)}.test`;
+      const [raceOut, raceTx] = await Promise.allSettled([
+        execMut("workspace.email.sender.register", {
+          senderKey: `race-out-${randomUUID().slice(0, 6)}`,
+          module: "outbound",
+          fromAddress: `jack@${raceDomain}`,
+          mailLane: "outbound_1to1",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+          dedicatedSecondaryDomain: true,
+        }),
+        execMut("workspace.email.sender.register", {
+          senderKey: `race-tx-${randomUUID().slice(0, 6)}`,
+          module: "support",
+          fromAddress: `help@mail.${raceDomain}`,
+          mailLane: "transactional",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+        }),
+      ]);
+      const fulfilled = [raceOut, raceTx].filter((r) => r.status === "fulfilled");
+      const rejected = [raceOut, raceTx].filter((r) => r.status === "rejected");
+      assert.equal(fulfilled.length, 1);
+      assert.equal(rejected.length, 1);
+      assert.ok(
+        rejected[0]!.status === "rejected" &&
+          rejected[0]!.reason instanceof ActionError &&
+          rejected[0]!.reason.code === "INVALID_INPUT",
+      );
+
+      // 6. Accept dedicated secondary outreach root domain on outbound_1to1.
+      const secondaryDomain = "trybrand.test";
+      const created = (await execMut("workspace.email.sender.register", {
+        senderKey: `out-secondary-${randomUUID().slice(0, 6)}`,
+        module: "outbound",
+        fromAddress: `jack@${secondaryDomain}`,
+        mailLane: "outbound_1to1",
+        providerKind: "agentmail",
+        transport: "email.outbound",
+        dedicatedSecondaryDomain: true,
+      })) as {
+        id: string;
+        version: number;
+        status: string;
+        isRootDomain: boolean;
+        dedicatedSecondaryDomain: boolean;
+        fromAddress: string;
+      };
+      assert.equal(created.isRootDomain, true);
+      assert.equal(created.dedicatedSecondaryDomain, true);
+      assert.equal(created.status, "pending_dns");
+
+      // 7. Reject registering a transactional sender on the same org domain afterward.
+      await assert.rejects(
+        execMut("workspace.email.sender.register", {
+          senderKey: `tx-conflict-${randomUUID().slice(0, 6)}`,
+          module: "support",
+          fromAddress: `help@mail.${secondaryDomain}`,
+          mailLane: "transactional",
+          providerKind: "agentmail",
+          transport: "email.outbound",
+        }),
+        (err: unknown) =>
+          err instanceof ActionError && err.code === "INVALID_INPUT",
+      );
+
+      // 8. Verify DNS using AgentMail exact DNS layout (mail.<domain> SPF + MX, agentmail._domainkey, _dmarc, apex MX).
+      const agentMailDns = {
+        async resolveTxt(host: string) {
+          if (host === secondaryDomain) {
+            throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+          }
+          if (host === `mail.${secondaryDomain}`) {
+            return [["v=spf1 include:amazonses.com -all"]];
+          }
+          if (host === `agentmail._domainkey.${secondaryDomain}`) {
+            return [["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+          }
+          if (host === `_dmarc.${secondaryDomain}`) {
+            return [["v=DMARC1; p=none;"]];
+          }
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+        async resolveMx(host: string) {
+          if (host === secondaryDomain) {
+            return [
+              { exchange: "inbound-smtp.us-east-1.amazonaws.com", priority: 10 },
+            ];
+          }
+          if (host === `mail.${secondaryDomain}`) {
+            return [
+              { exchange: "feedback-smtp.us-east-1.amazonses.com", priority: 10 },
+            ];
+          }
+          if (host === "buyer.test") {
+            return [{ exchange: "mx.buyer.test", priority: 10 }];
+          }
+          return [];
+        },
+      };
+
+      const verified = (await withDnsResolver(agentMailDns, () =>
+        execMut("workspace.email.sender.verifyDns", {
+          id: created.id,
+          expectedVersion: created.version,
+        }),
+      )) as { id: string; status: string; dnsStatus: { ok: boolean } | null };
+      assert.equal(verified.status, "active");
+      assert.equal(verified.dnsStatus?.ok, true);
+
+      // 9. Dispatch succeeds through chokepoint on the verified dedicated secondary root domain.
+      const accepted = await dispatchOutboundEmail({
+        db: database,
+        bus,
+        ports,
+        organizationId,
+        sourceModule: "outbound",
+        senderId: created.id,
+        mailLaneHint: "outbound_1to1",
+        credentials: { apiKey: "am_live_key" },
+        dnsResolver: agentMailDns,
+        message: {
+          from: created.fromAddress,
+          to: "prospect@buyer.test",
+          subject: "Quick question",
+          text: "Plain text outreach from dedicated secondary root domain.",
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: `sec-root-ok-${randomUUID()}`,
+        },
+      });
+      assert.equal(accepted.status, "accepted");
+
+      // 10. Defense-in-depth: chokepoint blocks with root_domain_forbidden if public URL
+      //     or OWNEVERYTHING_ROOT_DOMAINS later conflicts.
+      const blockedConflict = await dispatchOutboundEmail({
+        db: database,
+        bus,
+        ports,
+        organizationId,
+        sourceModule: "outbound",
+        senderId: created.id,
+        mailLaneHint: "outbound_1to1",
+        credentials: { apiKey: "am_live_key" },
+        dnsResolver: agentMailDns,
+        env: { OWNEVERYTHING_PUBLIC_URL: `https://app.${secondaryDomain}` },
+        message: {
+          from: created.fromAddress,
+          to: "prospect2@buyer.test",
+          subject: "Should block on conflict",
+          text: "Plain text.",
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: `sec-root-conflict-${randomUUID()}`,
+        },
+      });
+      assert.equal(blockedConflict.status, "blocked");
+      assert.equal(blockedConflict.blockReason, "root_domain_forbidden");
+
+      const blockedConfiguredRoot = await dispatchOutboundEmail({
+        db: database,
+        bus,
+        ports,
+        organizationId,
+        sourceModule: "outbound",
+        senderId: created.id,
+        mailLaneHint: "outbound_1to1",
+        credentials: { apiKey: "am_live_key" },
+        dnsResolver: agentMailDns,
+        env: { OWNEVERYTHING_ROOT_DOMAINS: secondaryDomain },
+        message: {
+          from: created.fromAddress,
+          to: "prospect3@buyer.test",
+          subject: "Should block on configured root",
+          text: "Plain text.",
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: `sec-root-cfg-conflict-${randomUUID()}`,
+        },
+      });
+      assert.equal(blockedConfiguredRoot.status, "blocked");
+      assert.equal(blockedConfiguredRoot.blockReason, "root_domain_forbidden");
+
+      // 11. Legacy Inbox transactional dispatch without senderId must block if its
+      //     fromAddress shares an organizational domain with a dedicated secondary outreach root.
+      const blockedLegacyInbox = await dispatchOutboundEmail({
+        db: database,
+        bus,
+        ports,
+        organizationId,
+        sourceModule: "inbox",
+        credentials: { apiKey: "am_live_key" },
+        dnsResolver: agentMailDns,
+        message: {
+          from: `reply@${secondaryDomain}`,
+          to: "customer@buyer.test",
+          subject: "Legacy inbox on secondary domain",
+          text: "Should block.",
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: `sec-root-legacy-inbox-${randomUUID()}`,
+        },
+      });
+      assert.equal(blockedLegacyInbox.status, "blocked");
+      assert.equal(blockedLegacyInbox.blockReason, "root_domain_forbidden");
+    } finally {
+      if (prevPublicUrl === undefined) {
+        delete process.env["OWNEVERYTHING_PUBLIC_URL"];
+      } else {
+        process.env["OWNEVERYTHING_PUBLIC_URL"] = prevPublicUrl;
+      }
+      if (prevRootDomains === undefined) {
+        delete process.env["OWNEVERYTHING_ROOT_DOMAINS"];
+      } else {
+        process.env["OWNEVERYTHING_ROOT_DOMAINS"] = prevRootDomains;
+      }
+    }
   },
 );

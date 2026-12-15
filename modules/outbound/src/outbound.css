@@ -66,3 +66,53 @@
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   overflow-wrap: anywhere;
 }
+
+.outbound-mailboxes-stack {
+  display: grid;
+  gap: 20px;
+}
+
+.outbound-settings-card {
+  display: grid;
+  gap: 12px;
+}
+
+.outbound-webhook-url {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.outbound-webhook-url label {
+  flex: 1 1 320px;
+  display: grid;
+  gap: 4px;
+}
+
+.outbound-setup-steps {
+  margin: 0;
+  padding-left: 20px;
+  display: grid;
+  gap: 6px;
+}
+
+.outbound-empty-sender-help {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border, #d8dce3);
+  border-radius: 8px;
+}
+
+.outbound-empty-sender-help p {
+  margin: 0;
+}
+
+.outbound-inline-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}

@@ -13,7 +13,9 @@ import {
   SetEmailSenderStatus,
   VerifyEmailSenderDns,
   DnsPreflightResult,
+  type MailLane,
 } from "@owneverything/contracts";
+import type { DbExecutor } from "../db/index.ts";
 import {
   ActionError,
   touchRecord,
@@ -21,45 +23,33 @@ import {
   type ActionRegistry,
 } from "../actions/registry.ts";
 import type { EventBus } from "../events/bus.ts";
+import { workspaceApps } from "../workspace/app-schema.ts";
 import {
   emailDispatches,
   emailSenders,
 } from "../workspace/email-dispatch-schema.ts";
 import { requireWorkspaceMember, workspaceRole } from "../workspace/members.ts";
 import { verifySenderDnsPreflight } from "./dns-preflight.ts";
-import { acquireEmailSenderLock } from "./locks.ts";
+import {
+  domainsShareOrganizationalDomain,
+  extractOrganizationalDomain,
+  isApexDomainWithRoots,
+  normalizeDomainName,
+  parseConfiguredRootDomains,
+} from "./domain-policy.ts";
+import {
+  acquireEmailOrgDomainRegistrationLock,
+  acquireEmailSenderLock,
+} from "./locks.ts";
 import { EMAIL_MANAGE, EMAIL_READ } from "./suppressions.ts";
+
+export {
+  domainsShareOrganizationalDomain,
+  extractOrganizationalDomain,
+};
 
 type SenderRow = typeof emailSenders.$inferSelect;
 type DispatchRow = typeof emailDispatches.$inferSelect;
-
-const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk",
-  "org.uk",
-  "me.uk",
-  "ac.uk",
-  "gov.uk",
-  "net.uk",
-  "com.au",
-  "net.au",
-  "org.au",
-  "edu.au",
-  "co.nz",
-  "org.nz",
-  "co.jp",
-  "ne.jp",
-  "or.jp",
-  "com.br",
-  "org.br",
-  "co.za",
-  "com.mx",
-  "co.in",
-  "com.sg",
-  "com.hk",
-  "co.kr",
-  "com.tw",
-  "com.tr",
-]);
 
 export const BULK_PROVIDERS = new Set(["resend", "postmark", "ses"]);
 
@@ -67,21 +57,143 @@ export function isApexOrRootDomain(
   rawDomain: string,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  const domain = rawDomain.trim().toLowerCase().replace(/\.+$/, "");
-  if (!domain) return true;
-  const configuredRoots = (env["OWNEVERYTHING_ROOT_DOMAINS"] ?? "")
-    .split(",")
-    .map((entry) => entry.trim().toLowerCase().replace(/\.+$/, ""))
-    .filter(Boolean);
-  if (configuredRoots.includes(domain)) return true;
+  return isApexDomainWithRoots(
+    rawDomain,
+    parseConfiguredRootDomains(env["OWNEVERYTHING_ROOT_DOMAINS"]),
+  );
+}
 
-  const parts = domain.split(".").filter(Boolean);
-  if (parts.length <= 2) return true;
-  if (parts.length === 3) {
-    const suffix = `${parts[1]}.${parts[2]}`;
-    if (TWO_LABEL_PUBLIC_SUFFIXES.has(suffix)) return true;
+const IPV4_LITERAL_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+
+type PublicUrlCheck =
+  | { kind: "none" }
+  | { kind: "malformed" }
+  | { kind: "host"; host: string; orgDomain: string | null };
+
+function inspectPublicUrlDomain(
+  env: NodeJS.ProcessEnv = process.env,
+): PublicUrlCheck {
+  const raw = env["OWNEVERYTHING_PUBLIC_URL"]?.trim();
+  if (!raw) return { kind: "none" };
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { kind: "malformed" };
+    }
+    const host = normalizeDomainName(parsed.hostname.replace(/^\[|\]$/g, ""));
+    if (
+      !host ||
+      host === "localhost" ||
+      host.includes(":") ||
+      IPV4_LITERAL_PATTERN.test(host) ||
+      !host.includes(".")
+    ) {
+      return { kind: "none" };
+    }
+    return { kind: "host", host, orgDomain: extractOrganizationalDomain(host) };
+  } catch {
+    return { kind: "malformed" };
+  }
+}
+
+export function isRootDomainAllowedForLane(sender: {
+  mailLane: MailLane;
+  isRootDomain: boolean;
+  dedicatedSecondaryDomain?: boolean | null;
+}): boolean {
+  if (!sender.isRootDomain) return true;
+  if (sender.mailLane === "transactional") return true;
+  if (sender.mailLane === "outbound_1to1") {
+    return sender.dedicatedSecondaryDomain === true;
   }
   return false;
+}
+
+export async function findDedicatedSecondaryDomainConflict(
+  tx: DbExecutor,
+  organizationId: string,
+  rawDomain: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  const domain = normalizeDomainName(rawDomain);
+
+  // 1. Check explicitly configured workspace root domains (OWNEVERYTHING_ROOT_DOMAINS).
+  const configuredRoots = parseConfiguredRootDomains(
+    env["OWNEVERYTHING_ROOT_DOMAINS"],
+  );
+  for (const configuredRoot of configuredRoots) {
+    if (
+      domain === configuredRoot ||
+      domain.endsWith(`.${configuredRoot}`) ||
+      domainsShareOrganizationalDomain(domain, configuredRoot)
+    ) {
+      return `Dedicated secondary outreach domain "${domain}" cannot match configured workspace root domain "${configuredRoot}"`;
+    }
+  }
+
+  // 2. Check OWNEVERYTHING_PUBLIC_URL (fail closed if set but malformed).
+  const publicUrl = inspectPublicUrlDomain(env);
+  if (publicUrl.kind === "malformed") {
+    return "Cannot verify primary domain isolation because OWNEVERYTHING_PUBLIC_URL is malformed";
+  }
+  if (
+    publicUrl.kind === "host" &&
+    domainsShareOrganizationalDomain(domain, publicUrl.host)
+  ) {
+    return `Dedicated secondary outreach domain "${domain}" cannot match the workspace primary domain (${publicUrl.orgDomain ?? publicUrl.host})`;
+  }
+
+  // 3. Check registered transactional senders.
+  const transactionalSenders = await tx
+    .select({
+      domain: emailSenders.domain,
+      fromAddress: emailSenders.fromAddress,
+    })
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, organizationId),
+        eq(emailSenders.mailLane, "transactional"),
+      ),
+    );
+  for (const txSender of transactionalSenders) {
+    if (domainsShareOrganizationalDomain(domain, txSender.domain)) {
+      return `Dedicated secondary outreach domain "${domain}" cannot share an organizational domain with transactional sender "${txSender.fromAddress}"`;
+    }
+  }
+
+  // 4. Check legacy configured Support inbox address (if Support app is enabled).
+  const [supportApp] = await tx
+    .select({
+      enabled: workspaceApps.enabled,
+      configJson: workspaceApps.configJson,
+    })
+    .from(workspaceApps)
+    .where(
+      and(
+        eq(workspaceApps.organizationId, organizationId),
+        eq(workspaceApps.appId, "support"),
+      ),
+    )
+    .limit(1);
+  if (supportApp?.enabled && supportApp.configJson) {
+    const rawInbox = supportApp.configJson["emailInbox"];
+    if (typeof rawInbox === "string") {
+      const trimmedInbox = rawInbox.trim().toLowerCase();
+      const atIdx = trimmedInbox.lastIndexOf("@");
+      if (atIdx > 0) {
+        const supportDomain = normalizeDomainName(trimmedInbox.slice(atIdx + 1));
+        if (
+          supportDomain &&
+          domainsShareOrganizationalDomain(domain, supportDomain)
+        ) {
+          return `Dedicated secondary outreach domain "${domain}" cannot share an organizational domain with Support inbox "${trimmedInbox}"`;
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 export function viewEmailSender(row: SenderRow): EmailSender {
@@ -95,6 +207,7 @@ export function viewEmailSender(row: SenderRow): EmailSender {
     providerKind: row.providerKind,
     transport: row.transport,
     isRootDomain: row.isRootDomain,
+    dedicatedSecondaryDomain: row.dedicatedSecondaryDomain,
     status: row.status,
     dailyCap: row.dailyCap,
     rampStage: row.rampStage,
@@ -246,16 +359,81 @@ export function registerSenderActions(
         );
       }
       const isRootDomain = input.isRootDomain === true || computedIsRoot;
+      const dedicatedSecondaryDomain = input.dedicatedSecondaryDomain === true;
 
-      if (
-        (input.mailLane === "outbound_1to1" ||
-          input.mailLane === "broadcast_bulk") &&
-        isRootDomain
-      ) {
+      if (dedicatedSecondaryDomain && input.mailLane !== "outbound_1to1") {
         throw new ActionError(
           "INVALID_INPUT",
-          `${input.mailLane} senders must use a dedicated subdomain, never a root/apex domain`,
+          "dedicatedSecondaryDomain is only supported for outbound_1to1 senders",
         );
+      }
+
+      if (dedicatedSecondaryDomain && !computedIsRoot) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "dedicatedSecondaryDomain is only for apex/root domains; subdomains do not require it",
+        );
+      }
+
+      if (input.mailLane === "broadcast_bulk" && isRootDomain) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "broadcast_bulk senders must use a dedicated subdomain, never a root/apex domain",
+        );
+      }
+
+      if (input.mailLane === "outbound_1to1") {
+        if (isRootDomain && !dedicatedSecondaryDomain) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "outbound_1to1 senders must use a dedicated subdomain or explicitly confirm a dedicated secondary outreach root/apex domain (dedicatedSecondaryDomain: true)",
+          );
+        }
+        if (dedicatedSecondaryDomain) {
+          const lockDomain = extractOrganizationalDomain(domain) ?? domain;
+          await acquireEmailOrgDomainRegistrationLock(
+            ctx.tx,
+            ctx.organizationId,
+            lockDomain,
+          );
+          const conflict = await findDedicatedSecondaryDomainConflict(
+            ctx.tx,
+            ctx.organizationId,
+            domain,
+          );
+          if (conflict) {
+            throw new ActionError("INVALID_INPUT", conflict);
+          }
+        }
+      } else if (input.mailLane === "transactional") {
+        const lockDomain = extractOrganizationalDomain(domain) ?? domain;
+        await acquireEmailOrgDomainRegistrationLock(
+          ctx.tx,
+          ctx.organizationId,
+          lockDomain,
+        );
+        const secondaryOutbound = await ctx.tx
+          .select({
+            domain: emailSenders.domain,
+            fromAddress: emailSenders.fromAddress,
+          })
+          .from(emailSenders)
+          .where(
+            and(
+              eq(emailSenders.organizationId, ctx.organizationId),
+              eq(emailSenders.mailLane, "outbound_1to1"),
+              eq(emailSenders.isRootDomain, true),
+              eq(emailSenders.dedicatedSecondaryDomain, true),
+            ),
+          );
+        for (const existingOut of secondaryOutbound) {
+          if (domainsShareOrganizationalDomain(domain, existingOut.domain)) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              `Transactional sender domain "${domain}" conflicts with dedicated secondary outreach sender "${existingOut.fromAddress}"`,
+            );
+          }
+        }
       }
 
       if (input.mailLane === "outbound_1to1") {
@@ -329,6 +507,7 @@ export function registerSenderActions(
           providerKind: input.providerKind,
           transport: input.transport,
           isRootDomain,
+          dedicatedSecondaryDomain,
           status: initialStatus,
           dailyCap,
           rampStage: 1,
@@ -386,7 +565,10 @@ export function registerSenderActions(
     authorize: liveOwnerOnly,
     prepareOutsideTx: async (input, { db, organizationId }) => {
       const [sender] = await db
-        .select({ domain: emailSenders.domain })
+        .select({
+          domain: emailSenders.domain,
+          providerKind: emailSenders.providerKind,
+        })
         .from(emailSenders)
         .where(
           and(
@@ -397,6 +579,7 @@ export function registerSenderActions(
         .limit(1);
       if (!sender) return null;
       return verifySenderDnsPreflight(sender.domain, {
+        providerKind: sender.providerKind,
         ...(input.dkimSelectors ? { dkimSelectors: input.dkimSelectors } : {}),
       });
     },

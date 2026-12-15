@@ -37,7 +37,13 @@ import {
   normalizeEmailOrDomain,
   normalizeSenderKey,
 } from "./locks.ts";
-import { BULK_PROVIDERS } from "./senders.ts";
+import {
+  BULK_PROVIDERS,
+  domainsShareOrganizationalDomain,
+  findDedicatedSecondaryDomainConflict,
+  isApexOrRootDomain,
+  isRootDomainAllowedForLane,
+} from "./senders.ts";
 import { findActiveSuppression } from "./suppressions.ts";
 
 export const APPROVAL_POLICY_CONFIGURATION_KEY = "workspace.approval.policy";
@@ -558,6 +564,7 @@ function validateSingleLanePolicy(params: {
   text: string;
   html?: string;
   isColdOutbound?: boolean;
+  env?: NodeJS.ProcessEnv;
 }): { ok: true; mailLane: MailLane } | { ok: false; reason: string } {
   const { sender, senderId, sourceModule, transport, mailLaneHint } = params;
   const legacyAllowed =
@@ -608,7 +615,15 @@ function validateSingleLanePolicy(params: {
   }
 
   if (mailLane === "outbound_1to1") {
-    if (sender.isRootDomain) {
+    const effectiveIsRoot =
+      sender.isRootDomain || isApexOrRootDomain(sender.domain, params.env);
+    if (
+      !isRootDomainAllowedForLane({
+        mailLane,
+        isRootDomain: effectiveIsRoot,
+        dedicatedSecondaryDomain: sender.dedicatedSecondaryDomain,
+      })
+    ) {
       return { ok: false, reason: "root_domain_forbidden" };
     }
     if (
@@ -902,9 +917,51 @@ async function runSingleTwoTxDispatch(
         ...(options.isColdOutbound !== undefined
           ? { isColdOutbound: options.isColdOutbound }
           : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
       });
       if (!laneCheck.ok) {
         return recordBlocked(laneCheck.reason);
+      }
+
+      if (
+        sender &&
+        laneCheck.mailLane === "outbound_1to1" &&
+        (sender.isRootDomain || isApexOrRootDomain(sender.domain, options.env)) &&
+        sender.dedicatedSecondaryDomain
+      ) {
+        const domainConflict = await findDedicatedSecondaryDomainConflict(
+          tx,
+          options.organizationId,
+          sender.domain,
+          options.env,
+        );
+        if (domainConflict) {
+          return recordBlocked("root_domain_forbidden", laneCheck.mailLane);
+        }
+      } else if (!sender && laneCheck.mailLane === "transactional") {
+        // Legacy Support/Inbox transactional sends without a registered email_senders
+        // row must not share an organizational domain with a dedicated secondary outreach root.
+        const legacyDomain = extractNormalizedEmailAddress(
+          options.fromAddress,
+        ).domain;
+        if (legacyDomain) {
+          const secondaryOutbound = await tx
+            .select({ domain: emailSenders.domain })
+            .from(emailSenders)
+            .where(
+              and(
+                eq(emailSenders.organizationId, options.organizationId),
+                eq(emailSenders.mailLane, "outbound_1to1"),
+                eq(emailSenders.isRootDomain, true),
+                eq(emailSenders.dedicatedSecondaryDomain, true),
+              ),
+            );
+          for (const out of secondaryOutbound) {
+            if (domainsShareOrganizationalDomain(legacyDomain, out.domain)) {
+              return recordBlocked("root_domain_forbidden", laneCheck.mailLane);
+            }
+          }
+        }
       }
 
       // 5. Recipient MX check (computed pre-tx).
@@ -1558,7 +1615,10 @@ export async function dispatchBulkEmail(
         batchBlockReason = "lane_policy_violation";
       } else if (sender.mailLane !== "broadcast_bulk") {
         batchBlockReason = "lane_policy_violation";
-      } else if (sender.isRootDomain) {
+      } else if (
+        sender.isRootDomain ||
+        isApexOrRootDomain(sender.domain, input.env)
+      ) {
         batchBlockReason = "root_domain_forbidden";
       } else if (
         sender.status === "paused_circuit_breaker" ||
