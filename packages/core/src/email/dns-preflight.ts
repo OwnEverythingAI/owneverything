@@ -1,6 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import dns from "node:dns/promises";
-import { DnsPreflightResult, type DnsRecordCheck } from "@owneverything/contracts";
+import {
+  DnsPreflightResult,
+  type DnsRecordCheck,
+  type EmailProviderKind,
+} from "@owneverything/contracts";
+import { extractOrganizationalDomain } from "./domain-policy.ts";
 
 export interface DnsResolver {
   resolveTxt(hostname: string): Promise<string[][]>;
@@ -36,11 +41,22 @@ export function resolveDnsResolver(explicit?: DnsResolver): DnsResolver {
   return explicit ?? dnsResolverOverride.getStore() ?? defaultDnsResolver;
 }
 
-function errorDetail(error: unknown): string {
+function errorCodeOf(error: unknown): string | null {
   if (error && typeof error === "object") {
     const code = (error as { code?: unknown }).code;
     if (typeof code === "string" && code.trim()) return code.trim();
   }
+  return null;
+}
+
+function isMissingDnsRecordError(error: unknown): boolean {
+  const code = errorCodeOf(error);
+  return code === "ENODATA" || code === "ENOTFOUND";
+}
+
+function errorDetail(error: unknown): string {
+  const code = errorCodeOf(error);
+  if (code) return code;
   if (error instanceof Error && error.message.trim()) {
     return error.message.trim().slice(0, 200);
   }
@@ -51,10 +67,16 @@ function normalizeTxt(chunks: string[][]): string[] {
   return chunks.map((entry) => entry.join(""));
 }
 
+const CUSTOM_MAIL_FROM_PROVIDERS = new Set<EmailProviderKind>([
+  "agentmail",
+  "ses",
+]);
+
 export async function verifySenderDnsPreflight(
   rawDomain: string,
   options: {
     dkimSelectors?: readonly string[];
+    providerKind?: EmailProviderKind;
     resolver?: DnsResolver;
     now?: () => Date;
   } = {},
@@ -64,31 +86,139 @@ export async function verifySenderDnsPreflight(
   const checkedAt = (options.now?.() ?? new Date()).toISOString();
   const selectors = options.dkimSelectors?.length
     ? options.dkimSelectors
-    : DEFAULT_DKIM_SELECTORS;
+    : options.providerKind === "agentmail"
+      ? ["agentmail"]
+      : DEFAULT_DKIM_SELECTORS;
   const errors: string[] = [];
 
-  // 1. SPF
+  // 1. SPF (and custom MAIL FROM validation at mail.<domain> for AgentMail / SES)
+  const isSpfRecord = (record: string): boolean =>
+    /^v=spf1\b/i.test(record.trim());
+  const isPermissiveSpf = (record: string): boolean =>
+    /(?:^|\s)\+?all(?:\s|$)/i.test(record);
+  const supportsCustomMailFrom =
+    options.providerKind !== undefined &&
+    CUSTOM_MAIL_FROM_PROVIDERS.has(options.providerKind);
+  const mailFromHost =
+    supportsCustomMailFrom && !domain.startsWith("mail.")
+      ? `mail.${domain}`
+      : null;
+
+  type MailFromCheckResult =
+    | { status: "missing" }
+    | { status: "transient_error"; detail: string }
+    | { status: "permissive"; records: string[]; detail: string }
+    | { status: "missing_mx"; records: string[]; detail: string }
+    | { status: "ok"; records: string[]; detail: string };
+
+  async function inspectCustomMailFrom(): Promise<MailFromCheckResult> {
+    if (!mailFromHost) return { status: "missing" };
+    let mailSpf: string[];
+    try {
+      const mailRecords = normalizeTxt(await resolver.resolveTxt(mailFromHost));
+      mailSpf = mailRecords.filter(isSpfRecord);
+      if (mailSpf.length === 0) return { status: "missing" };
+    } catch (error) {
+      if (isMissingDnsRecordError(error)) {
+        return { status: "missing" };
+      }
+      return { status: "transient_error", detail: errorDetail(error) };
+    }
+
+    if (mailSpf.some(isPermissiveSpf)) {
+      return {
+        status: "permissive",
+        records: mailSpf,
+        detail: `Permissive +all or bare all SPF mechanism is forbidden (${mailFromHost})`,
+      };
+    }
+
+    try {
+      const mailMx = await resolver.resolveMx(mailFromHost);
+      const validMailMx = mailMx
+        .map((m) => m.exchange.trim())
+        .filter((exchange) => exchange.length > 0 && exchange !== ".");
+      if (validMailMx.length === 0) {
+        return {
+          status: "missing_mx",
+          records: mailSpf,
+          detail: `Custom MAIL FROM MX record missing at ${mailFromHost}`,
+        };
+      }
+    } catch (error) {
+      return {
+        status: "missing_mx",
+        records: mailSpf,
+        detail: `Custom MAIL FROM MX lookup failed at ${mailFromHost} (${errorDetail(error)})`,
+      };
+    }
+
+    return {
+      status: "ok",
+      records: mailSpf,
+      detail: `Matched custom MAIL FROM SPF and MX at ${mailFromHost}`,
+    };
+  }
+
   let spf: DnsRecordCheck;
+  let apexTxtRecords: string[] = [];
+  let apexSpfRecords: string[] = [];
+  let apexTransientError: string | null = null;
   try {
-    const records = normalizeTxt(await resolver.resolveTxt(domain));
-    const spfRecords = records.filter((r) => /^v=spf1\b/i.test(r.trim()));
-    if (spfRecords.length === 0) {
-      spf = { ok: false, records, detail: "Missing v=spf1 TXT record" };
-      errors.push("SPF record missing");
-    } else if (spfRecords.some((r) => /(?:^|\s)\+?all(?:\s|$)/i.test(r))) {
+    apexTxtRecords = normalizeTxt(await resolver.resolveTxt(domain));
+    apexSpfRecords = apexTxtRecords.filter(isSpfRecord);
+  } catch (error) {
+    if (!isMissingDnsRecordError(error)) {
+      apexTransientError = errorDetail(error);
+    }
+  }
+
+  if (apexTransientError) {
+    // Never mask transient apex DNS lookup failures (e.g. ETIMEDOUT / ESERVFAIL)
+    // with a custom MAIL FROM fallback, regardless of provider.
+    spf = { ok: false, records: [], detail: apexTransientError };
+    errors.push(`SPF lookup failed (${apexTransientError})`);
+  } else if (apexSpfRecords.some(isPermissiveSpf)) {
+    spf = {
+      ok: false,
+      records: apexSpfRecords,
+      detail: "Permissive +all or bare all SPF mechanism is forbidden",
+    };
+    errors.push("SPF record allows +all/all");
+  } else if (supportsCustomMailFrom) {
+    // For AgentMail / SES, always inspect mail.<domain> if present so a
+    // permissive or MX-less custom MAIL FROM cannot hide behind a strict apex SPF.
+    const mailFrom = await inspectCustomMailFrom();
+    if (mailFrom.status === "permissive") {
+      spf = { ok: false, records: mailFrom.records, detail: mailFrom.detail };
+      errors.push("SPF record allows +all/all");
+    } else if (mailFrom.status === "missing_mx") {
+      spf = { ok: false, records: mailFrom.records, detail: mailFrom.detail };
+      errors.push("Custom MAIL FROM MX record missing");
+    } else if (mailFrom.status === "ok") {
+      spf = { ok: true, records: mailFrom.records, detail: mailFrom.detail };
+    } else if (mailFrom.status === "transient_error") {
+      spf = { ok: false, records: [], detail: mailFrom.detail };
+      errors.push(`SPF lookup failed (${mailFrom.detail})`);
+    } else if (apexSpfRecords.length > 0) {
+      spf = { ok: true, records: apexSpfRecords, detail: null };
+    } else {
       spf = {
         ok: false,
-        records: spfRecords,
-        detail: "Permissive +all or bare all SPF mechanism is forbidden",
+        records: apexTxtRecords,
+        detail: "Missing v=spf1 TXT record",
       };
-      errors.push("SPF record allows +all/all");
-    } else {
-      spf = { ok: true, records: spfRecords, detail: null };
+      errors.push("SPF record missing");
     }
-  } catch (error) {
-    const detail = errorDetail(error);
-    spf = { ok: false, records: [], detail };
-    errors.push(`SPF lookup failed (${detail})`);
+  } else if (apexSpfRecords.length > 0) {
+    spf = { ok: true, records: apexSpfRecords, detail: null };
+  } else {
+    spf = {
+      ok: false,
+      records: apexTxtRecords,
+      detail: "Missing v=spf1 TXT record",
+    };
+    errors.push("SPF record missing");
   }
 
   // 2. DKIM
@@ -130,29 +260,8 @@ export async function verifySenderDnsPreflight(
   const dmarcPolicyMatch = (record: string): boolean =>
     /^v=DMARC1\b/i.test(record.trim()) &&
     /(?:^|[;\s])p=(none|quarantine|reject)\b/i.test(record);
-  const orgDomainCandidate = (() => {
-    const labels = domain.split(".").filter(Boolean);
-    if (labels.length <= 2) return null;
-    const lastTwo = labels.slice(-2).join(".");
-    // Common two-label public suffixes (e.g. co.uk, com.au) -> need 3 labels for org domain
-    const commonSecondLevel = new Set([
-      "co.uk",
-      "org.uk",
-      "ac.uk",
-      "gov.uk",
-      "com.au",
-      "net.au",
-      "org.au",
-      "co.jp",
-      "co.nz",
-      "com.br",
-      "co.in",
-    ]);
-    if (commonSecondLevel.has(lastTwo)) {
-      return labels.length > 3 ? labels.slice(-3).join(".") : null;
-    }
-    return lastTwo;
-  })();
+  const orgDomain = extractOrganizationalDomain(domain);
+  const orgDomainCandidate = orgDomain && orgDomain !== domain ? orgDomain : null;
   try {
     let records = normalizeTxt(await resolver.resolveTxt(`_dmarc.${domain}`));
     let dmarcRecords = records.filter(dmarcPolicyMatch);
@@ -182,7 +291,7 @@ export async function verifySenderDnsPreflight(
     }
   } catch (error) {
     let resolvedViaOrg: DnsRecordCheck | null = null;
-    if (orgDomainCandidate) {
+    if (orgDomainCandidate && isMissingDnsRecordError(error)) {
       try {
         const orgRecords = normalizeTxt(
           await resolver.resolveTxt(`_dmarc.${orgDomainCandidate}`),

@@ -68,7 +68,10 @@ import {
   acquireEmailRecipientLock,
   emailSenders,
   findActiveSuppression,
+  findDedicatedSecondaryDomainConflict,
   hasEmailOutboundPort,
+  isApexOrRootDomain,
+  isRootDomainAllowedForLane,
   isValidIanaTimeZone,
   recordEmailDeliveryFeedback,
   requireWorkspaceMember,
@@ -498,19 +501,27 @@ function assertValidOutboundSenderRow(
       `Email sender "${sender.senderKey}" must use outbound_1to1 mail lane`,
     );
   }
-  if (sender.isRootDomain) {
+  const effectiveIsRoot =
+    sender.isRootDomain || isApexOrRootDomain(sender.domain);
+  if (
+    !isRootDomainAllowedForLane({
+      mailLane: sender.mailLane,
+      isRootDomain: effectiveIsRoot,
+      dedicatedSecondaryDomain: sender.dedicatedSecondaryDomain,
+    })
+  ) {
     throw new ActionError(
       "INVALID_INPUT",
-      `Email sender "${sender.senderKey}" uses a root domain; dedicated subdomain required`,
+      `Email sender "${sender.senderKey}" uses a root domain; dedicated subdomain or dedicated secondary outreach domain required`,
     );
   }
   if (
     BULK_PROVIDERS.has(sender.providerKind) ||
-    sender.transport.endsWith(".bulk")
+    !sender.transport.endsWith(".outbound")
   ) {
     throw new ActionError(
       "INVALID_INPUT",
-      `Bulk provider/transport is forbidden for outbound_1to1 sender "${sender.senderKey}"`,
+      `Unsupported provider/transport "${sender.providerKind}" / "${sender.transport}" for outbound_1to1 sender "${sender.senderKey}"`,
     );
   }
   if (sender.providerKind !== "agentmail" && sender.providerKind !== "custom") {
@@ -959,6 +970,19 @@ export function createOutboundServerPlugin(
             throw new ActionError("NOT_FOUND", "Email sender not found");
           }
           assertValidOutboundSenderRow(sender, input.providerKind);
+          if (
+            (sender.isRootDomain || isApexOrRootDomain(sender.domain)) &&
+            sender.dedicatedSecondaryDomain
+          ) {
+            const conflict = await findDedicatedSecondaryDomainConflict(
+              ctx.tx,
+              ctx.organizationId,
+              sender.domain,
+            );
+            if (conflict) {
+              throw new ActionError("INVALID_INPUT", conflict);
+            }
+          }
 
           const fromAddress = normalizeEmailAddress(input.fromAddress);
           if (!fromAddress) {

@@ -13,6 +13,9 @@ import { WarningCircle } from "@phosphor-icons/react/WarningCircle";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
+  EmailSender,
+  EmailSenderPage,
+  EmailTransportKind,
   OutboundDelivery,
   OutboundDomainHealth,
   OutboundEnrollment,
@@ -24,6 +27,7 @@ import {
 import {
   errorText,
   formatDateTime,
+  isApexDomainWithRoots,
   isUnavailable,
   type ActionClient,
   type ModulePageProps,
@@ -129,6 +133,39 @@ function OutboundPage(props: ModulePageProps) {
   return <LiveOutbound {...props} actions={props.actions} />;
 }
 
+interface MailboxDraft {
+  label: string;
+  providerKind: "agentmail" | "custom";
+  fromAddress: string;
+  providerInboxId: string;
+  apiKey: string;
+  minSpacingSeconds: string;
+  enabled: boolean;
+}
+
+async function listAllOutboundSenders(
+  actions: ActionClient,
+): Promise<EmailSender[]> {
+  const rows: EmailSender[] = [];
+  let after: string | undefined;
+  for (let page = 0; page < 20; page += 1) {
+    const raw = await actions.execute("workspace.email.sender.list", {
+      mailLane: "outbound_1to1",
+      limit: 100,
+      ...(after ? { after } : {}),
+    });
+    const parsed = EmailSenderPage.parse(raw);
+    for (const sender of parsed.rows) {
+      if (sender.mailLane === "outbound_1to1") {
+        rows.push(sender);
+      }
+    }
+    if (!parsed.nextAfter) break;
+    after = parsed.nextAfter;
+  }
+  return rows;
+}
+
 function LiveOutbound({
   actions,
   viewState,
@@ -139,12 +176,18 @@ function LiveOutbound({
   const [localView, setLocalView] = useState<Record<string, unknown>>({});
   const [sequences, setSequences] = useState<OutboundSequence[] | null>(null);
   const [mailboxes, setMailboxes] = useState<OutboundMailboxView[]>([]);
+  const [outboundSenders, setOutboundSenders] = useState<EmailSender[]>([]);
+  const [sendersLoading, setSendersLoading] = useState(false);
+  const [verifyingSenderId, setVerifyingSenderId] = useState<string | null>(
+    null,
+  );
   const [enrollments, setEnrollments] = useState<OutboundEnrollment[]>([]);
   const [deliveries, setDeliveries] = useState<OutboundDelivery[]>([]);
   const [domainHealth, setDomainHealth] = useState<OutboundDomainHealth[]>([]);
   const [replies, setReplies] = useState<OutboundReplyEvent[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
   const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -160,16 +203,26 @@ function LiveOutbound({
   }>({ sequence: null, step: null, opened: 0 });
   const [mailboxModal, setMailboxModal] = useState<{
     mailbox: OutboundMailboxView | null;
+    initialSenderId: string | null;
+    draft: MailboxDraft | null;
     opened: number;
-  }>({ mailbox: null, opened: 0 });
+  }>({ mailbox: null, initialSenderId: null, draft: null, opened: 0 });
+  const [senderModal, setSenderModal] = useState<{
+    opened: number;
+    returnToMailbox: boolean;
+    savedMailboxDraft: MailboxDraft | null;
+  }>({ opened: 0, returnToMailbox: false, savedMailboxDraft: null });
 
   const seqDialogRef = useRef<HTMLDialogElement>(null);
   const stepDialogRef = useRef<HTMLDialogElement>(null);
   const mailboxDialogRef = useRef<HTMLDialogElement>(null);
+  const senderDialogRef = useRef<HTMLDialogElement>(null);
 
   const canWrite = actions.permissions.includes("outbound:write");
   const canSend = actions.permissions.includes("outbound:send");
   const canManage = actions.permissions.includes("outbound:manage");
+  const canReadSenders = actions.permissions.includes("email:read");
+  const canManageSenders = actions.permissions.includes("email:manage");
 
   const parsedView = OutboundView.parse(viewState?.value ?? localView);
   const view = parsedView.view;
@@ -183,9 +236,19 @@ function LiveOutbound({
   }
 
   useEffect(() => {
+    if (!canReadSenders) {
+      setOutboundSenders([]);
+      setSendersLoading(false);
+    }
+  }, [canReadSenders]);
+
+  useEffect(() => {
     let cancelled = false;
-    setError("");
+    setLoadError("");
     setBusy(true);
+    if (view === "mailboxes" && canReadSenders) {
+      setSendersLoading(true);
+    }
     const load = async () => {
       try {
         if (view === "sequences") {
@@ -198,8 +261,16 @@ function LiveOutbound({
             setMailboxes(z.array(OutboundMailboxView).parse(boxRes));
           }
         } else if (view === "mailboxes") {
-          const res = await actions.execute("outbound.mailbox.list", {});
-          if (!cancelled) setMailboxes(z.array(OutboundMailboxView).parse(res));
+          const [boxRes, sendersRes] = await Promise.all([
+            actions.execute("outbound.mailbox.list", {}),
+            canReadSenders
+              ? listAllOutboundSenders(actions)
+              : Promise.resolve<EmailSender[]>([]),
+          ]);
+          if (!cancelled) {
+            setMailboxes(z.array(OutboundMailboxView).parse(boxRes));
+            setOutboundSenders(sendersRes);
+          }
         } else if (view === "enrollments") {
           const res = await actions.execute("outbound.enrollment.list", {
             limit: 100,
@@ -222,16 +293,19 @@ function LiveOutbound({
           if (!cancelled) setReplies(z.array(OutboundReplyEvent).parse(res));
         }
       } catch (err) {
-        if (!cancelled) setError(errorText(err));
+        if (!cancelled) setLoadError(errorText(err));
       } finally {
-        if (!cancelled) setBusy(false);
+        if (!cancelled) {
+          setBusy(false);
+          if (view === "mailboxes") setSendersLoading(false);
+        }
       }
     };
     void load();
     return () => {
       cancelled = true;
     };
-  }, [actions, view, revision, records?.revision]);
+  }, [actions, view, revision, records?.revision, canReadSenders]);
 
   function openSequenceDialog(sequence: OutboundSequence | null) {
     setSeqModal((prev) => ({ sequence, opened: prev.opened + 1 }));
@@ -246,9 +320,64 @@ function LiveOutbound({
     stepDialogRef.current?.showModal();
   }
 
-  function openMailboxDialog(mailbox: OutboundMailboxView | null) {
-    setMailboxModal((prev) => ({ mailbox, opened: prev.opened + 1 }));
+  function openMailboxDialog(
+    mailbox: OutboundMailboxView | null,
+    options?: {
+      initialSenderId?: string | null;
+      draft?: MailboxDraft | null;
+    },
+  ) {
+    setMailboxModal((prev) => ({
+      mailbox,
+      initialSenderId: options?.initialSenderId ?? null,
+      draft: options?.draft ?? null,
+      opened: prev.opened + 1,
+    }));
     mailboxDialogRef.current?.showModal();
+  }
+
+  function openSenderDialog(
+    returnToMailbox = false,
+    savedMailboxDraft: MailboxDraft | null = null,
+  ) {
+    setSenderModal((prev) => ({
+      opened: prev.opened + 1,
+      returnToMailbox,
+      savedMailboxDraft,
+    }));
+    senderDialogRef.current?.showModal();
+  }
+
+  async function verifySenderDns(sender: EmailSender) {
+    if (verifyingSenderId) return;
+    setActionError("");
+    setNotice("");
+    setVerifyingSenderId(sender.id);
+    try {
+      const updated = EmailSender.parse(
+        await actions.execute(
+          "workspace.email.sender.verifyDns",
+          { id: sender.id, expectedVersion: sender.version },
+          crypto.randomUUID(),
+        ),
+      );
+      if (updated.dnsStatus?.ok) {
+        setNotice(
+          `DNS verified for ${updated.fromAddress}; sender is now ${updated.status}.`,
+        );
+      } else {
+        const failed =
+          updated.dnsStatus?.errors.join("; ") || "DNS checks failed";
+        setActionError(
+          `DNS preflight failed for ${updated.fromAddress}: ${failed}`,
+        );
+      }
+      setRevision((r) => r + 1);
+    } catch (err) {
+      setActionError(errorText(err));
+    } finally {
+      setVerifyingSenderId(null);
+    }
   }
 
   async function runAction(
@@ -256,14 +385,14 @@ function LiveOutbound({
     input: unknown,
     successMessage: string,
   ) {
-    setError("");
+    setActionError("");
     setNotice("");
     try {
       await actions.execute(name, input, crypto.randomUUID());
       setNotice(successMessage);
       setRevision((r) => r + 1);
     } catch (err) {
-      setError(errorText(err));
+      setActionError(errorText(err));
     }
   }
 
@@ -329,6 +458,16 @@ function LiveOutbound({
               New sequence
             </button>
           )}
+          {view === "mailboxes" && canManageSenders && (
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => openSenderDialog(false)}
+            >
+              <Plus size={14} weight="bold" aria-hidden="true" />
+              Register email sender
+            </button>
+          )}
           {view === "mailboxes" && canManage && (
             <button
               type="button"
@@ -342,9 +481,14 @@ function LiveOutbound({
         </div>
       </header>
       <p className="view-description">{meta.description}</p>
-      {error && (
+      {loadError && (
         <p className="notice danger" role="alert">
-          {error}
+          {loadError}
+        </p>
+      )}
+      {actionError && (
+        <p className="notice danger" role="alert">
+          {actionError}
         </p>
       )}
       {notice && (
@@ -529,14 +673,14 @@ function LiveOutbound({
         )}
 
         {view === "mailboxes" && (
-          <>
+          <div className="outbound-mailboxes-stack">
             {mailboxes.length === 0 && !busy ? (
               <div className="empty-state">
                 <Envelope size={20} aria-hidden="true" />
                 <h2>No outbound mailboxes registered</h2>
                 <p>
-                  Link an `outbound_1to1` email sender to populate sequence send
-                  pools.
+                  Link an <code>outbound_1to1</code> email sender to populate
+                  sequence send pools.
                 </p>
               </div>
             ) : (
@@ -591,7 +735,112 @@ function LiveOutbound({
                 </tbody>
               </table>
             )}
-          </>
+
+            {canReadSenders && (
+              <section
+                className="module-section outbound-settings-card"
+                aria-labelledby="outbound-senders-title"
+              >
+                <div className="module-section-heading">
+                  <div>
+                    <h2 id="outbound-senders-title">
+                      Outbound email senders (1:1)
+                    </h2>
+                    <p>
+                      Register and verify <code>outbound_1to1</code> senders
+                      before linking them to sequence mailboxes. Supports
+                      dedicated subdomains or dedicated secondary outreach root
+                      domains.
+                    </p>
+                  </div>
+                </div>
+                {outboundSenders.length === 0 && !busy ? (
+                  <p className="notice">
+                    No <code>outbound_1to1</code> email senders registered yet.{" "}
+                    {canManageSenders ? (
+                      <button
+                        type="button"
+                        className="text-link outbound-inline-link"
+                        onClick={() => openSenderDialog(false)}
+                      >
+                        Register an outbound email sender
+                      </button>
+                    ) : (
+                      "Ask a workspace owner to register one."
+                    )}
+                  </p>
+                ) : (
+                  <table className="list-table">
+                    <thead>
+                      <tr>
+                        <th>From address</th>
+                        <th>Provider</th>
+                        <th>Domain mode</th>
+                        <th>Status</th>
+                        <th>DNS preflight</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {outboundSenders.map((sender) => (
+                        <tr key={sender.id}>
+                          <td className="outbound-mono">{sender.fromAddress}</td>
+                          <td>{sender.providerKind}</td>
+                          <td>
+                            {sender.isRootDomain &&
+                            sender.dedicatedSecondaryDomain
+                              ? "Dedicated secondary root"
+                              : sender.isRootDomain
+                                ? "Root domain"
+                                : "Subdomain"}
+                          </td>
+                          <td>
+                            <span
+                              className={`badge${sender.status === "active" ? " success" : sender.status === "paused_circuit_breaker" ? " danger" : ""}`}
+                            >
+                              {sender.status}
+                            </span>
+                          </td>
+                          <td>
+                            {sender.dnsStatus ? (
+                              sender.dnsStatus.ok ? (
+                                <span className="badge success">Verified</span>
+                              ) : (
+                                <span
+                                  className="badge danger"
+                                  title={sender.dnsStatus.errors.join("; ")}
+                                >
+                                  {sender.dnsStatus.errors.join(", ") || "Failed"}
+                                </span>
+                              )
+                            ) : (
+                              "Not checked"
+                            )}
+                          </td>
+                          <td>
+                            {canManageSenders && (
+                              <button
+                                type="button"
+                                className="quiet"
+                                disabled={verifyingSenderId !== null}
+                                onClick={() => void verifySenderDns(sender)}
+                              >
+                                {verifyingSenderId === sender.id
+                                  ? "Verifying…"
+                                  : "Verify DNS"}
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </section>
+            )}
+
+            <OutboundWebhookPanel />
+          </div>
         )}
 
         {view === "enrollments" && (
@@ -975,11 +1224,78 @@ function LiveOutbound({
           key={mailboxModal.opened}
           actions={actions}
           mailbox={mailboxModal.mailbox}
+          outboundSenders={outboundSenders}
+          linkedSenderIds={new Set(mailboxes.map((m) => m.emailSenderId))}
+          initialSenderId={mailboxModal.initialSenderId}
+          initialDraft={mailboxModal.draft}
+          sendersLoading={sendersLoading}
+          canReadSenders={canReadSenders}
+          canManageSenders={canManageSenders}
           busy={saving}
           setBusy={setSaving}
+          onRegisterSender={(draft) => {
+            mailboxDialogRef.current?.close();
+            openSenderDialog(true, draft);
+          }}
           onDone={(saved) => {
             mailboxDialogRef.current?.close();
             if (saved) setRevision((r) => r + 1);
+          }}
+        />
+      </Dialog>
+
+      <Dialog
+        ref={senderDialogRef}
+        aria-label="Register outbound email sender"
+        className="outbound-dialog"
+        onCancel={(e) => {
+          if (saving) {
+            e.preventDefault();
+            return;
+          }
+          if (senderModal.returnToMailbox) {
+            e.preventDefault();
+            senderDialogRef.current?.close();
+            openMailboxDialog(null, { draft: senderModal.savedMailboxDraft });
+          }
+        }}
+      >
+        <SenderEditor
+          key={senderModal.opened}
+          actions={actions}
+          busy={saving}
+          setBusy={setSaving}
+          onDone={(createdSender) => {
+            senderDialogRef.current?.close();
+            if (createdSender) {
+              setOutboundSenders((prev) => [
+                createdSender,
+                ...prev.filter((s) => s.id !== createdSender.id),
+              ]);
+              setNotice(
+                `Registered sender ${createdSender.fromAddress}. Run Verify DNS once your DNS records are live.`,
+              );
+              setRevision((r) => r + 1);
+              if (senderModal.returnToMailbox) {
+                openMailboxDialog(null, {
+                  initialSenderId: createdSender.id,
+                  draft: senderModal.savedMailboxDraft
+                    ? {
+                        ...senderModal.savedMailboxDraft,
+                        fromAddress: createdSender.fromAddress,
+                        providerKind:
+                          createdSender.providerKind === "custom"
+                            ? "custom"
+                            : "agentmail",
+                      }
+                    : null,
+                });
+              }
+            } else if (senderModal.returnToMailbox) {
+              openMailboxDialog(null, {
+                draft: senderModal.savedMailboxDraft,
+              });
+            }
           }}
         />
       </Dialog>
@@ -1414,21 +1730,433 @@ function StepEditor({
   );
 }
 
-function MailboxEditor({
+function OutboundWebhookPanel() {
+  const [origin, setOrigin] = useState("");
+  const [copied, setCopied] = useState<"" | "copied" | "failed">("");
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    setOrigin(window.location.origin);
+    return () => clearTimeout(timer.current);
+  }, []);
+
+  const webhookUrl = origin
+    ? `${origin}/webhooks/email/outbound`
+    : "/webhooks/email/outbound";
+
+  async function copyUrl() {
+    let next: "copied" | "failed" = "failed";
+    try {
+      await navigator.clipboard.writeText(webhookUrl);
+      next = "copied";
+    } catch {
+      // Clipboard unavailable on insecure origin or denied permission.
+    }
+    setCopied(next);
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setCopied(""), 2000);
+  }
+
+  return (
+    <section
+      className="module-section outbound-settings-card"
+      aria-labelledby="outbound-webhook-title"
+    >
+      <div className="module-section-heading">
+        <div>
+          <h2 id="outbound-webhook-title">Outbound delivery webhook</h2>
+          <p>
+            Configure AgentMail to post bounce and complaint events to this
+            workspace so deliverability circuit breakers and suppressions stay
+            up to date.
+          </p>
+        </div>
+      </div>
+      <div className="outbound-webhook-url">
+        <label htmlFor="outbound-webhook-url-input">
+          Outbound webhook URL
+          <input
+            id="outbound-webhook-url-input"
+            aria-label="Outbound webhook URL"
+            className="outbound-mono"
+            readOnly
+            value={webhookUrl}
+            onFocus={(event) => event.target.select()}
+          />
+        </label>
+        <button type="button" className="quiet" onClick={() => void copyUrl()}>
+          {copied === "copied"
+            ? "Copied"
+            : copied === "failed"
+              ? "Copy failed"
+              : "Copy URL"}
+        </button>
+        <span role="status" className="sr-only">
+          {copied === "copied"
+            ? "Copied outbound webhook URL to the clipboard."
+            : copied === "failed"
+              ? "Could not copy. Select the URL and copy it manually."
+              : ""}
+        </span>
+      </div>
+      <ol className="outbound-setup-steps">
+        <li>
+          In AgentMail, create a webhook pointing to the URL above and subscribe
+          to <code>message.bounced</code> and <code>message.complained</code>.
+        </li>
+        <li>
+          Open{" "}
+          <a className="text-link" href="/catalog">
+            the app catalog
+          </a>
+          , select <strong>Outbound</strong>, and paste the Standard Webhooks
+          signing secret (<code>whsec_…</code>) into{" "}
+          <strong>Outbound email webhook signing secret</strong> (or set{" "}
+          <code>OWNEVERYTHING_EMAIL_WEBHOOK_SIGNING_SECRET</code> on the
+          server).
+        </li>
+      </ol>
+    </section>
+  );
+}
+
+const OUTBOUND_TRANSPORT = EmailTransportKind.options.find((t) =>
+  t.endsWith(".outbound"),
+)!;
+
+function looksLikeRootEmailDomain(address: string): boolean {
+  const at = address.lastIndexOf("@");
+  if (at < 0) return false;
+  const domain = address.slice(at + 1).trim();
+  if (!domain || !domain.includes(".")) return false;
+  return isApexDomainWithRoots(domain);
+}
+
+function SenderEditor({
   actions,
-  mailbox,
   busy,
   setBusy,
   onDone,
 }: {
   actions: ActionClient;
-  mailbox: OutboundMailboxView | null;
   busy: boolean;
   setBusy(value: boolean): void;
+  onDone(created: EmailSender | null): void;
+}) {
+  const [error, setError] = useState("");
+  const [retryKey, setRetryKey] = useState(() => crypto.randomUUID());
+  const [fromAddress, setFromAddress] = useState("");
+  const [senderKey, setSenderKey] = useState("");
+  const [senderKeyTouched, setSenderKeyTouched] = useState(false);
+  const [providerKind, setProviderKind] = useState<"agentmail" | "custom">(
+    "agentmail",
+  );
+  const [dedicatedSecondaryDomain, setDedicatedSecondaryDomain] =
+    useState(false);
+  const [dailyCap, setDailyCap] = useState("10");
+
+  const showRootDomainHint =
+    looksLikeRootEmailDomain(fromAddress) && !dedicatedSecondaryDomain;
+
+  return (
+    <form
+      className="outbound-form-grid"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (busy) return;
+        const normalizedFrom = fromAddress.trim().toLowerCase();
+        const resolvedKey =
+          senderKey.trim() || `outbound:${normalizedFrom}`;
+        const parsedCap = Number(dailyCap);
+        setBusy(true);
+        setError("");
+        try {
+          const created = EmailSender.parse(
+            await actions.execute(
+              "workspace.email.sender.register",
+              {
+                senderKey: resolvedKey,
+                module: "outbound",
+                fromAddress: normalizedFrom,
+                mailLane: "outbound_1to1",
+                providerKind,
+                transport: OUTBOUND_TRANSPORT,
+                ...(dedicatedSecondaryDomain
+                  ? { dedicatedSecondaryDomain: true }
+                  : {}),
+                ...(Number.isInteger(parsedCap) && parsedCap >= 1
+                  ? { dailyCap: parsedCap }
+                  : {}),
+              },
+              retryKey,
+            ),
+          );
+          onDone(created);
+        } catch (err) {
+          setError(errorText(err));
+        } finally {
+          setBusy(false);
+        }
+      }}
+    >
+      <h2>Register outbound email sender</h2>
+      <div className="outbound-form-row">
+        <div>
+          <label htmlFor="sender-from">From address</label>
+          <input
+            id="sender-from"
+            name="fromAddress"
+            type="email"
+            value={fromAddress}
+            onChange={(e) => {
+              const next = e.target.value;
+              setFromAddress(next);
+              if (!senderKeyTouched) {
+                const trimmed = next.trim().toLowerCase();
+                setSenderKey(trimmed ? `outbound:${trimmed}` : "");
+              }
+              setRetryKey(crypto.randomUUID());
+            }}
+            placeholder="alex@tryexample.com"
+            required
+          />
+        </div>
+        <div>
+          <label htmlFor="sender-provider">Provider</label>
+          <select
+            id="sender-provider"
+            name="providerKind"
+            value={providerKind}
+            onChange={(e) => {
+              setProviderKind(e.target.value as "agentmail" | "custom");
+              setRetryKey(crypto.randomUUID());
+            }}
+          >
+            <option value="agentmail">AgentMail</option>
+            <option value="custom">Custom 1:1</option>
+          </select>
+        </div>
+      </div>
+      <div className="outbound-form-row">
+        <div>
+          <label htmlFor="sender-key">Sender key</label>
+          <input
+            id="sender-key"
+            name="senderKey"
+            value={senderKey}
+            onChange={(e) => {
+              setSenderKey(e.target.value);
+              setSenderKeyTouched(true);
+              setRetryKey(crypto.randomUUID());
+            }}
+            placeholder="outbound:alex@tryexample.com"
+            required
+          />
+        </div>
+        <div>
+          <label htmlFor="sender-cap">Initial daily cap</label>
+          <input
+            id="sender-cap"
+            name="dailyCap"
+            type="number"
+            min={1}
+            max={100000}
+            value={dailyCap}
+            onChange={(e) => {
+              setDailyCap(e.target.value);
+              setRetryKey(crypto.randomUUID());
+            }}
+            required
+          />
+        </div>
+      </div>
+      <div>
+        <label className="outbound-check">
+          <input
+            id="sender-dedicated-secondary"
+            type="checkbox"
+            name="dedicatedSecondaryDomain"
+            checked={dedicatedSecondaryDomain}
+            onChange={(e) => {
+              setDedicatedSecondaryDomain(e.target.checked);
+              setRetryKey(crypto.randomUUID());
+            }}
+          />
+          <span>
+            Dedicated secondary outreach domain (allow root/apex domain)
+          </span>
+        </label>
+        <p className="record-caption">
+          Check this when sending from a dedicated lookalike/outreach domain
+          separate from your primary workspace and transactional domains. Root
+          domains matching your workspace public URL or transactional senders
+          are always blocked.
+        </p>
+        {showRootDomainHint && (
+          <p className="notice" role="status">
+            This address uses a root/apex domain. Confirm{" "}
+            <strong>Dedicated secondary outreach domain</strong> above if it is
+            a dedicated outreach domain, or use a dedicated subdomain.
+          </p>
+        )}
+      </div>
+      {error && (
+        <p className="notice danger" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="toolbar-actions">
+        <button
+          type="button"
+          className="quiet"
+          disabled={busy}
+          onClick={() => onDone(null)}
+        >
+          Cancel
+        </button>
+        <button type="submit" className="primary" disabled={busy}>
+          {busy ? "Registering…" : "Register sender"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function MailboxEditor({
+  actions,
+  mailbox,
+  outboundSenders,
+  linkedSenderIds,
+  initialSenderId,
+  initialDraft,
+  sendersLoading,
+  canReadSenders,
+  canManageSenders,
+  busy,
+  setBusy,
+  onRegisterSender,
+  onDone,
+}: {
+  actions: ActionClient;
+  mailbox: OutboundMailboxView | null;
+  outboundSenders: readonly EmailSender[];
+  linkedSenderIds: ReadonlySet<string>;
+  initialSenderId: string | null;
+  initialDraft: MailboxDraft | null;
+  sendersLoading: boolean;
+  canReadSenders: boolean;
+  canManageSenders: boolean;
+  busy: boolean;
+  setBusy(value: boolean): void;
+  onRegisterSender(draft: MailboxDraft): void;
   onDone(saved: boolean): void;
 }) {
   const [error, setError] = useState("");
   const [retryKey, setRetryKey] = useState(() => crypto.randomUUID());
+  const compatibleSenders = outboundSenders.filter(
+    (sender) =>
+      sender.mailLane === "outbound_1to1" &&
+      sender.transport === OUTBOUND_TRANSPORT &&
+      (sender.providerKind === "agentmail" || sender.providerKind === "custom"),
+  );
+  const eligibleSenders = compatibleSenders.filter(
+    (sender) => !linkedSenderIds.has(sender.id),
+  );
+  const defaultSender =
+    (initialSenderId
+      ? eligibleSenders.find((sender) => sender.id === initialSenderId)
+      : undefined) ??
+    eligibleSenders[0] ??
+    null;
+
+  const [label, setLabel] = useState<string>(
+    mailbox?.label ?? initialDraft?.label ?? "",
+  );
+  const [selectedSenderId, setSelectedSenderId] = useState<string>(
+    mailbox?.emailSenderId ?? defaultSender?.id ?? "",
+  );
+  const [providerKind, setProviderKind] = useState<"agentmail" | "custom">(
+    mailbox?.providerKind ??
+      initialDraft?.providerKind ??
+      (defaultSender?.providerKind === "custom" ? "custom" : "agentmail"),
+  );
+  const [fromAddress, setFromAddress] = useState<string>(
+    mailbox?.fromAddress ??
+      initialDraft?.fromAddress ??
+      (defaultSender && !defaultSender.fromAddress.startsWith("*@")
+        ? defaultSender.fromAddress
+        : ""),
+  );
+  const [providerInboxId, setProviderInboxId] = useState<string>(
+    mailbox?.providerInboxId ?? initialDraft?.providerInboxId ?? "",
+  );
+  const [apiKey, setApiKey] = useState<string>(initialDraft?.apiKey ?? "");
+  const [minSpacingSeconds, setMinSpacingSeconds] = useState<string>(
+    String(mailbox?.minSpacingSeconds ?? initialDraft?.minSpacingSeconds ?? 180),
+  );
+  const [enabled, setEnabled] = useState<boolean>(
+    mailbox?.enabled ?? initialDraft?.enabled ?? true,
+  );
+
+  // Keep selected sender synchronized if options arrive after the modal opens.
+  useEffect(() => {
+    if (mailbox) return;
+    if (
+      selectedSenderId &&
+      eligibleSenders.some((sender) => sender.id === selectedSenderId)
+    ) {
+      return;
+    }
+    const next =
+      (initialSenderId
+        ? eligibleSenders.find((sender) => sender.id === initialSenderId)
+        : undefined) ??
+      eligibleSenders[0] ??
+      null;
+    if (!next) {
+      if (selectedSenderId !== "") setSelectedSenderId("");
+      return;
+    }
+    setSelectedSenderId(next.id);
+    if (!next.fromAddress.startsWith("*@")) {
+      setFromAddress(next.fromAddress);
+    }
+    if (next.providerKind === "agentmail" || next.providerKind === "custom") {
+      setProviderKind(next.providerKind);
+    }
+  }, [mailbox, eligibleSenders, selectedSenderId, initialSenderId]);
+
+  function handleSenderChange(nextSenderId: string) {
+    setSelectedSenderId(nextSenderId);
+    setRetryKey(crypto.randomUUID());
+    const found = eligibleSenders.find((sender) => sender.id === nextSenderId);
+    if (found) {
+      if (!found.fromAddress.startsWith("*@")) {
+        setFromAddress(found.fromAddress);
+      }
+      if (found.providerKind === "agentmail" || found.providerKind === "custom") {
+        setProviderKind(found.providerKind);
+      }
+    }
+  }
+
+  function currentDraft(): MailboxDraft {
+    return {
+      label,
+      providerKind,
+      fromAddress,
+      providerInboxId,
+      apiKey,
+      minSpacingSeconds,
+      enabled,
+    };
+  }
+
+  const canSubmitNew =
+    canReadSenders &&
+    !sendersLoading &&
+    eligibleSenders.length > 0 &&
+    selectedSenderId.trim().length > 0;
 
   return (
     <form
@@ -1437,18 +2165,17 @@ function MailboxEditor({
       onSubmit={async (e) => {
         e.preventDefault();
         if (busy) return;
-        const fd = new FormData(e.currentTarget);
-        const label = String(fd.get("label") ?? "").trim();
-        const emailSenderId = String(fd.get("emailSenderId") ?? "").trim();
-        const providerKind = String(fd.get("providerKind") ?? "agentmail") as
-          | "agentmail"
-          | "custom";
-        const fromAddress = String(fd.get("fromAddress") ?? "").trim();
-        const providerInboxId =
-          String(fd.get("providerInboxId") ?? "").trim() || null;
-        const apiKey = String(fd.get("apiKey") ?? "").trim();
-        const minSpacingSeconds = Number(fd.get("minSpacingSeconds") ?? "180");
-        const enabled = fd.get("enabled") === "on";
+        const trimmedLabel = label.trim();
+        const emailSenderId = selectedSenderId.trim();
+        const trimmedFrom = fromAddress.trim();
+        const trimmedInboxId = providerInboxId.trim() || null;
+        const trimmedApiKey = apiKey.trim();
+        const parsedSpacing = Number(minSpacingSeconds || "180");
+
+        if (!mailbox && !emailSenderId) {
+          setError("Select an outbound_1to1 email sender first.");
+          return;
+        }
 
         setBusy(true);
         setError("");
@@ -1459,10 +2186,10 @@ function MailboxEditor({
               {
                 id: mailbox.id,
                 expectedVersion: mailbox.version,
-                label,
-                providerInboxId,
-                ...(apiKey ? { apiKey } : {}),
-                minSpacingSeconds,
+                label: trimmedLabel,
+                providerInboxId: trimmedInboxId,
+                ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
+                minSpacingSeconds: parsedSpacing,
                 enabled,
               },
               retryKey,
@@ -1472,12 +2199,12 @@ function MailboxEditor({
               "outbound.mailbox.register",
               {
                 emailSenderId,
-                label,
+                label: trimmedLabel,
                 providerKind,
-                fromAddress,
-                providerInboxId,
-                ...(apiKey ? { apiKey } : {}),
-                minSpacingSeconds,
+                fromAddress: trimmedFrom,
+                providerInboxId: trimmedInboxId,
+                ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
+                minSpacingSeconds: parsedSpacing,
                 enabled,
               },
               retryKey,
@@ -1498,7 +2225,11 @@ function MailboxEditor({
           <input
             id="mb-label"
             name="label"
-            defaultValue={mailbox?.label ?? ""}
+            value={label}
+            onChange={(e) => {
+              setLabel(e.target.value);
+              setRetryKey(crypto.randomUUID());
+            }}
             required
           />
         </div>
@@ -1507,7 +2238,11 @@ function MailboxEditor({
           <select
             id="mb-provider"
             name="providerKind"
-            defaultValue={mailbox?.providerKind ?? "agentmail"}
+            value={providerKind}
+            onChange={(e) => {
+              setProviderKind(e.target.value as "agentmail" | "custom");
+              setRetryKey(crypto.randomUUID());
+            }}
             disabled={Boolean(mailbox)}
           >
             <option value="agentmail">AgentMail</option>
@@ -1518,13 +2253,55 @@ function MailboxEditor({
       {!mailbox && (
         <div className="outbound-form-row">
           <div>
-            <label htmlFor="mb-sender-id">Core email sender ID</label>
-            <input
-              id="mb-sender-id"
-              name="emailSenderId"
-              placeholder="UUID"
-              required
-            />
+            <label htmlFor="mb-sender-id">Core email sender</label>
+            {!canReadSenders ? (
+              <div className="outbound-empty-sender-help" role="status">
+                <p>
+                  Listing workspace email senders requires{" "}
+                  <code>email:read</code> permission.
+                </p>
+              </div>
+            ) : sendersLoading ? (
+              <div className="outbound-empty-sender-help" role="status">
+                <p>Loading outbound email senders…</p>
+              </div>
+            ) : eligibleSenders.length > 0 ? (
+              <select
+                id="mb-sender-id"
+                name="emailSenderId"
+                value={selectedSenderId}
+                onChange={(e) => handleSenderChange(e.target.value)}
+                required
+              >
+                {eligibleSenders.map((sender) => (
+                  <option key={sender.id} value={sender.id}>
+                    {sender.fromAddress} ({sender.status})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="outbound-empty-sender-help" role="status">
+                <p>
+                  {compatibleSenders.length > 0
+                    ? "All compatible outbound_1to1 email senders are already linked to outbound mailboxes."
+                    : "No compatible outbound_1to1 email sender exists yet."}
+                </p>
+                {canManageSenders ? (
+                  <button
+                    type="button"
+                    className="quiet"
+                    onClick={() => onRegisterSender(currentDraft())}
+                  >
+                    Register outbound email sender
+                  </button>
+                ) : (
+                  <p className="record-caption">
+                    Ask a workspace owner to register an{" "}
+                    <code>outbound_1to1</code> email sender first.
+                  </p>
+                )}
+              </div>
+            )}
           </div>
           <div>
             <label htmlFor="mb-from">From address</label>
@@ -1532,7 +2309,12 @@ function MailboxEditor({
               id="mb-from"
               name="fromAddress"
               type="email"
-              placeholder="alex@outreach.example.com"
+              value={fromAddress}
+              onChange={(e) => {
+                setFromAddress(e.target.value);
+                setRetryKey(crypto.randomUUID());
+              }}
+              placeholder="alex@tryexample.com"
               required
             />
           </div>
@@ -1544,7 +2326,11 @@ function MailboxEditor({
           <input
             id="mb-inbox-id"
             name="providerInboxId"
-            defaultValue={mailbox?.providerInboxId ?? ""}
+            value={providerInboxId}
+            onChange={(e) => {
+              setProviderInboxId(e.target.value);
+              setRetryKey(crypto.randomUUID());
+            }}
           />
         </div>
         <div>
@@ -1555,7 +2341,11 @@ function MailboxEditor({
             type="number"
             min={10}
             max={86400}
-            defaultValue={mailbox?.minSpacingSeconds ?? 180}
+            value={minSpacingSeconds}
+            onChange={(e) => {
+              setMinSpacingSeconds(e.target.value);
+              setRetryKey(crypto.randomUUID());
+            }}
             required
           />
         </div>
@@ -1564,20 +2354,37 @@ function MailboxEditor({
         <label htmlFor="mb-api-key">
           {mailbox
             ? "Replace provider API key (optional)"
-            : "Provider API key (optional, sealed at rest)"}
+            : providerKind === "agentmail"
+              ? "AgentMail API key (sealed at rest — required before sending)"
+              : "Provider API key (optional, sealed at rest)"}
         </label>
         <input
           id="mb-api-key"
           name="apiKey"
           type="password"
           autoComplete="off"
+          value={apiKey}
+          onChange={(e) => {
+            setApiKey(e.target.value);
+            setRetryKey(crypto.randomUUID());
+          }}
         />
+        {!mailbox && providerKind === "agentmail" && (
+          <p className="record-caption">
+            AgentMail deliveries fail until an API key is configured on this
+            mailbox.
+          </p>
+        )}
       </div>
       <label className="outbound-check">
         <input
           type="checkbox"
           name="enabled"
-          defaultChecked={mailbox?.enabled ?? true}
+          checked={enabled}
+          onChange={(e) => {
+            setEnabled(e.target.checked);
+            setRetryKey(crypto.randomUUID());
+          }}
         />
         Mailbox enabled
       </label>
@@ -1595,7 +2402,11 @@ function MailboxEditor({
         >
           Cancel
         </button>
-        <button type="submit" className="primary" disabled={busy}>
+        <button
+          type="submit"
+          className="primary"
+          disabled={busy || (!mailbox && !canSubmitNew)}
+        >
           {busy ? "Saving…" : "Save mailbox"}
         </button>
       </div>

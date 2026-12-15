@@ -38,6 +38,23 @@ export async function acquireEmailSenderLock(
 }
 
 /**
+ * Serializes sender registrations sharing an organizational domain within an
+ * organization so concurrent `outbound_1to1` and `transactional` registrations
+ * cannot both observe an empty conflict check and commit.
+ */
+export async function acquireEmailOrgDomainRegistrationLock(
+  tx: DbExecutor,
+  organizationId: string,
+  organizationalDomain: string,
+): Promise<void> {
+  const normalized = organizationalDomain.trim().toLowerCase().replace(/\.+$/, "");
+  if (!normalized) return;
+  await tx.execute(
+    sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["email_sender_org_domain", organizationId, normalized])}, 0))`,
+  );
+}
+
+/**
  * Acquires transaction-scoped PostgreSQL advisory locks in strict canonical
  * order (domain -> address -> optional senderKey) to prevent AB-BA deadlocks
  * across concurrent dispatchers and suppression writers.

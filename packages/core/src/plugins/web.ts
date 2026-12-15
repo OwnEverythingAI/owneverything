@@ -4,6 +4,10 @@ import type { RecordReference } from "@owneverything/contracts";
 import type { WorkspaceSearchPage } from "@owneverything/contracts";
 
 export type { RecordReference } from "@owneverything/contracts";
+export {
+  extractOrganizationalDomain,
+  isApexDomainWithRoots,
+} from "../email/domain-policy.ts";
 
 /** Implemented by the host. A reference never grants access to a record. */
 export interface RecordNavigation {

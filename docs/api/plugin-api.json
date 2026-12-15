@@ -133348,6 +133348,10 @@
                   "maximum": 9007199254740991,
                   "type": "integer"
                 },
+                "dedicatedSecondaryDomain": {
+                  "default": false,
+                  "type": "boolean"
+                },
                 "dnsCheckedAt": {
                   "anyOf": [
                     {
@@ -133606,6 +133610,7 @@
                 "complainedCountTotal",
                 "createdAt",
                 "dailyCap",
+                "dedicatedSecondaryDomain",
                 "dnsCheckedAt",
                 "dnsStatus",
                 "domain",
@@ -133645,6 +133650,9 @@
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "dedicatedSecondaryDomain": {
+            "type": "boolean"
           },
           "dkimSelectors": {
             "items": {
@@ -133744,6 +133752,10 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "dedicatedSecondaryDomain": {
+            "default": false,
+            "type": "boolean"
+          },
           "dnsCheckedAt": {
             "anyOf": [
               {
@@ -134002,6 +134014,7 @@
           "complainedCountTotal",
           "createdAt",
           "dailyCap",
+          "dedicatedSecondaryDomain",
           "dnsCheckedAt",
           "dnsStatus",
           "domain",
@@ -134090,6 +134103,10 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "dedicatedSecondaryDomain": {
+            "default": false,
+            "type": "boolean"
+          },
           "dnsCheckedAt": {
             "anyOf": [
               {
@@ -134348,6 +134365,7 @@
           "complainedCountTotal",
           "createdAt",
           "dailyCap",
+          "dedicatedSecondaryDomain",
           "dnsCheckedAt",
           "dnsStatus",
           "domain",
@@ -134430,6 +134448,10 @@
             "maximum": 9007199254740991,
             "type": "integer"
           },
+          "dedicatedSecondaryDomain": {
+            "default": false,
+            "type": "boolean"
+          },
           "dnsCheckedAt": {
             "anyOf": [
               {
@@ -134688,6 +134710,7 @@
           "complainedCountTotal",
           "createdAt",
           "dailyCap",
+          "dedicatedSecondaryDomain",
           "dnsCheckedAt",
           "dnsStatus",
           "domain",

@@ -328,6 +328,7 @@ export {
 } from "./workspace/email-dispatch-schema.ts";
 export {
   acquireEmailBatchLocks,
+  acquireEmailOrgDomainRegistrationLock,
   acquireEmailRecipientLock,
   acquireEmailSenderLock,
   extractNormalizedEmailAddress,
@@ -368,7 +369,11 @@ export {
 } from "./workspace/suppression-mirror-worker.ts";
 export {
   BULK_PROVIDERS,
+  domainsShareOrganizationalDomain,
+  extractOrganizationalDomain,
+  findDedicatedSecondaryDomainConflict,
   isApexOrRootDomain,
+  isRootDomainAllowedForLane,
   registerSenderActions,
   viewEmailDispatch,
   viewEmailSender,

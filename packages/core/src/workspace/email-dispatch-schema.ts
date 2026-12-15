@@ -32,6 +32,9 @@ export const emailSenders = pgTable(
       enum: ["email.outbound", "email.bulk", "inbox.mail"],
     }).notNull(),
     isRootDomain: boolean("is_root_domain").notNull().default(false),
+    dedicatedSecondaryDomain: boolean("dedicated_secondary_domain")
+      .notNull()
+      .default(false),
     status: text("status", {
       enum: ["pending_dns", "active", "paused_circuit_breaker", "disabled"],
     })

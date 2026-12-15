@@ -143,7 +143,10 @@ function passingDnsResolver(domain: string, onLookup?: () => Promise<void>): Dns
       await onLookup?.();
       if (hostname === domain) return [["v=spf1 include:mail.example ~all"]];
       if (hostname === `_dmarc.${domain}`) return [["v=DMARC1; p=quarantine"]];
-      if (hostname === `default._domainkey.${domain}`) {
+      if (
+        hostname === `default._domainkey.${domain}` ||
+        hostname === `agentmail._domainkey.${domain}`
+      ) {
         return [["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
       }
       throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });

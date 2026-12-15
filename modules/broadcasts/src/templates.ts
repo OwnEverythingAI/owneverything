@@ -1,4 +1,5 @@
 import {
+  isApexOrRootDomain,
   isValidSuppressionEmail,
   signUnsubscribeToken,
 } from "@owneverything/core";
@@ -6,35 +7,6 @@ import {
 const DOMAIN_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_LITERAL_PATTERN = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 const TEMPLATE_VAR_PATTERN = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
-
-const TWO_LABEL_PUBLIC_SUFFIXES = new Set([
-  "ac.uk",
-  "co.jp",
-  "co.kr",
-  "co.nz",
-  "co.il",
-  "co.in",
-  "co.za",
-  "co.uk",
-  "com.ar",
-  "com.au",
-  "com.br",
-  "com.cn",
-  "com.hk",
-  "com.mx",
-  "com.pl",
-  "com.sg",
-  "com.tr",
-  "com.tw",
-  "edu.au",
-  "gov.uk",
-  "ne.jp",
-  "net.au",
-  "net.uk",
-  "or.jp",
-  "org.au",
-  "org.uk",
-]);
 
 /** Normalizes a DNS domain name by trimming, lowercasing, and stripping trailing dots. */
 export function normalizeDomain(raw: string): string {
@@ -61,13 +33,7 @@ export function isValidDomainName(raw: string): boolean {
 export function isRootApexDomain(raw: string): boolean {
   const domain = normalizeDomain(raw);
   if (!isValidDomainName(domain)) return false;
-  const labels = domain.split(".");
-  if (labels.length <= 2) return true;
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  if (TWO_LABEL_PUBLIC_SUFFIXES.has(lastTwo)) {
-    return labels.length <= 3;
-  }
-  return false;
+  return isApexOrRootDomain(domain);
 }
 
 /** Extracts and normalizes the domain part of a valid email address. */
