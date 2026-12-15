@@ -57,7 +57,26 @@ export async function resetLocalPassword(
         and(eq(account.userId, userId), eq(account.providerId, "credential")),
       )
       .returning({ id: account.id });
-    if (!updated.length) throw new Error("No local credential for this user");
+    if (!updated.length) {
+      // A member who only ever signed in through company SSO or a hosting
+      // console has no local credential yet; the operator may give them one.
+      const [existing] = await tx
+        .select({ id: user.id })
+        .from(user)
+        .where(eq(user.id, userId))
+        .limit(1);
+      if (!existing) throw new Error("No user with this ID");
+      const now = new Date();
+      await tx.insert(account).values({
+        id: crypto.randomUUID(),
+        userId,
+        accountId: userId,
+        providerId: "credential",
+        password: hash,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
     await tx.delete(session).where(eq(session.userId, userId));
   });
 }

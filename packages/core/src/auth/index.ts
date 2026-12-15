@@ -10,6 +10,7 @@ import { AuthConfig } from "./config.ts";
 import type { Principal } from "../actions/registry.ts";
 import { createHash } from "node:crypto";
 import { authenticatePersonalToken } from "../workspace/personal-tokens.ts";
+import { consoleSignIn } from "./console-sign-in.ts";
 
 export { AuthConfig, readAuthConfig } from "./config.ts";
 export { memberships, user, session, account } from "./schema.ts";
@@ -70,8 +71,8 @@ export function createAuth(
       ipAddress: { ipAddressHeaders: ["x-real-ip"] },
       useSecureCookies: config.baseURL.startsWith("https:"),
     },
-    plugins:
-      config.mode !== "local" && config.oidc
+    plugins: [
+      ...(config.mode !== "local" && config.oidc
         ? [
             genericOAuth({
               config: [
@@ -93,7 +94,10 @@ export function createAuth(
               ],
             }),
           ]
-        : [],
+        : []),
+      // Off unless the operator names a hosting console and enables its sign-in.
+      ...(config.console?.signIn ? [consoleSignIn({ db, config })] : []),
+    ],
   });
   return Object.assign(auth, { policyVersion });
 }

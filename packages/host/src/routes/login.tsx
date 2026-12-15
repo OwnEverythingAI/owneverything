@@ -68,7 +68,26 @@ function Login() {
                 : "Welcome back"}
         </h1>
         {workspace.setupRequired ? (
-          <SetupForm />
+          <>
+            {workspace.console?.signInUrl && (
+              // A hosted workspace is claimed by signing in from its console;
+              // the setup code below is for whoever runs the server.
+              <>
+                <p className="auth-lede">
+                  Open this workspace from your hosting account and you will be
+                  signed in as its owner.
+                </p>
+                <a
+                  className="button-link primary"
+                  href={workspace.console.signInUrl}
+                >
+                  Continue with {new URL(workspace.console.url).host}
+                </a>
+                <p className="auth-note">Or set it up with a setup code:</p>
+              </>
+            )}
+            <SetupForm />
+          </>
         ) : workspace.mode === "demo" ? (
           <>
             <p className="auth-lede">
@@ -117,6 +136,21 @@ function Login() {
         ) : (
           <>
             <p className="auth-lede">Sign in to your company’s workspace.</p>
+            {workspace.console?.signInUrl && (
+              <>
+                <a
+                  className="button-link primary"
+                  href={workspace.console.signInUrl}
+                >
+                  Continue with {new URL(workspace.console.url).host}
+                </a>
+                {workspace.mode !== "oidc" && (
+                  <p className="auth-note">
+                    Or sign in with a workspace password, if you set one.
+                  </p>
+                )}
+              </>
+            )}
             {workspace.mode !== "local" && (
               <button
                 className={workspace.mode === "oidc" ? "primary" : undefined}
@@ -168,7 +202,12 @@ function Login() {
                     {error}
                   </p>
                 )}
-                <button className="primary" aria-disabled={busy}>
+                <button
+                  className={
+                    workspace.console?.signInUrl ? undefined : "primary"
+                  }
+                  aria-disabled={busy}
+                >
                   {busy ? "Signing in…" : "Sign in"}
                 </button>
               </form>

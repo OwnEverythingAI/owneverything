@@ -22,6 +22,7 @@ import {
 } from "./platform.ts";
 import { configuredServerHost, type ServerHost } from "./host.ts";
 import { workspaceSetupAvailable } from "@owneverything/core/auth/setup";
+import { memberLacksPassword } from "@owneverything/core/auth/console-sign-in";
 import { announceWorkspaceSetup } from "./setup.ts";
 
 export type Workspace = {
@@ -95,6 +96,24 @@ export function getWorkspace() {
   return workspace;
 }
 
+/**
+ * The hosting console this installation was told about (ADR 0088), or null.
+ * Present only when `OWNEVERYTHING_CLOUD_CONSOLE_URL` is set.
+ */
+// Not exported: the status type is inferred, and must stay nameable from a
+// customer's generated route tree.
+type HostingConsole = {
+  /** The console's origin, where its owner manages the plan and billing. */
+  url: string;
+  /** Whether the console may sign its owner in here. */
+  signIn: boolean;
+  /** Where a signed-out visitor goes to be signed in by the console. */
+  signInUrl: string | null;
+  canSetPassword: boolean;
+};
+/** Absent on every installation that names no console, demo mode included. */
+const NO_HOSTING_CONSOLE: { console?: HostingConsole } = {};
+
 export async function workspaceStatus(headers: Headers) {
   const workspace = getWorkspace();
   if (!workspace) {
@@ -131,6 +150,7 @@ export async function workspaceStatus(headers: Headers) {
       permissions: [] as string[],
       enabledApps: [...STARTER_APP_IDS] as AppId[],
       customModules: demoCustom,
+      ...NO_HOSTING_CONSOLE,
     };
   }
   const current = await workspace.auth.api.getSession({ headers });
@@ -156,8 +176,29 @@ export async function workspaceStatus(headers: Headers) {
       if (!(error instanceof AccessError)) throw error;
     }
   }
+  const consoleConfig = workspace.config.console;
+  const hostingConsole: { console?: HostingConsole } = consoleConfig
+    ? {
+        console: {
+          url: consoleConfig.url,
+          signIn: consoleConfig.signIn,
+          signInUrl: consoleConfig.signIn
+            ? `${consoleConfig.url}/open?workspace=${encodeURIComponent(new URL(workspace.config.baseURL).host)}`
+            : null,
+          // Only a member who has never had a local password is offered one.
+          canSetPassword:
+            consoleConfig.signIn && current
+              ? await memberLacksPassword(
+                  workspace.platform.db,
+                  current.user.id,
+                )
+              : false,
+        },
+      }
+    : NO_HOSTING_CONSOLE;
   return {
     mode: workspace.config.mode,
+    ...hostingConsole,
     setupRequired: await workspaceSetupAvailable(workspace.platform.db, workspace.config),
     user: current ? { id: current.user.id, name: current.user.name } : null,
     access,

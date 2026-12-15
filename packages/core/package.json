@@ -27,7 +27,8 @@
     "./team-manifest": "./src/auth/team-manifest.ts",
     "./workspace": "./src/workspace/plugin.ts",
     "./workspace-manifest": "./src/workspace/manifest.ts",
-    "./auth/setup": "./src/auth/setup.ts"
+    "./auth/setup": "./src/auth/setup.ts",
+    "./auth/console-sign-in": "./src/auth/console-sign-in.ts"
   },
   "files": [
     "src",
