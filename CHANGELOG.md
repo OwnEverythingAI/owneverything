@@ -11,6 +11,23 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+### Added
+
+- **Hosting-console sign-in and billing link** (ADR 0088). Optional
+  `OWNEVERYTHING_CLOUD_CONSOLE_URL` adds "Cloud Billing & Plan" links for
+  workspace owners. Optional `OWNEVERYTHING_CLOUD_CONSOLE_SSO=1` lets that
+  console sign its owner in with a short-lived, single-use token
+  (`POST /api/auth/console/sign-in`), creating the first owner without a
+  password on an unclaimed workspace. Owners can add a local password later
+  from the account menu. Both are unset, and inert, on self-hosted
+  installations.
+
+### Changed
+
+- `pnpm auth reset-password` creates a local credential for a member who has
+  none, instead of failing. This applies to every installation, including
+  company-SSO members in `both` mode.
+
 ## [0.6.0] - 2026-12-13
 
 ### Added

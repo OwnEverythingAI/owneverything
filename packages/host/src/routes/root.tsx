@@ -118,6 +118,16 @@ function Workspace() {
                 modules={enabledModules}
                 signedIn={signedIn}
                 {...(workspace.user ? { userName: workspace.user.name } : {})}
+                {...(signedIn && workspace.console
+                  ? {
+                      hostingConsole: {
+                        url: workspace.console.url,
+                        showBilling:
+                          workspace.permissions.includes("team:manage"),
+                        canSetPassword: workspace.console.canSetPassword,
+                      },
+                    }
+                  : {})}
               >
                 <Outlet />
               </WorkspaceShell>

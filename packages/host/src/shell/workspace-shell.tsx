@@ -35,6 +35,7 @@ import { LIVE_INVALIDATION_EVENT, type InvalidationHint } from "../live-sync.ts"
 import { sanitizeExternalDeepLinkUrl } from "../records/external-links-section.tsx";
 import { useActionClient } from "../use-action-client.ts";
 import { WorkspaceSearch } from "../search/workspace-search.tsx";
+import { HostingBillingLink, SetPasswordMenuItem } from "./hosting-console.tsx";
 
 type Theme = "system" | "light" | "dark";
 const NavigationContext =
@@ -259,12 +260,20 @@ export function WorkspaceShell({
   modules: enabledModules,
   signedIn = false,
   userName,
+  hostingConsole,
 }: {
   children: ReactNode;
   modules: readonly WebModule[];
   signedIn?: boolean;
   /** Shown in the account menu; its avatar is the menu's trigger. */
   userName?: string;
+  /** Set only on an installation told about its hosting console (ADR 0088). */
+  hostingConsole?: {
+    url: string;
+    /** Billing is the workspace owner's to manage. */
+    showBilling: boolean;
+    canSetPassword: boolean;
+  };
 }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const active = enabledModules.find(
@@ -662,6 +671,10 @@ export function WorkspaceShell({
               </summary>
               <div className="account-menu-panel">
                 {userName && <strong>{userName}</strong>}
+                {hostingConsole?.showBilling && (
+                  <HostingBillingLink consoleUrl={hostingConsole.url} />
+                )}
+                {hostingConsole?.canSetPassword && <SetPasswordMenuItem />}
                 <button
                   className="quiet"
                   onClick={async () => {

@@ -48,6 +48,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0018 | [Independent plugin packages and prepared installations](0018-independent-plugin-packages.md) | Manifest-driven plugin packages and prepared builds. |
 | 0019 | [First-owner setup in the browser](0019-first-owner-browser-setup.md) | Browser bootstrap flow for the first workspace owner. |
 | 0038 | [Publish platform source packages to npm](0038-publish-source-packages-to-npm.md) | Public `@owneverything/*` npm publishing with tarball verification. |
+| 0088 | [Hosting-console sign-in and billing link](0088-hosting-console-sign-in.md) | Opt-in, token-based owner sign-in from a hosting console, and a link back to its billing page. |
 
 ## Modules & Core Workflows
 

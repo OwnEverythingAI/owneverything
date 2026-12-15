@@ -26,6 +26,19 @@ export const AuthConfig = z
         clientSecret: z.string().min(1),
       })
       .optional(),
+    /**
+     * An optional hosting console (ADR 0088). `url` alone adds links back to
+     * it; `signIn` also accepts its signed sign-in tokens.
+     */
+    console: z
+      .object({
+        url: secureUrl.refine(
+          (value) => new URL(value).origin === value,
+          "Use an origin without a path or trailing slash",
+        ),
+        signIn: z.boolean(),
+      })
+      .optional(),
   })
   .superRefine((value, ctx) => {
     if (value.mode !== "local" && !value.oidc)
@@ -33,6 +46,13 @@ export const AuthConfig = z
         code: "custom",
         path: ["oidc"],
         message: "OIDC configuration required",
+      });
+    // Company SSO only: no other party may vouch for a member.
+    if (value.mode === "oidc" && value.console?.signIn)
+      ctx.addIssue({
+        code: "custom",
+        path: ["console", "signIn"],
+        message: "Console sign-in is unavailable with OIDC-only sign-in",
       });
   });
 export type AuthConfig = z.infer<typeof AuthConfig>;
@@ -49,6 +69,10 @@ export function readAuthConfig(env: NodeJS.ProcessEnv): AuthConfig | null {
     "OWNEVERYTHING_OIDC_CLIENT_SECRET",
   ];
   if (!keys.some((key) => env[key] !== undefined)) return null;
+  const consoleUrl = env["OWNEVERYTHING_CLOUD_CONSOLE_URL"]
+    ?.trim()
+    .replace(/\/$/, "");
+  const consoleSignIn = env["OWNEVERYTHING_CLOUD_CONSOLE_SSO"] === "1";
   const result = AuthConfig.safeParse({
     mode: env["OWNEVERYTHING_AUTH_MODE"],
     baseURL: env["OWNEVERYTHING_PUBLIC_URL"],
@@ -62,6 +86,10 @@ export function readAuthConfig(env: NodeJS.ProcessEnv): AuthConfig | null {
             clientSecret: env["OWNEVERYTHING_OIDC_CLIENT_SECRET"],
           },
         }
+      : {}),
+    // Sign-in without a console URL is a partial configuration: it fails closed.
+    ...(consoleUrl || consoleSignIn
+      ? { console: { url: consoleUrl, signIn: consoleSignIn } }
       : {}),
   });
   // Never include secret values in a configuration error.

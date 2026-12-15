@@ -116,12 +116,34 @@ pnpm auth reset-password <user-id> < /secure/new-password-file
 Owner and editor currently have CRM read/write access; viewer has read access.
 Owners can also manage invitations, roles, and revocation in the browser; see [Team access](team-access.md). Operator recovery commands still require database access. Role
 changes, revocation, identity binding and password resets revoke existing
-sessions. Password resets apply only to an existing local credential; recover
-SSO accounts through the IdP. Retain operator command audit logs without passwords.
+sessions. A password reset creates the local credential when the member has none
+(for example an owner who only ever signed in through a hosting console); recover
+company SSO accounts through the IdP. Retain operator command audit logs without passwords.
 
 IdP removal alone does not yet terminate a local session. Revoke workspace
 membership explicitly during offboarding. Automated provisioning and IdP lifecycle revocation remain subsequent work.
 Invitations and browser administration are available through [Team](team-access.md).
+
+## Hosting console (optional)
+
+A managed installation can let the console that hosts it sign its owner in
+without a second password ([ADR 0088](adr/0088-hosting-console-sign-in.md)).
+Both settings are unset on a self-hosted installation, which then has no such
+endpoint or link.
+
+```dotenv
+# Adds "Cloud Billing & Plan" links for workspace owners.
+OWNEVERYTHING_CLOUD_CONSOLE_URL=https://console.example.com
+# Also accepts the console's short-lived, single-use sign-in tokens.
+OWNEVERYTHING_CLOUD_CONSOLE_SSO=1
+```
+
+With sign-in enabled, an unclaimed workspace's first owner is created from the
+console's verified name and email, with no password. They can add one later
+from the account menu, and `/login` offers "Continue with" the console
+alongside the password form. Sign-in requires the console URL and is refused
+with `OWNEVERYTHING_AUTH_MODE=oidc`. Enabling it means whoever controls the
+owner's console account can enter the workspace.
 
 ## Customer composition and upgrades
 

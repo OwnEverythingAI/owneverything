@@ -16,6 +16,8 @@ import {
   type WebModule,
 } from "@owneverything/core/web";
 import { Avatar } from "@owneverything/ui";
+import { useHostContext } from "./context.ts";
+import { HostingBillingLink } from "./shell/hosting-console.tsx";
 
 type Member = z.infer<typeof TeamMember>;
 type Invite = z.infer<typeof Invitation>;
@@ -96,6 +98,8 @@ function TeamAdmin({
   const [link, setLink] = useState<{ url: string; email: string } | null>(null);
   const [inviteError, setInviteError] = useState("");
   const inviteDialog = useRef<HTMLDialogElement>(null);
+  // Seats are unlimited here; the plan itself lives on the hosting console.
+  const hostingConsole = useHostContext().workspace.console;
 
   async function load() {
     const all = async (
@@ -273,6 +277,12 @@ function TeamAdmin({
           )}
         </div>
         <div className="toolbar-actions">
+          {hostingConsole && (
+            <HostingBillingLink
+              consoleUrl={hostingConsole.url}
+              className="button-link"
+            />
+          )}
           <button
             className="primary"
             onClick={() => {
