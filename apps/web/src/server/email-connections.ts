@@ -230,6 +230,17 @@ export function createEmailConnectionWebhookHandler(
               outcome: "rejected",
               retry: false,
             });
+          } else if (
+            normalized.kind === "feedback" &&
+            !normalized.providerInboxId
+          ) {
+            // Without the inbox it names, the event cannot be tied to mail
+            // this connection sent.
+            outcomes.push({
+              consumer: "outbound",
+              outcome: "unmatched",
+              retry: false,
+            });
           } else if (normalized.kind === "feedback") {
             try {
               const result = IngestOutboundWebhookFeedbackResult.parse(
@@ -238,9 +249,7 @@ export function createEmailConnectionWebhookHandler(
                   {
                     ...normalized.payload,
                     emailConnectionId: parsedId.data,
-                    ...(normalized.providerInboxId
-                      ? { providerInboxId: normalized.providerInboxId }
-                      : {}),
+                    providerInboxId: normalized.providerInboxId,
                   },
                   {
                     organizationId,

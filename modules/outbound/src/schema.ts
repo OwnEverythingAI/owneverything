@@ -244,6 +244,15 @@ export const outboundDeliveries = pgTable(
     approvalFingerprint: text("approval_fingerprint"),
     approvedBy: text("approved_by"),
     fromAddress: text("from_address").notNull(),
+    /**
+     * The workspace email connection and provider inbox the mailbox was
+     * linked to when this delivery was prepared (ADR 0089). The send goes
+     * ahead only while the mailbox is still linked the same way, so these
+     * also say which connection sent it: feedback from a connection's webhook
+     * is matched against them, never against the mailbox as it is now.
+     */
+    emailConnectionId: uuid("email_connection_id"),
+    providerInboxId: text("provider_inbox_id"),
     recipientNormalized: text("recipient_normalized").notNull(),
     renderedSubject: text("rendered_subject").notNull(),
     renderedBody: text("rendered_body").notNull(),

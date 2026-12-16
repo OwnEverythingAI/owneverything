@@ -375,6 +375,41 @@ export function agentMailAccount(
       const owned = existing.items.find(
         (webhook) => mine(webhook) && sameUrl(webhook.url, target.href),
       );
+      const wanted = [...new Set(eventTypes)];
+      const exactly = (types: readonly string[] | null | undefined) => {
+        const have = new Set(types ?? []);
+        return (
+          have.size === wanted.length && wanted.every((type) => have.has(type))
+        );
+      };
+      /**
+       * The provider's own word on one webhook, checked against everything
+       * this workspace relies on. The list is only a way to find candidates.
+       */
+      const settled = (
+        body: unknown,
+        webhookId: string,
+      ):
+        | { ok: true; detail: z.infer<typeof WebhookDetail> }
+        | { ok: false; code: Failure } => {
+        const detail = WebhookDetail.safeParse(body);
+        if (
+          !detail.success ||
+          detail.data.webhook_id !== webhookId ||
+          !sameUrl(detail.data.url, target.href)
+        )
+          return { ok: false, code: "invalid_response" };
+        if (
+          detail.data.inbox_ids?.length ||
+          detail.data.pod_ids?.length ||
+          (detail.data.client_id &&
+            detail.data.client_id !== clientId &&
+            webhookId !== knownWebhookId)
+        )
+          return { ok: false, code: "webhook_conflict" };
+        return { ok: true, detail: detail.data };
+      };
+
       if (owned) {
         // Narrowed to some inboxes or pods since it was made: it would miss
         // the rest, and widening it is a decision for whoever narrowed it.
@@ -384,33 +419,43 @@ export function agentMailAccount(
         if (!id) return { ok: false, code: "invalid_response" };
         const read = await call(apiKey, "GET", `/v0/webhooks/${id}`, { signal });
         if (!read.ok) return { ok: false, code: external(read.code) };
-        let detail = WebhookDetail.safeParse(read.body);
-        if (!detail.success || !sameUrl(detail.data.url, target.href))
-          return { ok: false, code: "invalid_response" };
-        const current = detail.data.event_types ?? [];
-        const missing = eventTypes.filter((type) => !current.includes(type));
-        if (missing.length > 0 || detail.data.enabled === false) {
+        let current = settled(read.body, owned.webhook_id);
+        if (!current.ok) return { ok: false, code: external(current.code) };
+        // Exactly these events and no others: an extra subscription, such as
+        // mail the provider flagged as spam, is removed, not kept.
+        if (
+          !exactly(current.detail.event_types) ||
+          current.detail.enabled === false
+        ) {
           const patched = await call(apiKey, "PATCH", `/v0/webhooks/${id}`, {
             signal,
             body: {
-              ...(missing.length > 0
-                ? { event_types: [...new Set([...current, ...eventTypes])] }
-                : {}),
-              ...(detail.data.enabled === false ? { enabled: true } : {}),
+              ...(exactly(current.detail.event_types)
+                ? {}
+                : { event_types: wanted }),
+              ...(current.detail.enabled === false ? { enabled: true } : {}),
             },
           });
           if (!patched.ok) return { ok: false, code: external(patched.code) };
-          detail = WebhookDetail.safeParse(patched.body);
-          if (!detail.success) return { ok: false, code: "invalid_response" };
+          current = settled(patched.body, owned.webhook_id);
+          if (!current.ok) return { ok: false, code: external(current.code) };
+          // The change is taken as made only when the answer shows it.
+          if (
+            !exactly(current.detail.event_types) ||
+            current.detail.enabled === false
+          )
+            return { ok: false, code: "invalid_response" };
         }
-        const secret = EmailWebhookSigningSecret.safeParse(detail.data.secret);
+        const secret = EmailWebhookSigningSecret.safeParse(
+          current.detail.secret,
+        );
         if (!secret.success) return { ok: false, code: "invalid_response" };
         return {
           ok: true,
           outcome: "reused",
           webhookId: owned.webhook_id,
           secret: secret.data,
-          eventTypes: [...new Set([...current, ...eventTypes])],
+          eventTypes: wanted,
         };
       }
 
@@ -418,7 +463,7 @@ export function agentMailAccount(
         signal,
         body: {
           url: target.href,
-          event_types: [...eventTypes],
+          event_types: wanted,
           client_id: clientId,
         },
       });
@@ -429,16 +474,23 @@ export function agentMailAccount(
       const secret = detail.success
         ? EmailWebhookSigningSecret.safeParse(detail.data.secret)
         : null;
-      if (!detail.success || !secret?.success)
+      // What was created must be what was asked for: this address, these
+      // events and nothing narrower.
+      if (
+        !detail.success ||
+        !secret?.success ||
+        !sameUrl(detail.data.url, target.href) ||
+        detail.data.inbox_ids?.length ||
+        detail.data.pod_ids?.length ||
+        (detail.data.event_types != null && !exactly(detail.data.event_types))
+      )
         return { ok: false, code: "invalid_response" };
       return {
         ok: true,
         outcome: "created",
         webhookId: detail.data.webhook_id,
         secret: secret.data,
-        eventTypes: detail.data.event_types?.length
-          ? detail.data.event_types
-          : [...eventTypes],
+        eventTypes: wanted,
       };
     },
 

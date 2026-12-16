@@ -1,5 +1,5 @@
 {
-  "id": "387eb795-5ca4-496b-908a-d5af105c1583",
+  "id": "85464c6c-5e7e-424e-844d-30815c8b93de",
   "prevId": "aed88fc0-b57d-4fed-bb2f-07985f34ddc1",
   "version": "7",
   "dialect": "postgresql",
@@ -97,6 +97,18 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "email_connection_id": {
+          "name": "email_connection_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "provider_inbox_id": {
+          "name": "provider_inbox_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "recipient_normalized": {
           "name": "recipient_normalized",

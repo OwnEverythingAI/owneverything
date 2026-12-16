@@ -92,6 +92,14 @@ export const InboxMessageReceivedPayload = z.object({
   providerThreadId: z.string().nullable(),
   matchedAlias: z.string().nullable(),
   routeTag: z.string().nullable(),
+  /**
+   * For a mailbox on a workspace email connection (ADR 0089): the connection
+   * whose verified webhook delivered the message and the provider inbox it
+   * arrived at. A subscriber uses them to keep what it infers from the
+   * message within that connection's own mail.
+   */
+  emailConnectionId: z.uuid().nullable().default(null),
+  providerInboxId: z.string().max(320).nullable().default(null),
 });
 
 export const InboxAliasRoutedPayload = z.object({

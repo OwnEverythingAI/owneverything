@@ -27,6 +27,7 @@ import {
   conflict,
   human,
   mailbox,
+  mailboxConnectionUsable,
   mailboxRecord,
   now,
   unavailable,
@@ -112,6 +113,14 @@ async function assertLinkableConnection(
       "providerInboxId is required when a mailbox uses an email connection",
     );
   }
+  // Linking erases the mailbox's own signing secret. Mail must have somewhere
+  // to arrive first, or a working mailbox would go silent.
+  if (!connection.hasWebhookSecret) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "Set up the email connection's webhook before receiving mail through it",
+    );
+  }
   const [taken] = await c.tx
     .select({ id: mailboxes.id })
     .from(mailboxes)
@@ -173,14 +182,18 @@ export function installMailboxes(
         .from(mailboxes)
         .where(eq(mailboxes.organizationId, c.organizationId))
         .orderBy(mailboxes.name);
+      const visible = rows.filter(
+        (m) => m.ownerId === c.actor.id || m.memberIds.includes(c.actor.id),
+      );
+      const records = [];
+      for (const m of visible)
+        records.push(
+          mailboxRecord(m, c.actor.id, await mailboxConnectionUsable(m, c)),
+        );
       return {
         configured: configured(),
         webhookConfigured: Boolean(key),
-        mailboxes: rows
-          .filter(
-            (m) => m.ownerId === c.actor.id || m.memberIds.includes(c.actor.id),
-          )
-          .map((m) => mailboxRecord(m, c.actor.id)),
+        mailboxes: records,
       };
     },
   });
@@ -341,7 +354,7 @@ export function installMailboxes(
             m.id,
             nextCredVersion,
           );
-        } else if (rotateSecrets && m.apiKeyEncrypted) {
+        } else if (!nextConnectionId && rotateSecrets && m.apiKeyEncrypted) {
           const existing = openCredential(
             m.apiKeyEncrypted,
             key,
@@ -367,7 +380,11 @@ export function installMailboxes(
             m.id,
             nextCredVersion,
           );
-        } else if (rotateSecrets && m.webhookSecretEncrypted) {
+        } else if (
+          !nextConnectionId &&
+          rotateSecrets &&
+          m.webhookSecretEncrypted
+        ) {
           const existing = openCredential(
             m.webhookSecretEncrypted,
             key,
@@ -385,7 +402,9 @@ export function installMailboxes(
         }
 
         if (nextConnectionId) {
-          // One source for a mailbox's secrets: linking erases its own.
+          // One source for a mailbox's secrets: linking erases its own. They
+          // are not opened first, so a copy that can no longer be read does
+          // not stand in the way of moving to a connection.
           nextApiKeyEncrypted = null;
           nextWebhookSecretEncrypted = null;
         } else if (!nextWebhookSecretEncrypted && !nextApiKeyEncrypted) {

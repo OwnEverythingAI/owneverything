@@ -161,10 +161,11 @@ function EmailSetupCard({
       inboxId,
       address,
       connectedByYou: connection.connectedByYou,
+      webhookReady: connection.hasWebhookSecret,
     };
   }, [connection, inboxes, inboxChoice, manualAddress, manualInboxId]);
   const mailboxKey = mailbox
-    ? `${mailbox.connectionId}\n${mailbox.inboxId}\n${mailbox.address}`
+    ? `${mailbox.connectionId}\n${mailbox.inboxId}\n${mailbox.address}\n${mailbox.connectedByYou}\n${mailbox.webhookReady}`
     : "";
 
   const loadStates = useCallback(
@@ -248,7 +249,9 @@ function EmailSetupCard({
   }
 
   // A connected account with a public address and no webhook: register it
-  // without being asked. Once per connection, so a refusal is not repeated.
+  // without being asked. Once per connection, and not again after the
+  // provider refused, so a key that may not manage webhooks is not retried
+  // on every visit; the manual steps offer the button.
   useEffect(() => {
     if (
       !canManage ||
@@ -256,14 +259,22 @@ function EmailSetupCard({
       busy ||
       connection.hasWebhookSecret ||
       !connection.webhookUrl ||
+      !connection.connectedByYou ||
       connection.status !== "active" ||
+      connection.lastErrorCode ||
       provisioned.current.has(connection.id)
     )
       return;
     provisioned.current.add(connection.id);
     void provisionWebhook(connection, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connection?.id, connection?.hasWebhookSecret, canManage, busy]);
+  }, [
+    connection?.id,
+    connection?.hasWebhookSecret,
+    connection?.lastErrorCode,
+    canManage,
+    busy,
+  ]);
 
   async function connect() {
     if (busy || !apiKey.trim()) return;
@@ -744,8 +755,22 @@ function EmailSetupCard({
         </ol>
       )}
 
-      {canManage && connection && (
-        <details className="email-setup-manual">
+      {canManage && connection && !connection.connectedByYou && (
+        <p className="notice">
+          {connection.hasWebhookSecret
+            ? "Another owner connected this account and set up its webhook."
+            : "Another owner connected this account, and its webhook is not set up yet."}{" "}
+          Only someone who pasted the account&apos;s API key can change the
+          webhook or receive its mail in Inbox. To do either, choose Use
+          another key and paste the same key.
+        </p>
+      )}
+      {canManage && connection && connection.connectedByYou && (
+        <details
+          className="email-setup-manual"
+          // Open while there is something to do here.
+          open={!connection.hasWebhookSecret || undefined}
+        >
           <summary>Manual webhook setup</summary>
           <p>
             {connection.webhookMode === "auto"

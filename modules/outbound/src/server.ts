@@ -338,6 +338,8 @@ const RawInboxMessagePayload = z.object({
   references: z.array(z.string()).optional().default([]),
   providerThreadId: z.string().nullable().optional().default(null),
   snippet: z.string().optional(),
+  emailConnectionId: z.uuid().nullable().optional().default(null),
+  providerInboxId: z.string().max(320).nullable().optional().default(null),
 });
 
 function sanitizeSingleLineMessageId(
@@ -3138,6 +3140,10 @@ export function createOutboundServerPlugin(
                 stepOrder: step.stepOrder,
                 mailboxId: mailbox.id,
                 emailSenderId: mailbox.emailSenderId,
+                emailConnectionId: mailbox.emailConnectionId,
+                providerInboxId: mailbox.emailConnectionId
+                  ? mailbox.providerInboxId
+                  : null,
                 idempotencyKey: `outbound:${enrollment.id}:step:${step.stepOrder}:v1`,
                 batchId,
                 fromAddress: mailbox.fromAddress,
@@ -4400,6 +4406,37 @@ export function createOutboundServerPlugin(
             });
           }
 
+          // An event that arrived on a connection's own webhook speaks only
+          // for mail that connection sent, from the inbox it names. Each
+          // lookup is constrained to what the delivery recorded when it was
+          // sent, never to how its mailbox is linked now, and an event that
+          // does not name its inbox matches nothing.
+          const unmatched = () =>
+            IngestOutboundWebhookFeedbackResult.parse({
+              matched: false,
+              deliveryId: null,
+              recorded: false,
+              duplicate: false,
+              circuitBreakerTripped: false,
+            });
+          if (
+            (input.emailConnectionId === undefined) !==
+            (input.providerInboxId === undefined)
+          ) {
+            return unmatched();
+          }
+          const origin =
+            input.emailConnectionId !== undefined &&
+            input.providerInboxId !== undefined
+              ? and(
+                  eq(
+                    outboundDeliveries.emailConnectionId,
+                    input.emailConnectionId,
+                  ),
+                  sql`lower(${outboundDeliveries.providerInboxId}) = ${input.providerInboxId.toLowerCase()}`,
+                )
+              : undefined;
+
           let matchedDeliveryId: string | null = null;
           if (input.dispatchId) {
             const [row] = await ctx.tx
@@ -4408,6 +4445,7 @@ export function createOutboundServerPlugin(
               .where(
                 and(
                   eq(outboundDeliveries.organizationId, ctx.organizationId),
+                  origin,
                   eq(outboundDeliveries.dispatchId, input.dispatchId),
                 ),
               )
@@ -4421,6 +4459,7 @@ export function createOutboundServerPlugin(
               .where(
                 and(
                   eq(outboundDeliveries.organizationId, ctx.organizationId),
+                  origin,
                   eq(
                     outboundDeliveries.providerMessageId,
                     input.providerMessageId,
@@ -4437,6 +4476,7 @@ export function createOutboundServerPlugin(
               .where(
                 and(
                   eq(outboundDeliveries.organizationId, ctx.organizationId),
+                  origin,
                   eq(
                     outboundDeliveries.internetMessageId,
                     input.internetMessageId,
@@ -4453,6 +4493,7 @@ export function createOutboundServerPlugin(
               .where(
                 and(
                   eq(outboundDeliveries.organizationId, ctx.organizationId),
+                  origin,
                   or(
                     inArray(
                       outboundDeliveries.internetMessageId,
@@ -4481,54 +4522,6 @@ export function createOutboundServerPlugin(
               duplicate: false,
               circuitBreakerTripped: false,
             });
-          }
-
-          // An event that arrived on a connection's own webhook speaks only
-          // for mail that connection sent, from the inbox it names. It never
-          // reaches a delivery another credential made.
-          if (input.emailConnectionId !== undefined) {
-            const [origin] = await ctx.tx
-              .select({
-                emailConnectionId: outboundMailboxes.emailConnectionId,
-                providerInboxId: outboundMailboxes.providerInboxId,
-                fromAddress: outboundMailboxes.fromAddress,
-              })
-              .from(outboundDeliveries)
-              .innerJoin(
-                outboundMailboxes,
-                and(
-                  eq(
-                    outboundMailboxes.organizationId,
-                    outboundDeliveries.organizationId,
-                  ),
-                  eq(outboundMailboxes.id, outboundDeliveries.mailboxId),
-                ),
-              )
-              .where(
-                and(
-                  eq(outboundDeliveries.organizationId, ctx.organizationId),
-                  eq(outboundDeliveries.id, matchedDeliveryId),
-                ),
-              )
-              .limit(1);
-            const eventInbox = input.providerInboxId?.toLowerCase();
-            const sameInbox =
-              eventInbox === undefined ||
-              eventInbox === origin?.providerInboxId?.toLowerCase() ||
-              eventInbox === origin?.fromAddress.toLowerCase();
-            if (
-              !origin ||
-              origin.emailConnectionId !== input.emailConnectionId ||
-              !sameInbox
-            ) {
-              return IngestOutboundWebhookFeedbackResult.parse({
-                matched: false,
-                deliveryId: null,
-                recorded: false,
-                duplicate: false,
-                circuitBreakerTripped: false,
-              });
-            }
           }
 
           const res = await recordDeliveryFeedbackInTx(ctx, {
@@ -5310,6 +5303,15 @@ export function createOutboundServerPlugin(
                   messageIds: candidateMessageIds.slice(0, 101),
                   kind: "hard_bounce",
                   sourceEventId: `dsn:${p.messageId}`,
+                  // A bounce notice that arrived through a connection's
+                  // webhook is evidence only about mail that connection
+                  // sent from the inbox it arrived at.
+                  ...(p.emailConnectionId && p.providerInboxId
+                    ? {
+                        emailConnectionId: p.emailConnectionId,
+                        providerInboxId: p.providerInboxId,
+                      }
+                    : {}),
                 },
                 {
                   organizationId: event.organizationId,

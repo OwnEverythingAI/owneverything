@@ -128,11 +128,37 @@ test("an owner connects a provider once and wires a mailbox for Inbox and Outbou
   await expect(page.locator("body")).not.toContainText("am_browser_test_key");
   await expect(card.getByLabel("AgentMail API key")).toHaveCount(0);
 
-  // Both uses are offered, ticked, and wired by one button.
+  // This installation is served over plain HTTP on a loopback address, so
+  // the server cannot register the webhook itself. The card says so, opens
+  // the manual steps, and does not move mail to the connection before the
+  // webhook exists: Inbox waits, and Outbound says what would be missing.
   const inbox = card.getByRole("checkbox", { name: /Receive replies in Inbox/ });
   const outbound = card.getByRole("checkbox", {
     name: /Outbound 1:1 sequences/,
   });
+  await expect(inbox).toBeDisabled();
+  await expect(inbox).not.toBeChecked();
+  await expect(card).toContainText("Set up the webhook first");
+  await expect(card).toContainText("cannot reach this address");
+  const connections = (await action(
+    page,
+    "workspace.email.connection.list",
+    {},
+  )) as { id: string }[];
+  const connectionId = connections[0]!.id;
+  const hookUrl = await card.getByLabel("Webhook URL").inputValue();
+  expect(hookUrl).toBe(
+    `${fixture.origin}/webhooks/email/agentmail/${connectionId}`,
+  );
+  await card.getByLabel("Webhook signing secret").fill("not-a-secret");
+  await card.getByRole("button", { name: "Save secret" }).click();
+  await expect(card.getByRole("alert").first()).toBeVisible();
+  await card.getByLabel("Webhook signing secret").fill(SECRET);
+  await card.getByRole("button", { name: "Save secret" }).click();
+  await expect(status).toContainText("Webhook registered");
+  await expect(page.locator("body")).not.toContainText(SECRET);
+
+  // Both uses are now offered, ticked, and wired by one button.
   await expect(inbox).toBeChecked();
   await expect(outbound).toBeChecked();
   await card.getByRole("button", { name: "Set up mailbox" }).click();
@@ -158,7 +184,7 @@ test("an owner connects a provider once and wires a mailbox for Inbox and Outbou
     hasApiKey: boolean;
   }[];
   const box = boxes.find((entry) => entry.fromAddress === INBOX)!;
-  expect(box.emailConnectionId).toBeTruthy();
+  expect(box.emailConnectionId).toBe(connectionId);
   expect(box.hasApiKey).toBe(false);
   const setup = (await action(page, "inbox.setup.get", {})) as {
     mailboxes: {
@@ -169,25 +195,9 @@ test("an owner connects a provider once and wires a mailbox for Inbox and Outbou
     }[];
   };
   const mailbox = setup.mailboxes.find((entry) => entry.email === INBOX)!;
-  expect(mailbox.emailConnectionId).toBe(box.emailConnectionId);
+  expect(mailbox.emailConnectionId).toBe(connectionId);
   expect(mailbox.hasApiKey).toBe(false);
   expect(mailbox.hasWebhookSecret).toBe(false);
-
-  // This installation is served over plain HTTP on a loopback address, so
-  // the card says the provider cannot reach it and offers the manual path.
-  await card.getByText("Manual webhook setup").click();
-  await expect(card).toContainText("cannot reach this address");
-  const hookUrl = await card.getByLabel("Webhook URL").inputValue();
-  expect(hookUrl).toBe(
-    `${fixture.origin}/webhooks/email/agentmail/${box.emailConnectionId}`,
-  );
-  await card.getByLabel("Webhook signing secret").fill("not-a-secret");
-  await card.getByRole("button", { name: "Save secret" }).click();
-  await expect(card.getByRole("alert").first()).toBeVisible();
-  await card.getByLabel("Webhook signing secret").fill(SECRET);
-  await card.getByRole("button", { name: "Save secret" }).click();
-  await expect(status).toContainText("Webhook registered");
-  await expect(page.locator("body")).not.toContainText(SECRET);
 
   // "Active" is earned by a correctly signed delivery, not by saving a secret.
   const body = JSON.stringify({

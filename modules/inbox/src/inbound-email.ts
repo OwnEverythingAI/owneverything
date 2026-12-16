@@ -820,6 +820,8 @@ export function installInboundEmail({
             providerThreadId: mail.providerThreadId,
             matchedAlias: threadMatchedAlias,
             routeTag: threadRouteTag,
+            emailConnectionId: m.emailConnectionId,
+            providerInboxId: m.emailConnectionId ? m.providerInboxId : null,
           }),
         },
         { tx: c.tx },

@@ -8,10 +8,11 @@
   (provider-neutral mail port and verified webhooks) and ADR 0086 (email
   lanes). Amends ADR 0080 decision 4 for Outbound and Inbox only: their
   provider key may now live in one workspace connection instead of on each
-  mailbox. Adds one port, one core table, six actions, one event, one nullable
-  column on each of two module tables, optional fields on four action
-  inputs, one webhook route and one web extension point. All additive. The
-  existing webhook routes, app settings and mailbox rows are unchanged.
+  mailbox. Adds one port, one core table, six actions, one event, nullable
+  columns on three module tables, optional fields on four action inputs and
+  one event payload, one optional dispatch option, one webhook route and one
+  web extension point. All additive. The existing webhook routes, app
+  settings and mailbox rows are unchanged.
 
 ## Context
 
@@ -61,9 +62,13 @@ Option 3, with a host-owned card.
    carry the connection's ID, provider, status and version.
 2. **A connection keeps the key it was made with.** To change the key, an
    owner connects again and moves the mailboxes to the new connection, which
-   bumps each mailbox's own credential version. Nothing approved for one
-   account is therefore ever sent with another (ADR 0036). A disconnected
-   connection is kept without ciphertext and is never reused.
+   bumps each mailbox's own credential version. An Inbox reply is already
+   tied to that version (ADR 0036). An Outbound delivery records the
+   connection and provider inbox its mailbox was linked to when it was
+   prepared, and is sent only while the mailbox is still linked the same way;
+   otherwise it is refused and prepared again. So nothing approved for one
+   connection is sent with another. A disconnected connection is kept without
+   ciphertext and is never reused.
 3. **One explicit port per provider** (ADR 0024): `email.connection.agentmail`,
    with the shared `EmailConnectionProvider` contract: discover what a key can
    see, ensure the workspace's webhook exists, remove it. Credentials are
@@ -94,9 +99,14 @@ Option 3, with a host-owned card.
    the next attempt, which finds the webhook by name. The events requested are
    exactly `message.received`, `message.bounced` and `message.complained`;
    the spam, blocked and unauthenticated variants carry mail the provider did
-   not accept as genuine (ADR 0080 decision 9). A person can instead create
+   not accept as genuine (ADR 0080 decision 9), so an extra subscription found
+   on the workspace's own webhook is removed. The provider's answer about the
+   one webhook, not its list, decides whether it is usable, and a change is
+   taken as made only when the answer shows it. A person can instead create
    the webhook by hand and paste its signing secret; the server never deletes
-   a webhook it did not register.
+   a webhook it did not register. Whoever controls the signing secret can sign
+   deliveries, so registering the webhook and storing a secret both need a
+   member who supplied the account's key (decision 8), not just an owner.
 6. **One webhook, verified once, fans out.** The route is a driving adapter
    in the host composition (ADR 0023 rule 5). It bounds the body and applies a
    read deadline before anything is looked up, answers every connection that
@@ -106,9 +116,13 @@ Option 3, with a host-owned card.
    service-only intake action of each app it concerns:
    - `message.bounced` and `message.complained` go to Outbound's feedback
      intake together with the connection and the provider inbox the event
-     names. Intake applies them only to a delivery sent by a mailbox linked to
-     that connection, from that inbox, so an event on one account's webhook
-     never reaches mail another credential sent.
+     names. Intake looks only among deliveries that recorded that connection
+     and inbox when they were sent, never at how a mailbox is linked now, and
+     an event that names no inbox matches nothing. An event on one account's
+     webhook therefore never reaches mail another credential sent. A bounce
+     notice that arrives as mail is scoped the same way:
+     `inbox.message.received` carries the connection and inbox it arrived
+     through.
    - `message.received` goes to the Inbox mailbox linked to the connection for
      the inbox the event names. Inbox records it and publishes
      `inbox.message.received`, which Outbound's stop-on-reply already
@@ -123,10 +137,18 @@ Option 3, with a host-owned card.
    stores no key or signing secret of its own, resolves the key from the
    connection immediately before each send, and fails closed when the
    connection is disconnected: Outbound pauses the enrollment as it does for
-   any unreadable credential, and Inbox blocks the reply. A mailbox has one
-   source for its secrets: linking erases its own, and supplying both is
-   refused. Module rows remain the only record of what a mailbox is wired for,
-   so nothing can drift from a separate list.
+   any unreadable credential, and Inbox blocks the reply. Outbound checks the
+   link, the connection and the credential version again under the mailbox
+   row lock when it claims the send. A mailbox has one source for its secrets:
+   linking erases its own, and supplying both is refused. An Inbox mailbox is
+   linked only once the connection has a webhook secret, so a working mailbox
+   is not left with nowhere for its mail to arrive. A mailbox whose connection
+   is gone shows as not connected and its replies cannot be approved. A
+   provider addresses an inbox by its own ID, which need not be the address,
+   so a send passes the mailbox's address to sending policy separately
+   (`senderAddress`) and policy never judges an opaque ID. Module rows remain
+   the only record of what a mailbox is wired for, so nothing can drift from a
+   separate list.
 8. **A linked Inbox mailbox stays private** (ADR 0036). A connection's key
    can read every inbox of the account, so only a member who supplied that key
    themselves may point an Inbox mailbox at the connection, one provider inbox
@@ -175,7 +197,17 @@ We accept these limits:
 - **Two requests could still each create a webhook** if a provider ignored its
   own listing between them; the lease makes that one request at a time per
   connection, and a duplicate would only deliver events twice, which every
-  consumer absorbs.
+  consumer absorbs. A lease taken by a request that is then refused before
+  its handler runs is released by expiry, after a minute.
+- **An Outbound mailbox that keeps its own key is as before:** replacing that
+  key does not invalidate steps already approved. Only a change of connection
+  or provider inbox does.
+- **Outbound can be wired without the webhook.** Sending then works while
+  bounces, complaints and replies cannot arrive; the card says so beside the
+  use instead of refusing.
+- **A message that looks like a bounce notice but matches no delivery of its
+  connection is still mail**, and stops a sequence it answers as any reply
+  does. It records no bounce and suppresses nobody.
 - **A webhook left at the provider after a failed removal** keeps posting to
   an address that now refuses it, until the provider disables it.
 - `prepareOutsideTx` gains `actor` in its context. Existing hooks ignore it.

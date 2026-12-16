@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq, isNotNull, isNull, lt, ne, or } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ConnectEmailProvider,
@@ -438,6 +438,19 @@ export function registerEmailConnectionActions(
         row.webhookLeaseExpiresAt &&
         row.webhookLeaseExpiresAt > now,
     );
+  /**
+   * Whoever controls a connection's signing secret can sign deliveries to it,
+   * and so put mail into the private mailboxes linked to it. Only a member who
+   * supplied the account's key themselves may change how its webhook is set
+   * up; being an owner is not enough.
+   */
+  const requireKeyHolder = (row: Row, actor: Actor) => {
+    if (actor.kind === "user" && row.keyHolderIds.includes(actor.id)) return;
+    throw new ActionError(
+      "FORBIDDEN",
+      "Only a member who connected this account with its API key can set up its webhook. Connect it with the key yourself first.",
+    );
+  };
 
   actions.register("workspace", {
     name: "workspace.email.connection.list",
@@ -518,6 +531,11 @@ export function registerEmailConnectionActions(
         );
       const key = resolveConnectionEncryptionKey();
       const now = new Date();
+      // Two connects cannot both find no matching row, or both find room
+      // under the limit: row locks do not cover a row that is not there yet.
+      await ctx.tx.execute(
+        sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["email_connection", ctx.organizationId])}, 0))`,
+      );
       const existing = await ctx.tx
         .select()
         .from(workspaceEmailConnections)
@@ -544,7 +562,8 @@ export function registerEmailConnectionActions(
             lastErrorCode: null,
             // Pasting the key proves holding it.
             keyHolderIds: [...new Set([...same.keyHolderIds, ctx.actor.id])],
-            version: same.version + 1,
+            // `version` guards the webhook and disconnect. Nothing here
+            // changes either, so a registration in flight is not invalidated.
             updatedAt: now,
           })
           .where(
@@ -635,11 +654,13 @@ export function registerEmailConnectionActions(
         .set(
           prepared.data.ok
             ? {
+                // `version` guards the webhook and disconnect; a refresh
+                // changes neither, so it leaves `version` alone and cannot
+                // invalidate a registration in flight.
                 status: "active",
                 discoveryJson: prepared.data.discovery,
                 discoveredAt: now,
                 lastErrorCode: null,
-                version: row.version + 1,
                 updatedAt: now,
               }
             : {
@@ -648,7 +669,6 @@ export function registerEmailConnectionActions(
                 status:
                   prepared.data.code === "unauthorized" ? "error" : row.status,
                 lastErrorCode: prepared.data.code,
-                version: row.version + 1,
                 updatedAt: now,
               },
         )
@@ -680,6 +700,7 @@ export function registerEmailConnectionActions(
       await requireOwnerOutsideTx(db, organizationId, actor);
       const current = await findRow(db, organizationId, input.id);
       if (!current) return { kind: "unavailable" };
+      requireKeyHolder(current, actor);
       const provider = adapter(current.provider);
       const url = emailConnectionWebhookUrl(current.provider, current.id);
       if (!url) return { kind: "no_public_url" };
@@ -776,6 +797,7 @@ export function registerEmailConnectionActions(
           );
       });
       const row = await lockRow(ctx, input.id);
+      requireKeyHolder(row, ctx.actor);
       if (
         row.webhookLeaseToken !== leaseToken ||
         row.version !== input.expectedVersion ||
@@ -849,6 +871,7 @@ export function registerEmailConnectionActions(
     authorize: liveOwnerOnly,
     handler: async (input, ctx) => {
       const row = await lockRow(ctx, input.id);
+      requireKeyHolder(row, ctx.actor);
       const now = new Date();
       if (row.version !== input.expectedVersion)
         throw new ActionError(

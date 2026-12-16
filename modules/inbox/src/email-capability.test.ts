@@ -15,6 +15,7 @@ const mailbox: EmailSetupMailbox = {
   inboxId: "Sales@Outreach.Example.test",
   address: "sales@outreach.example.test",
   connectedByYou: true,
+  webhookReady: true,
 };
 
 const row = (overrides: Record<string, unknown>) => ({
@@ -78,6 +79,18 @@ test("someone who did not supply the account's key cannot receive its mail", asy
   });
   assert.equal(state.state, "blocked");
   assert.match(state.detail ?? "", /private/);
+});
+
+test("a mailbox is not moved before the connection's webhook exists", async () => {
+  // Linking erases the mailbox's own signing secret: without a webhook on the
+  // connection, a working mailbox would go silent.
+  const { actions } = client([row({ hasWebhookSecret: true, hasApiKey: true })]);
+  const state = await inboxEmailCapability.status(actions, {
+    ...mailbox,
+    webhookReady: false,
+  });
+  assert.equal(state.state, "blocked");
+  assert.match(state.detail ?? "", /webhook first/);
 });
 
 test("a new mailbox is created linked, with no secret of its own", async () => {

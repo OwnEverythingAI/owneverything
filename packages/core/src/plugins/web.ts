@@ -260,6 +260,12 @@ export interface EmailSetupMailbox {
   readonly address: string;
   /** True for a member who supplied the connected account's key themselves. */
   readonly connectedByYou: boolean;
+  /**
+   * True once the connection has a webhook signing secret, so mail and
+   * delivery feedback have somewhere to arrive. A use that depends on
+   * receiving does not wire itself before that.
+   */
+  readonly webhookReady: boolean;
 }
 
 /** One thing a person can see is true, or do something about, for a use. */

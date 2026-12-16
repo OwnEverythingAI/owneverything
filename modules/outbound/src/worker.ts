@@ -9,6 +9,7 @@ import {
   emailSenders,
   hasEmailOutboundPort,
   isSendBarrierActive,
+  describeEmailConnection,
   isSendBarrierBlocked,
   readEmailConnectionApiKey,
   reconcileExpiredEmailDispatches,
@@ -1487,6 +1488,10 @@ async function claimDueEnrollment(
               stepOrder: nextStepOrder,
               mailboxId: mailbox.id,
               emailSenderId: mailbox.emailSenderId,
+              emailConnectionId: mailbox.emailConnectionId,
+              providerInboxId: mailbox.emailConnectionId
+                ? mailbox.providerInboxId
+                : null,
               idempotencyKey: `outbound:${enrollment.id}:step:${nextStepOrder}:v1`,
               approvalId: sequence.templateApprovalId ?? null,
               approvedBy: sequence.templateApprovedBy,
@@ -1835,7 +1840,11 @@ export async function runOutboundSequenceOnce(
   let emailMessage: OutboundEmail;
   try {
     emailMessage = OutboundEmail.parse({
-      from: delivery.fromAddress,
+      // A linked mailbox is addressed at the provider by its inbox ID, which
+      // need not be the address; policy still judges the address (below).
+      from: mailbox.emailConnectionId
+        ? (mailbox.providerInboxId ?? delivery.fromAddress)
+        : delivery.fromAddress,
       to: enrollment.recipientNormalized,
       subject: delivery.renderedSubject,
       text: delivery.renderedBody,
@@ -1916,6 +1925,9 @@ export async function runOutboundSequenceOnce(
         : {}),
       credentials,
       message: emailMessage,
+      ...(mailbox.emailConnectionId
+        ? { senderAddress: delivery.fromAddress }
+        : {}),
       ...(options.dnsResolver ? { dnsResolver: options.dnsResolver } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       now: nowFn,
@@ -2088,6 +2100,39 @@ export async function runOutboundSequenceOnce(
           (!lockedDelivery.batchId || !lockedDelivery.approvedBy)
         ) {
           return { ok: false, reason: "approval_not_approved" };
+        }
+
+        // The delivery was prepared, and for a batch approved, for one
+        // credential source. It is sent only while the mailbox is still
+        // linked the way it was then, to the key that was just read, and
+        // while that connection still has a key. All of it is checked under
+        // the mailbox row lock, so a relink or a disconnect cannot slip
+        // between the key being read and the send being claimed.
+        const sameInbox =
+          (lockedDelivery.providerInboxId ?? "").toLowerCase() ===
+          (lockedMailbox.emailConnectionId
+            ? (lockedMailbox.providerInboxId ?? "")
+            : ""
+          ).toLowerCase();
+        if (
+          lockedDelivery.emailConnectionId !== lockedMailbox.emailConnectionId ||
+          lockedMailbox.emailConnectionId !== mailbox.emailConnectionId ||
+          lockedMailbox.credentialVersion !== mailbox.credentialVersion ||
+          !sameInbox
+        ) {
+          return { ok: false, reason: "mailbox_credential_changed" };
+        }
+        if (
+          lockedMailbox.emailConnectionId &&
+          !(
+            await describeEmailConnection(
+              tx,
+              organizationId,
+              lockedMailbox.emailConnectionId,
+            )
+          )?.usable
+        ) {
+          return { ok: false, reason: "credential_unavailable" };
         }
 
         // All Chokepoint Tx 1 checks passed: claim delivery, quota, and advance mailbox pacing.

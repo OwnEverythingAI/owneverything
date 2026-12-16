@@ -404,9 +404,51 @@ test(
       );
     assert.equal(asSecond?.connectedByYou, false);
 
+    // Being an owner is not enough to change how the webhook is set up:
+    // whoever controls the signing secret can sign deliveries into the
+    // private mailboxes linked to the connection. The provider is not called.
+    const { provider: untouched, runtime: guarded } = harness();
+    await rejects(
+      guarded.execute(
+        "workspace.email.connection.setWebhookSecret",
+        { id: created.id, expectedVersion: created.version, webhookSecret: SECRET },
+        principal(org, second),
+        randomUUID(),
+      ),
+      "FORBIDDEN",
+      /API key/,
+    );
+    await rejects(
+      guarded.execute(
+        "workspace.email.connection.provisionWebhook",
+        { id: created.id, expectedVersion: created.version },
+        principal(org, second),
+        randomUUID(),
+      ),
+      "FORBIDDEN",
+      /API key/,
+    );
+    assert.equal(untouched.calls.length, 0);
+    assert.equal(
+      await readEmailConnectionWebhookSecret(db, org, created.id, "agentmail"),
+      null,
+    );
+
     const again = await connect(runtime, principal(org, second));
     assert.equal(again.id, created.id);
     assert.equal(again.connectedByYou, true);
+    // Recognizing the key changed nothing an in-flight request relies on.
+    assert.equal(again.version, created.version);
+    // Having pasted the key, the second owner may set the webhook up.
+    const byHolder = EmailConnectionView.parse(
+      await runtime.execute(
+        "workspace.email.connection.setWebhookSecret",
+        { id: created.id, expectedVersion: again.version, webhookSecret: SECRET },
+        principal(org, second),
+        randomUUID(),
+      ),
+    );
+    assert.equal(byHolder.hasWebhookSecret, true);
     assert.deepEqual(
       [...(await describeEmailConnection(db, org, created.id))!.keyHolderIds].sort(),
       [first, second].sort(),
@@ -416,6 +458,37 @@ test(
       .from(workspaceEmailConnections)
       .where(eq(workspaceEmailConnections.organizationId, org));
     assert.equal(rows.length, 1);
+  },
+);
+
+test(
+  "connects at the same moment make one connection, and the limit holds",
+  { skip },
+  async () => {
+    const { runtime } = harness();
+    const org = `mail-${randomUUID()}`;
+    const owner = await createMember(org, "owner");
+    const who = principal(org, owner);
+
+    const same = await Promise.all(
+      Array.from({ length: 4 }, () => connect(runtime, who)),
+    );
+    assert.equal(new Set(same.map((view) => view.id)).size, 1);
+
+    // Five keys, then six more at once: none gets in.
+    for (let index = 1; index < 5; index += 1)
+      await connect(runtime, who, `${API_KEY}-${index}`);
+    const overflow = await Promise.allSettled(
+      Array.from({ length: 6 }, (_, index) =>
+        connect(runtime, who, `${API_KEY}-extra-${index}`),
+      ),
+    );
+    assert.ok(overflow.every((result) => result.status === "rejected"));
+    const rows = await db
+      .select()
+      .from(workspaceEmailConnections)
+      .where(eq(workspaceEmailConnections.organizationId, org));
+    assert.equal(rows.length, 5);
   },
 );
 
@@ -821,6 +894,9 @@ test(
     );
     assert.equal(outage.status, "active");
     assert.equal(outage.lastErrorCode, "provider_unavailable");
+    // A refresh leaves `version` alone, so it cannot invalidate a webhook
+    // registration that is in flight.
+    assert.equal(outage.version, created.version);
     assert.ok(outage.discovery, "the last good discovery is kept");
 
     provider.discoverFailure = "unauthorized";

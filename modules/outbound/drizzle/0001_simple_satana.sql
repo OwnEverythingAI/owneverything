@@ -1,1 +1,0 @@
-ALTER TABLE "outbound_mailboxes" ADD COLUMN "email_connection_id" uuid;

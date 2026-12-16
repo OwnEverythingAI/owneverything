@@ -1,7 +1,6 @@
 import { InboxSetup } from "@owneverything/contracts";
 import type {
   ActionClient,
-  EmailSetupMailbox,
   WebEmailCapability,
 } from "@owneverything/core/web";
 
@@ -48,6 +47,14 @@ export const inboxEmailCapability: WebEmailCapability = {
         state: "blocked",
         detail:
           "An Inbox mailbox is private to the person who connects it. To receive this account's mail, choose Use another key above and paste its API key yourself.",
+      };
+    // Linking erases a mailbox's own signing secret, so mail must have
+    // somewhere to arrive first.
+    if (!mailbox.webhookReady)
+      return {
+        state: "blocked",
+        detail:
+          "Set up the webhook first (Manual webhook setup, below), so mail for this address has somewhere to arrive.",
       };
     const own = rows.find(
       (row) =>
@@ -96,6 +103,3 @@ export const inboxEmailCapability: WebEmailCapability = {
     );
   },
 };
-
-/** For tests and for hosts that build their own card. */
-export type { EmailSetupMailbox };

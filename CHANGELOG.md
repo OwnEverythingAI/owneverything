@@ -43,14 +43,21 @@ maintainer procedure in `CONTRIBUTING.md`.
   mailbox stores no key or signing secret of its own and stops sending when
   its connection is disconnected.
 - `outbound.webhook.ingest` accepts the connection and provider inbox an event
-  arrived for, and then applies feedback only to mail that connection sent.
+  arrived for, and then applies feedback only to deliveries that recorded
+  both when they were sent. `inbox.message.received` carries the same two
+  values for a linked mailbox, so a bounce notice received as mail is scoped
+  the same way.
+- A delivery prepared for a mailbox is refused, not sent, when the mailbox has
+  since been linked to a different connection or provider inbox.
+- `dispatchOutboundEmail` accepts `senderAddress`, the address sending policy
+  judges when `message.from` is a provider's own inbox ID.
 - `prepareOutsideTx` also receives the caller's `actor`.
 - `migrate-org` re-encrypts the secrets of `workspace_email_connections`.
 
 Existing webhook routes (`/webhooks/email/outbound`,
 `/api/inbox/email/:provider/:mailboxId`, `/api/support/email/agentmail`), app
 settings and mailbox rows are unchanged. Migrations: core `0027`, Outbound
-`0001`, Inbox `0003`, each adding only a table, a nullable column or an index.
+`0001`, Inbox `0003`, each adding only a table, nullable columns or an index.
 
 ## [0.7.1] - 2026-12-15
 

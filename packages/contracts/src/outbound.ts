@@ -566,10 +566,10 @@ export const IngestOutboundWebhookFeedbackInput = z
     kind: OutboundDeliveryFeedbackKind,
     sourceEventId: z.string().trim().min(1).max(300),
     /**
-     * Set by the workspace email connection webhook (ADR 0089): the connection
-     * whose signature the event carried, and the provider inbox it names.
-     * Feedback then applies only to a delivery sent by a mailbox linked to
-     * that connection, from that inbox.
+     * Set together by the workspace email connection webhook (ADR 0089): the
+     * connection whose signature the event carried, and the provider inbox it
+     * names. Feedback then applies only to a delivery that recorded both when
+     * it was sent. One without the other matches nothing.
      */
     emailConnectionId: OutboundRecordId.optional(),
     providerInboxId: z.string().trim().min(1).max(320).optional(),

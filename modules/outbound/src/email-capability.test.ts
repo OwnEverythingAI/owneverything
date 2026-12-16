@@ -30,6 +30,7 @@ const mailboxFor = (address: string): EmailSetupMailbox => ({
   inboxId: address,
   address,
   connectedByYou: true,
+  webhookReady: true,
 });
 
 const sender = (address: string, overrides: Record<string, unknown> = {}) => ({
@@ -168,6 +169,26 @@ test("a fresh mailbox on a subdomain is wired in one go: sender, linked mailbox,
   assert.equal(state.checks?.[0]?.id, "dns");
   assert.equal(state.checks?.[0]?.state, "pending");
   assert.equal(state.checks?.[0]?.action?.label, "Verify DNS");
+});
+
+test("sending without a webhook is shown for what it is", async () => {
+  const address = "alex@out1.example.test";
+  const { actions } = client({
+    senders: [sender(address, { status: "active", dnsStatus: dns(true, []) })],
+    boxes: [box(address, { emailConnectionId: CONNECTION })],
+  });
+  const state = await outboundEmailCapability.status(actions, {
+    ...mailboxFor(address),
+    webhookReady: false,
+  });
+  assert.equal(state.state, "on");
+  assert.deepEqual(
+    state.checks?.map((check) => [check.id, check.state]),
+    [
+      ["dns", "ok"],
+      ["webhook", "pending"],
+    ],
+  );
 });
 
 test("a root domain is used only when a person says it is kept for outreach", async () => {

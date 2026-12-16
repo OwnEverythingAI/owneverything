@@ -26,6 +26,7 @@ import {
 } from "@owneverything/contracts";
 import {
   clearRecipientMxCache,
+  emailDispatches,
   emailSenders,
   findActiveSuppression,
   resetSendBarrierCacheForTests,
@@ -75,6 +76,8 @@ const LEGACY_KEY = "am_live_legacy_mailbox_key";
 const SECRET = `whsec_${Buffer.alloc(24, 7).toString("base64")}`;
 const OUT_INBOX = "alex@out1.acme.test";
 const REPLY_INBOX = "hello@mail.acme.test";
+/** The provider's own ID for that inbox: not an address. */
+const REPLY_INBOX_ID = "inbox_reply_0001";
 const OTHER_INBOX = "private@out1.acme.test";
 const PUBLIC_URL = "https://app.example.test";
 
@@ -120,10 +123,11 @@ async function startProvider() {
       if (req.method === "GET" && path === "/v0/inboxes")
         return json(200, {
           count: 3,
-          inboxes: [OUT_INBOX, REPLY_INBOX, OTHER_INBOX].map((inbox) => ({
-            inbox_id: inbox,
-            email: inbox,
-          })),
+          inboxes: [
+            { inbox_id: OUT_INBOX, email: OUT_INBOX },
+            { inbox_id: REPLY_INBOX_ID, email: REPLY_INBOX },
+            { inbox_id: OTHER_INBOX, email: OTHER_INBOX },
+          ],
         });
       if (req.method === "GET" && path === "/v0/domains")
         return json(200, {
@@ -329,13 +333,13 @@ async function linkedOutboundMailbox(
   );
 }
 
-/** One approved, sent first step to each recipient, in order. */
-async function sendSequence(
+/** A first step prepared and approved for each recipient, not yet sent. */
+async function prepareApproved(
   context: Awaited<ReturnType<typeof setUp>>,
   mailboxId: string,
   recipients: readonly string[],
 ) {
-  const { platform, organizationId, owner, outboundKey } = context;
+  const { platform, owner } = context;
   const ownerCall = call(platform, owner);
   const seq = OutboundSequence.parse(
     await ownerCall("outbound.sequence.create", {
@@ -399,8 +403,18 @@ async function sendSequence(
     ))
     await ownerCall("workspace.approval.approve", { id: delivery.approvalId! });
   await drainEvents(platform);
+  return { sequenceId: seq.id };
+}
+
+/** Runs the Outbound worker `times` times and returns the sequence's deliveries. */
+async function dispatch(
+  context: Awaited<ReturnType<typeof setUp>>,
+  sequenceId: string,
+  times: number,
+) {
+  const { platform, organizationId, owner, outboundKey } = context;
   const resolver = dnsResolver();
-  for (let index = 0; index < recipients.length; index += 1) {
+  for (let index = 0; index < times; index += 1) {
     await platform.db
       .update(outboundMailboxes)
       .set({ lastSentAt: null, nextEligibleSendAt: null })
@@ -412,11 +426,21 @@ async function sendSequence(
       }),
     );
   }
+  return z.array(OutboundDelivery).parse(
+    await call(platform, owner)("outbound.delivery.list", { sequenceId }),
+  );
+}
+
+/** One approved, sent first step to each recipient, in order. */
+async function sendSequence(
+  context: Awaited<ReturnType<typeof setUp>>,
+  mailboxId: string,
+  recipients: readonly string[],
+) {
+  const { sequenceId } = await prepareApproved(context, mailboxId, recipients);
   return {
-    sequenceId: seq.id,
-    deliveries: z.array(OutboundDelivery).parse(
-      await ownerCall("outbound.delivery.list", { sequenceId: seq.id }),
-    ),
+    sequenceId,
+    deliveries: await dispatch(context, sequenceId, recipients.length),
   };
 }
 
@@ -434,8 +458,15 @@ test(
       assert.equal(connection.hasWebhookSecret, true);
       assert.equal(connection.webhookMode, "auto");
       assert.deepEqual(
-        connection.discovery?.inboxes.items.map((inbox) => inbox.email),
-        [OUT_INBOX, REPLY_INBOX, OTHER_INBOX],
+        connection.discovery?.inboxes.items.map((inbox) => [
+          inbox.inboxId,
+          inbox.email,
+        ]),
+        [
+          [OUT_INBOX, OUT_INBOX],
+          [REPLY_INBOX_ID, REPLY_INBOX],
+          [OTHER_INBOX, OTHER_INBOX],
+        ],
       );
       // The provider was told to deliver to this workspace's own address.
       assert.equal(provider.webhooks.length, 1);
@@ -481,6 +512,22 @@ test(
         "INVALID_INPUT",
         /not available to you/,
       );
+      // Nor replace the signing secret, which would let them sign deliveries
+      // into the mailbox above; nor re-register the webhook.
+      const forged = `whsec_${Buffer.alloc(24, 3).toString("base64")}`;
+      for (const [name, extra] of [
+        ["workspace.email.connection.setWebhookSecret", { webhookSecret: forged }],
+        ["workspace.email.connection.provisionWebhook", {}],
+      ] as const)
+        await expectActionError(
+          call(platform, second)(name, {
+            id: connection.id,
+            expectedVersion: connection.version,
+            ...extra,
+          }),
+          "FORBIDDEN",
+          /API key/,
+        );
       // One provider inbox feeds one mailbox.
       await expectActionError(
         ownerCall("inbox.mailbox.configureWebhook", {
@@ -498,7 +545,7 @@ test(
           name: "Both",
           provider: "agentmail",
           email: REPLY_INBOX,
-          providerInboxId: REPLY_INBOX,
+          providerInboxId: REPLY_INBOX_ID,
           emailConnectionId: connection.id,
           apiKey: LEGACY_KEY,
         }),
@@ -713,6 +760,18 @@ test(
         null,
       );
 
+      // Nor does a bounce that names no inbox at all.
+      const anonymous = await post(
+        signed(hookPath, {
+          event_type: "message.bounced",
+          event_id: "evt_bounce_no_inbox",
+          bounce: { type: "Permanent", message_id: toBounce.providerMessageId },
+        }),
+      );
+      assert.deepEqual(anonymous.body.consumers, [
+        { consumer: "outbound", outcome: "unmatched" },
+      ]);
+
       const bounce = {
         event_type: "message.bounced",
         event_id: "evt_bounce_1",
@@ -807,7 +866,7 @@ test(
           name: "Hello",
           provider: "agentmail",
           email: REPLY_INBOX,
-          providerInboxId: REPLY_INBOX,
+          providerInboxId: REPLY_INBOX_ID,
           emailConnectionId: connection.id,
         }),
       );
@@ -828,10 +887,22 @@ test(
       assert.equal(provider.sends().length, before + 1);
       const inboxSend = provider.sends().at(-1)!;
       assert.equal(inboxSend.authorization, `Bearer ${CONNECTION_KEY}`);
+      // The provider is addressed by its own inbox ID; sending policy and the
+      // ledger were given the mailbox's address, not that opaque ID.
       assert.equal(
         inboxSend.path,
-        `/v0/inboxes/${encodeURIComponent(REPLY_INBOX)}/messages/send`,
+        `/v0/inboxes/${REPLY_INBOX_ID}/messages/send`,
       );
+      const [ledger] = await platform.db
+        .select({ fromAddress: emailDispatches.fromAddress })
+        .from(emailDispatches)
+        .where(
+          and(
+            eq(emailDispatches.organizationId, organizationId),
+            eq(emailDispatches.sourceRecordId, composed.id),
+          ),
+        );
+      assert.equal(ledger?.fromAddress, REPLY_INBOX);
       assert.equal(
         InboxThreadDetail.parse(
           await ownerCall("inbox.thread.get", { id: composed.threadId }),
@@ -900,7 +971,27 @@ test(
     const { platform, organizationId, owner, provider, inboxKey } = context;
     const ownerCall = call(platform, owner);
     try {
+      // Until the connection has a webhook, a mailbox is not moved to it:
+      // linking erases the mailbox's own signing secret.
+      const unready = EmailConnectionView.parse(
+        await ownerCall("workspace.email.connection.connect", {
+          provider: "agentmail",
+          apiKey: CONNECTION_KEY,
+        }),
+      );
+      await expectActionError(
+        ownerCall("inbox.mailbox.configureWebhook", {
+          name: "Too early",
+          provider: "agentmail",
+          email: OUT_INBOX,
+          providerInboxId: OUT_INBOX,
+          emailConnectionId: unready.id,
+        }),
+        "INVALID_INPUT",
+        /webhook/,
+      );
       const connection = await connectAndProvision(platform, owner);
+      assert.equal(connection.id, unready.id);
       const hookPath = `/webhooks/email/agentmail/${connection.id}`;
       const hook = createEmailConnectionWebhookHandler({
         db: platform.db,
@@ -950,6 +1041,7 @@ test(
           event_type: "message.bounced",
           event_id: "evt_cross_1",
           bounce: {
+            inbox_id: "legacy@out2.acme.test",
             type: "Permanent",
             message_id: legacySent.deliveries[0]!.providerMessageId,
           },
@@ -969,6 +1061,64 @@ test(
           ["marketing_all"],
         ),
         null,
+      );
+
+      // A bounce notice that arrives as mail in a linked mailbox is evidence
+      // about that connection's own mail only: naming the legacy delivery's
+      // Message-ID suppresses nobody.
+      const linkedInbox = InboxResult.parse(
+        await ownerCall("inbox.mailbox.configureWebhook", {
+          name: "Linked",
+          provider: "agentmail",
+          email: OUT_INBOX,
+          providerInboxId: OUT_INBOX,
+          emailConnectionId: connection.id,
+        }),
+      );
+      const legacyMessageId =
+        legacySent.deliveries[0]!.internetMessageId ??
+        legacySent.deliveries[0]!.providerMessageId!;
+      const notice = await hook(
+        signed(hookPath, {
+          type: "event",
+          event_type: "message.received",
+          event_id: "evt_dsn_1",
+          message: {
+            inbox_id: OUT_INBOX,
+            thread_id: "thd_dsn_1",
+            message_id: "<dsn-1@mail.example.net>",
+            timestamp: new Date().toISOString(),
+            from: "Mail Delivery Subsystem <mailer-daemon@mail.example.net>",
+            to: [OUT_INBOX],
+            subject: "Undelivered Mail Returned to Sender",
+            text: "The address was not found.",
+            in_reply_to: legacyMessageId,
+            references: [legacyMessageId],
+          },
+        }),
+        "agentmail",
+        connection.id,
+      );
+      assert.equal(notice.status, 200);
+      await drainEvents(platform);
+      assert.equal(
+        await findActiveSuppression(
+          platform.db,
+          organizationId,
+          "old@prospects.test",
+          ["marketing_all"],
+        ),
+        null,
+      );
+      // It is still mail that answers the sequence, so it stops it, as any
+      // reply does. It is not recorded as a bounce.
+      assert.equal(
+        OutboundEnrollment.parse(
+          await ownerCall("outbound.enrollment.get", {
+            id: legacySent.deliveries[0]!.enrollmentId,
+          }),
+        ).status,
+        "halted_reply",
       );
 
       /* ---- The legacy outbound webhook still records it ---- */
@@ -1043,15 +1193,6 @@ test(
       );
       // And a linked mailbox cannot be reached through the per-mailbox route:
       // it holds no secret of its own.
-      const linkedInbox = InboxResult.parse(
-        await ownerCall("inbox.mailbox.configureWebhook", {
-          name: "Linked",
-          provider: "agentmail",
-          email: OUT_INBOX,
-          providerInboxId: OUT_INBOX,
-          emailConnectionId: connection.id,
-        }),
-      );
       const viaWrongRoute = await legacyInboxHook(
         signed(
           `/api/inbox/email/agentmail/${linkedInbox.id}`,
@@ -1064,6 +1205,12 @@ test(
         linkedInbox.id,
       );
       assert.equal(viaWrongRoute.status, 401);
+
+      /* ---- A step approved for one key is not sent with another ---- */
+      // Prepared and approved while the mailbox held its own key...
+      const approvedEarlier = await prepareApproved(context, legacyBox.id, [
+        "queued@prospects.test",
+      ]);
 
       /* ---- Moving a legacy mailbox to the connection erases its copy ---- */
       const moved = OutboundMailboxView.parse(
@@ -1081,6 +1228,13 @@ test(
       assert.equal(moved.emailConnectionId, connection.id);
       assert.equal(moved.hasApiKey, false);
       assert.equal(moved.credentialVersion, legacyBox.credentialVersion + 1);
+      // ...so after the move it is refused, not sent with the connection's
+      // key, and needs preparing and approving again.
+      const sendsBeforeMove = provider.sends().length;
+      const stale = await dispatch(context, approvedEarlier.sequenceId, 1);
+      assert.equal(provider.sends().length, sendsBeforeMove);
+      assert.equal(stale[0]?.status, "blocked");
+      assert.equal(stale[0]?.blockReason, "mailbox_credential_changed");
       const movedSent = await sendSequence(context, legacyBox.id, [
         "new@prospects.test",
       ]);

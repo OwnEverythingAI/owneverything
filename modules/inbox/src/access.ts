@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   ActionError,
+  describeEmailConnection,
   isManagedAgent,
   requireManagedAgent,
   requireWorkspaceMember,
@@ -208,6 +209,22 @@ export const canSendFromMailbox = (m: typeof mailboxes.$inferSelect) =>
     ? !!m.credential
     : !!m.emailConnectionId || !!m.apiKeyEncrypted;
 
+/**
+ * False for a mailbox whose workspace email connection was disconnected or no
+ * longer has a key. What a person is shown and what they may approve follow
+ * it; the worker still claims such a mailbox's queued replies, to cancel them
+ * with the reason instead of leaving them queued.
+ */
+export async function mailboxConnectionUsable(
+  m: typeof mailboxes.$inferSelect,
+  c: ActionContext,
+): Promise<boolean> {
+  if (!m.emailConnectionId) return true;
+  return (
+    (await describeEmailConnection(c.tx, c.organizationId, m.emailConnectionId))
+      ?.usable === true
+  );
+}
 export async function active(
   m: typeof mailboxes.$inferSelect,
   c: ActionContext,
@@ -223,13 +240,15 @@ export async function active(
 export const mailboxRecord = (
   m: typeof mailboxes.$inferSelect,
   userId: string,
+  /** From `mailboxConnectionUsable`: false once its connection is gone. */
+  connectionUsable = true,
 ) =>
   MailboxRecord.parse({
     ...m,
     aliases: m.aliasesJson ?? [],
     hasWebhookSecret: !!m.webhookSecretEncrypted,
     hasApiKey: !!m.apiKeyEncrypted,
-    connected: hasMailboxCredentials(m),
+    connected: hasMailboxCredentials(m) && connectionUsable,
     canManage: m.ownerId === userId,
   });
 export async function changed(

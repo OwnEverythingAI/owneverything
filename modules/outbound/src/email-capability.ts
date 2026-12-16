@@ -133,6 +133,16 @@ export const outboundEmailCapability: WebEmailCapability = {
   async status(actions, mailbox) {
     const { box, sender } = await load(actions, mailbox.address);
     const checks = senderChecks(actions, sender);
+    // Sending works without it, but nothing would stop a sequence: bounces,
+    // complaints and replies all arrive on the connection's webhook.
+    if (!mailbox.webhookReady)
+      checks.push({
+        id: "webhook",
+        label: "Webhook not set up",
+        state: "pending",
+        detail:
+          "Bounces, complaints and replies cannot reach this workspace until the webhook is set up.",
+      });
     if (box && box.emailConnectionId === mailbox.connectionId)
       return {
         state: "on",

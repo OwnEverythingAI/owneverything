@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import {
   InboxProviderPort,
   InboxSyncPage,
+  MailAddress,
   OutboundEmail,
   type EmailOutbound,
 } from "@owneverything/contracts";
@@ -284,12 +285,29 @@ export async function runInboxOnce(
           replyToProviderMessageId: null,
           idempotencyKey: `reply:${r.id}:v${r.version}`,
         });
+        // `from` is how the provider addresses the inbox. When that is the
+        // provider's own ID and not an address, sending policy is still
+        // judged on the mailbox's address, or it would see no domain at all.
+        const opaqueInbox =
+          isAgentMail &&
+          !!m.providerInboxId &&
+          !MailAddress.safeParse(m.providerInboxId).success;
+        if (opaqueInbox && !m.email) {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            error: "The mailbox has no sender address",
+          });
+          return true;
+        }
         const outcome = await dispatchOutboundEmail({
           db: platform.db,
           ports: platform.ports,
           organizationId,
           sourceModule: "inbox",
           sourceRecordId: r.id,
+          ...(opaqueInbox && m.email ? { senderAddress: m.email } : {}),
           senderKey: `inbox:${m.id}`,
           approvedBy: r.approvedBy,
           credentials: { apiKey },

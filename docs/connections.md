@@ -52,7 +52,8 @@ at the top of **Outbound → Mailboxes** and **Inbox → Connections**:
 3. **Tick what the mailbox is used for** and choose **Set up mailbox**:
    - *Receive replies in Inbox* creates an Inbox mailbox linked to the
      connection. A reply to an Outbound sequence stops it when the sequence
-     has stop on reply turned on.
+     has stop on reply turned on. It is offered once the connection's webhook
+     is set up, so mail always has somewhere to arrive.
    - *Outbound 1:1 sequences* registers the `outbound_1to1` sender when there
      is none, links or creates the Outbound mailbox and runs the DNS preflight.
      A root domain is used only after you confirm it is kept for outreach.
@@ -77,19 +78,24 @@ to those three events only, and paste its `whsec_…` signing secret. The server
 never changes or deletes a webhook it did not register; when one already
 delivers to the same address it reports a conflict and leaves it alone.
 
-**Who can do what.** Connecting, registering the webhook and disconnecting
-need a workspace owner; agents and Personal AI Connections cannot call them.
-An Inbox mailbox stays private to the person who links it: only a member who
-pasted the account's key themselves can point a mailbox at the connection, and
-one provider inbox feeds one mailbox. Another owner pastes the same key to
-become a key holder, or is given access to the mailbox by its owner.
+**Who can do what.** Connecting and disconnecting need a workspace owner;
+agents and Personal AI Connections cannot call them. Two things need more than
+being an owner, because both give access to an account's mail: setting up the
+webhook (whoever holds the signing secret can sign deliveries) and pointing an
+Inbox mailbox at the connection. Only a member who pasted the account's key
+themselves can do either, and one provider inbox feeds one mailbox. Another
+owner pastes the same key to become a key holder, or is given access to the
+mailbox by its owner.
 
 **Changing a key or disconnecting.** A connection keeps the key it was made
 with. To change it, connect the new key and set each mailbox up again in the
-card. Disconnecting erases the key and the signing secret, removes the webhook
-the server registered, and stops linked mailboxes from sending and receiving
-until they are linked to another connection: Outbound pauses the enrollment
-and Inbox blocks the reply rather than sending without a credential.
+card. A sequence step that was prepared before its mailbox moved to another
+connection is refused rather than sent with the new key; prepare and approve
+it again. Disconnecting erases the key and the signing secret, removes the
+webhook the server registered, and stops linked mailboxes from sending and
+receiving until they are linked to another connection: Outbound pauses the
+enrollment and Inbox blocks the reply rather than sending without a
+credential.
 
 **Earlier setups keep working.** `POST /webhooks/email/outbound` with the
 Outbound app's signing secret, `POST /api/inbox/email/:provider/:mailboxId`

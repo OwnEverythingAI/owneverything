@@ -378,6 +378,98 @@ test("this workspace's own webhook is found and reused, and brought up to date",
   assert.ok(seen.every((request) => request.method === "GET"));
 });
 
+test("the provider's own answer about a webhook is what counts, and it must show the change", async () => {
+  const ensure = () =>
+    account().ensureWebhook({
+      credentials,
+      url: URL_OURS,
+      eventTypes: EVENTS,
+      clientId: CLIENT,
+    });
+  const listed = {
+    body: { webhooks: [{ webhook_id: "wh_ours", url: URL_OURS, client_id: CLIENT }] },
+  };
+  const detail = (overrides: Record<string, unknown>) => ({
+    body: {
+      webhook_id: "wh_ours",
+      url: URL_OURS,
+      secret: SECRET,
+      enabled: true,
+      client_id: CLIENT,
+      event_types: EVENTS,
+      ...overrides,
+    },
+  });
+
+  // An extra subscription, such as mail flagged as spam, is removed.
+  route = (request) => {
+    if (pathOf(request) === "/v0/webhooks") return listed;
+    if (request.method === "GET")
+      return detail({ event_types: [...EVENTS, "message.received.spam"] });
+    return detail({});
+  };
+  const trimmed = await ensure();
+  assert.ok(trimmed.ok);
+  assert.deepEqual(trimmed.eventTypes, EVENTS);
+  assert.deepEqual(
+    seen.find((request) => request.method === "PATCH")?.body,
+    { event_types: EVENTS },
+  );
+
+  // The list said unrestricted; the webhook itself says otherwise.
+  seen = [];
+  route = (request) =>
+    pathOf(request) === "/v0/webhooks"
+      ? listed
+      : detail({ inbox_ids: ["only@example.test"] });
+  assert.deepEqual(await ensure(), { ok: false, code: "webhook_conflict" });
+  assert.ok(seen.every((request) => request.method === "GET"));
+
+  // The webhook itself carries somebody else's name.
+  route = (request) =>
+    pathOf(request) === "/v0/webhooks"
+      ? listed
+      : detail({ client_id: "someone-else" });
+  assert.deepEqual(await ensure(), { ok: false, code: "webhook_conflict" });
+
+  // Asked for one webhook, answered about another, or at another address.
+  for (const wrong of [
+    { webhook_id: "wh_other" },
+    { url: "https://elsewhere.example.test/hook" },
+  ]) {
+    route = (request) =>
+      pathOf(request) === "/v0/webhooks" ? listed : detail(wrong);
+    assert.deepEqual(await ensure(), { ok: false, code: "invalid_response" });
+  }
+
+  // A change that the answer does not show was not made.
+  for (const unchanged of [
+    { event_types: ["message.received"] },
+    { enabled: false },
+    { inbox_ids: ["narrowed@example.test"] },
+  ]) {
+    route = (request) => {
+      if (pathOf(request) === "/v0/webhooks") return listed;
+      if (request.method === "GET")
+        return detail({ enabled: false, event_types: ["message.received"] });
+      return detail(unchanged);
+    };
+    const result = await ensure();
+    assert.equal(result.ok, false, JSON.stringify(unchanged));
+  }
+
+  // A created webhook must be the one that was asked for.
+  for (const wrong of [
+    { url: "https://elsewhere.example.test/hook" },
+    { event_types: ["message.received"] },
+    { pod_ids: ["pod_1"] },
+  ]) {
+    route = (request) =>
+      request.method === "GET" ? { body: { webhooks: [] } } : detail(wrong);
+    assert.deepEqual(await ensure(), { ok: false, code: "invalid_response" });
+  }
+});
+
 test("a webhook somebody else made is never changed, duplicated or adopted", async () => {
   const mutated = () =>
     seen.some((request) => request.method !== "GET");
