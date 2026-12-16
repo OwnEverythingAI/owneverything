@@ -12,6 +12,7 @@ import {
   dispatchEmailWithTransport,
   dispatchOutboundEmail,
   getEmailOutboundProvider,
+  lockEmailConnectionForSend,
   readEmailConnectionApiKey,
   type ActionRuntime,
   type Db,
@@ -308,6 +309,44 @@ export async function runInboxOnce(
           sourceModule: "inbox",
           sourceRecordId: r.id,
           ...(opaqueInbox && m.email ? { senderAddress: m.email } : {}),
+          // Inside the transaction that claims the send: the mailbox must
+          // still be linked and credentialed as it was when the key was read,
+          // and a linked connection must still have its key. The connection
+          // row is share-locked until the claim commits, so a disconnect
+          // cannot land while the claim waits on another lock.
+          beforeClaimCheck: async (tx) => {
+            const [current] = await tx
+              .select({
+                emailConnectionId: mailboxes.emailConnectionId,
+                credentialVersion: mailboxes.credentialVersion,
+                enabled: mailboxes.enabled,
+              })
+              .from(mailboxes)
+              .where(
+                and(
+                  eq(mailboxes.organizationId, organizationId),
+                  eq(mailboxes.id, m.id),
+                ),
+              )
+              .for("share");
+            if (
+              !current ||
+              !current.enabled ||
+              current.emailConnectionId !== m.emailConnectionId ||
+              current.credentialVersion !== m.credentialVersion
+            )
+              return { ok: false, reason: "mailbox_credential_changed" };
+            if (
+              current.emailConnectionId &&
+              !(await lockEmailConnectionForSend(
+                tx,
+                organizationId,
+                current.emailConnectionId,
+              ))
+            )
+              return { ok: false, reason: "credential_unavailable" };
+            return { ok: true };
+          },
           senderKey: `inbox:${m.id}`,
           approvedBy: r.approvedBy,
           credentials: { apiKey },

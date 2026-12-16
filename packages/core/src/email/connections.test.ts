@@ -92,6 +92,12 @@ test("a provider inbox is a mailbox's inbox only when the provider says so, or i
     isConnectionInbox(connection, "team@outreach.example.test", "sales@outreach.example.test"),
     false,
   );
+  // An address the provider listed has one inbox, the listed one. The
+  // address standing in for its ID would match no event the provider sends.
+  assert.equal(
+    isConnectionInbox(connection, "sales@outreach.example.test", "sales@outreach.example.test"),
+    false,
+  );
   // Not listed, or listed without an address: only the address itself is its own inbox.
   assert.ok(isConnectionInbox({ inboxes: [] }, "New@Example.test", "new@example.test"));
   assert.equal(isConnectionInbox({ inboxes: [] }, "inbox_9", "new@example.test"), false);

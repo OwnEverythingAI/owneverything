@@ -148,12 +148,14 @@ Option 3, with a host-owned card.
    any unreadable credential, and Inbox blocks the reply. Outbound checks the
    link and the credential version again under the mailbox row lock when it
    claims the send, with the connection row share-locked so a disconnect
-   cannot land before the claim commits; Inbox checks the connection in its
-   final authorization. A mailbox is linked only to the provider inbox of its
-   own address: the pair the provider listed for the key, or an inbox ID that
-   is the address itself. The check runs on every change of connection, inbox
-   or address, so mail judged by policy for one address cannot leave from
-   another inbox of the account. A mailbox has one source for its secrets:
+   cannot land before the claim commits; Inbox makes the same checks inside
+   the transaction that claims its send. A mailbox is linked only to the
+   provider inbox of its own address: the inbox the provider listed for that
+   address, by that inbox's own ID, or, when the provider listed none, an ID
+   that is the address itself. The check runs on every change of connection,
+   inbox or address, so mail judged by policy for one address cannot leave
+   from another inbox of the account, and a mailbox is never linked under an
+   ID the provider's events would not name. A mailbox has one source for its secrets:
    linking erases its own, and supplying both is refused. An Inbox mailbox is
    linked only once the connection has a webhook secret, so a working mailbox
    is not left with nowhere for its mail to arrive. A mailbox whose connection
@@ -212,7 +214,12 @@ We accept these limits:
   own listing between them; the lease makes that one request at a time per
   connection, and a duplicate would only deliver events twice, which every
   consumer absorbs. A lease taken by a request that is then refused before
-  its handler runs is released by expiry, after a minute.
+  its handler runs is released by expiry, after a minute. A client that
+  reuses one retry key at the same moment for two different connections can
+  have one request refused after its webhook was created; that webhook
+  carries this workspace's name for its own connection and is adopted by the
+  connection's next registration. Closing that fully needs the retry key
+  reserved before any provider call, which is the runtime's to add.
 - **An Outbound mailbox that keeps its own key is as before:** replacing that
   key does not invalidate steps already approved. Only a change of connection
   or provider inbox does.

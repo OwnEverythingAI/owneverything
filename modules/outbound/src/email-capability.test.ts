@@ -255,6 +255,29 @@ test("what already exists is reused: a sender is not registered twice and a mail
   ]);
 });
 
+test("a mailbox linked to another inbox of the connection is not wired for this one", async () => {
+  const address = "alex@out1.example.test";
+  const { actions, writes } = client({
+    senders: [sender(address, { status: "active", dnsStatus: dns(true, []) })],
+    boxes: [
+      box(address, { emailConnectionId: CONNECTION, providerInboxId: address }),
+    ],
+  });
+  // The provider knows this address's inbox by its own ID.
+  const mailbox = { ...mailboxFor(address), inboxId: "inbox_0001" };
+  assert.equal(
+    (await outboundEmailCapability.status(actions, mailbox)).state,
+    "off",
+  );
+  await outboundEmailCapability.enable(actions, mailbox, {});
+  assert.deepEqual(writes()[0]?.input, {
+    id: BOX,
+    expectedVersion: 3,
+    providerInboxId: "inbox_0001",
+    emailConnectionId: CONNECTION,
+  });
+});
+
 test("failing DNS and a paused sender are shown, and only an owner is offered the fix", async () => {
   const address = "alex@out1.example.test";
   const failing = sender(address, {

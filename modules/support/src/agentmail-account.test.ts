@@ -501,6 +501,19 @@ test("the provider's own answer about a webhook is what counts, and it must show
       request.method === "GET" ? { body: { webhooks: [] } } : detail(wrong);
     assert.deepEqual(await ensure(), { ok: false, code: "invalid_response" });
   }
+  // A create answer without the signing secret is read back for it.
+  seen = [];
+  route = (request) => {
+    if (request.method === "POST") return detail({ secret: undefined });
+    return pathOf(request) === "/v0/webhooks"
+      ? { body: { webhooks: [] } }
+      : detail({});
+  };
+  const readBack = await ensure();
+  assert.ok(readBack.ok);
+  assert.equal(readBack.secret, SECRET);
+  assert.equal(seen.at(-1)?.path, "/v0/webhooks/wh_ours");
+
   // A create answer that leaves the events unsaid is checked by reading the
   // webhook back, and accepted only when that states them.
   for (const [readBack, ok] of [

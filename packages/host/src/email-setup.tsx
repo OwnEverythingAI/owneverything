@@ -153,7 +153,13 @@ function EmailSetupCard({
     if (!connection) return null;
     const chosen = inboxes.find((inbox) => inbox.inboxId === inboxChoice);
     const address = (chosen?.address ?? manualAddress).trim().toLowerCase();
-    const inboxId = chosen?.inboxId ?? (manualInboxId.trim() || address);
+    // A typed address the provider listed is that inbox: its own ID is used,
+    // because events name the inbox by ID and nothing else would match them.
+    const known = chosen
+      ? undefined
+      : inboxes.find((inbox) => inbox.address === address);
+    const inboxId =
+      chosen?.inboxId ?? known?.inboxId ?? (manualInboxId.trim() || address);
     if (!looksLikeAddress(address) || !inboxId) return null;
     return {
       connectionId: connection.id,

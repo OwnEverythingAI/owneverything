@@ -227,9 +227,10 @@ export interface EmailConnectionSummary {
 /**
  * True when `providerInboxId` is the provider's inbox for `address` on this
  * connection. Sending policy judges the address while the provider is
- * addressed by the inbox ID, so the two must be one inbox: either the provider
- * listed that pair, or the ID is the address itself. Anything else would let
- * mail approved for one address leave from another inbox of the account.
+ * addressed by the inbox ID, and events name the inbox by that ID, so the two
+ * must be one inbox. When the provider listed an inbox for the address, only
+ * that inbox's own ID will do. When it listed none, the ID must be the address
+ * itself, and must not be an inbox the provider listed for another address.
  */
 export function isConnectionInbox(
   connection: Pick<EmailConnectionSummary, "inboxes">,
@@ -239,11 +240,15 @@ export function isConnectionInbox(
   const id = providerInboxId.trim().toLowerCase();
   const wanted = address.trim().toLowerCase();
   if (!id || !wanted) return false;
+  const forAddress = connection.inboxes.filter(
+    (inbox) => inbox.email?.toLowerCase() === wanted,
+  );
+  if (forAddress.length > 0)
+    return forAddress.some((inbox) => inbox.inboxId.toLowerCase() === id);
   const listed = connection.inboxes.find(
     (inbox) => inbox.inboxId.toLowerCase() === id,
   );
-  // The provider's own word wins when it has one for this inbox.
-  if (listed?.email) return listed.email.toLowerCase() === wanted;
+  if (listed?.email) return false;
   return id === wanted;
 }
 

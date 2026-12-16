@@ -922,6 +922,20 @@ test(
       );
 
       /* ---- Inbox replies from a linked mailbox use the connection's key ---- */
+      // The provider lists this address under its own inbox ID. The address
+      // standing in for that ID is refused: events name the inbox by ID, so
+      // a mailbox linked by address would receive nothing.
+      await expectActionError(
+        ownerCall("inbox.mailbox.configureWebhook", {
+          name: "By address",
+          provider: "agentmail",
+          email: REPLY_INBOX,
+          providerInboxId: REPLY_INBOX,
+          emailConnectionId: connection.id,
+        }),
+        "INVALID_INPUT",
+        /not the inbox of this mailbox's address/,
+      );
       const replyBox = InboxResult.parse(
         await ownerCall("inbox.mailbox.configureWebhook", {
           name: "Hello",

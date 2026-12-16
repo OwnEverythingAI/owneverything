@@ -70,6 +70,14 @@ async function load(actions: ActionClient, address: string) {
   };
 }
 
+/** Linked to this connection, and to this inbox of it. */
+const linkedTo = (
+  box: OutboundMailboxView,
+  mailbox: { connectionId: string; inboxId: string },
+) =>
+  box.emailConnectionId === mailbox.connectionId &&
+  box.providerInboxId?.toLowerCase() === mailbox.inboxId.toLowerCase();
+
 async function verifyDns(actions: ActionClient, sender: EmailSender) {
   await actions.execute(
     "workspace.email.sender.verifyDns",
@@ -143,7 +151,7 @@ export const outboundEmailCapability: WebEmailCapability = {
         detail:
           "Bounces, complaints and replies cannot reach this workspace until the webhook is set up.",
       });
-    if (box && box.emailConnectionId === mailbox.connectionId)
+    if (box && linkedTo(box, mailbox))
       return {
         state: "on",
         detail: box.enabled
@@ -200,7 +208,7 @@ export const outboundEmailCapability: WebEmailCapability = {
       );
     }
     if (box) {
-      if (box.emailConnectionId !== mailbox.connectionId)
+      if (!linkedTo(box, mailbox))
         await actions.execute(
           "outbound.mailbox.update",
           {

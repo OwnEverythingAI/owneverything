@@ -498,7 +498,10 @@ export function agentMailAccount(
               ? "invalid_response"
               : external(detail.code),
         };
-      if (!confirmed(detail.detail)) {
+      if (
+        !confirmed(detail.detail) ||
+        !EmailWebhookSigningSecret.safeParse(detail.detail.secret).success
+      ) {
         if (
           detail.detail.enabled === false ||
           (detail.detail.event_types != null &&
