@@ -11,6 +11,22 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.7.3] - 2026-12-16
+
+### Fixed
+
+- **AgentMail inbound webhook parsing (Inbox and Support).** Accept `from_` as
+  either a string or a string array (matching live AgentMail `message.received`
+  webhooks), accept explicit `null` values on optional fields across AgentMail,
+  Resend, and Cloudflare payloads, fall back past blank `from`/`text` strings
+  to `from_`/`preview`, deduplicate and cap merged recipient lists at 100
+  entries, and support Resend `received_for` as a fallback inbox and routing
+  address.
+- **Sanitized email webhook logging.** Emit best-effort structured JSON logs
+  (HTTP status, outcome, allowlisted event type, per-consumer outcomes, and Zod
+  field paths/codes only—never secrets or message content) for Inbox, Workspace
+  Email Connection, Outbound, and Support webhook deliveries.
+
 ## [0.7.2] - 2026-12-15
 
 ### Added
@@ -861,7 +877,8 @@ settings and mailbox rows are unchanged. Migrations: core `0027`, Outbound
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.2...HEAD
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.3...HEAD
+[0.7.3]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.2...v0.7.3
 [0.7.2]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.6.0...v0.7.0
