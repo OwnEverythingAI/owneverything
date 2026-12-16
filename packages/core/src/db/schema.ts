@@ -12,6 +12,7 @@ import {
   emailDispatches,
   emailSenders,
 } from "../workspace/email-dispatch-schema.ts";
+import { workspaceEmailConnections } from "../workspace/email-connection-schema.ts";
 import { workspaceExternalLinks } from "../workspace/external-links-schema.ts";
 import { notificationPreferences, workspaceNotifications } from "../workspace/notification-schema.ts";
 import { workspaceNotificationDeliveries } from "../workspace/notification-delivery-schema.ts";
@@ -80,6 +81,7 @@ export const coreSchema = {
   emailSenders,
   emailDispatches,
   emailBarrierClears,
+  workspaceEmailConnections,
   workspaceNotifications,
   notificationPreferences,
   workspaceNotificationDeliveries,

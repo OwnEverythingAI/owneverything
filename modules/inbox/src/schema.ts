@@ -10,6 +10,7 @@ import {
   foreignKey,
   index,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import type { InboxCursor, MailboxAliasRule } from "@owneverything/contracts";
 const org = () => text("organization_id").notNull();
 export const mailboxes = pgTable(
@@ -36,6 +37,11 @@ export const mailboxes = pgTable(
     providerInboxId: text("provider_inbox_id"),
     webhookSecretEncrypted: text("webhook_secret_encrypted"),
     apiKeyEncrypted: text("api_key_encrypted"),
+    /**
+     * The workspace email connection (ADR 0089) this mailbox receives and
+     * sends through. A linked mailbox stores no secret of its own.
+     */
+    emailConnectionId: uuid("email_connection_id"),
     aliasesJson: jsonb("aliases_json")
       .$type<MailboxAliasRule[]>()
       .notNull()
@@ -57,6 +63,11 @@ export const mailboxes = pgTable(
   (t) => [
     primaryKey({ columns: [t.organizationId, t.id] }),
     index("inbox_mailbox_owner").on(t.organizationId, t.ownerId),
+    // One mailbox per provider inbox on a connection: a second one would hand
+    // a private mailbox's future mail to whoever created it (ADR 0036).
+    uniqueIndex("inbox_mailbox_connection_inbox")
+      .on(t.organizationId, t.emailConnectionId, sql`lower(${t.providerInboxId})`)
+      .where(sql`${t.emailConnectionId} is not null`),
   ],
 );
 export const oauthStates = pgTable(

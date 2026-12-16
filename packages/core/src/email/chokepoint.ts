@@ -320,6 +320,13 @@ function computeDispatchPayloadFingerprint(payload: {
 export interface DispatchOutboundEmailInput extends DispatchCommonOptions {
   credentials: Readonly<Record<string, string>>;
   message: OutboundEmail;
+  /**
+   * The address the message is sent from, when `message.from` is a provider's
+   * own inbox ID and not an address. Sending policy, the sender match and the
+   * dispatch ledger use it; the adapter still receives `message.from`. Without
+   * it `message.from` is taken to be the address, as before.
+   */
+  senderAddress?: string;
   expectedProvider?: string;
   overrideAdapter?: EmailOutbound;
 }
@@ -1357,7 +1364,7 @@ export async function dispatchOutboundEmail(
   return runSingleTwoTxDispatch({
     ...input,
     transport: "email.outbound",
-    fromAddress: message.from,
+    fromAddress: input.senderAddress ?? message.from,
     to: message.to,
     subject: message.subject,
     text: message.text,

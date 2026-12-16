@@ -1122,6 +1122,7 @@
       "entities": [],
       "permissions": [],
       "provides": [
+        "email.connection.agentmail",
         "email.outbound"
       ],
       "publishes": [],
@@ -1208,6 +1209,12 @@
         "workspace.customModule.setEnabled",
         "workspace.customModule.update",
         "workspace.email.barrier.clear",
+        "workspace.email.connection.connect",
+        "workspace.email.connection.disconnect",
+        "workspace.email.connection.list",
+        "workspace.email.connection.provisionWebhook",
+        "workspace.email.connection.refresh",
+        "workspace.email.connection.setWebhookSecret",
         "workspace.email.dispatch.list",
         "workspace.email.dispatch.reconcile",
         "workspace.email.sender.list",
@@ -1307,6 +1314,7 @@
         "workspace.customModule.changed",
         "workspace.customRecord.changed",
         "workspace.email.barrier.cleared",
+        "workspace.email.connection.changed",
         "workspace.email.dispatch.uncertain",
         "workspace.email.sender.changed",
         "workspace.email.sender.circuit_breaker_tripped",
@@ -62276,6 +62284,11 @@
             "maxItems": 100,
             "type": "array"
           },
+          "emailConnectionId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "mailboxId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -62602,6 +62615,18 @@
             "maxLength": 254,
             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
             "type": "string"
+          },
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "enabled": {
             "type": "boolean"
@@ -63618,6 +63643,19 @@
                     "null"
                   ]
                 },
+                "emailConnectionId": {
+                  "anyOf": [
+                    {
+                      "format": "uuid",
+                      "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null
+                },
                 "enabled": {
                   "type": "boolean"
                 },
@@ -63706,6 +63744,7 @@
                 "captureSince",
                 "connected",
                 "email",
+                "emailConnectionId",
                 "enabled",
                 "error",
                 "hasApiKey",
@@ -76615,6 +76654,19 @@
           "domainNormalized": {
             "type": "string"
           },
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "emailSenderId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -76706,6 +76758,7 @@
           "createdAt",
           "credentialVersion",
           "domainNormalized",
+          "emailConnectionId",
           "emailSenderId",
           "enabled",
           "fromAddress",
@@ -76754,6 +76807,19 @@
             },
             "domainNormalized": {
               "type": "string"
+            },
+            "emailConnectionId": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
             },
             "emailSenderId": {
               "format": "uuid",
@@ -76846,6 +76912,7 @@
             "createdAt",
             "credentialVersion",
             "domainNormalized",
+            "emailConnectionId",
             "emailSenderId",
             "enabled",
             "fromAddress",
@@ -76875,6 +76942,11 @@
           "apiKey": {
             "maxLength": 8000,
             "minLength": 1,
+            "type": "string"
+          },
+          "emailConnectionId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
           "emailSenderId": {
@@ -76961,6 +77033,19 @@
           "domainNormalized": {
             "type": "string"
           },
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "emailSenderId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -77052,6 +77137,7 @@
           "createdAt",
           "credentialVersion",
           "domainNormalized",
+          "emailConnectionId",
           "emailSenderId",
           "enabled",
           "fromAddress",
@@ -77081,6 +77167,18 @@
               {
                 "maxLength": 8000,
                 "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
                 "type": "string"
               },
               {
@@ -77160,6 +77258,19 @@
           "domainNormalized": {
             "type": "string"
           },
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "emailSenderId": {
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
@@ -77251,6 +77362,7 @@
           "createdAt",
           "credentialVersion",
           "domainNormalized",
+          "emailConnectionId",
           "emailSenderId",
           "enabled",
           "fromAddress",
@@ -79962,6 +80074,11 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "emailConnectionId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "internetMessageId": {
             "maxLength": 998,
             "minLength": 1,
@@ -79983,6 +80100,11 @@
             "maxItems": 101,
             "minItems": 1,
             "type": "array"
+          },
+          "providerInboxId": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
           },
           "providerMessageId": {
             "maxLength": 998,
@@ -132694,6 +132816,2183 @@
       },
       "permission": "email:manage"
     },
+    "workspace.email.connection.connect": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "apiKey": {
+            "maxLength": 500,
+            "minLength": 8,
+            "pattern": "^[\\x21-\\x7e]+$",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "provider": {
+            "enum": [
+              "agentmail"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "apiKey",
+          "provider"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connectedByYou": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "discoveredAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovery": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "domains": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "domain": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "domainId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "missingRecords": {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "status": {
+                              "enum": [
+                                "verified",
+                                "pending",
+                                "failed",
+                                "unknown"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "domain",
+                            "domainId",
+                            "missingRecords",
+                            "status"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 100,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  },
+                  "inboxes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "displayName": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "email": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 254,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "inboxId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "displayName",
+                            "email",
+                            "inboxId"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 300,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "domains",
+                  "inboxes"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "hasWebhookSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastErrorCode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unauthorized",
+                  "missing_permission",
+                  "limit_exceeded",
+                  "rate_limited",
+                  "provider_unavailable",
+                  "invalid_response",
+                  "request_failed",
+                  "invalid_request",
+                  "webhook_conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "enum": [
+              "agentmail"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "error",
+              "disconnected"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "webhookEventTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "webhookMode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "webhookPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookVerifiedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connectedByYou",
+          "createdAt",
+          "discoveredAt",
+          "discovery",
+          "hasApiKey",
+          "hasWebhookSecret",
+          "id",
+          "label",
+          "lastErrorCode",
+          "provider",
+          "status",
+          "updatedAt",
+          "version",
+          "webhookEventTypes",
+          "webhookMode",
+          "webhookPath",
+          "webhookUrl",
+          "webhookVerifiedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.connection.disconnect": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connectedByYou": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "discoveredAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovery": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "domains": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "domain": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "domainId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "missingRecords": {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "status": {
+                              "enum": [
+                                "verified",
+                                "pending",
+                                "failed",
+                                "unknown"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "domain",
+                            "domainId",
+                            "missingRecords",
+                            "status"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 100,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  },
+                  "inboxes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "displayName": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "email": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 254,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "inboxId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "displayName",
+                            "email",
+                            "inboxId"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 300,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "domains",
+                  "inboxes"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "hasWebhookSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastErrorCode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unauthorized",
+                  "missing_permission",
+                  "limit_exceeded",
+                  "rate_limited",
+                  "provider_unavailable",
+                  "invalid_response",
+                  "request_failed",
+                  "invalid_request",
+                  "webhook_conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "enum": [
+              "agentmail"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "error",
+              "disconnected"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "webhookEventTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "webhookMode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "webhookPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookVerifiedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connectedByYou",
+          "createdAt",
+          "discoveredAt",
+          "discovery",
+          "hasApiKey",
+          "hasWebhookSecret",
+          "id",
+          "label",
+          "lastErrorCode",
+          "provider",
+          "status",
+          "updatedAt",
+          "version",
+          "webhookEventTypes",
+          "webhookMode",
+          "webhookPath",
+          "webhookUrl",
+          "webhookVerifiedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.connection.list": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "includeDisconnected": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "connectedByYou": {
+              "type": "boolean"
+            },
+            "createdAt": {
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+              "type": "string"
+            },
+            "discoveredAt": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "discovery": {
+              "anyOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "domains": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "unauthorized",
+                                "missing_permission",
+                                "limit_exceeded",
+                                "rate_limited",
+                                "provider_unavailable",
+                                "invalid_response",
+                                "request_failed",
+                                "invalid_request",
+                                "webhook_conflict"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "items": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "domain": {
+                                "maxLength": 253,
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "domainId": {
+                                "maxLength": 320,
+                                "minLength": 1,
+                                "type": "string"
+                              },
+                              "missingRecords": {
+                                "maximum": 100,
+                                "minimum": 0,
+                                "type": "integer"
+                              },
+                              "status": {
+                                "enum": [
+                                  "verified",
+                                  "pending",
+                                  "failed",
+                                  "unknown"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "domain",
+                              "domainId",
+                              "missingRecords",
+                              "status"
+                            ],
+                            "type": "object"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "status": {
+                          "enum": [
+                            "ok",
+                            "error"
+                          ],
+                          "type": "string"
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "items",
+                        "status",
+                        "truncated"
+                      ],
+                      "type": "object"
+                    },
+                    "inboxes": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "code": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "unauthorized",
+                                "missing_permission",
+                                "limit_exceeded",
+                                "rate_limited",
+                                "provider_unavailable",
+                                "invalid_response",
+                                "request_failed",
+                                "invalid_request",
+                                "webhook_conflict"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "items": {
+                          "items": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "displayName": {
+                                "anyOf": [
+                                  {
+                                    "maxLength": 200,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "email": {
+                                "anyOf": [
+                                  {
+                                    "maxLength": 254,
+                                    "type": "string"
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              },
+                              "inboxId": {
+                                "maxLength": 320,
+                                "minLength": 1,
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "displayName",
+                              "email",
+                              "inboxId"
+                            ],
+                            "type": "object"
+                          },
+                          "maxItems": 300,
+                          "type": "array"
+                        },
+                        "status": {
+                          "enum": [
+                            "ok",
+                            "error"
+                          ],
+                          "type": "string"
+                        },
+                        "truncated": {
+                          "type": "boolean"
+                        }
+                      },
+                      "required": [
+                        "code",
+                        "items",
+                        "status",
+                        "truncated"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "domains",
+                    "inboxes"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hasApiKey": {
+              "type": "boolean"
+            },
+            "hasWebhookSecret": {
+              "type": "boolean"
+            },
+            "id": {
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            },
+            "lastErrorCode": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "unauthorized",
+                    "missing_permission",
+                    "limit_exceeded",
+                    "rate_limited",
+                    "provider_unavailable",
+                    "invalid_response",
+                    "request_failed",
+                    "invalid_request",
+                    "webhook_conflict"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provider": {
+              "enum": [
+                "agentmail"
+              ],
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "active",
+                "error",
+                "disconnected"
+              ],
+              "type": "string"
+            },
+            "updatedAt": {
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+              "type": "string"
+            },
+            "version": {
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991,
+              "type": "integer"
+            },
+            "webhookEventTypes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "webhookMode": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "auto",
+                    "manual"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "webhookPath": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "webhookUrl": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "webhookVerifiedAt": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "connectedByYou",
+            "createdAt",
+            "discoveredAt",
+            "discovery",
+            "hasApiKey",
+            "hasWebhookSecret",
+            "id",
+            "label",
+            "lastErrorCode",
+            "provider",
+            "status",
+            "updatedAt",
+            "version",
+            "webhookEventTypes",
+            "webhookMode",
+            "webhookPath",
+            "webhookUrl",
+            "webhookVerifiedAt"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "permission": "email:read"
+    },
+    "workspace.email.connection.provisionWebhook": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connection": {
+            "additionalProperties": false,
+            "properties": {
+              "connectedByYou": {
+                "type": "boolean"
+              },
+              "createdAt": {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              "discoveredAt": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "discovery": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "domains": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "anyOf": [
+                              {
+                                "enum": [
+                                  "unauthorized",
+                                  "missing_permission",
+                                  "limit_exceeded",
+                                  "rate_limited",
+                                  "provider_unavailable",
+                                  "invalid_response",
+                                  "request_failed",
+                                  "invalid_request",
+                                  "webhook_conflict"
+                                ],
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "items": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "domain": {
+                                  "maxLength": 253,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "domainId": {
+                                  "maxLength": 320,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "missingRecords": {
+                                  "maximum": 100,
+                                  "minimum": 0,
+                                  "type": "integer"
+                                },
+                                "status": {
+                                  "enum": [
+                                    "verified",
+                                    "pending",
+                                    "failed",
+                                    "unknown"
+                                  ],
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "domain",
+                                "domainId",
+                                "missingRecords",
+                                "status"
+                              ],
+                              "type": "object"
+                            },
+                            "maxItems": 100,
+                            "type": "array"
+                          },
+                          "status": {
+                            "enum": [
+                              "ok",
+                              "error"
+                            ],
+                            "type": "string"
+                          },
+                          "truncated": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "items",
+                          "status",
+                          "truncated"
+                        ],
+                        "type": "object"
+                      },
+                      "inboxes": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "code": {
+                            "anyOf": [
+                              {
+                                "enum": [
+                                  "unauthorized",
+                                  "missing_permission",
+                                  "limit_exceeded",
+                                  "rate_limited",
+                                  "provider_unavailable",
+                                  "invalid_response",
+                                  "request_failed",
+                                  "invalid_request",
+                                  "webhook_conflict"
+                                ],
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "items": {
+                            "items": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "displayName": {
+                                  "anyOf": [
+                                    {
+                                      "maxLength": 200,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "email": {
+                                  "anyOf": [
+                                    {
+                                      "maxLength": 254,
+                                      "type": "string"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "inboxId": {
+                                  "maxLength": 320,
+                                  "minLength": 1,
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "displayName",
+                                "email",
+                                "inboxId"
+                              ],
+                              "type": "object"
+                            },
+                            "maxItems": 300,
+                            "type": "array"
+                          },
+                          "status": {
+                            "enum": [
+                              "ok",
+                              "error"
+                            ],
+                            "type": "string"
+                          },
+                          "truncated": {
+                            "type": "boolean"
+                          }
+                        },
+                        "required": [
+                          "code",
+                          "items",
+                          "status",
+                          "truncated"
+                        ],
+                        "type": "object"
+                      }
+                    },
+                    "required": [
+                      "domains",
+                      "inboxes"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "hasApiKey": {
+                "type": "boolean"
+              },
+              "hasWebhookSecret": {
+                "type": "boolean"
+              },
+              "id": {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "lastErrorCode": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "unauthorized",
+                      "missing_permission",
+                      "limit_exceeded",
+                      "rate_limited",
+                      "provider_unavailable",
+                      "invalid_response",
+                      "request_failed",
+                      "invalid_request",
+                      "webhook_conflict"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "provider": {
+                "enum": [
+                  "agentmail"
+                ],
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "active",
+                  "error",
+                  "disconnected"
+                ],
+                "type": "string"
+              },
+              "updatedAt": {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              "version": {
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "type": "integer"
+              },
+              "webhookEventTypes": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "webhookMode": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "auto",
+                      "manual"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "webhookPath": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "webhookUrl": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "webhookVerifiedAt": {
+                "anyOf": [
+                  {
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "connectedByYou",
+              "createdAt",
+              "discoveredAt",
+              "discovery",
+              "hasApiKey",
+              "hasWebhookSecret",
+              "id",
+              "label",
+              "lastErrorCode",
+              "provider",
+              "status",
+              "updatedAt",
+              "version",
+              "webhookEventTypes",
+              "webhookMode",
+              "webhookPath",
+              "webhookUrl",
+              "webhookVerifiedAt"
+            ],
+            "type": "object"
+          },
+          "outcome": {
+            "enum": [
+              "created",
+              "reused"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "connection",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.connection.refresh": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connectedByYou": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "discoveredAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovery": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "domains": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "domain": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "domainId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "missingRecords": {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "status": {
+                              "enum": [
+                                "verified",
+                                "pending",
+                                "failed",
+                                "unknown"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "domain",
+                            "domainId",
+                            "missingRecords",
+                            "status"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 100,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  },
+                  "inboxes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "displayName": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "email": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 254,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "inboxId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "displayName",
+                            "email",
+                            "inboxId"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 300,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "domains",
+                  "inboxes"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "hasWebhookSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastErrorCode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unauthorized",
+                  "missing_permission",
+                  "limit_exceeded",
+                  "rate_limited",
+                  "provider_unavailable",
+                  "invalid_response",
+                  "request_failed",
+                  "invalid_request",
+                  "webhook_conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "enum": [
+              "agentmail"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "error",
+              "disconnected"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "webhookEventTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "webhookMode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "webhookPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookVerifiedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connectedByYou",
+          "createdAt",
+          "discoveredAt",
+          "discovery",
+          "hasApiKey",
+          "hasWebhookSecret",
+          "id",
+          "label",
+          "lastErrorCode",
+          "provider",
+          "status",
+          "updatedAt",
+          "version",
+          "webhookEventTypes",
+          "webhookMode",
+          "webhookPath",
+          "webhookUrl",
+          "webhookVerifiedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
+    "workspace.email.connection.setWebhookSecret": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "expectedVersion": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "webhookSecret": {
+            "maxLength": 500,
+            "pattern": "^whsec_[A-Za-z0-9+/]{16,}={0,2}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expectedVersion",
+          "id",
+          "webhookSecret"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "connectedByYou": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "discoveredAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discovery": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "domains": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "domain": {
+                              "maxLength": 253,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "domainId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "missingRecords": {
+                              "maximum": 100,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "status": {
+                              "enum": [
+                                "verified",
+                                "pending",
+                                "failed",
+                                "unknown"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "domain",
+                            "domainId",
+                            "missingRecords",
+                            "status"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 100,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  },
+                  "inboxes": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "code": {
+                        "anyOf": [
+                          {
+                            "enum": [
+                              "unauthorized",
+                              "missing_permission",
+                              "limit_exceeded",
+                              "rate_limited",
+                              "provider_unavailable",
+                              "invalid_response",
+                              "request_failed",
+                              "invalid_request",
+                              "webhook_conflict"
+                            ],
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "items": {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "displayName": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 200,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "email": {
+                              "anyOf": [
+                                {
+                                  "maxLength": 254,
+                                  "type": "string"
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ]
+                            },
+                            "inboxId": {
+                              "maxLength": 320,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "displayName",
+                            "email",
+                            "inboxId"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 300,
+                        "type": "array"
+                      },
+                      "status": {
+                        "enum": [
+                          "ok",
+                          "error"
+                        ],
+                        "type": "string"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      }
+                    },
+                    "required": [
+                      "code",
+                      "items",
+                      "status",
+                      "truncated"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "domains",
+                  "inboxes"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hasApiKey": {
+            "type": "boolean"
+          },
+          "hasWebhookSecret": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "lastErrorCode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "unauthorized",
+                  "missing_permission",
+                  "limit_exceeded",
+                  "rate_limited",
+                  "provider_unavailable",
+                  "invalid_response",
+                  "request_failed",
+                  "invalid_request",
+                  "webhook_conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "enum": [
+              "agentmail"
+            ],
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "active",
+              "error",
+              "disconnected"
+            ],
+            "type": "string"
+          },
+          "updatedAt": {
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "webhookEventTypes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "webhookMode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "auto",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "webhookPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "webhookVerifiedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "connectedByYou",
+          "createdAt",
+          "discoveredAt",
+          "discovery",
+          "hasApiKey",
+          "hasWebhookSecret",
+          "id",
+          "label",
+          "lastErrorCode",
+          "provider",
+          "status",
+          "updatedAt",
+          "version",
+          "webhookEventTypes",
+          "webhookMode",
+          "webhookPath",
+          "webhookUrl",
+          "webhookVerifiedAt"
+        ],
+        "type": "object"
+      },
+      "permission": "email:manage"
+    },
     "workspace.email.dispatch.list": {
       "input": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -155821,6 +158120,19 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "emailConnectionId": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "from": {
             "type": "string"
           },
@@ -155865,6 +158177,18 @@
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
           },
+          "providerInboxId": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
           "providerThreadId": {
             "type": [
               "string",
@@ -155896,6 +158220,7 @@
           }
         },
         "required": [
+          "emailConnectionId",
           "from",
           "fromAddress",
           "fromDomain",
@@ -155903,6 +158228,7 @@
           "mailboxId",
           "matchedAlias",
           "messageId",
+          "providerInboxId",
           "providerThreadId",
           "references",
           "routeTag",

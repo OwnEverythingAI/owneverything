@@ -21,6 +21,7 @@
     "./web": "./src/web.tsx",
     "./server": "./src/server.ts",
     "./agentmail": "./src/agentmail.ts",
+    "./agentmail-account": "./src/agentmail-account.ts",
     "./email": "./src/email.ts",
     "./email-worker": "./src/email-worker.ts"
   },

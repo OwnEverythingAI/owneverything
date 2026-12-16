@@ -459,10 +459,27 @@ export function installInboundEmail({
       const mail = i.message;
       const aliases = m.aliasesJson ?? [];
 
+      // The delivery was verified for one connection, or for the mailbox's
+      // own secret. Under the row lock, the mailbox must still be what it
+      // was verified as: relinked in the meantime, the message is not its.
+      if ((i.emailConnectionId ?? null) !== (m.emailConnectionId ?? null)) {
+        return {
+          outcome: "ignored" as const,
+          threadId: null,
+          messageId: null,
+          matchedAlias: null,
+          routeTag: null,
+        };
+      }
+
       // Cross-inbox isolation: when providerInboxId is configured, ignore mail destined for another inbox.
-      if (m.providerInboxId) {
-        const expectedInbox = m.providerInboxId.trim().toLowerCase();
-        const primaryEmail = m.email?.trim().toLowerCase();
+      // A mailbox on a workspace email connection shares its webhook with the
+      // account's other inboxes, so only the provider's own inbox ID counts.
+      if (m.providerInboxId || m.emailConnectionId) {
+        const expectedInbox = m.providerInboxId?.trim().toLowerCase();
+        const primaryEmail = m.emailConnectionId
+          ? undefined
+          : m.email?.trim().toLowerCase();
         const receivedInbox = mail.inbox.trim().toLowerCase();
         if (
           receivedInbox !== expectedInbox &&
@@ -816,6 +833,8 @@ export function installInboundEmail({
             providerThreadId: mail.providerThreadId,
             matchedAlias: threadMatchedAlias,
             routeTag: threadRouteTag,
+            emailConnectionId: m.emailConnectionId,
+            providerInboxId: m.emailConnectionId ? m.providerInboxId : null,
           }),
         },
         { tx: c.tx },

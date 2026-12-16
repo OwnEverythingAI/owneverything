@@ -90,6 +90,15 @@ page is visible and refreshes it when a contribution dispatches
 `@owneverything/host/notifications` module uses it for unread notifications
 (see [Notifications](../../docs/notifications.md)).
 
+A module with mail to set up renders the host's email setup card inline from
+`ModulePageProps.EmailSetup` (`{EmailSetup && <EmailSetup focus="notes" />}`)
+and offers its own use for a connected mailbox with `emailCapabilities`: an
+`id`, a label, a permission, a `status(actions, mailbox)` that reads what is
+true and an `enable(actions, mailbox, { confirm })` that creates only what is
+missing. The host lists every installed module's uses in one card, so a page
+shows another module's setup without importing it (ADR 0089, see
+[Connections](../../docs/connections.md#workspace-email-connections)).
+
 The built-in `@owneverything/host/audit` module adds the owner Audit page and
 an Activity section on task, ticket, deal, company, document, and memory entry panels
 (see [Audit](../../docs/audit.md)).

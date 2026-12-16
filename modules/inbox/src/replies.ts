@@ -14,6 +14,7 @@ import {
   active,
   actorMailboxUserId,
   canSendFromMailbox,
+  mailboxConnectionUsable,
   changed,
   conflict,
   now,
@@ -326,7 +327,11 @@ export function installReplies({
       const { r, m } = await replyForActor(i.id, c, true);
       if (r.version !== i.expectedVersion || r.status !== "draft")
         throw conflict();
-      if (!(await active(m, c)) || !canSendFromMailbox(m))
+      if (
+        !(await active(m, c)) ||
+        !canSendFromMailbox(m) ||
+        !(await mailboxConnectionUsable(m, c))
+      )
         throw new ActionError(
           "INVALID_INPUT",
           "Connect and enable the mailbox before sending",

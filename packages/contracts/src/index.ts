@@ -61,6 +61,7 @@ export * from "./studio.ts";
 export * from "./custom-modules.ts";
 export * from "./approvals.ts";
 export * from "./connections.ts";
+export * from "./email-connections.ts";
 export * from "./scm.ts";
 export * from "./payments.ts";
 export {

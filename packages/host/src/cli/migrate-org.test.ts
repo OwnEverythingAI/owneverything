@@ -718,6 +718,13 @@ test(
         INSERT INTO "public"."workspace_connections" ("id", "organization_id", "domain", "provider", "label", "kind", "encrypted_secrets", "secret_keys", "secret_version")
         VALUES (${wsConnId}, ${sourceOrg}, 'chat', 'slack', 'Slack', 'oauth2', ${sealSecretRecord({ botToken: "xoxb-hkdf" }, srcConnKey, [sourceOrg, wsConnId, 1])}, '["botToken"]'::jsonb, 1)
       `);
+      // A workspace email connection (ADR 0089): the key and the signing
+      // secret are sealed separately, each with its own associated data.
+      const emailConnId = randomUUID();
+      await conn.db.execute(sql`
+        INSERT INTO "public"."workspace_email_connections" ("organization_id", "id", "provider", "label", "api_key_encrypted", "webhook_secret_encrypted", "webhook_secret_version", "created_by")
+        VALUES (${sourceOrg}, ${emailConnId}, 'agentmail', 'AgentMail', ${sealSecret("am_hkdf_key", srcConnKey, [sourceOrg, emailConnId, "api-key"])}, ${sealSecret("whsec_aGtkZi1zZWNyZXQ=", srcConnKey, [sourceOrg, emailConnId, 3, "webhook-secret"])}, 3, ${userId})
+      `);
 
       const report = await withBogusProcessEnvKeys(() =>
         remapOrganizationAndReencryptSecrets(conn.db, {
@@ -729,6 +736,18 @@ test(
         }),
       );
 
+      assert.equal(report.secretsReencrypted["workspace_email_connections"], 2);
+      const [emailConnRow] = await conn.db.execute(
+        sql`SELECT "api_key_encrypted", "webhook_secret_encrypted" FROM "public"."workspace_email_connections" WHERE "organization_id" = ${targetOrg} AND "id" = ${emailConnId}::uuid`,
+      );
+      assert.equal(
+        openSecret(String(emailConnRow!["api_key_encrypted"]), parseEncryptionKey(targetAppKey), [targetOrg, emailConnId, "api-key"]),
+        "am_hkdf_key",
+      );
+      assert.equal(
+        openSecret(String(emailConnRow!["webhook_secret_encrypted"]), parseEncryptionKey(targetAppKey), [targetOrg, emailConnId, 3, "webhook-secret"]),
+        "whsec_aGtkZi1zZWNyZXQ=",
+      );
       assert.equal(report.secretsReencrypted["inbox_oauth_states"], 1);
       assert.equal(report.secretsReencrypted["ops_sources"], 1);
       assert.equal(report.secretsReencrypted["workspace_connections"], 1);

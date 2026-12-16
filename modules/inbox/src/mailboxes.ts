@@ -1,9 +1,11 @@
 import type { InboxRolePermissions } from "./access.ts";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ActionError,
+  describeEmailConnection,
+  isConnectionInbox,
   isWorkspaceMember,
   workspaceRole,
   type ActionContext,
@@ -26,6 +28,7 @@ import {
   conflict,
   human,
   mailbox,
+  mailboxConnectionUsable,
   mailboxRecord,
   now,
   unavailable,
@@ -76,6 +79,78 @@ async function validateAliases(
   }
 }
 
+/**
+ * A workspace email connection (ADR 0089) this person may point a mailbox at.
+ * The connection's key can read every inbox of the account, and a mailbox is
+ * private to its owner (ADR 0036), so two rules hold: only a member who
+ * supplied that key may link to it, and one provider inbox feeds one mailbox.
+ * Every other refusal reads the same, so it says nothing about the account.
+ */
+async function assertLinkableConnection(
+  c: ActionContext,
+  emailConnectionId: string,
+  provider: string,
+  providerInboxId: string | null | undefined,
+  email: string,
+  mailboxId: string | null,
+) {
+  const connection = await describeEmailConnection(
+    c.tx,
+    c.organizationId,
+    emailConnectionId,
+  );
+  if (
+    !connection?.usable ||
+    connection.provider !== provider ||
+    !connection.keyHolderIds.includes(c.actor.id)
+  ) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "That email connection is not available to you. Connect the account with its API key first.",
+    );
+  }
+  if (!providerInboxId) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "providerInboxId is required when a mailbox uses an email connection",
+    );
+  }
+  // The provider inbox must be the inbox of the mailbox's address: replies
+  // are judged by sending policy on the address and leave from the inbox.
+  if (!isConnectionInbox(connection, providerInboxId, email)) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "That provider inbox is not the inbox of this mailbox's address on the connection. Refresh the connection's inbox list and choose the inbox again.",
+    );
+  }
+  // Linking erases the mailbox's own signing secret. Mail must have somewhere
+  // to arrive first, or a working mailbox would go silent.
+  if (!connection.hasWebhookSecret) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "Set up the email connection's webhook before receiving mail through it",
+    );
+  }
+  const [taken] = await c.tx
+    .select({ id: mailboxes.id })
+    .from(mailboxes)
+    .where(
+      and(
+        eq(mailboxes.organizationId, c.organizationId),
+        eq(mailboxes.emailConnectionId, emailConnectionId),
+        sql`lower(${mailboxes.providerInboxId}) = ${providerInboxId.toLowerCase()}`,
+        mailboxId ? ne(mailboxes.id, mailboxId) : undefined,
+      ),
+    )
+    .limit(1);
+  if (taken) {
+    throw new ActionError(
+      "CONFLICT",
+      "That inbox already feeds a mailbox in this workspace. Ask its owner to share it with you.",
+    );
+  }
+}
+
 export function installMailboxes(
   { actions, bus, ports }: Parameters<ServerPlugin["install"]>[0],
   config: InboxConfig,
@@ -117,14 +192,18 @@ export function installMailboxes(
         .from(mailboxes)
         .where(eq(mailboxes.organizationId, c.organizationId))
         .orderBy(mailboxes.name);
+      const visible = rows.filter(
+        (m) => m.ownerId === c.actor.id || m.memberIds.includes(c.actor.id),
+      );
+      const records = [];
+      for (const m of visible)
+        records.push(
+          mailboxRecord(m, c.actor.id, await mailboxConnectionUsable(m, c)),
+        );
       return {
         configured: configured(),
         webhookConfigured: Boolean(key),
-        mailboxes: rows
-          .filter(
-            (m) => m.ownerId === c.actor.id || m.memberIds.includes(c.actor.id),
-          )
-          .map((m) => mailboxRecord(m, c.actor.id)),
+        mailboxes: records,
       };
     },
   });
@@ -218,8 +297,43 @@ export function installMailboxes(
           await validateAliases(c, m.ownerId, nextMemberIds, i.aliases);
         }
         const nextEmail = i.email.toLowerCase();
-        const nextOutboundProvider =
-          i.outboundProvider !== undefined
+        const nextConnectionId =
+          i.emailConnectionId !== undefined
+            ? i.emailConnectionId
+            : m.emailConnectionId;
+        const nextProviderInboxId =
+          i.providerInboxId !== undefined
+            ? i.providerInboxId
+            : m.providerInboxId;
+        if (nextConnectionId) {
+          if (i.apiKey !== undefined || i.webhookSecret !== undefined) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "Use an email connection or the mailbox's own secrets, not both",
+            );
+          }
+          if (
+            nextConnectionId !== m.emailConnectionId ||
+            i.provider !== m.provider ||
+            nextEmail !== (m.email?.toLowerCase() ?? null) ||
+            nextProviderInboxId?.toLowerCase() !==
+              m.providerInboxId?.toLowerCase()
+          ) {
+            await assertLinkableConnection(
+              c,
+              nextConnectionId,
+              i.provider,
+              nextProviderInboxId,
+              nextEmail,
+              m.id,
+            );
+          }
+        }
+        const nextOutboundProvider = nextConnectionId
+          ? i.provider === "cloudflare"
+            ? null
+            : i.provider
+          : i.outboundProvider !== undefined
             ? i.outboundProvider
             : i.provider === "cloudflare"
               ? m.outboundProvider && m.outboundProvider !== "gmail"
@@ -230,6 +344,7 @@ export function installMailboxes(
               : i.provider;
         const identityChanged =
           nextEmail !== (m.email?.toLowerCase() ?? null) ||
+          nextConnectionId !== m.emailConnectionId ||
           i.provider !== m.provider ||
           nextOutboundProvider !== m.outboundProvider ||
           (i.providerInboxId !== undefined &&
@@ -251,7 +366,7 @@ export function installMailboxes(
             m.id,
             nextCredVersion,
           );
-        } else if (rotateSecrets && m.apiKeyEncrypted) {
+        } else if (!nextConnectionId && rotateSecrets && m.apiKeyEncrypted) {
           const existing = openCredential(
             m.apiKeyEncrypted,
             key,
@@ -277,7 +392,11 @@ export function installMailboxes(
             m.id,
             nextCredVersion,
           );
-        } else if (rotateSecrets && m.webhookSecretEncrypted) {
+        } else if (
+          !nextConnectionId &&
+          rotateSecrets &&
+          m.webhookSecretEncrypted
+        ) {
           const existing = openCredential(
             m.webhookSecretEncrypted,
             key,
@@ -294,7 +413,13 @@ export function installMailboxes(
           );
         }
 
-        if (!nextWebhookSecretEncrypted && !nextApiKeyEncrypted) {
+        if (nextConnectionId) {
+          // One source for a mailbox's secrets: linking erases its own. They
+          // are not opened first, so a copy that can no longer be read does
+          // not stand in the way of moving to a connection.
+          nextApiKeyEncrypted = null;
+          nextWebhookSecretEncrypted = null;
+        } else if (!nextWebhookSecretEncrypted && !nextApiKeyEncrypted) {
           throw new ActionError(
             "INVALID_INPUT",
             "Provide a webhook secret or outbound API key",
@@ -308,6 +433,7 @@ export function installMailboxes(
             email: nextEmail,
             provider: i.provider,
             outboundProvider: nextOutboundProvider,
+            emailConnectionId: nextConnectionId,
             ...(i.providerInboxId !== undefined
               ? { providerInboxId: i.providerInboxId }
               : {}),
@@ -336,7 +462,22 @@ export function installMailboxes(
         return changed(bus, c, m.id, "webhook-configured", m.version + 1);
       }
 
-      if (!i.webhookSecret && !i.apiKey) {
+      if (i.emailConnectionId) {
+        if (i.apiKey !== undefined || i.webhookSecret !== undefined) {
+          throw new ActionError(
+            "INVALID_INPUT",
+            "Use an email connection or the mailbox's own secrets, not both",
+          );
+        }
+        await assertLinkableConnection(
+          c,
+          i.emailConnectionId,
+          i.provider,
+          i.providerInboxId,
+          i.email.toLowerCase(),
+          null,
+        );
+      } else if (!i.webhookSecret && !i.apiKey) {
         throw new ActionError(
           "INVALID_INPUT",
           "Provide a webhook secret or outbound API key",
@@ -354,8 +495,11 @@ export function installMailboxes(
       const apiKeyEncrypted = i.apiKey
         ? sealCredential(i.apiKey, key, c.organizationId, id, 1)
         : null;
-      const outboundProvider =
-        i.outboundProvider !== undefined
+      const outboundProvider = i.emailConnectionId
+        ? i.provider === "cloudflare"
+          ? null
+          : i.provider
+        : i.outboundProvider !== undefined
           ? i.outboundProvider
           : i.provider === "cloudflare"
             ? apiKeyEncrypted
@@ -376,6 +520,7 @@ export function installMailboxes(
         providerInboxId: i.providerInboxId ?? null,
         webhookSecretEncrypted,
         apiKeyEncrypted,
+        emailConnectionId: i.emailConnectionId ?? null,
         aliasesJson: i.aliases ?? [],
         captureSince: now(),
         cursor: {
@@ -496,6 +641,7 @@ export function installMailboxes(
           credential: null,
           webhookSecretEncrypted: null,
           apiKeyEncrypted: null,
+          emailConnectionId: null,
           credentialVersion: m.credentialVersion + 1,
           consecutiveErrors: 0,
           watchExpiration: null,

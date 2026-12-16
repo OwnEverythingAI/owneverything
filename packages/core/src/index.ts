@@ -70,6 +70,7 @@ export {
   personalAiCallableActions,
   personalAiCallableActionsForPrincipal,
   type ActionContext,
+  type PrepareOutsideTxContext,
   type AgentDetail,
   type AgentPresentation,
   type Principal,
@@ -326,6 +327,20 @@ export {
   emailDispatches,
   emailSenders,
 } from "./workspace/email-dispatch-schema.ts";
+export { workspaceEmailConnections } from "./workspace/email-connection-schema.ts";
+export {
+  EMAIL_CONNECTION_LIMIT,
+  describeEmailConnection,
+  isConnectionInbox,
+  lockEmailConnectionForSend,
+  emailConnectionWebhookPath,
+  emailConnectionWebhookUrl,
+  markEmailConnectionWebhookVerified,
+  readEmailConnectionApiKey,
+  readEmailConnectionWebhookSecret,
+  registerEmailConnectionActions,
+  type EmailConnectionSummary,
+} from "./email/connections.ts";
 export {
   acquireEmailBatchLocks,
   acquireEmailOrgDomainRegistrationLock,

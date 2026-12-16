@@ -3,6 +3,7 @@ import { and, eq } from "drizzle-orm";
 import {
   InboxProviderPort,
   InboxSyncPage,
+  MailAddress,
   OutboundEmail,
   type EmailOutbound,
 } from "@owneverything/contracts";
@@ -11,6 +12,8 @@ import {
   dispatchEmailWithTransport,
   dispatchOutboundEmail,
   getEmailOutboundProvider,
+  lockEmailConnectionForSend,
+  readEmailConnectionApiKey,
   type ActionRuntime,
   type Db,
   type PortRegistry,
@@ -228,7 +231,25 @@ export async function runInboxOnce(
         const isAgentMail = outbound === "agentmail";
         const agentMailAvailable =
           getEmailOutboundProvider(platform.ports) === "agentmail";
-        if (!m.apiKeyEncrypted || (isAgentMail && !agentMailAvailable)) {
+        // A linked mailbox has one source for its key: the workspace email
+        // connection (ADR 0089). Disconnected means no key and no send.
+        const apiKey = m.emailConnectionId
+          ? await readEmailConnectionApiKey(
+              platform.db,
+              organizationId,
+              m.emailConnectionId,
+              outbound,
+            )
+          : m.apiKeyEncrypted
+            ? openCredential(
+                m.apiKeyEncrypted,
+                credentialKey(encryptionKey),
+                organizationId,
+                m.id,
+                m.credentialVersion,
+              )
+            : null;
+        if (!apiKey || (isAgentMail && !agentMailAvailable)) {
           await call("inbox.worker.finish", {
             ...claim,
             ok: false,
@@ -236,17 +257,12 @@ export async function runInboxOnce(
             error:
               isAgentMail && !agentMailAvailable
                 ? "AgentMail outbound adapter is not configured"
-                : "Outbound API key is not configured",
+                : m.emailConnectionId
+                  ? "The mailbox's email connection is disconnected"
+                  : "Outbound API key is not configured",
           });
           return true;
         }
-        const apiKey = openCredential(
-          m.apiKeyEncrypted,
-          credentialKey(encryptionKey),
-          organizationId,
-          m.id,
-          m.credentialVersion,
-        );
         if (!(await call("inbox.worker.authorize", claim))) {
           await call("inbox.worker.finish", {
             ...claim,
@@ -270,12 +286,67 @@ export async function runInboxOnce(
           replyToProviderMessageId: null,
           idempotencyKey: `reply:${r.id}:v${r.version}`,
         });
+        // `from` is how the provider addresses the inbox. When that is the
+        // provider's own ID and not an address, sending policy is still
+        // judged on the mailbox's address, or it would see no domain at all.
+        const opaqueInbox =
+          isAgentMail &&
+          !!m.providerInboxId &&
+          !MailAddress.safeParse(m.providerInboxId).success;
+        if (opaqueInbox && !m.email) {
+          await call("inbox.worker.finish", {
+            ...claim,
+            ok: false,
+            blocked: true,
+            error: "The mailbox has no sender address",
+          });
+          return true;
+        }
         const outcome = await dispatchOutboundEmail({
           db: platform.db,
           ports: platform.ports,
           organizationId,
           sourceModule: "inbox",
           sourceRecordId: r.id,
+          ...(opaqueInbox && m.email ? { senderAddress: m.email } : {}),
+          // Inside the transaction that claims the send: the mailbox must
+          // still be linked and credentialed as it was when the key was read,
+          // and a linked connection must still have its key. The connection
+          // row is share-locked until the claim commits, so a disconnect
+          // cannot land while the claim waits on another lock.
+          beforeClaimCheck: async (tx) => {
+            const [current] = await tx
+              .select({
+                emailConnectionId: mailboxes.emailConnectionId,
+                credentialVersion: mailboxes.credentialVersion,
+                enabled: mailboxes.enabled,
+              })
+              .from(mailboxes)
+              .where(
+                and(
+                  eq(mailboxes.organizationId, organizationId),
+                  eq(mailboxes.id, m.id),
+                ),
+              )
+              .for("share");
+            if (
+              !current ||
+              !current.enabled ||
+              current.emailConnectionId !== m.emailConnectionId ||
+              current.credentialVersion !== m.credentialVersion
+            )
+              return { ok: false, reason: "mailbox_credential_changed" };
+            if (
+              current.emailConnectionId &&
+              !(await lockEmailConnectionForSend(
+                tx,
+                organizationId,
+                current.emailConnectionId,
+              ))
+            )
+              return { ok: false, reason: "credential_unavailable" };
+            return { ok: true };
+          },
           senderKey: `inbox:${m.id}`,
           approvedBy: r.approvedBy,
           credentials: { apiKey },

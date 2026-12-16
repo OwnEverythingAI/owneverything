@@ -1,0 +1,2 @@
+ALTER TABLE "inbox_mailboxes" ADD COLUMN "email_connection_id" uuid;--> statement-breakpoint
+CREATE UNIQUE INDEX "inbox_mailbox_connection_inbox" ON "inbox_mailboxes" USING btree ("organization_id","email_connection_id",lower("provider_inbox_id")) WHERE "inbox_mailboxes"."email_connection_id" is not null;

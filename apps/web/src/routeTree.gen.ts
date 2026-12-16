@@ -51,6 +51,7 @@ import { Route as ApiMcpOauthTokenRouteImport } from './routes/api.mcp.oauth.tok
 import { Route as ApiOpsAlertsSourceRouteImport } from './routes/api.ops.alerts.$source'
 import { Route as ApiSupportEmailAgentmailRouteImport } from './routes/api.support.email.agentmail'
 import { Route as PFSlugConfirmRouteImport } from './routes/p.f.$slug.confirm'
+import { Route as WebhooksEmailAgentmailConnectionIdRouteImport } from './routes/webhooks.email.agentmail.$connectionId'
 import { Route as ApiInboxEmailProviderMailboxIdRouteImport } from './routes/api.inbox.email.$provider.$mailboxId'
 
 const IndexRoute = IndexRouteImport.update({
@@ -271,6 +272,12 @@ const PFSlugConfirmRoute = PFSlugConfirmRouteImport.update({
   path: '/confirm',
   getParentRoute: () => PFSlugRoute,
 } as any)
+const WebhooksEmailAgentmailConnectionIdRoute =
+  WebhooksEmailAgentmailConnectionIdRouteImport.update({
+    id: '/webhooks/email/agentmail/$connectionId',
+    path: '/webhooks/email/agentmail/$connectionId',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 const ApiInboxEmailProviderMailboxIdRoute =
   ApiInboxEmailProviderMailboxIdRouteImport.update({
     id: '/api/inbox/email/$provider/$mailboxId',
@@ -321,6 +328,7 @@ export interface FileRoutesByFullPath {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
+  '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesByTo {
@@ -366,6 +374,7 @@ export interface FileRoutesByTo {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
+  '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRoutesById {
@@ -412,6 +421,7 @@ export interface FileRoutesById {
   '/api/ops/alerts/$source': typeof ApiOpsAlertsSourceRoute
   '/api/support/email/agentmail': typeof ApiSupportEmailAgentmailRoute
   '/p/f/$slug/confirm': typeof PFSlugConfirmRoute
+  '/webhooks/email/agentmail/$connectionId': typeof WebhooksEmailAgentmailConnectionIdRoute
   '/api/inbox/email/$provider/$mailboxId': typeof ApiInboxEmailProviderMailboxIdRoute
 }
 export interface FileRouteTypes {
@@ -459,6 +469,7 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
+    | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesByTo: FileRoutesByTo
   to:
@@ -504,6 +515,7 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
+    | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
   id:
     | '__root__'
@@ -549,6 +561,7 @@ export interface FileRouteTypes {
     | '/api/ops/alerts/$source'
     | '/api/support/email/agentmail'
     | '/p/f/$slug/confirm'
+    | '/webhooks/email/agentmail/$connectionId'
     | '/api/inbox/email/$provider/$mailboxId'
   fileRoutesById: FileRoutesById
 }
@@ -589,6 +602,7 @@ export interface RootRouteChildren {
   ApiInternalSuppressionsReconcileRoute: typeof ApiInternalSuppressionsReconcileRoute
   ApiOpsAlertsSourceRoute: typeof ApiOpsAlertsSourceRoute
   ApiSupportEmailAgentmailRoute: typeof ApiSupportEmailAgentmailRoute
+  WebhooksEmailAgentmailConnectionIdRoute: typeof WebhooksEmailAgentmailConnectionIdRoute
   ApiInboxEmailProviderMailboxIdRoute: typeof ApiInboxEmailProviderMailboxIdRoute
 }
 
@@ -888,6 +902,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PFSlugConfirmRouteImport
       parentRoute: typeof PFSlugRoute
     }
+    '/webhooks/email/agentmail/$connectionId': {
+      id: '/webhooks/email/agentmail/$connectionId'
+      path: '/webhooks/email/agentmail/$connectionId'
+      fullPath: '/webhooks/email/agentmail/$connectionId'
+      preLoaderRoute: typeof WebhooksEmailAgentmailConnectionIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/inbox/email/$provider/$mailboxId': {
       id: '/api/inbox/email/$provider/$mailboxId'
       path: '/api/inbox/email/$provider/$mailboxId'
@@ -989,6 +1010,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiInternalSuppressionsReconcileRoute: ApiInternalSuppressionsReconcileRoute,
   ApiOpsAlertsSourceRoute: ApiOpsAlertsSourceRoute,
   ApiSupportEmailAgentmailRoute: ApiSupportEmailAgentmailRoute,
+  WebhooksEmailAgentmailConnectionIdRoute:
+    WebhooksEmailAgentmailConnectionIdRoute,
   ApiInboxEmailProviderMailboxIdRoute: ApiInboxEmailProviderMailboxIdRoute,
 }
 export const routeTree = rootRouteImport

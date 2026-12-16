@@ -17,6 +17,7 @@ import {
 import {
   active,
   canSendFromMailbox,
+  mailboxConnectionUsable,
   changed,
   conflict,
   mailbox,
@@ -206,6 +207,9 @@ export function installWorkerActions(
     return (
       (await runnable(m, c)) &&
       canSendFromMailbox(m) &&
+      // The final check before the provider call: a linked mailbox's
+      // connection must still have its key.
+      (await mailboxConnectionUsable(m, c)) &&
       r.credentialVersion === m.credentialVersion &&
       !!r.approvedBy &&
       (m.ownerId === r.approvedBy || m.memberIds.includes(r.approvedBy)) &&

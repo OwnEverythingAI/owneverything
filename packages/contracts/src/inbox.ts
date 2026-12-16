@@ -48,6 +48,12 @@ export const ConfigureWebhookMailbox = z.strictObject({
   providerInboxId: z.string().trim().min(1).max(320).nullable().optional(),
   apiKey: z.string().trim().min(1).max(8000).optional(),
   webhookSecret: z.string().trim().min(1).max(8000).optional(),
+  /**
+   * Receive and send through a workspace email connection (ADR 0089) instead
+   * of secrets stored on this mailbox. Not together with `apiKey` or
+   * `webhookSecret`; null unlinks. Linking erases the mailbox's own secrets.
+   */
+  emailConnectionId: z.uuid().nullable().optional(),
   aliases: z.array(MailboxAliasRule).max(100).optional(),
   memberIds: z.array(z.string().min(1).max(200)).max(100).optional(),
   enabled: z.boolean().optional(),
@@ -59,6 +65,12 @@ export const UpdateMailboxAliases = InboxChange.extend({
 
 export const IngestInboxEmail = z.strictObject({
   mailboxId: z.uuid(),
+  /**
+   * The workspace email connection whose signature the delivery carried
+   * (ADR 0089). The message is recorded only while the mailbox is linked to
+   * that connection; without it, only into a mailbox that is not linked.
+   */
+  emailConnectionId: z.uuid().optional(),
   message: InboundEmail,
   deliveredTo: z.array(z.string().max(1000)).max(100).default([]),
   cc: z.array(z.string().max(1000)).max(100).default([]),
@@ -86,6 +98,14 @@ export const InboxMessageReceivedPayload = z.object({
   providerThreadId: z.string().nullable(),
   matchedAlias: z.string().nullable(),
   routeTag: z.string().nullable(),
+  /**
+   * For a mailbox on a workspace email connection (ADR 0089): the connection
+   * whose verified webhook delivered the message and the provider inbox it
+   * arrived at. A subscriber uses them to keep what it infers from the
+   * message within that connection's own mail.
+   */
+  emailConnectionId: z.uuid().nullable().default(null),
+  providerInboxId: z.string().max(320).nullable().default(null),
 });
 
 export const InboxAliasRoutedPayload = z.object({
@@ -118,6 +138,8 @@ export const MailboxRecord = z
     aliases: z.array(MailboxAliasRule).default([]),
     hasWebhookSecret: z.boolean().default(false),
     hasApiKey: z.boolean().default(false),
+    /** The workspace email connection this mailbox uses, when linked. */
+    emailConnectionId: z.uuid().nullable().default(null),
   })
   .strip();
 export const InboxSetup = z.object({

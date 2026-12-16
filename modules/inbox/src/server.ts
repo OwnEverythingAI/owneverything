@@ -166,7 +166,10 @@ export function createInboxServerPlugin(
                       ),
                       and(
                         ne(mailboxes.provider, "gmail"),
-                        isNotNull(mailboxes.apiKeyEncrypted),
+                        or(
+                          isNotNull(mailboxes.apiKeyEncrypted),
+                          isNotNull(mailboxes.emailConnectionId),
+                        ),
                       ),
                     ),
                   ),

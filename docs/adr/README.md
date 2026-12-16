@@ -82,6 +82,7 @@ and copy [`0000-template.md`](0000-template.md) when proposing a new ADR.
 | 0085 | [Invoicing and billing module](0085-invoicing-and-billing-module.md) | Native `modules/billing` invoicing, integer minor-unit ledger, idle-safe email/payment-link workers, and signed payment webhook settlement. |
 | 0086 | [Broadcast email campaigns and suppressions](0086-broadcast-email-campaigns-and-suppressions.md) | Native `modules/broadcasts` campaigns, composed send-barrier and suppression checks, DB-tx-free idle-safe delivery worker, and RFC 8058 unsubscribe. |
 | 0087 | [Live suppression mirroring, billing reconciliation, and custom module schema evolution](0087-live-suppression-mirroring-and-billing-reconciliation.md) | Outbox-driven `SuppressionMirrorPort` for rollback durability, `billing_unapplied_payments` reconciliation and deterministic payment-link keys, and custom module schema evolution. |
+| 0089 | [Workspace email connections, one provider webhook and an inline setup card](0089-workspace-email-connections.md) | One connected mail provider account that Outbound and Inbox link to, a server-registered webhook that fans out verified events, and a host setup card that modules contribute uses to. |
 
 ## UI Shell, Design System & Cross-Module UX
 
