@@ -190,13 +190,23 @@ export async function replyForActor(
   if (lock) r = await get();
   return { ...pair, r };
 }
+/**
+ * A webhook mailbox has its own sealed secrets, or is linked to a workspace
+ * email connection (ADR 0089) that holds them. Whether a linked connection
+ * still has its key is checked where the key is read, immediately before a
+ * send: a disconnected connection blocks the send there.
+ */
 export const hasMailboxCredentials = (m: typeof mailboxes.$inferSelect) =>
   m.provider === "gmail"
     ? !!m.credential
-    : !!m.webhookSecretEncrypted || !!m.apiKeyEncrypted;
+    : !!m.emailConnectionId ||
+      !!m.webhookSecretEncrypted ||
+      !!m.apiKeyEncrypted;
 
 export const canSendFromMailbox = (m: typeof mailboxes.$inferSelect) =>
-  m.provider === "gmail" ? !!m.credential : !!m.apiKeyEncrypted;
+  m.provider === "gmail"
+    ? !!m.credential
+    : !!m.emailConnectionId || !!m.apiKeyEncrypted;
 
 export async function active(
   m: typeof mailboxes.$inferSelect,

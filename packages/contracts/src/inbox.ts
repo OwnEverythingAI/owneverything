@@ -48,6 +48,12 @@ export const ConfigureWebhookMailbox = z.strictObject({
   providerInboxId: z.string().trim().min(1).max(320).nullable().optional(),
   apiKey: z.string().trim().min(1).max(8000).optional(),
   webhookSecret: z.string().trim().min(1).max(8000).optional(),
+  /**
+   * Receive and send through a workspace email connection (ADR 0089) instead
+   * of secrets stored on this mailbox. Not together with `apiKey` or
+   * `webhookSecret`; null unlinks. Linking erases the mailbox's own secrets.
+   */
+  emailConnectionId: z.uuid().nullable().optional(),
   aliases: z.array(MailboxAliasRule).max(100).optional(),
   memberIds: z.array(z.string().min(1).max(200)).max(100).optional(),
   enabled: z.boolean().optional(),
@@ -118,6 +124,8 @@ export const MailboxRecord = z
     aliases: z.array(MailboxAliasRule).default([]),
     hasWebhookSecret: z.boolean().default(false),
     hasApiKey: z.boolean().default(false),
+    /** The workspace email connection this mailbox uses, when linked. */
+    emailConnectionId: z.uuid().nullable().default(null),
   })
   .strip();
 export const InboxSetup = z.object({

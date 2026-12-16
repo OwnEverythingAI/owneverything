@@ -14,6 +14,7 @@ export default defineConfig({
     "./src/workspace/personal-token-schema.ts",
     "./src/workspace/suppression-schema.ts",
     "./src/workspace/email-dispatch-schema.ts",
+    "./src/workspace/email-connection-schema.ts",
     "./src/db/records.ts",
     "./src/auth/schema.ts",
     "./src/configuration/schema.ts",

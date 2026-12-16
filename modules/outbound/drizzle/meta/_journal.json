@@ -8,6 +8,13 @@
       "when": 1797132636014,
       "tag": "0000_tearful_iceman",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797383859389,
+      "tag": "0001_simple_satana",
+      "breakpoints": true
     }
   ]
 }

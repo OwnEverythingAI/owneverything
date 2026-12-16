@@ -14,8 +14,6 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 import {
   EmailSender,
-  EmailSenderPage,
-  EmailTransportKind,
   OutboundDelivery,
   OutboundDomainHealth,
   OutboundEnrollment,
@@ -27,7 +25,6 @@ import {
 import {
   errorText,
   formatDateTime,
-  isApexDomainWithRoots,
   isUnavailable,
   type ActionClient,
   type ModulePageProps,
@@ -35,6 +32,12 @@ import {
   type WebModule,
   type WebRecordContribution,
 } from "@owneverything/core/web";
+import {
+  OUTBOUND_TRANSPORT,
+  listAllOutboundSenders,
+  looksLikeRootEmailDomain,
+  outboundEmailCapability,
+} from "./email-capability.ts";
 import { manifest } from "./index.ts";
 
 type ViewKey =
@@ -143,35 +146,13 @@ interface MailboxDraft {
   enabled: boolean;
 }
 
-async function listAllOutboundSenders(
-  actions: ActionClient,
-): Promise<EmailSender[]> {
-  const rows: EmailSender[] = [];
-  let after: string | undefined;
-  for (let page = 0; page < 20; page += 1) {
-    const raw = await actions.execute("workspace.email.sender.list", {
-      mailLane: "outbound_1to1",
-      limit: 100,
-      ...(after ? { after } : {}),
-    });
-    const parsed = EmailSenderPage.parse(raw);
-    for (const sender of parsed.rows) {
-      if (sender.mailLane === "outbound_1to1") {
-        rows.push(sender);
-      }
-    }
-    if (!parsed.nextAfter) break;
-    after = parsed.nextAfter;
-  }
-  return rows;
-}
-
 function LiveOutbound({
   actions,
   viewState,
   navigation,
   records,
   Dialog = "dialog",
+  EmailSetup,
 }: ModulePageProps & { actions: ActionClient }) {
   const [localView, setLocalView] = useState<Record<string, unknown>>({});
   const [sequences, setSequences] = useState<OutboundSequence[] | null>(null);
@@ -674,13 +655,20 @@ function LiveOutbound({
 
         {view === "mailboxes" && (
           <div className="outbound-mailboxes-stack">
+            {EmailSetup && (
+              <EmailSetup
+                focus="outbound"
+                onChanged={() => setRevision((r) => r + 1)}
+              />
+            )}
             {mailboxes.length === 0 && !busy ? (
               <div className="empty-state">
                 <Envelope size={20} aria-hidden="true" />
                 <h2>No outbound mailboxes registered</h2>
                 <p>
-                  Link an <code>outbound_1to1</code> email sender to populate
-                  sequence send pools.
+                  {EmailSetup
+                    ? "Connect your mail provider above and choose a mailbox; it appears here once it is set up."
+                    : "Link an outbound_1to1 email sender to populate sequence send pools."}
                 </p>
               </div>
             ) : (
@@ -701,7 +689,14 @@ function LiveOutbound({
                     <tr key={box.id}>
                       <td>{box.label}</td>
                       <td className="outbound-mono">{box.fromAddress}</td>
-                      <td>{box.providerKind}</td>
+                      <td>
+                        {box.providerKind}
+                        {box.emailConnectionId
+                          ? " · email connection"
+                          : box.hasApiKey
+                            ? " · own key"
+                            : ""}
+                      </td>
                       <td>{box.minSpacingSeconds}s</td>
                       <td>
                         <span
@@ -1758,20 +1753,15 @@ function OutboundWebhookPanel() {
   }
 
   return (
-    <section
-      className="module-section outbound-settings-card"
-      aria-labelledby="outbound-webhook-title"
-    >
-      <div className="module-section-heading">
-        <div>
-          <h2 id="outbound-webhook-title">Outbound delivery webhook</h2>
-          <p>
-            Configure AgentMail to post bounce and complaint events to this
-            workspace so deliverability circuit breakers and suppressions stay
-            up to date.
-          </p>
-        </div>
-      </div>
+    <details className="module-section outbound-settings-card outbound-legacy-webhook">
+      <summary id="outbound-webhook-title">
+        Delivery webhook for mailboxes with their own stored key
+      </summary>
+      <p>
+        A mailbox set up through the email connection above needs none of this:
+        its bounces and complaints arrive on the connection&apos;s webhook.
+        These steps are for a mailbox registered earlier with its own API key.
+      </p>
       <div className="outbound-webhook-url">
         <label htmlFor="outbound-webhook-url-input">
           Outbound webhook URL
@@ -1816,20 +1806,8 @@ function OutboundWebhookPanel() {
           server).
         </li>
       </ol>
-    </section>
+    </details>
   );
-}
-
-const OUTBOUND_TRANSPORT = EmailTransportKind.options.find((t) =>
-  t.endsWith(".outbound"),
-)!;
-
-function looksLikeRootEmailDomain(address: string): boolean {
-  const at = address.lastIndexOf("@");
-  if (at < 0) return false;
-  const domain = address.slice(at + 1).trim();
-  if (!domain || !domain.includes(".")) return false;
-  return isApexDomainWithRoots(domain);
 }
 
 function SenderEditor({
@@ -2538,4 +2516,5 @@ export const webModule: WebModule = {
   layout: "workspace",
   component: OutboundPage,
   records: [sequenceRecordContribution],
+  emailCapabilities: [outboundEmailCapability],
 };

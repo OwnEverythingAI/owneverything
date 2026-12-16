@@ -41,6 +41,11 @@ export const outboundMailboxes = pgTable(
     domainNormalized: text("domain_normalized").notNull(),
     providerInboxId: text("provider_inbox_id"),
     apiKeyEncrypted: text("api_key_encrypted"),
+    /**
+     * The workspace email connection (ADR 0089) whose key this mailbox sends
+     * with. A linked mailbox stores no key of its own.
+     */
+    emailConnectionId: uuid("email_connection_id"),
     credentialVersion: integer("credential_version").notNull().default(1),
     enabled: boolean("enabled").notNull().default(true),
     minSpacingSeconds: integer("min_spacing_seconds").notNull().default(180),

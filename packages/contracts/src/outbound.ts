@@ -106,6 +106,11 @@ export const RegisterOutboundMailbox = z.strictObject({
   fromAddress: EmailAddress,
   providerInboxId: z.string().trim().min(1).max(320).nullable().optional(),
   apiKey: z.string().trim().min(1).max(8000).optional(),
+  /**
+   * Send with the key of a workspace email connection (ADR 0089) instead of a
+   * key stored on this mailbox. Not together with `apiKey`.
+   */
+  emailConnectionId: OutboundRecordId.optional(),
   minSpacingSeconds: z.number().int().min(10).max(86400).default(180),
   enabled: z.boolean().default(true),
 });
@@ -118,6 +123,11 @@ export const UpdateOutboundMailbox = z.strictObject({
   label: z.string().trim().min(1).max(120).optional(),
   providerInboxId: z.string().trim().min(1).max(320).nullable().optional(),
   apiKey: z.string().trim().min(1).max(8000).nullable().optional(),
+  /**
+   * Link to, or with null unlink from, a workspace email connection. Linking
+   * erases a key stored on the mailbox: a mailbox has one source for its key.
+   */
+  emailConnectionId: OutboundRecordId.nullable().optional(),
   minSpacingSeconds: z.number().int().min(10).max(86400).optional(),
   enabled: z.boolean().optional(),
 });
@@ -143,6 +153,8 @@ export const OutboundMailboxView = z.strictObject({
   domainNormalized: z.string(),
   providerInboxId: z.string().nullable(),
   hasApiKey: z.boolean(),
+  /** The workspace email connection this mailbox sends with, when linked. */
+  emailConnectionId: OutboundRecordId.nullable().default(null),
   credentialVersion: z.number().int().positive(),
   enabled: z.boolean(),
   minSpacingSeconds: z.number().int().positive(),
@@ -553,6 +565,14 @@ export const IngestOutboundWebhookFeedbackInput = z
     messageIds: z.array(z.string().trim().min(1).max(998)).min(1).max(101).optional(),
     kind: OutboundDeliveryFeedbackKind,
     sourceEventId: z.string().trim().min(1).max(300),
+    /**
+     * Set by the workspace email connection webhook (ADR 0089): the connection
+     * whose signature the event carried, and the provider inbox it names.
+     * Feedback then applies only to a delivery sent by a mailbox linked to
+     * that connection, from that inbox.
+     */
+    emailConnectionId: OutboundRecordId.optional(),
+    providerInboxId: z.string().trim().min(1).max(320).optional(),
   })
   .refine(
     (v) =>

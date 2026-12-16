@@ -134,8 +134,9 @@ export function MailboxSettings({
             <div>
               <h2 id="inbox-webhook-add-title">Connect webhook mailbox</h2>
               <p>
-                Receive inbound mail via AgentMail, Resend, or Cloudflare Email
-                Routing with alias routing rules.
+                For Resend or Cloudflare Email Routing, or an AgentMail mailbox
+                with its own key and webhook. For AgentMail, the email
+                connection above needs neither.
               </p>
             </div>
           </div>
@@ -414,13 +415,22 @@ function Mailbox({
               </>
             )}
           </p>
-          {m.provider !== "gmail" && (
-            <p className="record-caption">
-              Webhook path: <code>{`/api/inbox/email/${m.provider}/${m.id}`}</code>
-              {m.hasWebhookSecret ? " · Signing secret set" : " · No signing secret"}
-              {m.hasApiKey ? " · API key set" : " · No outbound API key"}
-            </p>
-          )}
+          {m.provider !== "gmail" &&
+            (m.emailConnectionId ? (
+              <p className="record-caption">
+                Receives and sends through the workspace email connection. It
+                keeps no key or webhook secret of its own.
+              </p>
+            ) : (
+              <p className="record-caption">
+                Webhook path:{" "}
+                <code>{`/api/inbox/email/${m.provider}/${m.id}`}</code>
+                {m.hasWebhookSecret
+                  ? " · Signing secret set"
+                  : " · No signing secret"}
+                {m.hasApiKey ? " · API key set" : " · No outbound API key"}
+              </p>
+            ))}
         </div>
         <div className="toolbar-actions">
           <State mailbox={m} />
@@ -676,7 +686,10 @@ function Mailbox({
         </fieldset>
         <button disabled={mutation.busy}>Save mailbox</button>
       </form>
-      {m.provider !== "gmail" && m.email && webhookReady && (
+      {m.provider !== "gmail" &&
+        m.email &&
+        webhookReady &&
+        !m.emailConnectionId && (
         <form
           onSubmit={(e) => {
             e.preventDefault();

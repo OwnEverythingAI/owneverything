@@ -7,6 +7,7 @@ import { useRecordNavigation } from "../records/workspace-records.tsx";
 import { useEmbedRenderer } from "../embeds/embed-renderer.tsx";
 import { useRecordMentionAdapter } from "../records/mention-adapter.tsx";
 import { useConfirmation } from "../shell/workspace-confirmations.tsx";
+import { EmailSetup } from "../email-setup.tsx";
 import { WorkspaceDialog } from "../shell/workspace-dialog.tsx";
 import type { CustomModuleSummary } from "@owneverything/contracts";
 import {
@@ -91,6 +92,7 @@ function ModulePage() {
       {...(records ? { records } : {})}
       embedRenderer={embedRenderer}
       recordMentions={recordMentions}
+      EmailSetup={EmailSetup}
     />
   );
 }

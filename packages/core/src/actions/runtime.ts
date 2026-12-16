@@ -416,6 +416,7 @@ export class ActionRuntime {
       prepared = await action.prepareOutsideTx(parsed, {
         db: this.db,
         organizationId: principal.organizationId,
+        actor: principal.actor,
       });
     }
     const abortHooks: Array<(tx: DbExecutor) => Promise<void>> = [];

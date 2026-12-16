@@ -47,6 +47,7 @@ import { registerAppCatalogActions } from "./apps.ts";
 import { registerCustomModuleActions } from "./custom-modules.ts";
 import { registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
+import { registerEmailConnectionActions } from "../email/connections.ts";
 import { registerExternalAppActions } from "./external-apps.ts";
 import { registerExternalLinkActions } from "./external-links.ts";
 import {
@@ -133,6 +134,7 @@ export const workspacePlugin: ServerPlugin = {
     registerCustomModuleActions(actions, bus, prompts);
     registerApprovalActions(actions, bus, ports, configurations);
     registerConnectionActions(actions, bus);
+    registerEmailConnectionActions(actions, bus, ports);
     registerExternalAppActions(actions, bus, ports);
     registerExternalLinkActions(actions);
     registerReconcileSuppressionActions(actions, ports);

@@ -460,9 +460,13 @@ export function installInboundEmail({
       const aliases = m.aliasesJson ?? [];
 
       // Cross-inbox isolation: when providerInboxId is configured, ignore mail destined for another inbox.
-      if (m.providerInboxId) {
-        const expectedInbox = m.providerInboxId.trim().toLowerCase();
-        const primaryEmail = m.email?.trim().toLowerCase();
+      // A mailbox on a workspace email connection shares its webhook with the
+      // account's other inboxes, so only the provider's own inbox ID counts.
+      if (m.providerInboxId || m.emailConnectionId) {
+        const expectedInbox = m.providerInboxId?.trim().toLowerCase();
+        const primaryEmail = m.emailConnectionId
+          ? undefined
+          : m.email?.trim().toLowerCase();
         const receivedInbox = mail.inbox.trim().toLowerCase();
         if (
           receivedInbox !== expectedInbox &&

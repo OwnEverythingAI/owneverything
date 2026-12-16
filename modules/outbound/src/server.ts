@@ -66,6 +66,7 @@ import {
   BULK_PROVIDERS,
   acquireEmailBatchLocks,
   acquireEmailRecipientLock,
+  describeEmailConnection,
   emailSenders,
   findActiveSuppression,
   findDedicatedSecondaryDomainConflict,
@@ -169,6 +170,7 @@ function toMailboxView(
     domainNormalized: row.domainNormalized,
     providerInboxId: row.providerInboxId,
     hasApiKey: Boolean(row.apiKeyEncrypted),
+    emailConnectionId: row.emailConnectionId,
     credentialVersion: row.credentialVersion,
     enabled: row.enabled,
     minSpacingSeconds: row.minSpacingSeconds,
@@ -875,6 +877,36 @@ async function enrollResolvedTargetsInTx(
   });
 }
 
+/**
+ * A workspace email connection (ADR 0089) a mailbox may send with: connected,
+ * for the mailbox's provider, and with the provider inbox named, because a
+ * connection's key can see many inboxes.
+ */
+async function assertLinkableConnection(
+  ctx: ActionContext,
+  emailConnectionId: string,
+  providerKind: string,
+  providerInboxId: string | null,
+): Promise<void> {
+  const connection = await describeEmailConnection(
+    ctx.tx,
+    ctx.organizationId,
+    emailConnectionId,
+  );
+  if (!connection?.usable || connection.provider !== providerKind) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "That email connection is not available for this mailbox",
+    );
+  }
+  if (!providerInboxId) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "providerInboxId is required when a mailbox sends with an email connection",
+    );
+  }
+}
+
 export function createOutboundServerPlugin(
   config: OutboundServerPluginConfig = {},
 ): ServerPlugin {
@@ -1032,6 +1064,21 @@ export function createOutboundServerPlugin(
             );
           }
 
+          if (input.emailConnectionId !== undefined) {
+            if (input.apiKey !== undefined) {
+              throw new ActionError(
+                "INVALID_INPUT",
+                "Use an email connection or an API key, not both",
+              );
+            }
+            await assertLinkableConnection(
+              ctx,
+              input.emailConnectionId,
+              input.providerKind,
+              input.providerInboxId ?? null,
+            );
+          }
+
           const id = randomUUID();
           const now = nowFn();
           let apiKeyEncrypted: string | null = null;
@@ -1087,6 +1134,7 @@ export function createOutboundServerPlugin(
               domainNormalized,
               providerInboxId: input.providerInboxId ?? null,
               apiKeyEncrypted,
+              emailConnectionId: input.emailConnectionId ?? null,
               credentialVersion: 1,
               enabled: input.enabled,
               minSpacingSeconds: input.minSpacingSeconds,
@@ -1137,7 +1185,37 @@ export function createOutboundServerPlugin(
 
           let nextCredentialVersion = row.credentialVersion;
           let nextApiKeyEncrypted = row.apiKeyEncrypted;
-          if (input.apiKey !== undefined) {
+          let nextEmailConnectionId = row.emailConnectionId;
+          if (input.emailConnectionId !== undefined) {
+            if (typeof input.apiKey === "string") {
+              throw new ActionError(
+                "INVALID_INPUT",
+                "Use an email connection or an API key, not both",
+              );
+            }
+            if (input.emailConnectionId !== null) {
+              await assertLinkableConnection(
+                ctx,
+                input.emailConnectionId,
+                row.providerKind,
+                input.providerInboxId !== undefined
+                  ? input.providerInboxId
+                  : row.providerInboxId,
+              );
+              // One source for the key: linking erases the mailbox's own.
+              nextApiKeyEncrypted = null;
+            }
+            if (input.emailConnectionId !== row.emailConnectionId) {
+              nextEmailConnectionId = input.emailConnectionId;
+              nextCredentialVersion = row.credentialVersion + 1;
+            }
+          } else if (typeof input.apiKey === "string" && row.emailConnectionId) {
+            throw new ActionError(
+              "INVALID_INPUT",
+              "This mailbox sends with an email connection. Unlink it before storing a key.",
+            );
+          }
+          if (input.apiKey !== undefined && input.emailConnectionId == null) {
             if (input.apiKey === null) {
               nextCredentialVersion = row.credentialVersion + 1;
               nextApiKeyEncrypted = null;
@@ -1173,6 +1251,7 @@ export function createOutboundServerPlugin(
                 : {}),
               credentialVersion: nextCredentialVersion,
               apiKeyEncrypted: nextApiKeyEncrypted,
+              emailConnectionId: nextEmailConnectionId,
               version: row.version + 1,
               updatedAt: now,
             })
@@ -4402,6 +4481,54 @@ export function createOutboundServerPlugin(
               duplicate: false,
               circuitBreakerTripped: false,
             });
+          }
+
+          // An event that arrived on a connection's own webhook speaks only
+          // for mail that connection sent, from the inbox it names. It never
+          // reaches a delivery another credential made.
+          if (input.emailConnectionId !== undefined) {
+            const [origin] = await ctx.tx
+              .select({
+                emailConnectionId: outboundMailboxes.emailConnectionId,
+                providerInboxId: outboundMailboxes.providerInboxId,
+                fromAddress: outboundMailboxes.fromAddress,
+              })
+              .from(outboundDeliveries)
+              .innerJoin(
+                outboundMailboxes,
+                and(
+                  eq(
+                    outboundMailboxes.organizationId,
+                    outboundDeliveries.organizationId,
+                  ),
+                  eq(outboundMailboxes.id, outboundDeliveries.mailboxId),
+                ),
+              )
+              .where(
+                and(
+                  eq(outboundDeliveries.organizationId, ctx.organizationId),
+                  eq(outboundDeliveries.id, matchedDeliveryId),
+                ),
+              )
+              .limit(1);
+            const eventInbox = input.providerInboxId?.toLowerCase();
+            const sameInbox =
+              eventInbox === undefined ||
+              eventInbox === origin?.providerInboxId?.toLowerCase() ||
+              eventInbox === origin?.fromAddress.toLowerCase();
+            if (
+              !origin ||
+              origin.emailConnectionId !== input.emailConnectionId ||
+              !sameInbox
+            ) {
+              return IngestOutboundWebhookFeedbackResult.parse({
+                matched: false,
+                deliveryId: null,
+                recorded: false,
+                duplicate: false,
+                circuitBreakerTripped: false,
+              });
+            }
           }
 
           const res = await recordDeliveryFeedbackInTx(ctx, {

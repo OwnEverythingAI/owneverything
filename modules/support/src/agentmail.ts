@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import {
   EmailAddress,
+  EmailConnectionAgentMailPort,
   EmailOutboundPort,
   IngestSupportEmailResult,
   OutboundEmail,
@@ -15,6 +16,7 @@ import {
   type ActionRuntime,
   type ServerPlugin,
 } from "@owneverything/core";
+import { agentMailAccount } from "./agentmail-account.ts";
 import { isInternetMessageId, SUPPORT_EMAIL_INBOUND } from "./email.ts";
 
 /**
@@ -205,16 +207,22 @@ export function agentMailPlugin(options: AgentMailOptions = {}): ServerPlugin {
       version: "0.5.0",
       apiVersion: `^${PLUGIN_API_VERSION}`,
       description:
-        "AgentMail adapter for outbound email and Support's inbound mail webhook.",
+        "AgentMail adapter for outbound email, workspace email connections and Support's inbound mail webhook.",
       entities: [],
       permissions: [],
       publishes: [],
       subscribes: [],
       actions: [],
-      provides: [EmailOutboundPort.key],
+      provides: [EmailOutboundPort.key, EmailConnectionAgentMailPort.key],
     },
     install({ ports }) {
       ports.provide("support-agentmail", EmailOutboundPort, agentMail(options));
+      // The same account, for workspace email connections (ADR 0089).
+      ports.provide(
+        "support-agentmail",
+        EmailConnectionAgentMailPort,
+        agentMailAccount(options),
+      );
     },
   };
 }

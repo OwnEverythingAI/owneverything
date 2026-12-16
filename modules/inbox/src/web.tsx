@@ -16,6 +16,7 @@ import { InboxSetup, InboxThread } from "@owneverything/contracts";
 import { Avatar } from "@owneverything/ui";
 import { manifest } from "./index.ts";
 import { InboxRecord } from "./web-record.tsx";
+import { inboxEmailCapability } from "./email-capability.ts";
 import { MailboxSettings } from "./web-settings.tsx";
 import { options, Option, threadStatus, useMutation } from "./web-utils.ts";
 import "./web.css";
@@ -34,6 +35,7 @@ function InboxPage({
   navigation,
   records,
   viewState,
+  EmailSetup,
 }: ModulePageProps) {
   const [setup, setSetup] = useState<z.infer<typeof InboxSetup> | null>(null),
     // The workspace directory, or null until it answers.
@@ -380,6 +382,12 @@ function InboxPage({
       {connections ? (
         <div className="view-body reading narrow">
           {notices}
+          {EmailSetup && (
+            <EmailSetup
+              focus="inbox"
+              onChanged={() => setRevision((v) => v + 1)}
+            />
+          )}
           {loadingMailboxes}
           {setup && (
             <MailboxSettings
@@ -660,6 +668,7 @@ export const webModule: WebModule = {
   records: [
     { type: "thread", title: "Customer conversation", component: InboxRecord },
   ],
+  emailCapabilities: [inboxEmailCapability],
   recordTimeline: [
     {
       id: "inbox-crm-timeline",

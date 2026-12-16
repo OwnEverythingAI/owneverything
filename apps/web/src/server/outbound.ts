@@ -32,15 +32,22 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-type NormalizedOutboundWebhookEvent =
+export type NormalizedOutboundWebhookEvent =
   | { kind: "ignored" }
   | { kind: "invalid" }
   | {
       kind: "feedback";
       payload: IngestOutboundWebhookFeedbackInput;
+      /** The provider inbox the event names, when it names one. */
+      providerInboxId: string | null;
     };
 
-function normalizeOutboundWebhookPayload(
+/**
+ * A verified bounce or complaint event as Outbound's feedback intake reads it.
+ * Shared by `POST /webhooks/email/outbound` and the workspace email connection
+ * webhook (ADR 0089), so both record the same event under the same ID.
+ */
+export function normalizeOutboundWebhookPayload(
   rawPayload: unknown,
   headerEventId: string,
 ): NormalizedOutboundWebhookEvent {
@@ -134,7 +141,17 @@ function normalizeOutboundWebhookPayload(
   if (!parsed.success) {
     return { kind: "invalid" };
   }
-  return { kind: "feedback", payload: parsed.data };
+  const providerInboxId =
+    nonEmptyString(bounceObj?.["inbox_id"]) ??
+    nonEmptyString(complaintObj?.["inbox_id"]) ??
+    nonEmptyString(messageObj?.["inbox_id"]) ??
+    null;
+  return {
+    kind: "feedback",
+    payload: parsed.data,
+    providerInboxId:
+      providerInboxId && providerInboxId.length <= 320 ? providerInboxId : null,
+  };
 }
 
 export function createOutboundEmailWebhookHandler(

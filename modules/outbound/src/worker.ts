@@ -10,6 +10,7 @@ import {
   hasEmailOutboundPort,
   isSendBarrierActive,
   isSendBarrierBlocked,
+  readEmailConnectionApiKey,
   reconcileExpiredEmailDispatches,
   workspaceApps,
   type ActionRuntime,
@@ -1729,8 +1730,62 @@ export async function runOutboundSequenceOnce(
   const { enrollment, sequence, step, mailbox, delivery, leaseToken } = claimed;
 
   // Build credentials and thread headers strictly outside any DB transaction.
+  const pauseForCredentials = async () => {
+    await platform.db.transaction(async (tx) => {
+      const now = nowFn();
+      await tx
+        .update(outboundDeliveries)
+        .set({
+          status: "blocked",
+          blockReason: "credential_unavailable",
+          version: delivery.version + 1,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(outboundDeliveries.organizationId, organizationId),
+            eq(outboundDeliveries.id, delivery.id),
+          ),
+        );
+      await tx
+        .update(outboundEnrollments)
+        .set({
+          status: "paused",
+          haltReason: "credential_unavailable",
+          nextSendAt: null,
+          leaseToken: null,
+          leaseExpiresAt: null,
+          version: enrollment.version + 1,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(outboundEnrollments.organizationId, organizationId),
+            eq(outboundEnrollments.id, enrollment.id),
+          ),
+        );
+    });
+  };
   let credentials: Record<string, string> = {};
-  if (mailbox.apiKeyEncrypted) {
+  if (mailbox.emailConnectionId) {
+    // A linked mailbox has one source for its key: the workspace email
+    // connection (ADR 0089). Disconnected or for another provider means no
+    // key, and the send stops as it does for any unreadable credential.
+    const apiKey = await readEmailConnectionApiKey(
+      platform.db,
+      organizationId,
+      mailbox.emailConnectionId,
+      mailbox.providerKind,
+    );
+    if (!apiKey) {
+      await pauseForCredentials();
+      return true;
+    }
+    credentials = {
+      apiKey,
+      ...(mailbox.providerInboxId ? { inboxId: mailbox.providerInboxId } : {}),
+    };
+  } else if (mailbox.apiKeyEncrypted) {
     try {
       const key = resolveOutboundEncryptionKey(options.encryptionKey);
       const apiKey = openMailboxApiKey(
@@ -1747,40 +1802,7 @@ export async function runOutboundSequenceOnce(
           : {}),
       };
     } catch {
-      await platform.db.transaction(async (tx) => {
-        const now = nowFn();
-        await tx
-          .update(outboundDeliveries)
-          .set({
-            status: "blocked",
-            blockReason: "credential_unavailable",
-            version: delivery.version + 1,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(outboundDeliveries.organizationId, organizationId),
-              eq(outboundDeliveries.id, delivery.id),
-            ),
-          );
-        await tx
-          .update(outboundEnrollments)
-          .set({
-            status: "paused",
-            haltReason: "credential_unavailable",
-            nextSendAt: null,
-            leaseToken: null,
-            leaseExpiresAt: null,
-            version: enrollment.version + 1,
-            updatedAt: now,
-          })
-          .where(
-            and(
-              eq(outboundEnrollments.organizationId, organizationId),
-              eq(outboundEnrollments.id, enrollment.id),
-            ),
-          );
-      });
+      await pauseForCredentials();
       return true;
     }
   } else if (mailbox.providerInboxId) {

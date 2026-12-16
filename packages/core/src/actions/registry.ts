@@ -96,6 +96,13 @@ export interface ActionContext extends Principal {
   /** Pre-transaction result populated by `ActionRuntime` when `prepareOutsideTx` is defined. */
   prepared?: unknown;
 }
+/** What `prepareOutsideTx` receives: no transaction, and the caller's identity. */
+export interface PrepareOutsideTxContext {
+  db: Db;
+  organizationId: string;
+  /** Who is running the action. Not yet authorized by `authorize`. */
+  actor: Actor;
+}
 /** How much of a result an AI client asks for (ADR 0076). */
 export type AgentDetail = "concise" | "detailed";
 
@@ -225,11 +232,13 @@ export interface ActionDefinition<I, O> {
   ): Promise<I>;
   /**
    * Runs strictly before `db.transaction` in `ActionRuntime` (never holds a DB
-   * transaction open across network/DNS I/O).
+   * transaction open across network/DNS I/O). It also runs before `authorize`,
+   * so a hook that calls an external service on the caller's behalf checks
+   * `actor` itself first.
    */
   prepareOutsideTx?(
     input: NoInfer<I>,
-    context: { db: Db; organizationId: string },
+    context: PrepareOutsideTxContext,
   ): Promise<unknown>;
   preValidate?(input: I): Promise<void> | void;
   validate?(input: I): void;
@@ -255,7 +264,7 @@ export interface RegisteredAction {
   preValidate?(input: unknown): Promise<void>;
   prepareOutsideTx?(
     input: unknown,
-    context: { db: Db; organizationId: string },
+    context: PrepareOutsideTxContext,
   ): Promise<unknown>;
   validate(input: unknown): void;
   authorize(input: unknown, context: ActionContext): Promise<void>;
@@ -389,7 +398,7 @@ export class ActionRegistry {
         ? {
             prepareOutsideTx: (
               input: unknown,
-              context: { db: Db; organizationId: string },
+              context: PrepareOutsideTxContext,
             ) => prepareOutsideTx(definition.input.parse(input), context),
           }
         : {}),

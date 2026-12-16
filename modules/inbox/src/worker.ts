@@ -11,6 +11,7 @@ import {
   dispatchEmailWithTransport,
   dispatchOutboundEmail,
   getEmailOutboundProvider,
+  readEmailConnectionApiKey,
   type ActionRuntime,
   type Db,
   type PortRegistry,
@@ -228,7 +229,25 @@ export async function runInboxOnce(
         const isAgentMail = outbound === "agentmail";
         const agentMailAvailable =
           getEmailOutboundProvider(platform.ports) === "agentmail";
-        if (!m.apiKeyEncrypted || (isAgentMail && !agentMailAvailable)) {
+        // A linked mailbox has one source for its key: the workspace email
+        // connection (ADR 0089). Disconnected means no key and no send.
+        const apiKey = m.emailConnectionId
+          ? await readEmailConnectionApiKey(
+              platform.db,
+              organizationId,
+              m.emailConnectionId,
+              outbound,
+            )
+          : m.apiKeyEncrypted
+            ? openCredential(
+                m.apiKeyEncrypted,
+                credentialKey(encryptionKey),
+                organizationId,
+                m.id,
+                m.credentialVersion,
+              )
+            : null;
+        if (!apiKey || (isAgentMail && !agentMailAvailable)) {
           await call("inbox.worker.finish", {
             ...claim,
             ok: false,
@@ -236,17 +255,12 @@ export async function runInboxOnce(
             error:
               isAgentMail && !agentMailAvailable
                 ? "AgentMail outbound adapter is not configured"
-                : "Outbound API key is not configured",
+                : m.emailConnectionId
+                  ? "The mailbox's email connection is disconnected"
+                  : "Outbound API key is not configured",
           });
           return true;
         }
-        const apiKey = openCredential(
-          m.apiKeyEncrypted,
-          credentialKey(encryptionKey),
-          organizationId,
-          m.id,
-          m.credentialVersion,
-        );
         if (!(await call("inbox.worker.authorize", claim))) {
           await call("inbox.worker.finish", {
             ...claim,

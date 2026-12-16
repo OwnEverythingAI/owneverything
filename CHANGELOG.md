@@ -11,6 +11,47 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+### Added
+
+- **Workspace email connections** (ADR 0089). An owner connects a mail
+  provider account once (AgentMail first). The key is checked with the
+  provider and sealed in the new `workspace_email_connections` table, the
+  server discovers the account's inboxes and domains, and Outbound and Inbox
+  mailboxes link to the connection instead of each storing a copy of the key.
+  New `workspace.email.connection.*` actions (owner only, not callable by
+  agents or Personal AI Connections) and the experimental
+  `email.connection.agentmail` port.
+- **One provider webhook, registered for you.** With a public
+  `OWNEVERYTHING_PUBLIC_URL` the server registers a single webhook at the
+  provider and stores its signing secret sealed.
+  `POST /webhooks/email/agentmail/:connectionId` verifies each delivery over
+  the exact bytes and sends bounces and complaints to Outbound's feedback
+  intake and received mail to the linked Inbox mailbox, which stops the
+  Outbound sequence a reply answers. A manual path remains for keys that may
+  not manage webhooks.
+- **Inline email setup card.** Outbound → Mailboxes and Inbox → Connections
+  show one card: connect, choose a discovered inbox, tick what it is used for,
+  set up. Status pills report what was observed (provider connected, webhook
+  registered or active, DNS verified). Modules and customer plugins offer uses
+  through the new `WebModule.emailCapabilities` extension point and render the
+  card from `ModulePageProps.EmailSetup`.
+
+### Changed
+
+- `outbound.mailbox.register`, `outbound.mailbox.update` and
+  `inbox.mailbox.configureWebhook` accept `emailConnectionId`. A linked
+  mailbox stores no key or signing secret of its own and stops sending when
+  its connection is disconnected.
+- `outbound.webhook.ingest` accepts the connection and provider inbox an event
+  arrived for, and then applies feedback only to mail that connection sent.
+- `prepareOutsideTx` also receives the caller's `actor`.
+- `migrate-org` re-encrypts the secrets of `workspace_email_connections`.
+
+Existing webhook routes (`/webhooks/email/outbound`,
+`/api/inbox/email/:provider/:mailboxId`, `/api/support/email/agentmail`), app
+settings and mailbox rows are unchanged. Migrations: core `0027`, Outbound
+`0001`, Inbox `0003`, each adding only a table, a nullable column or an index.
+
 ## [0.7.1] - 2026-12-15
 
 ### Added

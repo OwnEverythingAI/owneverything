@@ -249,6 +249,82 @@ export interface ActionClient {
     idempotencyKey?: string,
   ): Promise<unknown>;
 }
+/** One provider inbox chosen in the email setup card (ADR 0089). */
+export interface EmailSetupMailbox {
+  /** The workspace email connection the inbox belongs to. */
+  readonly connectionId: string;
+  readonly provider: string;
+  /** The provider's own identifier of the inbox. */
+  readonly inboxId: string;
+  /** The inbox's address, lower-cased. */
+  readonly address: string;
+  /** True for a member who supplied the connected account's key themselves. */
+  readonly connectedByYou: boolean;
+}
+
+/** One thing a person can see is true, or do something about, for a use. */
+export interface EmailCapabilityCheck {
+  /** `dns` and `webhook` also feed the card's status pills. */
+  readonly id: string;
+  readonly label: string;
+  readonly state: "ok" | "pending" | "failed";
+  readonly detail?: string;
+  /** A one-click fix shown beside the check, such as verifying DNS. */
+  readonly action?: { readonly label: string; run(): Promise<void> };
+}
+
+export interface EmailCapabilityState {
+  /**
+   * `on`: this mailbox is wired for the use. `off`: it can be. `blocked`: it
+   * cannot be for this person or mailbox, and `detail` says why.
+   */
+  readonly state: "on" | "off" | "blocked";
+  /** One sentence a person can act on. */
+  readonly detail?: string;
+  readonly checks?: readonly EmailCapabilityCheck[];
+}
+
+/**
+ * One use a module offers for a connected mailbox, shown as a checkbox in the
+ * host's email setup card (ADR 0089): sending sequences from it, receiving
+ * its replies. The module owns the wiring and calls only its own actions and
+ * core's; the host owns the card, so no module reaches into another.
+ */
+export interface WebEmailCapability {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  /** The capability is offered only to principals holding this permission. */
+  readonly permission: string;
+  /** Checked when the card opens for a mailbox that is not yet wired. */
+  readonly defaultSelected?: boolean;
+  /** Lower values are set up first; ties keep composition order. Defaults to 0. */
+  readonly order?: number;
+  /** Reads what is true now. Changes nothing. */
+  status(
+    actions: ActionClient,
+    mailbox: EmailSetupMailbox,
+  ): Promise<EmailCapabilityState>;
+  /**
+   * Wires the mailbox for this use. It finds what already exists and creates
+   * only what is missing, so running it again is safe. It rejects with an
+   * `Error` whose message can be shown as it is.
+   */
+  enable(
+    actions: ActionClient,
+    mailbox: EmailSetupMailbox,
+    options: { confirm?: ConfirmAction },
+  ): Promise<void>;
+}
+
+/** Props of the host's email setup card. */
+export interface EmailSetupProps {
+  /** The capability `id` this page is about; it is listed first. */
+  readonly focus?: string;
+  /** Called after anything the card did changed what the page shows. */
+  onChanged?(): void;
+}
+
 export interface ModulePageProps {
   confirm?: ConfirmAction;
   /** Host presentation for transient forms; defaults to a native dialog elsewhere. */
@@ -269,6 +345,12 @@ export interface ModulePageProps {
   readonly embedRenderer?: EmbedRenderer | undefined;
   /** Host-owned cross-record mention provider for rich text chips (ADR 0069). */
   readonly recordMentions?: RecordMentionProvider | undefined;
+  /**
+   * The host's email setup card (ADR 0089): connect a mail provider once,
+   * choose a mailbox and wire it for every use the installed modules offer.
+   * A page with mail to set up renders it inline. Absent outside the shell.
+   */
+  readonly EmailSetup?: ComponentType<EmailSetupProps> | undefined;
 }
 
 export interface WebCommandContext {
@@ -327,6 +409,8 @@ export interface WebModule {
   readonly layout?: "workspace";
   /** Live embeddable views contributed by this module (ADR 0069). */
   readonly embedViews?: readonly WebEmbedContribution[] | undefined;
+  /** Uses this module offers for a connected mailbox (ADR 0089). */
+  readonly emailCapabilities?: readonly WebEmailCapability[] | undefined;
 }
 
 const MONTHS = [

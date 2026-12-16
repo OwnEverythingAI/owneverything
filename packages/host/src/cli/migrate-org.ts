@@ -67,6 +67,10 @@ const ENCRYPTED_COLUMN_PATTERN = /^(?:encrypted_.*|.*_encrypted)$/;
 const KNOWN_ENCRYPTED_COLUMNS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["workspace_apps", new Set(["encrypted_secrets"])],
   ["workspace_connections", new Set(["encrypted_secrets"])],
+  [
+    "workspace_email_connections",
+    new Set(["api_key_encrypted", "webhook_secret_encrypted"]),
+  ],
   ["agents_connections", new Set(["encrypted_key"])],
   ["agents_profiles", new Set(["encrypted_webhook_secret"])],
   [
@@ -419,6 +423,83 @@ async function remapInTransaction(
           updates: { encrypted_secrets: reencrypted },
         });
         recordSecretCount("workspace_connections", 1);
+      }
+    }
+  }
+
+  // 2b-2. workspace_email_connections (ADR 0089): the key and the signing
+  // secret are sealed separately, each with its own associated data.
+  if (
+    hasCols("workspace_email_connections", [
+      "organization_id",
+      "id",
+      "api_key_encrypted",
+      "webhook_secret_encrypted",
+      "webhook_secret_version",
+      "version",
+    ])
+  ) {
+    const rows = await tx.execute(sql`
+      SELECT "id"::text AS "id", "api_key_encrypted", "webhook_secret_encrypted",
+        "webhook_secret_version", "version"
+      FROM "public"."workspace_email_connections"
+      WHERE "organization_id" = ${sourceOrganizationId}
+        AND ("api_key_encrypted" IS NOT NULL OR "webhook_secret_encrypted" IS NOT NULL)
+      ORDER BY "id"
+      FOR UPDATE
+    `);
+    if (rows.length > 0) {
+      const srcKey = resolveBundleKey(
+        sourceKeys,
+        ["connectionEncryptionKey", "appEncryptionKey"],
+        WORKSPACE_CONNECTIONS_HKDF_INFO,
+        "Source Connection",
+      );
+      const dstKey = resolveBundleKey(
+        targetKeys,
+        ["connectionEncryptionKey", "appEncryptionKey"],
+        WORKSPACE_CONNECTIONS_HKDF_INFO,
+        "Target Connection",
+      );
+      for (const row of rows) {
+        const id = String(row["id"]);
+        const secretVersion = Number(row["webhook_secret_version"]);
+        const updates: Record<string, string> = {};
+        const apiKey = row["api_key_encrypted"];
+        if (typeof apiKey === "string" && apiKey.length > 0) {
+          updates["api_key_encrypted"] = reencryptSecretValue(
+            apiKey,
+            srcKey,
+            dstKey,
+            [sourceOrganizationId, id, "api-key"],
+            [targetOrganizationId, id, "api-key"],
+            "workspace_email_connections.api_key_encrypted",
+          );
+        }
+        const webhookSecret = row["webhook_secret_encrypted"];
+        if (typeof webhookSecret === "string" && webhookSecret.length > 0) {
+          updates["webhook_secret_encrypted"] = reencryptSecretValue(
+            webhookSecret,
+            srcKey,
+            dstKey,
+            [sourceOrganizationId, id, secretVersion, "webhook-secret"],
+            [targetOrganizationId, id, secretVersion, "webhook-secret"],
+            "workspace_email_connections.webhook_secret_encrypted",
+          );
+        }
+        const count = Object.keys(updates).length;
+        if (count > 0) {
+          pendingUpdates.push({
+            table: "workspace_email_connections",
+            pkColumn: "id",
+            pkValue: id,
+            pkIsUuid: isUuidCol("workspace_email_connections", "id"),
+            versionColumn: "version",
+            expectedVersion: Number(row["version"]),
+            updates,
+          });
+          recordSecretCount("workspace_email_connections", count);
+        }
       }
     }
   }
