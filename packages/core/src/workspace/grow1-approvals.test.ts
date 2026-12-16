@@ -392,7 +392,8 @@ test(
     assert.equal(paiRow.requesterKind, "personal_ai");
     assert.equal(paiRow.requesterId, owner1.actor.id);
 
-    // Personal AI blocked from resolving externalSend via approve, batchApprove, and edit.
+    // Personal AI blocked from resolving externalSend via approve & batchApprove,
+    // and blocked from hijacking recipient/sender routing on edit.
     await expectErrorCode(
       () =>
         runtime.execute(
@@ -410,8 +411,52 @@ test(
           {
             id: paiRow.id,
             expectedVersion: paiRow.version,
-            input: { to: "lead2@example.test", subject: "Hijack", body: "No" },
+            input: { to: "hijack@example.test", subject: "Hijack", body: "No" },
           },
+          personalAiPrincipal,
+          randomUUID(),
+        ),
+      "FORBIDDEN",
+    );
+
+    // Personal AI MAY revise content (subject/body) on its own pending draft without changing recipients.
+    const paiEdited = WorkspaceApproval.parse(
+      await runtime.execute(
+        "workspace.approval.edit",
+        {
+          id: paiRow.id,
+          expectedVersion: paiRow.version,
+          input: { to: "lead2@example.test", subject: "PAI revised", body: "Tighter body" },
+        },
+        personalAiPrincipal,
+        randomUUID(),
+      ),
+    );
+    assert.equal(paiEdited.status, "pending");
+    assert.equal(paiEdited.version, paiRow.version + 1);
+    assert.equal(paiEdited.contentVersion, (paiRow.contentVersion ?? 1) + 1);
+
+    // Stale human approval referencing the pre-edit version fails with CONFLICT.
+    await expectErrorCode(
+      () =>
+        runtime.execute(
+          "workspace.approval.approve",
+          {
+            id: paiEdited.id,
+            expectedVersion: paiRow.version,
+          },
+          owner1,
+          randomUUID(),
+        ),
+      "CONFLICT",
+    );
+
+    // Personal AI still blocked from approving or batch-approving its revised draft.
+    await expectErrorCode(
+      () =>
+        runtime.execute(
+          "workspace.approval.approve",
+          { id: paiEdited.id, expectedVersion: paiEdited.version },
           personalAiPrincipal,
           randomUUID(),
         ),
@@ -420,7 +465,7 @@ test(
     const paiBatchAttempt = BatchApproveWorkspaceApprovalsResult.parse(
       await runtime.execute(
         "workspace.approval.batchApprove",
-        { ids: [paiRow.id] },
+        { ids: [paiEdited.id] },
         personalAiPrincipal,
         randomUUID(),
       ),
@@ -429,6 +474,30 @@ test(
     assert.equal(paiBatchAttempt.failedCount, 1);
     assert.equal(
       paiBatchAttempt.results[0]?.ok === false && paiBatchAttempt.results[0].code,
+      "FORBIDDEN",
+    );
+
+    // Personal AI blocked from editing another user's pending externalSend draft.
+    const owner2Pending = PendingApprovalOutcome.parse(
+      await runtime.execute(
+        "support.mock.send",
+        { to: "peer@example.test", subject: "Peer", body: "Peer body" },
+        { ...owner2, forceApproval: true },
+        randomUUID(),
+      ),
+    );
+    await expectErrorCode(
+      () =>
+        runtime.execute(
+          "workspace.approval.edit",
+          {
+            id: owner2Pending.approvalId,
+            expectedVersion: 1,
+            input: { to: "peer@example.test", subject: "Tamper", body: "No" },
+          },
+          personalAiPrincipal,
+          randomUUID(),
+        ),
       "FORBIDDEN",
     );
 

@@ -160,8 +160,44 @@ const TARGET_RECORD_ID_KEYS = [
   "draftId",
 ] as const;
 
+const EXTERNAL_SEND_ROUTING_KEYS = [
+  "to",
+  "toAddress",
+  "recipient",
+  "recipientEmail",
+  "recipientNormalized",
+  "from",
+  "fromAddress",
+  "replyTo",
+  "cc",
+  "bcc",
+  "channel",
+  "channelId",
+  "emailSenderId",
+] as const;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertNoExternalSendRoutingChange(
+  originalInput: unknown,
+  editedInput: unknown,
+): void {
+  if (!isPlainObject(originalInput) || !isPlainObject(editedInput)) {
+    return;
+  }
+  for (const key of EXTERNAL_SEND_ROUTING_KEYS) {
+    if (originalInput[key] === undefined && editedInput[key] === undefined) {
+      continue;
+    }
+    if (canonical(editedInput[key] ?? null) !== canonical(originalInput[key] ?? null)) {
+      throw new ActionError(
+        "FORBIDDEN",
+        `Personal AI Connections cannot change routing field "${key}" when editing a pending external-send draft`,
+      );
+    }
+  }
 }
 
 function assertNoTargetIdSwap(
@@ -608,6 +644,36 @@ export function registerApprovalActions(
         "External sends require direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
       );
     }
+  }
+
+  async function assertPersonalAiCanEdit(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    row: ApprovalRow,
+    action: RegisteredAction,
+    policy: ApprovalPolicyConfiguration,
+    editedInput: unknown,
+  ): Promise<void> {
+    if (
+      ctx.actor.kind !== "user" ||
+      !ctx.actor.personalAi ||
+      !action.externalSend ||
+      !policy.humanConfirmationForAiSends
+    ) {
+      return;
+    }
+    const { kind, requesterId } = await resolveEffectiveRequester(tx, row);
+    const isOwnPendingDraft =
+      (kind === "personal_ai" || kind === "user") &&
+      requesterId !== null &&
+      requesterId === ctx.actor.id;
+    if (!isOwnPendingDraft) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Personal AI Connections can only revise their own pending external-send drafts",
+      );
+    }
+    assertNoExternalSendRoutingChange(row.originalInput ?? row.input, editedInput);
   }
 
   async function assertFourEyes(
@@ -1218,13 +1284,20 @@ export function registerApprovalActions(
         ctx.tx,
         ctx.organizationId,
       );
-      assertPersonalAiCanResolve(ctx, action, approvalPolicy);
 
       const parsed = await normalizeEditedApprovalInput(
         action,
         row.input,
         input.input,
         ctx,
+      );
+      await assertPersonalAiCanEdit(
+        ctx.tx,
+        ctx,
+        row,
+        action,
+        approvalPolicy,
+        parsed,
       );
 
       const { executionActor } = await resolveExecutionActor(
