@@ -571,6 +571,67 @@ test(
         "INVALID_INPUT",
         /Unlink/,
       );
+      // Sending policy judges the address; the provider sends from the inbox.
+      // The two must be one inbox, so a mailbox cannot be pointed at another
+      // inbox of the account, by itself or along with anything else.
+      await expectActionError(
+        ownerCall("outbound.mailbox.update", {
+          id: box.id,
+          expectedVersion: box.version,
+          providerInboxId: OTHER_INBOX,
+        }),
+        "INVALID_INPUT",
+        /not the inbox of this mailbox's address/,
+      );
+      await expectActionError(
+        ownerCall("inbox.mailbox.configureWebhook", {
+          name: "Crossed",
+          provider: "agentmail",
+          email: REPLY_INBOX,
+          providerInboxId: OTHER_INBOX,
+          emailConnectionId: connection.id,
+        }),
+        "INVALID_INPUT",
+        /not the inbox of this mailbox's address/,
+      );
+      // A delivery verified for one connection is not recorded into a
+      // mailbox linked to another, or through the route for unlinked ones.
+      for (const emailConnectionId of [randomUUID(), undefined])
+        assert.equal(
+          (
+            (await platform.runtime.execute(
+              "inbox.email.ingest",
+              {
+                mailboxId: inboxMailbox.id,
+                ...(emailConnectionId ? { emailConnectionId } : {}),
+                message: {
+                  provider: "agentmail",
+                  providerMessageId: `<crossed-${randomUUID()}@prospects.test>`,
+                  providerThreadId: null,
+                  internetMessageId: null,
+                  inReplyTo: null,
+                  references: [],
+                  inbox: OUT_INBOX,
+                  from: "Pat <pat@prospects.test>",
+                  fromAddress: "pat@prospects.test",
+                  to: [OUT_INBOX],
+                  subject: "Hello",
+                  text: "Hi",
+                  truncated: false,
+                  hasAttachments: false,
+                  sentAt: new Date().toISOString(),
+                },
+              },
+              {
+                organizationId,
+                actor: { kind: "service", id: "inbox.inbound" },
+                permissions: ["inbox:run"],
+              },
+              randomUUID(),
+            )) as { outcome: string }
+          ).outcome,
+          "ignored",
+        );
 
       const sent = await sendSequence(context, box.id, [
         "pat@prospects.test",
@@ -1235,6 +1296,32 @@ test(
       assert.equal(provider.sends().length, sendsBeforeMove);
       assert.equal(stale[0]?.status, "blocked");
       assert.equal(stale[0]?.blockReason, "mailbox_credential_changed");
+      // Prepared and approved again, the same step is bound to the mailbox
+      // as it is linked now and goes out with the connection's key.
+      const again = PrepareSequenceBatchResult.parse(
+        await ownerCall("outbound.sequence.prepareBatch", {
+          sequenceId: approvedEarlier.sequenceId,
+          stepOrder: 1,
+          limit: 10,
+        }),
+      );
+      assert.deepEqual(again.deliveryIds, [stale[0]!.id]);
+      await drainEvents(platform);
+      for (const delivery of z
+        .array(OutboundDelivery)
+        .parse(
+          await ownerCall("outbound.delivery.list", { ids: again.deliveryIds }),
+        ))
+        await ownerCall("workspace.approval.approve", {
+          id: delivery.approvalId!,
+        });
+      await drainEvents(platform);
+      const recovered = await dispatch(context, approvedEarlier.sequenceId, 1);
+      assert.equal(recovered[0]?.status, "accepted");
+      assert.equal(
+        provider.sends().at(-1)!.authorization,
+        `Bearer ${CONNECTION_KEY}`,
+      );
       const movedSent = await sendSequence(context, legacyBox.id, [
         "new@prospects.test",
       ]);

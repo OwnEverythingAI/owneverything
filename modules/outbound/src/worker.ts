@@ -9,7 +9,7 @@ import {
   emailSenders,
   hasEmailOutboundPort,
   isSendBarrierActive,
-  describeEmailConnection,
+  lockEmailConnectionForSend,
   isSendBarrierBlocked,
   readEmailConnectionApiKey,
   reconcileExpiredEmailDispatches,
@@ -2122,15 +2122,15 @@ export async function runOutboundSequenceOnce(
         ) {
           return { ok: false, reason: "mailbox_credential_changed" };
         }
+        // The connection row is share-locked until this claim commits, so a
+        // disconnect waits for it and cannot land in between.
         if (
           lockedMailbox.emailConnectionId &&
-          !(
-            await describeEmailConnection(
-              tx,
-              organizationId,
-              lockedMailbox.emailConnectionId,
-            )
-          )?.usable
+          !(await lockEmailConnectionForSend(
+            tx,
+            organizationId,
+            lockedMailbox.emailConnectionId,
+          ))
         ) {
           return { ok: false, reason: "credential_unavailable" };
         }

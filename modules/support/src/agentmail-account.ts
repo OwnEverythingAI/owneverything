@@ -385,10 +385,13 @@ export function agentMailAccount(
       /**
        * The provider's own word on one webhook, checked against everything
        * this workspace relies on. The list is only a way to find candidates.
+       * `recorded` is true for a webhook whose ID this workspace holds from
+       * creating it; any other must carry this workspace's name itself.
        */
       const settled = (
         body: unknown,
         webhookId: string,
+        recorded: boolean,
       ):
         | { ok: true; detail: z.infer<typeof WebhookDetail> }
         | { ok: false; code: Failure } => {
@@ -399,15 +402,41 @@ export function agentMailAccount(
           !sameUrl(detail.data.url, target.href)
         )
           return { ok: false, code: "invalid_response" };
+        const named = detail.data.client_id === clientId;
         if (
           detail.data.inbox_ids?.length ||
           detail.data.pod_ids?.length ||
-          (detail.data.client_id &&
-            detail.data.client_id !== clientId &&
-            webhookId !== knownWebhookId)
+          (detail.data.client_id ? !named : !recorded)
         )
           return { ok: false, code: "webhook_conflict" };
         return { ok: true, detail: detail.data };
+      };
+      /** Enabled, and subscribed to exactly these events: stated, not assumed. */
+      const confirmed = (detail: z.infer<typeof WebhookDetail>) =>
+        detail.enabled === true && exactly(detail.event_types);
+      const read = async (webhookId: string, recorded: boolean) => {
+        const id = segment(webhookId);
+        if (!id) return { ok: false as const, code: "invalid_response" as Failure };
+        const answer = await call(apiKey, "GET", `/v0/webhooks/${id}`, {
+          signal,
+        });
+        return answer.ok ? settled(answer.body, webhookId, recorded) : answer;
+      };
+      const usable = (
+        webhookId: string,
+        detail: z.infer<typeof WebhookDetail>,
+        outcome: "created" | "reused",
+      ) => {
+        const secret = EmailWebhookSigningSecret.safeParse(detail.secret);
+        if (!secret.success)
+          return { ok: false as const, code: "invalid_response" as const };
+        return {
+          ok: true as const,
+          outcome,
+          webhookId,
+          secret: secret.data,
+          eventTypes: wanted,
+        };
       };
 
       if (owned) {
@@ -415,48 +444,32 @@ export function agentMailAccount(
         // the rest, and widening it is a decision for whoever narrowed it.
         if (owned.inbox_ids?.length || owned.pod_ids?.length)
           return { ok: false, code: "webhook_conflict" };
-        const id = segment(owned.webhook_id);
-        if (!id) return { ok: false, code: "invalid_response" };
-        const read = await call(apiKey, "GET", `/v0/webhooks/${id}`, { signal });
-        if (!read.ok) return { ok: false, code: external(read.code) };
-        let current = settled(read.body, owned.webhook_id);
+        const recorded =
+          !!knownWebhookId && owned.webhook_id === knownWebhookId;
+        let current = await read(owned.webhook_id, recorded);
         if (!current.ok) return { ok: false, code: external(current.code) };
         // Exactly these events and no others: an extra subscription, such as
         // mail the provider flagged as spam, is removed, not kept.
-        if (
-          !exactly(current.detail.event_types) ||
-          current.detail.enabled === false
-        ) {
+        if (!confirmed(current.detail)) {
+          const id = segment(owned.webhook_id)!;
           const patched = await call(apiKey, "PATCH", `/v0/webhooks/${id}`, {
             signal,
             body: {
               ...(exactly(current.detail.event_types)
                 ? {}
                 : { event_types: wanted }),
-              ...(current.detail.enabled === false ? { enabled: true } : {}),
+              ...(current.detail.enabled === true ? {} : { enabled: true }),
             },
           });
           if (!patched.ok) return { ok: false, code: external(patched.code) };
-          current = settled(patched.body, owned.webhook_id);
+          // The change is taken as made only when the provider says so: the
+          // webhook is read again and must now state all of it.
+          current = await read(owned.webhook_id, recorded);
           if (!current.ok) return { ok: false, code: external(current.code) };
-          // The change is taken as made only when the answer shows it.
-          if (
-            !exactly(current.detail.event_types) ||
-            current.detail.enabled === false
-          )
+          if (!confirmed(current.detail))
             return { ok: false, code: "invalid_response" };
         }
-        const secret = EmailWebhookSigningSecret.safeParse(
-          current.detail.secret,
-        );
-        if (!secret.success) return { ok: false, code: "invalid_response" };
-        return {
-          ok: true,
-          outcome: "reused",
-          webhookId: owned.webhook_id,
-          secret: secret.data,
-          eventTypes: wanted,
-        };
+        return usable(owned.webhook_id, current.detail, "reused");
       }
 
       const created = await call(apiKey, "POST", "/v0/webhooks", {
@@ -470,28 +483,34 @@ export function agentMailAccount(
       // A lost answer may have created it: the next call finds it by
       // `clientId` above and adopts it.
       if (!created.ok) return { ok: false, code: external(created.code) };
-      const detail = WebhookDetail.safeParse(created.body);
-      const secret = detail.success
-        ? EmailWebhookSigningSecret.safeParse(detail.data.secret)
-        : null;
+      const made = WebhookDetail.safeParse(created.body);
+      if (!made.success) return { ok: false, code: "invalid_response" };
       // What was created must be what was asked for: this address, these
-      // events and nothing narrower.
-      if (
-        !detail.success ||
-        !secret?.success ||
-        !sameUrl(detail.data.url, target.href) ||
-        detail.data.inbox_ids?.length ||
-        detail.data.pod_ids?.length ||
-        (detail.data.event_types != null && !exactly(detail.data.event_types))
-      )
-        return { ok: false, code: "invalid_response" };
-      return {
-        ok: true,
-        outcome: "created",
-        webhookId: detail.data.webhook_id,
-        secret: secret.data,
-        eventTypes: wanted,
-      };
+      // events, enabled, this workspace's name and nothing narrower. An
+      // answer that leaves any of that unsaid is checked by reading the
+      // webhook back.
+      let detail = settled(created.body, made.data.webhook_id, true);
+      if (!detail.ok)
+        return {
+          ok: false,
+          code:
+            detail.code === "webhook_conflict"
+              ? "invalid_response"
+              : external(detail.code),
+        };
+      if (!confirmed(detail.detail)) {
+        if (
+          detail.detail.enabled === false ||
+          (detail.detail.event_types != null &&
+            !exactly(detail.detail.event_types))
+        )
+          return { ok: false, code: "invalid_response" };
+        detail = await read(made.data.webhook_id, true);
+        if (!detail.ok) return { ok: false, code: external(detail.code) };
+        if (!confirmed(detail.detail))
+          return { ok: false, code: "invalid_response" };
+      }
+      return usable(made.data.webhook_id, detail.detail, "created");
     },
 
     async removeWebhook({ credentials, webhookId, clientId, signal }) {

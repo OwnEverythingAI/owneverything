@@ -102,6 +102,12 @@ export interface PrepareOutsideTxContext {
   organizationId: string;
   /** Who is running the action. Not yet authorized by `authorize`. */
   actor: Actor;
+  /**
+   * The request's retry key, when it has one. The hook runs before the
+   * receipt is looked up, so one that changes something outside the database
+   * can check for a receipt first and leave a repeated request alone.
+   */
+  idempotencyKey?: string;
 }
 /** How much of a result an AI client asks for (ADR 0076). */
 export type AgentDetail = "concise" | "detailed";

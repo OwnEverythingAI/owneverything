@@ -106,7 +106,12 @@ Option 3, with a host-owned card.
    the webhook by hand and paste its signing secret; the server never deletes
    a webhook it did not register. Whoever controls the signing secret can sign
    deliveries, so registering the webhook and storing a secret both need a
-   member who supplied the account's key (decision 8), not just an owner.
+   member who supplied the account's key (decision 8), not just an owner. A
+   webhook counts as usable only when the provider states that it is enabled,
+   subscribed to exactly those events, unrestricted and this workspace's own;
+   an answer that leaves any of that unsaid is read back or refused. A
+   request repeated under a retry key that already has a receipt does not
+   reach the provider again.
 6. **One webhook, verified once, fans out.** The route is a driving adapter
    in the host composition (ADR 0023 rule 5). It bounds the body and applies a
    read deadline before anything is looked up, answers every connection that
@@ -127,7 +132,10 @@ Option 3, with a host-owned card.
      the inbox the event names. Inbox records it and publishes
      `inbox.message.received`, which Outbound's stop-on-reply already
      subscribes to (ADR 0004). No mailbox linked means the event is
-     acknowledged and dropped.
+     acknowledged and dropped. Intake is told which connection verified the
+     delivery and records it only while the mailbox, under its row lock, is
+     still linked to that connection; the per-mailbox route records only into
+     a mailbox that is not linked.
    Retry keys derive from the provider's event ID, which is the same on every
    redelivery and across webhooks, so each consumer's own idempotency absorbs
    a repeat. A consumer that could not decide sends the whole delivery back to
@@ -138,8 +146,14 @@ Option 3, with a host-owned card.
    connection immediately before each send, and fails closed when the
    connection is disconnected: Outbound pauses the enrollment as it does for
    any unreadable credential, and Inbox blocks the reply. Outbound checks the
-   link, the connection and the credential version again under the mailbox
-   row lock when it claims the send. A mailbox has one source for its secrets:
+   link and the credential version again under the mailbox row lock when it
+   claims the send, with the connection row share-locked so a disconnect
+   cannot land before the claim commits; Inbox checks the connection in its
+   final authorization. A mailbox is linked only to the provider inbox of its
+   own address: the pair the provider listed for the key, or an inbox ID that
+   is the address itself. The check runs on every change of connection, inbox
+   or address, so mail judged by policy for one address cannot leave from
+   another inbox of the account. A mailbox has one source for its secrets:
    linking erases its own, and supplying both is refused. An Inbox mailbox is
    linked only once the connection has a webhook secret, so a working mailbox
    is not left with nowhere for its mail to arrive. A mailbox whose connection
@@ -210,6 +224,15 @@ We accept these limits:
   does. It records no bounce and suppresses nobody.
 - **A webhook left at the provider after a failed removal** keeps posting to
   an address that now refuses it, until the provider disables it.
-- `prepareOutsideTx` gains `actor` in its context. Existing hooks ignore it.
+- **The provider's base URL for sending is used as the operator configured
+  it.** The new account adapter refuses to send a key over anything but TLS
+  (or loopback); the existing send adapter is unchanged, because an
+  installation may already route sends through a private proxy, and
+  tightening it is a separate decision.
+- **The inbox list a link is checked against is the last discovery.** An
+  inbox created at the provider afterwards is linked after refreshing the
+  list in the card, unless its ID is its address.
+- `prepareOutsideTx` gains `actor` and the request's retry key in its context.
+  Existing hooks ignore them.
 - `migrate-org` re-encrypts the new table's two columns; an installation that
   remaps organization IDs must run a release that knows them.

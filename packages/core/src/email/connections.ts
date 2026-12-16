@@ -25,6 +25,7 @@ import {
   type ActionRegistry,
 } from "../actions/registry.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
+import { actionReceipts } from "../db/records.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { openSecret, sealSecret } from "../security/credentials.ts";
@@ -219,6 +220,31 @@ export interface EmailConnectionSummary {
    * private mailbox at it: anyone else would gain mail they could not read.
    */
   keyHolderIds: readonly string[];
+  /** The inboxes the provider listed for the key, as last discovered. */
+  inboxes: readonly { inboxId: string; email: string | null }[];
+}
+
+/**
+ * True when `providerInboxId` is the provider's inbox for `address` on this
+ * connection. Sending policy judges the address while the provider is
+ * addressed by the inbox ID, so the two must be one inbox: either the provider
+ * listed that pair, or the ID is the address itself. Anything else would let
+ * mail approved for one address leave from another inbox of the account.
+ */
+export function isConnectionInbox(
+  connection: Pick<EmailConnectionSummary, "inboxes">,
+  providerInboxId: string,
+  address: string,
+): boolean {
+  const id = providerInboxId.trim().toLowerCase();
+  const wanted = address.trim().toLowerCase();
+  if (!id || !wanted) return false;
+  const listed = connection.inboxes.find(
+    (inbox) => inbox.inboxId.toLowerCase() === id,
+  );
+  // The provider's own word wins when it has one for this inbox.
+  if (listed?.email) return listed.email.toLowerCase() === wanted;
+  return id === wanted;
 }
 
 export async function describeEmailConnection(
@@ -235,7 +261,38 @@ export async function describeEmailConnection(
     hasWebhookSecret:
       row.status !== "disconnected" && Boolean(row.webhookSecretEncrypted),
     keyHolderIds: [...row.keyHolderIds],
+    inboxes: (
+      EmailConnectionDiscovery.safeParse(row.discoveryJson).data?.inboxes
+        .items ?? []
+    ).map((inbox) => ({ inboxId: inbox.inboxId, email: inbox.email })),
   };
+}
+
+/**
+ * For the transaction that claims a send: true while the connection still has
+ * its key, holding a share lock on its row until that transaction ends. A
+ * disconnect waits for the claim and so cannot land between this check and
+ * the claim being committed. It cannot recall a send already claimed.
+ */
+export async function lockEmailConnectionForSend(
+  tx: DbExecutor,
+  organizationId: string,
+  connectionId: string,
+): Promise<boolean> {
+  const [row] = await tx
+    .select({
+      status: workspaceEmailConnections.status,
+      apiKeyEncrypted: workspaceEmailConnections.apiKeyEncrypted,
+    })
+    .from(workspaceEmailConnections)
+    .where(
+      and(
+        eq(workspaceEmailConnections.organizationId, organizationId),
+        eq(workspaceEmailConnections.id, connectionId),
+      ),
+    )
+    .for("share");
+  return !!row && row.status !== "disconnected" && !!row.apiKeyEncrypted;
 }
 
 /**
@@ -696,8 +753,27 @@ export function registerEmailConnectionActions(
     input: EmailConnectionChange,
     output: ProvisionEmailConnectionWebhookResult,
     authorize: liveOwnerOnly,
-    prepareOutsideTx: async (input, { db, organizationId, actor }) => {
+    prepareOutsideTx: async (
+      input,
+      { db, organizationId, actor, idempotencyKey },
+    ) => {
       await requireOwnerOutsideTx(db, organizationId, actor);
+      // A retry key that already has a receipt is answered from it, or
+      // refused as a different request, before the handler runs. Either way
+      // the provider is not asked again.
+      if (idempotencyKey) {
+        const [receipt] = await db
+          .select({ key: actionReceipts.key })
+          .from(actionReceipts)
+          .where(
+            and(
+              eq(actionReceipts.organizationId, organizationId),
+              eq(actionReceipts.key, idempotencyKey),
+            ),
+          )
+          .limit(1);
+        if (receipt) return { kind: "unavailable" };
+      }
       const current = await findRow(db, organizationId, input.id);
       if (!current) return { kind: "unavailable" };
       requireKeyHolder(current, actor);

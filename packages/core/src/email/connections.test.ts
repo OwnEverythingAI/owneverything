@@ -24,6 +24,7 @@ import {
   createDb,
   describeEmailConnection,
   emailConnectionWebhookUrl,
+  isConnectionInbox,
   markEmailConnectionWebhookVerified,
   migrateCore,
   readEmailConnectionApiKey,
@@ -72,6 +73,30 @@ test("the webhook address comes only from a public HTTPS installation address", 
       `expected no webhook address for ${String(raw)}`,
     );
   }
+});
+
+test("a provider inbox is a mailbox's inbox only when the provider says so, or it is the address", () => {
+  const connection = {
+    inboxes: [
+      { inboxId: "inbox_0001", email: "Sales@Outreach.Example.test" },
+      { inboxId: "team@outreach.example.test", email: "team@outreach.example.test" },
+      { inboxId: "inbox_0002", email: null },
+    ],
+  };
+  // The pair the provider listed, in any letter case.
+  assert.ok(isConnectionInbox(connection, "INBOX_0001", "sales@outreach.example.test"));
+  assert.ok(isConnectionInbox(connection, "team@outreach.example.test", "team@outreach.example.test"));
+  // Another address on a listed inbox, or another inbox for an address.
+  assert.equal(isConnectionInbox(connection, "inbox_0001", "ceo@example.test"), false);
+  assert.equal(
+    isConnectionInbox(connection, "team@outreach.example.test", "sales@outreach.example.test"),
+    false,
+  );
+  // Not listed, or listed without an address: only the address itself is its own inbox.
+  assert.ok(isConnectionInbox({ inboxes: [] }, "New@Example.test", "new@example.test"));
+  assert.equal(isConnectionInbox({ inboxes: [] }, "inbox_9", "new@example.test"), false);
+  assert.equal(isConnectionInbox(connection, "inbox_0002", "new@example.test"), false);
+  assert.equal(isConnectionInbox(connection, "", "new@example.test"), false);
 });
 
 const url = process.env["DATABASE_URL"];
@@ -605,6 +630,24 @@ test(
     );
     assert.equal(replay.connection.version, done.connection.version);
     assert.equal(provider.calls.length, callsBefore);
+    // The same retry key on a different request is refused, and that too
+    // without asking the provider anything.
+    await rejects(
+      runtime.execute(
+        "workspace.email.connection.provisionWebhook",
+        { id: created.id, expectedVersion: done.connection.version },
+        who,
+        retryKey,
+      ),
+      "CONFLICT",
+      /Idempotency key/,
+    );
+    assert.equal(provider.calls.length, callsBefore);
+    const [unleased] = await db
+      .select()
+      .from(workspaceEmailConnections)
+      .where(eq(workspaceEmailConnections.id, created.id));
+    assert.equal(unleased?.webhookLeaseToken, null);
     // A different request with the stale version is refused.
     await rejects(
       runtime.execute(

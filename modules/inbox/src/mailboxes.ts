@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   ActionError,
   describeEmailConnection,
+  isConnectionInbox,
   isWorkspaceMember,
   workspaceRole,
   type ActionContext,
@@ -90,6 +91,7 @@ async function assertLinkableConnection(
   emailConnectionId: string,
   provider: string,
   providerInboxId: string | null | undefined,
+  email: string,
   mailboxId: string | null,
 ) {
   const connection = await describeEmailConnection(
@@ -111,6 +113,14 @@ async function assertLinkableConnection(
     throw new ActionError(
       "INVALID_INPUT",
       "providerInboxId is required when a mailbox uses an email connection",
+    );
+  }
+  // The provider inbox must be the inbox of the mailbox's address: replies
+  // are judged by sending policy on the address and leave from the inbox.
+  if (!isConnectionInbox(connection, providerInboxId, email)) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "That provider inbox is not the inbox of this mailbox's address on the connection. Refresh the connection's inbox list and choose the inbox again.",
     );
   }
   // Linking erases the mailbox's own signing secret. Mail must have somewhere
@@ -305,6 +315,7 @@ export function installMailboxes(
           if (
             nextConnectionId !== m.emailConnectionId ||
             i.provider !== m.provider ||
+            nextEmail !== (m.email?.toLowerCase() ?? null) ||
             nextProviderInboxId?.toLowerCase() !==
               m.providerInboxId?.toLowerCase()
           ) {
@@ -313,6 +324,7 @@ export function installMailboxes(
               nextConnectionId,
               i.provider,
               nextProviderInboxId,
+              nextEmail,
               m.id,
             );
           }
@@ -462,6 +474,7 @@ export function installMailboxes(
           i.emailConnectionId,
           i.provider,
           i.providerInboxId,
+          i.email.toLowerCase(),
           null,
         );
       } else if (!i.webhookSecret && !i.apiKey) {

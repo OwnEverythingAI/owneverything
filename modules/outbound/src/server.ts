@@ -68,6 +68,7 @@ import {
   acquireEmailRecipientLock,
   describeEmailConnection,
   emailSenders,
+  isConnectionInbox,
   findActiveSuppression,
   findDedicatedSecondaryDomainConflict,
   hasEmailOutboundPort,
@@ -882,13 +883,16 @@ async function enrollResolvedTargetsInTx(
 /**
  * A workspace email connection (ADR 0089) a mailbox may send with: connected,
  * for the mailbox's provider, and with the provider inbox named, because a
- * connection's key can see many inboxes.
+ * connection's key can see many inboxes. The inbox must be the one the
+ * address belongs to: sending policy judges the address while the provider is
+ * addressed by the inbox ID, and the two may not point at different inboxes.
  */
 async function assertLinkableConnection(
   ctx: ActionContext,
   emailConnectionId: string,
   providerKind: string,
   providerInboxId: string | null,
+  fromAddress: string,
 ): Promise<void> {
   const connection = await describeEmailConnection(
     ctx.tx,
@@ -905,6 +909,12 @@ async function assertLinkableConnection(
     throw new ActionError(
       "INVALID_INPUT",
       "providerInboxId is required when a mailbox sends with an email connection",
+    );
+  }
+  if (!isConnectionInbox(connection, providerInboxId, fromAddress)) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      "That provider inbox is not the inbox of this mailbox's address on the connection. Refresh the connection's inbox list and choose the inbox again.",
     );
   }
 }
@@ -1078,6 +1088,7 @@ export function createOutboundServerPlugin(
               input.emailConnectionId,
               input.providerKind,
               input.providerInboxId ?? null,
+              fromAddress,
             );
           }
 
@@ -1203,6 +1214,7 @@ export function createOutboundServerPlugin(
                 input.providerInboxId !== undefined
                   ? input.providerInboxId
                   : row.providerInboxId,
+                row.fromAddress,
               );
               // One source for the key: linking erases the mailbox's own.
               nextApiKeyEncrypted = null;
@@ -1231,6 +1243,29 @@ export function createOutboundServerPlugin(
                 row.id,
                 nextCredentialVersion,
               );
+            }
+          }
+
+          // The provider inbox of a linked mailbox is part of where its mail
+          // leaves from: changing it alone is checked like linking, and is a
+          // change of credential for anything already prepared.
+          if (
+            nextEmailConnectionId &&
+            input.providerInboxId !== undefined &&
+            (input.providerInboxId ?? "").toLowerCase() !==
+              (row.providerInboxId ?? "").toLowerCase()
+          ) {
+            if (input.emailConnectionId === undefined) {
+              await assertLinkableConnection(
+                ctx,
+                nextEmailConnectionId,
+                row.providerKind,
+                input.providerInboxId,
+                row.fromAddress,
+              );
+            }
+            if (nextCredentialVersion === row.credentialVersion) {
+              nextCredentialVersion = row.credentialVersion + 1;
             }
           }
 
@@ -3076,6 +3111,11 @@ export function createOutboundServerPlugin(
                 .set({
                   mailboxId: mailbox.id,
                   emailSenderId: mailbox.emailSenderId,
+                  // Prepared again for the mailbox as it is linked now.
+                  emailConnectionId: mailbox.emailConnectionId,
+                  providerInboxId: mailbox.emailConnectionId
+                    ? mailbox.providerInboxId
+                    : null,
                   idempotencyKey: `outbound:${enrollment.id}:step:${step.stepOrder}:v${nextDelivVersion}`,
                   batchId,
                   approvalId: null,

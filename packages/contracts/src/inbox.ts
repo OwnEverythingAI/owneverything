@@ -65,6 +65,12 @@ export const UpdateMailboxAliases = InboxChange.extend({
 
 export const IngestInboxEmail = z.strictObject({
   mailboxId: z.uuid(),
+  /**
+   * The workspace email connection whose signature the delivery carried
+   * (ADR 0089). The message is recorded only while the mailbox is linked to
+   * that connection; without it, only into a mailbox that is not linked.
+   */
+  emailConnectionId: z.uuid().optional(),
   message: InboundEmail,
   deliveredTo: z.array(z.string().max(1000)).max(100).default([]),
   cc: z.array(z.string().max(1000)).max(100).default([]),

@@ -417,6 +417,7 @@ export class ActionRuntime {
         db: this.db,
         organizationId: principal.organizationId,
         actor: principal.actor,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
       });
     }
     const abortHooks: Array<(tx: DbExecutor) => Promise<void>> = [];

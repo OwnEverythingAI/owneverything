@@ -311,6 +311,7 @@ export function createEmailConnectionWebhookHandler(
                     "inbox.email.ingest",
                     {
                       mailboxId: target.id,
+                      emailConnectionId: parsedId.data,
                       message: parsed.message,
                       deliveredTo: parsed.deliveredTo,
                       cc: parsed.cc,

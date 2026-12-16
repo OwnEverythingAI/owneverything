@@ -331,6 +331,8 @@ export { workspaceEmailConnections } from "./workspace/email-connection-schema.t
 export {
   EMAIL_CONNECTION_LIMIT,
   describeEmailConnection,
+  isConnectionInbox,
+  lockEmailConnectionForSend,
   emailConnectionWebhookPath,
   emailConnectionWebhookUrl,
   markEmailConnectionWebhookVerified,

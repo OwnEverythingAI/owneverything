@@ -312,25 +312,18 @@ test("this workspace's own webhook is found and reused, and brought up to date",
           ],
         },
       };
-    if (request.method === "GET")
+    // The webhook as the provider holds it: read before the change and
+    // read again after, when it must show what was asked for.
+    const patched = seen.some((entry) => entry.method === "PATCH");
+    if (request.method === "GET" || request.method === "PATCH")
       return {
         body: {
           webhook_id: "wh_ours",
           url: URL_OURS,
           secret: SECRET,
-          enabled: false,
+          enabled: patched,
           client_id: CLIENT,
-          event_types: ["message.received"],
-        },
-      };
-    if (request.method === "PATCH")
-      return {
-        body: {
-          webhook_id: "wh_ours",
-          url: URL_OURS,
-          secret: SECRET,
-          enabled: true,
-          event_types: EVENTS,
+          event_types: patched ? EVENTS : ["message.received"],
         },
       };
     return { status: 500 };
@@ -376,6 +369,35 @@ test("this workspace's own webhook is found and reused, and brought up to date",
   assert.ok(known.ok);
   assert.equal(known.outcome, "reused");
   assert.ok(seen.every((request) => request.method === "GET"));
+
+  // Without that record, a webhook that does not carry this workspace's name
+  // itself is somebody else's, whatever the list said.
+  route = (request) => {
+    if (request.method === "GET" && pathOf(request) === "/v0/webhooks")
+      return {
+        body: {
+          webhooks: [{ webhook_id: "wh_ours", url: URL_OURS, client_id: CLIENT }],
+        },
+      };
+    return {
+      body: {
+        webhook_id: "wh_ours",
+        url: URL_OURS,
+        secret: SECRET,
+        enabled: true,
+        event_types: EVENTS,
+      },
+    };
+  };
+  assert.deepEqual(
+    await account().ensureWebhook({
+      credentials,
+      url: URL_OURS,
+      eventTypes: EVENTS,
+      clientId: CLIENT,
+    }),
+    { ok: false, code: "webhook_conflict" },
+  );
 });
 
 test("the provider's own answer about a webhook is what counts, and it must show the change", async () => {
@@ -404,9 +426,9 @@ test("the provider's own answer about a webhook is what counts, and it must show
   // An extra subscription, such as mail flagged as spam, is removed.
   route = (request) => {
     if (pathOf(request) === "/v0/webhooks") return listed;
-    if (request.method === "GET")
-      return detail({ event_types: [...EVENTS, "message.received.spam"] });
-    return detail({});
+    return seen.some((entry) => entry.method === "PATCH")
+      ? detail({})
+      : detail({ event_types: [...EVENTS, "message.received.spam"] });
   };
   const trimmed = await ensure();
   assert.ok(trimmed.ok);
@@ -448,14 +470,23 @@ test("the provider's own answer about a webhook is what counts, and it must show
     { enabled: false },
     { inbox_ids: ["narrowed@example.test"] },
   ]) {
+    seen = [];
     route = (request) => {
       if (pathOf(request) === "/v0/webhooks") return listed;
-      if (request.method === "GET")
-        return detail({ enabled: false, event_types: ["message.received"] });
-      return detail(unchanged);
+      // Before the change it needs one; read back afterwards, it still does.
+      return seen.some((entry) => entry.method === "PATCH")
+        ? detail(unchanged)
+        : detail({ enabled: false, event_types: ["message.received"] });
     };
     const result = await ensure();
     assert.equal(result.ok, false, JSON.stringify(unchanged));
+  }
+  // Nor is silence an answer: enabled and the events must be stated.
+  for (const unsaid of [{ enabled: undefined }, { event_types: undefined }]) {
+    seen = [];
+    route = (request) =>
+      pathOf(request) === "/v0/webhooks" ? listed : detail(unsaid);
+    assert.equal((await ensure()).ok, false, JSON.stringify(unsaid));
   }
 
   // A created webhook must be the one that was asked for.
@@ -463,10 +494,26 @@ test("the provider's own answer about a webhook is what counts, and it must show
     { url: "https://elsewhere.example.test/hook" },
     { event_types: ["message.received"] },
     { pod_ids: ["pod_1"] },
+    { enabled: false },
+    { client_id: "someone-else" },
   ]) {
     route = (request) =>
       request.method === "GET" ? { body: { webhooks: [] } } : detail(wrong);
     assert.deepEqual(await ensure(), { ok: false, code: "invalid_response" });
+  }
+  // A create answer that leaves the events unsaid is checked by reading the
+  // webhook back, and accepted only when that states them.
+  for (const [readBack, ok] of [
+    [detail({}), true],
+    [detail({ event_types: ["message.received"] }), false],
+  ] as const) {
+    route = (request) => {
+      if (request.method === "POST") return detail({ event_types: undefined });
+      return pathOf(request) === "/v0/webhooks"
+        ? { body: { webhooks: [] } }
+        : readBack;
+    };
+    assert.equal((await ensure()).ok, ok);
   }
 });
 
