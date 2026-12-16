@@ -12,6 +12,12 @@ import {
 } from "@owneverything/mod-inbox/inbound-email";
 import { mailboxes } from "@owneverything/mod-inbox/schema";
 import { resolveInboxEncryptionKey } from "./platform.ts";
+import {
+  defaultEmailWebhookLogger,
+  emitEmailWebhookLog,
+  type EmailWebhookLogger,
+  type WebhookValidationIssue,
+} from "./webhook-log.ts";
 
 const WebhookProvider = z.enum(["agentmail", "resend", "cloudflare"]);
 const MailboxId = z.uuid();
@@ -25,6 +31,7 @@ export interface InboxEmailWebhookOptions {
   organizationId: string;
   encryptionKey?: string;
   now?: () => number;
+  log?: EmailWebhookLogger;
 }
 
 /**
@@ -40,6 +47,25 @@ export function createInboxEmailWebhookHandler(
   options: InboxEmailWebhookOptions,
 ) {
   const now = options.now ?? (() => Date.now());
+  const log = options.log ?? defaultEmailWebhookLogger;
+  const emit = (
+    status: number,
+    outcome: string,
+    extra: {
+      provider?: string;
+      issues?: readonly WebhookValidationIssue[];
+    } = {},
+  ) =>
+    emitEmailWebhookLog(log, {
+      time: new Date(now()).toISOString(),
+      event: "webhook.email",
+      route: "inbox",
+      organizationId: options.organizationId,
+      ...(extra.provider ? { provider: extra.provider } : {}),
+      status,
+      outcome,
+      ...(extra.issues?.length ? { issues: extra.issues } : {}),
+    });
 
   return async (
     request: Request,
@@ -53,6 +79,7 @@ export function createInboxEmailWebhookHandler(
     const parsedProvider = WebhookProvider.safeParse(provider);
     const parsedMailboxId = MailboxId.safeParse(mailboxId);
     if (!parsedProvider.success || !parsedMailboxId.success) {
+      emit(400, "invalid_target");
       return answer(400, { error: "Invalid webhook target" });
     }
 
@@ -60,15 +87,18 @@ export function createInboxEmailWebhookHandler(
     try {
       const rawKey = options.encryptionKey?.trim();
       if (!rawKey) {
+        emit(503, "unconfigured", { provider: parsedProvider.data });
         return answer(503, { error: "Inbox email channel is not configured" });
       }
       key = credentialKey(rawKey);
     } catch {
+      emit(503, "unconfigured", { provider: parsedProvider.data });
       return answer(503, { error: "Inbox email channel is not configured" });
     }
 
     const declared = Number(request.headers.get("content-length") ?? "0");
     if (Number.isFinite(declared) && declared > MAX_INBOX_WEBHOOK_BYTES) {
+      emit(413, "payload_too_large", { provider: parsedProvider.data });
       return answer(413, { error: "Request too large" });
     }
 
@@ -86,11 +116,13 @@ export function createInboxEmailWebhookHandler(
           size += part.value.length;
           if (size > MAX_INBOX_WEBHOOK_BYTES) {
             await reader.cancel();
+            emit(413, "payload_too_large", { provider: parsedProvider.data });
             return answer(413, { error: "Request too large" });
           }
           chunks.push(part.value);
         }
       } catch {
+        emit(400, "read_failed", { provider: parsedProvider.data });
         return answer(400, { error: "Unable to read request" });
       } finally {
         reader.releaseLock();
@@ -121,6 +153,7 @@ export function createInboxEmailWebhookHandler(
       row.provider !== parsedProvider.data ||
       !row.webhookSecretEncrypted
     ) {
+      emit(401, "mailbox_unavailable", { provider: parsedProvider.data });
       return answer(401, { error: "Invalid webhook signature" });
     }
 
@@ -134,6 +167,7 @@ export function createInboxEmailWebhookHandler(
         row.credentialVersion,
       );
     } catch {
+      emit(401, "credential_unavailable", { provider: parsedProvider.data });
       return answer(401, { error: "Invalid webhook signature" });
     }
 
@@ -147,15 +181,22 @@ export function createInboxEmailWebhookHandler(
 
     if (!parsed.ok) {
       if (parsed.reason === "invalid_signature") {
+        emit(401, "invalid_signature", { provider: parsedProvider.data });
         return answer(401, { error: "Invalid webhook signature" });
       }
       if (parsed.reason === "invalid_json") {
+        emit(400, "invalid_json", { provider: parsedProvider.data });
         return answer(400, { error: "Invalid JSON" });
       }
+      emit(400, "invalid_payload", {
+        provider: parsedProvider.data,
+        ...(parsed.issues ? { issues: parsed.issues } : {}),
+      });
       return answer(400, { error: "Invalid event payload" });
     }
 
     if (parsed.outcome === "ignored") {
+      emit(200, "ignored", { provider: parsedProvider.data });
       return answer(200, { ok: true, outcome: "ignored" });
     }
 
@@ -187,10 +228,12 @@ export function createInboxEmailWebhookHandler(
           retryKey,
         ),
       );
+      emit(200, result.outcome, { provider: parsedProvider.data });
       return answer(200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof ActionError) {
         if (error.code === "NOT_FOUND") {
+          emit(401, "mailbox_not_found", { provider: parsedProvider.data });
           return answer(401, { error: "Invalid webhook signature" });
         }
         const status = {
@@ -203,11 +246,16 @@ export function createInboxEmailWebhookHandler(
           CONFLICT: "Delivery conflicted; retry",
           INVALID_INPUT: "Message was not accepted",
         }[error.code];
+        emit(status, `action_${error.code.toLowerCase()}`, {
+          provider: parsedProvider.data,
+        });
         return answer(status, { error: message });
       }
       if (error instanceof z.ZodError) {
+        emit(400, "invalid_action_input", { provider: parsedProvider.data });
         return answer(400, { error: "Message was not accepted" });
       }
+      emit(503, "action_unavailable", { provider: parsedProvider.data });
       return answer(503, { error: "Message could not be recorded; retry" });
     }
   };

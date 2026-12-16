@@ -37,6 +37,11 @@ export type HeaderLookup =
   | Headers
   | Readonly<Record<string, string | readonly string[] | undefined>>;
 
+export type WebhookValidationIssue = {
+  path: string;
+  code: string;
+};
+
 export type ParsedProviderInboundEmail =
   | {
       ok: true;
@@ -53,7 +58,15 @@ export type ParsedProviderInboundEmail =
   | {
       ok: false;
       reason: "invalid_signature" | "invalid_json" | "invalid_payload";
+      issues?: readonly WebhookValidationIssue[];
     };
+
+function summarizeZodIssues(error: z.ZodError): WebhookValidationIssue[] {
+  return error.issues.slice(0, 10).map((issue) => ({
+    path: issue.path.map(String).join(".") || "(body)",
+    code: issue.code,
+  }));
+}
 
 function getHeader(headers: HeaderLookup, name: string): string | null {
   if (headers instanceof Headers) {
@@ -92,6 +105,26 @@ function normalizeAddressList(value: unknown): string[] {
       .slice(0, 100);
   }
   return [];
+}
+
+/** Deduplicate and cap merged recipient lists to the 100-entry intake contract limit. */
+function mergeAddressLists(...lists: readonly string[][]): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const list of lists) {
+    for (const entry of list) {
+      const key = entry.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(entry);
+      if (merged.length >= 100) return merged;
+    }
+  }
+  return merged;
+}
+
+function nonBlank(value: string | null | undefined): string | undefined {
+  return value && value.trim().length > 0 ? value : undefined;
 }
 
 function headerMap(rawHeaders: unknown): Record<string, string> {
@@ -139,18 +172,21 @@ const AgentMailMessage = z.object({
     .string()
     .max(100)
     .refine((value) => !Number.isNaN(new Date(value).getTime())),
-  from: z.string().optional(),
-  from_: z.array(z.string()).max(10).optional(),
-  to: z.union([z.array(z.string()), z.string()]).optional(),
-  cc: z.union([z.array(z.string()), z.string()]).optional(),
-  delivered_to: z.union([z.array(z.string()), z.string()]).optional(),
-  subject: z.string().optional(),
-  text: z.string().optional(),
-  preview: z.string().optional(),
-  in_reply_to: z.string().optional(),
-  references: z.union([z.array(z.string()), z.string()]).optional(),
-  attachments: z.array(z.unknown()).optional(),
-  body_url: z.string().optional(),
+  from: z.string().nullish(),
+  // Live AgentMail webhooks emit `from_` as a string alongside `from`;
+  // older payload examples emit it as a list of strings.
+  from_: z.union([z.string(), z.array(z.string()).max(10)]).nullish(),
+  to: z.union([z.array(z.string()), z.string()]).nullish(),
+  cc: z.union([z.array(z.string()), z.string()]).nullish(),
+  delivered_to: z.union([z.array(z.string()), z.string()]).nullish(),
+  received_for: z.union([z.array(z.string()), z.string()]).nullish(),
+  subject: z.string().nullish(),
+  text: z.string().nullish(),
+  preview: z.string().nullish(),
+  in_reply_to: z.string().nullish(),
+  references: z.union([z.array(z.string()), z.string()]).nullish(),
+  attachments: z.array(z.unknown()).nullish(),
+  body_url: z.string().nullish(),
   headers: z.unknown().optional(),
 });
 
@@ -164,25 +200,44 @@ function normalizeAgentMail(
   nowMs: number,
 ): ParsedProviderInboundEmail {
   const event = AgentMailEvent.safeParse(payload);
-  if (!event.success) return { ok: false, reason: "invalid_payload" };
+  if (!event.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(event.error),
+    };
+  }
   if (event.data.event_type !== "message.received") {
     return { ok: true, outcome: "ignored", reason: "event_type" };
   }
   const parsed = AgentMailMessage.safeParse(event.data.message);
-  if (!parsed.success) return { ok: false, reason: "invalid_payload" };
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(parsed.error),
+    };
+  }
   const mail = parsed.data;
   const hdrs = headerMap(mail.headers);
-  const from = (mail.from ?? mail.from_?.[0] ?? "").slice(0, 1000);
-  const text = mail.text ?? mail.preview ?? "";
-  const deliveredTo = [
-    ...normalizeAddressList(mail.delivered_to),
-    ...normalizeAddressList(hdrs["delivered-to"]),
-    ...normalizeAddressList(hdrs["x-original-to"]),
-  ];
-  const cc = [
-    ...normalizeAddressList(mail.cc),
-    ...normalizeAddressList(hdrs["cc"]),
-  ];
+  const rawFrom =
+    nonBlank(mail.from) ??
+    (Array.isArray(mail.from_)
+      ? mail.from_.find((entry) => entry.trim().length > 0)
+      : nonBlank(mail.from_)) ??
+    "";
+  const from = rawFrom.slice(0, 1000);
+  const hasText = mail.text != null && mail.text.trim().length > 0;
+  const text = hasText ? mail.text! : (mail.preview ?? "");
+  const deliveredTo = mergeAddressLists(
+    normalizeAddressList(mail.delivered_to),
+    normalizeAddressList(hdrs["delivered-to"]),
+    normalizeAddressList(hdrs["x-original-to"]),
+  );
+  const cc = mergeAddressLists(
+    normalizeAddressList(mail.cc),
+    normalizeAddressList(hdrs["cc"]),
+  );
   const message = InboundEmail.safeParse({
     provider: "agentmail",
     providerMessageId: mail.message_id,
@@ -198,36 +253,42 @@ function normalizeAgentMail(
     to: normalizeAddressList(mail.to),
     subject: line(998).parse(mail.subject ?? ""),
     text: text.slice(0, MAX_TEXT),
-    truncated:
-      text.length > MAX_TEXT || mail.text === undefined || !!mail.body_url,
+    truncated: text.length > MAX_TEXT || !hasText || !!mail.body_url,
     hasAttachments: (mail.attachments?.length ?? 0) > 0,
     sentAt: parseDateIso(mail.timestamp, nowMs),
   });
-  if (!message.success) return { ok: false, reason: "invalid_payload" };
+  if (!message.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(message.error),
+    };
+  }
   return { ok: true, outcome: "message", message: message.data, deliveredTo, cc };
 }
 
 const ResendData = z.object({
-  email_id: z.string().min(1).max(998).optional(),
-  id: z.string().min(1).max(998).optional(),
-  message_id: z.string().min(1).max(998).optional(),
-  thread_id: z.string().min(1).max(998).optional(),
-  created_at: z.string().max(100).optional(),
+  email_id: z.string().min(1).max(998).nullish(),
+  id: z.string().min(1).max(998).nullish(),
+  message_id: z.string().min(1).max(998).nullish(),
+  thread_id: z.string().min(1).max(998).nullish(),
+  created_at: z.string().max(100).nullish(),
   from: z.string().max(1000),
-  to: z.union([z.array(z.string()), z.string()]).optional(),
-  cc: z.union([z.array(z.string()), z.string()]).optional(),
-  delivered_to: z.union([z.array(z.string()), z.string()]).optional(),
-  subject: z.string().optional(),
-  text: z.string().optional(),
-  in_reply_to: z.string().optional(),
-  references: z.union([z.array(z.string()), z.string()]).optional(),
-  attachments: z.array(z.unknown()).optional(),
+  to: z.union([z.array(z.string()), z.string()]).nullish(),
+  cc: z.union([z.array(z.string()), z.string()]).nullish(),
+  delivered_to: z.union([z.array(z.string()), z.string()]).nullish(),
+  received_for: z.union([z.array(z.string()), z.string()]).nullish(),
+  subject: z.string().nullish(),
+  text: z.string().nullish(),
+  in_reply_to: z.string().nullish(),
+  references: z.union([z.array(z.string()), z.string()]).nullish(),
+  attachments: z.array(z.unknown()).nullish(),
   headers: z.unknown().optional(),
 });
 
 const ResendEvent = z.object({
   type: z.string().max(100),
-  created_at: z.string().max(100).optional(),
+  created_at: z.string().max(100).nullish(),
   data: z.unknown().optional(),
 });
 
@@ -236,27 +297,43 @@ function normalizeResend(
   nowMs: number,
 ): ParsedProviderInboundEmail {
   const event = ResendEvent.safeParse(payload);
-  if (!event.success) return { ok: false, reason: "invalid_payload" };
+  if (!event.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(event.error),
+    };
+  }
   if (event.data.type !== "email.received") {
     return { ok: true, outcome: "ignored", reason: "event_type" };
   }
   const parsed = ResendData.safeParse(event.data.data);
-  if (!parsed.success) return { ok: false, reason: "invalid_payload" };
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(parsed.error),
+    };
+  }
   const data = parsed.data;
   const hdrs = headerMap(data.headers);
   const providerMessageId = data.email_id ?? data.id ?? data.message_id;
   if (!providerMessageId) return { ok: false, reason: "invalid_payload" };
   const to = normalizeAddressList(data.to);
-  const deliveredTo = [
-    ...normalizeAddressList(data.delivered_to),
-    ...normalizeAddressList(hdrs["delivered-to"]),
-    ...normalizeAddressList(hdrs["x-original-to"]),
-  ];
-  const cc = [
-    ...normalizeAddressList(data.cc),
-    ...normalizeAddressList(hdrs["cc"]),
-  ];
-  const inbox = deliveredTo[0] ?? to[0];
+  const explicitDeliveredTo = mergeAddressLists(
+    normalizeAddressList(data.delivered_to),
+    normalizeAddressList(hdrs["delivered-to"]),
+    normalizeAddressList(hdrs["x-original-to"]),
+  );
+  const receivedFor = normalizeAddressList(data.received_for);
+  const deliveredTo = mergeAddressLists(explicitDeliveredTo, receivedFor);
+  const cc = mergeAddressLists(
+    normalizeAddressList(data.cc),
+    normalizeAddressList(hdrs["cc"]),
+  );
+  // Preserve existing inbox precedence (`delivered_to` -> `to`) and only fall
+  // back to Resend's forwarding metadata `received_for` when both are absent.
+  const inbox = explicitDeliveredTo[0] ?? to[0] ?? receivedFor[0];
   if (!inbox) return { ok: false, reason: "invalid_payload" };
   const text = data.text ?? "";
   const rawMsgId = data.message_id ?? hdrs["message-id"];
@@ -274,40 +351,46 @@ function normalizeResend(
     to,
     subject: line(998).parse(data.subject ?? ""),
     text: text.slice(0, MAX_TEXT),
-    truncated: text.length > MAX_TEXT || data.text === undefined,
+    truncated: text.length > MAX_TEXT || data.text == null,
     hasAttachments: (data.attachments?.length ?? 0) > 0,
     sentAt: parseDateIso(data.created_at ?? event.data.created_at, nowMs),
   });
-  if (!message.success) return { ok: false, reason: "invalid_payload" };
+  if (!message.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(message.error),
+    };
+  }
   return { ok: true, outcome: "message", message: message.data, deliveredTo, cc };
 }
 
 const CloudflarePayload = z.object({
-  providerMessageId: z.string().min(1).max(998).optional(),
-  messageId: z.string().min(1).max(998).optional(),
-  message_id: z.string().min(1).max(998).optional(),
-  id: z.string().min(1).max(998).optional(),
-  providerThreadId: z.string().min(1).max(998).nullable().optional(),
-  threadId: z.string().min(1).max(998).nullable().optional(),
-  thread_id: z.string().min(1).max(998).nullable().optional(),
-  internetMessageId: z.string().max(998).nullable().optional(),
-  inReplyTo: z.string().max(998).nullable().optional(),
-  in_reply_to: z.string().max(998).nullable().optional(),
-  references: z.union([z.array(z.string()), z.string()]).optional(),
-  inbox: z.string().max(320).optional(),
+  providerMessageId: z.string().min(1).max(998).nullish(),
+  messageId: z.string().min(1).max(998).nullish(),
+  message_id: z.string().min(1).max(998).nullish(),
+  id: z.string().min(1).max(998).nullish(),
+  providerThreadId: z.string().min(1).max(998).nullish(),
+  threadId: z.string().min(1).max(998).nullish(),
+  thread_id: z.string().min(1).max(998).nullish(),
+  internetMessageId: z.string().max(998).nullish(),
+  inReplyTo: z.string().max(998).nullish(),
+  in_reply_to: z.string().max(998).nullish(),
+  references: z.union([z.array(z.string()), z.string()]).nullish(),
+  inbox: z.string().max(320).nullish(),
   from: z.string().max(1000),
-  to: z.union([z.array(z.string()), z.string()]).optional(),
-  cc: z.union([z.array(z.string()), z.string()]).optional(),
-  deliveredTo: z.union([z.array(z.string()), z.string()]).optional(),
-  delivered_to: z.union([z.array(z.string()), z.string()]).optional(),
-  rcptTo: z.union([z.array(z.string()), z.string()]).optional(),
-  rcpt_to: z.union([z.array(z.string()), z.string()]).optional(),
-  subject: z.string().optional(),
-  text: z.string().optional(),
-  sentAt: z.string().max(100).optional(),
-  created_at: z.string().max(100).optional(),
-  hasAttachments: z.boolean().optional(),
-  attachments: z.array(z.unknown()).optional(),
+  to: z.union([z.array(z.string()), z.string()]).nullish(),
+  cc: z.union([z.array(z.string()), z.string()]).nullish(),
+  deliveredTo: z.union([z.array(z.string()), z.string()]).nullish(),
+  delivered_to: z.union([z.array(z.string()), z.string()]).nullish(),
+  rcptTo: z.union([z.array(z.string()), z.string()]).nullish(),
+  rcpt_to: z.union([z.array(z.string()), z.string()]).nullish(),
+  subject: z.string().nullish(),
+  text: z.string().nullish(),
+  sentAt: z.string().max(100).nullish(),
+  created_at: z.string().max(100).nullish(),
+  hasAttachments: z.boolean().nullish(),
+  attachments: z.array(z.unknown()).nullish(),
   headers: z.unknown().optional(),
 });
 
@@ -316,7 +399,13 @@ function normalizeCloudflare(
   nowMs: number,
 ): ParsedProviderInboundEmail {
   const parsed = CloudflarePayload.safeParse(payload);
-  if (!parsed.success) return { ok: false, reason: "invalid_payload" };
+  if (!parsed.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(parsed.error),
+    };
+  }
   const data = parsed.data;
   const hdrs = headerMap(data.headers);
   const rawInternetId =
@@ -333,16 +422,16 @@ function normalizeCloudflare(
     rawInternetId;
   if (!providerMessageId) return { ok: false, reason: "invalid_payload" };
   const to = normalizeAddressList(data.to);
-  const deliveredTo = [
-    ...normalizeAddressList(data.deliveredTo ?? data.delivered_to),
-    ...normalizeAddressList(data.rcptTo ?? data.rcpt_to),
-    ...normalizeAddressList(hdrs["delivered-to"]),
-    ...normalizeAddressList(hdrs["x-original-to"]),
-  ];
-  const cc = [
-    ...normalizeAddressList(data.cc),
-    ...normalizeAddressList(hdrs["cc"]),
-  ];
+  const deliveredTo = mergeAddressLists(
+    normalizeAddressList(data.deliveredTo ?? data.delivered_to),
+    normalizeAddressList(data.rcptTo ?? data.rcpt_to),
+    normalizeAddressList(hdrs["delivered-to"]),
+    normalizeAddressList(hdrs["x-original-to"]),
+  );
+  const cc = mergeAddressLists(
+    normalizeAddressList(data.cc),
+    normalizeAddressList(hdrs["cc"]),
+  );
   const inbox = data.inbox?.trim() || deliveredTo[0] || to[0];
   if (!inbox) return { ok: false, reason: "invalid_payload" };
   const text = data.text ?? "";
@@ -363,12 +452,18 @@ function normalizeCloudflare(
     to,
     subject: line(998).parse(data.subject ?? ""),
     text: text.slice(0, MAX_TEXT),
-    truncated: text.length > MAX_TEXT || data.text === undefined,
+    truncated: text.length > MAX_TEXT || data.text == null,
     hasAttachments:
       data.hasAttachments ?? (data.attachments?.length ?? 0) > 0,
     sentAt: parseDateIso(data.sentAt ?? data.created_at, nowMs),
   });
-  if (!message.success) return { ok: false, reason: "invalid_payload" };
+  if (!message.success) {
+    return {
+      ok: false,
+      reason: "invalid_payload",
+      issues: summarizeZodIssues(message.error),
+    };
+  }
   return { ok: true, outcome: "message", message: message.data, deliveredTo, cc };
 }
 

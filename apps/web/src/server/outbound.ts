@@ -14,6 +14,11 @@ import {
 } from "@owneverything/core";
 import { getWorkspace } from "@owneverything/host/server";
 import { OUTBOUND_WEBHOOK_SERVICE } from "@owneverything/mod-outbound";
+import {
+  defaultEmailWebhookLogger,
+  emitEmailWebhookLog,
+  type EmailWebhookLogger,
+} from "./webhook-log.ts";
 
 export const MAX_OUTBOUND_WEBHOOK_BYTES = 1024 * 1024;
 
@@ -160,9 +165,21 @@ export function createOutboundEmailWebhookHandler(
     organizationId: string;
     envSecret?: () => string | undefined;
     now?: () => number;
+    log?: EmailWebhookLogger;
   },
 ) {
   const nowFn = config.now ?? (() => Date.now());
+  const log = config.log ?? defaultEmailWebhookLogger;
+  const emit = (status: number, outcome: string, eventType?: string) =>
+    emitEmailWebhookLog(log, {
+      time: new Date(nowFn()).toISOString(),
+      event: "webhook.email",
+      route: "outbound",
+      organizationId: config.organizationId,
+      status,
+      outcome,
+      ...(eventType ? { eventType } : {}),
+    });
   const readEnvSecret =
     config.envSecret ??
     (() => process.env["OWNEVERYTHING_EMAIL_WEBHOOK_SIGNING_SECRET"]);
@@ -182,6 +199,7 @@ export function createOutboundEmailWebhookHandler(
       request.headers.get("svix-signature") ??
       request.headers.get("webhook-signature");
     if (!id || !timestamp || !signature) {
+      emit(401, "missing_headers");
       return unauthorized();
     }
 
@@ -190,11 +208,13 @@ export function createOutboundEmailWebhookHandler(
       Number.isFinite(declaredLength) &&
       declaredLength > MAX_OUTBOUND_WEBHOOK_BYTES
     ) {
+      emit(413, "payload_too_large");
       return reply(413, { error: "Payload too large" });
     }
 
     const reader = request.body?.getReader();
     if (!reader) {
+      emit(400, "missing_body");
       return reply(400, { error: "Body required" });
     }
     const chunks: Uint8Array[] = [];
@@ -206,11 +226,13 @@ export function createOutboundEmailWebhookHandler(
         totalBytes += part.value.length;
         if (totalBytes > MAX_OUTBOUND_WEBHOOK_BYTES) {
           await reader.cancel();
+          emit(413, "payload_too_large");
           return reply(413, { error: "Payload too large" });
         }
         chunks.push(part.value);
       }
     } catch {
+      emit(400, "read_failed");
       return reply(400, { error: "Unable to read request" });
     } finally {
       reader.releaseLock();
@@ -229,6 +251,7 @@ export function createOutboundEmailWebhookHandler(
         secret = workspaceSecret || readEnvSecret()?.trim() || null;
       }
     } catch {
+      emit(503, "secret_unavailable");
       return reply(503, { error: "Outbound webhook is not available; retry" });
     }
 
@@ -243,6 +266,7 @@ export function createOutboundEmailWebhookHandler(
         nowMs: nowFn(),
       })
     ) {
+      emit(401, secret ? "invalid_signature" : "unconfigured");
       return unauthorized();
     }
 
@@ -250,14 +274,23 @@ export function createOutboundEmailWebhookHandler(
     try {
       parsedJson = JSON.parse(rawBody.toString("utf8"));
     } catch {
+      emit(400, "invalid_json");
       return reply(400, { error: "Invalid JSON" });
     }
 
+    const parsedObj = asRecord(parsedJson);
+    const rawEventType =
+      nonEmptyString(parsedObj?.["event_type"]) ??
+      nonEmptyString(parsedObj?.["type"]) ??
+      nonEmptyString(parsedObj?.["event"]);
+
     const normalized = normalizeOutboundWebhookPayload(parsedJson, id);
     if (normalized.kind === "ignored") {
+      emit(200, "ignored", rawEventType);
       return reply(200, { ok: true, outcome: "ignored" });
     }
     if (normalized.kind === "invalid") {
+      emit(400, "invalid_payload", rawEventType);
       return reply(400, { error: "Invalid outbound webhook payload" });
     }
 
@@ -274,7 +307,15 @@ export function createOutboundEmailWebhookHandler(
           randomUUID(),
         ),
       );
-
+      emit(
+        200,
+        result.duplicate
+          ? "duplicate"
+          : result.recorded
+            ? "recorded"
+            : "unmatched",
+        rawEventType,
+      );
       return reply(200, {
         ok: true,
         ...result,
@@ -287,8 +328,10 @@ export function createOutboundEmailWebhookHandler(
           CONFLICT: 409,
           INVALID_INPUT: 400,
         }[error.code];
+        emit(status, `action_${error.code.toLowerCase()}`, rawEventType);
         return reply(status, { error: "Outbound webhook could not be recorded" });
       }
+      emit(503, "action_unavailable", rawEventType);
       return reply(503, { error: "Outbound webhook is not available; retry" });
     }
   };

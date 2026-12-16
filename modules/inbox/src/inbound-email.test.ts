@@ -98,6 +98,269 @@ test("parseProviderInboundEmail verifies AgentMail Svix signature over exact raw
   assert.deepEqual(bad, { ok: false, reason: "invalid_signature" });
 });
 
+test("parseProviderInboundEmail accepts live AgentMail payloads with string from_ and null optional fields", () => {
+  // Live AgentMail `message.received` payloads include both `from` and `from_`
+  // as strings (as well as extra metadata fields like authentication_results
+  // and thread).
+  const liveRaw = JSON.stringify({
+    type: "event",
+    event_type: "message.received",
+    event_id: "0c3e0a3e79555ffd3d4e846ccfb69cbc",
+    message: {
+      inbox_id: "owner@example.com",
+      thread_id: "3258dc19-fe1e-4c29-a921-85fa35c63003",
+      message_id: "<reply-1@mail.example.com>",
+      timestamp: "2026-12-16T10:09:34.000Z",
+      created_at: "2026-12-16T10:09:47.866Z",
+      updated_at: "2026-12-16T10:09:47.866Z",
+      from: "Sender Name <sender@example.org>",
+      from_: "Sender Name <sender@example.org>",
+      to: ["Owner <owner@example.com>"],
+      cc: ["team@example.org"],
+      subject: "Re: Hello",
+      text: "Thanks for reaching out!",
+      preview: "Thanks for reaching out!",
+      in_reply_to: "<orig-1@email.example.com>",
+      references: ["<orig-1@email.example.com>"],
+      headers: {
+        "In-Reply-To": "<orig-1@email.example.com>",
+        References: "<orig-1@email.example.com>",
+      },
+      labels: ["received", "unread"],
+    },
+    thread: { thread_id: "3258dc19-fe1e-4c29-a921-85fa35c63003" },
+  });
+  const liveSig = signStandardWebhook(SVIX_SECRET, "msg_live", TS, liveRaw);
+  const live = parseProviderInboundEmail(
+    "agentmail",
+    liveRaw,
+    {
+      "svix-id": "msg_live",
+      "svix-timestamp": TS,
+      "svix-signature": liveSig,
+    },
+    SVIX_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.equal(live.ok, true);
+  assert.ok(live.ok && live.outcome === "message");
+  assert.equal(live.message.from, "Sender Name <sender@example.org>");
+  assert.equal(live.message.fromAddress, "sender@example.org");
+  assert.equal(live.message.inReplyTo, "<orig-1@email.example.com>");
+  assert.deepEqual(live.message.references, ["<orig-1@email.example.com>"]);
+  assert.equal(live.message.truncated, false);
+
+  // Explicit nulls for optional fields and `from_` alone as string or array.
+  for (const fromVariant of [
+    { from_: "Solo <solo@example.org>" },
+    { from_: ["List <list@example.org>"] },
+  ]) {
+    const nullishRaw = JSON.stringify({
+      event_type: "message.received",
+      event_id: "evt_nullish",
+      message: {
+        inbox_id: "owner@example.com",
+        thread_id: "thr_nullish",
+        message_id: "<nullish-1@mail.example.com>",
+        timestamp: "2026-12-16T10:09:34.000Z",
+        from: null,
+        ...fromVariant,
+        to: null,
+        cc: null,
+        delivered_to: null,
+        subject: null,
+        text: null,
+        preview: "Fallback preview",
+        in_reply_to: null,
+        references: null,
+        attachments: null,
+        body_url: null,
+      },
+    });
+    const nullishSig = signStandardWebhook(SVIX_SECRET, "msg_n", TS, nullishRaw);
+    const parsed = parseProviderInboundEmail(
+      "agentmail",
+      nullishRaw,
+      {
+        "svix-id": "msg_n",
+        "svix-timestamp": TS,
+        "svix-signature": nullishSig,
+      },
+      SVIX_SECRET,
+      { nowMs: NOW_MS },
+    );
+    assert.equal(parsed.ok, true);
+    assert.ok(parsed.ok && parsed.outcome === "message");
+    assert.equal(parsed.message.text, "Fallback preview");
+    assert.equal(parsed.message.truncated, true);
+    assert.equal(parsed.message.inReplyTo, null);
+    assert.deepEqual(parsed.message.references, []);
+  }
+
+  // Malformed payload reports sanitized issue paths/codes without values.
+  const invalidRaw = JSON.stringify({
+    event_type: "message.received",
+    message: { inbox_id: "owner@example.com" },
+  });
+  const invalidSig = signStandardWebhook(SVIX_SECRET, "msg_bad", TS, invalidRaw);
+  const invalid = parseProviderInboundEmail(
+    "agentmail",
+    invalidRaw,
+    {
+      "svix-id": "msg_bad",
+      "svix-timestamp": TS,
+      "svix-signature": invalidSig,
+    },
+    SVIX_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.equal(invalid.ok, false);
+  assert.ok(!invalid.ok && invalid.reason === "invalid_payload");
+  assert.ok(
+    invalid.issues?.some((issue) => issue.path === "thread_id"),
+    "expected thread_id in validation issues",
+  );
+});
+
+test("parseProviderInboundEmail handles blank fallbacks, recipient merging/capping, Resend received_for, and Cloudflare nulls", () => {
+  // 1. Blank `from` falls back to `from_`; blank `text` falls back to `preview` with `truncated: true`;
+  //    string `to`/`references` normalize cleanly; 60 repeated Cc addresses in body + headers dedup and cap at 100.
+  const manyCc = Array.from({ length: 60 }, (_, idx) => `cc${idx}@example.org`);
+  const extraCc = Array.from({ length: 60 }, (_, idx) => `extra${idx}@example.org`);
+  const amRaw = JSON.stringify({
+    event_type: "message.received",
+    event_id: "evt_blank_and_cc",
+    message: {
+      inbox_id: "owner@example.com",
+      thread_id: "thr_cc",
+      message_id: "<msg-cc@mail.example.com>",
+      timestamp: "2026-12-16T10:09:34.000Z",
+      from: "   ",
+      from_: "Real Sender <real@example.org>",
+      to: "Owner <owner@example.com>",
+      cc: manyCc,
+      text: "  ",
+      preview: "Preview when text is blank",
+      references: "<ref1@example.com> <ref2@example.com>",
+      headers: {
+        Cc: [...manyCc, ...extraCc].join(", "),
+      },
+    },
+  });
+  const amSig = signStandardWebhook(SVIX_SECRET, "msg_cc", TS, amRaw);
+  const am = parseProviderInboundEmail(
+    "agentmail",
+    amRaw,
+    { "svix-id": "msg_cc", "svix-timestamp": TS, "svix-signature": amSig },
+    SVIX_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.ok(am.ok && am.outcome === "message");
+  assert.equal(am.message.from, "Real Sender <real@example.org>");
+  assert.equal(am.message.fromAddress, "real@example.org");
+  assert.equal(am.message.text, "Preview when text is blank");
+  assert.equal(am.message.truncated, true);
+  assert.deepEqual(am.message.to, ["Owner <owner@example.com>"]);
+  assert.deepEqual(am.message.references, [
+    "<ref1@example.com>",
+    "<ref2@example.com>",
+  ]);
+  assert.equal(am.cc.length, 100);
+  assert.equal(new Set(am.cc.map((a) => a.toLowerCase())).size, 100);
+
+  // 2. Resend with empty `to`, populated `received_for`, and explicit null optional fields.
+  const reRaw = JSON.stringify({
+    type: "email.received",
+    created_at: "2026-12-16T10:09:34.000Z",
+    data: {
+      email_id: "re_forwarded_1",
+      from: "Sender <sender@example.org>",
+      to: [],
+      received_for: ["forwarded@example.com"],
+      cc: null,
+      delivered_to: null,
+      subject: null,
+      text: null,
+      in_reply_to: null,
+      references: null,
+      attachments: null,
+    },
+  });
+  const reSig = signStandardWebhook(SVIX_SECRET, "msg_re_rf", TS, reRaw);
+  const re = parseProviderInboundEmail(
+    "resend",
+    reRaw,
+    { "svix-id": "msg_re_rf", "svix-timestamp": TS, "svix-signature": reSig },
+    SVIX_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.ok(re.ok && re.outcome === "message");
+  assert.equal(re.message.inbox, "forwarded@example.com");
+  assert.deepEqual(re.deliveredTo, ["forwarded@example.com"]);
+  assert.equal(re.message.truncated, true);
+
+  // 2b. Resend with BOTH `to` and a different `received_for` preserves `to` as `inbox`
+  //     while keeping `received_for` in `deliveredTo` for alias routing.
+  const reBothRaw = JSON.stringify({
+    type: "email.received",
+    created_at: "2026-12-16T10:09:34.000Z",
+    data: {
+      email_id: "re_forwarded_both",
+      from: "Sender <sender@example.org>",
+      to: ["inbox@example.com"],
+      received_for: ["forwarded@example.com"],
+      text: "Forwarded body",
+    },
+  });
+  const reBothSig = signStandardWebhook(SVIX_SECRET, "msg_re_both", TS, reBothRaw);
+  const reBoth = parseProviderInboundEmail(
+    "resend",
+    reBothRaw,
+    {
+      "svix-id": "msg_re_both",
+      "svix-timestamp": TS,
+      "svix-signature": reBothSig,
+    },
+    SVIX_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.ok(reBoth.ok && reBoth.outcome === "message");
+  assert.equal(reBoth.message.inbox, "inbox@example.com");
+  assert.deepEqual(reBoth.deliveredTo, ["forwarded@example.com"]);
+
+  // 3. Cloudflare with explicit null optional fields (`references`, `subject`, `text`, `attachments`).
+  const cfRaw = JSON.stringify({
+    messageId: "<cf-null@example.org>",
+    from: "Sender <sender@example.org>",
+    rcptTo: "team@example.com",
+    to: null,
+    cc: null,
+    subject: null,
+    text: null,
+    inReplyTo: null,
+    references: null,
+    attachments: null,
+    hasAttachments: null,
+  });
+  const cfSig = signTimestampedHmac("v1", CF_SECRET, TS, cfRaw);
+  const cf = parseProviderInboundEmail(
+    "cloudflare",
+    cfRaw,
+    {
+      "x-owneverything-timestamp": TS,
+      "x-owneverything-signature": cfSig,
+    },
+    CF_SECRET,
+    { nowMs: NOW_MS },
+  );
+  assert.ok(cf.ok && cf.outcome === "message");
+  assert.equal(cf.message.inbox, "team@example.com");
+  assert.equal(cf.message.subject, "");
+  assert.equal(cf.message.text, "");
+  assert.equal(cf.message.truncated, true);
+  assert.deepEqual(cf.message.references, []);
+});
+
 test("parseProviderInboundEmail normalizes Resend email.received and ignores non-inbound events", () => {
   const raw = JSON.stringify({
     type: "email.received",

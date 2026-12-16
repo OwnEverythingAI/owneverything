@@ -245,26 +245,30 @@ const ReceivedMessage = z.object({
     .string()
     .max(100)
     .refine((value) => !Number.isNaN(new Date(value).getTime())),
-  from: z.string().optional(),
-  // An older payload example names the sender `from_`, as a list.
-  from_: z.array(z.string()).max(10).optional(),
-  to: z.array(z.string()).optional(),
-  subject: z.string().optional(),
-  text: z.string().optional(),
-  preview: z.string().optional(),
-  in_reply_to: z.string().optional(),
-  references: z.array(z.string()).optional(),
-  attachments: z.array(z.unknown()).optional(),
+  from: z.string().nullish(),
+  // Live AgentMail webhooks emit `from_` as a string alongside `from`;
+  // older payload examples emit it as a list of strings.
+  from_: z.union([z.string(), z.array(z.string()).max(10)]).nullish(),
+  to: z.union([z.array(z.string()), z.string()]).nullish(),
+  subject: z.string().nullish(),
+  text: z.string().nullish(),
+  preview: z.string().nullish(),
+  in_reply_to: z.string().nullish(),
+  references: z.union([z.array(z.string()), z.string()]).nullish(),
+  attachments: z.array(z.unknown()).nullish(),
   // Set instead of the body when the stored body is larger than 64 KiB.
-  body_url: z.string().optional(),
+  body_url: z.string().nullish(),
 });
 const ReceivedEvent = z.object({
   event_type: z.string().max(100),
   event_id: z.string().min(1).max(500),
   message: z.unknown().optional(),
 });
-const messageId = (value: string | undefined) =>
+const messageId = (value: string | null | undefined) =>
   value && value.length <= 998 && !/[\r\n]/.test(value) ? value : null;
+
+const nonBlank = (value: string | null | undefined) =>
+  value && value.trim().length > 0 ? value : undefined;
 
 /** `Ada <ada@example.com>` or `ada@example.com` → the address alone. */
 export function senderAddress(from: string): string | null {
@@ -291,9 +295,26 @@ export function normalizeAgentMailEvent(
   const received = ReceivedMessage.safeParse(event.data.message);
   if (!received.success) return { invalid: received.error };
   const mail = received.data;
-  const from = (mail.from ?? mail.from_?.[0] ?? "").slice(0, 1000);
-  // Plain text only. An HTML-only message keeps its preview and is marked cut.
-  const text = mail.text ?? mail.preview ?? "";
+  const rawFrom =
+    nonBlank(mail.from) ??
+    (Array.isArray(mail.from_)
+      ? mail.from_.find((entry) => entry.trim().length > 0)
+      : nonBlank(mail.from_)) ??
+    "";
+  const from = rawFrom.slice(0, 1000);
+  const toList = Array.isArray(mail.to)
+    ? mail.to
+    : typeof mail.to === "string"
+      ? [mail.to]
+      : [];
+  const rawReferences = Array.isArray(mail.references)
+    ? mail.references
+    : typeof mail.references === "string"
+      ? mail.references.split(/\s+/).filter(Boolean)
+      : [];
+  // Plain text only. An HTML-only or blank-text message keeps its preview and is marked cut.
+  const hasText = mail.text != null && mail.text.trim().length > 0;
+  const text = hasText ? mail.text! : (mail.preview ?? "");
   return {
     message: {
       provider: AGENTMAIL_PROVIDER,
@@ -303,18 +324,17 @@ export function normalizeAgentMailEvent(
         ? mail.message_id
         : null,
       inReplyTo: messageId(mail.in_reply_to),
-      references: (mail.references ?? [])
+      references: rawReferences
         .map(messageId)
         .filter((id): id is string => id !== null)
         .slice(-100),
       inbox: mail.inbox_id,
       from,
       fromAddress: senderAddress(from),
-      to: (mail.to ?? []).slice(0, 100).map((entry) => entry.slice(0, 1000)),
+      to: toList.slice(0, 100).map((entry) => entry.slice(0, 1000)),
       subject: line(998).parse(mail.subject ?? ""),
       text: text.slice(0, MAX_TEXT),
-      truncated:
-        text.length > MAX_TEXT || mail.text === undefined || !!mail.body_url,
+      truncated: text.length > MAX_TEXT || !hasText || !!mail.body_url,
       hasAttachments: (mail.attachments?.length ?? 0) > 0,
       sentAt: new Date(mail.timestamp).toISOString(),
     },
@@ -323,6 +343,35 @@ export function normalizeAgentMailEvent(
 
 const answer = (status: number, body: object) =>
   Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
+
+export interface SupportAgentMailWebhookLogEntry {
+  readonly status: number;
+  readonly outcome: string;
+  readonly eventType?: string;
+  readonly issues?: readonly { path: string; code: string }[];
+}
+
+const KNOWN_AGENTMAIL_EVENT_TYPES = new Set([
+  "message.received",
+  "message.received.spam",
+  "message.received.blocked",
+  "message.received.unauthenticated",
+  "message.sent",
+  "message.delivered",
+  "message.bounced",
+  "message.complained",
+  "message.rejected",
+  "message.opened",
+]);
+
+function sanitizeAgentMailEventType(
+  raw: string | undefined,
+): string | undefined {
+  if (!raw) return undefined;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return undefined;
+  return KNOWN_AGENTMAIL_EVENT_TYPES.has(normalized) ? normalized : "unknown";
+}
 
 /**
  * Driving adapter (ADR 0023 rule 5) for `POST /api/support/email/agentmail`:
@@ -337,34 +386,66 @@ export function createAgentMailWebhookHandler(
     organizationId: string;
     /** The workspace's settings, decrypted; read per delivery so a change needs no restart. */
     settings(): Promise<{ inbox: string | null; webhookSecret: string | null }>;
+    /** Optional best-effort sanitized logger for webhook outcomes. */
+    log?: (entry: SupportAgentMailWebhookLogEntry) => void;
   },
   now = () => Date.now(),
 ) {
+  const emit = (entry: SupportAgentMailWebhookLogEntry) => {
+    const safeEventType = sanitizeAgentMailEventType(entry.eventType);
+    const sanitized: SupportAgentMailWebhookLogEntry = {
+      status: entry.status,
+      outcome: entry.outcome,
+      ...(safeEventType ? { eventType: safeEventType } : {}),
+      ...(entry.issues?.length ? { issues: entry.issues } : {}),
+    };
+    try {
+      const result: unknown = workspace.log?.(sanitized);
+      if (
+        result &&
+        typeof (result as PromiseLike<unknown>).then === "function"
+      ) {
+        void Promise.resolve(result).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort logging must never alter webhook HTTP responses.
+    }
+  };
   return async (request: Request): Promise<Response> => {
     if (request.method !== "POST") return answer(405, { error: "POST required" });
     const id = request.headers.get("svix-id");
     const timestamp = request.headers.get("svix-timestamp");
     const signature = request.headers.get("svix-signature");
-    if (!id || !timestamp || !signature)
+    if (!id || !timestamp || !signature) {
+      emit({ status: 401, outcome: "missing_headers" });
       return answer(401, { error: "Invalid webhook signature" });
+    }
     const declared = Number(request.headers.get("content-length") ?? "0");
-    if (declared > MAX_AGENTMAIL_WEBHOOK_BYTES)
+    if (declared > MAX_AGENTMAIL_WEBHOOK_BYTES) {
+      emit({ status: 413, outcome: "payload_too_large" });
       return answer(413, { error: "Request too large" });
+    }
     let settings: Awaited<ReturnType<typeof workspace.settings>>;
     try {
       settings = await workspace.settings();
     } catch {
       // Never echo configuration errors, which can name secrets.
+      emit({ status: 503, outcome: "settings_unavailable" });
       return answer(503, { error: "Email channel is not available; retry" });
     }
     if (
       !settings.webhookSecret ||
       !settings.inbox ||
       !AGENTMAIL_WEBHOOK_SECRET_PATTERN.test(settings.webhookSecret)
-    )
+    ) {
+      emit({ status: 503, outcome: "unconfigured" });
       return answer(503, { error: "Email channel is not configured" });
+    }
     const reader = request.body?.getReader();
-    if (!reader) return answer(400, { error: "Body required" });
+    if (!reader) {
+      emit({ status: 400, outcome: "missing_body" });
+      return answer(400, { error: "Body required" });
+    }
     const chunks: Uint8Array[] = [];
     let size = 0;
     try {
@@ -374,11 +455,13 @@ export function createAgentMailWebhookHandler(
         size += part.value.length;
         if (size > MAX_AGENTMAIL_WEBHOOK_BYTES) {
           await reader.cancel();
+          emit({ status: 413, outcome: "payload_too_large" });
           return answer(413, { error: "Request too large" });
         }
         chunks.push(part.value);
       }
     } catch {
+      emit({ status: 400, outcome: "read_failed" });
       return answer(400, { error: "Unable to read request" });
     } finally {
       reader.releaseLock();
@@ -393,25 +476,49 @@ export function createAgentMailWebhookHandler(
         rawBody: raw,
         nowMs: now(),
       })
-    )
+    ) {
+      emit({ status: 401, outcome: "invalid_signature" });
       return answer(401, { error: "Invalid webhook signature" });
+    }
     let payload: unknown;
     try {
       payload = JSON.parse(raw.toString("utf8"));
     } catch {
+      emit({ status: 400, outcome: "invalid_json" });
       return answer(400, { error: "Invalid JSON" });
     }
+    const rawEventType =
+      payload &&
+      typeof payload === "object" &&
+      typeof (payload as { event_type?: unknown }).event_type === "string"
+        ? (payload as { event_type: string }).event_type
+        : undefined;
     const event = normalizeAgentMailEvent(payload);
-    if ("ignored" in event) return answer(200, { ok: true, outcome: "ignored" });
-    if ("invalid" in event)
+    if ("ignored" in event) {
+      emit({
+        status: 200,
+        outcome: "ignored",
+        ...(rawEventType ? { eventType: rawEventType } : {}),
+      });
+      return answer(200, { ok: true, outcome: "ignored" });
+    }
+    if ("invalid" in event) {
       // Field paths and issue codes only: never echo sender values.
+      const issues = event.invalid.issues.slice(0, 10).map((issue) => ({
+        path: issue.path.map(String).join(".") || "(body)",
+        code: issue.code,
+      }));
+      emit({
+        status: 400,
+        outcome: "invalid_payload",
+        ...(rawEventType ? { eventType: rawEventType } : {}),
+        issues,
+      });
       return answer(400, {
         error: "Invalid event payload",
-        issues: event.invalid.issues.slice(0, 10).map((issue) => ({
-          path: issue.path.map(String).join(".") || "(body)",
-          code: issue.code,
-        })),
+        issues,
       });
+    }
     // Mail for another inbox, and mail from the desk's own address, is not
     // Support's. It is dropped here, before the intake action, so no retry
     // receipt remembers the decision: once the inbox setting is corrected the
@@ -420,8 +527,14 @@ export function createAgentMailWebhookHandler(
     if (
       event.message.inbox.toLowerCase() !== inbox ||
       event.message.fromAddress === inbox
-    )
+    ) {
+      emit({
+        status: 200,
+        outcome: "ignored_inbox_or_self",
+        eventType: "message.received",
+      });
       return answer(200, { ok: true, outcome: "ignored" });
+    }
     // Identical bytes are one delivery however often they are redelivered; a
     // re-serialized copy of the same message is absorbed by the intake action.
     const key = `support.email:${AGENTMAIL_PROVIDER}:${createHash("sha256").update(raw).digest("hex")}`;
@@ -438,6 +551,11 @@ export function createAgentMailWebhookHandler(
           key,
         ),
       );
+      emit({
+        status: 200,
+        outcome: result.outcome,
+        eventType: "message.received",
+      });
       return answer(200, { ok: true, outcome: result.outcome });
     } catch (error) {
       // Never echo payloads, database errors or policy internals.
@@ -454,10 +572,26 @@ export function createAgentMailWebhookHandler(
           CONFLICT: "Delivery conflicted; retry",
           INVALID_INPUT: "Message was not accepted",
         }[error.code];
+        emit({
+          status,
+          outcome: `action_${error.code.toLowerCase()}`,
+          eventType: "message.received",
+        });
         return answer(status, { error: message });
       }
-      if (error instanceof z.ZodError)
+      if (error instanceof z.ZodError) {
+        emit({
+          status: 400,
+          outcome: "invalid_action_input",
+          eventType: "message.received",
+        });
         return answer(400, { error: "Message was not accepted" });
+      }
+      emit({
+        status: 503,
+        outcome: "action_unavailable",
+        eventType: "message.received",
+      });
       return answer(503, { error: "Message could not be recorded; retry" });
     }
   };
