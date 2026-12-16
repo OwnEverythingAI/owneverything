@@ -417,6 +417,180 @@ test("inbound bodies are plain text, bounded and marked when cut or left out", (
   assert.equal(attached.fromAddress, null);
 });
 
+test("normalizeAgentMailEvent accepts string from_ alongside from and explicit null optional fields", () => {
+  const withStringFromUnderscore = normalizeAgentMailEvent({
+    ...receivedEvent,
+    message: {
+      ...receivedEvent.message,
+      from_: "Jane Doe <jane@example.com>",
+    },
+  });
+  assert.ok("message" in withStringFromUnderscore);
+  assert.equal(withStringFromUnderscore.message.from, "Jane Doe <jane@example.com>");
+  assert.equal(withStringFromUnderscore.message.fromAddress, "jane@example.com");
+
+  const withNulls = normalizeAgentMailEvent({
+    ...receivedEvent,
+    message: {
+      inbox_id: "support@example.test",
+      thread_id: "thd_nulls",
+      message_id: "<nulls@agentmail.to>",
+      timestamp: "2023-10-27T10:00:00Z",
+      from: null,
+      from_: "Solo Sender <solo@example.com>",
+      to: null,
+      subject: null,
+      text: null,
+      preview: "Preview fallback",
+      in_reply_to: null,
+      references: null,
+      attachments: null,
+      body_url: null,
+    },
+  });
+  assert.ok("message" in withNulls);
+  assert.equal(withNulls.message.fromAddress, "solo@example.com");
+  assert.equal(withNulls.message.text, "Preview fallback");
+  assert.equal(withNulls.message.truncated, true);
+  assert.equal(withNulls.message.inReplyTo, null);
+  assert.deepEqual(withNulls.message.references, []);
+
+  // Blank `from` and `text` fall back to `from_` and `preview`, and string `to`/`references` parse cleanly.
+  const withBlanks = normalizeAgentMailEvent({
+    ...receivedEvent,
+    message: {
+      inbox_id: "support@example.test",
+      thread_id: "thd_blanks",
+      message_id: "<blanks@agentmail.to>",
+      timestamp: "2023-10-27T10:00:00Z",
+      from: "   ",
+      from_: "Fallback Sender <fallback@example.com>",
+      to: "Support <support@example.test>",
+      text: "  ",
+      preview: "Blank text preview",
+      references: "<r1@example.com> <r2@example.com>",
+    },
+  });
+  assert.ok("message" in withBlanks);
+  assert.equal(withBlanks.message.from, "Fallback Sender <fallback@example.com>");
+  assert.equal(withBlanks.message.fromAddress, "fallback@example.com");
+  assert.equal(withBlanks.message.text, "Blank text preview");
+  assert.equal(withBlanks.message.truncated, true);
+  assert.deepEqual(withBlanks.message.to, ["Support <support@example.test>"]);
+  assert.deepEqual(withBlanks.message.references, [
+    "<r1@example.com>",
+    "<r2@example.com>",
+  ]);
+});
+
+test("support webhook logs sanitized outcomes, masks unknown event types, and survives sync/async failing loggers", async () => {
+  const logs: Array<{
+    status: number;
+    outcome: string;
+    eventType?: string;
+    issues?: readonly { path: string; code: string }[];
+  }> = [];
+  const runtime = {
+    execute: async () => {
+      throw new Error("should not run");
+    },
+  };
+  const secret = `whsec_${Buffer.from("support-log-test-secret-bytes-32").toString("base64")}`;
+  const nowMs = 1_700_000_000_000;
+  const ts = String(Math.floor(nowMs / 1000));
+  const handler = createAgentMailWebhookHandler(
+    runtime,
+    {
+      organizationId: "org-1",
+      settings: async () => ({ inbox: "support@example.test", webhookSecret: secret }),
+      log: (entry) => logs.push(entry),
+    },
+    () => nowMs,
+  );
+  const badBody = JSON.stringify({
+    event_type: "message.received",
+    event_id: "evt_bad",
+    message: { inbox_id: "support@example.test" },
+  });
+  const sig = signStandardWebhook(secret, "msg_1", ts, badBody);
+  const res = await handler(
+    new Request("https://workspace.test/api/support/email/agentmail", {
+      method: "POST",
+      headers: {
+        "svix-id": "msg_1",
+        "svix-timestamp": ts,
+        "svix-signature": sig,
+      },
+      body: badBody,
+    }),
+  );
+  assert.equal(res.status, 400);
+  assert.equal(logs[0]?.status, 400);
+  assert.equal(logs[0]?.outcome, "invalid_payload");
+  assert.equal(logs[0]?.eventType, "message.received");
+  assert.ok(logs[0]?.issues?.some((issue) => issue.path === "thread_id"));
+
+  // Untrusted event_type values (an email address or oversized string) are masked to "unknown".
+  for (const untrusted of ["private@example.test", "x".repeat(150)]) {
+    const body = JSON.stringify({
+      event_type: untrusted,
+      event_id: "evt_untrusted",
+    });
+    const eventSig = signStandardWebhook(secret, "msg_u", ts, body);
+    const resp = await handler(
+      new Request("https://workspace.test/api/support/email/agentmail", {
+        method: "POST",
+        headers: {
+          "svix-id": "msg_u",
+          "svix-timestamp": ts,
+          "svix-signature": eventSig,
+        },
+        body,
+      }),
+    );
+    assert.ok(resp.status === 200 || resp.status === 400);
+    const last = logs.at(-1);
+    assert.equal(last?.eventType, "unknown");
+    assert.equal(JSON.stringify(last).includes(untrusted), false);
+  }
+
+  const throwingHandler = createAgentMailWebhookHandler(
+    runtime,
+    {
+      organizationId: "org-1",
+      settings: async () => ({ inbox: "support@example.test", webhookSecret: secret }),
+      log: () => {
+        throw new Error("logger exploded");
+      },
+    },
+    () => nowMs,
+  );
+  const unauth = await throwingHandler(
+    new Request("https://workspace.test/api/support/email/agentmail", {
+      method: "POST",
+      body: "{}",
+    }),
+  );
+  assert.equal(unauth.status, 401);
+
+  const asyncRejectingHandler = createAgentMailWebhookHandler(
+    runtime,
+    {
+      organizationId: "org-1",
+      settings: async () => ({ inbox: "support@example.test", webhookSecret: secret }),
+      log: () => Promise.reject(new Error("async logger boom")) as unknown as void,
+    },
+    () => nowMs,
+  );
+  const asyncUnauth = await asyncRejectingHandler(
+    new Request("https://workspace.test/api/support/email/agentmail", {
+      method: "POST",
+      body: "{}",
+    }),
+  );
+  assert.equal(asyncUnauth.status, 401);
+});
+
 test("other event types are ignored and malformed events are invalid", () => {
   for (const event_type of [
     "message.received.spam",

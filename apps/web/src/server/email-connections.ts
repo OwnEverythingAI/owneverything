@@ -22,6 +22,13 @@ import {
 import { mailboxes } from "@owneverything/mod-inbox/schema";
 import { OUTBOUND_WEBHOOK_SERVICE } from "@owneverything/mod-outbound";
 import { normalizeOutboundWebhookPayload } from "./outbound.ts";
+import {
+  defaultEmailWebhookLogger,
+  emitEmailWebhookLog,
+  type EmailWebhookLogger,
+  type WebhookConsumerOutcomeLog,
+  type WebhookValidationIssue,
+} from "./webhook-log.ts";
 
 /**
  * The one webhook a workspace email connection receives its provider's events
@@ -70,6 +77,7 @@ export interface EmailConnectionWebhookOptions {
   runtime: Pick<ActionRuntime, "execute">;
   organizationId: string;
   now?: () => number;
+  log?: EmailWebhookLogger;
 }
 
 async function readBounded(
@@ -128,7 +136,30 @@ export function createEmailConnectionWebhookHandler(
   options: EmailConnectionWebhookOptions,
 ) {
   const now = options.now ?? (() => Date.now());
+  const log = options.log ?? defaultEmailWebhookLogger;
   const { db, runtime, organizationId } = options;
+  const emit = (
+    status: number,
+    outcome: string,
+    extra: {
+      provider?: string;
+      eventType?: string;
+      consumers?: readonly WebhookConsumerOutcomeLog[];
+      issues?: readonly WebhookValidationIssue[];
+    } = {},
+  ) =>
+    emitEmailWebhookLog(log, {
+      time: new Date(now()).toISOString(),
+      event: "webhook.email",
+      route: "email-connection",
+      organizationId,
+      ...(extra.provider ? { provider: extra.provider } : {}),
+      status,
+      outcome,
+      ...(extra.eventType ? { eventType: extra.eventType } : {}),
+      ...(extra.consumers?.length ? { consumers: extra.consumers } : {}),
+      ...(extra.issues?.length ? { issues: extra.issues } : {}),
+    });
 
   return async (
     request: Request,
@@ -145,7 +176,10 @@ export function createEmailConnectionWebhookHandler(
     const signature =
       request.headers.get("svix-signature") ??
       request.headers.get("webhook-signature");
-    if (!id || !timestamp || !signature) return refused();
+    if (!id || !timestamp || !signature) {
+      emit(401, "missing_headers");
+      return refused();
+    }
 
     // Size is judged before anything is looked up, so the answer to an
     // oversized body is the same for a real connection and an invented one.
@@ -153,19 +187,26 @@ export function createEmailConnectionWebhookHandler(
     if (
       Number.isFinite(declared) &&
       declared > MAX_EMAIL_CONNECTION_WEBHOOK_BYTES
-    )
+    ) {
+      emit(413, "payload_too_large");
       return answer(413, { error: "Request too large" });
+    }
     const body = await readBounded(request);
-    if ("status" in body)
+    if ("status" in body) {
+      emit(body.status, body.status === 413 ? "payload_too_large" : "read_failed");
       return answer(body.status, {
         error:
           body.status === 413 ? "Request too large" : "Unable to read request",
       });
+    }
     const raw = body.raw;
 
     const parsedProvider = Provider.safeParse(provider);
     const parsedId = ConnectionId.safeParse(connectionId);
-    if (!parsedProvider.success || !parsedId.success) return refused();
+    if (!parsedProvider.success || !parsedId.success) {
+      emit(401, "invalid_target");
+      return refused();
+    }
 
     let secret: string | null;
     try {
@@ -176,6 +217,7 @@ export function createEmailConnectionWebhookHandler(
         parsedProvider.data,
       );
     } catch {
+      emit(503, "secret_unavailable", { provider: parsedProvider.data });
       return answer(503, { error: "Webhook is not available; retry" });
     }
     if (
@@ -188,17 +230,31 @@ export function createEmailConnectionWebhookHandler(
         rawBody: raw,
         nowMs: now(),
       })
-    )
+    ) {
+      emit(401, secret ? "invalid_signature" : "connection_unavailable", {
+        provider: parsedProvider.data,
+      });
       return refused();
+    }
 
     let payload: unknown;
     try {
       payload = JSON.parse(raw.toString("utf8"));
     } catch {
+      emit(400, "invalid_json", { provider: parsedProvider.data });
       return answer(400, { error: "Invalid JSON" });
     }
     const envelope = Envelope.safeParse(payload);
-    if (!envelope.success) return answer(400, { error: "Invalid event payload" });
+    if (!envelope.success) {
+      emit(400, "invalid_envelope", {
+        provider: parsedProvider.data,
+        issues: envelope.error.issues.slice(0, 10).map((issue) => ({
+          path: issue.path.map(String).join(".") || "(body)",
+          code: issue.code,
+        })),
+      });
+      return answer(400, { error: "Invalid event payload" });
+    }
 
     // Proof the webhook works, for the setup card. Never worth failing over.
     await markEmailConnectionWebhookVerified(
@@ -285,7 +341,18 @@ export function createEmailConnectionWebhookHandler(
             { nowMs: now() },
           );
           if (!parsed.ok) {
-            if (parsed.reason === "invalid_signature") return refused();
+            if (parsed.reason === "invalid_signature") {
+              emit(401, "invalid_signature", {
+                provider: parsedProvider.data,
+                eventType,
+              });
+              return refused();
+            }
+            emit(400, parsed.reason, {
+              provider: parsedProvider.data,
+              eventType,
+              ...(parsed.issues ? { issues: parsed.issues } : {}),
+            });
             return answer(400, { error: "Invalid event payload" });
           }
           if (parsed.outcome === "message") {
@@ -341,17 +408,37 @@ export function createEmailConnectionWebhookHandler(
       }
     } catch {
       // A lookup failed before any consumer decided anything.
+      emit(503, "lookup_failed", {
+        provider: parsedProvider.data,
+        eventType,
+      });
       return answer(503, { error: "Delivery could not be recorded; retry" });
     }
 
+    const consumerSummaries = outcomes.map(({ consumer, outcome }) => ({
+      consumer,
+      outcome,
+    }));
     // Every consumer is idempotent, so one that could not decide sends the
     // whole delivery back to the provider's retry schedule.
-    if (outcomes.some((entry) => entry.retry))
+    if (outcomes.some((entry) => entry.retry)) {
+      emit(503, "consumer_retry", {
+        provider: parsedProvider.data,
+        eventType,
+        consumers: consumerSummaries,
+      });
       return answer(503, { error: "Delivery could not be recorded; retry" });
+    }
+    const finalOutcome = outcomes.length === 0 ? "ignored" : "processed";
+    emit(200, finalOutcome, {
+      provider: parsedProvider.data,
+      eventType,
+      consumers: consumerSummaries,
+    });
     return answer(200, {
       ok: true,
-      outcome: outcomes.length === 0 ? "ignored" : "processed",
-      consumers: outcomes.map(({ consumer, outcome }) => ({ consumer, outcome })),
+      outcome: finalOutcome,
+      consumers: consumerSummaries,
     });
   };
 }

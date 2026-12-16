@@ -1,6 +1,10 @@
 import { getWorkspace } from "@owneverything/host/server";
 import { createAgentMailWebhookHandler } from "@owneverything/mod-support/agentmail";
 import { readSupportEmailSettings } from "@owneverything/mod-support/email";
+import {
+  defaultEmailWebhookLogger,
+  emitEmailWebhookLog,
+} from "./webhook-log.ts";
 
 /**
  * Inbound mail for Support (ADR 0080). The signing secret is the workspace's
@@ -16,5 +20,17 @@ export async function handleSupportAgentMail(request: Request) {
     organizationId,
     settings: () =>
       readSupportEmailSettings(workspace.platform.db, organizationId),
+    log: (entry) =>
+      emitEmailWebhookLog(defaultEmailWebhookLogger, {
+        time: new Date().toISOString(),
+        event: "webhook.email",
+        route: "support",
+        organizationId,
+        provider: "agentmail",
+        status: entry.status,
+        outcome: entry.outcome,
+        ...(entry.eventType ? { eventType: entry.eventType } : {}),
+        ...(entry.issues?.length ? { issues: entry.issues } : {}),
+      }),
   })(request);
 }
