@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-inbox",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "OwnEverything Inbox module: connected customer email, reviewed replies and linked work.",
   "license": "Apache-2.0",
   "type": "module",

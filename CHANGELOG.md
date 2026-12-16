@@ -11,6 +11,8 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.7.2] - 2026-12-15
+
 ### Added
 
 - **Workspace email connections** (ADR 0089). An owner connects a mail
@@ -53,6 +55,11 @@ maintainer procedure in `CONTRIBUTING.md`.
   judges when `message.from` is a provider's own inbox ID.
 - `prepareOutsideTx` also receives the caller's `actor`.
 - `migrate-org` re-encrypts the secrets of `workspace_email_connections`.
+- **Personal AI draft revisions (`workspace.approval.edit`).** Personal AI
+  Connections may now revise content fields (`subject`/`body`) on their own
+  user's pending external-send drafts while remaining strictly blocked from
+  changing routing addresses, target IDs, another user's drafts, or approving
+  external sends.
 
 Existing webhook routes (`/webhooks/email/outbound`,
 `/api/inbox/email/:provider/:mailboxId`, `/api/support/email/agentmail`), app
@@ -854,7 +861,8 @@ settings and mailbox rows are unchanged. Migrations: core `0027`, Outbound
   worker is disabled, so containers stop promptly.
 - Projects refresh stale data, and Support guards against conflicting saves.
 
-[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/OwnEverythingAI/owneverything/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/OwnEverythingAI/owneverything/compare/v0.5.1...v0.6.0
