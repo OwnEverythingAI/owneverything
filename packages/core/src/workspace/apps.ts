@@ -33,6 +33,7 @@ import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
 import { workspaceApps } from "./app-schema.ts";
 import { workspaceCustomModules } from "./custom-module-schema.ts";
 import { workspaceRole } from "./members.ts";
+import { ensureCaptureTransactionalSenderInTx } from "../email/senders.ts";
 import { validateOutboundUrlSyntax } from "../security/outbound.ts";
 
 export { isAppEnabled, listEnabledAppIds };
@@ -1040,6 +1041,18 @@ export function registerAppCatalogActions(
         saved = updated!;
       }
 
+      if (
+        entry.id === "capture" &&
+        typeof nextConfig["defaultConfirmationFrom"] === "string" &&
+        nextConfig["defaultConfirmationFrom"].trim()
+      ) {
+        await ensureCaptureTransactionalSenderInTx(
+          ctx.tx,
+          ctx.organizationId,
+          nextConfig["defaultConfirmationFrom"],
+        );
+      }
+
       const configuredKeys = Object.keys(nextConfig).sort();
       await bus.publish(
         {
@@ -1184,6 +1197,18 @@ export function registerAppCatalogActions(
           )
           .returning();
         saved = updated!;
+      }
+
+      if (
+        entry.id === "capture" &&
+        typeof nextConfig["defaultConfirmationFrom"] === "string" &&
+        nextConfig["defaultConfirmationFrom"].trim()
+      ) {
+        await ensureCaptureTransactionalSenderInTx(
+          ctx.tx,
+          ctx.organizationId,
+          nextConfig["defaultConfirmationFrom"],
+        );
       }
 
       const configuredKeys = Object.keys(nextConfig).sort();

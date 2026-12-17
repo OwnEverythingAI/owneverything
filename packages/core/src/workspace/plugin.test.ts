@@ -1,8 +1,18 @@
 import { ConfigurationRegistry } from "../configuration/registry.ts";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { WorkspaceCompany, WorkspaceMember } from "@owneverything/contracts";
+import { createServer } from "node:http";
+import { randomBytes, randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import {
+  EmailDispatchPort,
+  EmailOutboundPort,
+  PLUGIN_API_VERSION,
+  WorkspaceCompany,
+  WorkspaceMember,
+} from "@owneverything/contracts";
+import { sealAppSecrets } from "./apps.ts";
+import { workspaceApps } from "./app-schema.ts";
 import { z } from "zod";
 import { ActionRegistry, AttributeRegistry, type Principal } from "../actions/registry.ts";
 import { ActionRuntime } from "../actions/runtime.ts";
@@ -343,5 +353,238 @@ test(
       await assert.rejects(requireWorkspaceMember(denied), /membership is required/);
     await setMembership(db, org, zed, null);
     await assert.rejects(requireWorkspaceMember(ctx(zed)), /membership is required/);
+  },
+);
+
+test(
+  "EmailDispatchPort.dispatchTransactional uses Capture Resend key, falls back to enabled Broadcasts Resend key, and preserves EmailOutboundPort fallback",
+  { skip },
+  async () => {
+    const received: Array<{
+      authorization: string;
+      idempotencyKey: string;
+      body: Record<string, unknown>;
+    }> = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        received.push({
+          authorization: String(req.headers["authorization"] ?? ""),
+          idempotencyKey: String(req.headers["idempotency-key"] ?? ""),
+          body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
+            string,
+            unknown
+          >,
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: `re_tx_${received.length}` }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+
+    const prevResendUrl = process.env["OWNEVERYTHING_RESEND_API_URL"];
+    const prevAppKey = process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+    const prevEmailKey = process.env["OWNEVERYTHING_EMAIL_API_KEY"];
+    const prevAllowHttp = process.env["OWNEVERYTHING_RESEND_ALLOW_INSECURE_HTTP"];
+    const appKeyBuf = randomBytes(32);
+    process.env["OWNEVERYTHING_RESEND_API_URL"] = `http://127.0.0.1:${addr.port}`;
+    process.env["OWNEVERYTHING_RESEND_ALLOW_INSECURE_HTTP"] = "1";
+    process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = appKeyBuf.toString("base64");
+    process.env["OWNEVERYTHING_EMAIL_API_KEY"] = "env_fallback_key";
+
+    try {
+      const portSent: Array<{ apiKey: string | undefined; to: string }> = [];
+      const plugins = new PluginRegistry();
+      plugins.register(workspaceManifest);
+      plugins.register({
+        name: "test-outbound",
+        version: "1.0.0",
+        apiVersion: `^${PLUGIN_API_VERSION}`,
+        entities: [],
+        permissions: [],
+        publishes: [],
+        subscribes: [],
+        actions: [],
+        provides: [EmailOutboundPort.key],
+      });
+      const actions = new ActionRegistry(plugins);
+      const ports = new PortRegistry(plugins);
+      ports.provide("test-outbound", EmailOutboundPort, {
+        provider: "agentmail",
+        async send(input) {
+          portSent.push({
+            apiKey: input.credentials["apiKey"],
+            to: input.message.to,
+          });
+          return {
+            status: "sent",
+            providerMessageId: `am_${portSent.length}`,
+            internetMessageId: null,
+            providerThreadId: null,
+          };
+        },
+      });
+      workspacePlugin.install({
+        configurations: new ConfigurationRegistry(),
+        actions,
+        attributes: new AttributeRegistry(plugins),
+        bus: new InMemoryEventBus(),
+        execute: () => Promise.reject(new Error("unused")),
+        ports,
+      });
+
+      const dispatchPort = ports.get(EmailDispatchPort);
+      assert.ok(dispatchPort);
+
+      const now = new Date();
+      // 1) Enabled Broadcasts Resend key used as fallback when Capture has defaultConfirmationFrom but no emailApiKey.
+      const orgBroadcasts = `workspace-${randomUUID()}`;
+      await db.insert(workspaceApps).values([
+        {
+          organizationId: orgBroadcasts,
+          appId: "capture",
+          enabled: true,
+          configJson: { defaultConfirmationFrom: "briefs@updates.example.test" },
+          encryptedSecrets: null,
+          secretKeys: [],
+          version: 1,
+          configuredAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          organizationId: orgBroadcasts,
+          appId: "broadcasts",
+          enabled: true,
+          configJson: {},
+          encryptedSecrets: sealAppSecrets(
+            { emailApiKey: "re_from_broadcasts" },
+            appKeyBuf,
+            orgBroadcasts,
+            "broadcasts",
+            1,
+          ),
+          secretKeys: ["emailApiKey"],
+          version: 1,
+          configuredAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      const r1 = await dispatchPort.dispatchTransactional(db, {
+        organizationId: orgBroadcasts,
+        senderAddress: "briefs@updates.example.test",
+        to: "one@example.test",
+        subject: "Confirm 1",
+        text: "Confirm link 1",
+        idempotencyKey: `doi-test-${randomUUID()}`,
+      });
+      assert.equal(r1.status, "sent");
+      assert.equal(received.at(-1)?.authorization, "Bearer re_from_broadcasts");
+
+      // Unconfigured sender address still fails closed with sender_not_configured.
+      const rUnconfigured = await dispatchPort.dispatchTransactional(db, {
+        organizationId: orgBroadcasts,
+        senderAddress: "other@updates.example.test",
+        to: "one@example.test",
+        subject: "Confirm blocked",
+        text: "Confirm link blocked",
+        idempotencyKey: `doi-test-${randomUUID()}`,
+      });
+      assert.equal(rUnconfigured.status, "rejected");
+      assert.equal(rUnconfigured.code, "sender_not_configured");
+
+      // 2) Capture emailApiKey takes precedence over Broadcasts emailApiKey.
+      await db
+        .update(workspaceApps)
+        .set({
+          encryptedSecrets: sealAppSecrets(
+            { emailApiKey: "re_from_capture" },
+            appKeyBuf,
+            orgBroadcasts,
+            "capture",
+            2,
+          ),
+          secretKeys: ["emailApiKey"],
+          version: 2,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(workspaceApps.organizationId, orgBroadcasts),
+            eq(workspaceApps.appId, "capture"),
+          ),
+        );
+      const r2 = await dispatchPort.dispatchTransactional(db, {
+        organizationId: orgBroadcasts,
+        senderAddress: "briefs@updates.example.test",
+        to: "two@example.test",
+        subject: "Confirm 2",
+        text: "Confirm link 2",
+        idempotencyKey: `doi-test-${randomUUID()}`,
+      });
+      assert.equal(r2.status, "sent");
+      assert.equal(received.at(-1)?.authorization, "Bearer re_from_capture");
+
+      // 3) Disabled Broadcasts app does NOT supply its Resend key; falls back to EmailOutboundPort.
+      const orgDisabled = `workspace-${randomUUID()}`;
+      await db.insert(workspaceApps).values([
+        {
+          organizationId: orgDisabled,
+          appId: "capture",
+          enabled: true,
+          configJson: { defaultConfirmationFrom: "confirm@example.test" },
+          encryptedSecrets: null,
+          secretKeys: [],
+          version: 1,
+          configuredAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          organizationId: orgDisabled,
+          appId: "broadcasts",
+          enabled: false,
+          configJson: {},
+          encryptedSecrets: sealAppSecrets(
+            { emailApiKey: "re_disabled_broadcasts" },
+            appKeyBuf,
+            orgDisabled,
+            "broadcasts",
+            1,
+          ),
+          secretKeys: ["emailApiKey"],
+          version: 1,
+          configuredAt: now,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ]);
+      const r3 = await dispatchPort.dispatchTransactional(db, {
+        organizationId: orgDisabled,
+        senderAddress: "confirm@example.test",
+        to: "three@example.test",
+        subject: "Confirm 3",
+        text: "Confirm link 3",
+        idempotencyKey: `doi-test-${randomUUID()}`,
+      });
+      assert.equal(r3.status, "sent");
+      assert.equal(portSent.length, 1);
+      assert.equal(portSent[0]?.apiKey, "env_fallback_key");
+      assert.equal(portSent[0]?.to, "three@example.test");
+    } finally {
+      server.close();
+      if (prevResendUrl === undefined) delete process.env["OWNEVERYTHING_RESEND_API_URL"];
+      else process.env["OWNEVERYTHING_RESEND_API_URL"] = prevResendUrl;
+      if (prevAppKey === undefined) delete process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"];
+      else process.env["OWNEVERYTHING_APP_ENCRYPTION_KEY"] = prevAppKey;
+      if (prevEmailKey === undefined) delete process.env["OWNEVERYTHING_EMAIL_API_KEY"];
+      else process.env["OWNEVERYTHING_EMAIL_API_KEY"] = prevEmailKey;
+      if (prevAllowHttp === undefined) delete process.env["OWNEVERYTHING_RESEND_ALLOW_INSECURE_HTTP"];
+      else process.env["OWNEVERYTHING_RESEND_ALLOW_INSECURE_HTTP"] = prevAllowHttp;
+    }
   },
 );

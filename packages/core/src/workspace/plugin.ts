@@ -1,4 +1,4 @@
-import { and, eq, gt, isNotNull, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNotNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   EmailDispatchCheckInput,
@@ -41,9 +41,19 @@ import {
   findActiveSuppression,
   suppressContactInTx,
 } from "../email/suppressions.ts";
+import {
+  createResendTransactionalOutbound,
+  resolveResendTransactionalApiUrl,
+} from "../email/resend.ts";
+import { ensureCaptureTransactionalSenderInTx } from "../email/senders.ts";
 import { registerAgentIdentityActions } from "./registered-agents.ts";
 import { registerAuditActions } from "./audit.ts";
-import { registerAppCatalogActions } from "./apps.ts";
+import {
+  openAppSecrets,
+  registerAppCatalogActions,
+  resolveAppEncryptionKey,
+} from "./apps.ts";
+import { workspaceApps } from "./app-schema.ts";
 import { registerCustomModuleActions } from "./custom-modules.ts";
 import { registerApprovalActions } from "./approvals.ts";
 import { registerConnectionActions } from "./connections.ts";
@@ -65,6 +75,139 @@ import { registerWorkspaceEmailActions } from "./email-actions.ts";
 /** People must still be members; service and agent principals are host-trusted. */
 async function liveMember(_input: unknown, ctx: ActionContext) {
   if (ctx.actor.kind === "user") await requireWorkspaceMember(ctx);
+}
+
+type TransactionalTransportResolution =
+  | {
+      kind: "resend";
+      apiKey: string;
+      captureDefaultConfirmationFrom: string | null;
+    }
+  | {
+      kind: "default_port";
+      apiKey: string | undefined;
+      captureDefaultConfirmationFrom: string | null;
+    }
+  | { kind: "error"; code: string };
+
+async function resolveTransactionalEmailTransport(
+  database: Db,
+  organizationId: string,
+  matchingSender?: { id: string; providerKind: string },
+): Promise<TransactionalTransportResolution> {
+  let appRows: Array<{
+    appId: string;
+    enabled: boolean;
+    configJson: Record<string, unknown>;
+    encryptedSecrets: string | null;
+    secretKeys: string[];
+    version: number;
+  }>;
+  try {
+    appRows = await database
+      .select({
+        appId: workspaceApps.appId,
+        enabled: workspaceApps.enabled,
+        configJson: workspaceApps.configJson,
+        encryptedSecrets: workspaceApps.encryptedSecrets,
+        secretKeys: workspaceApps.secretKeys,
+        version: workspaceApps.version,
+      })
+      .from(workspaceApps)
+      .where(
+        and(
+          eq(workspaceApps.organizationId, organizationId),
+          inArray(workspaceApps.appId, ["capture", "broadcasts"]),
+        ),
+      );
+  } catch {
+    return { kind: "error", code: "pre_claim_error" };
+  }
+
+  const byApp = new Map(appRows.map((row) => [row.appId, row]));
+  const rawCaptureFrom = byApp.get("capture")?.configJson?.[
+    "defaultConfirmationFrom"
+  ];
+  const captureDefaultConfirmationFrom =
+    typeof rawCaptureFrom === "string" && rawCaptureFrom.trim()
+      ? rawCaptureFrom.trim().toLowerCase()
+      : null;
+
+  const readSecretKey = (
+    appId: "capture" | "broadcasts",
+    requireEnabled: boolean,
+  ): { apiKey?: string; error?: string } => {
+    const row = byApp.get(appId);
+    if (
+      !row ||
+      (requireEnabled && !row.enabled) ||
+      !row.encryptedSecrets ||
+      !row.secretKeys.includes("emailApiKey")
+    ) {
+      return {};
+    }
+    try {
+      const key = resolveAppEncryptionKey();
+      const secrets = openAppSecrets(
+        row.encryptedSecrets,
+        key,
+        organizationId,
+        appId,
+        row.version,
+      );
+      const apiKey = secrets["emailApiKey"]?.trim();
+      return apiKey ? { apiKey } : {};
+    } catch {
+      return { error: "credentials_unavailable" };
+    }
+  };
+
+  // Priority 1: explicit transactional Resend key configured on Capture.
+  const captureSecret = readSecretKey("capture", false);
+  if (captureSecret.error) {
+    return { kind: "error", code: captureSecret.error };
+  }
+  if (captureSecret.apiKey) {
+    return {
+      kind: "resend",
+      apiKey: captureSecret.apiKey,
+      captureDefaultConfirmationFrom,
+    };
+  }
+
+  // Priority 2: respect a registered non-Resend transactional sender (e.g. AgentMail).
+  const senderProvider = matchingSender?.providerKind.trim().toLowerCase();
+  if (
+    senderProvider &&
+    senderProvider !== "resend" &&
+    senderProvider !== "custom"
+  ) {
+    return {
+      kind: "default_port",
+      apiKey: process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim() || undefined,
+      captureDefaultConfirmationFrom,
+    };
+  }
+
+  // Priority 3: fall back to Broadcasts' Resend API key when Broadcasts is enabled.
+  const broadcastsSecret = readSecretKey("broadcasts", true);
+  if (broadcastsSecret.error) {
+    return { kind: "error", code: broadcastsSecret.error };
+  }
+  if (broadcastsSecret.apiKey) {
+    return {
+      kind: "resend",
+      apiKey: broadcastsSecret.apiKey,
+      captureDefaultConfirmationFrom,
+    };
+  }
+
+  // Priority 4: workspace default EmailOutboundPort + OWNEVERYTHING_EMAIL_API_KEY.
+  return {
+    kind: "default_port",
+    apiKey: process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim() || undefined,
+    captureDefaultConfirmationFrom,
+  };
 }
 
 /**
@@ -201,11 +344,15 @@ export const workspacePlugin: ServerPlugin = {
           idempotencyKey: parsed.idempotencyKey,
         });
 
-        const apiKey = process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim();
-        let matchingSender: { id: string } | undefined;
+        let matchingSender:
+          | { id: string; providerKind: string }
+          | undefined;
         try {
           [matchingSender] = await database
-            .select({ id: emailSenders.id })
+            .select({
+              id: emailSenders.id,
+              providerKind: emailSenders.providerKind,
+            })
             .from(emailSenders)
             .where(
               and(
@@ -225,6 +372,52 @@ export const workspacePlugin: ServerPlugin = {
           };
         }
 
+        const resolvedTransport = await resolveTransactionalEmailTransport(
+          database,
+          parsed.organizationId,
+          matchingSender,
+        );
+        if (resolvedTransport.kind === "error") {
+          return {
+            status: "deferred",
+            code: resolvedTransport.code,
+          };
+        }
+
+        // Backfill a transactional email_senders row for workspaces that already
+        // saved Capture's owner-configured defaultConfirmationFrom before auto-registration.
+        if (
+          !matchingSender &&
+          resolvedTransport.captureDefaultConfirmationFrom &&
+          resolvedTransport.captureDefaultConfirmationFrom === senderAddrLower
+        ) {
+          try {
+            const ensured = await database.transaction((tx) =>
+              ensureCaptureTransactionalSenderInTx(
+                tx,
+                parsed.organizationId,
+                senderAddrLower,
+              ),
+            );
+            if (ensured) matchingSender = ensured;
+          } catch (err) {
+            if (err instanceof ActionError) {
+              return { status: "rejected", code: "sender_not_configured" };
+            }
+            return { status: "deferred", code: "pre_claim_error" };
+          }
+        }
+
+        const useResend = resolvedTransport.kind === "resend";
+        const senderProvider = matchingSender?.providerKind.trim().toLowerCase();
+        const senderIdForDispatch =
+          matchingSender &&
+          (!useResend ||
+            senderProvider === "resend" ||
+            senderProvider === "custom")
+            ? matchingSender.id
+            : undefined;
+
         let outcome: Awaited<ReturnType<typeof dispatchOutboundEmail>>;
         try {
           outcome = await dispatchOutboundEmail({
@@ -234,11 +427,20 @@ export const workspacePlugin: ServerPlugin = {
             organizationId: parsed.organizationId,
             sourceModule: "capture",
             mailLaneHint: "transactional",
-            ...(matchingSender ? { senderId: matchingSender.id } : {}),
+            ...(senderIdForDispatch ? { senderId: senderIdForDispatch } : {}),
             ...(parsed.checkSuppressionScopes?.length
               ? { checkSuppressionScopes: parsed.checkSuppressionScopes }
               : {}),
-            credentials: apiKey ? { apiKey } : {},
+            credentials: resolvedTransport.apiKey
+              ? { apiKey: resolvedTransport.apiKey }
+              : {},
+            ...(useResend
+              ? {
+                  overrideAdapter: createResendTransactionalOutbound({
+                    baseUrl: resolveResendTransactionalApiUrl(),
+                  }),
+                }
+              : {}),
             message: outboundMessage,
           });
         } catch (err) {
