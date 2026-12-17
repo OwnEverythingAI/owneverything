@@ -11,6 +11,19 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.7.4] - 2026-12-17
+
+### Fixed
+
+- **Capture double opt-in via workspace Resend credentials.** Add an optional
+  encrypted `emailApiKey` field on Capture, add a zero-dependency Resend
+  transactional adapter (`POST /emails`) for `EmailDispatchPort`, fall back to
+  Broadcasts' Resend API key when Broadcasts is enabled and Capture's own key is
+  blank (preserving existing `EmailOutboundPort` / `OWNEVERYTHING_EMAIL_API_KEY`
+  routing otherwise), and idempotently register Capture's owner-configured
+  `defaultConfirmationFrom` as an active `transactional` sender in
+  `email_senders` under the existing dedicated-secondary-domain guard.
+
 ## [0.7.3] - 2026-12-16
 
 ### Fixed

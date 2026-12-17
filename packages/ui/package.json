@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/ui",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Shared browser UI primitives styled with OwnEverything design tokens.",
   "license": "Apache-2.0",
   "type": "module",

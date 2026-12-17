@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/core",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "The OwnEverything substrate: identity, organisations, permissions, audit, the event bus, migrations and the plugin registry.",
   "license": "Apache-2.0",
   "type": "module",

@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-broadcasts",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "OwnEverything Broadcasts module: audience email campaigns, scheduled delivery, suppression lists, and one-click unsubscribe.",
   "license": "Apache-2.0",
   "type": "module",
