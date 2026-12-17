@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
+  EmailAddress,
   EmailDispatchPage,
   EmailDispatchRecord,
   EmailSender,
@@ -266,6 +267,123 @@ function parseTimestampIdCursor(cursor: string): { at: Date; id: string } {
     throw new ActionError("INVALID_INPUT", "Invalid cursor");
   }
   return { at, id };
+}
+
+function captureTransactionalSenderKey(fromAddress: string): string {
+  const direct = `capture:doi:${fromAddress}`;
+  if (direct.length <= 120) return direct;
+  const hash = createHash("sha256").update(fromAddress).digest("hex").slice(0, 24);
+  return `capture:doi:${hash}`;
+}
+
+/**
+ * Idempotently ensures an active `transactional` `email_senders` row exists for
+ * an owner-configured Capture confirmation sender address. Enforces the same
+ * dedicated-secondary-domain conflict guard as `workspace.email.sender.register`
+ * and never alters an existing sender row (e.g. if an owner paused or customized it).
+ */
+export async function ensureCaptureTransactionalSenderInTx(
+  tx: DbExecutor,
+  organizationId: string,
+  rawFromAddress: string,
+): Promise<{ id: string; providerKind: string } | null> {
+  const parsed = EmailAddress.safeParse(rawFromAddress.trim());
+  if (!parsed.success) return null;
+  const fromAddress = parsed.data.trim().toLowerCase();
+  const domain = fromAddress.slice(fromAddress.lastIndexOf("@") + 1);
+  const lockDomain = extractOrganizationalDomain(domain) ?? domain;
+
+  await acquireEmailOrgDomainRegistrationLock(tx, organizationId, lockDomain);
+
+  const [existing] = await tx
+    .select({
+      id: emailSenders.id,
+      providerKind: emailSenders.providerKind,
+    })
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, organizationId),
+        eq(emailSenders.mailLane, "transactional"),
+        sql`lower(${emailSenders.fromAddress}) = ${fromAddress}`,
+      ),
+    )
+    .orderBy(
+      sql`case when ${emailSenders.module} = 'capture' and ${emailSenders.status} = 'active' then 0 when ${emailSenders.module} = 'capture' then 1 when ${emailSenders.status} = 'active' then 2 else 3 end`,
+    )
+    .limit(1);
+  if (existing) return existing;
+
+  const secondaryOutbound = await tx
+    .select({
+      domain: emailSenders.domain,
+      fromAddress: emailSenders.fromAddress,
+    })
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, organizationId),
+        eq(emailSenders.mailLane, "outbound_1to1"),
+        eq(emailSenders.isRootDomain, true),
+        eq(emailSenders.dedicatedSecondaryDomain, true),
+      ),
+    );
+  for (const existingOut of secondaryOutbound) {
+    if (domainsShareOrganizationalDomain(domain, existingOut.domain)) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Transactional sender domain "${domain}" conflicts with dedicated secondary outreach sender "${existingOut.fromAddress}"`,
+      );
+    }
+  }
+
+  const now = new Date();
+  const senderKey = captureTransactionalSenderKey(fromAddress);
+  const [inserted] = await tx
+    .insert(emailSenders)
+    .values({
+      organizationId,
+      id: randomUUID(),
+      senderKey,
+      module: "capture",
+      fromAddress,
+      domain,
+      mailLane: "transactional",
+      providerKind: "custom",
+      transport: "email.outbound",
+      isRootDomain: isApexOrRootDomain(domain),
+      dedicatedSecondaryDomain: false,
+      status: "active",
+      dailyCap: 1000,
+      rampStage: 1,
+      sentCountTotal: 0,
+      bouncedCountTotal: 0,
+      complainedCountTotal: 0,
+      version: 1,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoNothing()
+    .returning({
+      id: emailSenders.id,
+      providerKind: emailSenders.providerKind,
+    });
+  if (inserted) return inserted;
+
+  const [byKey] = await tx
+    .select({
+      id: emailSenders.id,
+      providerKind: emailSenders.providerKind,
+    })
+    .from(emailSenders)
+    .where(
+      and(
+        eq(emailSenders.organizationId, organizationId),
+        eq(emailSenders.senderKey, senderKey),
+      ),
+    )
+    .limit(1);
+  return byKey ?? null;
 }
 
 export function registerSenderActions(

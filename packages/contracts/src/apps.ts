@@ -552,6 +552,13 @@ export const APP_CATALOG: readonly AppCatalogEntry[] = [
         placeholder: "noreply@example.com",
       },
       {
+        key: "emailApiKey",
+        label: "Transactional email API key (Resend)",
+        type: "secret",
+        description:
+          "Optional Resend API key for double opt-in confirmation emails. When blank, Capture uses Broadcasts' Resend API key if enabled, or the workspace default email transport. Stored encrypted.",
+      },
+      {
         key: "allowedRedirectHosts",
         label: "Allowed redirect hosts",
         type: "string",
