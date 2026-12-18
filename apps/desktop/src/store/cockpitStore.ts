@@ -580,6 +580,7 @@ export function createCockpitStore(
   >();
   let searchRequestSeq = 0;
   let operationalListRequestSeq = 0;
+  let connectionsRequestSeq = 0;
   let workspaceSwitchSeq = 0;
   let threadSelectSeq = 0;
   let oauthGeneration = 0;
@@ -1562,6 +1563,7 @@ export function createCockpitStore(
 
     async refreshConnections(connectionId?: string): Promise<void> {
       if (!transport.isTauri()) return;
+      const reqSeq = ++connectionsRequestSeq;
       await runOperation("refresh:connections", async () => {
         const rpcMethod = connectionId ? "connection.refresh" : "connection.list";
         const [wsList, localStatus, connRes] = await Promise.all([
@@ -1574,6 +1576,10 @@ export function createCockpitStore(
             )
             .catch(() => ({ connections: [] as WorkspaceConnection[] })),
         ]);
+
+        if (reqSeq !== connectionsRequestSeq) {
+          return;
+        }
 
         setState((prev) => {
           const workspacesById: Record<string, WorkspaceSummary> = {};
@@ -1623,6 +1629,7 @@ export function createCockpitStore(
 
     async forceRefreshConnections(connectionId?: string): Promise<void> {
       if (!transport.isTauri()) return;
+      const reqSeq = ++connectionsRequestSeq;
       await runOperation("refresh:connections", async () => {
         const [wsList, localStatus, connRes] = await Promise.all([
           transport.listWorkspaces().catch(() => [] as WorkspaceSummary[]),
@@ -1632,6 +1639,10 @@ export function createCockpitStore(
             connectionId ? { connectionId } : {},
           ),
         ]);
+
+        if (reqSeq !== connectionsRequestSeq) {
+          return;
+        }
 
         setState((prev) => {
           const workspacesById: Record<string, WorkspaceSummary> = {};

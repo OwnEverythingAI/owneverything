@@ -3331,6 +3331,82 @@ describe("cockpitStore", () => {
         storeCommitRace._disposeTimers();
       }
 
+      // Regression: a stale refreshConnections() launched by flow A must not overwrite
+      // workspace list / steal activeWorkspaceId after flow B completes and launches its own refresh.
+      const wsOldA: WorkspaceSummary = {
+        id: "ws_old_a",
+        name: "Flow A",
+        baseUrl: "https://flow-a.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const wsNewB: WorkspaceSummary = {
+        id: "ws_new_b",
+        name: "Flow B",
+        baseUrl: "https://flow-b.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const deferredListResolvers: Array<(list: WorkspaceSummary[]) => void> = [];
+      const storeRefreshRace = createCockpitStore(
+        makeMockTransport(
+          async (method) => {
+            if (method === "connection.list") return { connections: [] };
+            if (method === "thread.list") return { threads: [] };
+            return {};
+          },
+          {
+            listWorkspaces: () =>
+              new Promise<WorkspaceSummary[]>((resolve) => {
+                deferredListResolvers.push(resolve);
+              }),
+            setInlineWorkspaceView: async () => {},
+            startOAuthPairing: async (input) => ({
+              flowId: "flow_b",
+              baseUrl: input.baseUrl,
+            }),
+          },
+        ),
+      );
+      try {
+        storeRefreshRace.beginOAuthPairing("https://flow-b.example.com", "Flow B");
+        await storeRefreshRace.launchOAuthPairing(bounds);
+        // Delayed completion from flow A queues refresh #1
+        await storeRefreshRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_a",
+          baseUrl: "https://flow-a.example.com",
+          workspace: wsOldA,
+        });
+        assert.equal(deferredListResolvers.length, 1);
+        // Flow B completes and queues refresh #2
+        const flowBComplete = storeRefreshRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_b",
+          baseUrl: "https://flow-b.example.com",
+          workspace: wsNewB,
+        });
+        assert.equal(deferredListResolvers.length, 2);
+        assert.equal(storeRefreshRace.getSnapshot().activeWorkspaceId, "ws_new_b");
+        // Resolve older refresh #1 (without ws_new_b) first, then newer refresh #2
+        deferredListResolvers[0]!([wsOldA]);
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(
+          storeRefreshRace.getSnapshot().activeWorkspaceId,
+          "ws_new_b",
+          "stale refresh from flow A must be ignored and never steal focus from flow B",
+        );
+        deferredListResolvers[1]!([wsOldA, wsNewB]);
+        await flowBComplete;
+        assert.equal(storeRefreshRace.getSnapshot().activeWorkspaceId, "ws_new_b");
+      } finally {
+        storeRefreshRace._disposeTimers();
+      }
+
       // Starting a new OAuth flow while one is active cancels the prior flow cleanly.
       store.beginOAuthPairing("https://first.example.com", "First");
       await store.launchOAuthPairing(bounds);
