@@ -17,12 +17,17 @@ import {
   type GitRepoInspection,
   type GitStatusResult,
   type InlineView,
+  type InlineWebviewBounds,
   type LocalModeStatus,
   type NotificationClickedPayload,
   type NotificationPrefs,
+  type OAuthFlowState,
+  type OAuthPairingStartResult,
+  type OAuthPairingStateEvent,
   type OperationState,
   type PairWorkspaceInput,
   type PairedRunSummary,
+  type PendingAppRoute,
   type ProviderOverridesMap,
   type ProviderProbeResult,
   type ProviderSession,
@@ -30,7 +35,9 @@ import {
   type QueuedInput,
   type ScheduledJobWithWorkspace,
   type SendTurnResult,
+  type SetInlineWorkspaceViewInput,
   type SidecarStatusEvent,
+  type StartOAuthPairingInput,
   type StreamDeltaPayload,
   type ThreadAttachment,
   type ThreadEvent,
@@ -235,6 +242,8 @@ export interface CockpitState {
 
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly activeInlineView: InlineView;
+  readonly oauthFlow: OAuthFlowState | null;
+  readonly pendingAppRoute: PendingAppRoute | null;
   readonly contextRailOpenByThread: Readonly<Record<string, boolean>>;
   readonly channelSubByThread: Readonly<Record<string, ChannelSubState | null>>;
 
@@ -278,6 +287,11 @@ export interface CockpitTransport {
     route?: WorkspaceRouteTarget,
   ): Promise<void>;
   openLocalWorkspaceWindow(route?: WorkspaceRouteTarget): Promise<void>;
+  setInlineWorkspaceView?: (input: SetInlineWorkspaceViewInput) => Promise<void>;
+  startOAuthPairing?: (
+    input: StartOAuthPairingInput,
+  ) => Promise<OAuthPairingStartResult>;
+  cancelOAuthPairing?: (flowId?: string) => Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listGrantedFolders(): Promise<string[]>;
   addGrantedFolder(folderPath: string): Promise<string[]>;
@@ -325,6 +339,9 @@ const defaultTransport: CockpitTransport = {
     desktopIpc.openWorkspaceWindow(workspaceId, route),
   openLocalWorkspaceWindow: (route) =>
     desktopIpc.openLocalWorkspaceWindow(route),
+  setInlineWorkspaceView: (input) => desktopIpc.setInlineWorkspaceView(input),
+  startOAuthPairing: (input) => desktopIpc.startOAuthPairing(input),
+  cancelOAuthPairing: (flowId) => desktopIpc.cancelOAuthPairing(flowId),
   openExternalUrl: (url) => desktopIpc.openExternalUrl(url),
   listGrantedFolders: () => desktopIpc.listGrantedFolders(),
   addGrantedFolder: (folderPath) => desktopIpc.addGrantedFolder(folderPath),
@@ -388,6 +405,8 @@ function createInitialState(): CockpitState {
     stagedAttachmentsByThread: {},
     operationsByKey: {},
     activeInlineView: "threads",
+    oauthFlow: null,
+    pendingAppRoute: null,
     contextRailOpenByThread: {},
     channelSubByThread: {},
     activeTurnsCount: 0,
@@ -549,6 +568,8 @@ export function createCockpitStore(
   let operationalListRequestSeq = 0;
   let workspaceSwitchSeq = 0;
   let threadSelectSeq = 0;
+  let oauthGeneration = 0;
+  let oauthStartInFlight = false;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1925,7 +1946,8 @@ export function createCockpitStore(
         payload.view === "approvals" ||
         payload.view === "automations" ||
         payload.view === "settings" ||
-        payload.view === "threads"
+        payload.view === "threads" ||
+        payload.view === "app"
       ) {
         actions.setInlineView(payload.view);
       }
@@ -3101,6 +3123,39 @@ export function createCockpitStore(
       workspaceId: string,
       route?: WorkspaceRouteTarget,
     ): Promise<void> {
+      if (transport.setInlineWorkspaceView) {
+        const prevWs = state.activeWorkspaceId;
+        const prevThreadId =
+          prevWs && prevWs !== workspaceId
+            ? state.activeThreadIdByWorkspace[prevWs]
+            : null;
+        if (prevThreadId) {
+          void actions.flushDraft(prevThreadId);
+          void actions.flushScrollOffset(prevThreadId);
+        }
+        if (prevWs !== workspaceId) {
+          actions.clearSearch();
+          workspaceSwitchSeq += 1;
+          operationalListRequestSeq += 1;
+        }
+        setState((prev) => ({
+          ...prev,
+          ...applyWorkspaceSwitchSlice(prev, workspaceId),
+          activeInlineView: "app",
+          pendingAppRoute: {
+            workspaceId,
+            ...(route ? { route } : {}),
+          },
+        }));
+        if (transport.isTauri() && prevWs !== workspaceId) {
+          void Promise.allSettled([
+            actions.refreshThreads(workspaceId),
+            actions.refreshOperationalLists(workspaceId),
+          ]);
+        }
+        return;
+      }
+
       await runOperation(`window:${workspaceId}`, async () => {
         if (workspaceId === "local") {
           await transport.openLocalWorkspaceWindow(route);
@@ -3108,6 +3163,203 @@ export function createCockpitStore(
           await transport.openWorkspaceWindow(workspaceId, route);
         }
       });
+    },
+
+    async setInlineWorkspaceView(
+      input: SetInlineWorkspaceViewInput,
+    ): Promise<void> {
+      if (!transport.setInlineWorkspaceView) return;
+      await transport.setInlineWorkspaceView(input);
+    },
+
+    clearPendingAppRoute(): void {
+      setState((prev) =>
+        prev.pendingAppRoute ? { ...prev, pendingAppRoute: null } : prev,
+      );
+    },
+
+    beginOAuthPairing(baseUrl: string, name?: string): void {
+      const trimmedUrl = baseUrl.trim();
+      const trimmedName = name?.trim();
+      if (!trimmedUrl) return;
+      const prevFlow = state.oauthFlow;
+      oauthStartInFlight = false;
+      oauthGeneration += 1;
+      if (prevFlow) {
+        void transport.cancelOAuthPairing?.(prevFlow.flowId).catch(() => {});
+      }
+      setState((prev) => ({
+        ...prev,
+        activeInlineView: "app",
+        oauthFlow: {
+          status: "preparing",
+          baseUrl: trimmedUrl,
+          ...(trimmedName ? { name: trimmedName } : {}),
+        },
+      }));
+    },
+
+    async launchOAuthPairing(bounds: InlineWebviewBounds): Promise<void> {
+      const flow = state.oauthFlow;
+      if (!flow || flow.status !== "preparing" || flow.flowId || oauthStartInFlight) {
+        return;
+      }
+      if (!transport.startOAuthPairing) {
+        setState((prev) =>
+          prev.oauthFlow
+            ? {
+                ...prev,
+                oauthFlow: {
+                  ...prev.oauthFlow,
+                  status: "error",
+                  error: "OAuth pairing is unavailable in this runtime.",
+                },
+              }
+            : prev,
+        );
+        return;
+      }
+      const gen = oauthGeneration;
+      oauthStartInFlight = true;
+      try {
+        const res = await transport.startOAuthPairing({
+          baseUrl: flow.baseUrl,
+          ...(flow.name ? { name: flow.name } : {}),
+          bounds,
+        });
+        if (gen !== oauthGeneration || !state.oauthFlow) {
+          return;
+        }
+        setState((prev) => {
+          if (!prev.oauthFlow) return prev;
+          return {
+            ...prev,
+            oauthFlow: {
+              ...prev.oauthFlow,
+              flowId: prev.oauthFlow.flowId ?? res.flowId,
+              baseUrl: res.baseUrl || prev.oauthFlow.baseUrl,
+            },
+          };
+        });
+      } catch (err) {
+        oauthStartInFlight = false;
+        if (gen !== oauthGeneration || !state.oauthFlow) {
+          return;
+        }
+        const { message } = extractErrorInfo(err);
+        setState((prev) =>
+          prev.oauthFlow
+            ? {
+                ...prev,
+                oauthFlow: {
+                  ...prev.oauthFlow,
+                  status: "error",
+                  error: message,
+                },
+              }
+            : prev,
+        );
+      }
+    },
+
+    async cancelOAuthPairing(): Promise<void> {
+      const flowId = state.oauthFlow?.flowId;
+      oauthStartInFlight = false;
+      oauthGeneration += 1;
+      setState((prev) => (prev.oauthFlow ? { ...prev, oauthFlow: null } : prev));
+      if (transport.cancelOAuthPairing) {
+        await transport.cancelOAuthPairing(flowId).catch(() => {});
+      }
+    },
+
+    async applyOAuthPairingState(
+      event: OAuthPairingStateEvent,
+    ): Promise<void> {
+      const current = state.oauthFlow;
+      if (!current) return;
+      if (current.flowId && current.flowId !== event.flowId) {
+        return;
+      }
+
+      if (event.status === "awaiting_user" || event.status === "exchanging") {
+        const nextStatus = event.status;
+        setState((prev) =>
+          prev.oauthFlow
+            ? {
+                ...prev,
+                oauthFlow: {
+                  status: nextStatus,
+                  flowId: event.flowId,
+                  baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
+                  ...(prev.oauthFlow.name ? { name: prev.oauthFlow.name } : {}),
+                },
+              }
+            : prev,
+        );
+        return;
+      }
+
+      if (event.status === "cancelled") {
+        if (current.status === "preparing" && !current.flowId) {
+          return;
+        }
+        oauthStartInFlight = false;
+        setState((prev) => (prev.oauthFlow ? { ...prev, oauthFlow: null } : prev));
+        return;
+      }
+
+      if (event.status === "error") {
+        oauthStartInFlight = false;
+        setState((prev) =>
+          prev.oauthFlow
+            ? {
+                ...prev,
+                oauthFlow: {
+                  status: "error",
+                  flowId: event.flowId,
+                  baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
+                  ...(prev.oauthFlow.name ? { name: prev.oauthFlow.name } : {}),
+                  error: event.error ?? "Sign-in failed",
+                },
+              }
+            : prev,
+        );
+        return;
+      }
+
+      if (event.status === "completed") {
+        oauthStartInFlight = false;
+        const gen = oauthGeneration;
+        const ws = event.workspace;
+        setState((prev) => ({
+          ...prev,
+          oauthFlow: null,
+          activeInlineView: "app",
+          pendingAppRoute: null,
+          ...(ws
+            ? {
+                workspacesById: {
+                  ...prev.workspacesById,
+                  [ws.id]: ws,
+                },
+                workspaceOrder: prev.workspaceOrder.includes(ws.id)
+                  ? prev.workspaceOrder
+                  : [...prev.workspaceOrder, ws.id],
+                ...applyWorkspaceSwitchSlice(prev, ws.id),
+              }
+            : {}),
+        }));
+        if (ws) {
+          actions.showToast(`Signed in to ${ws.name}`);
+        }
+        await actions.refreshConnections();
+        if (ws && gen === oauthGeneration && state.activeWorkspaceId === ws.id) {
+          await Promise.allSettled([
+            actions.refreshThreads(ws.id),
+            actions.refreshOperationalLists(ws.id),
+          ]);
+        }
+      }
     },
 
     async openExternalUrl(url: string): Promise<void> {

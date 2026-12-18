@@ -3003,4 +3003,235 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("Option A: openWorkspaceRoute sets inline app view + pendingAppRoute without double-calling popup window commands", async () => {
+    const legacyWindowCalls: string[] = [];
+    const inlineCalls: unknown[] = [];
+
+    const inlineStore = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        openWorkspaceWindow: async (wsId) => {
+          legacyWindowCalls.push(`paired:${wsId}`);
+        },
+        openLocalWorkspaceWindow: async () => {
+          legacyWindowCalls.push("local");
+        },
+        setInlineWorkspaceView: async (input) => {
+          inlineCalls.push(input);
+        },
+      }),
+    );
+
+    try {
+      await inlineStore.openWorkspaceRoute("ws_north", {
+        module: "projects",
+        recordType: "task",
+        recordId: "task_42",
+      });
+      assert.deepEqual(legacyWindowCalls, []);
+      assert.equal(inlineStore.getSnapshot().activeInlineView, "app");
+      assert.equal(inlineStore.getSnapshot().activeWorkspaceId, "ws_north");
+      assert.deepEqual(inlineStore.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_north",
+        route: { module: "projects", recordType: "task", recordId: "task_42" },
+      });
+
+      inlineStore.clearPendingAppRoute();
+      assert.equal(inlineStore.getSnapshot().pendingAppRoute, null);
+    } finally {
+      inlineStore._disposeTimers();
+    }
+
+    // Legacy mock transport fallback when setInlineWorkspaceView is undefined
+    const fallbackWindowCalls: string[] = [];
+    const legacyStore = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        openWorkspaceWindow: async (wsId) => {
+          fallbackWindowCalls.push(`paired:${wsId}`);
+        },
+        openLocalWorkspaceWindow: async () => {
+          fallbackWindowCalls.push("local");
+        },
+      }),
+    );
+
+    try {
+      await legacyStore.openWorkspaceRoute("ws_north", { module: "crm" });
+      await legacyStore.openWorkspaceRoute("local");
+      assert.deepEqual(fallbackWindowCalls, ["paired:ws_north", "local"]);
+      assert.equal(legacyStore.getSnapshot().activeInlineView, "threads");
+    } finally {
+      legacyStore._disposeTimers();
+    }
+  });
+
+  it("Option A: handles OAuth pairing lifecycle (preparing -> awaiting_user -> exchanging -> completed / cancelled / error)", async () => {
+    const startCalls: unknown[] = [];
+    const cancelCalls: Array<string | undefined> = [];
+    const rpcMethods: string[] = [];
+    let currentWorkspaces: WorkspaceSummary[] = [];
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method) => {
+          rpcMethods.push(method);
+          if (method === "connection.list") {
+            return {
+              connections: currentWorkspaces.map((ws) => ({
+                id: ws.id,
+                kind: "paired",
+                name: ws.name,
+                baseUrl: ws.baseUrl,
+                installationId: "inst_1",
+                memberId: "mem_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              })),
+            };
+          }
+          if (method === "thread.list") return { threads: [] };
+          return {};
+        },
+        {
+          listWorkspaces: async () => currentWorkspaces,
+          setInlineWorkspaceView: async () => {},
+          startOAuthPairing: async (input) => {
+            startCalls.push(input);
+            return { flowId: "flow_1", baseUrl: input.baseUrl };
+          },
+          cancelOAuthPairing: async (flowId) => {
+            cancelCalls.push(flowId);
+          },
+        },
+      ),
+    );
+
+    try {
+      store.beginOAuthPairing("https://workspace.example.com", "Northstar");
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.deepEqual(store.getSnapshot().oauthFlow, {
+        status: "preparing",
+        baseUrl: "https://workspace.example.com",
+        name: "Northstar",
+      });
+
+      const bounds = { x: 48, y: 44, width: 960, height: 676 };
+      // Duplicate simultaneous launches should only invoke startOAuthPairing once.
+      await Promise.all([
+        store.launchOAuthPairing(bounds),
+        store.launchOAuthPairing(bounds),
+      ]);
+      assert.equal(startCalls.length, 1);
+      assert.equal(store.getSnapshot().oauthFlow?.flowId, "flow_1");
+
+      // Stale event for another flowId is ignored.
+      await store.applyOAuthPairingState({
+        status: "awaiting_user",
+        flowId: "flow_other",
+        baseUrl: "https://evil.example.com",
+      });
+      assert.equal(store.getSnapshot().oauthFlow?.status, "preparing");
+
+      await store.applyOAuthPairingState({
+        status: "awaiting_user",
+        flowId: "flow_1",
+        baseUrl: "https://workspace.example.com",
+      });
+      assert.equal(store.getSnapshot().oauthFlow?.status, "awaiting_user");
+
+      await store.applyOAuthPairingState({
+        status: "exchanging",
+        flowId: "flow_1",
+        baseUrl: "https://workspace.example.com",
+      });
+      assert.equal(store.getSnapshot().oauthFlow?.status, "exchanging");
+
+      const pairedWs: WorkspaceSummary = {
+        id: "ws_new",
+        name: "Northstar",
+        baseUrl: "https://workspace.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: "2026-12-18T00:00:00.000Z",
+        lastError: null,
+      };
+      currentWorkspaces = [pairedWs];
+      await store.applyOAuthPairingState({
+        status: "completed",
+        flowId: "flow_1",
+        baseUrl: "https://workspace.example.com",
+        workspace: pairedWs,
+      });
+
+      assert.equal(store.getSnapshot().oauthFlow, null);
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_new");
+      assert.equal(store.getSnapshot().workspacesById["ws_new"]?.name, "Northstar");
+      assert.ok(rpcMethods.includes("connection.list"));
+      assert.ok(rpcMethods.includes("thread.list"));
+
+      // Error and cancellation transitions
+      store.beginOAuthPairing("https://workspace.example.com");
+      await store.launchOAuthPairing(bounds);
+      await store.applyOAuthPairingState({
+        status: "error",
+        flowId: "flow_1",
+        baseUrl: "https://workspace.example.com",
+        error: "OAuth consent denied",
+      });
+      assert.equal(store.getSnapshot().oauthFlow?.status, "error");
+      assert.equal(store.getSnapshot().oauthFlow?.error, "OAuth consent denied");
+
+      await store.cancelOAuthPairing();
+      assert.equal(store.getSnapshot().oauthFlow, null);
+      assert.deepEqual(cancelCalls, ["flow_1"]);
+
+      // Starting a new OAuth flow while one is active cancels the prior flow cleanly.
+      store.beginOAuthPairing("https://first.example.com", "First");
+      await store.launchOAuthPairing(bounds);
+      store.beginOAuthPairing("https://second.example.com", "Second");
+      assert.deepEqual(cancelCalls, ["flow_1", "flow_1"]);
+      assert.equal(store.getSnapshot().oauthFlow?.status, "preparing");
+      assert.equal(
+        store.getSnapshot().oauthFlow?.baseUrl,
+        "https://second.example.com",
+      );
+      await store.cancelOAuthPairing();
+
+      // Regression: a delayed "cancelled" event from an earlier flow must not wipe out a newly
+      // started "preparing" OAuth flow before startOAuthPairing returns the new flowId.
+      let resolveSecondStart!: (val: { flowId: string; baseUrl: string }) => void;
+      const storeWithSlowStart = createCockpitStore(
+        makeMockTransport(async () => ({}), {
+          setInlineWorkspaceView: async () => {},
+          startOAuthPairing: async () =>
+            new Promise((resolve) => {
+              resolveSecondStart = resolve;
+            }),
+        }),
+      );
+      try {
+        storeWithSlowStart.beginOAuthPairing("https://new.example.com", "New");
+        const launchPromise = storeWithSlowStart.launchOAuthPairing(bounds);
+        await storeWithSlowStart.applyOAuthPairingState({
+          status: "cancelled",
+          flowId: "flow_1",
+          baseUrl: "https://workspace.example.com",
+        });
+        assert.equal(storeWithSlowStart.getSnapshot().oauthFlow?.status, "preparing");
+        assert.equal(
+          storeWithSlowStart.getSnapshot().oauthFlow?.baseUrl,
+          "https://new.example.com",
+        );
+        resolveSecondStart({ flowId: "flow_2", baseUrl: "https://new.example.com" });
+        await launchPromise;
+        assert.equal(storeWithSlowStart.getSnapshot().oauthFlow?.flowId, "flow_2");
+      } finally {
+        storeWithSlowStart._disposeTimers();
+      }
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

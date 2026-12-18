@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { isAttentionThread } from "../store/cockpitStore.ts";
 import {
   hasCodePanelCapability,
@@ -29,9 +29,9 @@ export interface SidebarProps {
   readonly refreshingConnections?: boolean;
   readonly activeTurnsCount?: number;
   readonly keepAwakeActive?: boolean;
-  readonly onSelectWorkspace: (workspaceId: string) => void;
-  readonly onRefreshConnections: () => void;
-  readonly onOpenPairModal: () => void;
+  readonly onSelectWorkspace?: (workspaceId: string) => void;
+  readonly onRefreshConnections?: () => void;
+  readonly onOpenPairModal?: () => void;
   readonly onOpenSearch?: () => void;
   readonly onCreateThread: () => void;
   readonly onSelectThread: (threadId: string) => void;
@@ -40,13 +40,16 @@ export interface SidebarProps {
   readonly onSelectSubNav?: (index: number) => void;
 }
 
-const SUBNAV_ITEMS: Record<Exclude<InlineView, "threads">, readonly string[]> = {
+const SUBNAV_ITEMS: Record<
+  Exclude<InlineView, "threads" | "app">,
+  readonly string[]
+> = {
   approvals: ["Waiting", "History"],
   automations: ["Schedules", "Recent runs"],
   settings: ["Local & cloud", "Folders & providers"],
 };
 
-const VIEW_TITLE: Record<Exclude<InlineView, "threads">, string> = {
+const VIEW_TITLE: Record<Exclude<InlineView, "threads" | "app">, string> = {
   approvals: "Approvals",
   automations: "Automations",
   settings: "Settings",
@@ -114,12 +117,8 @@ export function Sidebar({
   threads,
   activeThreadId,
   creatingThread,
-  refreshingConnections = false,
   activeTurnsCount = 0,
   keepAwakeActive = false,
-  onSelectWorkspace,
-  onRefreshConnections,
-  onOpenPairModal,
   onOpenSearch,
   onCreateThread,
   onSelectThread,
@@ -127,9 +126,7 @@ export function Sidebar({
   subNavIndex = 0,
   onSelectSubNav,
 }: SidebarProps) {
-  const [menuOpen, setMenuOpen] = useState(false);
   const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
-  const sideRef = useRef<HTMLElement | null>(null);
 
   const attentionCount = useMemo(
     () => threads.filter(isAttentionThread).length,
@@ -141,23 +138,9 @@ export function Sidebar({
     [filterMode, threads],
   );
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (ev: PointerEvent) => {
-      if (sideRef.current && !sideRef.current.contains(ev.target as Node)) {
-        setMenuOpen(false);
-      }
-    };
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") setMenuOpen(false);
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [menuOpen]);
+  if (activeInlineView === "app") {
+    return null;
+  }
 
   const currentWorkspace =
     workspaces.find((w) => w.id === activeWorkspaceId) ??
@@ -171,17 +154,8 @@ export function Sidebar({
   );
 
   return (
-    <aside className="side" ref={sideRef}>
-      <button
-        type="button"
-        className="sw"
-        aria-haspopup="menu"
-        aria-expanded={menuOpen}
-        onClick={() => setMenuOpen((prev) => !prev)}
-      >
-        <span className="bz" aria-hidden="true">
-          {currentWorkspace.name.charAt(0).toUpperCase()}
-        </span>
+    <aside className="side">
+      <div className="side-ws-header">
         <span className="nm">{currentWorkspace.name}</span>
         {currentStatusLabel && (
           <span
@@ -191,85 +165,7 @@ export function Sidebar({
             {currentStatusLabel}
           </span>
         )}
-        <span className="cv">
-          <CockpitIcon name="chev" size={13} />
-        </span>
-      </button>
-
-      {menuOpen && (
-        <div className="pop biz" role="menu" aria-label="Switch workspace">
-          {workspaces.map((ws) => {
-            const statusLabel = formatConnectionStatusLabel(ws.connectionStatus);
-            return (
-              <button
-                key={ws.id}
-                type="button"
-                className="pi"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onSelectWorkspace(ws.id);
-                }}
-              >
-                <span className="bz" aria-hidden="true">
-                  {ws.name.charAt(0).toUpperCase()}
-                </span>
-                <span className="nm">
-                  {ws.name}
-                  {ws.subLabel ? (
-                    <>
-                      {" "}
-                      <span className="sub">({ws.subLabel})</span>
-                    </>
-                  ) : null}
-                  {statusLabel ? (
-                    <>
-                      {" "}
-                      <span className="sub">· {statusLabel}</span>
-                    </>
-                  ) : null}
-                </span>
-                {ws.id === currentWorkspace.id && (
-                  <span className="ck">
-                    <CockpitIcon name="check" size={13} />
-                  </span>
-                )}
-              </button>
-            );
-          })}
-          <div className="pdiv" />
-          <button
-            type="button"
-            className="pi"
-            role="menuitem"
-            disabled={refreshingConnections}
-            onClick={() => {
-              onRefreshConnections();
-            }}
-          >
-            <span className="pi-icon" aria-hidden="true">
-              <CockpitIcon name="cr" size={12} />
-            </span>
-            <span className="nm">
-              {refreshingConnections ? "Refreshing..." : "Refresh connections"}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="pi"
-            role="menuitem"
-            onClick={() => {
-              setMenuOpen(false);
-              onOpenPairModal();
-            }}
-          >
-            <span className="pi-icon" aria-hidden="true">
-              <CockpitIcon name="plus" size={13} />
-            </span>
-            <span className="nm">Pair workspace...</span>
-          </button>
-        </div>
-      )}
+      </div>
 
       {activeInlineView === "threads" ? (
         <>

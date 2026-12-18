@@ -1,23 +1,12 @@
-import type { InlineView } from "../types.ts";
-
-export type WorkspaceModuleId =
-  | "crm"
-  | "projects"
-  | "support"
-  | "inbox"
-  | "documents"
-  | "memory";
+import { useEffect, useRef } from "react";
+import type { InlineView, WorkspaceConnection } from "../types.ts";
+import type { SidebarWorkspaceOption } from "./Sidebar.tsx";
 
 export type IconName =
   | "home"
+  | "app"
   | "approvals"
-  | "crm"
-  | "projects"
-  | "support"
-  | "inbox"
-  | "docs"
   | "auto"
-  | "memory"
   | "settings"
   | "plus"
   | "chev"
@@ -39,19 +28,10 @@ export type IconName =
 
 const ICON_PATHS: Record<IconName, string> = {
   home: '<path d="M2.5 7.2 8 2.5l5.5 4.7V13a.8.8 0 0 1-.8.8H9.8V10H6.2v3.8H3.3a.8.8 0 0 1-.8-.8V7.2Z"/>',
+  app: '<rect x="2.3" y="2.3" width="4.6" height="4.6" rx="1.1"/><rect x="9.1" y="2.3" width="4.6" height="4.6" rx="1.1"/><rect x="2.3" y="9.1" width="4.6" height="4.6" rx="1.1"/><rect x="9.1" y="9.1" width="4.6" height="4.6" rx="1.1"/>',
   approvals:
     '<circle cx="8" cy="8" r="5.8"/><path d="m5.6 8.2 1.6 1.6 3.2-3.5"/>',
-  crm: '<circle cx="6" cy="5.6" r="2.2"/><path d="M2 13c.3-2.3 1.9-3.6 4-3.6s3.7 1.3 4 3.6M10.6 3.6a2.2 2.2 0 0 1 0 4.1M12 9.7c1.2.5 1.9 1.6 2.1 3.3"/>',
-  projects:
-    '<rect x="2.3" y="2.5" width="11.4" height="11" rx="1.6"/><path d="M6.1 2.5v8M9.9 2.5v5.5"/>',
-  support:
-    '<circle cx="8" cy="8" r="5.8"/><circle cx="8" cy="8" r="2.3"/><path d="m3.9 3.9 2.5 2.5M9.6 9.6l2.5 2.5M12.1 3.9 9.6 6.4M6.4 9.6l-2.5 2.5"/>',
-  inbox:
-    '<path d="M2.2 9.3 3.7 3.9a1 1 0 0 1 1-.7h6.6a1 1 0 0 1 1 .7l1.5 5.4V12a1 1 0 0 1-1 1H3.2a1 1 0 0 1-1-1V9.3Z"/><path d="M2.2 9.3h3.1l.8 1.5h3.8l.8-1.5h3.1"/>',
-  docs: '<path d="M4.3 2.2h4.9l2.8 2.9v7.9a.8.8 0 0 1-.8.8H4.3a.8.8 0 0 1-.8-.8V3a.8.8 0 0 1 .8-.8Z"/><path d="M9 2.3v3h3M5.8 8.3h4.4M5.8 10.8h4.4"/>',
   auto: '<path d="M8.8 1.8 3.6 9h3.7l-.6 5.2L12 7H8.2l.6-5.2Z"/>',
-  memory:
-    '<path d="m8 2.2 5.8 3L8 8.2l-5.8-3L8 2.2Z"/><path d="m2.2 8 5.8 3 5.8-3M2.2 10.8l5.8 3 5.8-3"/>',
   settings:
     '<circle cx="8" cy="8" r="2.1"/><path d="M8 1.7v1.9M8 12.4v1.9M1.7 8h1.9M12.4 8h1.9M3.5 3.5l1.4 1.4M11.1 11.1l1.4 1.4M3.5 12.5l1.4-1.4M11.1 4.9l1.4-1.4"/>',
   plus: '<path d="M8 3.2v9.6M3.2 8h9.6"/>',
@@ -118,34 +98,193 @@ export function CockpitIcon({
 export interface RailProps {
   readonly activeInlineView: InlineView;
   readonly pendingApprovalsCount: number;
+  readonly workspaces?: readonly SidebarWorkspaceOption[];
+  readonly activeWorkspaceId?: string | null;
+  readonly workspaceMenuOpen?: boolean;
+  readonly refreshingConnections?: boolean;
+  readonly onToggleWorkspaceMenu?: () => void;
+  readonly onCloseWorkspaceMenu?: () => void;
+  readonly onSelectWorkspace?: (workspaceId: string) => void;
+  readonly onRefreshConnections?: () => void;
+  readonly onOpenPairModal?: () => void;
   readonly onSelectInlineView: (view: InlineView) => void;
-  readonly onOpenWorkspaceModule: (module: WorkspaceModuleId) => void;
 }
 
-const WORKSPACE_APPS: ReadonlyArray<{
-  readonly id: WorkspaceModuleId;
-  readonly label: string;
-  readonly icon: IconName;
-}> = [
-  { id: "crm", label: "CRM", icon: "crm" },
-  { id: "projects", label: "Projects", icon: "projects" },
-  { id: "support", label: "Support", icon: "support" },
-  { id: "inbox", label: "Inbox", icon: "inbox" },
-  { id: "documents", label: "Documents", icon: "docs" },
-];
+function formatWorkspaceStatusLabel(
+  status: WorkspaceConnection["status"] | undefined,
+): string | null {
+  if (!status || status === "connected") return null;
+  if (status === "auth_required") return "Auth required";
+  if (status === "revoked") return "Revoked";
+  return "Offline";
+}
 
 export function Rail({
   activeInlineView,
   pendingApprovalsCount,
+  workspaces = [],
+  activeWorkspaceId = null,
+  workspaceMenuOpen = false,
+  refreshingConnections = false,
+  onToggleWorkspaceMenu,
+  onCloseWorkspaceMenu,
+  onSelectWorkspace,
+  onRefreshConnections,
+  onOpenPairModal,
   onSelectInlineView,
-  onOpenWorkspaceModule,
 }: RailProps) {
+  const switcherRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!workspaceMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (
+        switcherRef.current &&
+        !switcherRef.current.contains(ev.target as Node)
+      ) {
+        onCloseWorkspaceMenu?.();
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        onCloseWorkspaceMenu?.();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [workspaceMenuOpen, onCloseWorkspaceMenu]);
+
+  const currentWorkspace =
+    workspaces.find((w) => w.id === activeWorkspaceId) ??
+    workspaces[0] ?? {
+      id: activeWorkspaceId ?? "local",
+      name: "Local Mode",
+      subLabel: "PG17",
+    };
+  const currentStatus = currentWorkspace.connectionStatus;
+  const currentStatusLabel = formatWorkspaceStatusLabel(currentStatus);
+
   return (
     <nav className="rail" aria-label="Apps">
+      <div className="rail-switcher" ref={switcherRef}>
+        <button
+          type="button"
+          className="brand-btn"
+          aria-haspopup="menu"
+          aria-expanded={workspaceMenuOpen}
+          aria-label={
+            currentStatusLabel
+              ? `Switch workspace: ${currentWorkspace.name} (${currentStatusLabel})`
+              : `Switch workspace: ${currentWorkspace.name}`
+          }
+          title={
+            currentStatusLabel
+              ? `${currentWorkspace.name} · ${currentStatusLabel}`
+              : currentWorkspace.name
+          }
+          onClick={() => onToggleWorkspaceMenu?.()}
+        >
+          <span className="brand-mark" aria-hidden="true">
+            O
+          </span>
+          {currentStatusLabel && (
+            <span
+              className={`brand-status-dot ${currentStatus ?? ""}`}
+              aria-hidden="true"
+            />
+          )}
+        </button>
+
+        {workspaceMenuOpen && (
+          <div
+            className="pop rail-ws"
+            role="menu"
+            aria-label="Switch workspace"
+          >
+            {workspaces.map((ws) => {
+              const statusLabel = formatWorkspaceStatusLabel(
+                ws.connectionStatus,
+              );
+              return (
+                <button
+                  key={ws.id}
+                  type="button"
+                  className="pi"
+                  role="menuitem"
+                  onClick={() => {
+                    onCloseWorkspaceMenu?.();
+                    onSelectWorkspace?.(ws.id);
+                  }}
+                >
+                  <span className="bz" aria-hidden="true">
+                    {ws.name.charAt(0).toUpperCase()}
+                  </span>
+                  <span className="nm">
+                    {ws.name}
+                    {ws.subLabel ? (
+                      <>
+                        {" "}
+                        <span className="sub">({ws.subLabel})</span>
+                      </>
+                    ) : null}
+                  </span>
+                  {statusLabel && (
+                    <span
+                      className={`conn-pill ${ws.connectionStatus ?? ""}`}
+                    >
+                      {statusLabel}
+                    </span>
+                  )}
+                  {ws.id === currentWorkspace.id && (
+                    <span className="ck">
+                      <CockpitIcon name="check" size={13} />
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            <div className="pdiv" />
+            <button
+              type="button"
+              className="pi"
+              role="menuitem"
+              disabled={refreshingConnections}
+              onClick={() => onRefreshConnections?.()}
+            >
+              <span className="pi-icon" aria-hidden="true">
+                <CockpitIcon name="cr" size={12} />
+              </span>
+              <span className="nm">
+                {refreshingConnections ? "Refreshing..." : "Refresh connections"}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="pi"
+              role="menuitem"
+              onClick={() => {
+                onCloseWorkspaceMenu?.();
+                onOpenPairModal?.();
+              }}
+            >
+              <span className="pi-icon" aria-hidden="true" />
+              <span className="nm">+ Sign in to workspace...</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      <span className="rdiv" aria-hidden="true" />
+
       <button
         type="button"
         className={`rb ${activeInlineView === "threads" ? "on" : ""}`}
         data-tip="Threads"
+        title="Threads"
         aria-label="Threads"
         aria-current={activeInlineView === "threads" ? "page" : undefined}
         onClick={() => onSelectInlineView("threads")}
@@ -155,8 +294,25 @@ export function Rail({
 
       <button
         type="button"
+        className={`rb ${activeInlineView === "app" ? "on" : ""}`}
+        data-tip="App"
+        title="App"
+        aria-label="App"
+        aria-current={activeInlineView === "app" ? "page" : undefined}
+        onClick={() => onSelectInlineView("app")}
+      >
+        <CockpitIcon name="app" size={18} />
+      </button>
+
+      <button
+        type="button"
         className={`rb ${activeInlineView === "approvals" ? "on" : ""}`}
         data-tip="Approvals"
+        title={
+          pendingApprovalsCount > 0
+            ? `Approvals (${pendingApprovalsCount} pending)`
+            : "Approvals"
+        }
         aria-label={
           pendingApprovalsCount > 0
             ? `Approvals (${pendingApprovalsCount} pending)`
@@ -169,40 +325,16 @@ export function Rail({
         {pendingApprovalsCount > 0 && <span className="dot" aria-hidden="true" />}
       </button>
 
-      {WORKSPACE_APPS.map((app) => (
-        <button
-          key={app.id}
-          type="button"
-          className="rb"
-          data-tip={app.label}
-          aria-label={app.label}
-          onClick={() => onOpenWorkspaceModule(app.id)}
-        >
-          <CockpitIcon name={app.icon} size={18} />
-        </button>
-      ))}
-
-      <span className="rdiv" aria-hidden="true" />
-
       <button
         type="button"
         className={`rb ${activeInlineView === "automations" ? "on" : ""}`}
         data-tip="Automations"
+        title="Automations"
         aria-label="Automations"
         aria-current={activeInlineView === "automations" ? "page" : undefined}
         onClick={() => onSelectInlineView("automations")}
       >
         <CockpitIcon name="auto" size={18} />
-      </button>
-
-      <button
-        type="button"
-        className="rb"
-        data-tip="Business Memory"
-        aria-label="Business Memory"
-        onClick={() => onOpenWorkspaceModule("memory")}
-      >
-        <CockpitIcon name="memory" size={18} />
       </button>
 
       <span className="grow" />
@@ -211,6 +343,7 @@ export function Rail({
         type="button"
         className={`rb ${activeInlineView === "settings" ? "on" : ""}`}
         data-tip="Settings"
+        title="Settings"
         aria-label="Settings"
         aria-current={activeInlineView === "settings" ? "page" : undefined}
         onClick={() => onSelectInlineView("settings")}

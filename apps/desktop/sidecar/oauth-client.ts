@@ -1,0 +1,563 @@
+import { createHash } from "node:crypto";
+
+const REGISTRATION_TIMEOUT_MS = 10_000;
+const DISCOVERY_TIMEOUT_MS = 5_000;
+const TOKEN_TIMEOUT_MS = 10_000;
+const MAX_JSON_BYTES = 64 * 1024;
+const MAX_LOGIN_HTML_BYTES = 512 * 1024;
+const DEFAULT_CLIENT_NAME = "OwnEverything Desktop";
+const DEFAULT_MANAGED_CONSOLE_ORIGIN = "https://cloud.owneverything.ai";
+
+export interface PrepareOAuthPairingParams {
+  readonly baseUrl: string;
+  readonly redirectUri: string;
+  readonly codeVerifier: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface PrepareOAuthPairingResult {
+  readonly clientId: string;
+  readonly clientName: string;
+  readonly codeChallenge: string;
+  readonly consoleOrigin: string | null;
+  readonly oidcOrigin: string | null;
+  readonly suggestedName: string | null;
+}
+
+export interface ExchangeOAuthCodeParams {
+  readonly baseUrl: string;
+  readonly clientId: string;
+  readonly code: string;
+  readonly redirectUri: string;
+  readonly codeVerifier: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface ExchangeOAuthCodeResult {
+  readonly accessToken: string;
+  readonly tokenType: string;
+  readonly scope: string;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === "127.0.0.1" ||
+    normalized === "localhost" ||
+    normalized === "[::1]" ||
+    normalized === "::1"
+  );
+}
+
+export function normalizeOAuthBaseUrl(rawUrl: string): string {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    throw new Error("Workspace URL is required");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid workspace URL: "${rawUrl}"`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Workspace URL must not contain embedded credentials");
+  }
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol !== "https:" && !isLoopbackHttp) {
+    throw new Error(
+      "Workspace URL must use https:// (or http:// loopback for local development)",
+    );
+  }
+  return parsed.origin;
+}
+
+function normalizeRedirectUri(rawUri: string): string {
+  if (typeof rawUri !== "string" || !rawUri.trim()) {
+    throw new Error("OAuth redirectUri is required");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUri.trim());
+  } catch {
+    throw new Error("Invalid OAuth redirectUri");
+  }
+  if (parsed.username !== "" || parsed.password !== "" || parsed.hash !== "") {
+    throw new Error(
+      "OAuth redirectUri must not contain credentials or URL fragments",
+    );
+  }
+  const isLoopbackHttp =
+    parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname);
+  if (parsed.protocol !== "https:" && !isLoopbackHttp) {
+    throw new Error(
+      "OAuth redirectUri must use https:// or loopback http://",
+    );
+  }
+  return parsed.toString();
+}
+
+function requireNonEmptyString(value: unknown, fieldName: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new Error(`${fieldName} is required`);
+  }
+  return value.trim();
+}
+
+export function computePkceCodeChallenge(codeVerifier: string): string {
+  const verifier = requireNonEmptyString(codeVerifier, "codeVerifier");
+  return createHash("sha256").update(verifier, "utf8").digest("base64url");
+}
+
+function combinedSignal(
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+}
+
+async function readBoundedText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    return text.slice(0, maxBytes);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > maxBytes) {
+        const excess = total - maxBytes;
+        if (value.length > excess) {
+          chunks.push(value.subarray(0, value.length - excess));
+        }
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | null {
+  if (!text.trim()) return null;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function extractOAuthErrorMessage(
+  payload: Record<string, unknown> | null,
+  fallback: string,
+): string {
+  if (payload) {
+    if (
+      typeof payload["error_description"] === "string" &&
+      payload["error_description"].trim()
+    ) {
+      return payload["error_description"].trim();
+    }
+    if (typeof payload["error"] === "string" && payload["error"].trim()) {
+      return payload["error"].trim();
+    }
+    if (typeof payload["message"] === "string" && payload["message"].trim()) {
+      return payload["message"].trim();
+    }
+  }
+  return fallback;
+}
+
+function isRedirectResponse(response: Response): boolean {
+  return (
+    response.type === "opaqueredirect" ||
+    (response.status >= 300 && response.status < 400)
+  );
+}
+
+async function fetchStrictNoRedirect(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+): Promise<Response> {
+  const response = await fetchFn(url, {
+    ...init,
+    redirect: "manual",
+  });
+  if (isRedirectResponse(response)) {
+    throw new Error(
+      `Refusing HTTP ${response.status || 302} redirect for ${new URL(url).pathname}`,
+    );
+  }
+  return response;
+}
+
+function validateHttpsOrigin(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#34;", '"')
+    .replaceAll("&#x22;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&#x27;", "'")
+    .replaceAll("&middot;", "·")
+    .replaceAll("&nbsp;", " ");
+}
+
+function extractConsoleOriginFromLoginHtml(html: string): string | null {
+  const normalizedHtml = decodeHtmlEntities(html).replaceAll("\\/", "/");
+
+  // 1. Direct hosting-console sign-in link: https://<host>/open?workspace=...
+  for (const match of normalizedHtml.matchAll(
+    /https:\/\/[^\s"'<>\\]+\/open\?workspace=[^\s"'<>\\]*/gi,
+  )) {
+    const origin = validateHttpsOrigin(decodeHtmlEntities(match[0]));
+    if (origin) return origin;
+  }
+
+  // 2. Dehydrated SSR console object: "console":{"url":"https://..."
+  const consoleJsonPatterns = [
+    /"console"\s*:\s*\{[^}]*"url"\s*:\s*"(https:\/\/[^"\\]+)"/gi,
+    /\\"console\\"\s*:\s*\{[^}]*\\"url\\"\s*:\s*\\"(https:\/\/[^"\\]+)\\"/gi,
+  ];
+  for (const pattern of consoleJsonPatterns) {
+    for (const match of normalizedHtml.matchAll(pattern)) {
+      if (match[1]) {
+        const origin = validateHttpsOrigin(decodeHtmlEntities(match[1]));
+        if (origin) return origin;
+      }
+    }
+  }
+
+  return null;
+}
+
+function cleanSuggestedName(raw: string): string | null {
+  const decoded = decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
+  if (!decoded) return null;
+
+  let candidate = decoded
+    .replace(/^sign\s+in\s*[·|:\-–—]\s*/i, "")
+    .replace(/\s*[·|:\-–—]\s*sign\s+in$/i, "")
+    .replace(/\s*[·|:\-–—]\s*owneverything$/i, "")
+    .replace(/^owneverything\s*[·|:\-–—]\s*/i, "")
+    .trim();
+
+  if (!candidate) return null;
+  const lower = candidate.toLowerCase();
+  if (
+    lower === "sign in" ||
+    lower === "login" ||
+    lower === "log in" ||
+    lower === "owneverything"
+  ) {
+    return null;
+  }
+  return candidate.slice(0, 120);
+}
+
+function extractSuggestedNameFromLoginHtml(
+  html: string,
+  fallbackHost: string,
+): string {
+  const decodedHtml = decodeHtmlEntities(html);
+  const ssrNamePatterns = [
+    /"workspaceName"\s*:\s*"([^"\\]{1,120})"/,
+    /"organizationName"\s*:\s*"([^"\\]{1,120})"/,
+    /\\"workspaceName\\"\s*:\s*\\"([^"\\]{1,120})\\"/,
+    /\\"organizationName\\"\s*:\s*\\"([^"\\]{1,120})\\"/,
+  ];
+  for (const pattern of ssrNamePatterns) {
+    const match = decodedHtml.match(pattern);
+    if (match?.[1]) {
+      const cleaned = cleanSuggestedName(match[1]);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (titleMatch?.[1]) {
+    const cleaned = cleanSuggestedName(titleMatch[1]);
+    if (cleaned) return cleaned;
+  }
+
+  return fallbackHost;
+}
+
+function hasCompanySsoConfigured(html: string): boolean {
+  const normalizedHtml = decodeHtmlEntities(html).replaceAll("\\/", "/");
+  return (
+    /continue with company sso/i.test(normalizedHtml) ||
+    /sign-in\/social/i.test(normalizedHtml) ||
+    /"mode"\s*:\s*"oidc"/i.test(normalizedHtml) ||
+    /\\"mode\\"\s*:\s*\\"oidc\\"/i.test(normalizedHtml)
+  );
+}
+
+async function discoverLoginMetadata(params: {
+  readonly origin: string;
+  readonly fetchFn: typeof fetch;
+  readonly callerSignal?: AbortSignal | undefined;
+}): Promise<{
+  readonly consoleOrigin: string | null;
+  readonly oidcOrigin: string | null;
+  readonly suggestedName: string | null;
+}> {
+  const parsedOrigin = new URL(params.origin);
+  const isLoopback = isLoopbackHostname(parsedOrigin.hostname);
+  const fallbackConsoleOrigin =
+    !isLoopback && parsedOrigin.protocol === "https:"
+      ? DEFAULT_MANAGED_CONSOLE_ORIGIN
+      : null;
+  const fallbackName = parsedOrigin.hostname;
+
+  let consoleOrigin = fallbackConsoleOrigin;
+  let oidcOrigin: string | null = null;
+  let suggestedName: string | null = fallbackName;
+
+  try {
+    const loginRes = await params.fetchFn(`${params.origin}/login`, {
+      method: "GET",
+      headers: { Accept: "text/html,application/xhtml+xml" },
+      redirect: "manual",
+      signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.callerSignal),
+    });
+    if (isRedirectResponse(loginRes) || !loginRes.ok) {
+      return { consoleOrigin, oidcOrigin, suggestedName };
+    }
+
+    const html = await readBoundedText(loginRes, MAX_LOGIN_HTML_BYTES);
+    const discoveredConsole = extractConsoleOriginFromLoginHtml(html);
+    if (discoveredConsole) {
+      consoleOrigin = discoveredConsole;
+    }
+    suggestedName = extractSuggestedNameFromLoginHtml(html, fallbackName);
+
+    if (hasCompanySsoConfigured(html)) {
+      const ssoRes = await params.fetchFn(
+        `${params.origin}/api/auth/sign-in/social`,
+        {
+          method: "POST",
+          headers: {
+            Origin: params.origin,
+            "Content-Type": "application/json",
+            Accept: "application/json",
+          },
+          body: JSON.stringify({ provider: "company", callbackURL: "/" }),
+          redirect: "manual",
+          signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.callerSignal),
+        },
+      );
+
+      if (ssoRes.status >= 300 && ssoRes.status < 400) {
+        const location = ssoRes.headers.get("location");
+        if (location) {
+          const candidateOrigin = validateHttpsOrigin(location);
+          if (candidateOrigin && candidateOrigin !== params.origin) {
+            oidcOrigin = candidateOrigin;
+          }
+        }
+      } else if (ssoRes.ok) {
+        const jsonText = await readBoundedText(ssoRes, MAX_JSON_BYTES);
+        const payload = parseJsonObject(jsonText);
+        if (payload && typeof payload["url"] === "string") {
+          const candidateOrigin = validateHttpsOrigin(payload["url"]);
+          if (candidateOrigin && candidateOrigin !== params.origin) {
+            oidcOrigin = candidateOrigin;
+          }
+        }
+      }
+    }
+  } catch {
+    // Best-effort discovery must never fail OAuth pairing
+  }
+
+  return { consoleOrigin, oidcOrigin, suggestedName };
+}
+
+export async function prepareOAuthPairing(
+  params: PrepareOAuthPairingParams,
+): Promise<PrepareOAuthPairingResult> {
+  const origin = normalizeOAuthBaseUrl(params.baseUrl);
+  const redirectUri = normalizeRedirectUri(params.redirectUri);
+  const codeChallenge = computePkceCodeChallenge(params.codeVerifier);
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+
+  const registerRes = await fetchStrictNoRedirect(
+    fetchFn,
+    `${origin}/api/mcp/oauth/register`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify({
+        client_name: DEFAULT_CLIENT_NAME,
+        redirect_uris: [redirectUri],
+        token_endpoint_auth_method: "none",
+      }),
+      signal: combinedSignal(REGISTRATION_TIMEOUT_MS, params.signal),
+    },
+  );
+
+  const registerText = await readBoundedText(registerRes, MAX_JSON_BYTES);
+  const registerJson = parseJsonObject(registerText);
+
+  if (!registerRes.ok) {
+    throw new Error(
+      extractOAuthErrorMessage(
+        registerJson,
+        `OAuth client registration failed with HTTP ${registerRes.status}`,
+      ),
+    );
+  }
+
+  const clientId =
+    registerJson && typeof registerJson["client_id"] === "string"
+      ? registerJson["client_id"].trim()
+      : "";
+  if (!clientId) {
+    throw new Error(
+      "OAuth client registration response did not contain a valid client_id",
+    );
+  }
+
+  const clientName =
+    registerJson &&
+    typeof registerJson["client_name"] === "string" &&
+    registerJson["client_name"].trim()
+      ? registerJson["client_name"].trim()
+      : DEFAULT_CLIENT_NAME;
+
+  const discovery = await discoverLoginMetadata({
+    origin,
+    fetchFn,
+    callerSignal: params.signal,
+  });
+
+  return {
+    clientId,
+    clientName,
+    codeChallenge,
+    consoleOrigin: discovery.consoleOrigin,
+    oidcOrigin: discovery.oidcOrigin,
+    suggestedName: discovery.suggestedName,
+  };
+}
+
+export async function exchangeOAuthCode(
+  params: ExchangeOAuthCodeParams,
+): Promise<ExchangeOAuthCodeResult> {
+  const origin = normalizeOAuthBaseUrl(params.baseUrl);
+  const clientId = requireNonEmptyString(params.clientId, "clientId");
+  const code = requireNonEmptyString(params.code, "code");
+  const redirectUri = normalizeRedirectUri(params.redirectUri);
+  const codeVerifier = requireNonEmptyString(
+    params.codeVerifier,
+    "codeVerifier",
+  );
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+
+  const formBody = new URLSearchParams({
+    grant_type: "authorization_code",
+    code,
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code_verifier: codeVerifier,
+  }).toString();
+
+  const tokenRes = await fetchStrictNoRedirect(
+    fetchFn,
+    `${origin}/api/mcp/oauth/token`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: formBody,
+      signal: combinedSignal(TOKEN_TIMEOUT_MS, params.signal),
+    },
+  );
+
+  const tokenText = await readBoundedText(tokenRes, MAX_JSON_BYTES);
+  const tokenJson = parseJsonObject(tokenText);
+
+  if (!tokenRes.ok) {
+    throw new Error(
+      extractOAuthErrorMessage(
+        tokenJson,
+        `OAuth token exchange failed with HTTP ${tokenRes.status}`,
+      ),
+    );
+  }
+
+  const accessToken =
+    tokenJson && typeof tokenJson["access_token"] === "string"
+      ? tokenJson["access_token"].trim()
+      : "";
+  if (!accessToken) {
+    throw new Error("OAuth token endpoint did not return an access_token");
+  }
+  if (!accessToken.startsWith("oe_user_")) {
+    throw new Error(
+      "OAuth token endpoint did not return an oe_user_ personal access token",
+    );
+  }
+
+  const tokenType =
+    tokenJson &&
+    typeof tokenJson["token_type"] === "string" &&
+    tokenJson["token_type"].trim()
+      ? tokenJson["token_type"].trim()
+      : "Bearer";
+
+  const scope =
+    tokenJson &&
+    typeof tokenJson["scope"] === "string" &&
+    tokenJson["scope"].trim()
+      ? tokenJson["scope"].trim()
+      : "mcp";
+
+  return {
+    accessToken,
+    tokenType,
+    scope,
+  };
+}

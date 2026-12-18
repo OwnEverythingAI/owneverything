@@ -67,6 +67,12 @@ describe("Cockpit IPC isolation boundary", () => {
           if (cmd === "desktop_list_workspaces") return [];
           if (cmd === "plugin:dialog|open") return "/Users/example/work";
           if (cmd === "plugin:event|listen") return 77;
+          if (cmd === "desktop_start_oauth_pairing") {
+            return {
+              flowId: "flow_1",
+              baseUrl: "https://workspace.example.com",
+            };
+          }
           return [];
         },
       },
@@ -154,6 +160,19 @@ describe("Cockpit IPC isolation boundary", () => {
         environmentConfig: { cwd: "/Users/example/repo" },
         confirmEscalation: true,
       });
+      await desktopIpc.setInlineWorkspaceView({
+        visible: true,
+        workspaceId: "ws_123",
+        route: { module: "projects", recordType: "task", recordId: "t_1" },
+        bounds: { x: 48, y: 0, width: 960, height: 720 },
+      });
+      const oauthRes = await desktopIpc.startOAuthPairing({
+        baseUrl: "https://workspace.example.com",
+        name: "Northstar",
+        bounds: { x: 48, y: 44, width: 960, height: 676 },
+      });
+      assert.equal(oauthRes.flowId, "flow_1");
+      await desktopIpc.cancelOAuthPairing("flow_1");
 
       let activeTurnsSeen = 0;
       const unlisten = await desktopIpc.listen<{ activeTurnsCount: number; keepAwakeActive: boolean }>(
@@ -195,6 +214,26 @@ describe("Cockpit IPC isolation boundary", () => {
       assert.equal(traySeen, 1);
       unlistenTray();
 
+      let oauthSeen = 0;
+      const unlistenOAuth = await desktopIpc.listen<{
+        status: string;
+        flowId: string;
+        baseUrl: string;
+      }>("desktop://oauth-pairing-state", (p) => {
+        if (p.status === "awaiting_user" && p.flowId === "flow_1") {
+          oauthSeen += 1;
+        }
+      });
+      callbacks.get(4)?.({
+        payload: {
+          status: "awaiting_user",
+          flowId: "flow_1",
+          baseUrl: "https://workspace.example.com",
+        },
+      });
+      assert.equal(oauthSeen, 1);
+      unlistenOAuth();
+
       assert.deepEqual(
         recorded.map((r) => r.cmd),
         [
@@ -229,6 +268,11 @@ describe("Cockpit IPC isolation boundary", () => {
           "desktop_thread_rpc",
           "desktop_thread_rpc",
           "desktop_thread_rpc",
+          "desktop_set_inline_workspace_view",
+          "desktop_start_oauth_pairing",
+          "desktop_cancel_oauth_pairing",
+          "plugin:event|listen",
+          "plugin:event|unlisten",
           "plugin:event|listen",
           "plugin:event|unlisten",
           "plugin:event|listen",

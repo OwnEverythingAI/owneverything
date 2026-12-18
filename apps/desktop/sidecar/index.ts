@@ -11,6 +11,10 @@ import {
   installParentDisconnectGuards,
   type StartLocalWorkspaceParams,
 } from "./local-runtime.ts";
+import {
+  exchangeOAuthCode,
+  prepareOAuthPairing,
+} from "./oauth-client.ts";
 import { ProcessLedger } from "./process-ledger.ts";
 import { FakeDriver } from "./providers/fake-driver.ts";
 import type { GeminiAcpDriver } from "./providers/gemini-acp-driver.ts";
@@ -1702,6 +1706,60 @@ async function main(): Promise<void> {
                 payload: { step, message },
               });
             },
+          });
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "oauth_prepare_pairing": {
+          const p = (cmd.params ?? {}) as {
+            readonly baseUrl?: unknown;
+            readonly redirectUri?: unknown;
+            readonly codeVerifier?: unknown;
+          };
+          if (
+            typeof p.baseUrl !== "string" ||
+            typeof p.redirectUri !== "string" ||
+            typeof p.codeVerifier !== "string"
+          ) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "oauth_prepare_pairing requires baseUrl, redirectUri, and codeVerifier",
+            );
+          }
+          const result = await prepareOAuthPairing({
+            baseUrl: p.baseUrl,
+            redirectUri: p.redirectUri,
+            codeVerifier: p.codeVerifier,
+          });
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "oauth_exchange_code": {
+          const p = (cmd.params ?? {}) as {
+            readonly baseUrl?: unknown;
+            readonly clientId?: unknown;
+            readonly code?: unknown;
+            readonly redirectUri?: unknown;
+            readonly codeVerifier?: unknown;
+          };
+          if (
+            typeof p.baseUrl !== "string" ||
+            typeof p.clientId !== "string" ||
+            typeof p.code !== "string" ||
+            typeof p.redirectUri !== "string" ||
+            typeof p.codeVerifier !== "string"
+          ) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "oauth_exchange_code requires baseUrl, clientId, code, redirectUri, and codeVerifier",
+            );
+          }
+          const result = await exchangeOAuthCode({
+            baseUrl: p.baseUrl,
+            clientId: p.clientId,
+            code: p.code,
+            redirectUri: p.redirectUri,
+            codeVerifier: p.codeVerifier,
           });
           emit({ type: "response", id: cmdId, ok: true, result });
           break;

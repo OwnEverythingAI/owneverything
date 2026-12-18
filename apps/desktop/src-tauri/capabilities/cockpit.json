@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "cockpit",
-  "description": "Narrow capability for the local Cockpit window only. Zero shell plugin permissions.",
-  "windows": ["main"],
+  "description": "Narrow capability for the local Cockpit webview only. Zero shell plugin permissions.",
+  "webviews": ["main"],
   "permissions": [
     "core:default",
     "dialog:allow-open",
@@ -11,6 +11,9 @@
     "allow-desktop-pair-workspace",
     "allow-desktop-unpair-workspace",
     "allow-desktop-open-workspace-window",
+    "allow-desktop-set-inline-workspace-view",
+    "allow-desktop-start-oauth-pairing",
+    "allow-desktop-cancel-oauth-pairing",
     "allow-desktop-get-local-mode-status",
     "allow-desktop-start-local-mode",
     "allow-desktop-stop-local-mode",

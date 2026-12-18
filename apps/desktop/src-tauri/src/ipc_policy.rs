@@ -8,6 +8,9 @@ pub const REGISTERED_COMMANDS: &[&str] = &[
     "desktop_pair_workspace",
     "desktop_unpair_workspace",
     "desktop_open_workspace_window",
+    "desktop_set_inline_workspace_view",
+    "desktop_start_oauth_pairing",
+    "desktop_cancel_oauth_pairing",
     "desktop_get_local_mode_status",
     "desktop_start_local_mode",
     "desktop_stop_local_mode",
@@ -238,12 +241,38 @@ pub fn validate_main_cockpit_caller(
 }
 
 pub fn assert_main_cockpit_caller<R: tauri::Runtime>(
-    window: &tauri::WebviewWindow<R>,
+    webview: &tauri::Webview<R>,
 ) -> Result<(), String> {
-    let url = window
+    let url = webview
         .url()
         .map_err(|e| format!("Failed to inspect invoking WebView URL: {e}"))?;
-    validate_main_cockpit_caller(window.label(), &url, cfg!(debug_assertions))
+    validate_main_cockpit_caller(webview.label(), &url, cfg!(debug_assertions))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InlineWebviewBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn validate_inline_bounds(bounds: &InlineWebviewBounds) -> Result<(), String> {
+    if !bounds.x.is_finite()
+        || !bounds.y.is_finite()
+        || !bounds.width.is_finite()
+        || !bounds.height.is_finite()
+    {
+        return Err("Inline WebView bounds must be finite numbers".to_string());
+    }
+    if bounds.x < 0.0 || bounds.y < 0.0 {
+        return Err("Inline WebView bounds x and y must be >= 0".to_string());
+    }
+    if bounds.width < 1.0 || bounds.height < 1.0 {
+        return Err("Inline WebView bounds width and height must be >= 1".to_string());
+    }
+    Ok(())
 }
 
 pub fn validate_external_https_url(raw_url: &str) -> Result<Url, String> {
@@ -330,6 +359,165 @@ pub fn is_allowed_remote_navigation(paired_origin: &Url, target: &Url) -> bool {
     paired_origin.port_or_known_default() == target.port_or_known_default()
 }
 
+pub const DEFAULT_CONSOLE_ORIGIN: &str = "https://cloud.owneverything.ai";
+
+const FEDERATED_IDP_HTTPS_HOSTS: &[&str] = &[
+    "accounts.google.com",
+    "github.com",
+    "login.microsoftonline.com",
+    "appleid.apple.com",
+];
+
+pub fn normalize_optional_https_origin(raw: Option<&str>) -> Option<Url> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.host_str().is_none()
+    {
+        return None;
+    }
+    let mut origin = parsed;
+    origin.set_path("");
+    origin.set_query(None);
+    origin.set_fragment(None);
+    Some(origin)
+}
+
+pub fn normalize_optional_https_origin_string(raw: Option<&str>) -> Option<String> {
+    normalize_optional_https_origin(raw).map(|u| u.as_str().trim_end_matches('/').to_string())
+}
+
+fn is_same_https_origin(origin: &Url, target: &Url) -> bool {
+    target.username().is_empty()
+        && target.password().is_none()
+        && origin.scheme() == "https"
+        && target.scheme() == "https"
+        && origin.host().is_some()
+        && origin.host() == target.host()
+        && origin.port_or_known_default() == target.port_or_known_default()
+}
+
+fn is_federated_idp_https_url(target: &Url) -> bool {
+    target.username().is_empty()
+        && target.password().is_none()
+        && target.scheme() == "https"
+        && target.port_or_known_default() == Some(443)
+        && target
+            .host_str()
+            .is_some_and(|host| FEDERATED_IDP_HTTPS_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceNavigationPolicy {
+    pub paired_origin: Url,
+    pub console_origin: Option<Url>,
+    pub oidc_origin: Option<Url>,
+    pub oauth_callback_port: Option<u16>,
+    pub auth_in_progress: bool,
+}
+
+impl WorkspaceNavigationPolicy {
+    pub fn new(
+        paired_origin: Url,
+        console_origin: Option<Url>,
+        oidc_origin: Option<Url>,
+        oauth_callback_port: Option<u16>,
+        auth_in_progress: bool,
+    ) -> Self {
+        let is_https_paired = paired_origin.scheme() == "https";
+        let effective_console = if is_https_paired {
+            console_origin.or_else(|| Url::parse(DEFAULT_CONSOLE_ORIGIN).ok())
+        } else {
+            None
+        };
+        let effective_oidc = if is_https_paired { oidc_origin } else { None };
+        Self {
+            paired_origin,
+            console_origin: effective_console,
+            oidc_origin: effective_oidc,
+            oauth_callback_port,
+            auth_in_progress: auth_in_progress || oauth_callback_port.is_some(),
+        }
+    }
+
+    pub fn is_auth_path(path: &str) -> bool {
+        path == "/login"
+            || path.starts_with("/login/")
+            || path == "/api/auth"
+            || path.starts_with("/api/auth/")
+            || path == "/api/mcp/oauth"
+            || path.starts_with("/api/mcp/oauth/")
+    }
+
+    pub fn is_exact_oauth_callback(&self, target: &Url) -> bool {
+        let Some(port) = self.oauth_callback_port else {
+            return false;
+        };
+        target.username().is_empty()
+            && target.password().is_none()
+            && target.scheme() == "http"
+            && target.host_str() == Some("127.0.0.1")
+            && target.port() == Some(port)
+            && target.path() == "/oauth/callback"
+    }
+
+    pub fn evaluate_navigation(&mut self, target: &Url) -> bool {
+        if !target.username().is_empty() || target.password().is_some() {
+            return false;
+        }
+        if self.is_exact_oauth_callback(target) {
+            return true;
+        }
+        let target_scheme = target.scheme();
+        if target_scheme != "https"
+            && !(target_scheme == "http" && is_loopback_host(&self.paired_origin))
+        {
+            return false;
+        }
+        if is_allowed_remote_navigation(&self.paired_origin, target) {
+            if Self::is_auth_path(target.path()) {
+                self.auth_in_progress = true;
+            }
+            return true;
+        }
+        if self.auth_in_progress
+            && self.paired_origin.scheme() == "https"
+            && target_scheme == "https"
+        {
+            let matches_console = self
+                .console_origin
+                .as_ref()
+                .is_some_and(|origin| is_same_https_origin(origin, target));
+            let matches_default_console = Url::parse(DEFAULT_CONSOLE_ORIGIN)
+                .ok()
+                .is_some_and(|origin| is_same_https_origin(&origin, target));
+            let matches_oidc = self
+                .oidc_origin
+                .as_ref()
+                .is_some_and(|origin| is_same_https_origin(origin, target));
+            return matches_console
+                || matches_default_console
+                || matches_oidc
+                || is_federated_idp_https_url(target);
+        }
+        false
+    }
+
+    pub fn on_top_level_page_load(&mut self, url: &Url) {
+        if self.oauth_callback_port.is_none()
+            && is_allowed_remote_navigation(&self.paired_origin, url)
+            && !Self::is_auth_path(url.path())
+        {
+            self.auth_in_progress = false;
+        }
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn audit_capabilities(
     cockpit_json: &str,
@@ -343,12 +531,21 @@ pub fn audit_capabilities(
 
     let cockpit: Value = serde_json::from_str(cockpit_json)
         .map_err(|e| format!("Invalid cockpit.json: {e}"))?;
-    let cockpit_windows = cockpit
-        .get("windows")
+    if let Some(windows) = cockpit.get("windows") {
+        let is_empty = windows.as_array().is_some_and(|arr| arr.is_empty());
+        if !is_empty {
+            return Err(
+                "cockpit.json must not specify non-empty windows; use webviews: [\"main\"]"
+                    .to_string(),
+            );
+        }
+    }
+    let cockpit_webviews = cockpit
+        .get("webviews")
         .and_then(|v| v.as_array())
-        .ok_or("cockpit.json missing windows array")?;
-    if cockpit_windows.len() != 1 || cockpit_windows[0].as_str() != Some("main") {
-        return Err("cockpit.json must attach exclusively to [\"main\"]".to_string());
+        .ok_or("cockpit.json missing webviews array")?;
+    if cockpit_webviews.len() != 1 || cockpit_webviews[0].as_str() != Some("main") {
+        return Err("cockpit.json must attach exclusively to webviews [\"main\"]".to_string());
     }
     if cockpit.get("remote").is_some() {
         return Err("cockpit.json must not declare remote URLs".to_string());
@@ -378,12 +575,21 @@ pub fn audit_capabilities(
 
     let remote: Value = serde_json::from_str(remote_json)
         .map_err(|e| format!("Invalid workspace-remote.json: {e}"))?;
-    let remote_windows = remote
-        .get("windows")
+    if let Some(windows) = remote.get("windows") {
+        let is_empty = windows.as_array().is_some_and(|arr| arr.is_empty());
+        if !is_empty {
+            return Err(
+                "workspace-remote.json must not specify non-empty windows; use webviews: [\"workspace-*\"]"
+                    .to_string(),
+            );
+        }
+    }
+    let remote_webviews = remote
+        .get("webviews")
         .and_then(|v| v.as_array())
-        .ok_or("workspace-remote.json missing windows array")?;
-    if remote_windows.len() != 1 || remote_windows[0].as_str() != Some("workspace-*") {
-        return Err("workspace-remote.json must attach to [\"workspace-*\"]".to_string());
+        .ok_or("workspace-remote.json missing webviews array")?;
+    if remote_webviews.len() != 1 || remote_webviews[0].as_str() != Some("workspace-*") {
+        return Err("workspace-remote.json must attach to webviews [\"workspace-*\"]".to_string());
     }
     if remote.get("remote").is_some() {
         return Err("workspace-remote.json must not declare remote IPC access".to_string());
@@ -442,9 +648,11 @@ pub fn audit_capabilities(
 #[cfg(test)]
 mod tests {
     use super::{
-        REGISTERED_COMMANDS, WorkspaceRouteTarget, audit_capabilities, build_workspace_target_url,
-        is_allowed_remote_navigation, is_allowed_thread_rpc_method, normalize_local_origin,
-        normalize_paired_origin, validate_external_https_url, validate_main_cockpit_caller,
+        InlineWebviewBounds, REGISTERED_COMMANDS, WorkspaceNavigationPolicy, WorkspaceRouteTarget,
+        audit_capabilities, build_workspace_target_url, is_allowed_remote_navigation,
+        is_allowed_thread_rpc_method, normalize_local_origin, normalize_optional_https_origin,
+        normalize_optional_https_origin_string, normalize_paired_origin,
+        validate_external_https_url, validate_inline_bounds, validate_main_cockpit_caller,
         validate_thread_rpc_method,
     };
     use url::Url;
@@ -812,5 +1020,193 @@ mod tests {
         // Verify remote origin pinning rejects cross-origin target
         let other_origin = normalize_paired_origin("https://other.example.com").unwrap();
         assert!(!is_allowed_remote_navigation(&other_origin, &built));
+    }
+
+    #[test]
+    fn audit_capabilities_rejects_windows_pattern_on_multiwebview_windows() {
+        let cockpit_with_windows = r#"{
+            "identifier": "cockpit",
+            "windows": ["main"],
+            "webviews": ["main"],
+            "permissions": ["allow-desktop-list-workspaces"]
+        }"#;
+        let remote = include_str!("../capabilities/workspace-remote.json");
+        let conf = include_str!("../tauri.conf.json");
+        let cargo = include_str!("../Cargo.toml");
+        assert!(audit_capabilities(cockpit_with_windows, remote, conf, cargo).is_err());
+
+        let cockpit = include_str!("../capabilities/cockpit.json");
+        let remote_with_windows = r#"{
+            "identifier": "workspace-remote",
+            "windows": ["workspace-*"],
+            "webviews": ["workspace-*"],
+            "permissions": []
+        }"#;
+        assert!(audit_capabilities(cockpit, remote_with_windows, conf, cargo).is_err());
+    }
+
+    #[test]
+    fn validates_inline_webview_bounds_strictly() {
+        assert!(
+            validate_inline_bounds(&InlineWebviewBounds {
+                x: 48.0,
+                y: 0.0,
+                width: 900.0,
+                height: 600.0,
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_inline_bounds(&InlineWebviewBounds {
+                x: 0.0,
+                y: 44.0,
+                width: 1.0,
+                height: 1.0,
+            })
+            .is_ok()
+        );
+        for bad in [
+            InlineWebviewBounds {
+                x: -1.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            InlineWebviewBounds {
+                x: 0.0,
+                y: -0.1,
+                width: 100.0,
+                height: 100.0,
+            },
+            InlineWebviewBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 0.5,
+                height: 100.0,
+            },
+            InlineWebviewBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 0.0,
+            },
+            InlineWebviewBounds {
+                x: f64::NAN,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            InlineWebviewBounds {
+                x: 0.0,
+                y: 0.0,
+                width: f64::INFINITY,
+                height: 100.0,
+            },
+        ] {
+            assert!(validate_inline_bounds(&bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_navigation_policy_enforces_steady_state_and_scoped_sso_hops() {
+        let paired = normalize_paired_origin("https://workspace.example.com").unwrap();
+        let custom_console = normalize_optional_https_origin(Some("https://console.example.net/open?workspace=x"));
+        let oidc = normalize_optional_https_origin(Some("https://idp.example.org/oauth2/authorize"));
+        assert_eq!(
+            normalize_optional_https_origin_string(Some("https://console.example.net/open")),
+            Some("https://console.example.net".to_string())
+        );
+        assert!(normalize_optional_https_origin(Some("http://console.example.net")).is_none());
+        assert!(normalize_optional_https_origin(Some("https://user:pass@console.example.net")).is_none());
+
+        let mut policy = WorkspaceNavigationPolicy::new(
+            paired.clone(),
+            custom_console,
+            oidc,
+            None,
+            false,
+        );
+
+        // Steady state: only paired_origin allowed
+        assert!(policy.evaluate_navigation(&Url::parse("https://workspace.example.com/projects").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://console.example.net/open").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://idp.example.org/auth").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://accounts.google.com/o/oauth2").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("http://127.0.0.1:4444/oauth/callback").unwrap()));
+
+        // Entering /login enables auth_in_progress and allows console, default console, OIDC, and federated IdPs
+        assert!(policy.evaluate_navigation(&Url::parse("https://workspace.example.com/login?returnTo=/").unwrap()));
+        assert!(policy.auth_in_progress);
+        assert!(policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open?workspace=workspace.example.com").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://console.example.net/open?workspace=workspace.example.com").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://idp.example.org/authorize").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://github.com/login/oauth/authorize").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://login.microsoftonline.com/common/oauth2/v2.0/authorize").unwrap()));
+        assert!(policy.evaluate_navigation(&Url::parse("https://appleid.apple.com/auth/authorize").unwrap()));
+
+        // Arbitrary third-party hosts, dangerous schemes, credentials, and loopback callback remain blocked
+        assert!(!policy.evaluate_navigation(&Url::parse("https://evil.example.com/phish").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("http://cloud.owneverything.ai/open").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://user:pass@cloud.owneverything.ai/open").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("tauri://localhost/index.html").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("file:///etc/passwd").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("javascript:alert(1)").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("data:text/html,hi").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("blob:https://workspace.example.com/123").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("about:blank").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("http://127.0.0.1:4444/oauth/callback").unwrap()));
+
+        // Off-origin or auth-route top-level page load must NOT clear auth_in_progress
+        policy.on_top_level_page_load(&Url::parse("https://cloud.owneverything.ai/open").unwrap());
+        assert!(policy.auth_in_progress);
+        policy.on_top_level_page_load(&Url::parse("https://workspace.example.com/api/auth/console/sign-in").unwrap());
+        assert!(policy.auth_in_progress);
+        policy.on_top_level_page_load(&Url::parse("https://workspace.example.com/login").unwrap());
+        assert!(policy.auth_in_progress);
+
+        // Landing back on paired_origin outside auth routes snaps back to strict pinning
+        policy.on_top_level_page_load(&Url::parse("https://workspace.example.com/").unwrap());
+        assert!(!policy.auth_in_progress);
+        assert!(!policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open").unwrap()));
+        assert!(!policy.evaluate_navigation(&Url::parse("https://accounts.google.com/o/oauth2").unwrap()));
+    }
+
+    #[test]
+    fn workspace_navigation_policy_handles_oauth_loopback_and_local_mode() {
+        let paired = normalize_paired_origin("https://workspace.example.com").unwrap();
+        let mut oauth_policy = WorkspaceNavigationPolicy::new(
+            paired.clone(),
+            None,
+            None,
+            Some(54321),
+            true,
+        );
+        assert!(oauth_policy.evaluate_navigation(&Url::parse("https://workspace.example.com/api/mcp/oauth/authorize").unwrap()));
+        assert!(oauth_policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open").unwrap()));
+        assert!(oauth_policy.evaluate_navigation(&Url::parse("http://127.0.0.1:54321/oauth/callback?code=abc&state=xyz").unwrap()));
+        // Wrong port, wrong host, wrong path remain blocked
+        assert!(!oauth_policy.evaluate_navigation(&Url::parse("http://127.0.0.1:54322/oauth/callback").unwrap()));
+        assert!(!oauth_policy.evaluate_navigation(&Url::parse("http://localhost:54321/oauth/callback").unwrap()));
+        assert!(!oauth_policy.evaluate_navigation(&Url::parse("http://127.0.0.1:54321/other").unwrap()));
+        // Top-level load on paired_origin does not clear auth_in_progress while OAuth callback port is active
+        oauth_policy.on_top_level_page_load(&Url::parse("https://workspace.example.com/").unwrap());
+        assert!(oauth_policy.auth_in_progress);
+
+        // Local Mode never gets console/oidc/federated IdP hops even on /login
+        let local = normalize_local_origin("http://127.0.0.1:4321").unwrap();
+        let mut local_policy = WorkspaceNavigationPolicy::new(
+            local,
+            normalize_optional_https_origin(Some("https://cloud.owneverything.ai")),
+            normalize_optional_https_origin(Some("https://idp.example.org")),
+            None,
+            false,
+        );
+        assert!(local_policy.console_origin.is_none());
+        assert!(local_policy.oidc_origin.is_none());
+        assert!(local_policy.evaluate_navigation(&Url::parse("http://127.0.0.1:4321/login").unwrap()));
+        assert!(!local_policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open").unwrap()));
+        assert!(!local_policy.evaluate_navigation(&Url::parse("https://accounts.google.com/").unwrap()));
     }
 }

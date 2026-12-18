@@ -268,6 +268,88 @@ p:last-child {
   flex: 1;
 }
 
+.win.app-active .rb::after {
+  display: none;
+}
+
+.rail-switcher {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.brand-btn {
+  position: relative;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  transition: background 0.11s;
+}
+
+.brand-btn:hover,
+.brand-btn[aria-expanded="true"] {
+  background: var(--hover);
+}
+
+.brand-mark {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.brand-status-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  box-shadow: 0 0 0 1.5px var(--sidebar);
+}
+
+.brand-status-dot.auth_required,
+.brand-status-dot.revoked {
+  background: var(--danger);
+}
+
+.pop.rail-ws {
+  position: fixed;
+  left: 54px;
+  top: 10px;
+  width: 256px;
+  z-index: 60;
+}
+
+.side-ws-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 8px 6px;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.side-ws-header .nm {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---------- 244px sidebar ---------- */
 .side {
   position: relative;
@@ -2054,4 +2136,99 @@ input[type="password"] {
 .git-st.M,
 .git-st.R {
   color: var(--warn);
+}
+
+/* ---------- Option A inline app viewport & OAuth pairing ---------- */
+.app-viewport {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.app-oauth-bar {
+  flex: none;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--sidebar);
+}
+
+.app-oauth-bar.err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.app-oauth-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.app-oauth-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-oauth-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.app-webview-host {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  display: flex;
+}
+
+.app-local-cta {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.app-local-card {
+  width: 100%;
+  max-width: 420px;
+  margin-bottom: 0;
+}
+
+.adv-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.adv-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 4px 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.adv-toggle:hover {
+  color: var(--accent);
+}
+
+.adv-panel {
+  margin-top: 10px;
 }

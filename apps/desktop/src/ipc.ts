@@ -16,19 +16,24 @@ import type {
   GitDiffResult,
   GitRepoInspection,
   GitStatusResult,
+  InlineWebviewBounds,
   LocalModeStatus,
   MigrateLocalToCloudInput,
   MigrateLocalToCloudResponse,
   MigrationProgressEvent,
   NotificationClickedPayload,
   NotificationPrefs,
+  OAuthPairingStartResult,
+  OAuthPairingStateEvent,
   PairWorkspaceInput,
   PairedRunSummary,
   ProviderOverridesMap,
   ProviderUsageResult,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
+  SetInlineWorkspaceViewInput,
   SidecarStatusEvent,
+  StartOAuthPairingInput,
   ThreadAttachment,
   ThreadSearchHit,
   ThreadSnapshot,
@@ -65,6 +70,9 @@ export type DesktopCommandName =
   | "desktop_pair_workspace"
   | "desktop_unpair_workspace"
   | "desktop_open_workspace_window"
+  | "desktop_set_inline_workspace_view"
+  | "desktop_start_oauth_pairing"
+  | "desktop_cancel_oauth_pairing"
   | "desktop_list_granted_folders"
   | "desktop_add_granted_folder"
   | "desktop_remove_granted_folder"
@@ -263,6 +271,23 @@ export const desktopIpc = {
     route?: WorkspaceRouteTarget,
   ): Promise<void> {
     return desktopOpenWorkspaceWindow(workspaceId, route);
+  },
+
+  setInlineWorkspaceView(input: SetInlineWorkspaceViewInput): Promise<void> {
+    return invokeDesktop<void>("desktop_set_inline_workspace_view", { input });
+  },
+
+  startOAuthPairing(
+    input: StartOAuthPairingInput,
+  ): Promise<OAuthPairingStartResult> {
+    return invokeDesktop<OAuthPairingStartResult>(
+      "desktop_start_oauth_pairing",
+      { input },
+    );
+  },
+
+  cancelOAuthPairing(flowId?: string): Promise<void> {
+    return invokeDesktop<void>("desktop_cancel_oauth_pairing", { flowId });
   },
 
   listGrantedFolders(): Promise<string[]> {
@@ -647,7 +672,8 @@ export const desktopIpc = {
       | "desktop://sidecar-status"
       | "desktop://active-turns"
       | "desktop://notification-clicked"
-      | "desktop://tray-action",
+      | "desktop://tray-action"
+      | "desktop://oauth-pairing-state",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
@@ -694,3 +720,7 @@ export type DesktopNotificationClickedHandler = (
   payload: NotificationClickedPayload,
 ) => void;
 export type DesktopTrayActionHandler = (payload: TrayActionPayload) => void;
+export type DesktopOAuthPairingStateHandler = (
+  payload: OAuthPairingStateEvent,
+) => void;
+export type { InlineWebviewBounds };

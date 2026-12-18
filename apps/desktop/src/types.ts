@@ -147,6 +147,57 @@ export interface WorkspaceRouteTarget {
   readonly recordId?: string;
 }
 
+export interface InlineWebviewBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface SetInlineWorkspaceViewInput {
+  readonly visible: boolean;
+  readonly workspaceId?: string;
+  readonly route?: WorkspaceRouteTarget;
+  readonly bounds?: InlineWebviewBounds;
+}
+
+export interface StartOAuthPairingInput {
+  readonly baseUrl: string;
+  readonly name?: string;
+  readonly bounds: InlineWebviewBounds;
+}
+
+export interface OAuthPairingStartResult {
+  readonly flowId: string;
+  readonly baseUrl: string;
+}
+
+export interface OAuthPairingStateEvent {
+  readonly status:
+    | "awaiting_user"
+    | "exchanging"
+    | "completed"
+    | "cancelled"
+    | "error";
+  readonly flowId: string;
+  readonly baseUrl: string;
+  readonly workspace?: WorkspaceSummary;
+  readonly error?: string;
+}
+
+export interface OAuthFlowState {
+  readonly status: "preparing" | "awaiting_user" | "exchanging" | "error";
+  readonly flowId?: string;
+  readonly baseUrl: string;
+  readonly name?: string;
+  readonly error?: string;
+}
+
+export interface PendingAppRoute {
+  readonly workspaceId: string;
+  readonly route?: WorkspaceRouteTarget;
+}
+
 export interface SidecarStatusEvent {
   readonly status: "starting" | "ready" | "restarting" | "degraded" | "stopped";
   readonly generation: number;
@@ -609,7 +660,12 @@ export interface OperationState {
   readonly errorCode?: string | null;
 }
 
-export type InlineView = "threads" | "approvals" | "automations" | "settings";
+export type InlineView =
+  | "threads"
+  | "app"
+  | "approvals"
+  | "automations"
+  | "settings";
 
 export interface DiffLineEntry {
   readonly kind: "context" | "add" | "del";

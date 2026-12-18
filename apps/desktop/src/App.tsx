@@ -6,9 +6,14 @@ import {
   useSyncExternalStore,
 } from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
+import {
+  AppViewport,
+  isLocalWorkspaceRunning,
+} from "./components/AppViewport.tsx";
 import { AutomationsView } from "./components/AutomationsView.tsx";
 import { ContextRail } from "./components/ContextRail.tsx";
-import { CockpitIcon, Rail, type WorkspaceModuleId } from "./components/Rail.tsx";
+import { PairWorkspaceModal } from "./components/PairWorkspaceModal.tsx";
+import { CockpitIcon, Rail } from "./components/Rail.tsx";
 import { SearchPalette } from "./components/SearchPalette.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
@@ -22,14 +27,86 @@ import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
+  InlineView,
+  InlineWebviewBounds,
   MigrateLocalToCloudResponse,
   NotificationClickedPayload,
+  OAuthFlowState,
+  OAuthPairingStateEvent,
+  PendingAppRoute,
   RunUpdateEvent,
+  SetInlineWorkspaceViewInput,
   SidecarStatusEvent,
   ThreadSummary,
   TrayActionPayload,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
+
+export function computeInlineWebviewSyncInput(params: {
+  readonly activeInlineView: InlineView;
+  readonly activeWorkspaceId: string;
+  readonly overlayActive: boolean;
+  readonly oauthFlow: OAuthFlowState | null;
+  readonly localRunning: boolean;
+  readonly pendingAppRoute: PendingAppRoute | null;
+  readonly appBounds: InlineWebviewBounds | null;
+}): {
+  readonly input: SetInlineWorkspaceViewInput | null;
+  readonly consumePendingRoute: boolean;
+} {
+  if (
+    params.activeInlineView !== "app" ||
+    params.overlayActive ||
+    (params.activeWorkspaceId === "local" &&
+      !params.localRunning &&
+      !params.oauthFlow)
+  ) {
+    return { input: { visible: false }, consumePendingRoute: false };
+  }
+
+  if (params.oauthFlow) {
+    if (
+      params.oauthFlow.status !== "awaiting_user" &&
+      params.oauthFlow.status !== "exchanging"
+    ) {
+      return { input: { visible: false }, consumePendingRoute: false };
+    }
+    if (
+      !params.appBounds ||
+      params.appBounds.width < 1 ||
+      params.appBounds.height < 1
+    ) {
+      return { input: null, consumePendingRoute: false };
+    }
+    return {
+      input: { visible: true, bounds: params.appBounds },
+      consumePendingRoute: false,
+    };
+  }
+
+  if (
+    !params.appBounds ||
+    params.appBounds.width < 1 ||
+    params.appBounds.height < 1
+  ) {
+    return { input: null, consumePendingRoute: false };
+  }
+
+  const matchesPending =
+    params.pendingAppRoute !== null &&
+    params.pendingAppRoute.workspaceId === params.activeWorkspaceId;
+  const route = matchesPending ? params.pendingAppRoute?.route : undefined;
+
+  return {
+    input: {
+      visible: true,
+      workspaceId: params.activeWorkspaceId,
+      ...(route ? { route } : {}),
+      bounds: params.appBounds,
+    },
+    consumePendingRoute: matchesPending,
+  };
+}
 
 export function App() {
   const inTauri = isTauriRuntime();
@@ -39,12 +116,16 @@ export function App() {
   );
 
   const [subNavIndex, setSubNavIndex] = useState(0);
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false);
   const [showPairModal, setShowPairModal] = useState(false);
+  const [pairModalMode, setPairModalMode] = useState<"oauth" | "advanced">(
+    "oauth",
+  );
+  const [pairInitialUrl, setPairInitialUrl] = useState("");
+  const [pairInitialName, setPairInitialName] = useState("");
   const [showMoveToCloud, setShowMoveToCloud] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
-  const [pairName, setPairName] = useState("");
-  const [pairUrl, setPairUrl] = useState("https://workspace.example.com");
-  const [pairToken, setPairToken] = useState("");
+  const [appBounds, setAppBounds] = useState<InlineWebviewBounds | null>(null);
 
   useEffect(() => {
     void cockpitStore.initialize();
@@ -123,6 +204,13 @@ export function App() {
         (payload) => {
           if (!active) return;
           void cockpitStore.handleTrayAction(payload);
+        },
+      ),
+      desktopIpc.listen<OAuthPairingStateEvent>(
+        "desktop://oauth-pairing-state",
+        (payload) => {
+          if (!active) return;
+          void cockpitStore.applyOAuthPairingState(payload);
         },
       ),
     ]).then((fns) => {
@@ -251,40 +339,73 @@ export function App() {
     return state.approvals.length + threadPending;
   }, [state.approvals.length, activeThreads]);
 
-  async function handleOpenWorkspaceModule(module: WorkspaceModuleId) {
-    if (!inTauri) {
-      cockpitStore.showToast(
-        `Launch desktop app to open ${module.toUpperCase()}`,
-      );
-      return;
-    }
-    try {
-      await cockpitStore.openWorkspaceRoute(activeWorkspaceId, { module });
-    } catch (err) {
-      cockpitStore.showToast(
-        err instanceof Error ? err.message : `Failed to open ${module}`,
-      );
-    }
-  }
+  const localRunning = isLocalWorkspaceRunning(state.localStatus);
+  const overlayActive =
+    showPairModal || showMoveToCloud || showSearch || workspaceMenuOpen;
 
-  async function handlePairSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    const token = pairToken.trim();
-    const name = pairName.trim();
-    const baseUrl = pairUrl.trim();
-    if (!name || !baseUrl || !token) return;
-    setPairToken("");
-    try {
-      await cockpitStore.pairWorkspace({ name, baseUrl, token });
-      setPairName("");
-      setShowPairModal(false);
-      cockpitStore.showToast(`Paired ${name}`);
-    } catch (err) {
-      cockpitStore.showToast(
-        err instanceof Error ? err.message : "Failed to pair workspace",
-      );
+  useEffect(() => {
+    if (!inTauri) return;
+    const { input, consumePendingRoute } = computeInlineWebviewSyncInput({
+      activeInlineView: state.activeInlineView,
+      activeWorkspaceId,
+      overlayActive,
+      oauthFlow: state.oauthFlow,
+      localRunning,
+      pendingAppRoute: state.pendingAppRoute,
+      appBounds,
+    });
+    if (!input) return;
+    if (consumePendingRoute) {
+      cockpitStore.clearPendingAppRoute();
     }
-  }
+    void cockpitStore.setInlineWorkspaceView(input).catch((err) => {
+      if (input.visible) {
+        cockpitStore.showToast(
+          err instanceof Error ? err.message : "Failed to display workspace app",
+        );
+      }
+    });
+  }, [
+    inTauri,
+    state.activeInlineView,
+    activeWorkspaceId,
+    overlayActive,
+    state.oauthFlow,
+    localRunning,
+    state.pendingAppRoute,
+    appBounds,
+  ]);
+
+  const openPairModal = useCallback(
+    (
+      mode: "oauth" | "advanced" = "oauth",
+      initialUrl = "",
+      initialName = "",
+    ) => {
+      setWorkspaceMenuOpen(false);
+      setPairModalMode(mode);
+      setPairInitialUrl(initialUrl);
+      setPairInitialName(initialName);
+      setShowPairModal(true);
+    },
+    [],
+  );
+
+  const handleLaunchOAuth = useCallback((bounds: InlineWebviewBounds) => {
+    void cockpitStore.launchOAuthPairing(bounds);
+  }, []);
+
+  const handleCancelOAuth = useCallback(() => {
+    void cockpitStore.cancelOAuthPairing();
+  }, []);
+
+  const handlePasteTokenManually = useCallback(
+    (baseUrl: string, name?: string) => {
+      void cockpitStore.cancelOAuthPairing();
+      openPairModal("advanced", baseUrl, name ?? "");
+    },
+    [openPairModal],
+  );
 
   async function handleMigrationCompleted(result: MigrateLocalToCloudResponse) {
     await cockpitStore.refreshConnections();
@@ -296,58 +417,66 @@ export function App() {
   const pairBusy = state.operationsByKey["pair"]?.busy ?? false;
   const createBusy =
     state.operationsByKey[`thread:create:${activeWorkspaceId}`]?.busy ?? false;
+  const refreshingConnections =
+    state.operationsByKey["refresh:connections"]?.busy ?? false;
 
   return (
-    <div className="win">
+    <div
+      className={`win ${state.activeInlineView === "app" ? "app-active" : ""}`}
+    >
       <div className="left">
         <div className="lbody">
           <Rail
             activeInlineView={state.activeInlineView}
             pendingApprovalsCount={pendingApprovalsCount}
-            onSelectInlineView={(view) => {
-              setSubNavIndex(0);
-              cockpitStore.setInlineView(view);
-            }}
-            onOpenWorkspaceModule={(mod) => void handleOpenWorkspaceModule(mod)}
-          />
-          <Sidebar
-            activeInlineView={state.activeInlineView}
             workspaces={workspaceOptions}
             activeWorkspaceId={activeWorkspaceId}
-            localStatus={state.localStatus}
-            threads={activeThreads}
-            activeThreadId={activeThreadId}
-            creatingThread={createBusy}
-            refreshingConnections={
-              state.operationsByKey["refresh:connections"]?.busy ?? false
-            }
-            activeTurnsCount={state.activeTurnsCount}
-            keepAwakeActive={state.keepAwakeActive}
+            workspaceMenuOpen={workspaceMenuOpen}
+            refreshingConnections={refreshingConnections}
+            onToggleWorkspaceMenu={() => setWorkspaceMenuOpen((prev) => !prev)}
+            onCloseWorkspaceMenu={() => setWorkspaceMenuOpen(false)}
             onSelectWorkspace={(wsId) => void cockpitStore.selectWorkspace(wsId)}
             onRefreshConnections={() =>
               void cockpitStore.forceRefreshConnections()
             }
-            onOpenPairModal={() => setShowPairModal(true)}
-            onOpenSearch={() => setShowSearch(true)}
-            onCreateThread={() => {
-              const firstAvailable = providers.find(
-                (p) => state.providerHealthById[p.id]?.available !== false,
-              );
-              const firstProviderId = firstAvailable?.id ?? providers[0]?.id;
-              void cockpitStore.createThread({
-                workspaceConnectionId: activeWorkspaceId,
-                ...(firstProviderId ? { providerId: firstProviderId } : {}),
-              });
+            onOpenPairModal={() => openPairModal("oauth")}
+            onSelectInlineView={(view) => {
+              setSubNavIndex(0);
+              cockpitStore.setInlineView(view);
             }}
-            onSelectThread={(threadId) =>
-              void cockpitStore.selectThread(threadId)
-            }
-            onArchiveThread={(threadId) =>
-              void cockpitStore.archiveThread(threadId, true)
-            }
-            subNavIndex={subNavIndex}
-            onSelectSubNav={setSubNavIndex}
           />
+          {state.activeInlineView !== "app" && (
+            <Sidebar
+              activeInlineView={state.activeInlineView}
+              workspaces={workspaceOptions}
+              activeWorkspaceId={activeWorkspaceId}
+              localStatus={state.localStatus}
+              threads={activeThreads}
+              activeThreadId={activeThreadId}
+              creatingThread={createBusy}
+              activeTurnsCount={state.activeTurnsCount}
+              keepAwakeActive={state.keepAwakeActive}
+              onOpenSearch={() => setShowSearch(true)}
+              onCreateThread={() => {
+                const firstAvailable = providers.find(
+                  (p) => state.providerHealthById[p.id]?.available !== false,
+                );
+                const firstProviderId = firstAvailable?.id ?? providers[0]?.id;
+                void cockpitStore.createThread({
+                  workspaceConnectionId: activeWorkspaceId,
+                  ...(firstProviderId ? { providerId: firstProviderId } : {}),
+                });
+              }}
+              onSelectThread={(threadId) =>
+                void cockpitStore.selectThread(threadId)
+              }
+              onArchiveThread={(threadId) =>
+                void cockpitStore.archiveThread(threadId, true)
+              }
+              subNavIndex={subNavIndex}
+              onSelectSubNav={setSubNavIndex}
+            />
+          )}
         </div>
       </div>
 
@@ -659,6 +788,19 @@ export function App() {
             }}
           />
         </>
+      ) : state.activeInlineView === "app" ? (
+        <AppViewport
+          inTauri={inTauri}
+          activeWorkspaceId={activeWorkspaceId}
+          localStatus={state.localStatus}
+          localStartBusy={state.operationsByKey["local:start"]?.busy ?? false}
+          oauthFlow={state.oauthFlow}
+          onBoundsChange={setAppBounds}
+          onLaunchOAuth={handleLaunchOAuth}
+          onCancelOAuth={handleCancelOAuth}
+          onPasteTokenManually={handlePasteTokenManually}
+          onStartLocal={() => void cockpitStore.startLocalMode()}
+        />
       ) : state.activeInlineView === "approvals" ? (
         <ApprovalsInlineView
           workspaceName={activeWorkspaceOption.name}
@@ -722,7 +864,7 @@ export function App() {
             onOpenLocalWindow={() =>
               cockpitStore.openWorkspaceRoute("local")
             }
-            onOpenPairModal={() => setShowPairModal(true)}
+            onOpenPairModal={() => openPairModal("oauth")}
             onOpenMoveToCloud={() => setShowMoveToCloud(true)}
             onOpenWorkspaceWindow={(wsId) =>
               cockpitStore.openWorkspaceRoute(wsId)
@@ -799,84 +941,22 @@ export function App() {
           </div>
         )}
 
-      {showPairModal && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="pair-workspace-title"
-        >
-          <div className="modal-card">
-            <div
-              className="actions-inline"
-              style={{ justifyContent: "space-between", marginBottom: 12 }}
-            >
-              <h2 id="pair-workspace-title" style={{ margin: 0 }}>
-                Pair Cloud Workspace
-              </h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowPairModal(false)}
-              >
-                Close
-              </button>
-            </div>
-            <form
-              className="row-list"
-              onSubmit={(e) => void handlePairSubmit(e)}
-            >
-              <label className="field-label">
-                Workspace Name
-                <input
-                  type="text"
-                  placeholder="Northstar Studio"
-                  value={pairName}
-                  onChange={(e) => setPairName(e.target.value)}
-                  required
-                />
-              </label>
-              <label className="field-label">
-                Workspace URL
-                <input
-                  type="url"
-                  placeholder="https://workspace.example.com"
-                  value={pairUrl}
-                  onChange={(e) => setPairUrl(e.target.value)}
-                  required
-                />
-              </label>
-              <label className="field-label">
-                Personal AI Token (stored in OS Keychain)
-                <input
-                  type="password"
-                  placeholder="oe_user_..."
-                  value={pairToken}
-                  onChange={(e) => setPairToken(e.target.value)}
-                  autoComplete="off"
-                  required
-                />
-              </label>
-              <div className="acts">
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setShowPairModal(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn p"
-                  disabled={!inTauri || pairBusy}
-                >
-                  {pairBusy ? "Pairing..." : "Pair workspace"}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
+      <PairWorkspaceModal
+        open={showPairModal}
+        initialMode={pairModalMode}
+        initialBaseUrl={pairInitialUrl}
+        initialName={pairInitialName}
+        inTauri={inTauri}
+        pairBusy={pairBusy}
+        onClose={() => setShowPairModal(false)}
+        onStartOAuth={({ baseUrl, name }) => {
+          cockpitStore.beginOAuthPairing(baseUrl, name);
+        }}
+        onSubmitManualPair={async (input) => {
+          await cockpitStore.pairWorkspace(input);
+          cockpitStore.showToast(`Paired ${input.name}`);
+        }}
+      />
 
       <MoveToCloudModal
         open={showMoveToCloud}
