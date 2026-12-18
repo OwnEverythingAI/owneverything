@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-projects",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "OwnEverything Projects module: persistent projects, tasks and customer onboarding.",
   "license": "Apache-2.0",
   "type": "module",

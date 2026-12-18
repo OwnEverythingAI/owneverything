@@ -2222,7 +2222,7 @@ export class CodexDriver implements ProviderDriver {
           clientInfo: {
             name: "owneverything-desktop",
             title: "OwnEverything Desktop",
-            version: "0.8.1",
+            version: "0.8.2",
           },
           capabilities: { experimentalApi: true },
         });

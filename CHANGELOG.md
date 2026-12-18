@@ -11,6 +11,41 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.8.2] - 2026-12-18
+
+### Added
+
+- **True Single-Rail Desktop shell (ADR 0093 / ADR 0094).** OwnEverything
+  Desktop renders one unified `48px` rail (top `O` workspace switcher, `Threads`,
+  `Home`, dynamically discovered built-in and custom workspace modules, host
+  modules, and bottom `Settings`), hiding the embedded web `.app-rail` on
+  `v0.8.2+` workspaces via `:root[data-oe-desktop-embed="1"]`.
+- **System-browser OAuth 2.1 + PKCE with copyable link and hosted-console
+  continuation.** Desktop pairing opens sign-in in the system default browser
+  with **Open in browser**, **Copy sign-in link**, **Retry sign-in**, and
+  manual token fallback, while `/api/mcp/oauth/authorize` preserves OAuth
+  continuation across hosted-console sign-in via a signed `oe_oauth_return_to`
+  cookie.
+- **Consent-gated, Login-CSRF-proof Desktop WebView session handoff.** Added
+  loopback-only OAuth scope `desktop_session` (advertised in
+  `/.well-known/oauth-authorization-server` and negotiated cleanly with legacy
+  servers), challenge-verifier bound single-use session handoff at
+  `/api/auth/desktop/handoff` + `/api/auth/desktop/exchange`, and
+  `GET /api/auth/desktop/apps` for live member module discovery.
+
+### Security
+
+- **Per-pairing isolated Desktop WebView profiles.** Each pairing rotates a
+  CSPRNG `session_id` mapped to an isolated `profile_identifier` (requiring
+  macOS 14+ `WKWebsiteDataStore(forIdentifier:)`, plus per-pairing
+  `data_directory` on Windows and Linux) and clears browsing data on unpair or
+  re-pair so browser sessions never leak across accounts.
+- **Stateless HMAC-bound OAuth authorization code scopes & clickjacking
+  headers.** Consented scopes survive multi-worker token exchange without a
+  database migration, and OAuth consent pages return `X-Frame-Options: DENY`,
+  `Content-Security-Policy: ... frame-ancestors 'none'`, and
+  `Referrer-Policy: same-origin`.
+
 ## [0.8.1] - 2026-12-18
 
 ### Added
