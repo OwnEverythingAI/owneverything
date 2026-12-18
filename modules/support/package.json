@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-support",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "OwnEverything Support module: customer support tickets, an email conversation with the customer, internal notes and configurable intake.",
   "license": "Apache-2.0",
   "type": "module",

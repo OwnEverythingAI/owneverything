@@ -11,6 +11,34 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.8.1] - 2026-12-18
+
+### Added
+
+- **RFC 5322 `From` display names for Capture DOI and Broadcasts.** Resend
+  outbound email formatting now supports optional sender display names in
+  Capture confirmation emails (`defaultConfirmationFromName`) and Broadcasts
+  campaigns (`defaultFromName` / per-campaign `fromName`).
+- **Broadcasts Senders management UI.** Added a `Senders` tab under Broadcasts
+  so workspace owners can register dedicated-subdomain bulk senders, trigger
+  SPF/DKIM/DMARC/MX DNS preflight checks, and inspect per-record verification
+  status directly in the browser.
+
+### Fixed
+
+- **Resend `send.<domain>` DNS preflight verification.** Extended DNS preflight
+  to support Resend's standard custom MAIL FROM layout (`send.<domain>` SPF and
+  MX records with default `resend` DKIM selector) while continuing to reject
+  permissive `+all` SPF policies, missing MAIL FROM MX records, and transient
+  apex DNS failures.
+- **Fail-fast unverified Broadcasts sender guard.** `broadcasts.campaign.send`,
+  `schedule`, and `resume` now reject with `CONFLICT` when no registered and
+  DNS-verified `broadcast_bulk` sender exists for the campaign's sending
+  address, instead of transitioning the campaign to `sent` with `sentCount: 0`.
+- **Desktop sidecar test reliability and parallel PR CI.** Eliminated non-atomic
+  state-file and lease-renewal races in the Phase 4 desktop sidecar test and
+  parallelized PR CI jobs across dedicated runners.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

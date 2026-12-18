@@ -1267,7 +1267,7 @@ export class GeminiAcpDriver implements ProviderDriver {
       try {
         const initRes = await connection.initialize({
           protocolVersion: PROTOCOL_VERSION,
-          clientInfo: { name: "owneverything-desktop", version: "0.8.0" },
+          clientInfo: { name: "owneverything-desktop", version: "0.8.1" },
           clientCapabilities: {
             fs: { readTextFile: false, writeTextFile: false },
             terminal: false,
