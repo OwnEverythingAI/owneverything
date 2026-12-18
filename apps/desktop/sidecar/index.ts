@@ -1772,20 +1772,41 @@ async function main(): Promise<void> {
           pendingOfflineRefreshes.delete("local");
           runner.setLocalWorkspace(null);
           gateway?.revokeConnectionSessions("local");
-          if (connectionRegistry) {
-            await connectionRegistry.markOffline("local", { clearToken: true });
-          } else if (store) {
-            const existingLocal = await store.getConnection("local");
-            if (existingLocal) {
-              await store.upsertConnection({
-                ...existingLocal,
-                status: "offline",
-                updatedAt: new Date().toISOString(),
-              });
+          try {
+            if (connectionRegistry) {
+              await connectionRegistry
+                .markOffline("local", { clearToken: true })
+                .catch((err) => {
+                  logDiagnostic(
+                    `Failed to persist local offline state during stop: ${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                  );
+                });
+            } else if (store) {
+              const existingLocal = await store
+                .getConnection("local")
+                .catch(() => null);
+              if (existingLocal) {
+                await store
+                  .upsertConnection({
+                    ...existingLocal,
+                    status: "offline",
+                    updatedAt: new Date().toISOString(),
+                  })
+                  .catch((err) => {
+                    logDiagnostic(
+                      `Failed to persist local offline state during stop: ${
+                        err instanceof Error ? err.message : String(err)
+                      }`,
+                    );
+                  });
+              }
             }
+          } finally {
+            await localRuntime.stop();
+            await sessionPool?.evictByConnection("local").catch(() => {});
           }
-          await localRuntime.stop();
-          await sessionPool?.evictByConnection("local").catch(() => {});
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -1806,13 +1827,22 @@ async function main(): Promise<void> {
               pendingOfflineRefreshes.delete("local");
               runner.setLocalWorkspace(null);
               gateway?.revokeConnectionSessions("local");
-              if (connectionRegistry) {
-                await connectionRegistry.markOffline("local", {
-                  clearToken: true,
-                });
+              try {
+                if (connectionRegistry) {
+                  await connectionRegistry
+                    .markOffline("local", { clearToken: true })
+                    .catch((err) => {
+                      logDiagnostic(
+                        `Failed to persist local offline state during migration: ${
+                          err instanceof Error ? err.message : String(err)
+                        }`,
+                      );
+                    });
+                }
+              } finally {
+                await localRuntime.stop();
+                await sessionPool?.evictByConnection("local").catch(() => {});
               }
-              await localRuntime.stop();
-              await sessionPool?.evictByConnection("local").catch(() => {});
             },
             onProgress(step, message) {
               emit({

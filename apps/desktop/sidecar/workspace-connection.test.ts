@@ -1244,6 +1244,40 @@ describe("WorkspaceConnectionRegistry", () => {
       const beforeRefreshRequests = requestCount;
       await registry.refreshConnection("local");
       assert.equal(requestCount, beforeRefreshRequests);
+
+      // 6. Rejected SQLite persistence during markOffline still clears in-memory credentials first
+      const failingStore = {
+        getConnection: async () => null,
+        listConnections: async () => [],
+        upsertConnection: async () => {
+          throw new Error("SQLITE_BUSY");
+        },
+      } as unknown as ThreadStore;
+      const failReg = new WorkspaceConnectionRegistry({ store: failingStore });
+      aBehavior = "offline";
+      bDefer = false;
+      await assert.rejects(
+        () =>
+          failReg.connectLocal({
+            baseUrl: server.baseUrl,
+            personalToken: "oe_user_b",
+            installationId: "inst-fail-db",
+          }),
+        /SQLITE_BUSY/,
+      );
+      assert.equal(failReg.getToken("local"), "oe_user_b");
+      let stoppedRuntime = false;
+      try {
+        await failReg
+          .markOffline("local", { clearToken: true })
+          .catch(() => {});
+      } finally {
+        stoppedRuntime = true;
+      }
+      assert.equal(stoppedRuntime, true);
+      assert.equal(failReg.getConnection("local")?.status, "offline");
+      assert.equal(failReg.getToken("local"), null);
+      assert.equal(failReg.getClient("local"), null);
     } finally {
       await server.close();
       await store.close();
