@@ -109,3 +109,163 @@ jobs:
           done
           docker logs owneverything-ci-app
           exit 1
+
+  desktop-macos-smoke:
+    name: Desktop macOS packaged smoke
+    runs-on: macos-latest
+    timeout-minutes: 25
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "apps/desktop/src-tauri"
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Fetch and verify embedded PG17 and Node 24 runtimes
+        run: |
+          node apps/desktop/scripts/fetch-postgres-17.mjs
+          node apps/desktop/scripts/fetch-postgres-17.mjs --check --require-installed
+          node apps/desktop/scripts/fetch-node-runtime.mjs
+          node apps/desktop/scripts/fetch-node-runtime.mjs --check --require-installed
+      - name: Build desktop, sidecar, and local web assets
+        run: |
+          pnpm --filter @owneverything/desktop typecheck
+          pnpm --filter @owneverything/desktop build
+          pnpm --filter @owneverything/desktop build:local-web
+          pnpm --filter @owneverything/desktop test
+      - name: Run Rust unit and IPC policy tests
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Build unsigned macOS .app bundle
+        run: pnpm --dir apps/desktop dlx @tauri-apps/cli@2.13.1 build --bundles app --no-sign
+      - name: Audit packaged Mach-O dependencies
+        run: |
+          set -euo pipefail
+          APP_SRC="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app"
+          PG_DIR="$APP_SRC/Contents/Resources/postgres/17"
+          for target in "$PG_DIR/bin/"* "$PG_DIR/lib/"*.dylib; do
+            [ -f "$target" ] || continue
+            echo "Auditing $target"
+            if otool -L "$target" | grep -E '(/opt/homebrew/|/usr/local/|/Users/runner/)'; then
+              echo "::error::Forbidden absolute Mach-O dependency in $target"
+              exit 1
+            fi
+          done
+      - name: Smoke test packaged .app on clean PATH
+        run: |
+          set -euo pipefail
+          TMP_ROOT="$(mktemp -d)"
+          PG_DATA="$TMP_ROOT/pgdata"
+          PG_SOCK="$TMP_ROOT/pgsock"
+          PG_PW="$TMP_ROOT/pgpw"
+          SERVER_PID=""
+          cleanup() {
+            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" >/dev/null 2>&1 || true; fi
+            if [ -n "${APP_DST:-}" ] && [ -x "${APP_DST}/Contents/Resources/postgres/17/bin/pg_ctl" ] && [ -d "$PG_DATA" ]; then
+              "${APP_DST}/Contents/Resources/postgres/17/bin/pg_ctl" -D "$PG_DATA" -m immediate stop >/dev/null 2>&1 || true
+            fi
+            rm -rf "$TMP_ROOT"
+          }
+          trap cleanup EXIT
+          TMP_HOME="$TMP_ROOT/home"
+          TMP_DATA="$TMP_ROOT/data"
+          mkdir -p "$TMP_HOME" "$TMP_DATA" "$PG_SOCK"
+          APP_SRC="apps/desktop/src-tauri/target/release/bundle/macos/OwnEverything Desktop.app"
+          APP_DST="$TMP_ROOT/OwnEverything Desktop.app"
+          cp -R "$APP_SRC" "$APP_DST"
+          test -x "$APP_DST/Contents/MacOS/owneverything-desktop"
+          test -x "$APP_DST/Contents/MacOS/node"
+          test -f "$APP_DST/Contents/Resources/sidecar/index.mjs"
+          test -f "$APP_DST/Contents/Resources/web/.output/server/index.mjs"
+          test -f "$APP_DST/Contents/Resources/web/.output-migrate/migrate.mjs"
+          test -f "$APP_DST/Contents/Resources/web/.output-migrate/migrations/core/meta/_journal.json"
+
+          SMOKE_OUT="$(
+            env -i \
+              HOME="$TMP_HOME" \
+              PATH="/usr/bin:/bin" \
+              OWNEVERYTHING_DESKTOP_DATA_DIR="$TMP_DATA" \
+              OWNEVERYTHING_SMOKE_CHECK=1 \
+              "$APP_DST/Contents/MacOS/owneverything-desktop"
+          )"
+          echo "$SMOKE_OUT"
+          printf '%s' "$SMOKE_OUT" | "$APP_DST/Contents/MacOS/node" -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (data.ok !== true) process.exit(1);
+            if (!String(data.nodeBin || "").includes("Contents/MacOS/node")) process.exit(1);
+            if (!String(data.localWebRoot || "").includes("Contents/Resources/web")) process.exit(1);
+          '
+
+          # Verify bundled PG17 + bundled Node + bundled local web server boot on clean PATH
+          PG_BIN="$APP_DST/Contents/Resources/postgres/17/bin"
+          NODE_BIN="$APP_DST/Contents/MacOS/node"
+          WEB_ROOT="$APP_DST/Contents/Resources/web"
+          PG_PORT="$("$NODE_BIN" -e 'const n=require("node:net");const s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+          WEB_PORT="$("$NODE_BIN" -e 'const n=require("node:net");const s=n.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close();});')"
+          printf '%s' 'smoke-pg-pass-123' > "$PG_PW"
+          chmod 600 "$PG_PW"
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" LC_ALL=C LANG=C \
+            "$PG_BIN/initdb" -D "$PG_DATA" -U owneverything --auth=scram-sha-256 --pwfile="$PG_PW" -E UTF8 --locale=C
+          env -i HOME="$TMP_HOME" PATH="/usr/bin:/bin" LC_ALL=C LANG=C \
+            "$PG_BIN/pg_ctl" -D "$PG_DATA" -l "$TMP_ROOT/pg.log" \
+            -o "-k $PG_SOCK -p $PG_PORT -h 127.0.0.1" -w start
+
+          DB_URL="postgres://owneverything:smoke-pg-pass-123@127.0.0.1:${PG_PORT}/postgres"
+          AUTH_SECRET="$(openssl rand -hex 32)"
+          ENC_KEY="$(openssl rand -base64 32)"
+
+          env -i \
+            HOME="$TMP_HOME" \
+            PATH="/usr/bin:/bin" \
+            DATABASE_URL="$DB_URL" \
+            OWNEVERYTHING_AUTH_MODE=local \
+            OWNEVERYTHING_PUBLIC_URL="http://127.0.0.1:${WEB_PORT}" \
+            OWNEVERYTHING_ORGANIZATION_ID=local \
+            OWNEVERYTHING_AUTH_SECRET="$AUTH_SECRET" \
+            OWNEVERYTHING_MIGRATIONS_DIR="$WEB_ROOT/.output-migrate/migrations" \
+            "$NODE_BIN" "$WEB_ROOT/.output-migrate/migrate.mjs"
+
+          env -i \
+            HOME="$TMP_HOME" \
+            PATH="/usr/bin:/bin" \
+            NODE_ENV=production \
+            HOST=127.0.0.1 \
+            PORT="$WEB_PORT" \
+            NITRO_HOST=127.0.0.1 \
+            NITRO_PORT="$WEB_PORT" \
+            DATABASE_URL="$DB_URL" \
+            OWNEVERYTHING_AUTH_MODE=local \
+            OWNEVERYTHING_PUBLIC_URL="http://127.0.0.1:${WEB_PORT}" \
+            OWNEVERYTHING_ORGANIZATION_ID=local \
+            OWNEVERYTHING_AUTH_SECRET="$AUTH_SECRET" \
+            OWNEVERYTHING_AGENT_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_APP_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_CONNECTION_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_INBOX_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_OPS_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY="$ENC_KEY" \
+            OWNEVERYTHING_EMBEDDED_WORKER=1 \
+            "$NODE_BIN" "$WEB_ROOT/.output/server/index.mjs" >"$TMP_ROOT/web.log" 2>&1 &
+          SERVER_PID="$!"
+
+          HEALTH_OK=0
+          for _ in $(seq 1 40); do
+            if curl -fsS "http://127.0.0.1:${WEB_PORT}/api/health" | grep -q '"database":"ok"'; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            cat "$TMP_ROOT/pg.log" || true
+            cat "$TMP_ROOT/web.log" || true
+            exit 1
+          fi

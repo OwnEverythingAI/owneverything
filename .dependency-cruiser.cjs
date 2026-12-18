@@ -139,6 +139,9 @@ module.exports = {
   ],
   options: {
     doNotFollow: { path: 'node_modules' },
+    exclude: {
+      path: '(^|/)(\\.output|\\.output-migrate|dist-local-web|dist-sidecar|src-tauri/target|dist)(/|$)',
+    },
     tsPreCompilationDeps: true,
     tsConfig: { fileName: 'tsconfig.base.json' },
     enhancedResolveOptions: {
