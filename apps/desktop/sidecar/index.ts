@@ -155,6 +155,22 @@ async function main(): Promise<void> {
     return ls.origin.replace(/\/+$/, "") === baseUrl.replace(/\/+$/, "");
   };
 
+  const refreshConnectionIfEligible = async (id: string) => {
+    if (!connectionRegistry) return null;
+    const entry = connectionRegistry.getConnection(id);
+    if (
+      id === "local" &&
+      entry &&
+      !isManagedLocalRunningForOrigin(entry.baseUrl)
+    ) {
+      if (entry.status !== "offline" || connectionRegistry.getToken("local")) {
+        await connectionRegistry.markOffline("local", { clearToken: true });
+      }
+      return connectionRegistry.getConnection("local") ?? null;
+    }
+    return connectionRegistry.refreshConnection(id);
+  };
+
   const refreshOfflineConnection = (wsId: string) => {
     if (!connectionRegistry) return Promise.resolve(null);
     const current = connectionRegistry.getConnection(wsId);
@@ -207,8 +223,20 @@ async function main(): Promise<void> {
         });
       },
       onSyncState(payload) {
-        if (payload.connected) {
-          void refreshOfflineConnection(payload.workspaceId);
+        const wasOfflineInRegistry =
+          payload.connected &&
+          connectionRegistry?.getConnection(payload.workspaceId)?.status ===
+            "offline";
+        if (wasOfflineInRegistry) {
+          void refreshOfflineConnection(payload.workspaceId).then((rec) => {
+            if (rec?.status === "connected") {
+              emit({
+                type: "event",
+                event: "sync_state",
+                payload: { ...payload, connected: true },
+              });
+            }
+          });
         }
         emit({
           type: "event",
@@ -302,7 +330,12 @@ async function main(): Promise<void> {
     if (!connectionRegistry) return;
     const conn = connectionRegistry.getConnection("local");
     const token = connectionRegistry.getToken("local");
-    if (conn && conn.status === "connected" && token) {
+    if (
+      conn &&
+      conn.status === "connected" &&
+      token &&
+      isManagedLocalRunningForOrigin(conn.baseUrl)
+    ) {
       knownWorkspaceIds.add("local");
       runner.setLocalWorkspace({
         id: "local",
@@ -663,7 +696,7 @@ async function main(): Promise<void> {
           if (connectionRegistry) {
             const conns = connectionRegistry.listConnections();
             await Promise.allSettled(
-              conns.map((c) => connectionRegistry!.refreshConnection(c.id)),
+              conns.map((c) => refreshConnectionIfEligible(c.id)),
             );
             registerLocalWithRunner();
           }
@@ -800,23 +833,12 @@ async function main(): Promise<void> {
         case "connection.refresh": {
           const params = (cmd.params ?? {}) as { readonly connectionId?: string };
           if (connectionRegistry) {
-            const refreshIfEligible = async (id: string) => {
-              const entry = connectionRegistry?.getConnection(id);
-              if (
-                id === "local" &&
-                entry &&
-                !isManagedLocalRunningForOrigin(entry.baseUrl)
-              ) {
-                return;
-              }
-              await connectionRegistry?.refreshConnection(id);
-            };
             if (params.connectionId) {
-              await refreshIfEligible(params.connectionId);
+              await refreshConnectionIfEligible(params.connectionId);
             } else {
               const conns = connectionRegistry.listConnections();
               await Promise.allSettled(
-                conns.map((c) => refreshIfEligible(c.id)),
+                conns.map((c) => refreshConnectionIfEligible(c.id)),
               );
             }
           }
@@ -1746,7 +1768,19 @@ async function main(): Promise<void> {
           >;
           const { migrateLocalToCloud } = await import("./cloud-migration.ts");
           const result = await migrateLocalToCloud(c.params, {
-            stopLocalRuntime: () => localRuntime.stop(),
+            stopLocalRuntime: async () => {
+              knownWorkspaceIds.delete("local");
+              pendingOfflineRefreshes.delete("local");
+              runner.setLocalWorkspace(null);
+              await localRuntime.stop();
+              await sessionPool?.evictByConnection("local").catch(() => {});
+              gateway?.revokeConnectionSessions("local");
+              if (connectionRegistry) {
+                await connectionRegistry.markOffline("local", {
+                  clearToken: true,
+                });
+              }
+            },
             onProgress(step, message) {
               emit({
                 type: "event",
@@ -1841,7 +1875,9 @@ async function main(): Promise<void> {
           const localAllowed =
             wsId !== "local" ||
             (conn !== null && isManagedLocalRunningForOrigin(conn.baseUrl));
+          let attempted = false;
           if (conn && conn.status === "connected" && token && localAllowed) {
+            attempted = true;
             try {
               const res = await fetchDesktopEnabledApps({
                 baseUrl: conn.baseUrl,
@@ -1852,7 +1888,8 @@ async function main(): Promise<void> {
                 customModules = res.customModules;
               }
             } catch {
-              // Best-effort lookup; fall back below.
+              // Transient network/server failure; allow retry on next recovery.
+              attempted = false;
             }
           }
           emit({
@@ -1863,6 +1900,8 @@ async function main(): Promise<void> {
               workspaceId: wsId,
               enabledApps,
               customModules,
+              attempted,
+              connectionStatus: conn?.status ?? null,
             },
           });
           break;

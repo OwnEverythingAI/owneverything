@@ -3980,4 +3980,122 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("retries enabledApps after a failed offline recovery and reconciles connectionsById status to connected", async () => {
+    let calls = 0;
+    let recovered = false;
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_recover",
+                kind: "paired",
+                name: "Recover HQ",
+                baseUrl: "https://recover.example.com",
+                installationId: "i_rec",
+                memberId: "m_rec",
+                memberRole: "owner",
+                generation: 1,
+                status: "offline",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          calls += 1;
+          if (!recovered) {
+            return {
+              workspaceId: "ws_recover",
+              enabledApps: null,
+              customModules: [],
+              attempted: false,
+              connectionStatus: "offline",
+            };
+          }
+          return {
+            workspaceId: "ws_recover",
+            enabledApps: ["projects", "documents", "crm", "inbox"],
+            customModules: [],
+            attempted: true,
+            connectionStatus: "connected",
+          };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_recover",
+            name: "Recover HQ",
+            baseUrl: "https://recover.example.com",
+            hasToken: true,
+            connected: false,
+            lastSyncAt: null,
+            lastError: "offline",
+          },
+        ],
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+      assert.equal(calls, 1);
+
+      // First connected event arrives while registry recovery still fails (attempted: false)
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:01:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 2);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+      assert.equal(
+        store.getSnapshot().enabledAppsByWorkspace["ws_recover"],
+        undefined,
+      );
+
+      // Registry recovers -> subsequent connected event retries, updates connectionsById AND enabledApps
+      recovered = true;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:02:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 3);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "connected",
+      );
+      assert.deepEqual(
+        store.getSnapshot().enabledAppsByWorkspace["ws_recover"],
+        ["projects", "documents", "crm", "inbox"],
+      );
+
+      // Subsequent steady-state heartbeats do not re-query
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:03:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 3);
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

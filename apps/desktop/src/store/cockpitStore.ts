@@ -1413,28 +1413,61 @@ export function createCockpitStore(
           workspaceId?: string;
           enabledApps?: readonly string[] | null;
           customModules?: readonly CustomModuleNavEntry[] | null;
+          attempted?: boolean;
+          connectionStatus?: WorkspaceConnection["status"] | null;
         }>("workspace.enabledApps", { workspaceId });
         if (enabledAppsSeqByWorkspace.get(workspaceId) !== reqSeq) {
           return;
         }
-        if (Array.isArray(res?.enabledApps)) {
-          const nextEnabled = res.enabledApps;
-          const nextCustom = Array.isArray(res.customModules)
+        if (res?.attempted === false) {
+          attemptedEnabledAppsWhenConnected.delete(workspaceId);
+        }
+        const recoveredStatus = res?.connectionStatus ?? null;
+        const hasApps = Array.isArray(res?.enabledApps);
+        if (hasApps || recoveredStatus) {
+          const nextEnabled = hasApps ? res!.enabledApps! : null;
+          const nextCustom = Array.isArray(res?.customModules)
             ? res.customModules
             : [];
-          setState((prev) => ({
-            ...prev,
-            enabledAppsByWorkspace: {
-              ...prev.enabledAppsByWorkspace,
-              [workspaceId]: nextEnabled,
-            },
-            customModulesByWorkspace: {
-              ...prev.customModulesByWorkspace,
-              [workspaceId]: nextCustom,
-            },
-          }));
+          setState((prev) => {
+            const existingConn = prev.connectionsById[workspaceId];
+            const shouldUpdateConn =
+              Boolean(existingConn) &&
+              recoveredStatus !== null &&
+              existingConn!.status !== recoveredStatus;
+            if (!hasApps && !shouldUpdateConn) {
+              return prev;
+            }
+            return {
+              ...prev,
+              ...(shouldUpdateConn
+                ? {
+                    connectionsById: {
+                      ...prev.connectionsById,
+                      [workspaceId]: {
+                        ...existingConn!,
+                        status: recoveredStatus!,
+                      },
+                    },
+                  }
+                : {}),
+              ...(hasApps && nextEnabled
+                ? {
+                    enabledAppsByWorkspace: {
+                      ...prev.enabledAppsByWorkspace,
+                      [workspaceId]: nextEnabled,
+                    },
+                    customModulesByWorkspace: {
+                      ...prev.customModulesByWorkspace,
+                      [workspaceId]: nextCustom,
+                    },
+                  }
+                : {}),
+            };
+          });
         }
       } catch {
+        attemptedEnabledAppsWhenConnected.delete(workspaceId);
         // Non-fatal: rail gracefully falls back to starter modules.
       }
     },
