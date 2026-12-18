@@ -3299,6 +3299,34 @@ describe("cockpitStore", () => {
         });
         assert.equal(storeCommitRace.getSnapshot().oauthFlow, null);
         assert.equal(storeCommitRace.getSnapshot().activeWorkspaceId, "ws_committed");
+
+        // Regression: a delayed `completed` event from flow A must reconcile workspace A
+        // without clobbering a newer `preparing` flow B that does not have a flowId yet.
+        storeCommitRace.beginOAuthPairing("https://flow-b.example.com", "Flow B");
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "preparing");
+        await storeCommitRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_old_a",
+          baseUrl: "https://flow-a.example.com",
+          workspace: {
+            id: "ws_old_a",
+            name: "Flow A",
+            baseUrl: "https://flow-a.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        });
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "preparing");
+        assert.equal(
+          storeCommitRace.getSnapshot().oauthFlow?.baseUrl,
+          "https://flow-b.example.com",
+        );
+        assert.equal(
+          storeCommitRace.getSnapshot().workspacesById["ws_old_a"]?.name,
+          "Flow A",
+        );
       } finally {
         storeCommitRace._disposeTimers();
       }

@@ -3439,8 +3439,71 @@ export function createCockpitStore(
       event: OAuthPairingStateEvent,
     ): Promise<void> {
       const current = state.oauthFlow;
-      if (!current && event.status !== "completed") return;
-      if (current?.flowId && current.flowId !== event.flowId) {
+      if (event.status === "completed") {
+        const ws = event.workspace;
+        const belongsToNewerFlow =
+          current !== null &&
+          (current.flowId !== event.flowId ||
+            (current.status === "preparing" && !current.flowId));
+        if (belongsToNewerFlow) {
+          // A newer OAuth flow B is already active; reconcile the older committed
+          // workspace into state without clobbering flow B or stealing focus.
+          if (ws) {
+            setState((prev) => ({
+              ...prev,
+              workspacesById: {
+                ...prev.workspacesById,
+                [ws.id]: ws,
+              },
+              workspaceOrder: prev.workspaceOrder.includes(ws.id)
+                ? prev.workspaceOrder
+                : [...prev.workspaceOrder, ws.id],
+            }));
+            actions.showToast(`Signed in to ${ws.name}`);
+            void actions.refreshConnections();
+          }
+          return;
+        }
+        oauthStartInFlight = false;
+        const gen = oauthGeneration;
+        setState((prev) => ({
+          ...prev,
+          oauthFlow: null,
+          activeInlineView: "app",
+          pendingAppRoute: null,
+          ...(ws
+            ? {
+                activeAppModuleByWorkspace: {
+                  ...prev.activeAppModuleByWorkspace,
+                  [ws.id]: "home",
+                },
+                workspacesById: {
+                  ...prev.workspacesById,
+                  [ws.id]: ws,
+                },
+                workspaceOrder: prev.workspaceOrder.includes(ws.id)
+                  ? prev.workspaceOrder
+                  : [...prev.workspaceOrder, ws.id],
+                ...applyWorkspaceSwitchSlice(prev, ws.id),
+              }
+            : {}),
+        }));
+        if (ws) {
+          actions.showToast(`Signed in to ${ws.name}`);
+        }
+        await actions.refreshConnections();
+        if (ws && gen === oauthGeneration && state.activeWorkspaceId === ws.id) {
+          await Promise.allSettled([
+            actions.refreshThreads(ws.id),
+            actions.refreshOperationalLists(ws.id),
+            actions.refreshWorkspaceEnabledApps(ws.id),
+          ]);
+        }
+        return;
+      }
+
+      if (!current) return;
+      if (current.flowId && current.flowId !== event.flowId) {
         return;
       }
 
@@ -3491,45 +3554,6 @@ export function createCockpitStore(
             : prev,
         );
         return;
-      }
-
-      if (event.status === "completed") {
-        oauthStartInFlight = false;
-        const gen = oauthGeneration;
-        const ws = event.workspace;
-        setState((prev) => ({
-          ...prev,
-          oauthFlow: null,
-          activeInlineView: "app",
-          pendingAppRoute: null,
-          ...(ws
-            ? {
-                activeAppModuleByWorkspace: {
-                  ...prev.activeAppModuleByWorkspace,
-                  [ws.id]: "home",
-                },
-                workspacesById: {
-                  ...prev.workspacesById,
-                  [ws.id]: ws,
-                },
-                workspaceOrder: prev.workspaceOrder.includes(ws.id)
-                  ? prev.workspaceOrder
-                  : [...prev.workspaceOrder, ws.id],
-                ...applyWorkspaceSwitchSlice(prev, ws.id),
-              }
-            : {}),
-        }));
-        if (ws) {
-          actions.showToast(`Signed in to ${ws.name}`);
-        }
-        await actions.refreshConnections();
-        if (ws && gen === oauthGeneration && state.activeWorkspaceId === ws.id) {
-          await Promise.allSettled([
-            actions.refreshThreads(ws.id),
-            actions.refreshOperationalLists(ws.id),
-            actions.refreshWorkspaceEnabledApps(ws.id),
-          ]);
-        }
       }
     },
 

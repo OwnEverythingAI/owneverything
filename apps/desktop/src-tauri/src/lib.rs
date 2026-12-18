@@ -2728,12 +2728,6 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
     let ws_origin = normalize_paired_origin(raw_workspace_url)?;
     let workspace_url = ws_origin.as_str().trim_end_matches('/').to_string();
 
-    set_paired_workspace_token(
-        state.token_store.as_ref(),
-        &migrated_ws_id,
-        &personal_token,
-    )?;
-
     {
         let _inline_guard = state
             .inline_view_lock
@@ -2744,6 +2738,18 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
             .config
             .lock()
             .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        if let Some(existing) = cfg.workspaces.iter().find(|w| w.id == migrated_ws_id)
+            && existing.base_url != workspace_url
+        {
+            return Err(format!(
+                "Migrated workspace id '{migrated_ws_id}' conflicts with existing paired workspace origin"
+            ));
+        }
+        set_paired_workspace_token(
+            state.token_store.as_ref(),
+            &migrated_ws_id,
+            &personal_token,
+        )?;
         if let Some(existing) = cfg.workspaces.iter_mut().find(|w| w.id == migrated_ws_id) {
             existing.name = workspace_name;
             existing.base_url = workspace_url.clone();
@@ -2759,6 +2765,10 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
             });
         }
         save_config(&state.config_path, &cfg)?;
+        drop(cfg);
+        if let Ok(mut pending) = state.pending_handoffs.lock() {
+            pending.remove(&migrated_ws_id);
+        }
         close_workspace_child_webview_locked(
             &app,
             &state,
