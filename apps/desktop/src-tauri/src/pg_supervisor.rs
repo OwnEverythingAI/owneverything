@@ -48,6 +48,7 @@ impl Default for LocalModeConfig {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesktopRunEventKind {
+    WindowClose,
     ExitRequested,
     Exit,
     Other,
@@ -63,18 +64,19 @@ pub enum DesktopLifecycleAction {
 
 pub fn evaluate_run_event_policy(
     event: DesktopRunEventKind,
-    local_mode_active: bool,
+    keep_alive_in_tray: bool,
     explicit_quit: bool,
     tray_available: bool,
 ) -> DesktopLifecycleAction {
     match event {
-        DesktopRunEventKind::ExitRequested => {
-            if local_mode_active && !explicit_quit && tray_available {
+        DesktopRunEventKind::WindowClose => {
+            if keep_alive_in_tray && !explicit_quit && tray_available {
                 DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
             } else {
                 DesktopLifecycleAction::AllowDefaultExit
             }
         }
+        DesktopRunEventKind::ExitRequested => DesktopLifecycleAction::AllowDefaultExit,
         DesktopRunEventKind::Exit => DesktopLifecycleAction::ShutdownLocalAndSidecar,
         DesktopRunEventKind::Other => DesktopLifecycleAction::NoOp,
     }
@@ -1004,20 +1006,25 @@ mod tests {
     #[test]
     fn run_event_lifecycle_keeps_local_pg_alive_on_window_close_and_stops_on_exit() {
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false, true),
+            evaluate_run_event_policy(DesktopRunEventKind::WindowClose, true, false, true),
             DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
         );
-        // When tray is unavailable, ExitRequested must allow exit so local PG shuts down cleanly
+        // When tray is unavailable, WindowClose must allow exit so local PG shuts down cleanly
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false, false),
+            evaluate_run_event_policy(DesktopRunEventKind::WindowClose, true, false, false),
             DesktopLifecycleAction::AllowDefaultExit
         );
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, true, true),
+            evaluate_run_event_policy(DesktopRunEventKind::WindowClose, true, true, true),
             DesktopLifecycleAction::AllowDefaultExit
         );
         assert_eq!(
-            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, false, false, true),
+            evaluate_run_event_policy(DesktopRunEventKind::WindowClose, false, false, true),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+        // Cmd+Q / Dock Quit (ExitRequested) must ALWAYS allow exit even when tray is active
+        assert_eq!(
+            evaluate_run_event_policy(DesktopRunEventKind::ExitRequested, true, false, true),
             DesktopLifecycleAction::AllowDefaultExit
         );
         assert_eq!(

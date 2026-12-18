@@ -46,6 +46,23 @@ pub fn paired_token_key(workspace_id: &str) -> Result<String, String> {
 }
 
 #[allow(dead_code)]
+pub const ALLOWED_BYOK_PROVIDERS: &[&str] = &["anthropic", "openai", "google"];
+
+#[allow(dead_code)]
+pub fn validate_allowed_byok_provider_id(provider_id: &str) -> Result<&'static str, String> {
+    ALLOWED_BYOK_PROVIDERS
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == provider_id)
+        .ok_or_else(|| {
+            format!(
+                "Unsupported BYOK provider '{provider_id}' (expected one of: {})",
+                ALLOWED_BYOK_PROVIDERS.join(", ")
+            )
+        })
+}
+
+#[allow(dead_code)]
 pub fn validate_byok_provider_id(provider_id: &str) -> Result<&str, String> {
     if provider_id.is_empty() || provider_id.len() > 64 {
         return Err("BYOK provider ID must be 1..=64 characters".to_string());
@@ -455,6 +472,9 @@ pub fn set_byok_credential(
     if trimmed.is_empty() {
         return Err("BYOK credential must not be empty".to_string());
     }
+    if trimmed.chars().any(char::is_control) {
+        return Err("BYOK credential must not contain control characters".to_string());
+    }
     let key = byok_credential_key(provider_id)?;
     store.set_token(&key, trimmed)
 }
@@ -728,5 +748,33 @@ mod tests {
         assert_eq!(loaded.expose(), "sk-test-12345");
         delete_byok_credential(&store, "openai").unwrap();
         assert!(get_byok_credential(&store, "openai").unwrap().is_none());
+
+        // Control chars / newlines inside secrets are rejected
+        assert!(set_byok_credential(&store, "openai", "sk-test\n12345").is_err());
+        assert!(set_byok_credential(&store, "openai", "sk-test\012345").is_err());
+    }
+
+    #[test]
+    fn allowed_byok_providers_are_strictly_scoped() {
+        use super::{ALLOWED_BYOK_PROVIDERS, validate_allowed_byok_provider_id};
+
+        assert_eq!(ALLOWED_BYOK_PROVIDERS, &["anthropic", "openai", "google"]);
+        for allowed in ALLOWED_BYOK_PROVIDERS {
+            assert_eq!(validate_allowed_byok_provider_id(allowed).unwrap(), *allowed);
+        }
+        for rejected in [
+            "",
+            "anthropic-2",
+            "gemini_api",
+            "OpenAI",
+            "azure",
+            "openai ",
+            "byok:openai",
+        ] {
+            assert!(
+                validate_allowed_byok_provider_id(rejected).is_err(),
+                "expected unsupported BYOK provider: {rejected}"
+            );
+        }
     }
 }

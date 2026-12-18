@@ -427,6 +427,34 @@ describe("ClaudeCodeDriver", () => {
     assert.equal(folderWriteOutsideDeny.behavior, "deny");
     assert.equal(promptedInFolderWriteDenied, false);
 
+    // Writes under .git/ (case-insensitive) or via an in-folder symlink to .git/hooks MUST be denied immediately without prompting
+    fs.mkdirSync(path.join(cwd, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.symlinkSync(
+      path.join("..", ".git", "hooks"),
+      path.join(cwd, "src", "alias"),
+    );
+    for (const dotGitTarget of [
+      path.join(cwd, ".git", "config"),
+      path.join(cwd, ".git", "hooks", "post-checkout"),
+      path.join(cwd, ".GIT", "hooks", "pre-commit"),
+      path.join(cwd, "src", "alias", "post-checkout"),
+    ]) {
+      const denyGitWrite = await evaluateClaudeCanUseTool({
+        capabilityProfile: "folder-write",
+        cwd,
+        toolName: "Write",
+        input: { file_path: dotGitTarget },
+        options: baseOpts,
+        requestInteraction: async () => {
+          promptedInFolderWriteDenied = true;
+          return { decision: "approve" };
+        },
+      });
+      assert.equal(denyGitWrite.behavior, "deny");
+      assert.equal(promptedInFolderWriteDenied, false);
+    }
+
     // Nonexistent file under a symlinked subdir escaping cwd MUST be denied without prompting
     const escapeSymlink = path.join(cwd, "escape-link");
     fs.symlinkSync(outsideDir, escapeSymlink);

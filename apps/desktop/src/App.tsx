@@ -1,5 +1,12 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
+import { AutomationsView } from "./components/AutomationsView.tsx";
 import { ContextRail } from "./components/ContextRail.tsx";
 import { CockpitIcon, Rail, type WorkspaceModuleId } from "./components/Rail.tsx";
 import { SearchPalette } from "./components/SearchPalette.tsx";
@@ -7,15 +14,20 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
 import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
-import { cockpitStore } from "./store/cockpitStore.ts";
+import {
+  cockpitStore,
+  getTotalAttentionCount,
+} from "./store/cockpitStore.ts";
 import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   MigrateLocalToCloudResponse,
+  NotificationClickedPayload,
   RunUpdateEvent,
   SidecarStatusEvent,
   ThreadSummary,
+  TrayActionPayload,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
@@ -46,11 +58,15 @@ export function App() {
     void Promise.all([
       desktopIpc.listen<ApprovalNotificationEvent>(
         "desktop://approval-notification",
-        () => {
+        (payload) => {
           if (!active) return;
-          void cockpitStore.refreshOperationalLists(
-            cockpitStore.getSnapshot().activeWorkspaceId ?? undefined,
-          );
+          const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
+          if (payload?.workspaceId) {
+            void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
+          }
+          if (!payload?.workspaceId || payload.workspaceId === activeWs) {
+            void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
+          }
         },
       ),
       desktopIpc.listen<RunUpdateEvent>("desktop://run-update", () => {
@@ -66,11 +82,18 @@ export function App() {
           cockpitStore.applySyncStateEvent(payload);
         },
       ),
-      desktopIpc.listen("desktop://invalidation", () => {
-        if (!active) return;
-        const wsId = cockpitStore.getSnapshot().activeWorkspaceId ?? undefined;
-        void cockpitStore.refreshOperationalLists(wsId);
-      }),
+      desktopIpc.listen<{ readonly workspaceId?: string } | undefined>(
+        "desktop://invalidation",
+        (payload) => {
+          if (!active) return;
+          const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
+          if (payload?.workspaceId && payload.workspaceId !== activeWs) {
+            void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
+            return;
+          }
+          void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
+        },
+      ),
       desktopIpc.listen<SidecarStatusEvent>(
         "desktop://sidecar-status",
         (payload) => {
@@ -86,6 +109,20 @@ export function App() {
         (payload) => {
           if (!active) return;
           cockpitStore.setActiveTurns(payload);
+        },
+      ),
+      desktopIpc.listen<NotificationClickedPayload>(
+        "desktop://notification-clicked",
+        (payload) => {
+          if (!active) return;
+          void cockpitStore.handleNotificationClicked(payload);
+        },
+      ),
+      desktopIpc.listen<TrayActionPayload>(
+        "desktop://tray-action",
+        (payload) => {
+          if (!active) return;
+          void cockpitStore.handleTrayAction(payload);
         },
       ),
     ]).then((fns) => {
@@ -178,6 +215,33 @@ export function App() {
     () => Object.values(state.workspacesById),
     [state.workspacesById],
   );
+
+  const totalAttentionCount = useMemo(
+    () =>
+      getTotalAttentionCount({
+        threadsById: state.threadsById,
+        interactionsByThread: state.interactionsByThread,
+        approvalsByWorkspaceId: state.approvalsByWorkspaceId,
+        approvals: state.approvals,
+      }),
+    [
+      state.threadsById,
+      state.interactionsByThread,
+      state.approvalsByWorkspaceId,
+      state.approvals,
+    ],
+  );
+
+  useEffect(() => {
+    if (!inTauri) return;
+    void cockpitStore.syncAttentionBadge(totalAttentionCount);
+  }, [inTauri, totalAttentionCount]);
+
+  const handleRefreshGit = useCallback(() => {
+    if (activeThreadId) {
+      void cockpitStore.refreshThreadGit(activeThreadId);
+    }
+  }, [activeThreadId]);
 
   const pendingApprovalsCount = useMemo(() => {
     const threadPending = activeThreads.reduce(
@@ -382,6 +446,7 @@ export function App() {
               const created = await cockpitStore.createThread({
                 workspaceConnectionId: activeWorkspaceId,
                 ...(providerId ? { providerId } : {}),
+                ...(opts?.model ? { model: opts.model } : {}),
                 ...(opts?.capabilityProfile
                   ? { capabilityProfile: opts.capabilityProfile }
                   : {}),
@@ -397,24 +462,27 @@ export function App() {
                   threadId: created.id,
                   text: opts.initialText,
                   ...(opts.providerId ? { providerId: opts.providerId } : {}),
+                  ...(opts.model ? { model: opts.model } : {}),
                   ...(opts.attachments ? { attachments: opts.attachments } : {}),
                 });
               }
             }}
-            onSendTurn={async (text, providerId, attachments) => {
+            onSendTurn={async (text, providerId, attachments, model) => {
               if (!activeThread) return;
               await cockpitStore.sendTurn({
                 threadId: activeThread.id,
                 text,
                 ...(providerId ? { providerId } : {}),
+                ...(model ? { model } : {}),
                 ...(attachments ? { attachments } : {}),
               });
             }}
-            onEnqueueFollowUp={async (text, attachments) => {
+            onEnqueueFollowUp={async (text, attachments, modelOverride) => {
               if (!activeThread) return;
               await cockpitStore.enqueueFollowUp({
                 threadId: activeThread.id,
                 text,
+                ...(modelOverride ? { modelOverride } : {}),
                 ...(attachments ? { attachments } : {}),
               });
             }}
@@ -490,6 +558,23 @@ export function App() {
                 recordId: rec.recordId,
               });
             }}
+            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onInspectGitRepo={(folderPath) =>
+              cockpitStore.inspectGitRepo(folderPath)
+            }
+            onUpdateThreadEnvironment={(params) => {
+              if (!activeThread) return Promise.resolve();
+              return cockpitStore
+                .updateThreadEnvironment({
+                  threadId: activeThread.id,
+                  ...params,
+                })
+                .then(() => {});
+            }}
+            onViewAutomations={() => {
+              setSubNavIndex(0);
+              cockpitStore.setInlineView("automations");
+            }}
           />
 
           <ContextRail
@@ -510,6 +595,61 @@ export function App() {
                 ? (state.interactionsByThread[activeThread.id] ?? [])
                 : []
             }
+            gitStatus={
+              activeThread
+                ? (state.gitStatusByThread[activeThread.id] ?? null)
+                : null
+            }
+            gitDiff={
+              activeThread
+                ? (state.gitDiffByThread[activeThread.id] ?? null)
+                : null
+            }
+            gitBusy={
+              activeThread
+                ? (state.operationsByKey[`git:thread:${activeThread.id}`]?.busy ??
+                    false)
+                : false
+            }
+            gitError={
+              activeThread
+                ? (state.operationsByKey[`git:thread:${activeThread.id}`]
+                    ?.error ?? null)
+                : null
+            }
+            onRefreshGit={handleRefreshGit}
+            onStageFile={async (filePath) => {
+              if (activeThread) {
+                await cockpitStore.stageThreadFiles(activeThread.id, [filePath]);
+              }
+            }}
+            onUnstageFile={async (filePath) => {
+              if (activeThread) {
+                await cockpitStore.unstageThreadFiles(activeThread.id, [
+                  filePath,
+                ]);
+              }
+            }}
+            onRevertFile={async (filePath, includeUntracked) => {
+              if (activeThread) {
+                await cockpitStore.revertThreadFile(
+                  activeThread.id,
+                  filePath,
+                  includeUntracked,
+                );
+              }
+            }}
+            onInspectWorktree={() => {
+              if (!activeThread) {
+                throw new Error("No active thread");
+              }
+              return cockpitStore.inspectThreadWorktree(activeThread.id);
+            }}
+            onRemoveWorktree={async (force) => {
+              if (activeThread) {
+                await cockpitStore.removeThreadWorktree(activeThread.id, force);
+              }
+            }}
             onOpenRecord={(rec) => {
               void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
                 module: rec.module,
@@ -533,13 +673,26 @@ export function App() {
           }
         />
       ) : state.activeInlineView === "automations" ? (
-        <AutomationsInlineView
+        <AutomationsView
           workspaceName={activeWorkspaceOption.name}
           automations={state.automations}
           runs={state.runs}
           subNavIndex={subNavIndex}
+          operationsByKey={state.operationsByKey}
           onRefresh={() =>
             void cockpitStore.refreshOperationalLists(activeWorkspaceId)
+          }
+          onTrigger={(wsId, schedId) =>
+            cockpitStore.triggerAutomation(wsId, schedId)
+          }
+          onPause={(wsId, schedId, expectedVersion) =>
+            cockpitStore.pauseAutomation(wsId, schedId, expectedVersion)
+          }
+          onResume={(wsId, schedId, expectedVersion) =>
+            cockpitStore.resumeAutomation(wsId, schedId, expectedVersion)
+          }
+          onOpenThread={(threadId, wsId) =>
+            void cockpitStore.jumpToAutomationThread(threadId, wsId)
           }
         />
       ) : (
@@ -561,6 +714,8 @@ export function App() {
             cliProbes={state.cliProbes}
             providerOverrides={state.providerOverrides}
             deviceGrants={state.deviceGrants}
+            notificationPrefs={state.notificationPrefs}
+            keepRunningInTray={state.keepRunningInTray}
             operationsByKey={state.operationsByKey}
             onStartLocal={() => cockpitStore.startLocalMode()}
             onStopLocal={() => cockpitStore.stopLocalMode()}
@@ -577,7 +732,9 @@ export function App() {
               cockpitStore.forceRefreshConnections()
             }
             onRetrySidecar={() => cockpitStore.retrySidecar()}
-            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onAddGrantedFolder={async () => {
+              await cockpitStore.addGrantedFolder();
+            }}
             onRemoveGrantedFolder={(p) =>
               cockpitStore.removeGrantedFolder(p)
             }
@@ -601,6 +758,16 @@ export function App() {
             }
             onRevokeDeviceExecution={(grantId) =>
               cockpitStore.revokeDeviceExecution(grantId)
+            }
+            onSaveNotificationPrefs={(prefs, keepRunningInTray) =>
+              cockpitStore.saveNotificationPrefs(prefs, keepRunningInTray)
+            }
+            byokCredentials={state.byokCredentials}
+            onSaveByokCredential={(providerId, apiKey) =>
+              cockpitStore.saveByokCredential(providerId, apiKey)
+            }
+            onDeleteByokCredential={(providerId) =>
+              cockpitStore.removeByokCredential(providerId)
             }
           />
         </section>
@@ -864,141 +1031,6 @@ function ApprovalsInlineView({
               </div>
             );
           })
-        )}
-      </div>
-    </section>
-  );
-}
-
-function AutomationsInlineView({
-  workspaceName,
-  automations,
-  runs,
-  subNavIndex,
-  onRefresh,
-}: {
-  readonly workspaceName: string;
-  readonly automations: readonly {
-    workspaceId: string;
-    workspaceName: string;
-    schedule: {
-      id: string;
-      name: string;
-      scheduleKind: string;
-      cronExpression: string | null;
-      timeZone: string;
-      runAt: string | null;
-      executionTarget: string;
-      mode: string;
-      enabled: boolean;
-      lastOutcome: string | null;
-    };
-  }[];
-  readonly runs: readonly {
-    id: string;
-    title: string;
-    workspaceName: string;
-    status: string;
-    target: string;
-    summary: string | null;
-    error: string | null;
-  }[];
-  readonly subNavIndex: number;
-  readonly onRefresh: () => void;
-}) {
-  return (
-    <section className="main" aria-label="Automations">
-      <header className="topbar">
-        <h2>
-          Automations{" "}
-          <span className="crumb">
-            / {subNavIndex === 1 ? "Recent runs" : "Schedules"}
-          </span>
-        </h2>
-        <span className="sp" />
-        <button type="button" className="btn" onClick={onRefresh}>
-          Refresh
-        </button>
-      </header>
-      <div className="page">
-        <div className="sub">
-          Scheduled work and recent runs across {workspaceName}.
-        </div>
-        {subNavIndex === 0 ? (
-          automations.length === 0 ? (
-            <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
-              No scheduled automations found.
-            </div>
-          ) : (
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Schedule</th>
-                  <th>Target</th>
-                  <th className="r">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {automations.map((entry) => (
-                  <tr key={entry.schedule.id}>
-                    <td>{entry.schedule.name}</td>
-                    <td style={{ color: "var(--muted)" }}>
-                      {entry.schedule.scheduleKind === "cron"
-                        ? `${entry.schedule.cronExpression ?? ""} (${entry.schedule.timeZone})`
-                        : `Once at ${entry.schedule.runAt ?? "scheduled"}`}
-                    </td>
-                    <td style={{ color: "var(--muted)" }}>
-                      {entry.schedule.executionTarget}
-                    </td>
-                    <td className="r">
-                      <span className="st">
-                        {entry.schedule.lastOutcome ??
-                          (entry.schedule.enabled ? "enabled" : "disabled")}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )
-        ) : runs.length === 0 ? (
-          <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
-            No recent runs recorded.
-          </div>
-        ) : (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th>Workspace</th>
-                <th>Target</th>
-                <th className="r">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((run) => (
-                <tr key={run.id}>
-                  <td>
-                    <div>{run.title}</div>
-                    {run.summary && (
-                      <div className="muted">{run.summary}</div>
-                    )}
-                    {run.error && (
-                      <div className="muted" style={{ color: "var(--danger)" }}>
-                        {run.error}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ color: "var(--muted)" }}>{run.workspaceName}</td>
-                  <td style={{ color: "var(--muted)" }}>{run.target}</td>
-                  <td className="r">
-                    <span className="st">{run.status}</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         )}
       </div>
     </section>

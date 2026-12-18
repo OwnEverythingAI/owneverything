@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-billing",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "description": "OwnEverything Billing module: invoices, minor-unit line items, hosted payment links, outbound invoice email, and payment tracking.",
   "license": "Apache-2.0",
   "type": "module",

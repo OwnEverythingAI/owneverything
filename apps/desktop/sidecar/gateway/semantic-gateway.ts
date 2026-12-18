@@ -95,6 +95,9 @@ export interface GatewaySessionBinding {
   readonly executionPolicy: ExecutionPolicy;
   readonly principalKind: string;
   readonly triggerKind: string;
+  readonly actorKind?: "user" | "agent" | undefined;
+  readonly agentId?: string | null | undefined;
+  readonly runId?: string | null | undefined;
   readonly expiresAtMs?: number | null | undefined;
   readonly upstreamClient?: WorkspaceClient | undefined;
 }
@@ -159,6 +162,9 @@ interface ActiveSessionState {
   executionPolicy: ExecutionPolicy;
   principalKind: string;
   triggerKind: string;
+  actorKind: "user" | "agent";
+  agentId: string | null;
+  runId: string | null;
   readonly expiresAtMs: number | null;
   readonly upstreamClient?: WorkspaceClient | undefined;
   revoked: boolean;
@@ -773,6 +779,14 @@ export class SemanticMcpGateway {
       executionPolicy: binding.executionPolicy,
       principalKind: binding.principalKind,
       triggerKind: binding.triggerKind,
+      actorKind:
+        binding.actorKind ??
+        (binding.principalKind === "automation" &&
+        binding.triggerKind === "agent_run"
+          ? "agent"
+          : "user"),
+      agentId: binding.agentId ?? null,
+      runId: binding.runId ?? null,
       expiresAtMs: binding.expiresAtMs ?? null,
       upstreamClient: binding.upstreamClient,
       revoked: false,
@@ -2384,6 +2398,12 @@ export class SemanticMcpGateway {
       ...summarizeInput(unwrappedHashInput),
       _argsHash: argsHash,
     };
+    const resolvedActorKind: "user" | "agent" =
+      session.actorKind === "agent" ||
+      (session.principalKind === "automation" &&
+        session.triggerKind === "agent_run")
+        ? "agent"
+        : "user";
     try {
       await this.#store.logToolIntent({
         id: executionId,
@@ -2397,6 +2417,9 @@ export class SemanticMcpGateway {
         argsHash,
         inputSummary,
         status: "intent_logged",
+        actorKind: resolvedActorKind,
+        agentId: session.agentId ?? null,
+        runId: session.runId ?? null,
       });
     } catch (err) {
       const msgText = err instanceof Error ? err.message : "";

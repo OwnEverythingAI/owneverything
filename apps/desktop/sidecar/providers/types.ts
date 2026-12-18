@@ -39,6 +39,15 @@ export interface ThreadAttachment {
   readonly path?: string | null;
 }
 
+export type ByokProviderId = "anthropic" | "openai" | "google";
+
+export interface DriverModelOption {
+  readonly id: string;
+  readonly provider: string;
+  readonly label: string;
+  readonly ready: boolean;
+}
+
 export interface DriverCapabilities {
   readonly id: string;
   readonly displayName: string;
@@ -49,6 +58,7 @@ export interface DriverCapabilities {
   readonly steerWhileRunning: boolean;
   readonly compaction: boolean;
   readonly supportsMcpHttp: boolean;
+  readonly models?: readonly DriverModelOption[];
 }
 
 export type DriverErrorCode =

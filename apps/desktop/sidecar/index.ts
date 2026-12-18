@@ -16,9 +16,10 @@ import { FakeDriver } from "./providers/fake-driver.ts";
 import type { GeminiAcpDriver } from "./providers/gemini-acp-driver.ts";
 import { ProviderRegistry } from "./providers/registry.ts";
 import { SessionPool } from "./providers/session-pool.ts";
+import type { ByokProviderId } from "./providers/types.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
-import { ThreadHost, SidecarRpcError } from "./thread-host.ts";
+import { ThreadHost, SidecarRpcError, sanitizeNotificationText } from "./thread-host.ts";
 import { WorkspaceActionError } from "./workspace-client.ts";
 import {
   type ApprovalWithWorkspace,
@@ -39,6 +40,20 @@ interface LocalCredentialsPayload {
   readonly personalToken?: string | null;
   readonly ownerEmail?: string | null;
   readonly ownerPassword?: string | null;
+}
+
+function assertOptionalBoolean(
+  value: unknown,
+  fieldName: string,
+): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new SidecarRpcError(
+      "INVALID_ARGUMENT",
+      `${fieldName} must be a boolean`,
+    );
+  }
+  return value;
 }
 
 type EmittableSidecarMessage =
@@ -122,6 +137,7 @@ async function main(): Promise<void> {
   let unsubscribeRevocation: (() => void) | null = null;
   let resolvedPath = process.env["PATH"] ?? "";
   let providerOverrides: Record<string, string> = {};
+  const byokCredentials: Partial<Record<ByokProviderId, string | null>> = {};
   const knownWorkspaceIds = new Set<string>();
 
   const requireHost = (): ThreadHost => {
@@ -176,6 +192,7 @@ async function main(): Promise<void> {
     unsubscribeRevocation = null;
     localRuntime.setProcessLedger(undefined);
     runner.setVerifyDeviceGrant(() => false);
+    runner.setThreadHost(undefined);
     runner.setGateway(undefined);
     runner.setConnectionRegistry(undefined);
     runner.setThreadStore(undefined);
@@ -238,13 +255,39 @@ async function main(): Promise<void> {
       "codex",
       "agy",
       "claude",
+      "byok",
     ],
   });
+
+  const registerLocalWithRunner = () => {
+    if (!connectionRegistry) return;
+    const conn = connectionRegistry.getConnection("local");
+    const token = connectionRegistry.getToken("local");
+    if (conn && conn.status === "connected" && token) {
+      knownWorkspaceIds.add("local");
+      runner.setLocalWorkspace({
+        id: "local",
+        name: conn.name || "Local Mode",
+        baseUrl: conn.baseUrl,
+        token,
+      });
+    } else {
+      knownWorkspaceIds.delete("local");
+      runner.setLocalWorkspace(null);
+    }
+  };
 
   const syncConnections = async (
     workspaces: readonly PairedWorkspaceConfig[],
   ): Promise<void> => {
+    const keepLocal =
+      knownWorkspaceIds.has("local") &&
+      connectionRegistry?.getConnection("local")?.status === "connected" &&
+      Boolean(connectionRegistry?.getToken("local"));
     knownWorkspaceIds.clear();
+    if (keepLocal) {
+      knownWorkspaceIds.add("local");
+    }
     for (const ws of workspaces) {
       knownWorkspaceIds.add(ws.id);
     }
@@ -458,6 +501,21 @@ async function main(): Promise<void> {
             sessionPool,
             ...(fakeDriverEnabled ? { includeFakeDriver: true } : {}),
           });
+          if (p.byokCredentials && typeof p.byokCredentials === "object") {
+            for (const key of ["anthropic", "openai", "google"] as const) {
+              const val = p.byokCredentials[key];
+              if (typeof val === "string" && val.trim()) {
+                byokCredentials[key] = val.trim();
+              } else if (val === null) {
+                delete byokCredentials[key];
+              }
+            }
+          }
+          providerRegistry.setByokCredentials({
+            anthropic: byokCredentials.anthropic ?? null,
+            openai: byokCredentials.openai ?? null,
+            google: byokCredentials.google ?? null,
+          });
 
           threadHost = new ThreadHost({
             store,
@@ -485,6 +543,17 @@ async function main(): Promise<void> {
                   payload,
                 });
               },
+              onThreadNotification(payload) {
+                emit({
+                  type: "event",
+                  event: "thread_notification",
+                  payload: {
+                    ...payload,
+                    title: sanitizeNotificationText(payload.title, 80) || "OwnEverything",
+                    body: sanitizeNotificationText(payload.body, 140) || "Update",
+                  },
+                });
+              },
               onThreadSubscriptionsRevoked(threadIds, workspaceConnectionId) {
                 emit({
                   type: "event",
@@ -509,12 +578,12 @@ async function main(): Promise<void> {
               },
             },
           });
+          runner.setThreadHost(threadHost);
 
-          if (p.workspaces || p.grantedFolders) {
-            const workspaces = p.workspaces ?? [];
-            const grantedFolders = p.grantedFolders ?? [];
+          const workspaces = p.workspaces ?? [];
+          const grantedFolders = p.grantedFolders ?? [];
+          if (p.workspaces) {
             await syncConnections(workspaces);
-            await runner.syncWorkspaces(workspaces, grantedFolders);
           }
 
           const localStatus = localRuntime.getStatus();
@@ -530,6 +599,13 @@ async function main(): Promise<void> {
           }
 
           await threadHost.reconcileOnBoot();
+
+          if (p.workspaces || p.grantedFolders) {
+            await runner.syncWorkspaces(workspaces, grantedFolders);
+          }
+          if (localStatus.running && localStatus.origin && connectionRegistry) {
+            registerLocalWithRunner();
+          }
 
           emit({
             type: "response",
@@ -549,14 +625,13 @@ async function main(): Promise<void> {
             await Promise.allSettled(
               conns.map((c) => connectionRegistry!.refreshConnection(c.id)),
             );
+            registerLocalWithRunner();
           }
-          for (const wsId of knownWorkspaceIds) {
-            await runner.wakeWorkspace(wsId).catch((err) => {
-              logDiagnostic(
-                `Wake workspace ${wsId} failed: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
-          }
+          await runner.wakeAll().catch((err) => {
+            logDiagnostic(
+              `Wake all failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -742,10 +817,38 @@ async function main(): Promise<void> {
         case "thread.archive": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.archive" }>;
+          const archived = assertOptionalBoolean(c.params.archived, "archived");
+          const removeWorktree = assertOptionalBoolean(
+            c.params.removeWorktree,
+            "removeWorktree",
+          );
           const result = await host.archiveThread(
             c.params.threadId,
-            c.params.archived,
+            archived,
+            removeWorktree !== undefined ? { removeWorktree } : undefined,
           );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.updateEnvironment": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.updateEnvironment" }
+          >;
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const result = await host.updateEnvironment({
+            ...c.params,
+            ...(confirmEscalation !== undefined ? { confirmEscalation } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1077,6 +1180,162 @@ async function main(): Promise<void> {
           });
           break;
         }
+        case "git.inspectRepo": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "git.inspectRepo" }>;
+          const includeStatus = assertOptionalBoolean(
+            c.params.includeStatus,
+            "includeStatus",
+          );
+          const result = await host.inspectRepo(
+            c.params.folderPath,
+            includeStatus !== undefined ? { includeStatus } : undefined,
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitStatus": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitStatus" }>;
+          const result = await host.gitStatus(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitDiff": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitDiff" }>;
+          const result = await host.gitDiff(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitStage": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitStage" }>;
+          const all = assertOptionalBoolean(c.params.all, "all");
+          const result = await host.gitStage({
+            ...c.params,
+            ...(all !== undefined ? { all } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitUnstage": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitUnstage" }>;
+          const all = assertOptionalBoolean(c.params.all, "all");
+          const result = await host.gitUnstage({
+            ...c.params,
+            ...(all !== undefined ? { all } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitRevertFile": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.gitRevertFile" }
+          >;
+          const includeUntracked = assertOptionalBoolean(
+            c.params.includeUntracked,
+            "includeUntracked",
+          );
+          const result = await host.gitRevertFile({
+            ...c.params,
+            ...(includeUntracked !== undefined ? { includeUntracked } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.worktree.inspect": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.worktree.inspect" }
+          >;
+          const result = await host.inspectWorktree(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.worktree.remove": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.worktree.remove" }
+          >;
+          const force = assertOptionalBoolean(c.params.force, "force");
+          const result = await host.removeWorktree({
+            ...c.params,
+            ...(force !== undefined ? { force } : {}),
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "set_byok_credentials": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "set_byok_credentials" }
+          >;
+          const incoming = c.params?.credentials;
+          if (incoming && typeof incoming === "object") {
+            for (const key of ["anthropic", "openai", "google"] as const) {
+              if (!Object.hasOwn(incoming, key)) continue;
+              const val = incoming[key];
+              if (typeof val === "string" && val.trim()) {
+                byokCredentials[key] = val.trim();
+              } else {
+                delete byokCredentials[key];
+              }
+            }
+          }
+          providerRegistry?.setByokCredentials({
+            anthropic: byokCredentials.anthropic ?? null,
+            openai: byokCredentials.openai ?? null,
+            google: byokCredentials.google ?? null,
+          });
+          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
+          break;
+        }
         case "sync_workspaces": {
           const c = cmd as Extract<SidecarCommand, { method: "sync_workspaces" }>;
           await syncConnections(c.params.workspaces);
@@ -1198,10 +1457,7 @@ async function main(): Promise<void> {
           const expectedVersion = c.params.expectedVersion;
           let result: unknown;
           try {
-            if (
-              c.params.workspaceId === "local" ||
-              !knownWorkspaceIds.has(c.params.workspaceId)
-            ) {
+            if (!knownWorkspaceIds.has(c.params.workspaceId)) {
               const client = connectionRegistry?.getClient(
                 c.params.workspaceId,
               );
@@ -1302,6 +1558,47 @@ async function main(): Promise<void> {
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
+        case "automation.trigger": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.trigger" }
+          >;
+          const result = await runner.triggerAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.pause": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.pause" }
+          >;
+          const result = await runner.pauseAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.resume": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.resume" }
+          >;
+          const result = await runner.resumeAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.runs": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.runs" }
+          >;
+          const runs = await runner.listRuns(c.params?.workspaceId, {
+            ...(c.params?.scheduleId !== undefined
+              ? { scheduleId: c.params.scheduleId }
+              : {}),
+            ...(c.params?.limit !== undefined ? { limit: c.params.limit } : {}),
+          });
+          emit({ type: "response", id: cmdId, ok: true, result: { runs } });
+          break;
+        }
         case "start_local_workspace": {
           const c = cmd as Extract<
             SidecarCommand,
@@ -1334,6 +1631,7 @@ async function main(): Promise<void> {
                   bootstrappedLocalCredentials = creds;
                 },
               });
+              registerLocalWithRunner();
             } else if (store) {
               await store.upsertConnection({
                 id: "local",
@@ -1364,6 +1662,8 @@ async function main(): Promise<void> {
           break;
         }
         case "stop_local_workspace": {
+          knownWorkspaceIds.delete("local");
+          runner.setLocalWorkspace(null);
           await localRuntime.stop();
           await sessionPool?.evictByConnection("local").catch(() => {});
           gateway?.revokeConnectionSessions("local");

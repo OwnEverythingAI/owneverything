@@ -3,7 +3,16 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
-import { assertGrantedWorkingDir } from "./policy.ts";
+import {
+  getThreadGitDiff,
+  getThreadGitStatus,
+  revertThreadGitFile,
+  stageThreadGitFiles,
+  unstageThreadGitFiles,
+  type ThreadGitDiffResult,
+  type ThreadGitStatusResult,
+} from "./git-inspector.ts";
+import { PolicyError, assertGrantedWorkingDir } from "./policy.ts";
 import type { SessionPool } from "./providers/session-pool.ts";
 import type {
   CapabilityProfile,
@@ -27,6 +36,7 @@ import type {
   ThreadEvent,
   ThreadInteraction,
   ThreadMessage,
+  ThreadNotificationEvent,
   ThreadRecord,
   ThreadSearchHit,
   ThreadSnapshot,
@@ -35,6 +45,23 @@ import type {
   WorkspaceConnection,
 } from "./types.ts";
 import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
+import {
+  createGrantedWorktree,
+  inspectGitRepository,
+  inspectGrantedWorktree,
+  listRepositoryWorktrees,
+  removeGrantedWorktree,
+  resolveManagedWorktreePath,
+  type GitRepoInspection,
+  type WorktreeInspection,
+} from "./worktree.ts";
+
+const CAPABILITY_PROFILE_RANK: Record<CapabilityProfile, number> = {
+  business: 0,
+  "folder-read": 1,
+  "folder-write": 2,
+  "code-execution": 3,
+};
 
 export const DEFAULT_STREAM_FLUSH_MS = 180;
 
@@ -57,6 +84,8 @@ export class SidecarRpcError extends Error {
 }
 
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_PAIRED_THREAD_ID_RE =
+  /^paired-(?:schedule|schedule-run|agent):[A-Za-z0-9._-]+$/;
 
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENT_BASE64_CHARS = 7_200_000;
@@ -164,6 +193,21 @@ export function assertSafePathSegment(
   return segment;
 }
 
+export function assertSafeThreadId(threadId: string): string {
+  if (
+    typeof threadId === "string" &&
+    SAFE_PAIRED_THREAD_ID_RE.test(threadId) &&
+    !threadId.includes("..")
+  ) {
+    return threadId;
+  }
+  return assertSafePathSegment(threadId, "threadId");
+}
+
+function toSafeThreadScratchDirName(threadId: string): string {
+  return assertSafeThreadId(threadId).replaceAll(":", "_");
+}
+
 function clampRestrictedTier(decision: TierDecision | undefined): TierDecision {
   return decision === "deny" ? "deny" : "confirm";
 }
@@ -232,6 +276,52 @@ export function computeReceiptLookupHashes(
     receiptId: `r:${digest}`,
     retryKeyHash: digest.slice(0, 12),
   };
+}
+
+export function computeAgentReceiptKey(
+  agentId: string,
+  retryKey: string,
+  runId?: string,
+): string {
+  const agent = shortHash(agentId);
+  return runId === undefined
+    ? `mcp:${agent}:${retryKey}`
+    : `mcp:${agent}:run:${shortHash(runId)}:${retryKey}`;
+}
+
+export function computeAgentReceiptLookupHashes(
+  agentId: string,
+  retryKey: string,
+  runId?: string,
+): {
+  readonly fullKey: string;
+  readonly receiptId: string;
+  readonly retryKeyHash: string;
+} {
+  const fullKey = computeAgentReceiptKey(agentId, retryKey, runId);
+  const digest = createHash("sha256").update(fullKey, "utf8").digest("hex");
+  return {
+    fullKey,
+    receiptId: `r:${digest}`,
+    retryKeyHash: digest.slice(0, 12),
+  };
+}
+
+export function sanitizeNotificationText(raw: string, maxLen = 140): string {
+  const redacted = raw
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:oe_user_|oe_run_|sk-)[A-Za-z0-9._\-]{4,}/g, "[REDACTED]")
+    .replace(/(?:^|\r?\n)\s*at\s+[^\r\n]*(?:\([^)\r\n]*\)|:\d+:\d+)[^\r\n]*/g, "")
+    .replace(
+      /(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|etc|opt|usr|Volumes|private)\/)[^\s"'`<>]+/g,
+      "[path]",
+    )
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!redacted) return "";
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
 export function isValidProfileEnvironmentPair(
@@ -325,6 +415,7 @@ function buildConversationResumeSummary(
 export interface ThreadHostHooks {
   readonly onStreamDelta?: (delta: StreamDeltaPayload) => void;
   readonly onThreadEvent?: (event: ThreadEvent) => void;
+  readonly onThreadNotification?: (event: ThreadNotificationEvent) => void;
   readonly onThreadSubscriptionsRevoked?: (
     threadIds: readonly string[],
     workspaceConnectionId?: string,
@@ -397,6 +488,7 @@ interface ActiveTurnEntry {
   sessionId: string | null;
   releaseSlot?: (() => void) | undefined;
   readonly abortController: AbortController;
+  onInterrupt?: (() => Promise<void> | void) | undefined;
   hadOutputOrToolCall: boolean;
   resumedFromRemoteSessionId: string | null;
   resumeFallbackAttempted: boolean;
@@ -495,7 +587,20 @@ export class ThreadHost {
       if (active.session.environmentKind === "workspace-only") continue;
       let stillGranted = true;
       try {
-        assertGrantedWorkingDir(active.session.cwd, this.#grantedFolders);
+        if (active.session.environmentKind === "git-worktree") {
+          const t = await this.#store.getThread(threadId).catch(() => null);
+          if (t) {
+            this.#resolveSessionCwd(
+              threadId,
+              t.environmentKind,
+              t.environmentConfig,
+            );
+          } else {
+            assertGrantedWorkingDir(active.session.cwd, this.#grantedFolders);
+          }
+        } else {
+          assertGrantedWorkingDir(active.session.cwd, this.#grantedFolders);
+        }
       } catch {
         stillGranted = false;
       }
@@ -610,7 +715,7 @@ export class ThreadHost {
     threadId: string,
     createIfMissing: boolean,
   ): string | null {
-    const safeThreadId = assertSafePathSegment(threadId, "threadId");
+    const safeThreadId = toSafeThreadScratchDirName(threadId);
     const realScratchBase = this.#assertVerifiedScratchBase(createIfMissing);
     if (!realScratchBase) return null;
 
@@ -998,7 +1103,7 @@ export class ThreadHost {
   }
 
   #resolveScratchCwd(threadId: string): string {
-    const safeThreadId = assertSafePathSegment(threadId, "threadId");
+    const safeThreadId = toSafeThreadScratchDirName(threadId);
     const scratchRoot = path.resolve(this.#appDataDir, "scratch");
     const scratchDir = path.resolve(scratchRoot, safeThreadId);
     if (!scratchDir.startsWith(`${scratchRoot}${path.sep}`)) {
@@ -1019,6 +1124,15 @@ export class ThreadHost {
     if (environmentKind === "workspace-only") {
       return this.#resolveScratchCwd(threadId);
     }
+    if (
+      environmentKind === "git-worktree" &&
+      environmentConfig["worktreeRemovedAt"]
+    ) {
+      throw new PolicyError(
+        "WORKTREE_REMOVED",
+        "Worktree has been removed; switch environment or create a new thread",
+      );
+    }
     const configuredCwd =
       typeof environmentConfig["cwd"] === "string"
         ? environmentConfig["cwd"].trim()
@@ -1028,7 +1142,73 @@ export class ThreadHost {
         `Environment '${environmentKind}' requires explicit granted cwd`,
       );
     }
-    return assertGrantedWorkingDir(configuredCwd, this.#grantedFolders);
+    if (environmentKind === "granted-folder") {
+      return assertGrantedWorkingDir(configuredCwd, this.#grantedFolders);
+    }
+
+    const repoDir =
+      typeof environmentConfig["repoDir"] === "string" &&
+      environmentConfig["repoDir"].trim()
+        ? environmentConfig["repoDir"].trim()
+        : configuredCwd;
+    assertGrantedWorkingDir(repoDir, this.#grantedFolders);
+
+    try {
+      return assertGrantedWorkingDir(configuredCwd, this.#grantedFolders);
+    } catch (grantErr) {
+      if (environmentConfig["managedWorktree"] === true) {
+        const managedPath = resolveManagedWorktreePath(
+          this.#appDataDir,
+          threadId,
+        );
+        if (!fs.existsSync(configuredCwd)) {
+          throw new PolicyError(
+            "WORKTREE_REMOVED",
+            "Managed worktree directory no longer exists on disk",
+          );
+        }
+        const stat = fs.lstatSync(configuredCwd);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          throw new PolicyError(
+            "SYMLINK_ESCAPE",
+            "Managed worktree directory must be a non-symlink directory",
+          );
+        }
+        const realCwd = fs.realpathSync(configuredCwd);
+        if (realCwd === managedPath) {
+          return realCwd;
+        }
+      }
+      throw grantErr;
+    }
+  }
+
+  async #assertWorktreeRegisteredIfManaged(
+    environmentKind: EnvironmentKind,
+    environmentConfig: Record<string, unknown>,
+    resolvedCwd: string,
+  ): Promise<void> {
+    if (environmentKind !== "git-worktree") return;
+    if (environmentConfig["managedWorktree"] !== true) return;
+    const repoDir =
+      typeof environmentConfig["repoDir"] === "string" &&
+      environmentConfig["repoDir"].trim()
+        ? environmentConfig["repoDir"].trim()
+        : resolvedCwd;
+    const repoInfo = await inspectGitRepository(repoDir, this.#grantedFolders);
+    if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+      throw new PolicyError(
+        "NOT_A_GIT_REPO",
+        "Worktree parent repository is no longer a valid git repository",
+      );
+    }
+    const entries = await listRepositoryWorktrees(repoInfo.repoRoot);
+    if (!entries.some((e) => e.realPath === resolvedCwd)) {
+      throw new PolicyError(
+        "WORKTREE_NOT_OWNED",
+        "Managed worktree is not registered in git worktree list for this repository",
+      );
+    }
   }
 
   #getDriverOrThrow(providerId: string): ProviderDriver {
@@ -1083,7 +1263,12 @@ export class ThreadHost {
               this.#connectionRegistry!.reconcileToolReceipt(
                 t.workspaceConnectionId,
                 t.retryKey,
-                { actionPrefix: t.canonicalAction },
+                {
+                  actorKind: t.actorKind,
+                  agentId: t.agentId,
+                  runId: t.runId,
+                  actionPrefix: t.canonicalAction,
+                },
               )
           : undefined);
 
@@ -1322,8 +1507,105 @@ export class ThreadHost {
       ...(params.model !== undefined ? { model: params.model } : {}),
     };
 
-    if (environmentKind !== "workspace-only") {
-      this.#resolveSessionCwd(id, environmentKind, envConfig);
+    let createdWorktreeInfo: { repoRoot: string; worktreePath: string } | null =
+      null;
+
+    if (environmentKind === "granted-folder") {
+      const resolvedCwd = this.#resolveSessionCwd(
+        id,
+        "granted-folder",
+        envConfig,
+      );
+      const probe = await inspectGitRepository(
+        resolvedCwd,
+        this.#grantedFolders,
+        {
+          allowOutsideRepoAsNonGit: true,
+          includeStatus: capabilityProfile === "code-execution",
+        },
+      );
+      envConfig["cwd"] = resolvedCwd;
+      envConfig["isGitRepo"] = probe.isGitRepo;
+      if (probe.repoRoot) {
+        envConfig["repoRoot"] = probe.repoRoot;
+      } else {
+        delete envConfig["repoRoot"];
+      }
+    } else if (environmentKind === "git-worktree") {
+      const rawRepo =
+        typeof envConfig["repoDir"] === "string" && envConfig["repoDir"].trim()
+          ? envConfig["repoDir"].trim()
+          : typeof envConfig["cwd"] === "string"
+            ? envConfig["cwd"].trim()
+            : "";
+      const repoInfo = await inspectGitRepository(rawRepo, this.#grantedFolders);
+      if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+        throw new SidecarRpcError(
+          "NOT_A_GIT_REPO",
+          "Selected folder is not inside a Git repository",
+        );
+      }
+
+      if (
+        envConfig["createWorktree"] === false &&
+        typeof envConfig["worktreePath"] === "string" &&
+        envConfig["worktreePath"].trim()
+      ) {
+        const wtCheck = await inspectGrantedWorktree({
+          repoDir: repoInfo.repoRoot,
+          worktreePath: envConfig["worktreePath"].trim(),
+          appDataDir: this.#appDataDir,
+          threadId: id,
+          grantedFolders: this.#grantedFolders,
+        });
+        if (!wtCheck.owned || !wtCheck.exists) {
+          throw new PolicyError(
+            "WORKTREE_NOT_OWNED",
+            wtCheck.warnings[0] ?? "Provided worktreePath is not a valid worktree of repoDir",
+          );
+        }
+        envConfig["repoDir"] = repoInfo.repoRoot;
+        envConfig["cwd"] = wtCheck.worktreePath;
+        envConfig["branchName"] = wtCheck.branchName;
+        envConfig["managedWorktree"] = false;
+        envConfig["isGitRepo"] = true;
+      } else {
+        const branchName =
+          typeof envConfig["branchName"] === "string" &&
+          envConfig["branchName"].trim()
+            ? envConfig["branchName"].trim()
+            : `oe/${id}`;
+        const baseRef =
+          typeof envConfig["baseRef"] === "string" && envConfig["baseRef"].trim()
+            ? envConfig["baseRef"].trim()
+            : undefined;
+        const customWorktreePath =
+          typeof envConfig["worktreePath"] === "string" &&
+          envConfig["worktreePath"].trim()
+            ? envConfig["worktreePath"].trim()
+            : undefined;
+
+        const created = await createGrantedWorktree({
+          repoDir: repoInfo.repoRoot,
+          ...(customWorktreePath ? { worktreePath: customWorktreePath } : {}),
+          branchName,
+          ...(baseRef ? { baseRef } : {}),
+          appDataDir: this.#appDataDir,
+          threadId: id,
+          grantedFolders: this.#grantedFolders,
+        });
+        createdWorktreeInfo = {
+          repoRoot: created.repoRoot,
+          worktreePath: created.worktreePath,
+        };
+        envConfig["repoDir"] = created.repoRoot;
+        envConfig["cwd"] = created.worktreePath;
+        envConfig["branchName"] = created.branchName;
+        envConfig["baseRef"] = created.baseRef;
+        envConfig["managedWorktree"] = !customWorktreePath;
+        envConfig["isGitRepo"] = true;
+        delete envConfig["worktreeRemovedAt"];
+      }
     }
 
     const connection = await this.#getConnectionForWorkspace(
@@ -1332,36 +1614,758 @@ export class ThreadHost {
     this.#threadConnections.set(id, params.workspaceConnectionId);
 
     return this.#enqueueThread(id, async () => {
-      const created = await this.#store.createThread({
-        id,
-        title: params.title?.trim() || "New thread",
-        workspaceConnectionId: params.workspaceConnectionId,
-        executionPolicy,
-        environmentKind,
-        environmentConfig: envConfig,
-        originKind: params.originKind ?? "user",
-        originRef: params.originRef ?? null,
-        connection,
-      });
-      this.#emitThreadEvent(created.event);
-      const snapshot = await this.#store.getThreadSnapshot(id);
-      return { thread: snapshot.thread, snapshot };
+      try {
+        const created = await this.#store.createThread({
+          id,
+          title: params.title?.trim() || "New thread",
+          workspaceConnectionId: params.workspaceConnectionId,
+          executionPolicy,
+          environmentKind,
+          environmentConfig: envConfig,
+          originKind: params.originKind ?? "user",
+          originRef: params.originRef ?? null,
+          connection,
+        });
+        this.#emitThreadEvent(created.event);
+        const snapshot = await this.#store.getThreadSnapshot(id);
+        return { thread: snapshot.thread, snapshot };
+      } catch (err) {
+        if (createdWorktreeInfo) {
+          await removeGrantedWorktree({
+            repoDir: createdWorktreeInfo.repoRoot,
+            worktreePath: createdWorktreeInfo.worktreePath,
+            appDataDir: this.#appDataDir,
+            threadId: id,
+            grantedFolders: this.#grantedFolders,
+            force: true,
+          }).catch(() => {});
+        }
+        throw err;
+      }
     });
   }
 
   async archiveThread(
     threadId: string,
     archived = true,
-  ): Promise<{ thread: ThreadSummary }> {
+    options?: { readonly removeWorktree?: boolean },
+  ): Promise<{
+    thread: ThreadSummary;
+    worktreeRemovalSkippedReason?: string;
+    worktreeInspection?: WorktreeInspection;
+  }> {
+    if (
+      options?.removeWorktree !== undefined &&
+      typeof options.removeWorktree !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "removeWorktree must be a boolean",
+      );
+    }
     return this.#enqueueThread(threadId, async () => {
       await this.#assertThreadPrincipalAccess(threadId);
+      let worktreeRemovalSkippedReason: string | undefined;
+      let worktreeInspection: WorktreeInspection | undefined;
+
+      if (archived && options?.removeWorktree === true) {
+        const snap = await this.#store.getThreadSnapshot(threadId);
+        const hasActiveOrQueued =
+          snap.turns.some(
+            (t) =>
+              t.status === "accepted" ||
+              t.status === "running" ||
+              t.status === "waiting_interaction",
+          ) || snap.queuedInputs.some((q) => q.status === "queued");
+
+        if (hasActiveOrQueued) {
+          worktreeRemovalSkippedReason = "active_or_queued_turn";
+        } else if (
+          snap.thread.environmentKind === "git-worktree" &&
+          !snap.thread.environmentConfig["worktreeRemovedAt"]
+        ) {
+          const wtPath =
+            typeof snap.thread.environmentConfig["cwd"] === "string"
+              ? snap.thread.environmentConfig["cwd"]
+              : "";
+          const repoDir =
+            typeof snap.thread.environmentConfig["repoDir"] === "string" &&
+            snap.thread.environmentConfig["repoDir"].trim()
+              ? snap.thread.environmentConfig["repoDir"]
+              : wtPath;
+          if (wtPath && repoDir) {
+            const inspection = await inspectGrantedWorktree({
+              repoDir,
+              worktreePath: wtPath,
+              appDataDir: this.#appDataDir,
+              threadId,
+              grantedFolders: this.#grantedFolders,
+            });
+            worktreeInspection = inspection;
+            if (!inspection.safeToRemove) {
+              worktreeRemovalSkippedReason = "dirty_or_unmerged";
+            } else {
+              await removeGrantedWorktree({
+                repoDir,
+                worktreePath: wtPath,
+                appDataDir: this.#appDataDir,
+                threadId,
+                grantedFolders: this.#grantedFolders,
+                force: false,
+              });
+              const activeSess = this.#sessionsByThread.get(threadId);
+              if (activeSess) {
+                this.#sessionsByThread.delete(threadId);
+                await this.#closeActiveSession(activeSess, "manual");
+              }
+              const updatedEnv = {
+                ...snap.thread.environmentConfig,
+                worktreeRemovedAt: new Date().toISOString(),
+              };
+              const envRes = await this.#store.updateThreadEnvironment({
+                threadId,
+                executionPolicy: snap.thread.executionPolicy,
+                environmentKind: snap.thread.environmentKind,
+                environmentConfig: updatedEnv,
+              });
+              this.#emitThreadEvent(envRes.event);
+            }
+          }
+        }
+      }
+
       const res = await this.#store.archiveThread(threadId, archived);
       this.#emitThreadEvent(res.event);
       if (archived) {
         const state = await this.#collectProtectedAttachmentPaths(threadId);
         await this.#cleanupThreadAttachments(threadId, state.paths);
       }
-      return { thread: res.thread };
+      return {
+        thread: res.thread,
+        ...(worktreeRemovalSkippedReason !== undefined
+          ? { worktreeRemovalSkippedReason }
+          : {}),
+        ...(worktreeInspection !== undefined ? { worktreeInspection } : {}),
+      };
+    });
+  }
+
+  async updateEnvironment(params: {
+    readonly threadId: string;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation?: boolean;
+  }): Promise<{ thread: ThreadSummary; snapshot: ThreadSnapshot }> {
+    if (
+      params.confirmEscalation !== undefined &&
+      typeof params.confirmEscalation !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "confirmEscalation must be a boolean",
+      );
+    }
+    return this.#enqueueThread(params.threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const thread = snapshot.thread;
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+
+      const activeTurn = snapshot.turns.find(
+        (t) =>
+          t.status === "accepted" ||
+          t.status === "running" ||
+          t.status === "waiting_interaction",
+      );
+      if (activeTurn) {
+        throw new SidecarRpcError(
+          "CONFLICT",
+          `Cannot update thread environment while turn '${activeTurn.id}' is ${activeTurn.status}`,
+        );
+      }
+
+      if (
+        !isValidProfileEnvironmentPair(
+          params.capabilityProfile,
+          params.environmentKind,
+        )
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          `Invalid capabilityProfile '${params.capabilityProfile}' for environmentKind '${params.environmentKind}'`,
+        );
+      }
+
+      const providerId = thread.providerId ?? this.#defaultProviderId;
+      const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
+      if (
+        !nonInteractivePresets.has(providerId) ||
+        this.#drivers.has(providerId)
+      ) {
+        const driver = this.#getDriverOrThrow(providerId);
+        if (
+          !driver.capabilities.supportedProfiles.includes(params.capabilityProfile)
+        ) {
+          throw new SidecarRpcError(
+            "UNSUPPORTED_PROFILE",
+            `Provider '${providerId}' does not support capability profile '${params.capabilityProfile}'`,
+          );
+        }
+      }
+
+      const currentRank =
+        CAPABILITY_PROFILE_RANK[thread.executionPolicy.capabilityProfile];
+      const nextRank = CAPABILITY_PROFILE_RANK[params.capabilityProfile];
+      const incomingCfg = params.environmentConfig ?? {};
+
+      const currentFolderRaw =
+        thread.environmentKind === "git-worktree"
+          ? typeof thread.environmentConfig["repoDir"] === "string"
+            ? thread.environmentConfig["repoDir"]
+            : typeof thread.environmentConfig["cwd"] === "string"
+              ? thread.environmentConfig["cwd"]
+              : ""
+          : thread.environmentKind === "granted-folder"
+            ? typeof thread.environmentConfig["cwd"] === "string"
+              ? thread.environmentConfig["cwd"]
+              : ""
+            : "";
+      const nextFolderRaw =
+        params.environmentKind === "git-worktree"
+          ? typeof incomingCfg["repoDir"] === "string" &&
+            incomingCfg["repoDir"].trim()
+            ? incomingCfg["repoDir"].trim()
+            : typeof incomingCfg["cwd"] === "string"
+              ? incomingCfg["cwd"].trim()
+              : currentFolderRaw
+          : params.environmentKind === "granted-folder"
+            ? typeof incomingCfg["cwd"] === "string" && incomingCfg["cwd"].trim()
+              ? incomingCfg["cwd"].trim()
+              : currentFolderRaw
+            : "";
+
+      const resolveSafeComparable = (raw: string): string => {
+        if (!raw) return "";
+        try {
+          return fs.realpathSync(raw);
+        } catch {
+          return path.resolve(raw);
+        }
+      };
+
+      const folderChanged =
+        params.environmentKind !== "workspace-only" &&
+        resolveSafeComparable(nextFolderRaw) !==
+          resolveSafeComparable(currentFolderRaw);
+      const environmentKindChanged =
+        params.environmentKind !== thread.environmentKind;
+      const isWidening = nextRank > currentRank;
+
+      if (
+        (isWidening ||
+          folderChanged ||
+          (environmentKindChanged && params.environmentKind !== "workspace-only")) &&
+        params.confirmEscalation !== true
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Explicit user confirmation is required to widen capability profile, change environment, or switch folder",
+        );
+      }
+
+      const preservedProviderAndModel: Record<string, unknown> = {
+        ...(thread.environmentConfig["providerId"] !== undefined
+          ? { providerId: thread.environmentConfig["providerId"] }
+          : {}),
+        ...(thread.environmentConfig["model"] !== undefined
+          ? { model: thread.environmentConfig["model"] }
+          : {}),
+      };
+
+      const prevRetained =
+        thread.environmentConfig["retainedWorktree"] &&
+        typeof thread.environmentConfig["retainedWorktree"] === "object"
+          ? (thread.environmentConfig["retainedWorktree"] as Record<
+              string,
+              unknown
+            >)
+          : null;
+      const leavingActiveWorktree =
+        thread.environmentKind === "git-worktree" &&
+        params.environmentKind !== "git-worktree" &&
+        !thread.environmentConfig["worktreeRemovedAt"] &&
+        typeof thread.environmentConfig["cwd"] === "string" &&
+        thread.environmentConfig["cwd"].trim().length > 0;
+      const retainedWorktreeMeta = leavingActiveWorktree
+        ? {
+            cwd: thread.environmentConfig["cwd"],
+            repoDir:
+              thread.environmentConfig["repoDir"] ??
+              thread.environmentConfig["cwd"],
+            branchName: thread.environmentConfig["branchName"] ?? null,
+            baseRef: thread.environmentConfig["baseRef"] ?? null,
+            managedWorktree: Boolean(
+              thread.environmentConfig["managedWorktree"],
+            ),
+          }
+        : prevRetained;
+
+      let nextEnvConfig: Record<string, unknown>;
+      let createdWorktreeInfo: {
+        repoRoot: string;
+        worktreePath: string;
+      } | null = null;
+
+      if (params.environmentKind === "workspace-only") {
+        nextEnvConfig = {
+          ...preservedProviderAndModel,
+          ...incomingCfg,
+          cwd: "",
+          isGitRepo: false,
+          ...(retainedWorktreeMeta
+            ? { retainedWorktree: retainedWorktreeMeta }
+            : {}),
+        };
+        delete nextEnvConfig["repoDir"];
+        delete nextEnvConfig["repoRoot"];
+        delete nextEnvConfig["branchName"];
+        delete nextEnvConfig["baseRef"];
+        delete nextEnvConfig["managedWorktree"];
+        delete nextEnvConfig["worktreeRemovedAt"];
+      } else if (params.environmentKind === "granted-folder") {
+        const candidateCfg = {
+          ...preservedProviderAndModel,
+          ...incomingCfg,
+          cwd: nextFolderRaw,
+        };
+        const resolvedCwd = this.#resolveSessionCwd(
+          params.threadId,
+          "granted-folder",
+          candidateCfg,
+        );
+        const probe = await inspectGitRepository(
+          resolvedCwd,
+          this.#grantedFolders,
+          {
+            allowOutsideRepoAsNonGit: true,
+            includeStatus: params.capabilityProfile === "code-execution",
+          },
+        );
+        nextEnvConfig = {
+          ...candidateCfg,
+          cwd: resolvedCwd,
+          isGitRepo: probe.isGitRepo,
+          ...(probe.repoRoot ? { repoRoot: probe.repoRoot } : {}),
+          ...(retainedWorktreeMeta
+            ? { retainedWorktree: retainedWorktreeMeta }
+            : {}),
+        };
+        delete nextEnvConfig["worktreeRemovedAt"];
+        delete nextEnvConfig["managedWorktree"];
+      } else {
+        const repoInfo = await inspectGitRepository(
+          nextFolderRaw,
+          this.#grantedFolders,
+        );
+        if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+          throw new SidecarRpcError(
+            "NOT_A_GIT_REPO",
+            "Selected folder is not inside a Git repository",
+          );
+        }
+
+        const retainedCandidatePath =
+          prevRetained &&
+          typeof prevRetained["cwd"] === "string" &&
+          typeof prevRetained["repoDir"] === "string" &&
+          resolveSafeComparable(prevRetained["repoDir"]) === repoInfo.repoRoot
+            ? prevRetained["cwd"]
+            : null;
+        const reusableWorktreePath =
+          thread.environmentKind === "git-worktree" &&
+          !thread.environmentConfig["worktreeRemovedAt"] &&
+          !folderChanged &&
+          incomingCfg["createWorktree"] !== true &&
+          typeof thread.environmentConfig["cwd"] === "string" &&
+          thread.environmentConfig["cwd"].trim().length > 0
+            ? String(thread.environmentConfig["cwd"])
+            : incomingCfg["createWorktree"] !== true
+              ? retainedCandidatePath
+              : null;
+
+        let reusedWt: WorktreeInspection | null = null;
+        if (reusableWorktreePath) {
+          const wtInspection = await inspectGrantedWorktree({
+            repoDir: repoInfo.repoRoot,
+            worktreePath: reusableWorktreePath,
+            appDataDir: this.#appDataDir,
+            threadId: params.threadId,
+            grantedFolders: this.#grantedFolders,
+          }).catch(() => null);
+          if (wtInspection?.owned && wtInspection.exists) {
+            reusedWt = wtInspection;
+          } else if (thread.environmentKind === "git-worktree") {
+            throw new PolicyError(
+              "WORKTREE_REMOVED",
+              "Existing worktree is no longer present or owned",
+            );
+          }
+        }
+
+        if (reusedWt) {
+          nextEnvConfig = {
+            ...thread.environmentConfig,
+            ...preservedProviderAndModel,
+            ...incomingCfg,
+            repoDir: repoInfo.repoRoot,
+            cwd: reusedWt.worktreePath,
+            branchName: reusedWt.branchName,
+            managedWorktree:
+              thread.environmentKind === "git-worktree"
+                ? Boolean(thread.environmentConfig["managedWorktree"])
+                : Boolean(prevRetained?.["managedWorktree"]),
+            isGitRepo: true,
+          };
+          delete nextEnvConfig["retainedWorktree"];
+        } else {
+          const branchName =
+            typeof incomingCfg["branchName"] === "string" &&
+            incomingCfg["branchName"].trim()
+              ? incomingCfg["branchName"].trim()
+              : `oe/${params.threadId}-${Date.now().toString(36)}`;
+          const baseRef =
+            typeof incomingCfg["baseRef"] === "string" &&
+            incomingCfg["baseRef"].trim()
+              ? incomingCfg["baseRef"].trim()
+              : undefined;
+          const customWorktreePath =
+            typeof incomingCfg["worktreePath"] === "string" &&
+            incomingCfg["worktreePath"].trim()
+              ? incomingCfg["worktreePath"].trim()
+              : undefined;
+          const created = await createGrantedWorktree({
+            repoDir: repoInfo.repoRoot,
+            ...(customWorktreePath ? { worktreePath: customWorktreePath } : {}),
+            branchName,
+            ...(baseRef ? { baseRef } : {}),
+            appDataDir: this.#appDataDir,
+            threadId: params.threadId,
+            grantedFolders: this.#grantedFolders,
+          });
+          createdWorktreeInfo = {
+            repoRoot: created.repoRoot,
+            worktreePath: created.worktreePath,
+          };
+          nextEnvConfig = {
+            ...preservedProviderAndModel,
+            ...incomingCfg,
+            repoDir: created.repoRoot,
+            cwd: created.worktreePath,
+            branchName: created.branchName,
+            baseRef: created.baseRef,
+            managedWorktree: !customWorktreePath,
+            isGitRepo: true,
+          };
+          delete nextEnvConfig["worktreeRemovedAt"];
+          delete nextEnvConfig["retainedWorktree"];
+        }
+      }
+
+      const nextPolicy: ExecutionPolicy = this.#clampCallerPolicy
+        ? clampExecutionPolicy(thread.executionPolicy, params.capabilityProfile)
+        : {
+            ...thread.executionPolicy,
+            capabilityProfile: params.capabilityProfile,
+          };
+
+      let updated: { thread: ThreadSummary; event: ThreadEvent };
+      try {
+        updated = await this.#store.updateThreadEnvironment({
+          threadId: params.threadId,
+          executionPolicy: nextPolicy,
+          environmentKind: params.environmentKind,
+          environmentConfig: nextEnvConfig,
+        });
+      } catch (err) {
+        if (createdWorktreeInfo) {
+          await removeGrantedWorktree({
+            repoDir: createdWorktreeInfo.repoRoot,
+            worktreePath: createdWorktreeInfo.worktreePath,
+            appDataDir: this.#appDataDir,
+            threadId: params.threadId,
+            grantedFolders: this.#grantedFolders,
+            force: true,
+          }).catch(() => {});
+        }
+        throw err;
+      }
+
+      this.#emitThreadEvent(updated.event);
+      const activeSession = this.#sessionsByThread.get(params.threadId);
+      if (activeSession) {
+        this.#sessionsByThread.delete(params.threadId);
+        await this.#closeActiveSession(activeSession, "manual");
+      }
+
+      // Retire ALL prior provider sessions and clear every remoteSessionId so A -> B -> A
+      // cannot resurrect an old remoteSessionId regardless of prior status.
+      const envChanged =
+        thread.executionPolicy.capabilityProfile !== nextPolicy.capabilityProfile ||
+        environmentKindChanged ||
+        folderChanged;
+      if (envChanged) {
+        const now = new Date().toISOString();
+        for (const ps of snapshot.providerSessions) {
+          if (
+            ps.remoteSessionId !== null ||
+            (ps.status !== "closed" && ps.status !== "broken")
+          ) {
+            await this.#store
+              .upsertProviderSession({
+                ...ps,
+                status: ps.status === "broken" ? "broken" : "closed",
+                remoteSessionId: null,
+                updatedAt: now,
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
+      const updatedSnap = await this.#store.getThreadSnapshot(params.threadId);
+      return { thread: updatedSnap.thread, snapshot: updatedSnap };
+    });
+  }
+
+  async inspectRepo(
+    folderPath: string,
+    options?: { readonly includeStatus?: boolean },
+  ): Promise<GitRepoInspection> {
+    return inspectGitRepository(folderPath, this.#grantedFolders, {
+      allowOutsideRepoAsNonGit: true,
+      includeStatus: options?.includeStatus === true,
+    });
+  }
+
+  async #requireCodeExecutionGitCwd(threadId: string): Promise<{
+    readonly thread: ThreadSummary;
+    readonly cwd: string;
+    readonly allowedRoots: readonly string[];
+  }> {
+    const snapshot = await this.#store.getThreadSnapshot(threadId);
+    const thread = snapshot.thread;
+    await this.#assertThreadPrincipalAccess(
+      threadId,
+      thread.workspaceConnectionId,
+    );
+    if (thread.executionPolicy.capabilityProfile !== "code-execution") {
+      throw new SidecarRpcError(
+        "FORBIDDEN",
+        "Git operations require capabilityProfile 'code-execution'",
+      );
+    }
+    if (thread.environmentKind === "workspace-only") {
+      throw new SidecarRpcError(
+        "INVALID_ENVIRONMENT",
+        "Workspace-only threads do not have a local git repository",
+      );
+    }
+    const cwd = this.#resolveSessionCwd(
+      threadId,
+      thread.environmentKind,
+      thread.environmentConfig,
+    );
+    await this.#assertWorktreeRegisteredIfManaged(
+      thread.environmentKind,
+      thread.environmentConfig,
+      cwd,
+    );
+    const allowedRoots = [
+      ...this.#grantedFolders,
+      ...(thread.environmentKind === "git-worktree" ? [cwd] : []),
+    ];
+    const probe = await inspectGitRepository(cwd, allowedRoots);
+    if (!probe.isGitRepo) {
+      throw new SidecarRpcError(
+        "NOT_A_GIT_REPO",
+        "Thread directory is not inside a Git repository",
+      );
+    }
+    return { thread, cwd, allowedRoots };
+  }
+
+  async gitStatus(params: {
+    readonly threadId: string;
+  }): Promise<ThreadGitStatusResult> {
+    const { thread, cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return getThreadGitStatus(cwd, {
+      isWorktree: thread.environmentKind === "git-worktree",
+      grantedFolders: allowedRoots,
+    });
+  }
+
+  async gitDiff(params: {
+    readonly threadId: string;
+    readonly scope?: "all" | "staged" | "unstaged";
+    readonly filePath?: string;
+  }): Promise<ThreadGitDiffResult> {
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return getThreadGitDiff(cwd, {
+      ...(params.scope !== undefined ? { scope: params.scope } : {}),
+      ...(params.filePath !== undefined ? { filePath: params.filePath } : {}),
+      grantedFolders: allowedRoots,
+    });
+  }
+
+  async gitStage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly staged: boolean }> {
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return stageThreadGitFiles(cwd, { ...params, grantedFolders: allowedRoots });
+  }
+
+  async gitUnstage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly unstaged: boolean }> {
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return unstageThreadGitFiles(cwd, { ...params, grantedFolders: allowedRoots });
+  }
+
+  async gitRevertFile(params: {
+    readonly threadId: string;
+    readonly filePath: string;
+    readonly includeUntracked?: boolean;
+  }): Promise<{ readonly reverted: boolean }> {
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return revertThreadGitFile(cwd, { ...params, grantedFolders: allowedRoots });
+  }
+
+  async inspectWorktree(params: {
+    readonly threadId: string;
+  }): Promise<WorktreeInspection> {
+    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+    const thread = snapshot.thread;
+    await this.#assertThreadPrincipalAccess(
+      params.threadId,
+      thread.workspaceConnectionId,
+    );
+    if (thread.environmentKind !== "git-worktree") {
+      throw new SidecarRpcError(
+        "INVALID_ENVIRONMENT",
+        "Thread environment is not a git-worktree",
+      );
+    }
+    if (thread.environmentConfig["worktreeRemovedAt"]) {
+      throw new PolicyError(
+        "WORKTREE_REMOVED",
+        "Worktree has been removed; switch environment or create a new thread",
+      );
+    }
+    const wtPath =
+      typeof thread.environmentConfig["cwd"] === "string"
+        ? thread.environmentConfig["cwd"]
+        : "";
+    const repoDir =
+      typeof thread.environmentConfig["repoDir"] === "string" &&
+      thread.environmentConfig["repoDir"].trim()
+        ? thread.environmentConfig["repoDir"]
+        : wtPath;
+    return inspectGrantedWorktree({
+      repoDir,
+      worktreePath: wtPath,
+      appDataDir: this.#appDataDir,
+      threadId: params.threadId,
+      grantedFolders: this.#grantedFolders,
+    });
+  }
+
+  async removeWorktree(params: {
+    readonly threadId: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly inspection: WorktreeInspection; readonly thread: ThreadSummary }> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const thread = snapshot.thread;
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      const activeTurn = snapshot.turns.find(
+        (t) =>
+          t.status === "accepted" ||
+          t.status === "running" ||
+          t.status === "waiting_interaction",
+      );
+      if (activeTurn) {
+        throw new SidecarRpcError(
+          "CONFLICT",
+          `Cannot remove worktree while turn '${activeTurn.id}' is ${activeTurn.status}`,
+        );
+      }
+      if (thread.environmentKind !== "git-worktree") {
+        throw new SidecarRpcError(
+          "INVALID_ENVIRONMENT",
+          "Thread environment is not a git-worktree",
+        );
+      }
+      if (thread.environmentConfig["worktreeRemovedAt"]) {
+        throw new PolicyError(
+          "WORKTREE_REMOVED",
+          "Worktree has already been removed",
+        );
+      }
+      const wtPath =
+        typeof thread.environmentConfig["cwd"] === "string"
+          ? thread.environmentConfig["cwd"]
+          : "";
+      const repoDir =
+        typeof thread.environmentConfig["repoDir"] === "string" &&
+        thread.environmentConfig["repoDir"].trim()
+          ? thread.environmentConfig["repoDir"]
+          : wtPath;
+      const inspection = await removeGrantedWorktree({
+        repoDir,
+        worktreePath: wtPath,
+        appDataDir: this.#appDataDir,
+        threadId: params.threadId,
+        grantedFolders: this.#grantedFolders,
+        force: params.force,
+      });
+
+      const activeSession = this.#sessionsByThread.get(params.threadId);
+      if (activeSession) {
+        this.#sessionsByThread.delete(params.threadId);
+        await this.#closeActiveSession(activeSession, "manual");
+      }
+
+      const updated = await this.#store.updateThreadEnvironment({
+        threadId: params.threadId,
+        executionPolicy: thread.executionPolicy,
+        environmentKind: thread.environmentKind,
+        environmentConfig: {
+          ...thread.environmentConfig,
+          worktreeRemovedAt: new Date().toISOString(),
+        },
+      });
+      this.#emitThreadEvent(updated.event);
+      return { inspection, thread: updated.thread };
     });
   }
 
@@ -1817,6 +2821,419 @@ export class ThreadHost {
     }
   }
 
+  async #emitThreadNotification(params: {
+    readonly kind: ThreadNotificationEvent["kind"];
+    readonly thread: ThreadSummary;
+    readonly body: string;
+  }): Promise<void> {
+    if (!this.#hooks.onThreadNotification) return;
+    const conn = await this.#getConnectionForWorkspace(
+      params.thread.workspaceConnectionId,
+    ).catch(() => null);
+    const workspaceName = conn?.name || params.thread.workspaceConnectionId;
+    const safeTitle =
+      sanitizeNotificationText(params.thread.title, 80) || "OwnEverything";
+    const safeBody =
+      sanitizeNotificationText(params.body, 140) ||
+      (params.kind === "completed"
+        ? "Completed"
+        : params.kind === "attention"
+          ? "Needs your attention"
+          : "Failed");
+    this.#hooks.onThreadNotification({
+      kind: params.kind,
+      workspaceId: params.thread.workspaceConnectionId,
+      workspaceName,
+      threadId: params.thread.id,
+      title: safeTitle,
+      body: safeBody,
+    });
+  }
+
+  async findThreadByScheduleOrRun(
+    workspaceConnectionId: string,
+    params: {
+      readonly scheduleId?: string;
+      readonly threadKey?: string;
+      readonly scheduleRunId?: string;
+      readonly agentRunId?: string;
+    },
+  ): Promise<ThreadSummary | null> {
+    let conn: WorkspaceConnection | null = null;
+    if (this.#connectionRegistry) {
+      const live = this.#connectionRegistry.getConnection(workspaceConnectionId);
+      if (!live || live.status === "revoked") {
+        return null;
+      }
+      conn = live;
+    } else {
+      const stored = await this.#store.getConnection(workspaceConnectionId);
+      if (!stored || stored.status === "revoked") {
+        return null;
+      }
+      conn = stored;
+    }
+    if (!conn.installationId || !conn.memberId) {
+      return null;
+    }
+    return this.#store.findThreadByScheduleOrRun(workspaceConnectionId, {
+      ...params,
+      installationId: conn.installationId,
+      memberId: conn.memberId,
+    });
+  }
+
+  async ensureAutomationThread(params: {
+    readonly threadId: string;
+    readonly title: string;
+    readonly workspaceConnectionId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig: Record<string, unknown>;
+    readonly originKind: string;
+    readonly originRef: string | null;
+    readonly scheduleId?: string | null;
+    readonly scheduleRunId?: string | null;
+    readonly agentRunId?: string | null;
+    readonly threadKey?: string | null;
+  }): Promise<{ readonly thread: ThreadSummary; readonly created: boolean }> {
+    const id = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(id, async () => {
+      const conn = await this.#getConnectionForWorkspace(
+        params.workspaceConnectionId,
+      );
+      if (
+        this.#connectionRegistry &&
+        (!conn ||
+          conn.status === "revoked" ||
+          !conn.installationId ||
+          !conn.memberId)
+      ) {
+        throw new SidecarRpcError(
+          "PRINCIPAL_MISMATCH",
+          `Workspace connection '${params.workspaceConnectionId}' is unavailable`,
+        );
+      }
+
+      const existing = await this.#store.getThread(id);
+      if (existing) {
+        await this.#assertThreadPrincipalAccess(
+          id,
+          existing.workspaceConnectionId,
+        );
+        const updated = await this.#store.updateThreadRunMetadata({
+          threadId: id,
+          originKind: params.originKind,
+          originRef: params.originRef,
+          ...(params.scheduleId !== undefined
+            ? { scheduleId: params.scheduleId }
+            : {}),
+          ...(params.scheduleRunId !== undefined
+            ? { scheduleRunId: params.scheduleRunId }
+            : {}),
+          ...(params.agentRunId !== undefined
+            ? { agentRunId: params.agentRunId }
+            : {}),
+          ...(params.threadKey !== undefined
+            ? { threadKey: params.threadKey }
+            : {}),
+        });
+        this.#threadConnections.set(id, updated.workspaceConnectionId);
+        return { thread: updated, created: false };
+      }
+
+      const created = await this.#store.createThread({
+        id,
+        title: params.title.trim() || "Automation run",
+        workspaceConnectionId: params.workspaceConnectionId,
+        executionPolicy: params.executionPolicy,
+        environmentKind: params.environmentKind,
+        environmentConfig: params.environmentConfig,
+        originKind: params.originKind,
+        originRef: params.originRef,
+        scheduleId: params.scheduleId ?? null,
+        scheduleRunId: params.scheduleRunId ?? null,
+        agentRunId: params.agentRunId ?? null,
+        threadKey: params.threadKey ?? null,
+        connection: conn,
+      });
+      this.#threadConnections.set(id, params.workspaceConnectionId);
+      this.#emitThreadEvent(created.event);
+      return { thread: created.thread, created: true };
+    });
+  }
+
+  async beginProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly prompt: string;
+    readonly principalKind?: string;
+    readonly triggerKind?: string;
+    readonly onInterrupt?: (() => Promise<void> | void) | undefined;
+  }): Promise<{ readonly abortController: AbortController; readonly acceptedSeq: number }> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      await this.#assertThreadPrincipalAccess(threadId);
+      const accepted = await this.#store.acceptTurn({
+        threadId,
+        turnId: params.turnId,
+        userMessageId: `msg-${params.turnId}`,
+        text: params.prompt,
+        attachments: [],
+        providerSessionId: null,
+        principalKind: params.principalKind ?? "automation",
+        triggerKind: params.triggerKind ?? "scheduled",
+      });
+      this.#emitThreadEvent(accepted.event);
+
+      const started = await this.#store.updateTurnStatus({
+        turnId: params.turnId,
+        threadId,
+        status: "running",
+        eventKind: "turn_started",
+        eventPayload: { turnId: params.turnId },
+      });
+      if (started.event) {
+        this.#emitThreadEvent(started.event);
+      }
+
+      const abortController = new AbortController();
+      this.#markTurnActive(params.turnId, threadId, null, abortController);
+      const entry = this.#activeTurns.get(params.turnId);
+      if (entry) {
+        entry.onInterrupt = params.onInterrupt;
+      }
+      return { abortController, acceptedSeq: accepted.event.seq };
+    });
+  }
+
+  async resumeProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly onInterrupt?: (() => Promise<void> | void) | undefined;
+  }): Promise<{ readonly abortController: AbortController; readonly resumed: boolean }> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      await this.#assertThreadPrincipalAccess(threadId);
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (
+        !turn ||
+        (turn.status !== "waiting_interaction" &&
+          turn.status !== "running" &&
+          turn.status !== "accepted")
+      ) {
+        const aborted = new AbortController();
+        aborted.abort();
+        return { abortController: aborted, resumed: false };
+      }
+
+      if (turn.status !== "running") {
+        const resumed = await this.#store.updateTurnStatus({
+          turnId: params.turnId,
+          threadId,
+          status: "running",
+          eventKind: "turn_resumed",
+          eventPayload: { turnId: params.turnId },
+        });
+        if (resumed.event) {
+          this.#emitThreadEvent(resumed.event);
+        }
+      }
+
+      const abortController = new AbortController();
+      this.#markTurnActive(params.turnId, threadId, null, abortController);
+      const entry = this.#activeTurns.get(params.turnId);
+      if (entry) {
+        entry.onInterrupt = params.onInterrupt;
+      }
+      return { abortController, resumed: true };
+    });
+  }
+
+  async appendProjectedOutput(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly text?: string;
+    readonly toolSummary?: {
+      readonly id?: string;
+      readonly text: string;
+      readonly metadata?: Record<string, unknown>;
+    };
+  }): Promise<void> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (!turn || turn.status === "interrupted") {
+        return;
+      }
+
+      if (params.toolSummary) {
+        const msgId = params.toolSummary.id ?? `msg-${randomUUID()}`;
+        await this.#store.upsertMessage({
+          id: msgId,
+          threadId,
+          turnId: params.turnId,
+          role: "tool_summary",
+          content: {
+            text: params.toolSummary.text,
+            ...(params.toolSummary.metadata ?? {}),
+          },
+          finalized: true,
+        });
+        const ev = await this.#store.appendThreadEvent({
+          threadId,
+          turnId: params.turnId,
+          kind: "tool_summary",
+          payload: {
+            turnId: params.turnId,
+            messageId: msgId,
+            text: params.toolSummary.text,
+            ...(params.toolSummary.metadata ?? {}),
+          },
+        });
+        this.#emitThreadEvent(ev);
+      }
+
+      if (params.text && params.text.length > 0) {
+        const buf = this.#getOrCreateStreamBuffer(threadId, params.turnId);
+        buf.accumulatedText += params.text;
+        buf.pendingDelta += params.text;
+        buf.pendingReasoning = false;
+        await this.#flushStreamBuffer(threadId, false);
+      }
+    });
+  }
+
+  async finishProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly status:
+      | "completed"
+      | "failed"
+      | "waiting_interaction"
+      | "unknown_outcome";
+    readonly finalText?: string;
+    readonly errorCode?: string | null;
+    readonly errorMessage?: string | null;
+  }): Promise<void> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (
+        !turn ||
+        turn.status === "interrupted" ||
+        turn.status === "completed" ||
+        turn.status === "failed" ||
+        turn.status === "unknown_outcome"
+      ) {
+        this.#markTurnInactive(params.turnId);
+        const staleBuf = this.#streamBuffers.get(threadId);
+        if (staleBuf?.turnId === params.turnId) {
+          if (staleBuf.timer) clearTimeout(staleBuf.timer);
+          this.#streamBuffers.delete(threadId);
+        }
+        return;
+      }
+
+      if (params.status === "waiting_interaction") {
+        await this.#flushStreamBuffer(threadId, false);
+        const res = await this.#store.updateTurnStatus({
+          turnId: params.turnId,
+          threadId,
+          status: "waiting_interaction",
+          eventKind: "turn_waiting",
+          eventPayload: { turnId: params.turnId },
+        });
+        this.#markTurnInactive(params.turnId);
+        if (res.event) {
+          this.#emitThreadEvent(res.event);
+        }
+        await this.#emitThreadNotification({
+          kind: "attention",
+          thread: snapshot.thread,
+          body: "Waiting for approval.",
+        });
+        return;
+      }
+
+      const existingBuf = this.#streamBuffers.get(threadId);
+      if (existingBuf && existingBuf.turnId === params.turnId) {
+        if (params.finalText && existingBuf.accumulatedText.length === 0) {
+          existingBuf.accumulatedText = params.finalText;
+          existingBuf.pendingDelta = params.finalText;
+        }
+        await this.#flushStreamBuffer(threadId, true);
+      } else if (params.finalText && params.finalText.length > 0) {
+        const messageId = `msg-${randomUUID()}`;
+        await this.#store.upsertMessage({
+          id: messageId,
+          threadId,
+          turnId: params.turnId,
+          role: "assistant",
+          content: { text: params.finalText },
+          finalized: true,
+        });
+        this.#hooks.onStreamDelta?.({
+          threadId,
+          turnId: params.turnId,
+          messageId,
+          delta: params.finalText,
+          fullText: params.finalText,
+        });
+      }
+
+      const eventKind =
+        params.status === "completed"
+          ? "turn_completed"
+          : params.status === "unknown_outcome"
+            ? "turn_unknown_outcome"
+            : "turn_failed";
+      const res = await this.#store.updateTurnStatus({
+        turnId: params.turnId,
+        threadId,
+        status: params.status,
+        errorCode: params.errorCode ?? null,
+        errorMessage: params.errorMessage ?? null,
+        eventKind,
+        eventPayload: {
+          turnId: params.turnId,
+          ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+          ...(params.errorMessage ? { errorMessage: params.errorMessage } : {}),
+        },
+      });
+      this.#markTurnInactive(params.turnId);
+      if (res.event) {
+        this.#emitThreadEvent(res.event);
+      }
+
+      const semanticOrigin = snapshot.thread.originRef
+        ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+        : "";
+      const semanticBody =
+        params.status === "completed"
+          ? semanticOrigin
+            ? `${semanticOrigin} completed.`
+            : "Run completed."
+          : params.status === "unknown_outcome"
+            ? semanticOrigin
+              ? `${semanticOrigin} finished with an unverified outcome — open thread to inspect.`
+              : "Run finished with an unverified outcome — open thread to inspect."
+            : semanticOrigin
+              ? `${semanticOrigin} failed — open thread to inspect.`
+              : "Run failed — open thread to inspect.";
+      await this.#emitThreadNotification({
+        kind: params.status === "completed" ? "completed" : "failed",
+        thread: snapshot.thread,
+        body: semanticBody,
+      });
+
+      await this.#dispatchNextQueuedInput(threadId);
+    });
+  }
+
   async syncResolvedWorkspaceApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
@@ -1919,6 +3336,7 @@ export class ThreadHost {
     readonly providerId?: string;
     readonly model?: string | null;
     readonly effort?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -1944,6 +3362,7 @@ export class ThreadHost {
     readonly providerId?: string;
     readonly model?: string | null;
     readonly effort?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -1961,6 +3380,18 @@ export class ThreadHost {
       thread.id,
       thread.workspaceConnectionId,
     );
+
+    const requestedProfile =
+      params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
+    if (
+      requestedProfile !== undefined &&
+      requestedProfile !== thread.executionPolicy.capabilityProfile
+    ) {
+      throw new SidecarRpcError(
+        "ESCALATION_CONFIRMATION_REQUIRED",
+        "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
+      );
+    }
 
     const validatedAttachments = this.#validateSubmittedAttachments(
       params.threadId,
@@ -1992,9 +3423,17 @@ export class ThreadHost {
       };
     }
 
-    const rawPolicy = params.executionPolicy ?? thread.executionPolicy;
+    const rawPolicy: ExecutionPolicy = params.executionPolicy
+      ? {
+          ...params.executionPolicy,
+          capabilityProfile: thread.executionPolicy.capabilityProfile,
+        }
+      : thread.executionPolicy;
     const effectivePolicy: ExecutionPolicy = this.#clampCallerPolicy
-      ? clampExecutionPolicy(rawPolicy, rawPolicy.capabilityProfile)
+      ? clampExecutionPolicy(
+          rawPolicy,
+          thread.executionPolicy.capabilityProfile,
+        )
       : rawPolicy;
 
     if (
@@ -2008,8 +3447,14 @@ export class ThreadHost {
       );
     }
 
+    const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
+    const candidateProviderId = params.providerId ?? thread.providerId;
     const providerId =
-      params.providerId ?? thread.providerId ?? this.#defaultProviderId;
+      candidateProviderId &&
+      (!nonInteractivePresets.has(candidateProviderId) ||
+        this.#drivers.has(candidateProviderId))
+        ? candidateProviderId
+        : this.#defaultProviderId;
     const driver = this.#getDriverOrThrow(providerId);
     if (
       !driver.capabilities.supportedProfiles.includes(
@@ -2022,11 +3467,16 @@ export class ThreadHost {
       );
     }
 
-    // Validate cwd synchronously before accepting turn
-    this.#resolveSessionCwd(
+    // Validate cwd synchronously and worktree registration before accepting turn
+    const resolvedCwd = this.#resolveSessionCwd(
       thread.id,
       thread.environmentKind,
       thread.environmentConfig,
+    );
+    await this.#assertWorktreeRegisteredIfManaged(
+      thread.environmentKind,
+      thread.environmentConfig,
+      resolvedCwd,
     );
 
     let connectionMemberId = "";
@@ -2610,6 +4060,17 @@ export class ThreadHost {
     let started: Awaited<ReturnType<typeof startNewSession>>;
     let fallbackHistorySummary: string | null =
       params.forceFreshFallbackSummary ?? null;
+    if (
+      fallbackHistorySummary === null &&
+      !resumeRemoteSessionId &&
+      params.snapshot.messages.length > 0 &&
+      params.snapshot.providerSessions.length > 0
+    ) {
+      const built = buildConversationResumeSummary(params.snapshot.messages);
+      if (built) {
+        fallbackHistorySummary = built;
+      }
+    }
     let resumedFromRemoteSessionId: string | null = resumeRemoteSessionId;
 
     try {
@@ -2886,6 +4347,19 @@ export class ThreadHost {
           transitionTurnToWaiting: true,
         });
         this.#emitThreadEvent(created.event);
+        const snapForNotice = await this.#store
+          .getThread(threadId)
+          .catch(() => null);
+        if (snapForNotice) {
+          await this.#emitThreadNotification({
+            kind: "attention",
+            thread: snapForNotice,
+            body:
+              event.kind === "provider_permission"
+                ? "Permission requested — open thread to review."
+                : "Waiting for your response.",
+          });
+        }
         return;
       }
 
@@ -2938,6 +4412,20 @@ export class ThreadHost {
         });
         this.#markTurnInactive(event.turnId);
         if (res.event) this.#emitThreadEvent(res.event);
+        if (
+          snapshot.thread.originKind === "automation" ||
+          snapshot.thread.originKind === "schedule" ||
+          snapshot.thread.originKind === "agent_run"
+        ) {
+          const origin = snapshot.thread.originRef
+            ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+            : "";
+          await this.#emitThreadNotification({
+            kind: "completed",
+            thread: snapshot.thread,
+            body: origin ? `${origin} completed.` : "Run completed.",
+          });
+        }
         await this.#dispatchNextQueuedInput(threadId);
         return;
       }
@@ -3062,6 +4550,11 @@ export class ThreadHost {
         });
         this.#markTurnInactive(event.turnId);
         if (res.event) this.#emitThreadEvent(res.event);
+        await this.#emitThreadNotification({
+          kind: "failed",
+          thread: snapshot.thread,
+          body: "Turn failed — open thread to inspect.",
+        });
         return;
       }
 
@@ -3196,6 +4689,14 @@ export class ThreadHost {
       this.#markTurnInactive(activeTurn.id);
       if (res.event) this.#emitThreadEvent(res.event);
 
+      if (activeEntry?.onInterrupt) {
+        try {
+          await activeEntry.onInterrupt();
+        } catch {
+          // best-effort cleanup for projected runner child processes
+        }
+      }
+
       if (session) {
         await session.handle.interrupt().catch(() => {});
       }
@@ -3210,9 +4711,29 @@ export class ThreadHost {
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly modelOverride?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
+    readonly executionPolicy?: ExecutionPolicy;
   }): Promise<{ readonly queuedInput: QueuedInput }> {
     return this.#enqueueThread(params.threadId, async () => {
-      await this.#assertThreadPrincipalAccess(params.threadId);
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new Error(`Thread not found: ${params.threadId}`);
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      const requestedProfile =
+        params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
+      if (
+        requestedProfile !== undefined &&
+        requestedProfile !== thread.executionPolicy.capabilityProfile
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
+        );
+      }
       const validatedAttachments = this.#validateSubmittedAttachments(
         params.threadId,
         params.attachments,

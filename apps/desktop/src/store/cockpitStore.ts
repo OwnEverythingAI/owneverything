@@ -1,16 +1,25 @@
+import type { ScheduledJob, ScheduledJobRun } from "@owneverything/contracts";
 import { desktopIpc, isTauriRuntime } from "../ipc.ts";
 import {
   hasCodePanelCapability,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
+  type ByokCredentialStatus,
+  type ByokProviderId,
   type CapabilityProfile,
   type CliProbeResult,
+  type DesktopPrefsResponse,
   type DeviceExecutionGrant,
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
+  type GitDiffResult,
+  type GitRepoInspection,
+  type GitStatusResult,
   type InlineView,
   type LocalModeStatus,
+  type NotificationClickedPayload,
+  type NotificationPrefs,
   type OperationState,
   type PairWorkspaceInput,
   type PairedRunSummary,
@@ -37,6 +46,8 @@ import {
   type ThreadTurn,
   type ThreadViewState,
   type ToolExecution,
+  type TrayActionPayload,
+  type WorktreeInspection,
   type WorkspaceConnection,
   type WorkspaceRouteTarget,
   type WorkspaceSummary,
@@ -98,6 +109,70 @@ export function isAttentionThread(thread: ThreadSummary): boolean {
     thread.status === "unknown_outcome" ||
     thread.unreadCount > 0
   );
+}
+
+export function getTotalAttentionCount(
+  state: Pick<
+    CockpitState,
+    "threadsById" | "interactionsByThread" | "approvalsByWorkspaceId" | "approvals"
+  >,
+): number {
+  const pendingApprovalKeys = new Set<string>();
+  for (const list of Object.values(state.approvalsByWorkspaceId)) {
+    for (const item of list) {
+      if (item.approval.status === "pending") {
+        pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
+      }
+    }
+  }
+  for (const item of state.approvals) {
+    if (item.approval.status === "pending") {
+      pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
+    }
+  }
+
+  let attentionThreads = 0;
+  for (const thread of Object.values(state.threadsById)) {
+    if (!isAttentionThread(thread)) continue;
+
+    const hasIndependentAttention =
+      thread.unreadCount > 0 ||
+      thread.status === "failed" ||
+      thread.status === "unknown_outcome";
+    if (hasIndependentAttention) {
+      attentionThreads += 1;
+      continue;
+    }
+
+    const pendingIx = (state.interactionsByThread[thread.id] ?? []).filter(
+      (ix) => ix.status === "pending",
+    );
+    const coveredSolelyByCountedApprovals =
+      pendingIx.length > 0 &&
+      pendingIx.every((ix) => {
+        if (ix.kind !== "workspace_approval_link") return false;
+        const payload = ix.payload ?? {};
+        const wsId =
+          typeof payload["workspaceId"] === "string" &&
+          payload["workspaceId"].trim()
+            ? payload["workspaceId"]
+            : thread.workspaceConnectionId;
+        const approvalId =
+          typeof payload["approvalId"] === "string"
+            ? payload["approvalId"]
+            : "";
+        return (
+          approvalId !== "" &&
+          pendingApprovalKeys.has(`${wsId}:${approvalId}`)
+        );
+      });
+
+    if (!coveredSolelyByCountedApprovals) {
+      attentionThreads += 1;
+    }
+  }
+
+  return pendingApprovalKeys.size + attentionThreads;
 }
 
 export interface StreamingDeltaState {
@@ -169,14 +244,22 @@ export interface CockpitState {
   readonly searchResults: readonly ThreadSearchHit[];
 
   readonly approvals: readonly ApprovalWithWorkspace[];
+  readonly approvalsByWorkspaceId: Readonly<
+    Record<string, readonly ApprovalWithWorkspace[]>
+  >;
   readonly automations: readonly ScheduledJobWithWorkspace[];
   readonly runs: readonly PairedRunSummary[];
   readonly grantedFolders: readonly string[];
   readonly cliProbes: readonly CliProbeResult[];
   readonly providerOverrides: ProviderOverridesMap;
+  readonly byokCredentials: readonly ByokCredentialStatus[];
+  readonly gitStatusByThread: Readonly<Record<string, GitStatusResult | null>>;
+  readonly gitDiffByThread: Readonly<Record<string, GitDiffResult | null>>;
   readonly deviceGrants: readonly DeviceExecutionGrant[];
   readonly localStatus: LocalModeStatus | null;
   readonly sidecarStatus: SidecarStatusEvent | null;
+  readonly notificationPrefs: NotificationPrefs | null;
+  readonly keepRunningInTray: boolean;
   readonly toast: string | null;
 }
 
@@ -217,6 +300,18 @@ export interface CockpitTransport {
   startLocalMode(preferredPort?: number): Promise<LocalModeStatus>;
   stopLocalMode(): Promise<LocalModeStatus>;
   pickDirectory(): Promise<string | null>;
+  getNotificationPrefs(): Promise<DesktopPrefsResponse>;
+  setNotificationPrefs(
+    prefs: NotificationPrefs,
+    keepRunningInTray?: boolean,
+  ): Promise<DesktopPrefsResponse>;
+  setAttentionBadge(count: number): Promise<void>;
+  listByokCredentials(): Promise<ByokCredentialStatus[]>;
+  setByokCredential(
+    providerId: ByokProviderId,
+    apiKey: string,
+  ): Promise<ByokCredentialStatus>;
+  deleteByokCredential(providerId: ByokProviderId): Promise<void>;
 }
 
 const defaultTransport: CockpitTransport = {
@@ -246,6 +341,15 @@ const defaultTransport: CockpitTransport = {
   startLocalMode: (preferredPort) => desktopIpc.startLocalMode(preferredPort),
   stopLocalMode: () => desktopIpc.stopLocalMode(),
   pickDirectory: () => desktopIpc.pickDirectory(),
+  getNotificationPrefs: () => desktopIpc.getNotificationPrefs(),
+  setNotificationPrefs: (prefs, keepRunningInTray) =>
+    desktopIpc.setNotificationPrefs(prefs, keepRunningInTray),
+  setAttentionBadge: (count) => desktopIpc.setAttentionBadge(count),
+  listByokCredentials: () => desktopIpc.listByokCredentials(),
+  setByokCredential: (providerId, apiKey) =>
+    desktopIpc.setByokCredential(providerId, apiKey),
+  deleteByokCredential: (providerId) =>
+    desktopIpc.deleteByokCredential(providerId),
 };
 
 export interface CreateCockpitStoreOptions {
@@ -291,14 +395,20 @@ function createInitialState(): CockpitState {
     searchQuery: "",
     searchResults: [],
     approvals: [],
+    approvalsByWorkspaceId: {},
     automations: [],
     runs: [],
     grantedFolders: [],
     cliProbes: [],
     providerOverrides: {},
+    byokCredentials: [],
+    gitStatusByThread: {},
+    gitDiffByThread: {},
     deviceGrants: [],
     localStatus: null,
     sidecarStatus: null,
+    notificationPrefs: null,
+    keepRunningInTray: true,
     toast: null,
   };
 }
@@ -436,6 +546,9 @@ export function createCockpitStore(
   const pendingScrollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingScrollValues = new Map<string, number>();
   let searchRequestSeq = 0;
+  let operationalListRequestSeq = 0;
+  let workspaceSwitchSeq = 0;
+  let threadSelectSeq = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -452,6 +565,27 @@ export function createCockpitStore(
       emit();
     }
   };
+
+  const applyWorkspaceSwitchSlice = (
+    prev: CockpitState,
+    targetWs: string,
+  ): Pick<
+    CockpitState,
+    "activeWorkspaceId" | "approvals" | "automations" | "runs"
+  > =>
+    prev.activeWorkspaceId === targetWs
+      ? {
+          activeWorkspaceId: targetWs,
+          approvals: prev.approvals,
+          automations: prev.automations,
+          runs: prev.runs,
+        }
+      : {
+          activeWorkspaceId: targetWs,
+          approvals: prev.approvalsByWorkspaceId[targetWs] ?? [],
+          automations: [],
+          runs: [],
+        };
 
   const setOperation = (key: string, op: OperationState) => {
     setState((prev) => ({
@@ -1219,6 +1353,8 @@ export function createCockpitStore(
           actions.refreshProviderUsage("agy").catch(() => null),
           actions.refreshWorkspaceMetadata(),
           actions.refreshDeviceGrants().catch(() => {}),
+          actions.refreshNotificationPrefs().catch(() => null),
+          actions.refreshByokCredentials().catch(() => []),
         ]);
 
         const wsId = state.activeWorkspaceId;
@@ -1228,6 +1364,7 @@ export function createCockpitStore(
         } else {
           await actions.refreshOperationalLists();
         }
+        await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
       });
     },
 
@@ -1526,23 +1663,292 @@ export function createCockpitStore(
       });
     },
 
+    async refreshNotificationPrefs(): Promise<DesktopPrefsResponse | null> {
+      if (!transport.isTauri()) return null;
+      return runOperation("prefs:notifications", async () => {
+        const res = await transport.getNotificationPrefs();
+        setState((prev) => ({
+          ...prev,
+          notificationPrefs: res.prefs,
+          keepRunningInTray: res.keepRunningInTray,
+        }));
+        return res;
+      });
+    },
+
+    async saveNotificationPrefs(
+      prefs: NotificationPrefs,
+      keepRunningInTray?: boolean,
+    ): Promise<DesktopPrefsResponse> {
+      return runOperation("prefs:notifications", async () => {
+        const res = await transport.setNotificationPrefs(
+          prefs,
+          keepRunningInTray,
+        );
+        setState((prev) => ({
+          ...prev,
+          notificationPrefs: res.prefs,
+          keepRunningInTray: res.keepRunningInTray,
+        }));
+        return res;
+      });
+    },
+
+    async syncAttentionBadge(count: number): Promise<void> {
+      if (!transport.isTauri()) return;
+      await transport.setAttentionBadge(count).catch(() => {});
+    },
+
+    async refreshWorkspaceApprovals(workspaceId: string): Promise<void> {
+      if (!transport.isTauri()) return;
+      const fetched = await transport.listApprovals(workspaceId).catch(() => null);
+      if (!fetched) return;
+      const scoped = fetched.filter((a) => a.workspaceId === workspaceId);
+      setState((prev) => ({
+        ...prev,
+        approvalsByWorkspaceId: {
+          ...prev.approvalsByWorkspaceId,
+          [workspaceId]: scoped,
+        },
+        ...(prev.activeWorkspaceId === workspaceId ? { approvals: scoped } : {}),
+      }));
+    },
+
+    async refreshApprovalsAcrossWorkspaces(
+      workspaceIds?: readonly string[],
+    ): Promise<void> {
+      if (!transport.isTauri()) return;
+      const targets = Array.from(
+        new Set(workspaceIds ?? state.workspaceOrder),
+      ).filter(Boolean);
+      if (targets.length === 0) return;
+      await Promise.allSettled(
+        targets.map((wsId) => actions.refreshWorkspaceApprovals(wsId)),
+      );
+    },
+
     async refreshOperationalLists(workspaceId?: string): Promise<void> {
       if (!transport.isTauri()) return;
-      const filterId =
-        workspaceId && workspaceId !== "local" ? workspaceId : undefined;
+      const filterId = workspaceId ?? state.activeWorkspaceId ?? undefined;
+      const reqSeq = ++operationalListRequestSeq;
       await runOperation("refresh:ops", async () => {
-        const [approvals, automations, runs] = await Promise.all([
+        const [rawApprovals, rawAutomations, rawRuns] = await Promise.all([
           transport.listApprovals(filterId).catch(() => []),
           transport.listAutomations(filterId).catch(() => []),
           transport.listRuns(filterId).catch(() => []),
         ]);
+
+        const approvals = filterId
+          ? rawApprovals.filter((a) => a.workspaceId === filterId)
+          : rawApprovals;
+        const automations = filterId
+          ? rawAutomations.filter((a) => a.workspaceId === filterId)
+          : rawAutomations;
+        const runs = filterId
+          ? rawRuns.filter((r) => r.workspaceId === filterId)
+          : rawRuns;
+
+        setState((prev) => {
+          const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
+          if (filterId) {
+            nextApprovalsByWs[filterId] = approvals;
+          } else {
+            const grouped: Record<string, ApprovalWithWorkspace[]> = {};
+            for (const item of approvals) {
+              const list = grouped[item.workspaceId] ?? [];
+              list.push(item);
+              grouped[item.workspaceId] = list;
+            }
+            for (const [wsId, list] of Object.entries(grouped)) {
+              nextApprovalsByWs[wsId] = list;
+            }
+          }
+
+          const isStale =
+            reqSeq !== operationalListRequestSeq ||
+            (filterId !== undefined &&
+              prev.activeWorkspaceId !== null &&
+              prev.activeWorkspaceId !== filterId);
+          if (isStale) {
+            return {
+              ...prev,
+              approvalsByWorkspaceId: nextApprovalsByWs,
+            };
+          }
+
+          return {
+            ...prev,
+            approvals,
+            approvalsByWorkspaceId: nextApprovalsByWs,
+            automations,
+            runs,
+          };
+        });
+      });
+    },
+
+    async triggerAutomation(
+      workspaceId: string,
+      scheduleId: string,
+    ): Promise<{ readonly run: ScheduledJobRun; readonly threadId: string | null }> {
+      return runOperation(`automation:trigger:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{
+          run: ScheduledJobRun;
+          threadId: string | null;
+        }>("automation.trigger", { workspaceId, scheduleId });
+        actions.showToast("Automation triggered");
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        if (res.threadId) {
+          void actions.refreshThreads(workspaceId).catch(() => {});
+        }
+        return res;
+      });
+    },
+
+    async pauseAutomation(
+      workspaceId: string,
+      scheduleId: string,
+      expectedVersion: number,
+      reason?: string,
+    ): Promise<ScheduledJob> {
+      return runOperation(`automation:pause:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{ schedule: ScheduledJob }>(
+          "automation.pause",
+          {
+            workspaceId,
+            scheduleId,
+            expectedVersion,
+            ...(reason ? { reason } : {}),
+          },
+        );
         setState((prev) => ({
           ...prev,
-          approvals,
-          automations,
-          runs,
+          automations: prev.automations.map((item) =>
+            item.workspaceId === workspaceId &&
+            item.schedule.id === scheduleId
+              ? { ...item, schedule: res.schedule }
+              : item,
+          ),
         }));
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        return res.schedule;
       });
+    },
+
+    async resumeAutomation(
+      workspaceId: string,
+      scheduleId: string,
+      expectedVersion: number,
+    ): Promise<ScheduledJob> {
+      return runOperation(`automation:resume:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{ schedule: ScheduledJob }>(
+          "automation.resume",
+          { workspaceId, scheduleId, expectedVersion },
+        );
+        setState((prev) => ({
+          ...prev,
+          automations: prev.automations.map((item) =>
+            item.workspaceId === workspaceId &&
+            item.schedule.id === scheduleId
+              ? { ...item, schedule: res.schedule }
+              : item,
+          ),
+        }));
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        return res.schedule;
+      });
+    },
+
+    async jumpToAutomationThread(
+      threadId: string,
+      workspaceId?: string,
+    ): Promise<void> {
+      const prevWs = state.activeWorkspaceId;
+      const targetWs =
+        workspaceId ??
+        state.threadsById[threadId]?.workspaceConnectionId ??
+        prevWs ??
+        "local";
+      const prevThreadId = prevWs ? state.activeThreadIdByWorkspace[prevWs] : null;
+      if (prevThreadId && prevThreadId !== threadId) {
+        void actions.flushDraft(prevThreadId);
+        void actions.flushScrollOffset(prevThreadId);
+      }
+      const switchSeq =
+        prevWs !== targetWs ? ++workspaceSwitchSeq : workspaceSwitchSeq;
+      if (prevWs !== targetWs) {
+        actions.clearSearch();
+        operationalListRequestSeq += 1;
+      }
+      setState((prev) => ({
+        ...prev,
+        ...applyWorkspaceSwitchSlice(prev, targetWs),
+        activeInlineView: "threads",
+        activeThreadIdByWorkspace: {
+          ...prev.activeThreadIdByWorkspace,
+          [targetWs]: threadId,
+        },
+      }));
+      if (transport.isTauri() && prevWs !== targetWs) {
+        await Promise.allSettled([
+          actions.refreshThreads(targetWs),
+          actions.refreshOperationalLists(targetWs),
+        ]);
+      }
+      if (
+        switchSeq !== workspaceSwitchSeq ||
+        state.activeWorkspaceId !== targetWs
+      ) {
+        return;
+      }
+      await actions.selectThread(threadId);
+    },
+
+    async handleNotificationClicked(
+      payload: NotificationClickedPayload,
+    ): Promise<void> {
+      const targetWs = payload.workspaceId ?? undefined;
+      if (payload.threadId) {
+        await actions.jumpToAutomationThread(payload.threadId, targetWs);
+        return;
+      }
+      if (targetWs && targetWs !== state.activeWorkspaceId) {
+        await actions.selectWorkspace(targetWs);
+      }
+      if (
+        payload.view === "approvals" ||
+        payload.view === "automations" ||
+        payload.view === "settings" ||
+        payload.view === "threads"
+      ) {
+        actions.setInlineView(payload.view);
+      }
+    },
+
+    async handleTrayAction(payload: TrayActionPayload): Promise<void> {
+      if (payload.action === "approvals") {
+        actions.setInlineView("approvals");
+        return;
+      }
+      if (payload.action === "new_thread") {
+        actions.setInlineView("threads");
+        const wsId =
+          state.activeWorkspaceId ?? state.workspaceOrder[0] ?? "local";
+        const firstHealthy = state.providerOrder.find(
+          (id) => state.providerHealthById[id]?.available !== false,
+        );
+        const providerId = firstHealthy ?? state.providerOrder[0];
+        await actions.createThread({
+          workspaceConnectionId: wsId,
+          ...(providerId ? { providerId } : {}),
+        });
+      }
     },
 
     async refreshThreads(workspaceConnectionId?: string): Promise<void> {
@@ -1607,15 +2013,23 @@ export function createCockpitStore(
         void actions.flushScrollOffset(prevThreadId);
       }
       actions.clearSearch();
+      const switchSeq = ++workspaceSwitchSeq;
+      operationalListRequestSeq += 1;
       setState((prev) => ({
         ...prev,
-        activeWorkspaceId: workspaceId,
+        ...applyWorkspaceSwitchSlice(prev, workspaceId),
       }));
       if (transport.isTauri()) {
         await Promise.all([
           actions.refreshThreads(workspaceId),
           actions.refreshOperationalLists(workspaceId),
         ]);
+        if (
+          switchSeq !== workspaceSwitchSeq ||
+          state.activeWorkspaceId !== workspaceId
+        ) {
+          return;
+        }
         const activeTid = state.activeThreadIdByWorkspace[workspaceId];
         if (activeTid) {
           await actions.selectThread(activeTid);
@@ -1696,7 +2110,7 @@ export function createCockpitStore(
             .filter((t): t is ThreadSummary => Boolean(t));
           return {
             ...prev,
-            activeWorkspaceId: wsId,
+            ...applyWorkspaceSwitchSlice(prev, wsId),
             activeInlineView: "threads",
             threadsById: nextThreadsById,
             threadIdsByWorkspace: {
@@ -1711,18 +2125,31 @@ export function createCockpitStore(
         });
       };
 
+      const switchSeq = prevWs !== wsId ? ++workspaceSwitchSeq : workspaceSwitchSeq;
+      if (prevWs !== wsId) {
+        actions.clearSearch();
+        operationalListRequestSeq += 1;
+      }
       ensureHitInState();
       if (transport.isTauri() && prevWs !== wsId) {
         await Promise.allSettled([
           actions.refreshThreads(wsId),
           actions.refreshOperationalLists(wsId),
         ]);
+        if (switchSeq !== workspaceSwitchSeq || state.activeWorkspaceId !== wsId) {
+          return;
+        }
         ensureHitInState();
+      }
+      if (switchSeq !== workspaceSwitchSeq || state.activeWorkspaceId !== wsId) {
+        return;
       }
       await actions.selectThread(hit.thread.id);
     },
 
     async selectThread(threadId: string): Promise<void> {
+      const switchSeqAtStart = workspaceSwitchSeq;
+      const selectSeq = ++threadSelectSeq;
       const existingThread = state.threadsById[threadId];
       const existingVs = state.viewStateByThread[threadId];
       const prevWs =
@@ -1745,13 +2172,20 @@ export function createCockpitStore(
           : null;
 
       if (existingThread) {
+        const targetWs = existingThread.workspaceConnectionId;
+        const changingWorkspace =
+          state.activeWorkspaceId !== null && state.activeWorkspaceId !== targetWs;
+        if (changingWorkspace) {
+          actions.clearSearch();
+          operationalListRequestSeq += 1;
+        }
         setState((prev) => ({
           ...prev,
-          activeWorkspaceId: existingThread.workspaceConnectionId,
+          ...applyWorkspaceSwitchSlice(prev, targetWs),
           activeInlineView: "threads",
           activeThreadIdByWorkspace: {
             ...prev.activeThreadIdByWorkspace,
-            [existingThread.workspaceConnectionId]: threadId,
+            [targetWs]: threadId,
           },
           unreadCutoffSeqByThread: {
             ...prev.unreadCutoffSeqByThread,
@@ -1762,6 +2196,12 @@ export function createCockpitStore(
 
       if (!transport.isTauri()) return;
       await actions.subscribeThread(threadId);
+      if (
+        switchSeqAtStart !== workspaceSwitchSeq ||
+        selectSeq !== threadSelectSeq
+      ) {
+        return;
+      }
       const snapVs = state.viewStateByThread[threadId];
       const snapThread = state.threadsById[threadId];
       const baselineReadSeq =
@@ -2363,11 +2803,7 @@ export function createCockpitStore(
               });
             } catch (err) {
               await Promise.allSettled([
-                actions.refreshOperationalLists(
-                  workspaceId !== "local"
-                    ? workspaceId
-                    : (state.activeWorkspaceId ?? undefined),
-                ),
+                actions.refreshOperationalLists(workspaceId),
                 actions.loadThread(params.threadId),
               ]);
               throw err;
@@ -2393,11 +2829,18 @@ export function createCockpitStore(
                 (i) => i.status === "pending",
               ).length;
               const existingThread = prev.threadsById[params.threadId];
+              const wsApprovals = (
+                prev.approvalsByWorkspaceId[workspaceId] ?? []
+              ).filter((item) => item.approval.id !== approvalId);
               return {
                 ...prev,
                 approvals: prev.approvals.filter(
                   (item) => item.approval.id !== approvalId,
                 ),
+                approvalsByWorkspaceId: {
+                  ...prev.approvalsByWorkspaceId,
+                  [workspaceId]: wsApprovals,
+                },
                 interactionsByThread: {
                   ...prev.interactionsByThread,
                   [params.threadId]: list,
@@ -2416,8 +2859,13 @@ export function createCockpitStore(
               };
             });
             await actions
-              .refreshOperationalLists(state.activeWorkspaceId ?? undefined)
+              .refreshOperationalLists(
+                state.activeWorkspaceId ?? workspaceId,
+              )
               .catch(() => {});
+            if (state.activeWorkspaceId && state.activeWorkspaceId !== workspaceId) {
+              void actions.refreshWorkspaceApprovals(workspaceId).catch(() => {});
+            }
             return;
           }
 
@@ -2634,6 +3082,17 @@ export function createCockpitStore(
       actions.clearSearch();
       await runOperation(`unpair:${workspaceId}`, async () => {
         await transport.unpairWorkspace(workspaceId);
+        setState((prev) => {
+          const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
+          delete nextApprovalsByWs[workspaceId];
+          return {
+            ...prev,
+            approvalsByWorkspaceId: nextApprovalsByWs,
+            ...(prev.activeWorkspaceId === workspaceId
+              ? { approvals: [], automations: [], runs: [] }
+              : {}),
+          };
+        });
         await actions.refreshConnections();
       });
     },
@@ -2666,22 +3125,28 @@ export function createCockpitStore(
           decision,
           expectedVersion: item.approval.version,
         });
-        await actions.refreshOperationalLists(
-          state.activeWorkspaceId ?? undefined,
-        );
+        await actions.refreshOperationalLists(item.workspaceId);
+        if (state.activeWorkspaceId && state.activeWorkspaceId !== item.workspaceId) {
+          await actions.refreshOperationalLists(state.activeWorkspaceId);
+        }
       });
     },
 
     async startLocalMode(): Promise<void> {
       await runOperation("local:start", async () => {
         const next = await transport.startLocalMode();
+        workspaceSwitchSeq += 1;
+        operationalListRequestSeq += 1;
         setState((prev) => ({
           ...prev,
           localStatus: next,
-          activeWorkspaceId: "local",
+          ...applyWorkspaceSwitchSlice(prev, "local"),
         }));
         await actions.refreshConnections();
-        await actions.refreshThreads("local");
+        await Promise.all([
+          actions.refreshThreads("local"),
+          actions.refreshOperationalLists("local"),
+        ]);
       });
     },
 
@@ -2693,12 +3158,13 @@ export function createCockpitStore(
       });
     },
 
-    async addGrantedFolder(): Promise<void> {
-      await runOperation("folders", async () => {
+    async addGrantedFolder(): Promise<string | null> {
+      return runOperation("folders", async () => {
         const picked = await transport.pickDirectory();
-        if (!picked) return;
+        if (!picked) return null;
         const updated = await transport.addGrantedFolder(picked);
         setState((prev) => ({ ...prev, grantedFolders: updated }));
+        return picked;
       });
     },
 
@@ -2707,6 +3173,247 @@ export function createCockpitStore(
         const updated = await transport.removeGrantedFolder(folderPath);
         setState((prev) => ({ ...prev, grantedFolders: updated }));
       });
+    },
+
+    async refreshByokCredentials(): Promise<ByokCredentialStatus[]> {
+      if (!transport.isTauri()) return [];
+      return runOperation("byok:list", async () => {
+        const list = await transport.listByokCredentials();
+        setState((prev) => ({ ...prev, byokCredentials: list }));
+        return list;
+      });
+    },
+
+    async saveByokCredential(
+      providerId: ByokProviderId,
+      apiKey: string,
+    ): Promise<ByokCredentialStatus> {
+      return runOperation(`byok:${providerId}`, async () => {
+        const saved = await transport.setByokCredential(providerId, apiKey);
+        await Promise.allSettled([
+          actions.refreshByokCredentials(),
+          actions.probeProviders(),
+          actions.refreshProviders(),
+        ]);
+        return saved;
+      });
+    },
+
+    async removeByokCredential(providerId: ByokProviderId): Promise<void> {
+      await runOperation(`byok:${providerId}`, async () => {
+        await transport.deleteByokCredential(providerId);
+        await Promise.allSettled([
+          actions.refreshByokCredentials(),
+          actions.probeProviders(),
+          actions.refreshProviders(),
+        ]);
+      });
+    },
+
+    async inspectGitRepo(folderPath: string): Promise<GitRepoInspection> {
+      return runOperation("git:inspectRepo", async () =>
+        transport.threadRpc<GitRepoInspection>("git.inspectRepo", {
+          folderPath,
+        }),
+      );
+    },
+
+    async updateThreadEnvironment(params: {
+      readonly threadId: string;
+      readonly capabilityProfile: CapabilityProfile;
+      readonly environmentKind: EnvironmentKind;
+      readonly environmentConfig?: Record<string, unknown>;
+      readonly confirmEscalation?: boolean;
+    }): Promise<ThreadSummary> {
+      return runOperation(
+        `thread:env:${params.threadId}`,
+        async () => {
+          const res = await transport.threadRpc<{
+            thread: ThreadSummary;
+            snapshot?: ThreadSnapshot;
+          }>("thread.updateEnvironment", {
+            threadId: params.threadId,
+            capabilityProfile: params.capabilityProfile,
+            environmentKind: params.environmentKind,
+            ...(params.environmentConfig
+              ? { environmentConfig: params.environmentConfig }
+              : {}),
+            ...(params.confirmEscalation !== undefined
+              ? { confirmEscalation: params.confirmEscalation }
+              : {}),
+          });
+          setState((prev) => {
+            let next = res.snapshot
+              ? applySnapshotToState(prev, res.snapshot)
+              : {
+                  ...prev,
+                  threadsById: {
+                    ...prev.threadsById,
+                    [params.threadId]: res.thread,
+                  },
+                };
+            const codeEligible = hasCodePanelCapability(res.thread);
+            next = {
+              ...next,
+              contextRailOpenByThread: {
+                ...next.contextRailOpenByThread,
+                [params.threadId]: codeEligible
+                  ? true
+                  : Boolean(next.contextRailOpenByThread[params.threadId]),
+              },
+              ...(!codeEligible
+                ? {
+                    gitStatusByThread: {
+                      ...next.gitStatusByThread,
+                      [params.threadId]: null,
+                    },
+                    gitDiffByThread: {
+                      ...next.gitDiffByThread,
+                      [params.threadId]: null,
+                    },
+                  }
+                : {}),
+            };
+            return next;
+          });
+          return res.thread;
+        },
+        { threadId: params.threadId },
+      );
+    },
+
+    async refreshThreadGit(
+      threadId: string,
+      scope: "all" | "staged" | "unstaged" = "all",
+    ): Promise<{ readonly status: GitStatusResult; readonly diff: GitDiffResult } | null> {
+      if (!transport.isTauri()) return null;
+      const thread = state.threadsById[threadId];
+      if (!hasCodePanelCapability(thread)) {
+        return null;
+      }
+      return runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          const [status, diff] = await Promise.all([
+            transport.threadRpc<GitStatusResult>("thread.gitStatus", {
+              threadId,
+            }),
+            transport.threadRpc<GitDiffResult>("thread.gitDiff", {
+              threadId,
+              scope,
+            }),
+          ]);
+          setState((prev) => ({
+            ...prev,
+            gitStatusByThread: {
+              ...prev.gitStatusByThread,
+              [threadId]: status,
+            },
+            gitDiffByThread: {
+              ...prev.gitDiffByThread,
+              [threadId]: diff,
+            },
+          }));
+          return { status, diff };
+        },
+        { threadId },
+      );
+    },
+
+    async stageThreadFiles(
+      threadId: string,
+      filePaths?: readonly string[],
+      all?: boolean,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitStage", {
+            threadId,
+            ...(filePaths ? { filePaths } : {}),
+            ...(all !== undefined ? { all } : {}),
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async unstageThreadFiles(
+      threadId: string,
+      filePaths?: readonly string[],
+      all?: boolean,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitUnstage", {
+            threadId,
+            ...(filePaths ? { filePaths } : {}),
+            ...(all !== undefined ? { all } : {}),
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async revertThreadFile(
+      threadId: string,
+      filePath: string,
+      includeUntracked = false,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitRevertFile", {
+            threadId,
+            filePath,
+            includeUntracked,
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+      return runOperation(
+        `git:worktree:${threadId}`,
+        async () =>
+          transport.threadRpc<WorktreeInspection>("thread.worktree.inspect", {
+            threadId,
+          }),
+        { threadId },
+      );
+    },
+
+    async removeThreadWorktree(
+      threadId: string,
+      force = false,
+    ): Promise<void> {
+      await runOperation(
+        `git:worktree:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.worktree.remove", {
+            threadId,
+            force,
+          });
+          await actions.loadThread(threadId);
+          setState((prev) => ({
+            ...prev,
+            gitStatusByThread: {
+              ...prev.gitStatusByThread,
+              [threadId]: null,
+            },
+            gitDiffByThread: {
+              ...prev.gitDiffByThread,
+              [threadId]: null,
+            },
+          }));
+        },
+        { threadId },
+      );
     },
 
     async saveProviderOverrides(

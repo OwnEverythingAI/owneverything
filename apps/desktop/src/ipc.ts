@@ -1,13 +1,27 @@
-import type { WorkspaceApproval } from "@owneverything/contracts";
+import type {
+  ScheduledJob,
+  ScheduledJobRun,
+  WorkspaceApproval,
+} from "@owneverything/contracts";
 import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
+  ByokCredentialStatus,
+  ByokProviderId,
+  CapabilityProfile,
   CliProbeResult,
+  DesktopPrefsResponse,
+  EnvironmentKind,
+  GitDiffResult,
+  GitRepoInspection,
+  GitStatusResult,
   LocalModeStatus,
   MigrateLocalToCloudInput,
   MigrateLocalToCloudResponse,
   MigrationProgressEvent,
+  NotificationClickedPayload,
+  NotificationPrefs,
   PairWorkspaceInput,
   PairedRunSummary,
   ProviderOverridesMap,
@@ -17,8 +31,12 @@ import type {
   SidecarStatusEvent,
   ThreadAttachment,
   ThreadSearchHit,
+  ThreadSnapshot,
   ThreadStreamEvent,
+  ThreadSummary,
   ThreadViewState,
+  TrayActionPayload,
+  WorktreeInspection,
   WorkspaceRouteTarget,
   WorkspaceSummary,
   WorkspaceSyncStateEvent,
@@ -62,7 +80,13 @@ export type DesktopCommandName =
   | "desktop_migrate_local_to_cloud"
   | "desktop_set_provider_overrides"
   | "desktop_open_external_url"
-  | "desktop_thread_rpc";
+  | "desktop_thread_rpc"
+  | "desktop_get_notification_prefs"
+  | "desktop_set_notification_prefs"
+  | "desktop_set_attention_badge"
+  | "desktop_list_byok_credentials"
+  | "desktop_set_byok_credential"
+  | "desktop_delete_byok_credential";
 
 export interface TauriChannelHandle {
   readonly id: number;
@@ -335,6 +359,177 @@ export const desktopIpc = {
     );
   },
 
+  triggerAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+  }): Promise<{ readonly run: ScheduledJobRun; readonly threadId: string | null }> {
+    return desktopThreadRpc<{
+      readonly run: ScheduledJobRun;
+      readonly threadId: string | null;
+    }>("automation.trigger", params);
+  },
+
+  pauseAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+    readonly expectedVersion: number;
+    readonly reason?: string;
+  }): Promise<{ readonly schedule: ScheduledJob }> {
+    return desktopThreadRpc<{ readonly schedule: ScheduledJob }>(
+      "automation.pause",
+      params,
+    );
+  },
+
+  resumeAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+    readonly expectedVersion: number;
+  }): Promise<{ readonly schedule: ScheduledJob }> {
+    return desktopThreadRpc<{ readonly schedule: ScheduledJob }>(
+      "automation.resume",
+      params,
+    );
+  },
+
+  listAutomationRuns(params?: {
+    readonly workspaceId?: string;
+    readonly scheduleId?: string;
+    readonly limit?: number;
+  }): Promise<{ readonly runs: PairedRunSummary[] }> {
+    return desktopThreadRpc<{ readonly runs: PairedRunSummary[] }>(
+      "automation.runs",
+      params ?? {},
+    );
+  },
+
+  getNotificationPrefs(): Promise<DesktopPrefsResponse> {
+    return invokeDesktop<DesktopPrefsResponse>("desktop_get_notification_prefs");
+  },
+
+  setNotificationPrefs(
+    prefs: NotificationPrefs,
+    keepRunningInTray?: boolean,
+  ): Promise<DesktopPrefsResponse> {
+    return invokeDesktop<DesktopPrefsResponse>(
+      "desktop_set_notification_prefs",
+      {
+        prefs,
+        ...(keepRunningInTray !== undefined ? { keepRunningInTray } : {}),
+      },
+    );
+  },
+
+  setAttentionBadge(count: number): Promise<void> {
+    return invokeDesktop<void>("desktop_set_attention_badge", { count });
+  },
+
+  listByokCredentials(): Promise<ByokCredentialStatus[]> {
+    return invokeDesktop<ByokCredentialStatus[]>("desktop_list_byok_credentials");
+  },
+
+  setByokCredential(
+    providerId: ByokProviderId,
+    apiKey: string,
+  ): Promise<ByokCredentialStatus> {
+    return invokeDesktop<ByokCredentialStatus>("desktop_set_byok_credential", {
+      providerId,
+      apiKey,
+    });
+  },
+
+  deleteByokCredential(providerId: ByokProviderId): Promise<void> {
+    return invokeDesktop<void>("desktop_delete_byok_credential", {
+      providerId,
+    });
+  },
+
+  inspectGitRepo(folderPath: string): Promise<GitRepoInspection> {
+    return desktopThreadRpc<GitRepoInspection>("git.inspectRepo", {
+      folderPath,
+    });
+  },
+
+  threadGitStatus(threadId: string): Promise<GitStatusResult> {
+    return desktopThreadRpc<GitStatusResult>("thread.gitStatus", { threadId });
+  },
+
+  threadGitDiff(params: {
+    readonly threadId: string;
+    readonly scope?: "all" | "staged" | "unstaged";
+    readonly filePath?: string;
+  }): Promise<GitDiffResult> {
+    return desktopThreadRpc<GitDiffResult>("thread.gitDiff", params);
+  },
+
+  threadGitStage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly staged: boolean }> {
+    return desktopThreadRpc<{ readonly staged: boolean }>(
+      "thread.gitStage",
+      params,
+    );
+  },
+
+  threadGitUnstage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly unstaged: boolean }> {
+    return desktopThreadRpc<{ readonly unstaged: boolean }>(
+      "thread.gitUnstage",
+      params,
+    );
+  },
+
+  threadGitRevertFile(params: {
+    readonly threadId: string;
+    readonly filePath: string;
+    readonly includeUntracked?: boolean;
+  }): Promise<{ readonly reverted: boolean }> {
+    return desktopThreadRpc<{ readonly reverted: boolean }>(
+      "thread.gitRevertFile",
+      params,
+    );
+  },
+
+  inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+    return desktopThreadRpc<WorktreeInspection>("thread.worktree.inspect", {
+      threadId,
+    });
+  },
+
+  removeThreadWorktree(params: {
+    readonly threadId: string;
+    readonly force?: boolean;
+  }): Promise<{
+    readonly inspection: WorktreeInspection;
+    readonly thread: ThreadSummary;
+  }> {
+    return desktopThreadRpc<{
+      readonly inspection: WorktreeInspection;
+      readonly thread: ThreadSummary;
+    }>("thread.worktree.remove", params);
+  },
+
+  updateThreadEnvironment(params: {
+    readonly threadId: string;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation?: boolean;
+  }): Promise<{
+    readonly thread: ThreadSummary;
+    readonly snapshot?: ThreadSnapshot;
+  }> {
+    return desktopThreadRpc<{
+      readonly thread: ThreadSummary;
+      readonly snapshot?: ThreadSnapshot;
+    }>("thread.updateEnvironment", params);
+  },
+
   listApprovals(workspaceId?: string): Promise<ApprovalWithWorkspace[]> {
     return invokeDesktop<ApprovalWithWorkspace[]>("desktop_list_approvals", {
       ...(workspaceId ? { workspaceId } : {}),
@@ -450,7 +645,9 @@ export const desktopIpc = {
       | "desktop://invalidation"
       | "desktop://migration-progress"
       | "desktop://sidecar-status"
-      | "desktop://active-turns",
+      | "desktop://active-turns"
+      | "desktop://notification-clicked"
+      | "desktop://tray-action",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
@@ -493,3 +690,7 @@ export type DesktopMigrationProgressHandler = (
 ) => void;
 export type DesktopSidecarStatusHandler = (payload: SidecarStatusEvent) => void;
 export type DesktopActiveTurnsHandler = (payload: ActiveTurnsPayload) => void;
+export type DesktopNotificationClickedHandler = (
+  payload: NotificationClickedPayload,
+) => void;
+export type DesktopTrayActionHandler = (payload: TrayActionPayload) => void;

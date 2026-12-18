@@ -15,11 +15,12 @@ use crate::ipc_policy::{
     validate_external_https_url, validate_thread_rpc_method,
 };
 use crate::keychain::{
-    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token,
-    ensure_local_installation_id, get_local_owner_email, get_local_owner_password,
-    get_local_personal_token, get_local_secrets, get_paired_workspace_token, has_local_secrets,
-    has_paired_workspace_token, set_local_owner_email, set_local_owner_password,
-    set_local_personal_token, set_paired_workspace_token, validate_paired_workspace_id,
+    ALLOWED_BYOK_PROVIDERS, KeyringTokenStore, SecretString, TokenStore, delete_byok_credential,
+    delete_paired_workspace_token, ensure_local_installation_id, get_byok_credential,
+    get_local_owner_email, get_local_owner_password, get_local_personal_token, get_local_secrets,
+    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token, set_byok_credential,
+    set_local_owner_email, set_local_owner_password, set_local_personal_token,
+    set_paired_workspace_token, validate_allowed_byok_provider_id, validate_paired_workspace_id,
 };
 use crate::pg_supervisor::{
     DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
@@ -36,24 +37,80 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
-use tauri::tray::TrayIconBuilder;
+use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
 const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
+const NOTIFICATION_THREAD_COOLDOWN: Duration = Duration::from_secs(10);
+const NOTIFICATION_APPROVAL_DEDUP_TTL: Duration = Duration::from_secs(300);
+const MAX_NOTIFICATION_DEDUP_ENTRIES: usize = 256;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationPrefs {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_completion: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_failure: bool,
+    #[serde(default)]
+    pub notify_when_focused: bool,
+}
+
+impl Default for NotificationPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            notify_on_completion: true,
+            notify_on_failure: true,
+            notify_when_focused: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPrefsResponse {
+    pub prefs: NotificationPrefs,
+    pub keep_running_in_tray: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopConfig {
+    #[serde(default)]
     workspaces: Vec<PairedWorkspaceRecord>,
+    #[serde(default)]
     granted_folders: Vec<String>,
     #[serde(default)]
     provider_overrides: HashMap<String, String>,
+    #[serde(default)]
+    notifications: NotificationPrefs,
+    #[serde(default = "default_true")]
+    keep_running_in_tray: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self {
+            workspaces: Vec::new(),
+            granted_folders: Vec::new(),
+            provider_overrides: HashMap::new(),
+            notifications: NotificationPrefs::default(),
+            keep_running_in_tray: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +371,25 @@ impl KeepAwakeManager {
             false
         }
     }
+
+    pub fn is_active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(mut guard) = self.child.lock() else {
+                return false;
+            };
+            if let Some(existing) = guard.as_mut()
+                && let Ok(Some(_)) = existing.try_wait()
+            {
+                *guard = None;
+            }
+            guard.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
 }
 
 impl Drop for KeepAwakeManager {
@@ -342,15 +418,432 @@ pub fn evaluate_desktop_run_event_policy(
     event: DesktopRunEventKind,
     local_mode_active: bool,
     active_turns: usize,
+    keep_running_in_tray: bool,
+    has_paired_workspaces: bool,
     explicit_quit: bool,
     tray_available: bool,
 ) -> DesktopLifecycleAction {
-    evaluate_run_event_policy(
-        event,
-        local_mode_active || active_turns > 0,
-        explicit_quit,
-        tray_available,
-    )
+    let keep_alive =
+        local_mode_active || active_turns > 0 || (keep_running_in_tray && has_paired_workspaces);
+    evaluate_run_event_policy(event, keep_alive, explicit_quit, tray_available)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    Attention,
+    Completed,
+    Failed,
+}
+
+impl NotificationKind {
+    fn from_str(raw: &str) -> Self {
+        match raw {
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            _ => Self::Attention,
+        }
+    }
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
+}
+
+fn is_path_end_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+}
+
+fn consume_path_len(rest: &str) -> usize {
+    for (idx, ch) in rest.char_indices() {
+        if is_path_end_delimiter(ch) {
+            return idx;
+        }
+    }
+    rest.len()
+}
+
+fn match_stack_frame_len(rest: &str) -> Option<usize> {
+    if !rest.starts_with("at") {
+        return None;
+    }
+    let after_at = &rest[2..];
+    let ws_len = after_at
+        .char_indices()
+        .take_while(|(_, ch)| matches!(ch, ' ' | '\t'))
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())?;
+    let body = &after_at[ws_len..];
+
+    if body
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        let end = consume_path_len(body);
+        if end > 5 {
+            return Some(2 + ws_len + end);
+        }
+    }
+
+    let trimmed_prefix_len = if body.starts_with("async ") {
+        6
+    } else if body.starts_with("new ") {
+        4
+    } else {
+        0
+    };
+    let fn_and_rest = &body[trimmed_prefix_len..];
+
+    // Direct location without parens: `at /Users/...:10:2` or `at src/main.rs:42:5`
+    let first_tok_len = fn_and_rest
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, ')' | ',' | ';'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(fn_and_rest.len());
+    if first_tok_len > 0 {
+        let tok = &fn_and_rest[..first_tok_len];
+        let looks_like_source_loc = (tok.contains('/') || tok.contains('\\'))
+            && tok.contains(':')
+            && tok.chars().any(|c| c.is_ascii_digit());
+        if looks_like_source_loc {
+            return Some(2 + ws_len + trimmed_prefix_len + first_tok_len);
+        }
+    }
+
+    // Standard `at <fn> (<location>)` frame
+    let mut fn_chars = fn_and_rest.char_indices();
+    let mut saw_fn_char = false;
+    let mut paren_start = None;
+    for (idx, ch) in &mut fn_chars {
+        if matches!(ch, '\n' | '\r') {
+            break;
+        }
+        if ch == '(' && saw_fn_char {
+            paren_start = Some(idx);
+            break;
+        }
+        if ch.is_whitespace() {
+            let after_ws = &fn_and_rest[idx..];
+            if saw_fn_char && after_ws.starts_with(" (") {
+                paren_start = Some(idx + 1);
+            }
+            break;
+        }
+        saw_fn_char = true;
+    }
+
+    if let Some(open_idx) = paren_start
+        && open_idx <= 120
+    {
+        let inside_and_after = &fn_and_rest[open_idx + 1..];
+        if let Some(close_rel) = inside_and_after
+            .char_indices()
+            .take_while(|(idx, ch)| *idx <= 256 && !matches!(ch, '\n' | '\r'))
+            .find(|(_, ch)| *ch == ')')
+            .map(|(idx, _)| idx)
+        {
+            let inside = &inside_and_after[..close_rel];
+            let looks_like_frame_loc = inside.contains('/')
+                || inside.contains('\\')
+                || inside.contains("file:")
+                || inside.contains("node:")
+                || inside.contains("<anonymous>")
+                || (inside.contains(':') && inside.chars().any(|c| c.is_ascii_digit()));
+            if looks_like_frame_loc {
+                return Some(2 + ws_len + trimmed_prefix_len + open_idx + 1 + close_rel + 1);
+            }
+        }
+    }
+
+    None
+}
+
+fn match_filesystem_path_len(rest: &str) -> Option<usize> {
+    const UNIX_PREFIXES: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/private/",
+        "/var/",
+        "/tmp/",
+        "/etc/",
+        "/opt/",
+        "/Library/",
+        "/Applications/",
+        "/Volumes/",
+        "/System/",
+        "/usr/",
+        "~/",
+    ];
+
+    let after_file_scheme = if rest
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        (&rest[7..], 7usize)
+    } else {
+        (rest, 0usize)
+    };
+    let (candidate, scheme_len) = after_file_scheme;
+
+    let mut chars = candidate.chars();
+    let is_win_drive = matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(d), Some(':'), Some('\\' | '/')) if d.is_ascii_alphabetic()
+    );
+    let is_unc = candidate.starts_with("\\\\")
+        && candidate[2..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace() && c != '\\');
+    let is_unix_root = UNIX_PREFIXES.iter().any(|p| candidate.starts_with(p));
+    let is_slash_win_drive = scheme_len > 0
+        && candidate.starts_with('/')
+        && {
+            let mut c = candidate[1..].chars();
+            matches!(
+                (c.next(), c.next(), c.next()),
+                (Some(d), Some(':'), Some('/' | '\\')) if d.is_ascii_alphabetic()
+            )
+        };
+
+    if is_win_drive || is_unc || is_unix_root || is_slash_win_drive {
+        let path_len = consume_path_len(candidate);
+        if path_len > 0 {
+            return Some(scheme_len + path_len);
+        }
+    }
+
+    None
+}
+
+fn redact_stack_frames_and_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev_ch: Option<char> = None;
+
+    while i < input.len() {
+        let rest = &input[i..];
+        let at_word_start = prev_ch.is_none_or(char::is_whitespace);
+        if at_word_start && let Some(frame_len) = match_stack_frame_len(rest) {
+            out.push_str("[REDACTED]");
+            i += frame_len;
+            prev_ch = Some(']');
+            continue;
+        }
+
+        let at_path_boundary = prev_ch.is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | '\'' | '"' | '=' | ',' | ':' | ';')
+        });
+        if at_path_boundary && let Some(path_len) = match_filesystem_path_len(rest) {
+            out.push_str("[REDACTED]");
+            i += path_len;
+            prev_ch = Some(']');
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_ch = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn redact_token_prefixes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+        let matched_prefix = if rest.starts_with("oe_user_") {
+            Some(("oe_user_", false))
+        } else if rest.starts_with("oe_run_") {
+            Some(("oe_run_", false))
+        } else if rest.starts_with("sk-") {
+            Some(("sk-", false))
+        } else {
+            rest.get(..7)
+                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                .map(|bearer_prefix| (bearer_prefix, true))
+        };
+
+        if let Some((prefix, keep_bearer)) = matched_prefix {
+            let mut end = i + prefix.len();
+            while end < bytes.len() && is_token_char(bytes[end]) {
+                end += 1;
+            }
+            if end > i + prefix.len() {
+                if keep_bearer {
+                    out.push_str("Bearer [REDACTED]");
+                } else {
+                    out.push_str("[REDACTED]");
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn collapse_whitespace(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if !last_was_space && !collapsed.is_empty() {
+                collapsed.push(' ');
+            }
+            last_was_space = true;
+        } else {
+            collapsed.push(normalized);
+            last_was_space = false;
+        }
+    }
+    collapsed.trim().to_string()
+}
+
+pub fn sanitize_notification_body(raw: &str) -> String {
+    let collapsed = collapse_whitespace(raw);
+    let without_frames_or_paths = redact_stack_frames_and_paths(&collapsed);
+    let redacted = redact_token_prefixes(&without_frames_or_paths);
+    let trimmed = redacted.trim();
+    let char_count = trimmed.chars().count();
+    if char_count <= 140 {
+        trimmed.to_string()
+    } else {
+        let mut clamped: String = trimmed.chars().take(137).collect();
+        clamped.push_str("...");
+        clamped
+    }
+}
+
+fn dedup_ttl_for_key(key: &str) -> Duration {
+    if key.starts_with("approval:") {
+        NOTIFICATION_APPROVAL_DEDUP_TTL
+    } else {
+        NOTIFICATION_THREAD_COOLDOWN
+    }
+}
+
+fn scoped_cooldown_key(kind: NotificationKind, key: &str) -> String {
+    if let Some(tid) = key.strip_prefix("thread:")
+        && !tid.starts_with("completed:")
+        && !tid.starts_with("alert:")
+    {
+        let category = match kind {
+            NotificationKind::Completed => "completed",
+            NotificationKind::Failed | NotificationKind::Attention => "alert",
+        };
+        return format!("thread:{category}:{tid}");
+    }
+    key.to_string()
+}
+
+pub fn should_dispatch_os_notification(
+    prefs: &NotificationPrefs,
+    kind: NotificationKind,
+    main_visible_and_focused: bool,
+    dedup_key: Option<&str>,
+    cooldowns: &mut HashMap<String, Instant>,
+    now: Instant,
+) -> bool {
+    if !prefs.enabled {
+        return false;
+    }
+    match kind {
+        NotificationKind::Completed if !prefs.notify_on_completion => return false,
+        NotificationKind::Failed if !prefs.notify_on_failure => return false,
+        NotificationKind::Attention
+        | NotificationKind::Completed
+        | NotificationKind::Failed => {}
+    }
+    if main_visible_and_focused && !prefs.notify_when_focused {
+        return false;
+    }
+
+    cooldowns.retain(|k, ts| now.saturating_duration_since(*ts) < dedup_ttl_for_key(k));
+
+    if let Some(raw_key) = dedup_key.filter(|s| !s.is_empty()) {
+        let key = scoped_cooldown_key(kind, raw_key);
+        if let Some(prev) = cooldowns.get(&key)
+            && now.saturating_duration_since(*prev) < dedup_ttl_for_key(&key)
+        {
+            return false;
+        }
+        while cooldowns.len() >= MAX_NOTIFICATION_DEDUP_ENTRIES {
+            let Some(oldest_key) = cooldowns
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            cooldowns.remove(&oldest_key);
+        }
+        cooldowns.insert(key, now);
+    }
+
+    true
+}
+
+fn clear_thread_notification_cooldowns(
+    cooldowns: &Mutex<HashMap<String, Instant>>,
+    thread_id: Option<&str>,
+) {
+    let Ok(mut map) = cooldowns.lock() else {
+        return;
+    };
+    match thread_id {
+        Some(tid) if !tid.is_empty() => {
+            map.remove(&format!("thread:{tid}"));
+            map.remove(&format!("thread:completed:{tid}"));
+            map.remove(&format!("thread:alert:{tid}"));
+        }
+        _ => {
+            map.retain(|k, _| !k.starts_with("thread:"));
+        }
+    }
+}
+
+pub fn format_tray_status_label(
+    active_turns: usize,
+    keep_awake_active: bool,
+    attention_count: usize,
+) -> String {
+    if active_turns > 0 {
+        if keep_awake_active {
+            format!("{active_turns} running · Stay awake")
+        } else {
+            format!("{active_turns} running")
+        }
+    } else if attention_count > 0 {
+        format!("{attention_count} waiting on you")
+    } else {
+        "Idle".to_string()
+    }
+}
+
+struct TrayMenuHandles {
+    _tray: TrayIcon,
+    status_item: MenuItem<tauri::Wry>,
 }
 
 pub struct AppState {
@@ -364,6 +857,9 @@ pub struct AppState {
     keep_awake: KeepAwakeManager,
     #[allow(dead_code)]
     instance_lock: Mutex<Option<InstanceLockGuard>>,
+    notification_cooldowns: Mutex<HashMap<String, Instant>>,
+    attention_count: AtomicUsize,
+    tray_handles: Mutex<Option<TrayMenuHandles>>,
     config_path: PathBuf,
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
@@ -494,6 +990,67 @@ fn collect_local_credentials_payload(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ByokCredentialStatus {
+    pub provider_id: String,
+    pub configured: bool,
+    pub key_hint: Option<String>,
+}
+
+fn format_byok_key_hint(secret: &str) -> String {
+    let trimmed = secret.trim();
+    let count = trimmed.chars().count();
+    if count < 12 {
+        return "configured".to_string();
+    }
+    let prefix_len = if count >= 16 { 7 } else { 3 };
+    let prefix: String = trimmed.chars().take(prefix_len).collect();
+    let suffix: String = trimmed.chars().skip(count.saturating_sub(4)).collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn collect_byok_init_credentials(token_store: &dyn TokenStore) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        if let Ok(Some(secret)) = get_byok_credential(token_store, provider_id) {
+            map.insert((*provider_id).to_string(), secret.expose().to_string());
+        }
+    }
+    map
+}
+
+fn collect_byok_credentials_map(token_store: &dyn TokenStore) -> HashMap<String, Option<String>> {
+    let mut map = HashMap::new();
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        let val = get_byok_credential(token_store, provider_id)
+            .ok()
+            .flatten()
+            .map(|secret| secret.expose().to_string());
+        map.insert((*provider_id).to_string(), val);
+    }
+    map
+}
+
+fn list_byok_credential_statuses(
+    token_store: &dyn TokenStore,
+) -> Result<Vec<ByokCredentialStatus>, String> {
+    let mut statuses = Vec::with_capacity(ALLOWED_BYOK_PROVIDERS.len());
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        let secret = get_byok_credential(token_store, provider_id)?;
+        let (configured, key_hint) = match secret {
+            Some(sec) => (true, Some(format_byok_key_hint(sec.expose()))),
+            None => (false, None),
+        };
+        statuses.push(ByokCredentialStatus {
+            provider_id: (*provider_id).to_string(),
+            configured,
+            key_hint,
+        });
+    }
+    Ok(statuses)
+}
+
 fn build_sidecar_init_context(
     app_data_dir: PathBuf,
     data_dir: PathBuf,
@@ -502,6 +1059,7 @@ fn build_sidecar_init_context(
 ) -> SidecarInitContext {
     let (workspaces, granted_folders) = collect_sidecar_payloads(config, token_store);
     let local_credentials = collect_local_credentials_payload(token_store).ok();
+    let byok_credentials = collect_byok_init_credentials(token_store);
     SidecarInitContext {
         app_data_dir,
         data_dir,
@@ -509,6 +1067,7 @@ fn build_sidecar_init_context(
         workspaces,
         granted_folders,
         local_credentials,
+        byok_credentials,
     }
 }
 
@@ -1442,11 +2001,132 @@ async fn desktop_thread_rpc<R: tauri::Runtime>(
             "generation": state.sidecar.generation(),
         }));
     }
+    if matches!(
+        valid_method,
+        "thread.get" | "thread.markRead" | "thread.subscribe"
+    ) && let Some(tid) = params.get("threadId").and_then(|v| v.as_str())
+    {
+        clear_thread_notification_cooldowns(&state.notification_cooldowns, Some(tid));
+    }
     let channel = on_event.map(|id| id.channel_on(webview.as_ref().clone()));
     state
         .sidecar
         .send_thread_rpc(valid_method, params, channel)
         .await
+}
+
+#[tauri::command]
+fn desktop_get_notification_prefs<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DesktopPrefsResponse, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Desktop config lock poisoned".to_string())?;
+    Ok(DesktopPrefsResponse {
+        prefs: cfg.notifications.clone(),
+        keep_running_in_tray: cfg.keep_running_in_tray,
+    })
+}
+
+#[tauri::command]
+fn desktop_set_notification_prefs<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    prefs: NotificationPrefs,
+    keep_running_in_tray: Option<bool>,
+) -> Result<DesktopPrefsResponse, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let mut cfg = state
+        .config
+        .lock()
+        .map_err(|_| "Desktop config lock poisoned".to_string())?;
+    cfg.notifications = prefs;
+    if let Some(keep) = keep_running_in_tray {
+        cfg.keep_running_in_tray = keep;
+    }
+    save_config(&state.config_path, &cfg)?;
+    Ok(DesktopPrefsResponse {
+        prefs: cfg.notifications.clone(),
+        keep_running_in_tray: cfg.keep_running_in_tray,
+    })
+}
+
+#[tauri::command]
+fn desktop_set_attention_badge<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    count: usize,
+) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
+    state.attention_count.store(count, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if let Some(win) = webview.app_handle().get_webview_window("main") {
+        let badge = if count > 0 {
+            Some(i64::try_from(count).unwrap_or(i64::MAX))
+        } else {
+            None
+        };
+        let _ = win.set_badge_count(badge);
+    }
+    refresh_tray_status(&state);
+    Ok(())
+}
+
+#[tauri::command]
+fn desktop_list_byok_credentials<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ByokCredentialStatus>, String> {
+    assert_main_cockpit_caller(&webview)?;
+    list_byok_credential_statuses(state.token_store.as_ref())
+}
+
+#[tauri::command]
+async fn desktop_set_byok_credential<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    api_key: String,
+) -> Result<ByokCredentialStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let valid_provider = validate_allowed_byok_provider_id(&provider_id)?;
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
+        return Err("API key must not be empty".to_string());
+    }
+    if trimmed_key.chars().any(char::is_control) {
+        return Err("API key must not contain control characters".to_string());
+    }
+
+    set_byok_credential(state.token_store.as_ref(), valid_provider, trimmed_key)?;
+    let key_hint = format_byok_key_hint(trimmed_key);
+
+    let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
+    state.sidecar.push_byok_credentials(creds_map).await?;
+
+    Ok(ByokCredentialStatus {
+        provider_id: valid_provider.to_string(),
+        configured: true,
+        key_hint: Some(key_hint),
+    })
+}
+
+#[tauri::command]
+async fn desktop_delete_byok_credential<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
+    let valid_provider = validate_allowed_byok_provider_id(&provider_id)?;
+    delete_byok_credential(state.token_store.as_ref(), valid_provider)?;
+
+    let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
+    state.sidecar.push_byok_credentials(creds_map).await?;
+    Ok(())
 }
 
 fn open_url_in_os_browser(url: &str) -> Result<(), String> {
@@ -1492,6 +2172,103 @@ fn reset_local_runtime_on_sidecar_stop(local_runtime: &Mutex<LocalRuntimeState>)
     }
 }
 
+fn restore_main_window<R: tauri::Runtime>(app_handle: &AppHandle<R>) {
+    if let Some(win) = app_handle.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn refresh_tray_status(state: &AppState) {
+    let active_turns = state.sidecar.active_turns();
+    let keep_awake_active = state.keep_awake.is_active();
+    let attention_count = state.attention_count.load(Ordering::SeqCst);
+    let label = format_tray_status_label(active_turns, keep_awake_active, attention_count);
+    if let Ok(guard) = state.tray_handles.lock()
+        && let Some(ref handles) = *guard
+    {
+        let _ = handles.status_item.set_text(label);
+    }
+}
+
+fn is_main_window_visible_and_focused(app: &AppHandle) -> bool {
+    let Some(win) = app.get_webview_window("main") else {
+        return false;
+    };
+    win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_desktop_notification(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    kind: NotificationKind,
+    title: &str,
+    raw_body: &str,
+    dedup_key: Option<&str>,
+    workspace_id: Option<&str>,
+    view: &str,
+    thread_id: Option<&str>,
+) {
+    let prefs = match state.config.lock() {
+        Ok(cfg) => cfg.notifications.clone(),
+        Err(_) => return,
+    };
+    let main_visible_and_focused = is_main_window_visible_and_focused(app);
+    let allowed = match state.notification_cooldowns.lock() {
+        Ok(mut cooldowns) => should_dispatch_os_notification(
+            &prefs,
+            kind,
+            main_visible_and_focused,
+            dedup_key,
+            &mut cooldowns,
+            Instant::now(),
+        ),
+        Err(_) => false,
+    };
+    if !allowed {
+        return;
+    }
+
+    let safe_title = sanitize_notification_body(title);
+    let safe_body = sanitize_notification_body(raw_body);
+    let mut builder = app
+        .notification()
+        .builder()
+        .title(safe_title)
+        .body(safe_body)
+        .extra("view", view);
+    if let Some(ws) = workspace_id.filter(|s| !s.is_empty()) {
+        builder = builder.extra("workspaceId", ws);
+    }
+    if let Some(tid) = thread_id.filter(|s| !s.is_empty()) {
+        builder = builder.extra("threadId", tid);
+    }
+    let _ = builder.show();
+}
+
+fn format_approval_notification(payload: &Value) -> (String, String) {
+    let ws_name = payload
+        .get("workspaceName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Workspace");
+    let action = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("approval");
+    let step_title = payload.get("stepTitle").and_then(|v| v.as_str());
+    let raw_body = if let Some(step) = step_title {
+        format!("{step} ({action})")
+    } else {
+        format!("Pending approval: {action}")
+    };
+    (
+        sanitize_notification_body(&format!("Approval needed — {ws_name}")),
+        sanitize_notification_body(&raw_body),
+    )
+}
+
 fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, payload: Value) {
     match event {
         "sync_state" => {
@@ -1503,27 +2280,58 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
             let _ = app.emit_to("main", "desktop://sync-state", payload);
         }
         "approval_notification" => {
-            let ws_name = payload
-                .get("workspaceName")
+            let (title, body) = format_approval_notification(&payload);
+            let workspace_id = payload.get("workspaceId").and_then(|v| v.as_str());
+            let thread_id = payload.get("threadId").and_then(|v| v.as_str());
+            let dedup_key = payload
+                .get("approvalId")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Workspace");
-            let action = payload
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("approval");
-            let step_title = payload.get("stepTitle").and_then(|v| v.as_str());
-            let body = if let Some(step) = step_title {
-                format!("{step} ({action})")
-            } else {
-                format!("Pending approval: {action}")
-            };
-            let _ = app
-                .notification()
-                .builder()
-                .title(format!("Approval needed — {ws_name}"))
-                .body(body)
-                .show();
+                .filter(|s| !s.is_empty())
+                .map(|id| format!("approval:{id}"));
+            dispatch_desktop_notification(
+                app,
+                state,
+                NotificationKind::Attention,
+                &title,
+                &body,
+                dedup_key.as_deref(),
+                workspace_id,
+                "approvals",
+                thread_id,
+            );
             let _ = app.emit_to("main", "desktop://approval-notification", payload);
+        }
+        "thread_notification" => {
+            let kind_str = payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("attention");
+            let kind = NotificationKind::from_str(kind_str);
+            let title = payload
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Thread update");
+            let raw_body = payload
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let workspace_id = payload.get("workspaceId").and_then(|v| v.as_str());
+            let thread_id = payload.get("threadId").and_then(|v| v.as_str());
+            let dedup_key = thread_id
+                .filter(|s| !s.is_empty())
+                .map(|tid| format!("thread:{tid}"));
+            dispatch_desktop_notification(
+                app,
+                state,
+                kind,
+                title,
+                raw_body,
+                dedup_key.as_deref(),
+                workspace_id,
+                "threads",
+                thread_id,
+            );
+            let _ = app.emit_to("main", "desktop://thread-notification", payload);
         }
         "run_update" => {
             let _ = app.emit_to("main", "desktop://run-update", payload);
@@ -1551,44 +2359,87 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
     }
 }
 
-fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> bool {
-    let Ok(open_item) = MenuItemBuilder::with_id("open_cockpit", "Open Cockpit").build(app) else {
-        return false;
-    };
-    let Ok(quit_item) = MenuItemBuilder::with_id("quit", "Quit OwnEverything Desktop").build(app)
-    else {
-        return false;
-    };
-    let Ok(menu) = MenuBuilder::new(app)
-        .items(&[&open_item, &quit_item])
+fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> Option<TrayMenuHandles> {
+    let status_item = MenuItemBuilder::with_id("tray_status", "Idle")
+        .enabled(false)
+        .build(app)
+        .ok()?;
+    let sep1 = PredefinedMenuItem::separator(app).ok()?;
+    let open_item = MenuItemBuilder::with_id("open_cockpit", "Open Cockpit")
+        .build(app)
+        .ok()?;
+    let new_thread_item = MenuItemBuilder::with_id("new_thread", "New thread")
+        .build(app)
+        .ok()?;
+    let approvals_item = MenuItemBuilder::with_id("open_approvals", "Approvals")
+        .build(app)
+        .ok()?;
+    let sep2 = PredefinedMenuItem::separator(app).ok()?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit OwnEverything Desktop")
+        .build(app)
+        .ok()?;
+    let menu = MenuBuilder::new(app)
+        .items(&[
+            &status_item,
+            &sep1,
+            &open_item,
+            &new_thread_item,
+            &approvals_item,
+            &sep2,
+            &quit_item,
+        ])
         .build()
-    else {
-        return false;
-    };
+        .ok()?;
 
     let mut builder = TrayIconBuilder::with_id("oe-desktop-tray")
         .tooltip("OwnEverything Desktop")
         .menu(&menu)
         .on_menu_event(move |app_handle, event| match event.id().as_ref() {
             "open_cockpit" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.unminimize();
-                    let _ = win.set_focus();
-                }
+                restore_main_window(app_handle);
+            }
+            "new_thread" => {
+                restore_main_window(app_handle);
+                let _ = app_handle.emit_to(
+                    "main",
+                    "desktop://tray-action",
+                    serde_json::json!({ "action": "new_thread" }),
+                );
+            }
+            "open_approvals" => {
+                restore_main_window(app_handle);
+                let _ = app_handle.emit_to(
+                    "main",
+                    "desktop://tray-action",
+                    serde_json::json!({ "action": "approvals" }),
+                );
             }
             "quit" => {
                 state.explicit_quit.store(true, Ordering::SeqCst);
                 app_handle.exit(0);
             }
             _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                restore_main_window(tray.app_handle());
+            }
         });
 
     if let Some(icon) = app.default_window_icon().cloned() {
         builder = builder.icon(icon);
     }
 
-    builder.build(app).is_ok()
+    let tray = builder.build(app).ok()?;
+    Some(TrayMenuHandles {
+        _tray: tray,
+        status_item,
+    })
 }
 
 fn resolve_smoke_resource_dir() -> Option<PathBuf> {
@@ -1888,6 +2739,9 @@ pub fn run() {
             resource_dir,
             explicit_quit: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
         });
         {
             let init_state = Arc::downgrade(&state);
@@ -1994,6 +2848,9 @@ pub fn run() {
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
                 tray_available: AtomicBool::new(false),
+                notification_cooldowns: Mutex::new(HashMap::new()),
+                attention_count: AtomicUsize::new(0),
+                tray_handles: Mutex::new(None),
             });
             {
                 let init_state = Arc::downgrade(&state);
@@ -2022,6 +2879,7 @@ pub fn run() {
                 state.sidecar.set_active_turns_callback(Arc::new(move |count| {
                     if let Some(st) = turns_state.upgrade() {
                         let keep_awake_active = st.keep_awake.sync_active_turns(count);
+                        refresh_tray_status(&st);
                         let _ = turns_app.emit_to(
                             "main",
                             "desktop://active-turns",
@@ -2036,8 +2894,41 @@ pub fn run() {
             *state_slot.lock().expect("state slot") = Some(Arc::clone(&state));
             app.manage(Arc::clone(&state));
 
-            let tray_ok = setup_tray_icon(&app_handle, Arc::clone(&state));
-            state.tray_available.store(tray_ok, Ordering::SeqCst);
+            let notif_app = app_handle.clone();
+            let _ = app.notification().on_action(move |action_event| {
+                restore_main_window(&notif_app);
+                let extra = action_event.notification().map(|n| n.extra());
+                let workspace_id = extra
+                    .and_then(|map| map.get("workspaceId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let thread_id = extra
+                    .and_then(|map| map.get("threadId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let view = extra
+                    .and_then(|map| map.get("view"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("threads");
+                let _ = notif_app.emit_to(
+                    "main",
+                    "desktop://notification-clicked",
+                    serde_json::json!({
+                        "workspaceId": workspace_id,
+                        "threadId": thread_id,
+                        "view": view,
+                    }),
+                );
+            });
+
+            if let Some(handles) = setup_tray_icon(&app_handle, Arc::clone(&state)) {
+                if let Ok(mut guard) = state.tray_handles.lock() {
+                    *guard = Some(handles);
+                }
+                state.tray_available.store(true, Ordering::SeqCst);
+                refresh_tray_status(&state);
+            }
 
             let boot_state = Arc::clone(&state);
             tauri::async_runtime::spawn(async move {
@@ -2084,22 +2975,36 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main"
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && let Some(state) = window.app_handle().try_state::<Arc<AppState>>()
             {
-                let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
-                let tray_available = state.tray_available.load(Ordering::SeqCst);
-                let active_turns = state.sidecar.active_turns();
-                if evaluate_desktop_run_event_policy(
-                    DesktopRunEventKind::ExitRequested,
-                    is_local_mode_active(&state),
-                    active_turns,
-                    explicit_quit,
-                    tray_available,
-                ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
-                {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    tauri::WindowEvent::Focused(true) => {
+                        clear_thread_notification_cooldowns(&state.notification_cooldowns, None);
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
+                        let tray_available = state.tray_available.load(Ordering::SeqCst);
+                        let active_turns = state.sidecar.active_turns();
+                        let (keep_running_in_tray, has_paired_workspaces) = state
+                            .config
+                            .lock()
+                            .map(|c| (c.keep_running_in_tray, !c.workspaces.is_empty()))
+                            .unwrap_or((true, false));
+                        if evaluate_desktop_run_event_policy(
+                            DesktopRunEventKind::WindowClose,
+                            is_local_mode_active(&state),
+                            active_turns,
+                            keep_running_in_tray,
+                            has_paired_workspaces,
+                            explicit_quit,
+                            tray_available,
+                        ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
+                        {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
                 }
             }
         })
@@ -2124,6 +3029,12 @@ pub fn run() {
             desktop_set_provider_overrides,
             desktop_open_external_url,
             desktop_thread_rpc,
+            desktop_get_notification_prefs,
+            desktop_set_notification_prefs,
+            desktop_set_attention_badge,
+            desktop_list_byok_credentials,
+            desktop_set_byok_credential,
+            desktop_delete_byok_credential,
         ])
         .build(desktop_context())
         .expect("error while building OwnEverything Desktop");
@@ -2136,6 +3047,11 @@ pub fn run() {
         let active_turns = state.sidecar.active_turns();
         let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
         let tray_available = state.tray_available.load(Ordering::SeqCst);
+        let (keep_running_in_tray, has_paired_workspaces) = state
+            .config
+            .lock()
+            .map(|c| (c.keep_running_in_tray, !c.workspaces.is_empty()))
+            .unwrap_or((true, false));
 
         match event {
             RunEvent::ExitRequested { api, .. } => {
@@ -2143,6 +3059,8 @@ pub fn run() {
                     DesktopRunEventKind::ExitRequested,
                     local_active,
                     active_turns,
+                    keep_running_in_tray,
+                    has_paired_workspaces,
                     explicit_quit,
                     tray_available,
                 ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
@@ -2158,6 +3076,8 @@ pub fn run() {
                     DesktopRunEventKind::Exit,
                     local_active,
                     active_turns,
+                    keep_running_in_tray,
+                    has_paired_workspaces,
                     explicit_quit,
                     tray_available,
                 ) == DesktopLifecycleAction::ShutdownLocalAndSidecar =>
@@ -2174,12 +3094,14 @@ pub fn run() {
 mod tests {
     use super::{
         AppState, DesktopConfig, InstanceLockError, KeepAwakeManager, LocalRuntimeState,
-        MigrateLocalToCloudInput, MigrateLocalToCloudResult, PairWorkspaceInput,
-        PairedWorkspaceRecord, acquire_instance_lock, build_local_mode_status,
+        MigrateLocalToCloudInput, MigrateLocalToCloudResult, NotificationKind, NotificationPrefs,
+        PairWorkspaceInput, PairedWorkspaceRecord, acquire_instance_lock, build_local_mode_status,
         build_sidecar_init_context, build_workspace_summaries, collect_local_credentials_payload,
         collect_sidecar_payloads, detect_wall_clock_wake_jump, evaluate_desktop_run_event_policy,
-        persist_bootstrapped_local_credentials, reset_local_runtime_on_sidecar_stop,
-        resolve_instance_lock_path, validate_granted_folder_path,
+        format_tray_status_label, format_approval_notification, format_byok_key_hint,
+        persist_bootstrapped_local_credentials,
+        reset_local_runtime_on_sidecar_stop, resolve_instance_lock_path, sanitize_notification_body,
+        should_dispatch_os_notification, validate_granted_folder_path,
     };
     use crate::keychain::{
         ensure_local_secrets, set_paired_workspace_token, test_support::InMemoryTokenStore,
@@ -2188,7 +3110,7 @@ mod tests {
     use crate::sidecar::SidecarSupervisor;
     use std::collections::HashMap;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
 
@@ -2212,6 +3134,7 @@ mod tests {
             ],
             granted_folders: vec!["/tmp".to_string()],
             provider_overrides: HashMap::new(),
+            ..DesktopConfig::default()
         };
 
         let summaries = build_workspace_summaries(&cfg, &HashMap::new(), &store);
@@ -2250,6 +3173,9 @@ mod tests {
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             tray_available: AtomicBool::new(true),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
         };
 
         let status = build_local_mode_status(&state);
@@ -2305,6 +3231,9 @@ mod tests {
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
             tray_available: AtomicBool::new(false),
+            notification_cooldowns: Mutex::new(HashMap::new()),
+            attention_count: AtomicUsize::new(0),
+            tray_handles: Mutex::new(None),
         })
     }
 
@@ -2334,6 +3263,12 @@ mod tests {
                 super::desktop_set_provider_overrides,
                 super::desktop_open_external_url,
                 super::desktop_thread_rpc,
+                super::desktop_get_notification_prefs,
+                super::desktop_set_notification_prefs,
+                super::desktop_set_attention_badge,
+                super::desktop_list_byok_credentials,
+                super::desktop_set_byok_credential,
+                super::desktop_delete_byok_credential,
             ])
             .build(super::desktop_context())
             .expect("mock tauri app builds cleanly")
@@ -2512,6 +3447,151 @@ mod tests {
         );
         assert!(bad_rpc_res.is_err(), "disallowed thread RPC method must be rejected");
 
+        // 3c. "main" WebView can read/update notification prefs and set attention badge
+        let get_prefs_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_get_notification_prefs".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            get_prefs_res.is_ok(),
+            "main webview should read notification prefs: {get_prefs_res:?}"
+        );
+
+        let set_prefs_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_notification_prefs".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "prefs": {
+                        "enabled": true,
+                        "notifyOnCompletion": false,
+                        "notifyOnFailure": true,
+                        "notifyWhenFocused": false
+                    },
+                    "keepRunningInTray": false
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            set_prefs_res.is_ok(),
+            "main webview should update notification prefs: {set_prefs_res:?}"
+        );
+        let saved_prefs = super::load_config(&state.config_path);
+        assert!(!saved_prefs.notifications.notify_on_completion);
+        assert!(!saved_prefs.keep_running_in_tray);
+
+        let badge_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_attention_badge".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({ "count": 4 })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            badge_res.is_ok(),
+            "main webview should set attention badge: {badge_res:?}"
+        );
+        assert_eq!(
+            state
+                .attention_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            4
+        );
+
+        // 3d. "main" WebView can manage BYOK credentials and only masked hints are returned
+        let set_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic",
+                    "apiKey": "sk-ant-api03-1234567890abcdef4f9a"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("main webview should store BYOK credential");
+        let set_byok_val = set_byok_res.deserialize::<serde_json::Value>().unwrap();
+        let set_byok_str = serde_json::to_string(&set_byok_val).unwrap();
+        assert!(!set_byok_str.contains("1234567890abcdef"));
+        assert!(set_byok_str.contains("sk-ant-…4f9a"));
+
+        let list_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_byok_credentials".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("main webview should list BYOK credentials");
+        let list_byok_val = list_byok_res.deserialize::<serde_json::Value>().unwrap();
+        let list_byok_str = serde_json::to_string(&list_byok_val).unwrap();
+        assert!(!list_byok_str.contains("1234567890abcdef"));
+        assert!(list_byok_str.contains("sk-ant-…4f9a"));
+
+        let bad_byok_provider = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic-2",
+                    "apiKey": "sk-ant-api03-1234567890abcdef4f9a"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(bad_byok_provider.is_err());
+
+        let del_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_delete_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            del_byok_res.is_ok(),
+            "main webview should delete BYOK credential: {del_byok_res:?}"
+        );
+
         // 4. ALL REGISTERED_COMMANDS are REJECTED from both "workspace-test" and "workspace-local"
         let sample_bodies: HashMap<&str, tauri::ipc::InvokeBody> = HashMap::from([
             ("desktop_list_workspaces", tauri::ipc::InvokeBody::default()),
@@ -2578,6 +3658,40 @@ mod tests {
                     "method": "thread.list",
                     "params": {}
                 })),
+            ),
+            (
+                "desktop_get_notification_prefs",
+                tauri::ipc::InvokeBody::default(),
+            ),
+            (
+                "desktop_set_notification_prefs",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "prefs": {
+                        "enabled": true,
+                        "notifyOnCompletion": true,
+                        "notifyOnFailure": true,
+                        "notifyWhenFocused": false
+                    }
+                })),
+            ),
+            (
+                "desktop_set_attention_badge",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "count": 1 })),
+            ),
+            (
+                "desktop_list_byok_credentials",
+                tauri::ipc::InvokeBody::default(),
+            ),
+            (
+                "desktop_set_byok_credential",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "openai",
+                    "apiKey": "sk-proj-evil-12345678"
+                })),
+            ),
+            (
+                "desktop_delete_byok_credential",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "providerId": "openai" })),
             ),
         ]);
         assert_eq!(
@@ -2744,34 +3858,66 @@ mod tests {
 
     #[test]
     fn close_to_tray_policy_keeps_active_cloud_turns_alive() {
-        // Active cloud turn (even without local mode) hides main window instead of quitting
+        // WindowClose with active cloud turn hides main window instead of quitting
         assert_eq!(
             evaluate_desktop_run_event_policy(
-                DesktopRunEventKind::ExitRequested,
+                DesktopRunEventKind::WindowClose,
                 false,
                 1,
+                false,
+                false,
                 false,
                 true,
             ),
             DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
         );
-        // Zero active turns and no local mode -> allows exit
+        // WindowClose with paired workspaces and keep_running_in_tray=true hides main window
         assert_eq!(
             evaluate_desktop_run_event_policy(
-                DesktopRunEventKind::ExitRequested,
+                DesktopRunEventKind::WindowClose,
                 false,
                 0,
+                true,
+                true,
+                false,
+                true,
+            ),
+            DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
+        );
+        // WindowClose with paired workspaces and keep_running_in_tray=false allows exit
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::WindowClose,
+                false,
+                0,
+                false,
+                true,
                 false,
                 true,
             ),
             DesktopLifecycleAction::AllowDefaultExit
         );
-        // Explicit quit overrides active turns
+        // ExitRequested (OS Cmd+Q / Dock Quit) ALWAYS allows default exit even when local/turns/tray are active
         assert_eq!(
             evaluate_desktop_run_event_policy(
                 DesktopRunEventKind::ExitRequested,
+                true,
+                3,
+                true,
+                true,
+                false,
+                true,
+            ),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+        // Explicit quit on WindowClose overrides active turns
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::WindowClose,
                 false,
                 3,
+                true,
+                true,
                 true,
                 true,
             ),
@@ -2780,13 +3926,261 @@ mod tests {
         // Missing tray allows exit
         assert_eq!(
             evaluate_desktop_run_event_policy(
-                DesktopRunEventKind::ExitRequested,
+                DesktopRunEventKind::WindowClose,
                 false,
                 3,
+                true,
+                true,
                 false,
                 false,
             ),
             DesktopLifecycleAction::AllowDefaultExit
+        );
+    }
+
+    #[test]
+    fn sanitize_notification_body_redacts_tokens_collapses_whitespace_and_clamps() {
+        let dirty = "Line1\n\tLine2\r\nBearer eyJhbGciOiJIUzI1NiJ9.abc oe_user_secret123 oe_run_456 sk-proj-xyz987 end";
+        let clean = sanitize_notification_body(dirty);
+        assert!(!clean.contains('\n'));
+        assert!(!clean.contains('\r'));
+        assert!(!clean.contains('\t'));
+        assert!(!clean.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!clean.contains("oe_user_secret123"));
+        assert!(!clean.contains("oe_run_456"));
+        assert!(!clean.contains("sk-proj-xyz987"));
+        assert!(clean.contains("Bearer [REDACTED]"));
+        assert!(clean.contains("[REDACTED]"));
+
+        let long = "a".repeat(200);
+        let clamped = sanitize_notification_body(&long);
+        assert_eq!(clamped.chars().count(), 140);
+        assert!(clamped.ends_with("..."));
+
+        // Multi-byte UTF-8 punctuation and emojis around byte offset 7 must never panic
+        assert_eq!(sanitize_notification_body("Run: — ok"), "Run: — ok");
+        assert_eq!(sanitize_notification_body("Done ✅"), "Done ✅");
+        let utf8_with_bearer = "“Task · build… — ✅” bearer secret_tok_999 finished";
+        let utf8_clean = sanitize_notification_body(utf8_with_bearer);
+        assert!(!utf8_clean.contains("secret_tok_999"));
+        assert!(utf8_clean.contains("Bearer [REDACTED]"));
+        assert!(utf8_clean.contains("“Task · build… — ✅”"));
+
+        // Filesystem paths (Unix/macOS/Windows) and JS/Rust stack frames are redacted
+        let paths_and_stack = concat!(
+            "Failed reading /Users/alice/.ssh/id_rsa and /private/var/folders/x/y/secret.db ",
+            "plus /tmp/run-1.log and C:\\Users\\alice\\AppData\\Local\\app.db\n",
+            "    at runTurn (file:///Users/alice/app/src/index.ts:42:9)\n",
+            "    at file:///private/tmp/worker.mjs:10:2\n",
+            "    at crates/host/src/main.rs:88:5"
+        );
+        let paths_clean = sanitize_notification_body(paths_and_stack);
+        assert!(!paths_clean.contains("/Users/alice"));
+        assert!(!paths_clean.contains("/private/var"));
+        assert!(!paths_clean.contains("/tmp/run-1"));
+        assert!(!paths_clean.contains("C:\\Users\\alice"));
+        assert!(!paths_clean.contains("runTurn"));
+        assert!(!paths_clean.contains("worker.mjs"));
+        assert!(!paths_clean.contains("main.rs:88"));
+        assert!(paths_clean.contains("Failed reading [REDACTED]"));
+
+        // Normal prose with "at" and parenthetical details stays intact
+        assert_eq!(
+            sanitize_notification_body("Stopped at step 2 (user cancelled)"),
+            "Stopped at step 2 (user cancelled)"
+        );
+
+        // Multi-whitespace / tab / newline Bearer tokens must be redacted after whitespace collapse
+        for variant in ["Bearer  secret123", "Bearer\tsecret123", "Bearer\nsecret123"] {
+            let cleaned = sanitize_notification_body(variant);
+            assert!(
+                !cleaned.contains("secret123"),
+                "variant {variant:?} leaked token: {cleaned}"
+            );
+            assert_eq!(cleaned, "Bearer [REDACTED]");
+        }
+
+        let approval_payload = serde_json::json!({
+            "workspaceName": "Studio Bearer  ws_tok_888",
+            "action": "http.post",
+            "stepTitle": "Call API with Bearer\tsecret123 and Bearer\nsecret456"
+        });
+        let (approval_title, approval_body) = format_approval_notification(&approval_payload);
+        assert!(!approval_title.contains("ws_tok_888"));
+        assert!(approval_title.contains("Bearer [REDACTED]"));
+        assert!(!approval_body.contains("secret123"));
+        assert!(!approval_body.contains("secret456"));
+        assert!(approval_body.contains("Bearer [REDACTED]"));
+    }
+
+    #[test]
+    fn should_dispatch_os_notification_enforces_prefs_focus_and_cooldowns() {
+        let mut cooldowns = HashMap::new();
+        let t0 = Instant::now();
+        let default_prefs = NotificationPrefs::default();
+
+        // Foreground focus suppresses all notification kinds when notify_when_focused == false
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            true,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Failed,
+            true,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Attention,
+            true,
+            Some("approval:a1"),
+            &mut cooldowns,
+            t0,
+        ));
+
+        // Background dispatches, and 10s thread cooldown throttles repeats within same category
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0,
+        ));
+        // A failed notification 100ms after completed on the SAME thread must NOT be suppressed
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Failed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_millis(100),
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Failed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_secs(11),
+        ));
+        // Attention notification on a fresh thread is also independent of an earlier Completed notification
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            false,
+            Some("thread:t-attn"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Attention,
+            false,
+            Some("thread:t-attn"),
+            &mut cooldowns,
+            t0 + Duration::from_millis(100),
+        ));
+
+        // Approval dedup suppresses duplicate approvalId
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Attention,
+            false,
+            Some("approval:apr-1"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Attention,
+            false,
+            Some("approval:apr-1"),
+            &mut cooldowns,
+            t0 + Duration::from_secs(30),
+        ));
+
+        // Toggling prefs off disables matching kinds; global enabled=false disables all
+        let quiet_completion = NotificationPrefs {
+            notify_on_completion: false,
+            notify_when_focused: true,
+            ..NotificationPrefs::default()
+        };
+        assert!(!should_dispatch_os_notification(
+            &quiet_completion,
+            NotificationKind::Completed,
+            true,
+            Some("thread:t2"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(should_dispatch_os_notification(
+            &quiet_completion,
+            NotificationKind::Failed,
+            true,
+            Some("thread:t2"),
+            &mut cooldowns,
+            t0,
+        ));
+        let disabled_all = NotificationPrefs {
+            enabled: false,
+            ..NotificationPrefs::default()
+        };
+        assert!(!should_dispatch_os_notification(
+            &disabled_all,
+            NotificationKind::Attention,
+            false,
+            None,
+            &mut cooldowns,
+            t0,
+        ));
+
+        // Bounded map cap at 256 entries
+        for idx in 0..300 {
+            let key = format!("thread:cap-{idx}");
+            let _ = should_dispatch_os_notification(
+                &default_prefs,
+                NotificationKind::Completed,
+                false,
+                Some(&key),
+                &mut cooldowns,
+                t0 + Duration::from_millis(idx as u64),
+            );
+            assert!(cooldowns.len() <= 256);
+        }
+    }
+
+    #[test]
+    fn format_tray_status_label_reflects_turns_keep_awake_and_attention() {
+        assert_eq!(format_tray_status_label(0, false, 0), "Idle");
+        assert_eq!(format_tray_status_label(0, false, 3), "3 waiting on you");
+        assert_eq!(format_tray_status_label(2, false, 3), "2 running");
+        assert_eq!(
+            format_tray_status_label(2, true, 3),
+            "2 running · Stay awake"
         );
     }
 
@@ -2956,5 +4350,42 @@ mod tests {
                 assert!(!mgr.sync_active_turns(0));
             }
         }
+    }
+
+    #[test]
+    fn byok_init_context_and_hints_never_expose_raw_secrets() {
+        use crate::keychain::set_byok_credential;
+
+        assert_eq!(format_byok_key_hint("short"), "configured");
+        assert_eq!(
+            format_byok_key_hint("sk-ant-api03-1234567890abcdef4f9a"),
+            "sk-ant-…4f9a"
+        );
+        assert_eq!(format_byok_key_hint("AIzaSy12345678"), "AIz…5678");
+
+        let store = InMemoryTokenStore::default();
+        set_byok_credential(&store, "anthropic", "sk-ant-secret-value-9988").unwrap();
+        set_byok_credential(&store, "google", "AIzaSySecretGoogleKey7766").unwrap();
+
+        let ctx = build_sidecar_init_context(
+            PathBuf::from("/tmp/app-data"),
+            PathBuf::from("/tmp/data"),
+            &DesktopConfig::default(),
+            &store,
+        );
+        assert_eq!(
+            ctx.byok_credentials.get("anthropic").map(String::as_str),
+            Some("sk-ant-secret-value-9988")
+        );
+        assert_eq!(
+            ctx.byok_credentials.get("google").map(String::as_str),
+            Some("AIzaSySecretGoogleKey7766")
+        );
+        assert!(!ctx.byok_credentials.contains_key("openai"));
+
+        let dbg = format!("{ctx:?}");
+        assert!(!dbg.contains("sk-ant-secret-value-9988"));
+        assert!(!dbg.contains("AIzaSySecretGoogleKey7766"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

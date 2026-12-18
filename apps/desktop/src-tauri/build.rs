@@ -21,6 +21,12 @@ fn main() {
             "desktop_set_provider_overrides",
             "desktop_open_external_url",
             "desktop_thread_rpc",
+            "desktop_get_notification_prefs",
+            "desktop_set_notification_prefs",
+            "desktop_set_attention_badge",
+            "desktop_list_byok_credentials",
+            "desktop_set_byok_credential",
+            "desktop_delete_byok_credential",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

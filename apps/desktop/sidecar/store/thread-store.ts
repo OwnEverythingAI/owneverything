@@ -200,11 +200,45 @@ export class ThreadStore {
     readonly environmentConfig: Record<string, unknown>;
     readonly originKind: string;
     readonly originRef: string | null;
+    readonly scheduleId?: string | null;
+    readonly scheduleRunId?: string | null;
+    readonly agentRunId?: string | null;
+    readonly threadKey?: string | null;
     readonly section?: string;
     readonly pinned?: boolean;
     readonly connection?: WorkspaceConnection | null;
   }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("create_thread", params);
+  }
+
+  updateThreadRunMetadata(params: {
+    readonly threadId: string;
+    readonly originKind?: string;
+    readonly originRef?: string | null;
+    readonly scheduleId?: string | null;
+    readonly scheduleRunId?: string | null;
+    readonly agentRunId?: string | null;
+    readonly threadKey?: string | null;
+    readonly title?: string;
+  }): Promise<ThreadSummary> {
+    return this.#call("update_thread_run_metadata", params);
+  }
+
+  findThreadByScheduleOrRun(
+    workspaceConnectionId: string,
+    params: {
+      readonly scheduleId?: string;
+      readonly threadKey?: string;
+      readonly scheduleRunId?: string;
+      readonly agentRunId?: string;
+      readonly installationId?: string;
+      readonly memberId?: string;
+    },
+  ): Promise<ThreadSummary | null> {
+    return this.#call("find_thread_by_schedule_or_run", {
+      workspaceConnectionId,
+      ...params,
+    });
   }
 
   listThreads(params?: {
@@ -227,6 +261,15 @@ export class ThreadStore {
     archived = true,
   ): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
     return this.#call("archive_thread", { threadId, archived });
+  }
+
+  updateThreadEnvironment(params: {
+    readonly threadId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: string;
+    readonly environmentConfig: Record<string, unknown>;
+  }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
+    return this.#call("update_thread_environment", params);
   }
 
   upsertProviderSession(session: ProviderSession): Promise<ProviderSession> {
@@ -390,6 +433,9 @@ export class ThreadStore {
     readonly argsHash?: string | null;
     readonly inputSummary: Record<string, unknown>;
     readonly status?: ToolExecutionStatus;
+    readonly actorKind?: "user" | "agent";
+    readonly agentId?: string | null;
+    readonly runId?: string | null;
   }): Promise<ToolExecution> {
     return this.#call("log_tool_intent", params);
   }

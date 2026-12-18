@@ -40,11 +40,12 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 4);
+      assert.equal(info.migrations.length, 5);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
       assert.equal(info.migrations[3]!.version, 4);
+      assert.equal(info.migrations[4]!.version, 5);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -596,6 +597,266 @@ describe("ThreadStore + SQLite worker", () => {
       }
     } finally {
       await store.close().catch(() => {});
+    }
+  });
+
+  it("migration v5 persists automation metadata, actorKind/agentId/runId, principal-isolated findThreadByScheduleOrRun, and excludes paused_checkpoints from listStrandedTurns", async () => {
+    const dbPath = path.join(makeTempDir("oe-store-v5-"), "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const connAlice = {
+      id: "ws-v5",
+      kind: "paired" as const,
+      name: "WS v5",
+      baseUrl: "https://v5.example.test",
+      installationId: "inst-v5",
+      memberId: "alice",
+      memberRole: "owner" as const,
+      generation: 1,
+      status: "connected" as const,
+      updatedAt: new Date().toISOString(),
+    };
+
+    try {
+      await store.upsertConnection(connAlice);
+      await store.createThread({
+        id: "th-sched-v5",
+        title: "Persistent Schedule",
+        workspaceConnectionId: "ws-v5",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "automation",
+        originRef: "Daily Digest",
+        scheduleId: "sched-1",
+        scheduleRunId: "srun-1",
+        threadKey: "digest-key",
+        connection: connAlice,
+      });
+
+      const thLoaded = await store.getThread("th-sched-v5");
+      assert.equal(thLoaded?.scheduleId, "sched-1");
+      assert.equal(thLoaded?.scheduleRunId, "srun-1");
+      assert.equal(thLoaded?.threadKey, "digest-key");
+      assert.equal(thLoaded?.agentRunId, null);
+
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-srun-1",
+        userMessageId: "msg-u-1",
+        text: "Run 1",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-srun-1",
+        threadId: "th-sched-v5",
+        status: "completed",
+      });
+
+      // Run 2 advances schedule_run_id on the persistent thread
+      const thUpdated = await store.updateThreadRunMetadata({
+        threadId: "th-sched-v5",
+        scheduleRunId: "srun-2",
+      });
+      assert.equal(thUpdated.scheduleRunId, "srun-2");
+
+      // Principal-matched findThreadByScheduleOrRun locates both srun-2 and earlier srun-1 (via turns)
+      const hitRun1 = await store.findThreadByScheduleOrRun("ws-v5", {
+        scheduleRunId: "srun-1",
+        installationId: "inst-v5",
+        memberId: "alice",
+      });
+      assert.equal(hitRun1?.id, "th-sched-v5");
+      const hitKey = await store.findThreadByScheduleOrRun("ws-v5", {
+        threadKey: "digest-key",
+        installationId: "inst-v5",
+        memberId: "alice",
+      });
+      assert.equal(hitKey?.id, "th-sched-v5");
+
+      // Swapped or missing principal MUST fail closed -> null
+      assert.equal(
+        await store.findThreadByScheduleOrRun("ws-v5", {
+          scheduleId: "sched-1",
+          installationId: "inst-v5",
+          memberId: "bob",
+        }),
+        null,
+      );
+      assert.equal(
+        await store.findThreadByScheduleOrRun("ws-v5", {
+          scheduleId: "sched-1",
+        }),
+        null,
+      );
+
+      // Agent run thread + actorKind='agent', agentId, runId
+      await store.createThread({
+        id: "paired-agent:arun-1",
+        title: "Agent Run",
+        workspaceConnectionId: "ws-v5",
+        executionPolicy: thLoaded!.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "agent_run",
+        originRef: "agent-alpha",
+        agentRunId: "arun-1",
+        connection: connAlice,
+      });
+      await store.acceptTurn({
+        threadId: "paired-agent:arun-1",
+        turnId: "turn-arun-1",
+        userMessageId: "msg-a-1",
+        text: "Execute",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "agent_run",
+      });
+      const loggedExec = await store.logToolIntent({
+        id: "te-v5-agent",
+        threadId: "paired-agent:arun-1",
+        turnId: "turn-arun-1",
+        workspaceConnectionId: "ws-v5",
+        canonicalAction: "crm.deal.update",
+        viaTool: "crm_deal_update",
+        riskTier: "internal_write",
+        retryKey: "rk-v5-agent-1",
+        inputSummary: { id: "d-1" },
+        actorKind: "agent",
+        agentId: "agent-alpha",
+        runId: "arun-1",
+      });
+      assert.equal(loggedExec.actorKind, "agent");
+      assert.equal(loggedExec.agentId, "agent-alpha");
+      assert.equal(loggedExec.runId, "arun-1");
+
+      const agentHit = await store.findThreadByScheduleOrRun("ws-v5", {
+        agentRunId: "arun-1",
+        installationId: "inst-v5",
+        memberId: "alice",
+      });
+      assert.equal(agentHit?.id, "paired-agent:arun-1");
+
+      // Paused checkpoint turn in waiting_interaction is excluded from listStrandedTurns
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-srun-2-s0",
+        userMessageId: "msg-s-2",
+        text: "Paused pipeline step",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-srun-2-s0",
+        threadId: "th-sched-v5",
+        status: "waiting_interaction",
+      });
+      await store.upsertPausedCheckpoint({
+        workspaceId: "ws-v5",
+        approvalId: "appr-cp-v5",
+        expectedVersion: 1,
+        scheduleId: "sched-1",
+        scheduleRunId: "srun-2",
+        leaseToken: "lease-v5",
+        wakeAgentId: null,
+        threadId: "th-sched-v5",
+        checkpoint: {
+          pipelineId: "schedule:sched-1:srun-2",
+          scheduleId: "sched-1",
+          scheduleRunId: "srun-2",
+          stepIndex: 0,
+          totalSteps: 1,
+          stepTitle: "Step 0",
+          commandPreview: "echo ok",
+          workingDir: null,
+          remainingSteps: [],
+          resumeContext: {},
+        },
+        priorOutputs: [],
+      });
+
+      // Unrelated waiting_interaction turn on same thread MUST still appear in listStrandedTurns,
+      // while turn-scoped sourceTurnId workspace_approval_link turn stays excluded.
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-unrelated-wait",
+        userMessageId: "msg-s-unrel",
+        text: "Interactive waiting turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-unrelated-wait",
+        threadId: "th-sched-v5",
+        status: "waiting_interaction",
+      });
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-linked-wait",
+        userMessageId: "msg-s-linked",
+        text: "Approval-linked turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-linked-wait",
+        threadId: "th-sched-v5",
+        status: "waiting_interaction",
+      });
+      await store.createInteraction({
+        id: "int-linked-wait",
+        threadId: "th-sched-v5",
+        turnId: null,
+        kind: "workspace_approval_link",
+        title: "Approval required",
+        payload: {
+          workspaceId: "ws-v5",
+          approvalId: "appr-linked-1",
+          sourceTurnId: "turn-linked-wait",
+        },
+      });
+
+      const stranded = await store.listStrandedTurns();
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-srun-2-s0"),
+        false,
+        "waiting_interaction turn with active paused_checkpoints row must be excluded from listStrandedTurns",
+      );
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-linked-wait"),
+        false,
+        "waiting_interaction turn matching workspace_approval_link sourceTurnId must be excluded",
+      );
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-unrelated-wait"),
+        true,
+        "unrelated waiting_interaction turn on same thread must remain stranded for boot reconciliation",
+      );
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-arun-1"),
+        true,
+        "accepted/running turn without paused checkpoint remains stranded",
+      );
+    } finally {
+      await store.close();
     }
   });
 });

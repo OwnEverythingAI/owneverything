@@ -14,6 +14,7 @@ import {
 } from "../types.ts";
 import {
   createCockpitStore,
+  getTotalAttentionCount,
   isAttentionThread,
   type CockpitTransport,
 } from "./cockpitStore.ts";
@@ -53,6 +54,10 @@ function makeThread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     environmentConfig: {},
     originKind: "user",
     originRef: null,
+    scheduleId: null,
+    scheduleRunId: null,
+    agentRunId: null,
+    threadKey: null,
     createdAt: "2026-12-18T00:00:00.000Z",
     updatedAt: "2026-12-18T00:00:00.000Z",
     status: "idle",
@@ -154,6 +159,31 @@ function makeMockTransport(
     startLocalMode: async () => localStatus,
     stopLocalMode: async () => localStatus,
     pickDirectory: async () => null,
+    getNotificationPrefs: async () => ({
+      prefs: {
+        enabled: true,
+        notifyOnCompletion: true,
+        notifyOnFailure: true,
+        notifyWhenFocused: false,
+      },
+      keepRunningInTray: true,
+    }),
+    setNotificationPrefs: async (prefs, keepRunningInTray = true) => ({
+      prefs,
+      keepRunningInTray,
+    }),
+    setAttentionBadge: async () => {},
+    listByokCredentials: async () => [
+      { providerId: "anthropic", configured: false, keyHint: null },
+      { providerId: "openai", configured: false, keyHint: null },
+      { providerId: "google", configured: false, keyHint: null },
+    ],
+    setByokCredential: async (providerId, apiKey) => ({
+      providerId,
+      configured: true,
+      keyHint: `...${apiKey.slice(-4)}`,
+    }),
+    deleteByokCredential: async () => {},
     ...overrides,
   };
 }
@@ -1751,7 +1781,7 @@ describe("cockpitStore", () => {
       );
 
       // 4. Versionless workspace_approval_link must reject even when state.approvals holds a matching approval with a version.
-      await store.refreshOperationalLists("ws_north");
+      await store.selectWorkspace("ws_north");
       const listCallsBeforeResolve = listApprovalsCalls;
       assert.equal(store.getSnapshot().approvals.length, 1);
       store._applySnapshotForTest({
@@ -1793,6 +1823,7 @@ describe("cockpitStore", () => {
   it("refuses workspace_approval_link without displayed expectedVersion and preserves newer draft edits made while sendTurn or enqueueFollowUp is awaiting", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let listApprovalsCalls = 0;
+    const listApprovalsWorkspaces: Array<string | undefined> = [];
     let resolveCalls = 0;
     let resolveSend!: (value: unknown) => void;
     let resolveEnqueue!: (value: unknown) => void;
@@ -1823,8 +1854,9 @@ describe("cockpitStore", () => {
           return {};
         },
         {
-          listApprovals: async () => {
+          listApprovals: async (wsId) => {
             listApprovalsCalls += 1;
+            listApprovalsWorkspaces.push(wsId);
             return [];
           },
           resolveApproval: async () => {
@@ -1908,6 +1940,47 @@ describe("cockpitStore", () => {
         rpcCalls.some(
           (c) => c.method === "thread.get" && c.params["threadId"] === "th_draft_race",
         ),
+      );
+
+      // 2b. Conflict refresh on a "local" card refreshes "local" even when activeWorkspaceId is another workspace.
+      await store.selectWorkspace("ws_other");
+      const listCallsBeforeLocal = listApprovalsWorkspaces.length;
+      store._applySnapshotForTest({
+        ...makeSnapshot(
+          makeThread({ id: "th_local_conflict", workspaceConnectionId: "local" }),
+          1,
+        ),
+        interactions: [
+          {
+            id: "ix_local_stale",
+            threadId: "th_local_conflict",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Stale local approval",
+            payload: {
+              workspaceId: "local",
+              approvalId: "apr_local_1",
+              expectedVersion: 1,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_local_conflict",
+            interactionId: "ix_local_stale",
+            decision: "approve",
+          }),
+        /409 Conflict/,
+      );
+      assert.equal(
+        listApprovalsWorkspaces[listCallsBeforeLocal],
+        "local",
       );
 
       // 3. Typing a newer draft while sendTurn is awaiting must NOT be wiped when sendTurn resolves.
@@ -1994,6 +2067,938 @@ describe("cockpitStore", () => {
         ),
         false,
       );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("preserves local filter in refreshOperationalLists, supports automation controls + jumpToAutomationThread, aggregates cross-workspace attention badges, and handles notification-clicked & tray-action", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const listFilters: Array<{ op: string; wsId: string | undefined }> = [];
+    const badgeCounts: number[] = [];
+
+    const autoThread = makeThread({
+      id: "paired-schedule:abc123",
+      workspaceConnectionId: "ws_other",
+      originKind: "automation",
+      originRef: "Daily CRM digest",
+      scheduleId: "sched_1",
+      threadKey: "schedule:sched_1",
+      unreadCount: 1,
+    });
+    const localThread = makeThread({
+      id: "th_local_wait",
+      workspaceConnectionId: "local",
+      status: "waiting_interaction",
+      pendingInteractionCount: 1,
+    });
+
+    const baseSchedule = {
+      id: "sched_1",
+      name: "Daily CRM digest",
+      enabled: true,
+      pausedAt: null,
+      pausedReason: null,
+      scheduleKind: "cron" as const,
+      cronExpression: "0 9 * * 1-5",
+      timeZone: "UTC",
+      runAt: null,
+      mode: "agent" as const,
+      executionTarget: "paired_desktop" as const,
+      ownerUserId: null,
+      agentId: "agent_1",
+      threadMode: "persistent" as const,
+      threadKey: null,
+      prompt: "Summarize CRM activity",
+      scriptConfig: null,
+      nextRunAt: null,
+      lastRunAt: null,
+      lastOutcome: null,
+      responsibleMemberId: "mem_1",
+      version: 2,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    };
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          rpcCalls.push({ method, params });
+          if (method === "automation.trigger") {
+            return {
+              run: {
+                id: "run_trig_1",
+                scheduleId: String(params["scheduleId"]),
+                idempotencyKey: "k1",
+                triggerKind: "manual",
+                scheduledFor: "2026-12-18T09:00:00.000Z",
+                mode: "agent",
+                executionTarget: "paired_desktop",
+                status: "queued",
+                agentRunId: null,
+                approvalId: null,
+                exitCode: null,
+                stdoutSummary: null,
+                error: null,
+                leaseToken: null,
+                leaseExpiresAt: null,
+                startedAt: null,
+                finishedAt: null,
+                createdAt: "2026-12-18T09:00:00.000Z",
+                updatedAt: "2026-12-18T09:00:00.000Z",
+              },
+              threadId: "paired-schedule:abc123",
+            };
+          }
+          if (method === "automation.pause") {
+            return {
+              schedule: {
+                ...baseSchedule,
+                enabled: false,
+                pausedAt: "2026-12-18T09:05:00.000Z",
+                version: 3,
+              },
+            };
+          }
+          if (method === "automation.resume") {
+            return {
+              schedule: {
+                ...baseSchedule,
+                enabled: true,
+                pausedAt: null,
+                version: 4,
+              },
+            };
+          }
+          if (method === "thread.subscribe") {
+            const tid = String(params["threadId"]);
+            const base =
+              tid === "paired-schedule:abc123"
+                ? autoThread
+                : makeThread({ id: tid, workspaceConnectionId: "local" });
+            return {
+              subscriptionId: `sub_${tid}`,
+              snapshot: makeSnapshot(base, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          if (method === "thread.create") {
+            const created = makeThread({
+              id: "th_tray_new",
+              workspaceConnectionId: String(params["workspaceConnectionId"]),
+            });
+            return { thread: created, snapshot: makeSnapshot(created, 0) };
+          }
+          return {};
+        },
+        {
+          listApprovals: async (wsId) => {
+            listFilters.push({ op: "approvals", wsId });
+            if (wsId === "local") return [];
+            return [
+              {
+                workspaceId: "ws_other",
+                workspaceName: "Other",
+                approval: {
+                  id: "apr_cross_1",
+                  version: 1,
+                  status: "pending",
+                  action: "crm.update",
+                  riskTier: "external_effect",
+                  stepTitle: "Update",
+                  createdAt: "2026-12-18T00:00:00.000Z",
+                  updatedAt: "2026-12-18T00:00:00.000Z",
+                } as never,
+              },
+            ];
+          },
+          listAutomations: async (wsId) => {
+            listFilters.push({ op: "automations", wsId });
+            return [
+              {
+                workspaceId: "ws_other",
+                workspaceName: "Other",
+                schedule: baseSchedule,
+                threadId: "paired-schedule:abc123",
+              },
+            ];
+          },
+          listRuns: async (wsId) => {
+            listFilters.push({ op: "runs", wsId });
+            return [];
+          },
+          setAttentionBadge: async (count) => {
+            badgeCounts.push(count);
+          },
+        },
+      ),
+    );
+
+    try {
+      // 1. "local" workspaceId must NOT be stripped to undefined!
+      await store.refreshOperationalLists("local");
+      assert.deepEqual(listFilters.slice(0, 3), [
+        { op: "approvals", wsId: "local" },
+        { op: "automations", wsId: "local" },
+        { op: "runs", wsId: "local" },
+      ]);
+
+      // 2. Cross-workspace attention badge aggregation across ALL loaded threads + approvalsByWorkspaceId.
+      await store.refreshWorkspaceApprovals("ws_other");
+      store._applySnapshotForTest(makeSnapshot(localThread, 1));
+      store._applySnapshotForTest(makeSnapshot(autoThread, 1));
+      const totalAttention = getTotalAttentionCount(store.getSnapshot());
+      assert.equal(totalAttention, 3); // 1 pending approval + 2 attention threads across local & ws_other
+      await store.syncAttentionBadge(totalAttention);
+      assert.deepEqual(badgeCounts, [3]);
+
+      // 3. Automation trigger / pause / resume RPCs & optimistic schedule state update.
+      const trig = await store.triggerAutomation("ws_other", "sched_1");
+      assert.equal(trig.threadId, "paired-schedule:abc123");
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "automation.trigger" &&
+            c.params["workspaceId"] === "ws_other" &&
+            c.params["scheduleId"] === "sched_1",
+        ),
+      );
+
+      const paused = await store.pauseAutomation("ws_other", "sched_1", 2);
+      assert.equal(paused.enabled, false);
+      assert.equal(paused.version, 3);
+
+      const resumed = await store.resumeAutomation("ws_other", "sched_1", 3);
+      assert.equal(resumed.enabled, true);
+      assert.equal(resumed.version, 4);
+
+      // 4. Notification-clicked jumps across workspaces & selects target thread.
+      store.setInlineView("automations");
+      await store.handleNotificationClicked({
+        workspaceId: "ws_other",
+        threadId: "paired-schedule:abc123",
+        view: "threads",
+      });
+      assert.equal(store.getSnapshot().activeInlineView, "threads");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_other");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "paired-schedule:abc123",
+      );
+
+      // 5. Tray actions switch views / create new threads & prefs save updates state.
+      await store.handleTrayAction({ action: "approvals" });
+      assert.equal(store.getSnapshot().activeInlineView, "approvals");
+      await store.handleTrayAction({ action: "new_thread" });
+      assert.equal(store.getSnapshot().activeInlineView, "threads");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "th_tray_new",
+      );
+
+      await store.saveNotificationPrefs(
+        {
+          enabled: true,
+          notifyOnCompletion: false,
+          notifyOnFailure: true,
+          notifyWhenFocused: true,
+        },
+        false,
+      );
+      assert.equal(store.getSnapshot().keepRunningInTray, false);
+      assert.equal(
+        store.getSnapshot().notificationPrefs?.notifyOnCompletion,
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("isolates Local Mode operational lists, drops stale prior-workspace responses on switch, and deduplicates cross-workspace approval badge counts", async () => {
+    let resolveSlowPairedApprovals!: (value: never) => void;
+    let resolveSlowPairedAutomations!: (value: never) => void;
+    let resolveSlowPairedRuns!: (value: never) => void;
+    let resolveSlowCloudThreads!: (value: { threads: ThreadSummary[] }) => void;
+
+    const slowCloudThread = makeThread({
+      id: "th_cloud_slow",
+      workspaceConnectionId: "ws_cloud",
+      title: "Slow Cloud Thread",
+    });
+
+    const pairedApproval = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      approval: {
+        id: "apr_cloud_1",
+        version: 2,
+        status: "pending",
+        action: "crm.send",
+        riskTier: "external_effect",
+        stepTitle: "Send note",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      } as never,
+    };
+
+    const pairedSchedule = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      schedule: {
+        id: "sched_cloud_1",
+        name: "Cloud job",
+        enabled: true,
+        pausedAt: null,
+        pausedReason: null,
+        scheduleKind: "cron" as const,
+        cronExpression: "0 * * * *",
+        timeZone: "UTC",
+        runAt: null,
+        mode: "agent" as const,
+        executionTarget: "paired_desktop" as const,
+        ownerUserId: null,
+        agentId: "ag_1",
+        threadMode: "fresh" as const,
+        threadKey: null,
+        prompt: "Run",
+        scriptConfig: null,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastOutcome: null,
+        responsibleMemberId: "mem_1",
+        version: 1,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    };
+
+    const pairedRun = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      kind: "scheduled" as const,
+      id: "run_cloud_1",
+      title: "Cloud run",
+      status: "running",
+      target: "paired_desktop",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      summary: null,
+      error: null,
+    };
+
+    const subscribedThreads: string[] = [];
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (
+            method === "thread.list" &&
+            params["workspaceConnectionId"] === "ws_cloud"
+          ) {
+            return new Promise((resolve) => {
+              resolveSlowCloudThreads = resolve;
+            });
+          }
+          if (method === "thread.list") {
+            return { threads: [] };
+          }
+          if (method === "thread.subscribe") {
+            const tid = String(params["threadId"]);
+            subscribedThreads.push(tid);
+            return {
+              subscriptionId: `sub_${tid}`,
+              snapshot: makeSnapshot(slowCloudThread, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          return {};
+        },
+        {
+          listApprovals: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedApprovals = resolve;
+              });
+            }
+            return [];
+          },
+          listAutomations: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedAutomations = resolve;
+              });
+            }
+            return [];
+          },
+          listRuns: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedRuns = resolve;
+              });
+            }
+            return [];
+          },
+        },
+      ),
+    );
+
+    try {
+      // Seed active workspace as ws_cloud and kick off a slow operational list + thread list fetch.
+      const slowCloudRefresh = store.selectWorkspace("ws_cloud");
+      // Before ws_cloud responds, switch to "local".
+      await store.selectWorkspace("local");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      // Late stale responses from ws_cloud arrive — must NOT overwrite local lists or pull active workspace back to ws_cloud!
+      resolveSlowCloudThreads({ threads: [slowCloudThread] });
+      resolveSlowPairedApprovals([pairedApproval] as never);
+      resolveSlowPairedAutomations([pairedSchedule] as never);
+      resolveSlowPairedRuns([pairedRun] as never);
+      await slowCloudRefresh;
+
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.notEqual(
+        store.getSnapshot().activeThreadIdByWorkspace["local"],
+        "th_cloud_slow",
+      );
+      assert.equal(subscribedThreads.includes("th_cloud_slow"), false);
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      // Background approvalsByWorkspaceId for ws_cloud counts toward badge WITHOUT leaking into state.approvals for "local",
+      // and a waiting_interaction thread linked to apr_cloud_1 is NOT double-counted!
+      assert.equal(
+        store.getSnapshot().approvalsByWorkspaceId["ws_cloud"]?.length,
+        1,
+      );
+      const linkedThread = makeThread({
+        id: "th_linked_cloud",
+        workspaceConnectionId: "ws_cloud",
+        status: "waiting_interaction",
+        pendingInteractionCount: 1,
+        unreadCount: 0,
+      });
+      store._applySnapshotForTest({
+        ...makeSnapshot(linkedThread, 2),
+        interactions: [
+          {
+            id: "ix_cloud_link",
+            threadId: "th_linked_cloud",
+            turnId: "turn_2",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Send note",
+            payload: {
+              workspaceId: "ws_cloud",
+              approvalId: "apr_cloud_1",
+              expectedVersion: 2,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(getTotalAttentionCount(store.getSnapshot()), 1);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("jumpToSearchHit immediately clears paired automations/runs/approvals when jumping from ws_cloud to local while local refresh is pending", async () => {
+    let resolveLocalApprovals!: (value: never) => void;
+    let resolveLocalAutomations!: (value: never) => void;
+    let resolveLocalRuns!: (value: never) => void;
+
+    const cloudApproval = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      approval: {
+        id: "apr_cloud_jump",
+        version: 1,
+        status: "pending",
+        action: "crm.update",
+        riskTier: "external_effect",
+        stepTitle: "Update",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      } as never,
+    };
+    const cloudSchedule = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      schedule: {
+        id: "sched_cloud_jump",
+        name: "Cloud sync",
+        enabled: true,
+        pausedAt: null,
+        pausedReason: null,
+        scheduleKind: "cron" as const,
+        cronExpression: "0 * * * *",
+        timeZone: "UTC",
+        runAt: null,
+        mode: "agent" as const,
+        executionTarget: "paired_desktop" as const,
+        ownerUserId: null,
+        agentId: "ag_1",
+        threadMode: "fresh" as const,
+        threadKey: null,
+        prompt: "Sync",
+        scriptConfig: null,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastOutcome: null,
+        responsibleMemberId: "mem_1",
+        version: 1,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    };
+    const cloudRun = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      kind: "scheduled" as const,
+      id: "run_cloud_jump",
+      title: "Cloud run",
+      status: "running",
+      target: "paired_desktop",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      summary: null,
+      error: null,
+    };
+    const localHitThread = makeThread({
+      id: "th_local_hit",
+      workspaceConnectionId: "local",
+      title: "Local note",
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (method === "thread.list") {
+            return { threads: params["workspaceConnectionId"] === "local" ? [localHitThread] : [] };
+          }
+          if (method === "thread.subscribe") {
+            return {
+              subscriptionId: "sub_local_hit",
+              snapshot: makeSnapshot(localHitThread, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          return {};
+        },
+        {
+          listApprovals: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalApprovals = resolve;
+              });
+            }
+            return [cloudApproval];
+          },
+          listAutomations: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalAutomations = resolve;
+              });
+            }
+            return [cloudSchedule];
+          },
+          listRuns: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalRuns = resolve;
+              });
+            }
+            return [cloudRun];
+          },
+        },
+      ),
+    );
+
+    try {
+      await store.selectWorkspace("ws_cloud");
+      assert.equal(store.getSnapshot().approvals.length, 1);
+      assert.equal(store.getSnapshot().automations.length, 1);
+      assert.equal(store.getSnapshot().runs.length, 1);
+
+      const jumpPromise = store.jumpToSearchHit({
+        thread: localHitThread,
+        matchKind: "title",
+        snippet: "Local note",
+      });
+
+      // Immediately while local refreshOperationalLists is still pending, paired items must be cleared!
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      resolveLocalApprovals([] as never);
+      resolveLocalAutomations([] as never);
+      resolveLocalRuns([] as never);
+      await jumpPromise;
+
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Phase 5: hasCodePanelCapability is strictly gated to code-execution git-worktree or git granted-folder", () => {
+    const base = makeThread();
+    assert.equal(hasCodePanelCapability(base), false);
+
+    const folderRead = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "folder-read" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderRead), false);
+
+    const folderWrite = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "folder-write" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderWrite), false);
+
+    const nonGitCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/notes", isGitRepo: false },
+    });
+    assert.equal(hasCodePanelCapability(nonGitCode), false);
+
+    const gitFolderCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(gitFolderCode), true);
+
+    const worktreeCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "git-worktree",
+      environmentConfig: { repoPath: "/repo", worktreePath: "/repo/.wt" },
+    });
+    assert.equal(hasCodePanelCapability(worktreeCode), true);
+  });
+
+  it("Phase 5: BYOK Keychain save/remove updates credentials + probes without retaining raw secrets", async () => {
+    let anthropicConfigured = false;
+    let probeCount = 0;
+    let listCount = 0;
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const transport = makeMockTransport(
+      async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "provider.probe") {
+          probeCount += 1;
+          return [
+            {
+              providerId: "byok",
+              available: anthropicConfigured,
+              version: "byok-1",
+              reason: anthropicConfigured ? undefined : "No BYOK API key configured",
+              checkedAt: "2026-12-18T12:00:00Z",
+            },
+          ];
+        }
+        if (method === "provider.list") {
+          listCount += 1;
+          return [
+            {
+              id: "byok",
+              displayName: "BYOK API",
+              supportedProfiles: ["business"],
+              streaming: true,
+              durableResume: false,
+              cooperativeInterrupt: true,
+              steerWhileRunning: false,
+              compaction: false,
+              supportsMcpHttp: false,
+              models: [
+                {
+                  id: "anthropic:claude-sonnet-4-5",
+                  label: "Claude Sonnet 4.5",
+                  provider: "anthropic",
+                  ready: anthropicConfigured,
+                },
+              ],
+            },
+          ];
+        }
+        if (method === "connection.list") return { connections: [] };
+        if (method === "workspace.list") return [];
+        if (method === "thread.list") return [];
+        if (method === "folder.list") return [];
+        return {};
+      },
+      {
+        listByokCredentials: async () => [
+          {
+            providerId: "anthropic",
+            configured: anthropicConfigured,
+            keyHint: anthropicConfigured ? "...9999" : null,
+          },
+          { providerId: "openai", configured: false, keyHint: null },
+          { providerId: "google", configured: false, keyHint: null },
+        ],
+        setByokCredential: async (providerId, apiKey) => {
+          anthropicConfigured = true;
+          return {
+            providerId,
+            configured: true,
+            keyHint: `...${apiKey.slice(-4)}`,
+          };
+        },
+        deleteByokCredential: async () => {
+          anthropicConfigured = false;
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.initialize();
+      const probesBefore = probeCount;
+      const listsBefore = listCount;
+
+      const secret = "sk-ant-secret-token-9999";
+      await store.saveByokCredential("anthropic", secret);
+      const afterSave = store.getSnapshot();
+      assert.equal(
+        afterSave.byokCredentials.find((c) => c.providerId === "anthropic")?.configured,
+        true,
+      );
+      assert.equal(
+        afterSave.byokCredentials.find((c) => c.providerId === "anthropic")?.keyHint,
+        "...9999",
+      );
+      assert.equal(JSON.stringify(afterSave).includes(secret), false);
+      assert.equal(probeCount > probesBefore, true);
+      assert.equal(listCount > listsBefore, true);
+
+      await store.removeByokCredential("anthropic");
+      const afterDelete = store.getSnapshot();
+      assert.equal(
+        afterDelete.byokCredentials.find((c) => c.providerId === "anthropic")?.configured,
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Phase 5: updateThreadEnvironment, git actions, worktree inspection/removal, and BYOK model propagation", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const baseThread = makeThread({
+      id: "th_env",
+      providerId: "byok",
+      model: "anthropic:claude-sonnet-4-5",
+    });
+    const escalatedThread = makeThread({
+      id: "th_env",
+      providerId: "codex",
+      executionPolicy: {
+        ...baseThread.executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        repoPath: "/Users/jack/repo",
+        worktreePath: "/Users/jack/repo/.wt",
+        branchName: "feat/phase5",
+        baseRef: "main",
+      },
+    });
+    let currentThread = baseThread;
+
+    const transport = makeMockTransport(async (method, params) => {
+      rpcCalls.push({ method, params });
+      if (method === "connection.list") return { connections: [] };
+      if (method === "workspace.list") {
+        return [{ id: "ws_north", label: "Northstar", workspaceId: "w_1", pairedAt: "2026-12-18" }];
+      }
+      if (method === "thread.list") return [currentThread];
+      if (method === "thread.subscribe") {
+        return {
+          subscriptionId: "sub_1",
+          snapshot: makeSnapshot(currentThread),
+          events: [],
+          gapDetected: false,
+        };
+      }
+      if (method === "thread.updateEnvironment") {
+        currentThread = escalatedThread;
+        return { thread: currentThread };
+      }
+      if (method === "thread.get") return { snapshot: makeSnapshot(currentThread) };
+      if (method === "thread.gitStatus") {
+        return {
+          isGitRepo: true,
+          repoRoot: "/Users/jack/repo",
+          worktreePath: "/Users/jack/repo/.wt",
+          branch: "feat/phase5",
+          headSha: "abc1234",
+          isDetached: false,
+          isWorktree: true,
+          truncated: false,
+          files: [
+            {
+              path: "src/app.ts",
+              indexStatus: " ",
+              worktreeStatus: "M",
+              staged: false,
+              unstaged: true,
+              untracked: false,
+              additions: 2,
+              deletions: 1,
+            },
+          ],
+        };
+      }
+      if (method === "thread.gitDiff") {
+        return {
+          branch: "feat/phase5",
+          worktreePath: "/Users/jack/repo/.wt",
+          truncated: false,
+          totalBytes: 128,
+          files: [
+            {
+              path: "src/app.ts",
+              added: 2,
+              removed: 1,
+              hunks: [
+                {
+                  header: "@@ -1,2 +1,3 @@",
+                  oldStart: 1,
+                  oldLines: 2,
+                  newStart: 1,
+                  newLines: 3,
+                  lines: [
+                    { kind: "context", content: "const x = 1;", oldLine: 1, newLine: 1 },
+                    { kind: "del", content: "old();", oldLine: 2, newLine: null },
+                    { kind: "add", content: "new1();", oldLine: null, newLine: 2 },
+                    { kind: "add", content: "new2();", oldLine: null, newLine: 3 },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (
+        method === "thread.gitStage" ||
+        method === "thread.gitUnstage" ||
+        method === "thread.gitRevertFile"
+      ) {
+        return { ok: true };
+      }
+      if (method === "thread.worktree.inspect") {
+        return {
+          owned: true,
+          exists: true,
+          repoRoot: "/Users/jack/repo",
+          worktreePath: "/Users/jack/repo/.wt",
+          branchName: "feat/phase5",
+          dirtyCount: 1,
+          untrackedCount: 0,
+          unmergedCommitCount: 1,
+          safeToRemove: false,
+          warnings: ["Worktree has uncommitted changes"],
+        };
+      }
+      if (method === "thread.worktree.remove") {
+        currentThread = baseThread;
+        return { removed: true, thread: baseThread };
+      }
+      if (method === "thread.create") {
+        const created = makeThread({
+          id: "th_byok_new",
+          providerId: String(params["providerId"] ?? "byok"),
+          model: typeof params["model"] === "string" ? params["model"] : null,
+        });
+        return {
+          thread: created,
+          snapshot: makeSnapshot(created),
+        };
+      }
+      if (method === "thread.sendTurn") {
+        return { turnId: "turn_1", userEvent: { seq: 1 } };
+      }
+      if (method === "provider.list") return [];
+      if (method === "provider.probe") return [];
+      if (method === "folder.list") return ["/Users/jack/repo"];
+      return {};
+    });
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.initialize();
+
+      const updated = await store.updateThreadEnvironment({
+        threadId: "th_env",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: {
+          folderPath: "/Users/jack/repo",
+          branchName: "feat/phase5",
+          baseRef: "main",
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(hasCodePanelCapability(updated), true);
+      assert.equal(store.getSnapshot().contextRailOpenByThread["th_env"], true);
+
+      await store.refreshThreadGit("th_env");
+      assert.equal(store.getSnapshot().gitStatusByThread["th_env"]?.branch, "feat/phase5");
+      assert.equal(store.getSnapshot().gitDiffByThread["th_env"]?.files[0]?.path, "src/app.ts");
+
+      await store.stageThreadFiles("th_env", ["src/app.ts"]);
+      await store.unstageThreadFiles("th_env", ["src/app.ts"]);
+      await store.revertThreadFile("th_env", "src/app.ts", true);
+      const revertCall = rpcCalls.find((c) => c.method === "thread.gitRevertFile");
+      assert.deepEqual(revertCall?.params, {
+        threadId: "th_env",
+        filePath: "src/app.ts",
+        includeUntracked: true,
+      });
+
+      const wt = await store.inspectThreadWorktree("th_env");
+      assert.equal(wt.dirtyCount, 1);
+      assert.equal(wt.safeToRemove, false);
+      await store.removeThreadWorktree("th_env", true);
+      assert.equal(store.getSnapshot().gitStatusByThread["th_env"], null);
+
+      const created = await store.createThread({
+        workspaceConnectionId: "ws_north",
+        providerId: "byok",
+        model: "anthropic:claude-sonnet-4-5",
+      });
+      assert.equal(created.model, "anthropic:claude-sonnet-4-5");
+      await store.sendTurn({
+        threadId: created.id,
+        text: "Draft an account brief",
+        providerId: "byok",
+        model: "anthropic:claude-sonnet-4-5",
+      });
+      const createCall = rpcCalls.find((c) => c.method === "thread.create");
+      const sendCall = rpcCalls.find((c) => c.method === "thread.sendTurn");
+      assert.equal(createCall?.params["model"], "anthropic:claude-sonnet-4-5");
+      assert.equal(sendCall?.params["model"], "anthropic:claude-sonnet-4-5");
     } finally {
       store._disposeTimers();
     }

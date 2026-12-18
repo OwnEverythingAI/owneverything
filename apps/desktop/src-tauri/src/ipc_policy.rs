@@ -24,6 +24,12 @@ pub const REGISTERED_COMMANDS: &[&str] = &[
     "desktop_set_provider_overrides",
     "desktop_open_external_url",
     "desktop_thread_rpc",
+    "desktop_get_notification_prefs",
+    "desktop_set_notification_prefs",
+    "desktop_set_attention_badge",
+    "desktop_list_byok_credentials",
+    "desktop_set_byok_credential",
+    "desktop_delete_byok_credential",
 ];
 
 pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
@@ -46,10 +52,19 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "thread.setDraft",
     "thread.markRead",
     "thread.setViewState",
+    "thread.updateEnvironment",
     "thread.attachment.save",
     "thread.attachment.delete",
+    "thread.gitStatus",
+    "thread.gitDiff",
+    "thread.gitStage",
+    "thread.gitUnstage",
+    "thread.gitRevertFile",
+    "thread.worktree.inspect",
+    "thread.worktree.remove",
     "thread.subscribe",
     "thread.unsubscribe",
+    "git.inspectRepo",
     "provider.list",
     "provider.probe",
     "provider.usage",
@@ -58,6 +73,10 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "deviceGrant.list",
     "deviceGrant.grant",
     "deviceGrant.revoke",
+    "automation.trigger",
+    "automation.pause",
+    "automation.resume",
+    "automation.runs",
     "sidecar.retry",
 ];
 
@@ -70,6 +89,11 @@ pub fn validate_thread_rpc_method(method: &str) -> Result<&str, String> {
             "Thread RPC method '{trimmed}' is not in the allowed sidecar method list"
         ))
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn is_allowed_thread_rpc_method(method: &str) -> bool {
+    validate_thread_rpc_method(method).is_ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -419,8 +443,9 @@ pub fn audit_capabilities(
 mod tests {
     use super::{
         REGISTERED_COMMANDS, WorkspaceRouteTarget, audit_capabilities, build_workspace_target_url,
-        is_allowed_remote_navigation, normalize_local_origin, normalize_paired_origin,
-        validate_external_https_url, validate_main_cockpit_caller, validate_thread_rpc_method,
+        is_allowed_remote_navigation, is_allowed_thread_rpc_method, normalize_local_origin,
+        normalize_paired_origin, validate_external_https_url, validate_main_cockpit_caller,
+        validate_thread_rpc_method,
     };
     use url::Url;
 
@@ -603,10 +628,19 @@ mod tests {
             "thread.setDraft",
             "thread.markRead",
             "thread.setViewState",
+            "thread.updateEnvironment",
             "thread.attachment.save",
             "thread.attachment.delete",
+            "thread.gitStatus",
+            "thread.gitDiff",
+            "thread.gitStage",
+            "thread.gitUnstage",
+            "thread.gitRevertFile",
+            "thread.worktree.inspect",
+            "thread.worktree.remove",
             "thread.subscribe",
             "thread.unsubscribe",
+            "git.inspectRepo",
             "provider.list",
             "provider.probe",
             "provider.usage",
@@ -615,11 +649,17 @@ mod tests {
             "deviceGrant.list",
             "deviceGrant.grant",
             "deviceGrant.revoke",
+            "automation.trigger",
+            "automation.pause",
+            "automation.resume",
+            "automation.runs",
             "sidecar.retry",
         ] {
             assert_eq!(validate_thread_rpc_method(allowed).unwrap(), allowed);
+            assert!(is_allowed_thread_rpc_method(allowed));
         }
 
+        assert!(!is_allowed_thread_rpc_method("set_byok_credentials"));
         for denied in [
             "",
             "initialize",
@@ -628,6 +668,7 @@ mod tests {
             "start_local_workspace",
             "migrate_local_to_cloud",
             "resolve_approval",
+            "set_byok_credentials",
             "os.exec",
             "thread.unknown",
         ] {
@@ -635,6 +676,7 @@ mod tests {
                 validate_thread_rpc_method(denied).is_err(),
                 "expected denied thread rpc method: {denied}"
             );
+            assert!(!is_allowed_thread_rpc_method(denied));
         }
     }
 

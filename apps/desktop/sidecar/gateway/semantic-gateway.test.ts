@@ -2214,6 +2214,55 @@ describe("SemanticMcpGateway", () => {
         (e) => e.retryKey === "rk-read-spoof-1",
       );
       assert.equal(readExec, undefined);
+
+      // 3. Agent session binding persists actorKind='agent', agentId, runId on tool_executions
+      const agentSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "agent_run",
+        actorKind: "agent",
+        agentId: "agent-p4-1",
+        runId: "run-p4-1",
+      });
+      const agentCallRes = await fetch(agentSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${agentSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "agent-exec-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_update",
+            arguments: { id: "deal-agent-1", retryKey: "rk-agent-exec-1" },
+          },
+        }),
+      });
+      assert.equal(agentCallRes.status, 200);
+      const snapAfterAgent = await store.getThreadSnapshot(threadId);
+      const agentExec = snapAfterAgent.toolExecutions.find(
+        (e) => e.retryKey === "rk-agent-exec-1",
+      );
+      assert.ok(agentExec);
+      assert.equal(agentExec.actorKind, "agent");
+      assert.equal(agentExec.agentId, "agent-p4-1");
+      assert.equal(agentExec.runId, "run-p4-1");
     } finally {
       await gateway.close();
       await upstream.close();

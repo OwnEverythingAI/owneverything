@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
 import { LocalOnboarding } from "../LocalOnboarding.tsx";
 import type {
+  ByokCredentialStatus,
+  ByokProviderId,
   CliProbeResult,
   DeviceExecutionGrant,
   DriverCapabilities,
   DriverHealth,
   LocalModeStatus,
+  NotificationPrefs,
   OperationState,
   ProviderOverridesMap,
   ProviderUsageResult,
@@ -13,6 +16,23 @@ import type {
   WorkspaceConnection,
   WorkspaceSummary,
 } from "../types.ts";
+
+const BYOK_PROVIDERS: ReadonlyArray<{
+  readonly id: ByokProviderId;
+  readonly label: string;
+  readonly placeholder: string;
+}> = [
+  { id: "anthropic", label: "Anthropic", placeholder: "sk-ant-..." },
+  { id: "openai", label: "OpenAI", placeholder: "sk-..." },
+  { id: "google", label: "Google Gemini", placeholder: "AIza..." },
+];
+
+const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  enabled: true,
+  notifyOnCompletion: true,
+  notifyOnFailure: true,
+  notifyWhenFocused: false,
+};
 
 const OVERRIDE_PROVIDER_IDS = [
   { id: "codex", label: "Codex CLI (codex)" },
@@ -40,7 +60,10 @@ export interface SettingsViewProps {
   readonly grantedFolders: readonly string[];
   readonly cliProbes: readonly CliProbeResult[];
   readonly providerOverrides: ProviderOverridesMap;
+  readonly byokCredentials: readonly ByokCredentialStatus[];
   readonly deviceGrants: readonly DeviceExecutionGrant[];
+  readonly notificationPrefs: NotificationPrefs | null;
+  readonly keepRunningInTray: boolean;
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly onStartLocal: () => Promise<void>;
   readonly onStopLocal: () => Promise<void>;
@@ -70,6 +93,15 @@ export interface SettingsViewProps {
     readonly configVersion: string;
   }) => Promise<unknown>;
   readonly onRevokeDeviceExecution: (grantId: string) => Promise<void>;
+  readonly onSaveNotificationPrefs: (
+    prefs: NotificationPrefs,
+    keepRunningInTray: boolean,
+  ) => Promise<unknown>;
+  readonly onSaveByokCredential: (
+    providerId: ByokProviderId,
+    apiKey: string,
+  ) => Promise<unknown>;
+  readonly onDeleteByokCredential: (providerId: ByokProviderId) => Promise<unknown>;
 }
 
 function connectionBadgeClass(status: WorkspaceConnection["status"]): string {
@@ -97,7 +129,10 @@ export function SettingsView({
   grantedFolders,
   cliProbes,
   providerOverrides,
+  byokCredentials,
   deviceGrants,
+  notificationPrefs,
+  keepRunningInTray,
   operationsByKey,
   onStartLocal,
   onStopLocal,
@@ -116,6 +151,9 @@ export function SettingsView({
   onRefreshDeviceGrants,
   onGrantDeviceExecution,
   onRevokeDeviceExecution,
+  onSaveNotificationPrefs,
+  onSaveByokCredential,
+  onDeleteByokCredential,
 }: SettingsViewProps) {
   const [draftOverrides, setDraftOverrides] = useState<ProviderOverridesMap>(
     () => ({ ...providerOverrides }),
@@ -129,6 +167,9 @@ export function SettingsView({
     () => grantedFolders[0] ?? "",
   );
   const [grantConfigVersion, setGrantConfigVersion] = useState("1");
+  const [byokDraftKeys, setByokDraftKeys] = useState<
+    Partial<Record<ByokProviderId, string>>
+  >({});
 
   useEffect(() => {
     if (!dirtyOverrides) {
@@ -155,7 +196,9 @@ export function SettingsView({
   const retryOp = operationsByKey["sidecar:retry"];
   const grantsListOp = operationsByKey["deviceGrants:list"];
   const grantsCreateOp = operationsByKey["deviceGrants:grant"];
+  const notifPrefsOp = operationsByKey["prefs:notifications"];
 
+  const prefs = notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
   const activeConnection = connections.find((c) => c.id === activeWorkspaceId);
 
   async function handleSaveOverrides(e: React.FormEvent) {
@@ -787,6 +830,177 @@ export function SettingsView({
               );
             })}
           </div>
+        </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="ct" style={{ marginBottom: 6 }}>
+          Notifications &amp; Background
+        </div>
+        <p className="muted" style={{ marginBottom: 10 }}>
+          OS notification delivery rules and menu bar background lifecycle when closing the main window.
+        </p>
+        <div className="toggle-list">
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.enabled}
+              disabled={!inTauri || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, enabled: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notifications enabled</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyOnCompletion}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyOnCompletion: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify on automation completion</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyOnFailure}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyOnFailure: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify on failure</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyWhenFocused}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyWhenFocused: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify when app window is focused</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={keepRunningInTray}
+              disabled={!inTauri || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(prefs, e.target.checked)
+              }
+            />
+            <span>Keep running in menu bar when window closes</span>
+          </label>
+        </div>
+        {notifPrefsOp?.error && (
+          <div className="muted" style={{ color: "var(--danger)", marginTop: 8 }}>
+            {notifPrefsOp.error}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="ct" style={{ marginBottom: 6 }}>
+          Bring Your Own Key (API)
+        </div>
+        <p className="muted" style={{ marginBottom: 12 }}>
+          Store Anthropic, OpenAI, or Google API keys in the OS Keychain for Workspace-only threads. Keys never touch SQLite, config files, or WebView storage.
+        </p>
+        <div className="row-list">
+          {BYOK_PROVIDERS.map((entry) => {
+            const status = byokCredentials.find(
+              (c) => c.providerId === entry.id,
+            );
+            const op = operationsByKey[`byok:${entry.id}`];
+            const draftKey = byokDraftKeys[entry.id] ?? "";
+            const busy = op?.busy ?? false;
+            return (
+              <form
+                key={entry.id}
+                className="item-row"
+                style={{ flexDirection: "column", alignItems: "stretch" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = draftKey.trim();
+                  if (!trimmed) return;
+                  void onSaveByokCredential(entry.id, trimmed).then(() => {
+                    setByokDraftKeys((prev) => ({ ...prev, [entry.id]: "" }));
+                  });
+                }}
+              >
+                <div
+                  className="actions-inline"
+                  style={{ justifyContent: "space-between" }}
+                >
+                  <strong>{entry.label}</strong>
+                  <span
+                    className={`badge ${status?.configured ? "ok" : ""}`}
+                  >
+                    {status?.configured
+                      ? `Configured${status.keyHint ? ` · ${status.keyHint}` : ""}`
+                      : "Not configured"}
+                  </span>
+                </div>
+                <div className="actions-inline" style={{ gap: 8 }}>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={entry.placeholder}
+                    aria-label={`${entry.label} API key`}
+                    value={draftKey}
+                    disabled={!inTauri || busy}
+                    style={{ flex: 1 }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setByokDraftKeys((prev) => ({
+                        ...prev,
+                        [entry.id]: val,
+                      }));
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn p"
+                    disabled={!inTauri || busy || !draftKey.trim()}
+                  >
+                    {busy ? "Saving..." : "Save to Keychain"}
+                  </button>
+                  {status?.configured && (
+                    <button
+                      type="button"
+                      className="btn danger"
+                      disabled={!inTauri || busy}
+                      onClick={() => void onDeleteByokCredential(entry.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                {op?.error && (
+                  <div className="muted" style={{ color: "var(--danger)" }}>
+                    {op.error}
+                  </div>
+                )}
+              </form>
+            );
+          })}
         </div>
       </div>
     </div>

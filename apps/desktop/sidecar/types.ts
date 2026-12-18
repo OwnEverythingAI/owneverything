@@ -8,6 +8,7 @@ import type {
 import type { MigrateLocalToCloudParams } from "./cloud-migration.ts";
 import type { StartLocalWorkspaceParams } from "./local-runtime.ts";
 import type {
+  ByokProviderId,
   CapabilityProfile,
   DriverCapabilities,
   DriverErrorCode,
@@ -65,6 +66,16 @@ export interface ApprovalNotificationEvent {
   readonly action: string;
   readonly riskTier: string;
   readonly stepTitle?: string;
+  readonly threadId?: string;
+}
+
+export interface ThreadNotificationEvent {
+  readonly kind: "attention" | "completed" | "failed";
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly body: string;
 }
 
 export interface RunUpdateEvent {
@@ -86,6 +97,7 @@ export interface ScheduledJobWithWorkspace {
   readonly workspaceId: string;
   readonly workspaceName: string;
   readonly schedule: ScheduledJob;
+  readonly threadId?: string | null;
 }
 
 export interface PairedRunSummary {
@@ -101,6 +113,8 @@ export interface PairedRunSummary {
   readonly error: string | null;
   readonly scheduledRun?: ScheduledJobRun;
   readonly agentRun?: AgentRun;
+  readonly threadId?: string | null;
+  readonly scheduleId?: string | null;
 }
 
 export interface PausedCheckpointEntry {
@@ -111,6 +125,7 @@ export interface PausedCheckpointEntry {
   readonly scheduleRunId: string;
   readonly leaseToken: string;
   readonly wakeAgentId: string | null;
+  readonly threadId?: string | null;
   readonly checkpoint: RunnerStepCheckpoint;
   readonly priorOutputs: readonly string[];
 }
@@ -282,6 +297,9 @@ export interface ToolExecution {
   readonly status: ToolExecutionStatus;
   readonly receipt: Record<string, unknown> | null;
   readonly errorMessage: string | null;
+  readonly actorKind: "user" | "agent";
+  readonly agentId: string | null;
+  readonly runId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -347,6 +365,10 @@ export interface ThreadSummary {
   readonly environmentConfig: Record<string, unknown>;
   readonly originKind: string;
   readonly originRef: string | null;
+  readonly scheduleId: string | null;
+  readonly scheduleRunId: string | null;
+  readonly agentRunId: string | null;
+  readonly threadKey: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly status: ThreadSummaryStatus;
@@ -415,6 +437,7 @@ export interface InitializeParams {
   readonly providerOverrides?: Readonly<Record<string, string>>;
   readonly workspaces?: readonly PairedWorkspaceConfig[];
   readonly grantedFolders?: readonly string[];
+  readonly byokCredentials?: Partial<Record<ByokProviderId, string | null>>;
 }
 
 export interface StreamDeltaPayload {
@@ -487,6 +510,84 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly archived?: boolean;
+        readonly removeWorktree?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.updateEnvironment";
+      readonly params: {
+        readonly threadId: string;
+        readonly capabilityProfile: CapabilityProfile;
+        readonly environmentKind: EnvironmentKind;
+        readonly environmentConfig?: Record<string, unknown>;
+        readonly confirmEscalation?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "git.inspectRepo";
+      readonly params: {
+        readonly folderPath: string;
+        readonly includeStatus?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitStatus";
+      readonly params: {
+        readonly threadId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitDiff";
+      readonly params: {
+        readonly threadId: string;
+        readonly scope?: "all" | "staged" | "unstaged";
+        readonly filePath?: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitStage";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePaths?: readonly string[];
+        readonly all?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitUnstage";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePaths?: readonly string[];
+        readonly all?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitRevertFile";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePath: string;
+        readonly includeUntracked?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.worktree.inspect";
+      readonly params: {
+        readonly threadId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.worktree.remove";
+      readonly params: {
+        readonly threadId: string;
+        readonly force?: boolean;
       };
     }
   | {
@@ -686,6 +787,42 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "automation.trigger";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.pause";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+        readonly expectedVersion: number;
+        readonly reason?: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.resume";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+        readonly expectedVersion: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.runs";
+      readonly params: {
+        readonly workspaceId?: string;
+        readonly scheduleId?: string;
+        readonly limit?: number;
+      };
+    }
+  | {
+      readonly id: string;
       readonly method: "start_local_workspace";
       readonly params: StartLocalWorkspaceParams;
     }
@@ -703,6 +840,13 @@ export type SidecarCommand =
       readonly id: string;
       readonly method: "migrate_local_to_cloud";
       readonly params: MigrateLocalToCloudParams;
+    }
+  | {
+      readonly id: string;
+      readonly method: "set_byok_credentials";
+      readonly params: {
+        readonly credentials: Partial<Record<ByokProviderId, string | null>>;
+      };
     }
   | {
       readonly id: string;
@@ -767,6 +911,11 @@ export type SidecarOutboundMessage =
       readonly type: "event";
       readonly event: "approval_notification";
       readonly payload: ApprovalNotificationEvent;
+    }
+  | {
+      readonly type: "event";
+      readonly event: "thread_notification";
+      readonly payload: ThreadNotificationEvent;
     }
   | {
       readonly type: "event";
