@@ -3248,6 +3248,53 @@ test(
       randomUUID(),
     );
 
+    // 0. Unregistered broadcast_bulk sender fails fast on send & schedule with CONFLICT (campaign stays draft)
+    const campUnreg = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.create",
+        {
+          name: "Unregistered Sender Camp",
+          subject: "No Sender",
+          bodyMarkdown: "Should block before sending",
+        },
+        ownerP,
+        randomUUID(),
+      ),
+    );
+    for (const [act, inp] of [
+      ["broadcasts.campaign.send", { id: campUnreg.id }],
+      [
+        "broadcasts.campaign.schedule",
+        {
+          id: campUnreg.id,
+          scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+    ] as const) {
+      await assert.rejects(
+        () => platform.runtime.execute(act, inp, ownerP, randomUUID()),
+        (err: unknown) =>
+          err instanceof ActionError &&
+          err.code === "CONFLICT" &&
+          /Register and DNS-verify sender/.test(err.message),
+      );
+    }
+    const unregStillDraft = BroadcastCampaignView.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.get",
+        { id: campUnreg.id },
+        ownerP,
+      ),
+    );
+    assert.equal(unregStillDraft.status, "draft");
+
+    // Register & DNS-verify sender for the remaining approval & dispatch safety checks.
+    await registerVerifiedBroadcastSender(
+      platform.runtime,
+      ownerP,
+      "news@mail.safety.test",
+    );
+
     // 1. Personal AI send binds expectedVersion, exposes approvalPreview, and fails closed if campaign mutates before approval
     const campAi = BroadcastCampaignView.parse(
       await platform.runtime.execute(
@@ -3330,25 +3377,22 @@ test(
         /Campaign changed/.test(err.message),
     );
 
-    // 2. Unregistered broadcast_bulk sender fails closed via dispatchBulkEmail without calling EmailBulkPort
-    const campUnreg = BroadcastCampaignView.parse(
-      await platform.runtime.execute(
-        "broadcasts.campaign.create",
-        {
-          name: "Unregistered Sender Camp",
-          subject: "No Sender",
-          bodyMarkdown: "Should block",
-        },
-        ownerP,
-        randomUUID(),
-      ),
-    );
+    // 2. Worker defense-in-depth: if the core email_senders row is removed after queuing,
+    //    dispatchBulkEmail still fails closed without calling EmailBulkPort.
     await platform.runtime.execute(
       "broadcasts.campaign.send",
       { id: campUnreg.id },
       ownerP,
       randomUUID(),
     );
+    await connection.db
+      .delete(emailSenders)
+      .where(
+        and(
+          eq(emailSenders.organizationId, org),
+          eq(emailSenders.senderKey, "broadcasts:default"),
+        ),
+      );
     const loop = platform.workers
       .list()
       .find((l) => l.plugin === "broadcasts" && l.id === "delivery-dispatch")!;
@@ -3371,6 +3415,13 @@ test(
     );
     assert.equal(unregAfter.status, "sent");
     assert.equal(unregAfter.blockedCount, 1);
+
+    // Re-register verified sender for parts 3+ below.
+    await registerVerifiedBroadcastSender(
+      platform.runtime,
+      ownerP,
+      "news@mail.safety.test",
+    );
 
     // 3. Automation send intercepts when humanConfirmationForAiSends=true, attributes approver on execute,
     //    and rejects unapproved automation send when humanConfirmationForAiSends=false.
@@ -3593,11 +3644,6 @@ test(
     assert.ok(previewBody.includes(longText));
 
     // 6. Concurrent one-click unsubscribe during pre-Tx MX lookup is blocked by Tx 1 beforeClaimCheck
-    await registerVerifiedBroadcastSender(
-      platform.runtime,
-      ownerP,
-      "news@mail.safety.test",
-    );
     const raceDomain = `race-${randomUUID().slice(0, 6)}.example.test`;
     const raceEmail = `race-user@${raceDomain}`;
     const raceCompId = randomUUID();

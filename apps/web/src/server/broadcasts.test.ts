@@ -5,6 +5,7 @@ import {
   APP_CATALOG,
   BroadcastCampaignPage,
   BroadcastCampaignView,
+  BroadcastSenderView,
   BroadcastSuppressionPage,
   ContactRecord,
   DEFAULT_AGENT_AUTONOMY_POLICY,
@@ -12,6 +13,7 @@ import {
   WorkspaceAppView,
   WorkspaceApproval,
 } from "@owneverything/contracts";
+import { withDnsResolver, type DnsResolver } from "@owneverything/core";
 import { signCampaignUnsubscribeToken } from "@owneverything/mod-broadcasts/unsubscribe";
 import {
   agentPrincipal,
@@ -362,6 +364,58 @@ test(
         }),
       );
       assert.equal(agentCampaign.status, "draft");
+
+      // Sending or scheduling without a registered & DNS-verified sender fails fast with CONFLICT.
+      await expectActionError(
+        asOwner("broadcasts.campaign.send", {
+          id: agentCampaign.id,
+          expectedVersion: agentCampaign.version,
+        }),
+        "CONFLICT",
+      );
+
+      // Register and DNS-verify the dedicated subdomain sender using Resend's send.<domain> layout.
+      const resendDns: DnsResolver = {
+        async resolveTxt(host) {
+          if (host === "acme.example.test") {
+            throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+          }
+          if (host === "send.acme.example.test") {
+            return [["v=spf1 include:_spf.forge.rmta.net ~all"]];
+          }
+          if (host === "resend._domainkey.acme.example.test") {
+            return [["p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC"]];
+          }
+          if (host === "_dmarc.example.test") {
+            return [["v=DMARC1; p=none;"]];
+          }
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+        async resolveMx(host) {
+          if (host === "send.acme.example.test") {
+            return [{ exchange: "feedback.forge.rmta.net", priority: 10 }];
+          }
+          throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+        },
+      };
+      const registeredSender = BroadcastSenderView.parse(
+        await asOwner("broadcasts.sender.register", {
+          senderKey: "updates-acme",
+          label: "Updates Team",
+          providerKind: "resend",
+          fromAddress: "updates@acme.example.test",
+        }),
+      );
+      const verifiedSender = BroadcastSenderView.parse(
+        await withDnsResolver(resendDns, () =>
+          asOwner("broadcasts.sender.verifyDns", {
+            id: registeredSender.id,
+            expectedVersion: registeredSender.version,
+          }),
+        ),
+      );
+      assert.equal(verifiedSender.status, "active");
+      assert.equal(verifiedSender.dnsStatus?.ok, true);
 
       // broadcasts.campaign.schedule forces pending_approval even with external_effect: "auto".
       const pendingSchedule = PendingApprovalOutcome.parse(

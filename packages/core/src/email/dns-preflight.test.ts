@@ -416,3 +416,194 @@ test("PSL domain policy handles full public suffixes (including com.my), lane gu
   });
   assert.equal(parsedLegacyReceipt.dedicatedSecondaryDomain, false);
 });
+
+test("verifySenderDnsPreflight passes on Resend exact send.<domain> layout and queries resend selector by default", async () => {
+  const txtLookups: string[] = [];
+  const mxLookups: string[] = [];
+  const resolver: DnsResolver = {
+    async resolveTxt(host) {
+      txtLookups.push(host);
+      if (host === "updates.example.com") {
+        throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+      }
+      if (host === "send.updates.example.com") {
+        return [["v=spf1 include:_spf.forge.rmta.net ~all"]];
+      }
+      if (host === "resend._domainkey.updates.example.com") {
+        return [["p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQC"]];
+      }
+      if (host === "_dmarc.updates.example.com") {
+        throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+      }
+      if (host === "_dmarc.example.com") {
+        return [["v=DMARC1; p=none;"]];
+      }
+      throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+    },
+    async resolveMx(host) {
+      mxLookups.push(host);
+      if (host === "updates.example.com") {
+        throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+      }
+      if (host === "send.updates.example.com") {
+        return [{ exchange: "feedback.forge.rmta.net", priority: 10 }];
+      }
+      return [];
+    },
+  };
+
+  const res = await verifySenderDnsPreflight("updates.example.com", {
+    providerKind: "resend",
+    resolver,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.spf.ok, true);
+  assert.deepEqual(res.spf.records, [
+    "v=spf1 include:_spf.forge.rmta.net ~all",
+  ]);
+  assert.match(res.spf.detail ?? "", /send\.updates\.example\.com/);
+  assert.equal(res.dkim.ok, true);
+  assert.equal(res.dkim.detail, "Matched selector resend");
+  assert.equal(res.dmarc.ok, true);
+  assert.equal(res.mx.ok, true);
+  assert.deepEqual(res.mx.records, ["feedback.forge.rmta.net"]);
+  assert.match(res.mx.detail ?? "", /send\.updates\.example\.com/);
+  assert.deepEqual(res.errors, []);
+
+  assert.ok(mxLookups.includes("send.updates.example.com"));
+  assert.ok(mxLookups.includes("updates.example.com"));
+
+  // With providerKind === "resend", only the resend selector is queried by default.
+  const dkimLookups = txtLookups.filter((h) => h.includes("._domainkey."));
+  assert.deepEqual(dkimLookups, ["resend._domainkey.updates.example.com"]);
+});
+
+test("verifySenderDnsPreflight blocks misconfigured Resend send.<domain>, transient MX errors, and avoids send.send.<domain>", async () => {
+  // 1. Permissive +all on send.<domain> fails even with strict apex SPF.
+  const permissiveSendSpf = await verifySenderDnsPreflight(
+    "updates.example.test",
+    {
+      providerKind: "resend",
+      resolver: {
+        async resolveTxt(host) {
+          if (host === "updates.example.test") return [["v=spf1 -all"]];
+          if (host === "send.updates.example.test") {
+            return [["v=spf1 include:amazonses.com +all"]];
+          }
+          if (host === "resend._domainkey.updates.example.test") {
+            return [["p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+          }
+          if (host === "_dmarc.example.test") {
+            return [["v=DMARC1; p=quarantine"]];
+          }
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+        async resolveMx(host) {
+          if (host === "send.updates.example.test") {
+            return [{ exchange: "feedback.forge.rmta.net", priority: 10 }];
+          }
+          throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+        },
+      },
+    },
+  );
+  assert.equal(permissiveSendSpf.ok, false);
+  assert.equal(permissiveSendSpf.spf.ok, false);
+  assert.ok(permissiveSendSpf.errors.includes("SPF record allows +all/all"));
+
+  // 2. Missing MX on send.<domain> fails both SPF custom MAIL FROM and MX.
+  const missingSendMx = await verifySenderDnsPreflight("updates.example.test", {
+    providerKind: "resend",
+    resolver: {
+      async resolveTxt(host) {
+        if (host === "updates.example.test") {
+          throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+        }
+        if (host === "send.updates.example.test") {
+          return [["v=spf1 include:_spf.forge.rmta.net ~all"]];
+        }
+        if (host === "resend._domainkey.updates.example.test") {
+          return [["p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+        }
+        if (host === "_dmarc.example.test") {
+          return [["v=DMARC1; p=none"]];
+        }
+        throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+      },
+      async resolveMx() {
+        return [];
+      },
+    },
+  });
+  assert.equal(missingSendMx.ok, false);
+  assert.equal(missingSendMx.spf.ok, false);
+  assert.equal(missingSendMx.mx.ok, false);
+  assert.ok(missingSendMx.errors.includes("Custom MAIL FROM MX record missing"));
+
+  // 3. Transient apex MX error (ETIMEDOUT) must NOT fall back to send.<domain> MX.
+  const transientApexMx = await verifySenderDnsPreflight(
+    "updates.example.test",
+    {
+      providerKind: "resend",
+      resolver: {
+        async resolveTxt(host) {
+          if (host === "updates.example.test") {
+            throw Object.assign(new Error("ENODATA"), { code: "ENODATA" });
+          }
+          if (host === "send.updates.example.test") {
+            return [["v=spf1 include:_spf.forge.rmta.net ~all"]];
+          }
+          if (host === "resend._domainkey.updates.example.test") {
+            return [["p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+          }
+          if (host === "_dmarc.example.test") {
+            return [["v=DMARC1; p=none"]];
+          }
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+        async resolveMx(host) {
+          if (host === "updates.example.test") {
+            throw Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" });
+          }
+          if (host === "send.updates.example.test") {
+            return [{ exchange: "feedback.forge.rmta.net", priority: 10 }];
+          }
+          return [];
+        },
+      },
+    },
+  );
+  assert.equal(transientApexMx.ok, false);
+  assert.equal(transientApexMx.mx.ok, false);
+  assert.ok(transientApexMx.errors.includes("MX lookup failed (ETIMEDOUT)"));
+
+  // 4. Sender on send.<domain> itself verifies directly without checking send.send.<domain>.
+  const sendSubdomainSender = await verifySenderDnsPreflight(
+    "send.example.test",
+    {
+      providerKind: "resend",
+      resolver: {
+        async resolveTxt(host) {
+          assert.notEqual(host, "send.send.example.test");
+          if (host === "send.example.test") {
+            return [["v=spf1 include:_spf.forge.rmta.net ~all"]];
+          }
+          if (host === "resend._domainkey.send.example.test") {
+            return [["p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
+          }
+          if (host === "_dmarc.example.test") {
+            return [["v=DMARC1; p=none"]];
+          }
+          throw Object.assign(new Error("ENOTFOUND"), { code: "ENOTFOUND" });
+        },
+        async resolveMx(host) {
+          if (host === "send.example.test") {
+            return [{ exchange: "feedback.forge.rmta.net", priority: 10 }];
+          }
+          return [];
+        },
+      },
+    },
+  );
+  assert.equal(sendSubdomainSender.ok, true);
+});
