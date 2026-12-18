@@ -149,6 +149,7 @@ async function main(): Promise<void> {
     Promise<ReturnType<WorkspaceConnectionRegistry["getConnection"]>>
   >();
   const syncEventSeqByWorkspace = new Map<string, number>();
+  let localConnectInFlight = 0;
 
   const isManagedLocalRunningForOrigin = (baseUrl: string): boolean => {
     const ls = localRuntime.getStatus();
@@ -159,14 +160,15 @@ async function main(): Promise<void> {
   const refreshConnectionIfEligible = async (id: string) => {
     if (!connectionRegistry) return null;
     const entry = connectionRegistry.getConnection(id);
-    if (
-      id === "local" &&
-      entry &&
-      !isManagedLocalRunningForOrigin(entry.baseUrl)
-    ) {
-      pendingOfflineRefreshes.delete("local");
-      await connectionRegistry.markOffline("local", { clearToken: true });
-      return connectionRegistry.getConnection("local") ?? null;
+    if (id === "local") {
+      if (localConnectInFlight > 0) {
+        return entry ?? null;
+      }
+      if (entry && !isManagedLocalRunningForOrigin(entry.baseUrl)) {
+        pendingOfflineRefreshes.delete("local");
+        await connectionRegistry.markOffline("local", { clearToken: true });
+        return connectionRegistry.getConnection("local") ?? null;
+      }
     }
     return connectionRegistry.refreshConnection(id);
   };
@@ -177,11 +179,16 @@ async function main(): Promise<void> {
     if (!current || current.status !== "offline") {
       return Promise.resolve(current ?? null);
     }
-    if (wsId === "local" && !isManagedLocalRunningForOrigin(current.baseUrl)) {
-      pendingOfflineRefreshes.delete("local");
-      return connectionRegistry
-        .markOffline("local", { clearToken: true })
-        .catch(() => current);
+    if (wsId === "local") {
+      if (localConnectInFlight > 0) {
+        return Promise.resolve(current);
+      }
+      if (!isManagedLocalRunningForOrigin(current.baseUrl)) {
+        pendingOfflineRefreshes.delete("local");
+        return connectionRegistry
+          .markOffline("local", { clearToken: true })
+          .catch(() => current);
+      }
     }
     const existing = pendingOfflineRefreshes.get(wsId);
     if (existing) return existing;
@@ -670,14 +677,19 @@ async function main(): Promise<void> {
 
           const localStatus = localRuntime.getStatus();
           if (localStatus.running && localStatus.origin && connectionRegistry) {
-            await connectionRegistry.connectLocal({
-              baseUrl: localStatus.origin,
-              name: "Local Mode",
-              installationId: p.localCredentials?.installationId ?? null,
-              personalToken: p.localCredentials?.personalToken ?? null,
-              ownerEmail: p.localCredentials?.ownerEmail ?? null,
-              ownerPassword: p.localCredentials?.ownerPassword ?? null,
-            });
+            localConnectInFlight += 1;
+            try {
+              await connectionRegistry.connectLocal({
+                baseUrl: localStatus.origin,
+                name: "Local Mode",
+                installationId: p.localCredentials?.installationId ?? null,
+                personalToken: p.localCredentials?.personalToken ?? null,
+                ownerEmail: p.localCredentials?.ownerEmail ?? null,
+                ownerPassword: p.localCredentials?.ownerPassword ?? null,
+              });
+            } finally {
+              localConnectInFlight -= 1;
+            }
           }
 
           await threadHost.reconcileOnBoot();
@@ -1497,7 +1509,9 @@ async function main(): Promise<void> {
               for (const conn of connectionRegistry.listConnections()) {
                 if (
                   knownWorkspaceIds.has(conn.id) ||
-                  conn.status !== "connected"
+                  conn.status !== "connected" ||
+                  (conn.id === "local" &&
+                    !isManagedLocalRunningForOrigin(conn.baseUrl))
                 ) {
                   continue;
                 }
@@ -1706,18 +1720,23 @@ async function main(): Promise<void> {
 
           if (status.running && status.origin) {
             if (connectionRegistry) {
-              await connectionRegistry.connectLocal({
-                baseUrl: status.origin,
-                name: "Local Mode",
-                authSecret: p.authSecret,
-                installationId: p.localCredentials?.installationId ?? null,
-                personalToken: p.localCredentials?.personalToken ?? null,
-                ownerEmail: p.localCredentials?.ownerEmail ?? null,
-                ownerPassword: p.localCredentials?.ownerPassword ?? null,
-                onPersistCredentials: (creds) => {
-                  bootstrappedLocalCredentials = creds;
-                },
-              });
+              localConnectInFlight += 1;
+              try {
+                await connectionRegistry.connectLocal({
+                  baseUrl: status.origin,
+                  name: "Local Mode",
+                  authSecret: p.authSecret,
+                  installationId: p.localCredentials?.installationId ?? null,
+                  personalToken: p.localCredentials?.personalToken ?? null,
+                  ownerEmail: p.localCredentials?.ownerEmail ?? null,
+                  ownerPassword: p.localCredentials?.ownerPassword ?? null,
+                  onPersistCredentials: (creds) => {
+                    bootstrappedLocalCredentials = creds;
+                  },
+                });
+              } finally {
+                localConnectInFlight -= 1;
+              }
               registerLocalWithRunner();
             } else if (store) {
               await store.upsertConnection({
@@ -1752,8 +1771,6 @@ async function main(): Promise<void> {
           knownWorkspaceIds.delete("local");
           pendingOfflineRefreshes.delete("local");
           runner.setLocalWorkspace(null);
-          await localRuntime.stop();
-          await sessionPool?.evictByConnection("local").catch(() => {});
           gateway?.revokeConnectionSessions("local");
           if (connectionRegistry) {
             await connectionRegistry.markOffline("local", { clearToken: true });
@@ -1767,6 +1784,8 @@ async function main(): Promise<void> {
               });
             }
           }
+          await localRuntime.stop();
+          await sessionPool?.evictByConnection("local").catch(() => {});
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -1786,14 +1805,14 @@ async function main(): Promise<void> {
               knownWorkspaceIds.delete("local");
               pendingOfflineRefreshes.delete("local");
               runner.setLocalWorkspace(null);
-              await localRuntime.stop();
-              await sessionPool?.evictByConnection("local").catch(() => {});
               gateway?.revokeConnectionSessions("local");
               if (connectionRegistry) {
                 await connectionRegistry.markOffline("local", {
                   clearToken: true,
                 });
               }
+              await localRuntime.stop();
+              await sessionPool?.evictByConnection("local").catch(() => {});
             },
             onProgress(step, message) {
               emit({
