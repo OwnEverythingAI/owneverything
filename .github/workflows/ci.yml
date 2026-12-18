@@ -143,7 +143,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - name: Run desktop unit and sidecar tests
-        run: pnpm --filter @owneverything/desktop test
+        working-directory: apps/desktop
+        run: node --import tsx --test --test-concurrency=1 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'scripts/*.test.mjs'
 
   check-node22:
     name: Check (Node 22.18.0)
