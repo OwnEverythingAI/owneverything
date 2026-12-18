@@ -4,6 +4,7 @@ import {
   EmailDispatchCheckInput,
   EmailDispatchPort,
   EmailDispatchTransactionalInput,
+  EmailDisplayName,
   ListWorkspaceCompanies,
   ListWorkspaceMembers,
   NotificationDeliveryPort,
@@ -82,11 +83,13 @@ type TransactionalTransportResolution =
       kind: "resend";
       apiKey: string;
       captureDefaultConfirmationFrom: string | null;
+      defaultFromName: string | null;
     }
   | {
       kind: "default_port";
       apiKey: string | undefined;
       captureDefaultConfirmationFrom: string | null;
+      defaultFromName: string | null;
     }
   | { kind: "error"; code: string };
 
@@ -133,6 +136,20 @@ async function resolveTransactionalEmailTransport(
       ? rawCaptureFrom.trim().toLowerCase()
       : null;
 
+  const parseDisplayName = (raw: unknown): string | null => {
+    if (typeof raw !== "string") return null;
+    const parsed = EmailDisplayName.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  };
+  const captureFromName = parseDisplayName(
+    byApp.get("capture")?.configJson?.["defaultConfirmationFromName"],
+  );
+  const broadcastsRow = byApp.get("broadcasts");
+  const broadcastsFromName = broadcastsRow?.enabled
+    ? parseDisplayName(broadcastsRow.configJson?.["defaultFromName"])
+    : null;
+  const defaultFromName = captureFromName ?? broadcastsFromName;
+
   const readSecretKey = (
     appId: "capture" | "broadcasts",
     requireEnabled: boolean,
@@ -172,6 +189,7 @@ async function resolveTransactionalEmailTransport(
       kind: "resend",
       apiKey: captureSecret.apiKey,
       captureDefaultConfirmationFrom,
+      defaultFromName,
     };
   }
 
@@ -186,6 +204,7 @@ async function resolveTransactionalEmailTransport(
       kind: "default_port",
       apiKey: process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim() || undefined,
       captureDefaultConfirmationFrom,
+      defaultFromName,
     };
   }
 
@@ -199,6 +218,7 @@ async function resolveTransactionalEmailTransport(
       kind: "resend",
       apiKey: broadcastsSecret.apiKey,
       captureDefaultConfirmationFrom,
+      defaultFromName,
     };
   }
 
@@ -207,6 +227,7 @@ async function resolveTransactionalEmailTransport(
     kind: "default_port",
     apiKey: process.env["OWNEVERYTHING_EMAIL_API_KEY"]?.trim() || undefined,
     captureDefaultConfirmationFrom,
+    defaultFromName,
   };
 }
 
@@ -373,20 +394,6 @@ export const workspacePlugin: ServerPlugin = {
         const database = dbArg as Db;
         const senderAddrLower = parsed.senderAddress.trim().toLowerCase();
 
-        const outboundMessage = OutboundEmail.parse({
-          from: parsed.senderAddress,
-          to: parsed.to,
-          ...(parsed.replyTo !== undefined ? { replyTo: parsed.replyTo } : {}),
-          subject: parsed.subject,
-          text: parsed.text,
-          ...(parsed.html !== undefined ? { html: parsed.html } : {}),
-          ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
-          inReplyTo: null,
-          references: [],
-          replyToProviderMessageId: null,
-          idempotencyKey: parsed.idempotencyKey,
-        });
-
         let matchingSender:
           | { id: string; providerKind: string }
           | undefined;
@@ -426,6 +433,23 @@ export const workspacePlugin: ServerPlugin = {
             code: resolvedTransport.code,
           };
         }
+
+        const effectiveFromName =
+          parsed.fromName ?? resolvedTransport.defaultFromName;
+        const outboundMessage = OutboundEmail.parse({
+          from: parsed.senderAddress,
+          ...(effectiveFromName ? { fromName: effectiveFromName } : {}),
+          to: parsed.to,
+          ...(parsed.replyTo !== undefined ? { replyTo: parsed.replyTo } : {}),
+          subject: parsed.subject,
+          text: parsed.text,
+          ...(parsed.html !== undefined ? { html: parsed.html } : {}),
+          ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
+          inReplyTo: null,
+          references: [],
+          replyToProviderMessageId: null,
+          idempotencyKey: parsed.idempotencyKey,
+        });
 
         // Backfill a transactional email_senders row for workspaces that already
         // saved Capture's owner-configured defaultConfirmationFrom before auto-registration.

@@ -1,7 +1,8 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
   CaptureFormRecord,
   CaptureSubmissionRecord,
+  EmailDisplayName,
   type AppId,
 } from "@owneverything/contracts";
 import {
@@ -15,6 +16,7 @@ import { captureForms, captureSubmissions } from "./schema.ts";
 
 export interface CaptureAppConfig {
   defaultConfirmationFrom: string | null;
+  defaultConfirmationFromName: string | null;
   allowedRedirectHosts: string | null;
   turnstileSiteKey: string | null;
 }
@@ -23,24 +25,48 @@ export async function readCaptureAppConfig(
   db: DbExecutor,
   organizationId: string,
 ): Promise<CaptureAppConfig> {
-  const [row] = await db
-    .select({ configJson: workspaceApps.configJson })
+  const rows = await db
+    .select({
+      appId: workspaceApps.appId,
+      enabled: workspaceApps.enabled,
+      configJson: workspaceApps.configJson,
+    })
     .from(workspaceApps)
     .where(
       and(
         eq(workspaceApps.organizationId, organizationId),
-        eq(workspaceApps.appId, "capture" satisfies AppId),
+        inArray(workspaceApps.appId, [
+          "capture" satisfies AppId,
+          "broadcasts" satisfies AppId,
+        ]),
       ),
-    )
-    .limit(1);
+    );
 
-  const cfg = (row?.configJson ?? {}) as Record<string, unknown>;
+  const captureRow = rows.find((r) => r.appId === "capture");
+  const broadcastsRow = rows.find((r) => r.appId === "broadcasts");
+  const cfg = (captureRow?.configJson ?? {}) as Record<string, unknown>;
+  const broadcastsCfg = (broadcastsRow?.configJson ?? {}) as Record<
+    string,
+    unknown
+  >;
+
+  const parseDisplayName = (raw: unknown): string | null => {
+    if (typeof raw !== "string") return null;
+    const parsed = EmailDisplayName.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  };
+  const captureFromName = parseDisplayName(cfg["defaultConfirmationFromName"]);
+  const broadcastsFromName = broadcastsRow?.enabled
+    ? parseDisplayName(broadcastsCfg["defaultFromName"])
+    : null;
+
   return {
     defaultConfirmationFrom:
       typeof cfg["defaultConfirmationFrom"] === "string" &&
       cfg["defaultConfirmationFrom"].trim()
         ? cfg["defaultConfirmationFrom"].trim()
         : null,
+    defaultConfirmationFromName: captureFromName ?? broadcastsFromName,
     allowedRedirectHosts:
       typeof cfg["allowedRedirectHosts"] === "string" &&
       cfg["allowedRedirectHosts"].trim()

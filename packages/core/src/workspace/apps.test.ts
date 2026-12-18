@@ -154,6 +154,7 @@ test("APP_CATALOG defines starter vs catalog defaults, plugin mappings, and perm
     "billing.paymentTermsNote",
     "broadcasts.defaultFromName",
     "calendar.defaultTimeZone",
+    "capture.defaultConfirmationFromName",
     "crm.defaultCurrency",
     "documents.defaultVisibility",
     "github.defaultOwner",
@@ -241,6 +242,11 @@ test("broadcasts safeDefault validation accepts valid defaults and rejects non-s
   assert.doesNotThrow(() => {
     validateSafeDefaultValue("broadcasts", "defaultFromName", "Updates Team");
     validateSafeDefaultValue("broadcasts", "defaultFromName", "Product Updates");
+    validateSafeDefaultValue("capture", "defaultConfirmationFromName", "Orderly Edge");
+    validateSafeDefaultsInput({
+      appId: "capture",
+      defaults: { defaultConfirmationFromName: "Orderly Edge" },
+    });
     validateSafeDefaultsInput({
       appId: "broadcasts",
       defaults: { defaultFromName: "Updates Team" },

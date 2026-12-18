@@ -3,6 +3,7 @@ import {
   BulkEmailMessage,
   EmailBulkPort,
   PLUGIN_API_VERSION,
+  formatEmailFromHeader,
   type BulkRecipientOutcome,
   type EmailBulk,
 } from "@owneverything/contracts";
@@ -114,7 +115,7 @@ export function createResendEmailBulk(
         const textBody = recipient.text ?? message.text;
         const htmlBody = recipient.html ?? message.html;
         return {
-          from: message.from,
+          from: formatEmailFromHeader(message.from, message.fromName),
           to: [recipient.to],
           subject: message.subject,
           text: textBody,

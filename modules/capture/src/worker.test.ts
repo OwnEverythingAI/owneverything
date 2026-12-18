@@ -36,6 +36,7 @@ test(
     const sentEmails: Array<{
       to: string;
       senderAddress: string;
+      fromName: string | null;
       subject: string;
       text: string;
       html?: string | undefined;
@@ -73,6 +74,7 @@ test(
             sentEmails.push({
               to: input.to,
               senderAddress: input.senderAddress,
+              fromName: input.fromName ?? null,
               subject: input.subject,
               text: input.text,
               html: input.html,
@@ -108,7 +110,10 @@ test(
       await platform.db
         .update(workspaceApps)
         .set({
-          configJson: { defaultConfirmationFrom: "confirm@example.test" },
+          configJson: {
+            defaultConfirmationFrom: "confirm@example.test",
+            defaultConfirmationFromName: "Acme Capture",
+          },
           configuredAt: new Date(),
         })
         .where(
@@ -220,6 +225,7 @@ test(
       });
       assert.equal(worked, true);
       assert.equal(sentEmails.length, 1);
+      assert.equal(sentEmails[0]!.fromName, "Acme Capture");
       assert.ok(sentEmails[0]!.confirmUrl.startsWith(`${TEST_BASE_URL}/p/f/newsletter/confirm?token=`));
       assert.equal(
         await loop.nextWakeAt!({

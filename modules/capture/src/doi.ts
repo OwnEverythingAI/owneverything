@@ -345,6 +345,7 @@ export function registerDoiActionsAndWorker(params: {
           formSlug: form.slug,
           emailNormalized: candidate.emailNormalized,
           senderAddress: parsedSender.data,
+          fromName: appConfig.defaultConfirmationFromName,
           subject,
           bodyText,
           expiresUnix: Math.floor(candidate.expiresAt.getTime() / 1000),
@@ -608,6 +609,7 @@ export function registerDoiActionsAndWorker(params: {
           {
             organizationId: workerCtx.organizationId,
             senderAddress: item.senderAddress,
+            ...(item.fromName ? { fromName: item.fromName } : {}),
             to: item.emailNormalized,
             subject: item.subject,
             text,

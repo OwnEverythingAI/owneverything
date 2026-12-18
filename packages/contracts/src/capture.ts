@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EmailAddress } from "./email.ts";
+import { EmailAddress, EmailDisplayName } from "./email.ts";
 import { defineEvent } from "./events.ts";
 
 const CaptureRecordId = z.uuid();
@@ -420,6 +420,7 @@ export const ClaimCaptureDoiResult = z.strictObject({
       formSlug: CaptureFormSlug,
       emailNormalized: EmailAddress,
       senderAddress: EmailAddress,
+      fromName: EmailDisplayName.nullable().optional(),
       subject: z.string(),
       bodyText: z.string(),
       expiresUnix: z.number().int().positive(),

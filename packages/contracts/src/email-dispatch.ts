@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EmailAddress } from "./email.ts";
+import { EmailAddress, EmailDisplayName } from "./email.ts";
 import { definePort } from "./ports.ts";
 
 /**
@@ -42,6 +42,7 @@ export type EmailDispatchCheckInput = z.infer<typeof EmailDispatchCheckInput>;
 export const EmailDispatchTransactionalInput = z.strictObject({
   organizationId: z.string().min(1).max(200),
   senderAddress: EmailAddress,
+  fromName: EmailDisplayName.nullable().optional(),
   to: EmailAddress,
   replyTo: EmailAddress.optional(),
   subject: z.string().min(1).max(998).regex(/^[^\r\n]*$/, "Use a single line"),
@@ -73,6 +74,7 @@ export interface CoreEmailDispatch {
     input: {
       organizationId: string;
       senderAddress: string;
+      fromName?: string | null;
       to: string;
       replyTo?: string;
       subject: string;

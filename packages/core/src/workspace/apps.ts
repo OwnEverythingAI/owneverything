@@ -598,7 +598,8 @@ export function validateSafeDefaultValue(
       }
       return;
     }
-    case "broadcasts.defaultFromName": {
+    case "broadcasts.defaultFromName":
+    case "capture.defaultConfirmationFromName": {
       const trimmed = value.trim();
       if (
         trimmed.length < 1 ||
@@ -607,7 +608,7 @@ export function validateSafeDefaultValue(
       ) {
         throw new ActionError(
           "INVALID_INPUT",
-          'Safe default "defaultFromName" must be a single-line display name between 1 and 120 characters without angle brackets or "@"',
+          `Safe default "${key}" must be a single-line display name between 1 and 120 characters without angle brackets or "@"`,
         );
       }
       return;

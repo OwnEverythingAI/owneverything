@@ -15,6 +15,7 @@ import {
 import { z } from "zod";
 import {
   EmailAddress,
+  EmailDisplayName,
   EmailSendReceipt,
   OutboundEmail,
   type SegmentedRecipientCandidate,
@@ -126,6 +127,7 @@ export const DeliveryBatchClaim = z.strictObject({
   broadcastSenderId: z.uuid().nullable(),
   coreEmailSenderId: z.uuid().nullable(),
   fromEmail: z.string(),
+  fromName: EmailDisplayName.nullable().optional(),
   replyToEmail: z.string().nullable(),
   subjectTemplate: z.string(),
   renderedSubject: z.string(),
@@ -759,6 +761,7 @@ export function installBroadcastsWorkerActions(
     | {
         ok: true;
         fromEmail: string;
+        fromName: string | null;
         replyToEmail: string | null;
         sender: SenderRow | null;
         coreSenderId: string | null;
@@ -863,9 +866,16 @@ export function installBroadcastsWorkerActions(
       };
     }
 
+    const rawFromName = campaign.fromName ?? settings.defaultFromName;
+    const parsedFromName = rawFromName
+      ? EmailDisplayName.safeParse(rawFromName)
+      : null;
+    const fromName = parsedFromName?.success ? parsedFromName.data : null;
+
     return {
       ok: true,
       fromEmail: senderCtx.fromEmail,
+      fromName,
       replyToEmail: senderCtx.replyToEmail,
       sender: senderCtx.sender,
       coreSenderId: senderCtx.coreSenderId,
@@ -967,7 +977,12 @@ export function installBroadcastsWorkerActions(
     delivery: DeliveryRow,
     ctx: ActionContext,
   ): Promise<
-    | { ok: true; fromEmail: string; replyToEmail: string | null }
+    | {
+        ok: true;
+        fromEmail: string;
+        fromName: string | null;
+        replyToEmail: string | null;
+      }
     | {
         ok: false;
         outcome: "suppressed" | "blocked" | "requeue";
@@ -1017,6 +1032,7 @@ export function installBroadcastsWorkerActions(
     return {
       ok: true,
       fromEmail: campaignCheck.fromEmail,
+      fromName: campaignCheck.fromName,
       replyToEmail: campaignCheck.replyToEmail,
     };
   }
@@ -1938,6 +1954,7 @@ export function installBroadcastsWorkerActions(
       };
       const parsed = OutboundEmail.safeParse({
         from: check.fromEmail,
+        ...(check.fromName ? { fromName: check.fromName } : {}),
         to: row.email,
         ...(check.replyToEmail ? { replyTo: check.replyToEmail } : {}),
         subject: rendered.subject,
@@ -2353,6 +2370,7 @@ export function installBroadcastsWorkerActions(
               broadcastSenderId: campaignCheck.sender?.id ?? null,
               coreEmailSenderId: campaignCheck.coreSenderId,
               fromEmail: campaignCheck.fromEmail,
+              fromName: campaignCheck.fromName,
               replyToEmail: campaignCheck.replyToEmail,
               subjectTemplate: campaign.subject,
               renderedSubject: firstRenderedSubject,
@@ -2878,6 +2896,7 @@ export async function runBroadcastsDeliveryOnce(
       credentials,
       message: {
         from: batch.fromEmail,
+        ...(batch.fromName ? { fromName: batch.fromName } : {}),
         ...(batch.replyToEmail ? { replyTo: batch.replyToEmail } : {}),
         subject: batch.renderedSubject,
         text: bulkRecipients[0]!.text,

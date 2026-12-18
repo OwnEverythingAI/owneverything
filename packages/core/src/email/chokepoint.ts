@@ -291,6 +291,7 @@ function computeDispatchPayloadFingerprint(payload: {
   recipientNormalized: string;
   mailLane: MailLane;
   fromAddress: string;
+  fromName?: string | null | undefined;
   subject: string;
   text?: string | undefined;
   html?: string | undefined;
@@ -305,6 +306,7 @@ function computeDispatchPayloadFingerprint(payload: {
         recipientNormalized: payload.recipientNormalized,
         mailLane: payload.mailLane,
         fromAddress: extractNormalizedEmailAddress(payload.fromAddress).address,
+        ...(payload.fromName ? { fromName: payload.fromName } : {}),
         subject: payload.subject,
         text: payload.text ?? "",
         html: payload.html ?? null,
@@ -688,6 +690,7 @@ async function runSingleTwoTxDispatch(
   options: DispatchCommonOptions & {
     transport: EmailTransportKind;
     fromAddress: string;
+    fromName?: string | null;
     to: string;
     subject: string;
     text: string;
@@ -801,6 +804,7 @@ async function runSingleTwoTxDispatch(
         recipientNormalized,
         mailLane: effectiveLane,
         fromAddress: options.fromAddress,
+        ...(options.fromName ? { fromName: options.fromName } : {}),
         subject: options.subject,
         text: options.text,
         ...(options.html !== undefined ? { html: options.html } : {}),
@@ -1365,6 +1369,7 @@ export async function dispatchOutboundEmail(
     ...input,
     transport: "email.outbound",
     fromAddress: input.senderAddress ?? message.from,
+    ...(message.fromName ? { fromName: message.fromName } : {}),
     to: message.to,
     subject: message.subject,
     text: message.text,
@@ -1712,6 +1717,7 @@ export async function dispatchBulkEmail(
           recipientNormalized: recipientAddr,
           mailLane: batchLane,
           fromAddress: message.from,
+          ...(message.fromName ? { fromName: message.fromName } : {}),
           subject: message.subject,
           text: effectiveText,
           ...(effectiveHtml !== undefined ? { html: effectiveHtml } : {}),
