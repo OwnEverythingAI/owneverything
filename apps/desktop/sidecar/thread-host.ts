@@ -27,6 +27,7 @@ import type {
   ThreadEvent,
   ThreadInteraction,
   ThreadMessage,
+  ThreadNotificationEvent,
   ThreadRecord,
   ThreadSearchHit,
   ThreadSnapshot,
@@ -57,6 +58,8 @@ export class SidecarRpcError extends Error {
 }
 
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const SAFE_PAIRED_THREAD_ID_RE =
+  /^paired-(?:schedule|schedule-run|agent):[A-Za-z0-9._-]+$/;
 
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 export const MAX_ATTACHMENT_BASE64_CHARS = 7_200_000;
@@ -164,6 +167,21 @@ export function assertSafePathSegment(
   return segment;
 }
 
+export function assertSafeThreadId(threadId: string): string {
+  if (
+    typeof threadId === "string" &&
+    SAFE_PAIRED_THREAD_ID_RE.test(threadId) &&
+    !threadId.includes("..")
+  ) {
+    return threadId;
+  }
+  return assertSafePathSegment(threadId, "threadId");
+}
+
+function toSafeThreadScratchDirName(threadId: string): string {
+  return assertSafeThreadId(threadId).replaceAll(":", "_");
+}
+
 function clampRestrictedTier(decision: TierDecision | undefined): TierDecision {
   return decision === "deny" ? "deny" : "confirm";
 }
@@ -232,6 +250,47 @@ export function computeReceiptLookupHashes(
     receiptId: `r:${digest}`,
     retryKeyHash: digest.slice(0, 12),
   };
+}
+
+export function computeAgentReceiptKey(
+  agentId: string,
+  retryKey: string,
+  runId?: string,
+): string {
+  const agent = shortHash(agentId);
+  return runId === undefined
+    ? `mcp:${agent}:${retryKey}`
+    : `mcp:${agent}:run:${shortHash(runId)}:${retryKey}`;
+}
+
+export function computeAgentReceiptLookupHashes(
+  agentId: string,
+  retryKey: string,
+  runId?: string,
+): {
+  readonly fullKey: string;
+  readonly receiptId: string;
+  readonly retryKeyHash: string;
+} {
+  const fullKey = computeAgentReceiptKey(agentId, retryKey, runId);
+  const digest = createHash("sha256").update(fullKey, "utf8").digest("hex");
+  return {
+    fullKey,
+    receiptId: `r:${digest}`,
+    retryKeyHash: digest.slice(0, 12),
+  };
+}
+
+export function sanitizeNotificationText(raw: string, maxLen = 140): string {
+  const redacted = raw
+    .replace(/\bBearer\s+[A-Za-z0-9._\-+=]+/gi, "Bearer [REDACTED]")
+    .replace(/\b(?:oe_user_|oe_run_|sk-)[A-Za-z0-9._\-]{4,}/g, "[REDACTED]")
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!redacted) return "";
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
 export function isValidProfileEnvironmentPair(
@@ -325,6 +384,7 @@ function buildConversationResumeSummary(
 export interface ThreadHostHooks {
   readonly onStreamDelta?: (delta: StreamDeltaPayload) => void;
   readonly onThreadEvent?: (event: ThreadEvent) => void;
+  readonly onThreadNotification?: (event: ThreadNotificationEvent) => void;
   readonly onThreadSubscriptionsRevoked?: (
     threadIds: readonly string[],
     workspaceConnectionId?: string,
@@ -397,6 +457,7 @@ interface ActiveTurnEntry {
   sessionId: string | null;
   releaseSlot?: (() => void) | undefined;
   readonly abortController: AbortController;
+  onInterrupt?: (() => Promise<void> | void) | undefined;
   hadOutputOrToolCall: boolean;
   resumedFromRemoteSessionId: string | null;
   resumeFallbackAttempted: boolean;
@@ -610,7 +671,7 @@ export class ThreadHost {
     threadId: string,
     createIfMissing: boolean,
   ): string | null {
-    const safeThreadId = assertSafePathSegment(threadId, "threadId");
+    const safeThreadId = toSafeThreadScratchDirName(threadId);
     const realScratchBase = this.#assertVerifiedScratchBase(createIfMissing);
     if (!realScratchBase) return null;
 
@@ -998,7 +1059,7 @@ export class ThreadHost {
   }
 
   #resolveScratchCwd(threadId: string): string {
-    const safeThreadId = assertSafePathSegment(threadId, "threadId");
+    const safeThreadId = toSafeThreadScratchDirName(threadId);
     const scratchRoot = path.resolve(this.#appDataDir, "scratch");
     const scratchDir = path.resolve(scratchRoot, safeThreadId);
     if (!scratchDir.startsWith(`${scratchRoot}${path.sep}`)) {
@@ -1083,7 +1144,12 @@ export class ThreadHost {
               this.#connectionRegistry!.reconcileToolReceipt(
                 t.workspaceConnectionId,
                 t.retryKey,
-                { actionPrefix: t.canonicalAction },
+                {
+                  actorKind: t.actorKind,
+                  agentId: t.agentId,
+                  runId: t.runId,
+                  actionPrefix: t.canonicalAction,
+                },
               )
           : undefined);
 
@@ -1817,6 +1883,407 @@ export class ThreadHost {
     }
   }
 
+  async #emitThreadNotification(params: {
+    readonly kind: ThreadNotificationEvent["kind"];
+    readonly thread: ThreadSummary;
+    readonly body: string;
+  }): Promise<void> {
+    if (!this.#hooks.onThreadNotification) return;
+    const conn = await this.#getConnectionForWorkspace(
+      params.thread.workspaceConnectionId,
+    ).catch(() => null);
+    const workspaceName = conn?.name || params.thread.workspaceConnectionId;
+    const safeTitle =
+      sanitizeNotificationText(params.thread.title, 80) || "OwnEverything";
+    const safeBody =
+      sanitizeNotificationText(params.body, 140) ||
+      (params.kind === "completed"
+        ? "Completed"
+        : params.kind === "attention"
+          ? "Needs your attention"
+          : "Failed");
+    this.#hooks.onThreadNotification({
+      kind: params.kind,
+      workspaceId: params.thread.workspaceConnectionId,
+      workspaceName,
+      threadId: params.thread.id,
+      title: safeTitle,
+      body: safeBody,
+    });
+  }
+
+  async findThreadByScheduleOrRun(
+    workspaceConnectionId: string,
+    params: {
+      readonly scheduleId?: string;
+      readonly threadKey?: string;
+      readonly scheduleRunId?: string;
+      readonly agentRunId?: string;
+    },
+  ): Promise<ThreadSummary | null> {
+    let conn: WorkspaceConnection | null = null;
+    if (this.#connectionRegistry) {
+      const live = this.#connectionRegistry.getConnection(workspaceConnectionId);
+      if (!live || live.status === "revoked") {
+        return null;
+      }
+      conn = live;
+    } else {
+      const stored = await this.#store.getConnection(workspaceConnectionId);
+      if (!stored || stored.status === "revoked") {
+        return null;
+      }
+      conn = stored;
+    }
+    if (!conn.installationId || !conn.memberId) {
+      return null;
+    }
+    return this.#store.findThreadByScheduleOrRun(workspaceConnectionId, {
+      ...params,
+      installationId: conn.installationId,
+      memberId: conn.memberId,
+    });
+  }
+
+  async ensureAutomationThread(params: {
+    readonly threadId: string;
+    readonly title: string;
+    readonly workspaceConnectionId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig: Record<string, unknown>;
+    readonly originKind: string;
+    readonly originRef: string | null;
+    readonly scheduleId?: string | null;
+    readonly scheduleRunId?: string | null;
+    readonly agentRunId?: string | null;
+    readonly threadKey?: string | null;
+  }): Promise<{ readonly thread: ThreadSummary; readonly created: boolean }> {
+    const id = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(id, async () => {
+      const conn = await this.#getConnectionForWorkspace(
+        params.workspaceConnectionId,
+      );
+      if (
+        this.#connectionRegistry &&
+        (!conn ||
+          conn.status === "revoked" ||
+          !conn.installationId ||
+          !conn.memberId)
+      ) {
+        throw new SidecarRpcError(
+          "PRINCIPAL_MISMATCH",
+          `Workspace connection '${params.workspaceConnectionId}' is unavailable`,
+        );
+      }
+
+      const existing = await this.#store.getThread(id);
+      if (existing) {
+        await this.#assertThreadPrincipalAccess(
+          id,
+          existing.workspaceConnectionId,
+        );
+        const updated = await this.#store.updateThreadRunMetadata({
+          threadId: id,
+          originKind: params.originKind,
+          originRef: params.originRef,
+          ...(params.scheduleId !== undefined
+            ? { scheduleId: params.scheduleId }
+            : {}),
+          ...(params.scheduleRunId !== undefined
+            ? { scheduleRunId: params.scheduleRunId }
+            : {}),
+          ...(params.agentRunId !== undefined
+            ? { agentRunId: params.agentRunId }
+            : {}),
+          ...(params.threadKey !== undefined
+            ? { threadKey: params.threadKey }
+            : {}),
+        });
+        this.#threadConnections.set(id, updated.workspaceConnectionId);
+        return { thread: updated, created: false };
+      }
+
+      const created = await this.#store.createThread({
+        id,
+        title: params.title.trim() || "Automation run",
+        workspaceConnectionId: params.workspaceConnectionId,
+        executionPolicy: params.executionPolicy,
+        environmentKind: params.environmentKind,
+        environmentConfig: params.environmentConfig,
+        originKind: params.originKind,
+        originRef: params.originRef,
+        scheduleId: params.scheduleId ?? null,
+        scheduleRunId: params.scheduleRunId ?? null,
+        agentRunId: params.agentRunId ?? null,
+        threadKey: params.threadKey ?? null,
+        connection: conn,
+      });
+      this.#threadConnections.set(id, params.workspaceConnectionId);
+      this.#emitThreadEvent(created.event);
+      return { thread: created.thread, created: true };
+    });
+  }
+
+  async beginProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly prompt: string;
+    readonly principalKind?: string;
+    readonly triggerKind?: string;
+    readonly onInterrupt?: (() => Promise<void> | void) | undefined;
+  }): Promise<{ readonly abortController: AbortController; readonly acceptedSeq: number }> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      await this.#assertThreadPrincipalAccess(threadId);
+      const accepted = await this.#store.acceptTurn({
+        threadId,
+        turnId: params.turnId,
+        userMessageId: `msg-${params.turnId}`,
+        text: params.prompt,
+        attachments: [],
+        providerSessionId: null,
+        principalKind: params.principalKind ?? "automation",
+        triggerKind: params.triggerKind ?? "scheduled",
+      });
+      this.#emitThreadEvent(accepted.event);
+
+      const started = await this.#store.updateTurnStatus({
+        turnId: params.turnId,
+        threadId,
+        status: "running",
+        eventKind: "turn_started",
+        eventPayload: { turnId: params.turnId },
+      });
+      if (started.event) {
+        this.#emitThreadEvent(started.event);
+      }
+
+      const abortController = new AbortController();
+      this.#markTurnActive(params.turnId, threadId, null, abortController);
+      const entry = this.#activeTurns.get(params.turnId);
+      if (entry) {
+        entry.onInterrupt = params.onInterrupt;
+      }
+      return { abortController, acceptedSeq: accepted.event.seq };
+    });
+  }
+
+  async resumeProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly onInterrupt?: (() => Promise<void> | void) | undefined;
+  }): Promise<{ readonly abortController: AbortController; readonly resumed: boolean }> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      await this.#assertThreadPrincipalAccess(threadId);
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (
+        !turn ||
+        (turn.status !== "waiting_interaction" &&
+          turn.status !== "running" &&
+          turn.status !== "accepted")
+      ) {
+        const aborted = new AbortController();
+        aborted.abort();
+        return { abortController: aborted, resumed: false };
+      }
+
+      if (turn.status !== "running") {
+        const resumed = await this.#store.updateTurnStatus({
+          turnId: params.turnId,
+          threadId,
+          status: "running",
+          eventKind: "turn_resumed",
+          eventPayload: { turnId: params.turnId },
+        });
+        if (resumed.event) {
+          this.#emitThreadEvent(resumed.event);
+        }
+      }
+
+      const abortController = new AbortController();
+      this.#markTurnActive(params.turnId, threadId, null, abortController);
+      const entry = this.#activeTurns.get(params.turnId);
+      if (entry) {
+        entry.onInterrupt = params.onInterrupt;
+      }
+      return { abortController, resumed: true };
+    });
+  }
+
+  async appendProjectedOutput(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly text?: string;
+    readonly toolSummary?: {
+      readonly id?: string;
+      readonly text: string;
+      readonly metadata?: Record<string, unknown>;
+    };
+  }): Promise<void> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (!turn || turn.status === "interrupted") {
+        return;
+      }
+
+      if (params.toolSummary) {
+        const msgId = params.toolSummary.id ?? `msg-${randomUUID()}`;
+        await this.#store.upsertMessage({
+          id: msgId,
+          threadId,
+          turnId: params.turnId,
+          role: "tool_summary",
+          content: {
+            text: params.toolSummary.text,
+            ...(params.toolSummary.metadata ?? {}),
+          },
+          finalized: true,
+        });
+        const ev = await this.#store.appendThreadEvent({
+          threadId,
+          turnId: params.turnId,
+          kind: "tool_summary",
+          payload: {
+            turnId: params.turnId,
+            messageId: msgId,
+            text: params.toolSummary.text,
+            ...(params.toolSummary.metadata ?? {}),
+          },
+        });
+        this.#emitThreadEvent(ev);
+      }
+
+      if (params.text && params.text.length > 0) {
+        const buf = this.#getOrCreateStreamBuffer(threadId, params.turnId);
+        buf.accumulatedText += params.text;
+        buf.pendingDelta += params.text;
+        buf.pendingReasoning = false;
+        await this.#flushStreamBuffer(threadId, false);
+      }
+    });
+  }
+
+  async finishProjectedTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly status:
+      | "completed"
+      | "failed"
+      | "waiting_interaction"
+      | "unknown_outcome";
+    readonly finalText?: string;
+    readonly errorCode?: string | null;
+    readonly errorMessage?: string | null;
+  }): Promise<void> {
+    const threadId = assertSafeThreadId(params.threadId);
+    return this.#enqueueThread(threadId, async () => {
+      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const turn = snapshot.turns.find((t) => t.id === params.turnId);
+      if (
+        !turn ||
+        turn.status === "interrupted" ||
+        turn.status === "completed" ||
+        turn.status === "failed" ||
+        turn.status === "unknown_outcome"
+      ) {
+        this.#markTurnInactive(params.turnId);
+        const staleBuf = this.#streamBuffers.get(threadId);
+        if (staleBuf?.turnId === params.turnId) {
+          if (staleBuf.timer) clearTimeout(staleBuf.timer);
+          this.#streamBuffers.delete(threadId);
+        }
+        return;
+      }
+
+      if (params.status === "waiting_interaction") {
+        await this.#flushStreamBuffer(threadId, false);
+        const res = await this.#store.updateTurnStatus({
+          turnId: params.turnId,
+          threadId,
+          status: "waiting_interaction",
+          eventKind: "turn_waiting",
+          eventPayload: { turnId: params.turnId },
+        });
+        this.#markTurnInactive(params.turnId);
+        if (res.event) {
+          this.#emitThreadEvent(res.event);
+        }
+        await this.#emitThreadNotification({
+          kind: "attention",
+          thread: snapshot.thread,
+          body: "Waiting for approval",
+        });
+        return;
+      }
+
+      const existingBuf = this.#streamBuffers.get(threadId);
+      if (existingBuf && existingBuf.turnId === params.turnId) {
+        if (params.finalText && existingBuf.accumulatedText.length === 0) {
+          existingBuf.accumulatedText = params.finalText;
+          existingBuf.pendingDelta = params.finalText;
+        }
+        await this.#flushStreamBuffer(threadId, true);
+      } else if (params.finalText && params.finalText.length > 0) {
+        const messageId = `msg-${randomUUID()}`;
+        await this.#store.upsertMessage({
+          id: messageId,
+          threadId,
+          turnId: params.turnId,
+          role: "assistant",
+          content: { text: params.finalText },
+          finalized: true,
+        });
+        this.#hooks.onStreamDelta?.({
+          threadId,
+          turnId: params.turnId,
+          messageId,
+          delta: params.finalText,
+          fullText: params.finalText,
+        });
+      }
+
+      const eventKind =
+        params.status === "completed"
+          ? "turn_completed"
+          : params.status === "unknown_outcome"
+            ? "turn_unknown_outcome"
+            : "turn_failed";
+      const res = await this.#store.updateTurnStatus({
+        turnId: params.turnId,
+        threadId,
+        status: params.status,
+        errorCode: params.errorCode ?? null,
+        errorMessage: params.errorMessage ?? null,
+        eventKind,
+        eventPayload: {
+          turnId: params.turnId,
+          ...(params.errorCode ? { errorCode: params.errorCode } : {}),
+          ...(params.errorMessage ? { errorMessage: params.errorMessage } : {}),
+        },
+      });
+      this.#markTurnInactive(params.turnId);
+      if (res.event) {
+        this.#emitThreadEvent(res.event);
+      }
+
+      await this.#emitThreadNotification({
+        kind: params.status === "completed" ? "completed" : "failed",
+        thread: snapshot.thread,
+        body:
+          params.status === "completed"
+            ? params.finalText || "Run completed"
+            : params.errorMessage || "Run failed",
+      });
+
+      await this.#dispatchNextQueuedInput(threadId);
+    });
+  }
+
   async syncResolvedWorkspaceApproval(params: {
     readonly workspaceId: string;
     readonly approvalId: string;
@@ -2008,8 +2475,14 @@ export class ThreadHost {
       );
     }
 
+    const nonInteractivePresets = new Set(["script", "ollama", "openclaw"]);
+    const candidateProviderId = params.providerId ?? thread.providerId;
     const providerId =
-      params.providerId ?? thread.providerId ?? this.#defaultProviderId;
+      candidateProviderId &&
+      (!nonInteractivePresets.has(candidateProviderId) ||
+        this.#drivers.has(candidateProviderId))
+        ? candidateProviderId
+        : this.#defaultProviderId;
     const driver = this.#getDriverOrThrow(providerId);
     if (
       !driver.capabilities.supportedProfiles.includes(
@@ -2886,6 +3359,16 @@ export class ThreadHost {
           transitionTurnToWaiting: true,
         });
         this.#emitThreadEvent(created.event);
+        const snapForNotice = await this.#store
+          .getThread(threadId)
+          .catch(() => null);
+        if (snapForNotice) {
+          await this.#emitThreadNotification({
+            kind: "attention",
+            thread: snapForNotice,
+            body: event.title,
+          });
+        }
         return;
       }
 
@@ -2938,6 +3421,17 @@ export class ThreadHost {
         });
         this.#markTurnInactive(event.turnId);
         if (res.event) this.#emitThreadEvent(res.event);
+        if (
+          snapshot.thread.originKind === "automation" ||
+          snapshot.thread.originKind === "schedule" ||
+          snapshot.thread.originKind === "agent_run"
+        ) {
+          await this.#emitThreadNotification({
+            kind: "completed",
+            thread: snapshot.thread,
+            body: event.finalText ?? "Completed",
+          });
+        }
         await this.#dispatchNextQueuedInput(threadId);
         return;
       }
@@ -3062,6 +3556,11 @@ export class ThreadHost {
         });
         this.#markTurnInactive(event.turnId);
         if (res.event) this.#emitThreadEvent(res.event);
+        await this.#emitThreadNotification({
+          kind: "failed",
+          thread: snapshot.thread,
+          body: event.errorMessage || "Turn failed",
+        });
         return;
       }
 
@@ -3195,6 +3694,14 @@ export class ThreadHost {
       });
       this.#markTurnInactive(activeTurn.id);
       if (res.event) this.#emitThreadEvent(res.event);
+
+      if (activeEntry?.onInterrupt) {
+        try {
+          await activeEntry.onInterrupt();
+        } catch {
+          // best-effort cleanup for projected runner child processes
+        }
+      }
 
       if (session) {
         await session.handle.interrupt().catch(() => {});

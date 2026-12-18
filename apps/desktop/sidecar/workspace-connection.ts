@@ -1,6 +1,9 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { ThreadStore } from "./store/thread-store.ts";
-import { computeReceiptLookupHashes } from "./thread-host.ts";
+import {
+  computeAgentReceiptLookupHashes,
+  computeReceiptLookupHashes,
+} from "./thread-host.ts";
 import type {
   WorkspaceConnection,
   WorkspaceConnectionStatus,
@@ -291,6 +294,14 @@ export class WorkspaceConnectionRegistry {
       return null;
     }
     return entry.client;
+  }
+
+  getToken(connectionId: string): string | null {
+    const entry = this.#entries.get(connectionId);
+    if (!entry || entry.record.status !== "connected") {
+      return null;
+    }
+    return entry.token;
   }
 
   isPrincipalActive(params: {
@@ -963,6 +974,9 @@ export class WorkspaceConnectionRegistry {
     connectionId: string,
     retryKey: string,
     options?: {
+      readonly actorKind?: "user" | "agent" | undefined;
+      readonly agentId?: string | null | undefined;
+      readonly runId?: string | null | undefined;
       readonly actionPrefix?: string | undefined;
       readonly maxPages?: number | undefined;
     },
@@ -974,20 +988,43 @@ export class WorkspaceConnectionRegistry {
         errorMessage: `Workspace connection "${connectionId}" is unavailable for receipt reconciliation`,
       };
     }
-    const { memberId, tokenId } = entry.record;
-    if (!memberId || !tokenId) {
-      return {
-        status: "unknown_outcome",
-        errorMessage:
-          "Missing memberId or tokenId required to compute Personal AI receipt hash",
-      };
+
+    const isAgentActor = options?.actorKind === "agent";
+    let lookup: {
+      readonly receiptId: string;
+      readonly retryKeyHash: string;
+    };
+    let auditActorKind: "user" | "agent";
+    let auditActorId: string;
+
+    if (isAgentActor) {
+      const agentId = options?.agentId?.trim() ?? "";
+      const runId = options?.runId?.trim() ?? "";
+      if (!agentId || !runId) {
+        return {
+          status: "unknown_outcome",
+          errorMessage:
+            "Missing agentId or runId required to compute paired agent receipt hash",
+        };
+      }
+      lookup = computeAgentReceiptLookupHashes(agentId, retryKey, runId);
+      auditActorKind = "agent";
+      auditActorId = agentId;
+    } else {
+      const { memberId, tokenId } = entry.record;
+      if (!memberId || !tokenId) {
+        return {
+          status: "unknown_outcome",
+          errorMessage:
+            "Missing memberId or tokenId required to compute Personal AI receipt hash",
+        };
+      }
+      lookup = computeReceiptLookupHashes(memberId, tokenId, retryKey);
+      auditActorKind = "user";
+      auditActorId = memberId;
     }
 
-    const { receiptId, retryKeyHash } = computeReceiptLookupHashes(
-      memberId,
-      tokenId,
-      retryKey,
-    );
+    const { receiptId, retryKeyHash } = lookup;
     const maxPages = Math.max(1, options?.maxPages ?? 3);
     let cursor: string | undefined;
 
@@ -1005,8 +1042,9 @@ export class WorkspaceConnectionRegistry {
       };
       try {
         page = await entry.client.callAction("workspace.audit.list", {
-          actorKind: "user",
-          actorId: memberId,
+          actorKind: auditActorKind,
+          actorId: auditActorId,
+          ...(isAgentActor && options?.runId ? { runId: options.runId } : {}),
           limit: 100,
           ...(options?.actionPrefix
             ? { actionPrefix: options.actionPrefix }

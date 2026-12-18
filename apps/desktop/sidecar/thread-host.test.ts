@@ -22,10 +22,15 @@ import {
   ThreadHost,
   assertSafePathSegment,
   clampExecutionPolicy,
+  computeAgentReceiptLookupHashes,
   computePersonalReceiptKey,
   computeReceiptLookupHashes,
 } from "./thread-host.ts";
-import type { StreamDeltaPayload, ThreadEvent } from "./types.ts";
+import type {
+  StreamDeltaPayload,
+  ThreadEvent,
+  ThreadNotificationEvent,
+} from "./types.ts";
 import { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 
 const tempDirs: string[] = [];
@@ -2654,6 +2659,249 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
       }
     } finally {
       await host.close();
+      await store.close();
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((r) => mockServer.close(() => r()));
+    }
+  });
+
+  it("supports Phase 4 projected automation turns, script/ollama preset follow-ups, interrupt hooks, sanitized notifications, and oe_run_ receipt reconciliation", async () => {
+    const appDataDir = makeTempDir("oe-th-p4-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const auditCalls: Array<Record<string, unknown>> = [];
+    let expectedAuditReceiptId = "";
+
+    const mockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        action?: string;
+        input?: Record<string, unknown>;
+      };
+      if (req.url === "/api/actions") {
+        if (body.action === "workspace.member.whoami") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                memberId: "alice-p4",
+                memberRole: "owner",
+                tokenId: "tok-alice-p4",
+              },
+            }),
+          );
+          return;
+        }
+        if (body.action === "workspace.audit.list") {
+          auditCalls.push(body.input ?? {});
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                rows:
+                  body.input?.["actorKind"] === "agent"
+                    ? [
+                        {
+                          id: expectedAuditReceiptId,
+                          action: "crm.deal.update",
+                          at: new Date().toISOString(),
+                          outcome: "ok",
+                          records: [],
+                        },
+                      ]
+                    : [],
+                next: null,
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
+    const port = (mockServer.address() as { port: number }).port;
+
+    const store = await ThreadStore.open({ dbPath });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const notifications: ThreadNotificationEvent[] = [];
+    const events: ThreadEvent[] = [];
+
+    try {
+      await registry.connectPaired({
+        id: "ws-p4",
+        name: "Phase 4 WS",
+        baseUrl: `http://127.0.0.1:${port}`,
+        token: "oe_user_alice_p4",
+        installationId: "inst-p4",
+        memberId: "alice-p4",
+        tokenId: "tok-alice-p4",
+      });
+
+      const host = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [new FakeDriver({ chunkDelayMs: 5 })],
+        defaultProviderId: "fake",
+        connectionRegistry: registry,
+        hooks: {
+          onThreadEvent: (e) => events.push(e),
+          onThreadNotification: (n) => notifications.push(n),
+        },
+      });
+
+      // 1. ensureAutomationThread accepts non-registry presets ("script", "ollama") cleanly and allows interactive sendTurn follow-up
+      const { thread: scriptThread } = await host.ensureAutomationThread({
+        threadId: "paired-schedule:script-1",
+        title: "Nightly Script",
+        workspaceConnectionId: "ws-p4",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "deny",
+            destructive: "deny",
+            admin: "deny",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: { preset: "script", providerId: "script" },
+        originKind: "automation",
+        originRef: "Nightly Script",
+        scheduleId: "sched-script-1",
+        scheduleRunId: "srun-script-1",
+        threadKey: "schedule:sched-script-1",
+      });
+      assert.equal(scriptThread.providerId, "script");
+
+      // 2. Projected turn pause -> resume without PK collision + notification secret redaction + length clamp
+      await host.beginProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-1",
+        prompt: "Execute pipeline",
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+      await host.appendProjectedOutput({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-1",
+        toolSummary: { text: "Step 1 ok", metadata: { kind: "script" } },
+      });
+      await host.finishProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-1",
+        status: "waiting_interaction",
+      });
+
+      // Resumed turn uses same turnId cleanly and finishes with redacted summary
+      const resumed = await host.resumeProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-1",
+      });
+      assert.equal(resumed.resumed, true);
+      await host.finishProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-1",
+        status: "completed",
+        finalText: `Done with Bearer secret_tok_abc123 and oe_run_supersecret999 and ${"x".repeat(200)}`,
+      });
+
+      const compNotif = notifications.find((n) => n.kind === "completed");
+      assert.ok(compNotif);
+      assert.ok(compNotif.body.length <= 140);
+      assert.ok(!compNotif.body.includes("secret_tok_abc123"));
+      assert.ok(!compNotif.body.includes("oe_run_supersecret999"));
+      assert.match(compNotif.body, /\[REDACTED\]/);
+
+      // Manual follow-up on a "script" automation thread falls back to default interactive driver cleanly
+      await host.sendTurn({
+        threadId: scriptThread.id,
+        text: "[chunks:Follow-up ok]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(scriptThread.id);
+        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+      });
+
+      // 3. Interrupt hook fires on projected turn and finishProjectedTurn never overwrites interrupted status
+      let interruptCalled = false;
+      await host.beginProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-int",
+        prompt: "Long script",
+        onInterrupt: () => {
+          interruptCalled = true;
+        },
+      });
+      await host.interrupt(scriptThread.id);
+      assert.equal(interruptCalled, true);
+      await host.finishProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-int",
+        status: "completed",
+        finalText: "Should not overwrite interrupted",
+      });
+      const snapAfterInt = await host.getThreadSnapshot(scriptThread.id);
+      assert.equal(
+        snapAfterInt.turns.find((t) => t.id === "turn-proj-int")?.status,
+        "interrupted",
+      );
+
+      // 4. Boot reconciliation of dispatched oe_run_ execution uses agentReceiptKey (mcp:<agentHash>:run:<runHash>:<retryKey>)
+      const retryKey = "rk-agent-reconcile-1";
+      expectedAuditReceiptId = computeAgentReceiptLookupHashes(
+        "agent-p4-rec",
+        retryKey,
+        "arun-rec-1",
+      ).receiptId;
+      await host.ensureAutomationThread({
+        threadId: "paired-agent:arun-rec-1",
+        title: "Agent Reconcile",
+        workspaceConnectionId: "ws-p4",
+        executionPolicy: scriptThread.executionPolicy,
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "agent_run",
+        originRef: "agent-p4-rec",
+        agentRunId: "arun-rec-1",
+      });
+      await store.acceptTurn({
+        threadId: "paired-agent:arun-rec-1",
+        turnId: "turn-arun-rec-1",
+        userMessageId: "msg-rec-u",
+        text: "Run",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "agent_run",
+      });
+      await store.logToolIntent({
+        id: "te-rec-agent-1",
+        threadId: "paired-agent:arun-rec-1",
+        turnId: "turn-arun-rec-1",
+        workspaceConnectionId: "ws-p4",
+        canonicalAction: "crm.deal.update",
+        viaTool: "crm_deal_update",
+        riskTier: "internal_write",
+        retryKey,
+        inputSummary: { id: "d-rec" },
+        status: "dispatched",
+        actorKind: "agent",
+        agentId: "agent-p4-rec",
+        runId: "arun-rec-1",
+      });
+      await host.reconcileOnBoot();
+      const recSnap = await host.getThreadSnapshot("paired-agent:arun-rec-1");
+      assert.equal(recSnap.toolExecutions[0]?.status, "succeeded");
+      assert.equal(auditCalls.length, 1);
+      assert.equal(auditCalls[0]?.["actorKind"], "agent");
+      assert.equal(auditCalls[0]?.["actorId"], "agent-p4-rec");
+      assert.equal(auditCalls[0]?.["runId"], "arun-rec-1");
+
+      await host.close();
+    } finally {
       await store.close();
       mockServer.closeAllConnections?.();
       await new Promise<void>((r) => mockServer.close(() => r()));

@@ -357,6 +357,12 @@ export class WorkspaceClient {
   #sseController: AbortController | null = null;
   #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   #stopped = false;
+  #streamHandlers:
+    | {
+        readonly onHint: (hint: InvalidationHint) => void;
+        readonly onStateChange?: (connected: boolean, error: string | null) => void;
+      }
+    | null = null;
 
   constructor(options: WorkspaceClientOptions) {
     this.workspaceId = options.workspaceId;
@@ -561,6 +567,7 @@ export class WorkspaceClient {
     readonly onStateChange?: (connected: boolean, error: string | null) => void;
   }): void {
     this.stopEventStream();
+    this.#streamHandlers = handlers;
     this.#stopped = false;
     let attempt = 0;
 
@@ -600,11 +607,13 @@ export class WorkspaceClient {
         );
 
         if (!res.ok || !res.body) {
-          handlers.onStateChange?.(
-            false,
-            `Event stream failed with HTTP ${res.status}`,
-          );
-          scheduleReconnect();
+          if (!this.#stopped && !controller.signal.aborted) {
+            handlers.onStateChange?.(
+              false,
+              `Event stream failed with HTTP ${res.status}`,
+            );
+            scheduleReconnect();
+          }
           return;
         }
 
@@ -634,7 +643,7 @@ export class WorkspaceClient {
         };
 
         try {
-          while (!this.#stopped) {
+          while (!this.#stopped && !controller.signal.aborted) {
             const { value, done } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
@@ -665,7 +674,7 @@ export class WorkspaceClient {
           reader.releaseLock();
         }
 
-        if (!this.#stopped) {
+        if (!this.#stopped && !controller.signal.aborted) {
           handlers.onStateChange?.(false, "Event stream disconnected");
           scheduleReconnect();
         }
@@ -679,6 +688,11 @@ export class WorkspaceClient {
     };
 
     void connect();
+  }
+
+  reconnectEventStream(): void {
+    if (!this.#streamHandlers) return;
+    this.startEventStream(this.#streamHandlers);
   }
 
   stopEventStream(): void {

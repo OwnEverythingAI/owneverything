@@ -432,6 +432,26 @@ const MIGRATIONS: ReadonlyArray<{
       SELECT thread_id, workspace_id, module, entity, record_id, label FROM thread_records;
     `,
   },
+  {
+    version: 5,
+    sql: `
+      ALTER TABLE threads ADD COLUMN schedule_id TEXT;
+      ALTER TABLE threads ADD COLUMN schedule_run_id TEXT;
+      ALTER TABLE threads ADD COLUMN agent_run_id TEXT;
+      ALTER TABLE threads ADD COLUMN thread_key TEXT;
+
+      ALTER TABLE tool_executions ADD COLUMN actor_kind TEXT NOT NULL DEFAULT 'user';
+      ALTER TABLE tool_executions ADD COLUMN agent_id TEXT;
+      ALTER TABLE tool_executions ADD COLUMN run_id TEXT;
+
+      CREATE INDEX IF NOT EXISTS idx_threads_schedule
+        ON threads(workspace_connection_id, schedule_id);
+      CREATE INDEX IF NOT EXISTS idx_threads_thread_key
+        ON threads(workspace_connection_id, thread_key);
+      CREATE INDEX IF NOT EXISTS idx_threads_agent_run
+        ON threads(workspace_connection_id, agent_run_id);
+    `,
+  },
 ];
 
 const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
@@ -721,6 +741,9 @@ function mapToolExecution(row: Record<string, unknown>): ToolExecution {
         : null,
     errorMessage:
       row["error_message"] != null ? String(row["error_message"]) : null,
+    actorKind: row["actor_kind"] === "agent" ? "agent" : "user",
+    agentId: row["agent_id"] != null ? String(row["agent_id"]) : null,
+    runId: row["run_id"] != null ? String(row["run_id"]) : null,
     createdAt: String(row["created_at"]),
     updatedAt: String(row["updated_at"]),
   };
@@ -997,6 +1020,11 @@ class SqliteWorkerEngine {
       environmentConfig: envConfig,
       originKind: String(row["origin_kind"]),
       originRef: row["origin_ref"] != null ? String(row["origin_ref"]) : null,
+      scheduleId: row["schedule_id"] != null ? String(row["schedule_id"]) : null,
+      scheduleRunId:
+        row["schedule_run_id"] != null ? String(row["schedule_run_id"]) : null,
+      agentRunId: row["agent_run_id"] != null ? String(row["agent_run_id"]) : null,
+      threadKey: row["thread_key"] != null ? String(row["thread_key"]) : null,
       createdAt: String(row["created_at"]),
       updatedAt: String(row["updated_at"]),
       status,
@@ -1097,6 +1125,10 @@ class SqliteWorkerEngine {
           environmentConfig: Record<string, unknown>;
           originKind: string;
           originRef: string | null;
+          scheduleId?: string | null;
+          scheduleRunId?: string | null;
+          agentRunId?: string | null;
+          threadKey?: string | null;
           section?: string;
           pinned?: boolean;
           connection?: WorkspaceConnection | null;
@@ -1106,8 +1138,8 @@ class SqliteWorkerEngine {
           this.#db
             .prepare(
               `INSERT INTO threads
-               (id, title, workspace_connection_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, created_at, updated_at)
-               VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               (id, title, workspace_connection_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, schedule_id, schedule_run_id, agent_run_id, thread_key, created_at, updated_at)
+               VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -1120,6 +1152,10 @@ class SqliteWorkerEngine {
               JSON.stringify(p.environmentConfig ?? {}),
               p.originKind,
               p.originRef ?? null,
+              p.scheduleId ?? null,
+              p.scheduleRunId ?? null,
+              p.agentRunId ?? null,
+              p.threadKey ?? null,
               ts,
               ts,
             );
@@ -1200,6 +1236,166 @@ class SqliteWorkerEngine {
         const row = this.#db
           .prepare("SELECT * FROM threads WHERE id = ?")
           .get(threadId) as Record<string, unknown> | undefined;
+        return row ? this.#buildThreadSummary(row) : null;
+      }
+
+      case "update_thread_run_metadata": {
+        const p = params as {
+          threadId: string;
+          originKind?: string;
+          originRef?: string | null;
+          scheduleId?: string | null;
+          scheduleRunId?: string | null;
+          agentRunId?: string | null;
+          threadKey?: string | null;
+          title?: string;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown> | undefined;
+          if (!existing) {
+            throw new Error(`Thread not found: ${p.threadId}`);
+          }
+          const sets: string[] = ["updated_at = ?"];
+          const args: Array<string | null> = [ts];
+          if (p.title !== undefined) {
+            sets.push("title = ?");
+            args.push(p.title);
+          }
+          if (p.originKind !== undefined) {
+            sets.push("origin_kind = ?");
+            args.push(p.originKind);
+          }
+          if (p.originRef !== undefined) {
+            sets.push("origin_ref = ?");
+            args.push(p.originRef);
+          }
+          if (p.scheduleId !== undefined) {
+            sets.push("schedule_id = ?");
+            args.push(p.scheduleId);
+          }
+          if (p.scheduleRunId !== undefined) {
+            sets.push("schedule_run_id = ?");
+            args.push(p.scheduleRunId);
+          }
+          if (p.agentRunId !== undefined) {
+            sets.push("agent_run_id = ?");
+            args.push(p.agentRunId);
+          }
+          if (p.threadKey !== undefined) {
+            sets.push("thread_key = ?");
+            args.push(p.threadKey);
+          }
+          args.push(p.threadId);
+          this.#db
+            .prepare(`UPDATE threads SET ${sets.join(", ")} WHERE id = ?`)
+            .run(...args);
+          const updated = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return this.#buildThreadSummary(updated);
+        });
+      }
+
+      case "find_thread_by_schedule_or_run": {
+        const p = params as {
+          workspaceConnectionId: string;
+          scheduleId?: string;
+          threadKey?: string;
+          scheduleRunId?: string;
+          agentRunId?: string;
+          installationId?: string;
+          memberId?: string;
+        };
+        const installationId = p.installationId?.trim() ?? "";
+        const memberId = p.memberId?.trim() ?? "";
+        if (!installationId || !memberId) {
+          return null;
+        }
+        const principalJoin = `
+          FROM threads t
+          INNER JOIN thread_workspaces tw
+            ON tw.thread_id = t.id
+           AND tw.workspace_connection_id = t.workspace_connection_id
+          WHERE t.workspace_connection_id = ?
+            AND tw.installation_id = ?
+            AND tw.member_id = ?
+            AND tw.detached_at IS NULL
+        `;
+
+        let row: Record<string, unknown> | undefined;
+        if (p.agentRunId) {
+          row = this.#db
+            .prepare(
+              `SELECT t.* ${principalJoin}
+                 AND (t.agent_run_id = ? OR t.id = ?)
+               ORDER BY t.updated_at DESC
+               LIMIT 1`,
+            )
+            .get(
+              p.workspaceConnectionId,
+              installationId,
+              memberId,
+              p.agentRunId,
+              `paired-agent:${p.agentRunId}`,
+            ) as Record<string, unknown> | undefined;
+        }
+        if (!row && p.scheduleRunId) {
+          row = this.#db
+            .prepare(
+              `SELECT t.* ${principalJoin}
+                 AND (
+                   t.schedule_run_id = ?
+                   OR EXISTS (
+                     SELECT 1 FROM turns tr
+                     WHERE tr.thread_id = t.id
+                       AND (tr.id = ? OR tr.id LIKE ?)
+                   )
+                 )
+               ORDER BY t.updated_at DESC
+               LIMIT 1`,
+            )
+            .get(
+              p.workspaceConnectionId,
+              installationId,
+              memberId,
+              p.scheduleRunId,
+              `turn-${p.scheduleRunId}`,
+              `turn-${p.scheduleRunId}-s%`,
+            ) as Record<string, unknown> | undefined;
+        }
+        if (!row && p.threadKey) {
+          row = this.#db
+            .prepare(
+              `SELECT t.* ${principalJoin}
+                 AND t.thread_key = ?
+               ORDER BY t.updated_at DESC
+               LIMIT 1`,
+            )
+            .get(
+              p.workspaceConnectionId,
+              installationId,
+              memberId,
+              p.threadKey,
+            ) as Record<string, unknown> | undefined;
+        }
+        if (!row && p.scheduleId && !p.scheduleRunId && !p.agentRunId) {
+          row = this.#db
+            .prepare(
+              `SELECT t.* ${principalJoin}
+                 AND t.schedule_id = ?
+               ORDER BY t.updated_at DESC
+               LIMIT 1`,
+            )
+            .get(
+              p.workspaceConnectionId,
+              installationId,
+              memberId,
+              p.scheduleId,
+            ) as Record<string, unknown> | undefined;
+        }
         return row ? this.#buildThreadSummary(row) : null;
       }
 
@@ -1915,14 +2111,17 @@ class SqliteWorkerEngine {
           argsHash?: string | null;
           inputSummary: Record<string, unknown>;
           status?: ToolExecutionStatus;
+          actorKind?: "user" | "agent";
+          agentId?: string | null;
+          runId?: string | null;
         };
         const ts = nowIso();
         return this.#withTx(() => {
           this.#db
             .prepare(
               `INSERT INTO tool_executions
-               (id, thread_id, turn_id, workspace_connection_id, canonical_action, via_tool, risk_tier, retry_key, args_hash, input_summary_json, status, receipt_json, error_message, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+               (id, thread_id, turn_id, workspace_connection_id, canonical_action, via_tool, risk_tier, retry_key, args_hash, input_summary_json, status, receipt_json, error_message, actor_kind, agent_id, run_id, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
             )
             .run(
               p.id,
@@ -1936,6 +2135,9 @@ class SqliteWorkerEngine {
               p.argsHash ?? null,
               JSON.stringify(p.inputSummary ?? {}),
               p.status ?? "intent_logged",
+              p.actorKind === "agent" ? "agent" : "user",
+              p.agentId ?? null,
+              p.runId ?? null,
               ts,
               ts,
             );
@@ -2303,7 +2505,24 @@ class SqliteWorkerEngine {
       case "list_stranded_turns": {
         const turnRows = this.#db
           .prepare(
-            "SELECT * FROM turns WHERE status IN ('accepted','running','waiting_interaction') ORDER BY started_at ASC",
+            `SELECT t.* FROM turns t
+             WHERE t.status IN ('accepted','running','waiting_interaction')
+               AND NOT (
+                 t.status = 'waiting_interaction'
+                 AND (
+                   EXISTS (
+                     SELECT 1 FROM paused_checkpoints pc
+                     WHERE pc.thread_id = t.thread_id
+                   )
+                   OR EXISTS (
+                     SELECT 1 FROM interactions i
+                     WHERE i.thread_id = t.thread_id
+                       AND i.status = 'pending'
+                       AND i.kind = 'workspace_approval_link'
+                   )
+                 )
+               )
+             ORDER BY t.started_at ASC`,
           )
           .all() as Array<Record<string, unknown>>;
         return turnRows.map((row) => {
@@ -2482,10 +2701,10 @@ class SqliteWorkerEngine {
               c.scheduleId,
               c.scheduleRunId,
               c.leaseToken,
-              c.wakeAgentId,
+              c.wakeAgentId ?? null,
               c.threadId ?? null,
               JSON.stringify(c.checkpoint),
-              JSON.stringify(c.priorOutputs),
+              JSON.stringify(c.priorOutputs ?? []),
               ts,
             );
           return { ok: true };

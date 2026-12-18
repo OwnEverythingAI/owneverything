@@ -65,6 +65,16 @@ export interface ApprovalNotificationEvent {
   readonly action: string;
   readonly riskTier: string;
   readonly stepTitle?: string;
+  readonly threadId?: string;
+}
+
+export interface ThreadNotificationEvent {
+  readonly kind: "attention" | "completed" | "failed";
+  readonly workspaceId: string;
+  readonly workspaceName: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly body: string;
 }
 
 export interface RunUpdateEvent {
@@ -86,6 +96,7 @@ export interface ScheduledJobWithWorkspace {
   readonly workspaceId: string;
   readonly workspaceName: string;
   readonly schedule: ScheduledJob;
+  readonly threadId?: string | null;
 }
 
 export interface PairedRunSummary {
@@ -101,6 +112,8 @@ export interface PairedRunSummary {
   readonly error: string | null;
   readonly scheduledRun?: ScheduledJobRun;
   readonly agentRun?: AgentRun;
+  readonly threadId?: string | null;
+  readonly scheduleId?: string | null;
 }
 
 export interface PausedCheckpointEntry {
@@ -111,6 +124,7 @@ export interface PausedCheckpointEntry {
   readonly scheduleRunId: string;
   readonly leaseToken: string;
   readonly wakeAgentId: string | null;
+  readonly threadId?: string | null;
   readonly checkpoint: RunnerStepCheckpoint;
   readonly priorOutputs: readonly string[];
 }
@@ -282,6 +296,9 @@ export interface ToolExecution {
   readonly status: ToolExecutionStatus;
   readonly receipt: Record<string, unknown> | null;
   readonly errorMessage: string | null;
+  readonly actorKind: "user" | "agent";
+  readonly agentId: string | null;
+  readonly runId: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -347,6 +364,10 @@ export interface ThreadSummary {
   readonly environmentConfig: Record<string, unknown>;
   readonly originKind: string;
   readonly originRef: string | null;
+  readonly scheduleId: string | null;
+  readonly scheduleRunId: string | null;
+  readonly agentRunId: string | null;
+  readonly threadKey: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly status: ThreadSummaryStatus;
@@ -686,6 +707,42 @@ export type SidecarCommand =
     }
   | {
       readonly id: string;
+      readonly method: "automation.trigger";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.pause";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+        readonly expectedVersion: number;
+        readonly reason?: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.resume";
+      readonly params: {
+        readonly workspaceId: string;
+        readonly scheduleId: string;
+        readonly expectedVersion: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "automation.runs";
+      readonly params: {
+        readonly workspaceId?: string;
+        readonly scheduleId?: string;
+        readonly limit?: number;
+      };
+    }
+  | {
+      readonly id: string;
       readonly method: "start_local_workspace";
       readonly params: StartLocalWorkspaceParams;
     }
@@ -767,6 +824,11 @@ export type SidecarOutboundMessage =
       readonly type: "event";
       readonly event: "approval_notification";
       readonly payload: ApprovalNotificationEvent;
+    }
+  | {
+      readonly type: "event";
+      readonly event: "thread_notification";
+      readonly payload: ThreadNotificationEvent;
     }
   | {
       readonly type: "event";

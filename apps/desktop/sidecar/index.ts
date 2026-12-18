@@ -18,7 +18,7 @@ import { ProviderRegistry } from "./providers/registry.ts";
 import { SessionPool } from "./providers/session-pool.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
-import { ThreadHost, SidecarRpcError } from "./thread-host.ts";
+import { ThreadHost, SidecarRpcError, sanitizeNotificationText } from "./thread-host.ts";
 import { WorkspaceActionError } from "./workspace-client.ts";
 import {
   type ApprovalWithWorkspace,
@@ -176,6 +176,7 @@ async function main(): Promise<void> {
     unsubscribeRevocation = null;
     localRuntime.setProcessLedger(undefined);
     runner.setVerifyDeviceGrant(() => false);
+    runner.setThreadHost(undefined);
     runner.setGateway(undefined);
     runner.setConnectionRegistry(undefined);
     runner.setThreadStore(undefined);
@@ -241,10 +242,35 @@ async function main(): Promise<void> {
     ],
   });
 
+  const registerLocalWithRunner = () => {
+    if (!connectionRegistry) return;
+    const conn = connectionRegistry.getConnection("local");
+    const token = connectionRegistry.getToken("local");
+    if (conn && conn.status === "connected" && token) {
+      knownWorkspaceIds.add("local");
+      runner.setLocalWorkspace({
+        id: "local",
+        name: conn.name || "Local Mode",
+        baseUrl: conn.baseUrl,
+        token,
+      });
+    } else {
+      knownWorkspaceIds.delete("local");
+      runner.setLocalWorkspace(null);
+    }
+  };
+
   const syncConnections = async (
     workspaces: readonly PairedWorkspaceConfig[],
   ): Promise<void> => {
+    const keepLocal =
+      knownWorkspaceIds.has("local") &&
+      connectionRegistry?.getConnection("local")?.status === "connected" &&
+      Boolean(connectionRegistry?.getToken("local"));
     knownWorkspaceIds.clear();
+    if (keepLocal) {
+      knownWorkspaceIds.add("local");
+    }
     for (const ws of workspaces) {
       knownWorkspaceIds.add(ws.id);
     }
@@ -485,6 +511,17 @@ async function main(): Promise<void> {
                   payload,
                 });
               },
+              onThreadNotification(payload) {
+                emit({
+                  type: "event",
+                  event: "thread_notification",
+                  payload: {
+                    ...payload,
+                    title: sanitizeNotificationText(payload.title, 80) || "OwnEverything",
+                    body: sanitizeNotificationText(payload.body, 140) || "Update",
+                  },
+                });
+              },
               onThreadSubscriptionsRevoked(threadIds, workspaceConnectionId) {
                 emit({
                   type: "event",
@@ -509,6 +546,7 @@ async function main(): Promise<void> {
               },
             },
           });
+          runner.setThreadHost(threadHost);
 
           if (p.workspaces || p.grantedFolders) {
             const workspaces = p.workspaces ?? [];
@@ -527,6 +565,7 @@ async function main(): Promise<void> {
               ownerEmail: p.localCredentials?.ownerEmail ?? null,
               ownerPassword: p.localCredentials?.ownerPassword ?? null,
             });
+            registerLocalWithRunner();
           }
 
           await threadHost.reconcileOnBoot();
@@ -549,14 +588,13 @@ async function main(): Promise<void> {
             await Promise.allSettled(
               conns.map((c) => connectionRegistry!.refreshConnection(c.id)),
             );
+            registerLocalWithRunner();
           }
-          for (const wsId of knownWorkspaceIds) {
-            await runner.wakeWorkspace(wsId).catch((err) => {
-              logDiagnostic(
-                `Wake workspace ${wsId} failed: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
-          }
+          await runner.wakeAll().catch((err) => {
+            logDiagnostic(
+              `Wake all failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -1198,10 +1236,7 @@ async function main(): Promise<void> {
           const expectedVersion = c.params.expectedVersion;
           let result: unknown;
           try {
-            if (
-              c.params.workspaceId === "local" ||
-              !knownWorkspaceIds.has(c.params.workspaceId)
-            ) {
+            if (!knownWorkspaceIds.has(c.params.workspaceId)) {
               const client = connectionRegistry?.getClient(
                 c.params.workspaceId,
               );
@@ -1302,6 +1337,47 @@ async function main(): Promise<void> {
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
+        case "automation.trigger": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.trigger" }
+          >;
+          const result = await runner.triggerAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.pause": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.pause" }
+          >;
+          const result = await runner.pauseAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.resume": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.resume" }
+          >;
+          const result = await runner.resumeAutomation(c.params);
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "automation.runs": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "automation.runs" }
+          >;
+          const runs = await runner.listRuns(c.params?.workspaceId, {
+            ...(c.params?.scheduleId !== undefined
+              ? { scheduleId: c.params.scheduleId }
+              : {}),
+            ...(c.params?.limit !== undefined ? { limit: c.params.limit } : {}),
+          });
+          emit({ type: "response", id: cmdId, ok: true, result: { runs } });
+          break;
+        }
         case "start_local_workspace": {
           const c = cmd as Extract<
             SidecarCommand,
@@ -1334,6 +1410,7 @@ async function main(): Promise<void> {
                   bootstrappedLocalCredentials = creds;
                 },
               });
+              registerLocalWithRunner();
             } else if (store) {
               await store.upsertConnection({
                 id: "local",
@@ -1364,6 +1441,8 @@ async function main(): Promise<void> {
           break;
         }
         case "stop_local_workspace": {
+          knownWorkspaceIds.delete("local");
+          runner.setLocalWorkspace(null);
           await localRuntime.stop();
           await sessionPool?.evictByConnection("local").catch(() => {});
           gateway?.revokeConnectionSessions("local");

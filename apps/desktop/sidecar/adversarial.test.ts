@@ -2089,4 +2089,360 @@ rl.on("line", (line) => {
       await ws.close();
     }
   });
+
+  it("Phase 4 adversarial: separates oe_run_ vs oe_user_, enforces grant version invalidation, and marks dispatched oe_run_ lease loss as unknown_outcome", async () => {
+    const appDataDir = makeTempDir("oe-adv-p4-");
+    const workDir = fs.realpathSync(makeTempDir("oe-adv-p4-wd-"));
+    const dbPath = path.join(appDataDir, "threads.db");
+
+    const cliScript = path.join(appDataDir, "mock-claude.cjs");
+    const capPath = path.join(appDataDir, "cli-cap.json");
+    fs.writeFileSync(
+      cliScript,
+      `
+const fs = require("node:fs");
+const capPath = ${JSON.stringify(capPath)};
+const mcpFlagIdx = process.argv.indexOf("--mcp-config");
+const mcpCfgPath = mcpFlagIdx !== -1 ? process.argv[mcpFlagIdx + 1] : null;
+const mcpCfg = mcpCfgPath && fs.existsSync(mcpCfgPath) ? JSON.parse(fs.readFileSync(mcpCfgPath, "utf8")) : null;
+const entry = {
+  argv: process.argv.slice(2),
+  hasMcpConfig: Boolean(mcpCfg),
+  mcpUrl: mcpCfg?.mcpServers?.owneverything?.url ?? null,
+};
+const prev = fs.existsSync(capPath) ? JSON.parse(fs.readFileSync(capPath, "utf8")) : [];
+prev.push(entry);
+fs.writeFileSync(capPath, JSON.stringify(prev));
+
+if (mcpCfg) {
+  const gwUrl = mcpCfg.mcpServers.owneverything.url;
+  const auth = mcpCfg.mcpServers.owneverything.headers.Authorization;
+  fetch(gwUrl, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: auth },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: "call-1",
+      method: "tools/call",
+      params: { name: "crm_deal_update", arguments: { id: "d-adv-p4", retryKey: "rk-adv-lease-lost" } },
+    }),
+  }).catch(() => {});
+  setTimeout(() => process.exit(0), 5000);
+} else {
+  console.log("Scheduled agent without oe_user_ ok");
+  process.exit(0);
+}
+`,
+    );
+
+    const sockets = new Set<Socket>();
+    let mode: "schedule_no_token" | "agent_oe_run" = "schedule_no_token";
+    let scheduleClaimed = false;
+    let agentClaimed = false;
+    let failToolDispatchAfterDelay = false;
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        id?: unknown;
+        action?: string;
+        method?: string;
+      };
+      if (req.url?.startsWith("/api/mcp")) {
+        if (body.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id ?? 1,
+              result: {
+                _meta: { "owneverything/catalogVersion": "p4-v1" },
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "internal_write",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        }
+        if (body.method === "tools/call") {
+          failToolDispatchAfterDelay = true;
+          // Hold upstream call slightly so lease CONFLICT strikes while tool call is in 'dispatched'
+          await new Promise((r) => setTimeout(r, 400));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id ?? "call-1",
+              result: { content: [{ type: "text", text: '{"ok":true}' }] },
+            }),
+          );
+          return;
+        }
+      }
+      if (req.url === "/api/actions") {
+        const ok = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.member.whoami") {
+          const authHeader = String(req.headers.authorization ?? "");
+          if (authHeader.includes("bob")) {
+            ok({ memberId: "bob-adv-p4", memberRole: "owner", tokenId: "tok-bob-adv" });
+          } else {
+            ok({ memberId: "alice-adv-p4", memberRole: "owner", tokenId: "tok-adv" });
+          }
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          if (mode === "schedule_no_token" && !scheduleClaimed) {
+            scheduleClaimed = true;
+            ok({
+              runs: [
+                {
+                  run: {
+                    id: "srun-adv-p4-1",
+                    scheduleId: "sched-adv-p4",
+                    leaseToken: "lease-s-1",
+                  },
+                  job: {
+                    id: "sched-adv-p4",
+                    name: "Agent No Token",
+                    mode: "agent",
+                    executionTarget: "paired_desktop",
+                    threadMode: "persistent",
+                    threadKey: "no-oe-user",
+                    prompt: "Do work",
+                    version: 1,
+                    scriptConfig: {
+                      commandId: "claude",
+                      workingDir: workDir,
+                      timeoutMs: 5000,
+                    },
+                  },
+                },
+              ],
+            });
+            return;
+          }
+          ok({ runs: [] });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          ok({ status: "succeeded" });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          if (mode === "agent_oe_run" && !agentClaimed) {
+            agentClaimed = true;
+            ok({
+              runToken: "oe_run_scoped_token_12345",
+              leaseToken: "lease-agent-1",
+              claim: {
+                run: {
+                  id: "arun-adv-p4-1",
+                  agentId: "agent-adv-p4",
+                  version: 1,
+                },
+                request: {
+                  agentId: "agent-adv-p4",
+                  runId: "arun-adv-p4-1",
+                  instructions: "Update CRM deal",
+                  trigger: { kind: "manual" },
+                  promptContext: "",
+                  cliPreset: "claude",
+                  cliWorkingDir: workDir,
+                  cliTimeoutMs: 10000,
+                },
+              },
+            });
+            return;
+          }
+          ok({ claim: null });
+          return;
+        }
+        if (body.action === "agents.paired.renewRunLease") {
+          if (!failToolDispatchAfterDelay) {
+            ok({ ok: true });
+            return;
+          }
+          res.writeHead(409, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "Agent run lease expired while asleep",
+              code: "CONFLICT",
+            }),
+          );
+          return;
+        }
+        if (body.action === "agents.paired.reportRun") {
+          ok({ ok: true });
+          return;
+        }
+        if (body.action === "workspace.approval.list") {
+          ok({ rows: [], next: null });
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const store = await ThreadStore.open({ dbPath });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    await registry.connectPaired({
+      id: "ws-adv-p4",
+      name: "Adv P4 WS",
+      baseUrl,
+      token: "oe_user_adv_p4",
+      installationId: "inst-adv-p4",
+      memberId: "alice-adv-p4",
+      tokenId: "tok-adv",
+    });
+
+    await store.upsertDeviceExecutionGrant({
+      id: "grant-sched-adv",
+      workspaceId: "inst-adv-p4",
+      memberId: "alice-adv-p4",
+      scheduleId: "sched-adv-p4",
+      commandIdentity: process.execPath,
+      workingDir: workDir,
+      configVersion: "1",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+    await store.upsertDeviceExecutionGrant({
+      id: "grant-agent-adv",
+      workspaceId: "inst-adv-p4",
+      memberId: "alice-adv-p4",
+      scheduleId: "agent-run:arun-adv-p4-1",
+      commandIdentity: process.execPath,
+      workingDir: workDir,
+      configVersion: "1",
+      status: "active",
+      grantedAt: new Date().toISOString(),
+      invalidatedAt: null,
+    });
+
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: registry,
+      gateway,
+    });
+    const runner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 100,
+      leaseRenewIntervalMs: 120,
+      store,
+      threadHost: host,
+      gateway,
+      connectionRegistry: registry,
+      cliCommands: { claude: { command: process.execPath, args: [cliScript] } },
+      verifyDeviceGrant: async (req) => {
+        const g = await store.getActiveDeviceExecutionGrant({
+          workspaceId: "inst-adv-p4",
+          memberId: "alice-adv-p4",
+          scheduleId: req.scheduleId,
+          commandIdentity: req.commandIdentity,
+          workingDir: req.workingDir,
+          configVersion: req.configVersion,
+        });
+        return Boolean(g && g.status === "active");
+      },
+    });
+
+    try {
+      await runner.syncWorkspaces(
+        [{ id: "ws-adv-p4", name: "Adv P4 WS", baseUrl, token: "oe_user_adv_p4" }],
+        [workDir],
+      );
+
+      // 1. Scheduled mode: "agent" without runToken NEVER receives oe_user_ MCP access
+      await waitUntil(() => fs.existsSync(capPath));
+      const cap1 = JSON.parse(fs.readFileSync(capPath, "utf8")) as Array<{
+        hasMcpConfig: boolean;
+      }>;
+      assert.equal(cap1[0]!.hasMcpConfig, false);
+
+      // 2. Principal swap -> findThreadByScheduleOrRun fails closed -> null
+      const foundAlice = await host.findThreadByScheduleOrRun("ws-adv-p4", {
+        scheduleRunId: "srun-adv-p4-1",
+      });
+      assert.ok(foundAlice);
+      await registry.connectPaired({
+        id: "ws-adv-p4",
+        name: "Adv P4 WS",
+        baseUrl,
+        token: "oe_user_bob_p4",
+        installationId: "inst-adv-p4",
+        memberId: "bob-adv-p4",
+        tokenId: "tok-bob-adv",
+      });
+      assert.equal(
+        await host.findThreadByScheduleOrRun("ws-adv-p4", {
+          scheduleRunId: "srun-adv-p4-1",
+        }),
+        null,
+      );
+
+      // Restore Alice and run agents.paired.claimRun with oe_run_ + lease CONFLICT while tool dispatched
+      await registry.connectPaired({
+        id: "ws-adv-p4",
+        name: "Adv P4 WS",
+        baseUrl,
+        token: "oe_user_alice_p4",
+        installationId: "inst-adv-p4",
+        memberId: "alice-adv-p4",
+        tokenId: "tok-adv",
+      });
+      mode = "agent_oe_run";
+      await runner.wakeWorkspace("ws-adv-p4");
+
+      await waitUntil(() => failToolDispatchAfterDelay);
+      await waitUntil(async () => {
+        const snap = await host
+          .getThreadSnapshot("paired-agent:arun-adv-p4-1")
+          .catch(() => null);
+        return snap?.turns[0]?.status === "unknown_outcome";
+      });
+      const agentSnap = await host.getThreadSnapshot("paired-agent:arun-adv-p4-1");
+      assert.equal(agentSnap.turns[0]!.status, "unknown_outcome");
+      assert.equal(agentSnap.toolExecutions[0]!.actorKind, "agent");
+      assert.equal(agentSnap.toolExecutions[0]!.agentId, "agent-adv-p4");
+      assert.equal(agentSnap.toolExecutions[0]!.runId, "arun-adv-p4-1");
+    } finally {
+      await runner.close();
+      await host.close();
+      await gateway.close();
+      await store.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
 });

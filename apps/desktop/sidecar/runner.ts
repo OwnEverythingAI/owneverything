@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import type {
   RequestApprovalCheckpointResult,
   RunnerStepCheckpoint,
   ScheduledJob,
+  ScheduledJobRun,
   ScheduledScriptStep,
   WorkspaceApproval,
   WorkspaceApprovalPage,
@@ -26,6 +27,7 @@ import {
 import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
 import type { ExecutionPolicy } from "./providers/types.ts";
 import type { ThreadStore } from "./store/thread-store.ts";
+import type { ThreadHost } from "./thread-host.ts";
 import {
   DESKTOP_CLI_PRESETS,
   type ApprovalNotificationEvent,
@@ -90,6 +92,7 @@ export interface PairedRunnerOptions {
   readonly leaseRenewIntervalMs?: number | undefined;
   readonly processLedger?: ProcessLedger | undefined;
   readonly store?: ThreadStore | undefined;
+  readonly threadHost?: ThreadHost | undefined;
   readonly gateway?: SemanticMcpGateway | undefined;
   readonly connectionRegistry?: WorkspaceConnectionRegistry | undefined;
   readonly verifyDeviceGrant?: DeviceGrantVerifier | undefined;
@@ -117,17 +120,22 @@ export function resolveScheduledProjectionThreadId(params: {
   readonly workspaceId: string;
   readonly memberId: string;
   readonly runId: string;
+  readonly scheduleId?: string | null | undefined;
   readonly threadMode?: string | null | undefined;
   readonly threadKey?: string | null | undefined;
 }): string {
   const mode = (params.threadMode ?? "fresh").trim().toLowerCase();
-  const key = params.threadKey?.trim() ?? "";
-  const isKeyedMode =
-    (mode === "persistent" || mode === "keyed" || mode === "reuse") &&
-    key.length > 0;
-  if (isKeyedMode) {
+  const rawKey = params.threadKey?.trim() ?? "";
+  const isPersistentMode =
+    mode === "persistent" || mode === "keyed" || mode === "reuse";
+  const effectiveKey =
+    rawKey ||
+    (isPersistentMode && params.scheduleId
+      ? `schedule:${params.scheduleId}`
+      : "");
+  if (isPersistentMode && effectiveKey.length > 0) {
     const digest = createHash("sha256")
-      .update(`${params.workspaceId}:${params.memberId}:${key}`, "utf8")
+      .update(`${params.workspaceId}:${params.memberId}:${effectiveKey}`, "utf8")
       .digest("hex")
       .slice(0, 24);
     return `paired-schedule:${digest}`;
@@ -378,19 +386,21 @@ async function spawnScrubbedProcess(params: {
   readonly signal?: AbortSignal | undefined;
   readonly processLedger?: ProcessLedger | undefined;
   readonly processKind?: "script" | "cli" | undefined;
+  readonly threadId?: string | null | undefined;
 }): Promise<{
   readonly code: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut: boolean;
+  readonly aborted: boolean;
 }> {
   if (params.signal?.aborted) {
-    return { code: null, stdout: "", stderr: "", timedOut: true };
+    return { code: null, stdout: "", stderr: "", timedOut: true, aborted: true };
   }
 
   const kind = params.processKind ?? "script";
   const startedAtMs = Date.now();
-  const marker = `${kind}:${startedAtMs}`;
+  const marker = `${kind}:${startedAtMs}:${randomUUID().slice(0, 8)}`;
   const child = spawn(params.command, [...params.args], {
     shell: false,
     cwd: params.cwd,
@@ -406,6 +416,7 @@ async function spawnScrubbedProcess(params: {
   let stdout = "";
   let stderr = "";
   let timedOut = false;
+  let aborted = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
 
   const killGroup = (sig: NodeJS.Signals) => {
@@ -444,6 +455,7 @@ async function spawnScrubbedProcess(params: {
     };
     const onAbort = () => {
       timedOut = true;
+      aborted = true;
       terminate();
     };
     params.signal?.addEventListener("abort", onAbort, { once: true });
@@ -486,7 +498,7 @@ async function spawnScrubbedProcess(params: {
         kind,
         commandName: path.basename(params.command),
         marker,
-        threadId: null,
+        threadId: params.threadId ?? null,
       });
     } catch (regErr) {
       terminate();
@@ -497,7 +509,7 @@ async function spawnScrubbedProcess(params: {
 
   try {
     const code = await exitPromise;
-    return { code, stdout, stderr, timedOut };
+    return { code, stdout, stderr, timedOut, aborted };
   } finally {
     if (pid && params.processLedger) {
       await params.processLedger
@@ -580,12 +592,15 @@ export class PairedRunner {
   readonly #leaseRenewIntervalMs: number;
   #processLedger?: ProcessLedger | undefined;
   #store?: ThreadStore | undefined;
+  #threadHost?: ThreadHost | undefined;
   #gateway?: SemanticMcpGateway | undefined;
   #connectionRegistry?: WorkspaceConnectionRegistry | undefined;
   #verifyDeviceGrant: DeviceGrantVerifier;
   readonly #workspaces = new Map<string, WorkspaceRuntime>();
   readonly #pausedCheckpoints = new Map<string, PausedCheckpointEntry>();
+  readonly #activeLeaseRenewers = new Set<() => Promise<void>>();
   readonly #abortController = new AbortController();
+  #localWorkspaceConfig: PairedWorkspaceConfig | null = null;
   #grantedFolders: string[] = [];
   #closed = false;
 
@@ -602,6 +617,7 @@ export class PairedRunner {
       Math.max(10_000, Math.floor(this.#leaseSeconds * 500));
     this.#processLedger = options.processLedger;
     this.#store = options.store;
+    this.#threadHost = options.threadHost;
     this.#gateway = options.gateway;
     this.#connectionRegistry = options.connectionRegistry;
     this.#verifyDeviceGrant = options.verifyDeviceGrant ?? (() => false);
@@ -613,6 +629,10 @@ export class PairedRunner {
 
   setThreadStore(store: ThreadStore | undefined): void {
     this.#store = store;
+  }
+
+  setThreadHost(threadHost: ThreadHost | undefined): void {
+    this.#threadHost = threadHost;
   }
 
   setGateway(gateway: SemanticMcpGateway | undefined): void {
@@ -686,10 +706,15 @@ export class PairedRunner {
     kind: "schedule" | "agent",
     runId: string,
     leaseToken: string | undefined,
-    fn: () => Promise<T>,
+    fn: (leaseSignal: AbortSignal) => Promise<T>,
+    options?: {
+      readonly abortController?: AbortController | undefined;
+      readonly onLeaseLost?: (() => Promise<void> | void) | undefined;
+    },
   ): Promise<T> {
+    const leaseAbortController = new AbortController();
     if (!leaseToken || this.#closed) {
-      return fn();
+      return fn(leaseAbortController.signal);
     }
     const action =
       kind === "schedule"
@@ -697,38 +722,76 @@ export class PairedRunner {
         : "agents.paired.renewRunLease";
     let disabledByMissingAction = false;
     let inFlight = false;
-    const timer = setInterval(() => {
-      if (this.#closed || disabledByMissingAction || inFlight) return;
+    let leaseLost = false;
+    let leaseLossError: PolicyError | null = null;
+
+    const renewOnce = async () => {
+      if (this.#closed || disabledByMissingAction || inFlight || leaseLost) {
+        return;
+      }
       inFlight = true;
-      void rt.client
-        .callAction(
+      try {
+        await rt.client.callAction(
           action,
           { runId, leaseToken, leaseSeconds: this.#leaseSeconds },
           `renew-${kind}:${runId}:${Date.now()}`,
-        )
-        .catch((err) => {
-          if (
-            err instanceof WorkspaceActionError &&
-            (err.status === 404 || err.code === "UNKNOWN_ACTION")
-          ) {
+        );
+      } catch (err) {
+        if (err instanceof WorkspaceActionError) {
+          const isUnknownAction =
+            err.code === "UNKNOWN_ACTION" ||
+            /unknown action/i.test(err.message);
+          if (isUnknownAction) {
             disabledByMissingAction = true;
             return;
           }
-          this.#hooks.onDiagnostic?.(
-            `Lease renewal warning for ${kind} ${runId}: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          );
-        })
-        .finally(() => {
-          inFlight = false;
-        });
+          if (
+            err.status === 409 ||
+            err.status === 410 ||
+            err.status === 404 ||
+            err.code === "CONFLICT" ||
+            err.code === "NOT_FOUND" ||
+            /conflict|lease|expired|skipped_offline|uncertain/i.test(err.message)
+          ) {
+            leaseLost = true;
+            leaseLossError = new PolicyError(
+              "LEASE_LOST",
+              `Lease lost for ${kind} ${runId}: ${err.message}`,
+            );
+            leaseAbortController.abort();
+            options?.abortController?.abort();
+            try {
+              await options?.onLeaseLost?.();
+            } catch {
+              // best effort cleanup
+            }
+            return;
+          }
+        }
+        this.#hooks.onDiagnostic?.(
+          `Lease renewal warning for ${kind} ${runId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    this.#activeLeaseRenewers.add(renewOnce);
+    const timer = setInterval(() => {
+      void renewOnce();
     }, this.#leaseRenewIntervalMs);
     timer.unref?.();
     try {
-      return await fn();
+      const outcome = await fn(leaseAbortController.signal);
+      if (leaseLost && leaseLossError) {
+        throw leaseLossError;
+      }
+      return outcome;
     } finally {
       clearInterval(timer);
+      this.#activeLeaseRenewers.delete(renewOnce);
     }
   }
 
@@ -740,6 +803,10 @@ export class PairedRunner {
     readonly prompt: string;
     readonly workingDir?: string | null | undefined;
     readonly upstreamClient: WorkspaceClient;
+    readonly actorKind?: "user" | "agent" | undefined;
+    readonly agentId?: string | null | undefined;
+    readonly runId?: string | null | undefined;
+    readonly skipThreadTurnCreation?: boolean | undefined;
   }): Promise<{ readonly sessionId: string; readonly url: string; readonly token: string } | null> {
     if (!this.#gateway || !this.#connectionRegistry) {
       return null;
@@ -760,7 +827,7 @@ export class PairedRunner {
     const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
     const environmentConfig = trimmedDir ? { cwd: trimmedDir } : {};
 
-    if (this.#store) {
+    if (!params.skipThreadTurnCreation && this.#store) {
       let existingThread = false;
       try {
         await this.#store.getThreadSnapshot(params.threadId);
@@ -791,8 +858,9 @@ export class PairedRunner {
           executionPolicy,
           environmentKind,
           environmentConfig,
-          originKind: params.triggerKind === "agent_run" ? "agent_run" : "schedule",
+          originKind: params.triggerKind === "agent_run" ? "agent_run" : "automation",
           originRef: params.turnId,
+          agentRunId: params.runId ?? null,
           connection: conn,
         });
       }
@@ -821,20 +889,33 @@ export class PairedRunner {
       executionPolicy,
       principalKind: "automation",
       triggerKind: params.triggerKind,
+      actorKind:
+        params.actorKind ??
+        (params.triggerKind === "agent_run" ? "agent" : "user"),
+      agentId: params.agentId ?? null,
+      runId: params.runId ?? null,
       upstreamClient: params.upstreamClient,
     });
   }
 
   async #projectScheduledThreadTurn(params: {
     readonly workspaceConnectionId: string;
+    readonly scheduleId?: string | null | undefined;
+    readonly scheduleName?: string | null | undefined;
     readonly runId: string;
     readonly threadMode?: string | null | undefined;
     readonly threadKey?: string | null | undefined;
     readonly workingDir?: string | null | undefined;
+    readonly preset?: string | null | undefined;
     readonly turnId: string;
     readonly prompt: string;
-  }): Promise<{ readonly threadId: string } | null> {
-    if (!this.#store || !this.#connectionRegistry) {
+    readonly resumeExistingTurn?: boolean | undefined;
+    readonly onInterrupt?: (() => Promise<void> | void) | undefined;
+  }): Promise<{
+    readonly threadId: string;
+    readonly abortController: AbortController;
+  } | null> {
+    if (!this.#connectionRegistry) {
       return null;
     }
     const conn = this.#connectionRegistry.getConnection(
@@ -847,15 +928,67 @@ export class PairedRunner {
       workspaceId: conn.id,
       memberId: conn.memberId,
       runId: params.runId,
+      scheduleId: params.scheduleId,
       threadMode: params.threadMode,
       threadKey: params.threadKey,
     });
+    const mode = (params.threadMode ?? "fresh").trim().toLowerCase();
+    const isPersistent =
+      mode === "persistent" || mode === "keyed" || mode === "reuse";
+    const effectiveThreadKey =
+      params.threadKey?.trim() ||
+      (isPersistent && params.scheduleId
+        ? `schedule:${params.scheduleId}`
+        : null);
     const trimmedDir = params.workingDir?.trim() || null;
     const executionPolicy = trimmedDir
       ? UNATTENDED_GRANTED_FOLDER_POLICY
       : UNATTENDED_WORKSPACE_POLICY;
     const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
-    const environmentConfig = trimmedDir ? { cwd: trimmedDir } : {};
+    const environmentConfig: Record<string, unknown> = {
+      ...(trimmedDir ? { cwd: trimmedDir } : {}),
+      ...(params.preset ? { preset: params.preset, providerId: params.preset } : {}),
+    };
+    const title =
+      params.scheduleName?.trim() ||
+      `Scheduled run ${effectiveThreadKey || params.runId}`;
+
+    if (this.#threadHost) {
+      await this.#threadHost.ensureAutomationThread({
+        threadId,
+        title,
+        workspaceConnectionId: conn.id,
+        executionPolicy,
+        environmentKind,
+        environmentConfig,
+        originKind: "automation",
+        originRef: params.scheduleName?.trim() || effectiveThreadKey || params.runId,
+        scheduleId: params.scheduleId ?? null,
+        scheduleRunId: params.runId,
+        threadKey: effectiveThreadKey,
+      });
+      if (params.resumeExistingTurn) {
+        const { abortController } = await this.#threadHost.resumeProjectedTurn({
+          threadId,
+          turnId: params.turnId,
+          onInterrupt: params.onInterrupt,
+        });
+        return { threadId, abortController };
+      }
+      const { abortController } = await this.#threadHost.beginProjectedTurn({
+        threadId,
+        turnId: params.turnId,
+        prompt: params.prompt,
+        principalKind: "automation",
+        triggerKind: "scheduled",
+        onInterrupt: params.onInterrupt,
+      });
+      return { threadId, abortController };
+    }
+
+    if (!this.#store) {
+      return null;
+    }
 
     let existingThread = false;
     try {
@@ -879,35 +1012,52 @@ export class PairedRunner {
           `Scheduled projection thread "${threadId}" does not match current workspace/member binding`,
         );
       }
+      await this.#store
+        .updateThreadRunMetadata({
+          threadId,
+          originKind: "automation",
+          originRef:
+            params.scheduleName?.trim() || effectiveThreadKey || params.runId,
+          scheduleId: params.scheduleId ?? null,
+          scheduleRunId: params.runId,
+          threadKey: effectiveThreadKey,
+        })
+        .catch(() => {});
     } else {
       await this.#store.createThread({
         id: threadId,
-        title: `Scheduled run ${params.threadKey?.trim() || params.runId}`,
+        title,
         workspaceConnectionId: conn.id,
         executionPolicy,
         environmentKind,
         environmentConfig,
-        originKind: "schedule",
-        originRef: params.threadKey?.trim() || params.runId,
+        originKind: "automation",
+        originRef:
+          params.scheduleName?.trim() || effectiveThreadKey || params.runId,
+        scheduleId: params.scheduleId ?? null,
+        scheduleRunId: params.runId,
+        threadKey: effectiveThreadKey,
         connection: conn,
       });
     }
-    await this.#store.acceptTurn({
-      threadId,
-      turnId: params.turnId,
-      userMessageId: `msg-${params.turnId}`,
-      text: params.prompt,
-      attachments: [],
-      providerSessionId: null,
-      principalKind: "automation",
-      triggerKind: "scheduled",
-    });
+    if (!params.resumeExistingTurn) {
+      await this.#store.acceptTurn({
+        threadId,
+        turnId: params.turnId,
+        userMessageId: `msg-${params.turnId}`,
+        text: params.prompt,
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+    }
     await this.#store.updateTurnStatus({
       turnId: params.turnId,
       threadId,
       status: "running",
     });
-    return { threadId };
+    return { threadId, abortController: new AbortController() };
   }
 
   async #assertDeviceGrant(req: DeviceExecutionGrantRequest): Promise<void> {
@@ -934,6 +1084,91 @@ export class PairedRunner {
       .filter((f) => f.length > 0);
   }
 
+  setLocalWorkspace(config: PairedWorkspaceConfig | null): void {
+    if (this.#closed) return;
+    this.#localWorkspaceConfig = config;
+    if (!config) {
+      const existingLocal = this.#workspaces.get("local");
+      if (existingLocal) {
+        existingLocal.client.stopEventStream();
+        this.#workspaces.delete("local");
+        for (const [approvalId, cp] of this.#pausedCheckpoints.entries()) {
+          if (cp.workspaceId === "local") {
+            this.#pausedCheckpoints.delete(approvalId);
+          }
+        }
+      }
+      return;
+    }
+    this.#upsertWorkspaceRuntime(config);
+  }
+
+  #upsertWorkspaceRuntime(ws: PairedWorkspaceConfig): void {
+    const prev = this.#workspaces.get(ws.id);
+    if (
+      prev &&
+      prev.config.baseUrl === ws.baseUrl &&
+      prev.config.token === ws.token &&
+      prev.config.name === ws.name
+    ) {
+      void this.wakeWorkspace(ws.id);
+      return;
+    }
+
+    if (prev) {
+      prev.client.stopEventStream();
+    }
+
+    const client = new WorkspaceClient({
+      workspaceId: ws.id,
+      baseUrl: ws.baseUrl,
+      token: ws.token,
+      ...(this.#fetchFn ? { fetchFn: this.#fetchFn } : {}),
+      ...(this.#minBackoffMs !== undefined
+        ? { minBackoffMs: this.#minBackoffMs }
+        : {}),
+      ...(this.#maxBackoffMs !== undefined
+        ? { maxBackoffMs: this.#maxBackoffMs }
+        : {}),
+    });
+
+    const runtime: WorkspaceRuntime = {
+      config: ws,
+      client,
+      seenApprovals: new Set<string>(),
+      syncState: {
+        workspaceId: ws.id,
+        connected: false,
+        lastSyncAt: null,
+        lastError: null,
+      },
+      queue: Promise.resolve(),
+    };
+    this.#workspaces.set(ws.id, runtime);
+
+    client.startEventStream({
+      onHint: (hint) => {
+        this.#hooks.onInvalidation?.(ws.id, hint);
+        this.#enqueueWorkspaceWork(ws.id, async () => {
+          await this.#handleHint(runtime, hint);
+        });
+      },
+      onStateChange: (connected, error) => {
+        runtime.syncState = {
+          workspaceId: ws.id,
+          connected,
+          lastSyncAt: connected
+            ? new Date().toISOString()
+            : runtime.syncState.lastSyncAt,
+          lastError: error,
+        };
+        this.#hooks.onSyncState?.(runtime.syncState);
+      },
+    });
+
+    void this.wakeWorkspace(ws.id);
+  }
+
   async syncWorkspaces(
     workspaces: readonly PairedWorkspaceConfig[],
     grantedFolders: readonly string[],
@@ -943,6 +1178,9 @@ export class PairedRunner {
 
     const incomingIds = new Set(workspaces.map((w) => w.id));
     for (const [id, existing] of this.#workspaces.entries()) {
+      if (id === "local" && this.#localWorkspaceConfig) {
+        continue;
+      }
       if (!incomingIds.has(id)) {
         existing.client.stopEventStream();
         this.#workspaces.delete(id);
@@ -955,70 +1193,23 @@ export class PairedRunner {
     }
 
     for (const ws of workspaces) {
-      const prev = this.#workspaces.get(ws.id);
-      if (
-        prev &&
-        prev.config.baseUrl === ws.baseUrl &&
-        prev.config.token === ws.token &&
-        prev.config.name === ws.name
-      ) {
-        void this.wakeWorkspace(ws.id);
-        continue;
-      }
-
-      if (prev) {
-        prev.client.stopEventStream();
-      }
-
-      const client = new WorkspaceClient({
-        workspaceId: ws.id,
-        baseUrl: ws.baseUrl,
-        token: ws.token,
-        ...(this.#fetchFn ? { fetchFn: this.#fetchFn } : {}),
-        ...(this.#minBackoffMs !== undefined
-          ? { minBackoffMs: this.#minBackoffMs }
-          : {}),
-        ...(this.#maxBackoffMs !== undefined
-          ? { maxBackoffMs: this.#maxBackoffMs }
-          : {}),
-      });
-
-      const runtime: WorkspaceRuntime = {
-        config: ws,
-        client,
-        seenApprovals: new Set<string>(),
-        syncState: {
-          workspaceId: ws.id,
-          connected: false,
-          lastSyncAt: null,
-          lastError: null,
-        },
-        queue: Promise.resolve(),
-      };
-      this.#workspaces.set(ws.id, runtime);
-
-      client.startEventStream({
-        onHint: (hint) => {
-          this.#hooks.onInvalidation?.(ws.id, hint);
-          this.#enqueueWorkspaceWork(ws.id, async () => {
-            await this.#handleHint(runtime, hint);
-          });
-        },
-        onStateChange: (connected, error) => {
-          runtime.syncState = {
-            workspaceId: ws.id,
-            connected,
-            lastSyncAt: connected
-              ? new Date().toISOString()
-              : runtime.syncState.lastSyncAt,
-            lastError: error,
-          };
-          this.#hooks.onSyncState?.(runtime.syncState);
-        },
-      });
-
-      void this.wakeWorkspace(ws.id);
+      this.#upsertWorkspaceRuntime(ws);
     }
+  }
+
+  async wakeAll(): Promise<void> {
+    if (this.#closed) return;
+    const runtimes = [...this.#workspaces.values()];
+    for (const rt of runtimes) {
+      rt.client.reconnectEventStream();
+    }
+    const renewers = [...this.#activeLeaseRenewers];
+    if (renewers.length > 0) {
+      await Promise.allSettled(renewers.map((fn) => fn()));
+    }
+    await Promise.allSettled(
+      runtimes.map((rt) => this.wakeWorkspace(rt.config.id)),
+    );
   }
 
   async wakeWorkspace(workspaceId: string): Promise<void> {
@@ -1156,6 +1347,127 @@ export class PairedRunner {
     return resolved;
   }
 
+  async #findProjectedThreadId(
+    workspaceId: string,
+    criteria: {
+      readonly scheduleId?: string;
+      readonly threadKey?: string;
+      readonly scheduleRunId?: string;
+      readonly agentRunId?: string;
+    },
+  ): Promise<string | null> {
+    if (this.#threadHost) {
+      const hit = await this.#threadHost
+        .findThreadByScheduleOrRun(workspaceId, criteria)
+        .catch(() => null);
+      return hit?.id ?? null;
+    }
+    if (!this.#store || !this.#connectionRegistry) {
+      return null;
+    }
+    const conn = this.#connectionRegistry.getConnection(workspaceId);
+    if (
+      !conn ||
+      conn.status === "revoked" ||
+      !conn.installationId ||
+      !conn.memberId
+    ) {
+      return null;
+    }
+    const hit = await this.#store
+      .findThreadByScheduleOrRun(workspaceId, {
+        ...criteria,
+        installationId: conn.installationId,
+        memberId: conn.memberId,
+      })
+      .catch(() => null);
+    return hit?.id ?? null;
+  }
+
+  async triggerAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+  }): Promise<{ readonly run: ScheduledJobRun; readonly threadId: string | null }> {
+    const rt = this.#workspaces.get(params.workspaceId);
+    if (!rt) {
+      throw new Error(`Unknown or disconnected workspace: ${params.workspaceId}`);
+    }
+    const run = await rt.client.callAction<ScheduledJobRun>(
+      "automations.schedule.trigger",
+      { id: params.scheduleId },
+      `desktop-trigger:${params.scheduleId}:${Date.now()}`,
+    );
+    this.#hooks.onInvalidation?.(params.workspaceId, {
+      organizationId: params.workspaceId,
+      module: "automations",
+      entity: "scheduled_run",
+      id: run.id,
+      kind: "created",
+    });
+    void this.wakeWorkspace(params.workspaceId);
+    const threadId = await this.#findProjectedThreadId(params.workspaceId, {
+      scheduleRunId: run.id,
+      scheduleId: params.scheduleId,
+    });
+    return { run, threadId };
+  }
+
+  async pauseAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+    readonly expectedVersion: number;
+    readonly reason?: string;
+  }): Promise<{ readonly schedule: ScheduledJob }> {
+    const rt = this.#workspaces.get(params.workspaceId);
+    if (!rt) {
+      throw new Error(`Unknown or disconnected workspace: ${params.workspaceId}`);
+    }
+    const schedule = await rt.client.callAction<ScheduledJob>(
+      "automations.schedule.pause",
+      {
+        id: params.scheduleId,
+        expectedVersion: params.expectedVersion,
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+      },
+      `desktop-pause:${params.scheduleId}:${params.expectedVersion}`,
+    );
+    this.#hooks.onInvalidation?.(params.workspaceId, {
+      organizationId: params.workspaceId,
+      module: "automations",
+      entity: "schedule",
+      id: schedule.id,
+      kind: "updated",
+    });
+    return { schedule };
+  }
+
+  async resumeAutomation(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+    readonly expectedVersion: number;
+  }): Promise<{ readonly schedule: ScheduledJob }> {
+    const rt = this.#workspaces.get(params.workspaceId);
+    if (!rt) {
+      throw new Error(`Unknown or disconnected workspace: ${params.workspaceId}`);
+    }
+    const schedule = await rt.client.callAction<ScheduledJob>(
+      "automations.schedule.resume",
+      {
+        id: params.scheduleId,
+        expectedVersion: params.expectedVersion,
+      },
+      `desktop-resume:${params.scheduleId}:${params.expectedVersion}`,
+    );
+    this.#hooks.onInvalidation?.(params.workspaceId, {
+      organizationId: params.workspaceId,
+      module: "automations",
+      entity: "schedule",
+      id: schedule.id,
+      kind: "updated",
+    });
+    return { schedule };
+  }
+
   async listAutomations(
     workspaceId?: string,
   ): Promise<ScheduledJobWithWorkspace[]> {
@@ -1166,11 +1478,25 @@ export class PairedRunner {
           "automations.schedule.list",
           { limit: 50 },
         );
-        return (res.schedules ?? []).map((schedule) => ({
-          workspaceId: rt.config.id,
-          workspaceName: rt.config.name,
-          schedule,
-        }));
+        const schedules = res.schedules ?? [];
+        return Promise.all(
+          schedules.map(async (schedule) => {
+            const effectiveKey =
+              schedule.threadMode === "persistent"
+                ? schedule.threadKey?.trim() || `schedule:${schedule.id}`
+                : undefined;
+            const threadId = await this.#findProjectedThreadId(rt.config.id, {
+              scheduleId: schedule.id,
+              ...(effectiveKey ? { threadKey: effectiveKey } : {}),
+            });
+            return {
+              workspaceId: rt.config.id,
+              workspaceName: rt.config.name,
+              schedule,
+              threadId,
+            };
+          }),
+        );
       }),
     );
     const all: ScheduledJobWithWorkspace[] = [];
@@ -1193,20 +1519,38 @@ export class PairedRunner {
     return all;
   }
 
-  async listRuns(workspaceId?: string): Promise<PairedRunSummary[]> {
+  async listRuns(
+    workspaceId?: string,
+    options?: {
+      readonly scheduleId?: string | undefined;
+      readonly limit?: number | undefined;
+    },
+  ): Promise<PairedRunSummary[]> {
     const targets = this.#selectWorkspaces(workspaceId);
+    const limit = Math.max(1, Math.min(100, options?.limit ?? 25));
     const all: PairedRunSummary[] = [];
     for (const rt of targets) {
       const [schedRunsRes, agentRunsRes] = await Promise.allSettled([
-        rt.client.callAction<{ runs: import("@owneverything/contracts").ScheduledJobRun[] }>(
+        rt.client.callAction<{ runs: ScheduledJobRun[] }>(
           "automations.schedule.runs",
-          { limit: 25 },
+          {
+            limit,
+            ...(options?.scheduleId ? { scheduleId: options.scheduleId } : {}),
+          },
         ),
-        rt.client.callAction<AgentRun[]>("agents.run.list", { limit: 25 }),
+        options?.scheduleId
+          ? Promise.resolve([] as AgentRun[])
+          : rt.client.callAction<AgentRun[]>("agents.run.list", { limit }),
       ]);
 
       if (schedRunsRes.status === "fulfilled") {
         for (const run of schedRunsRes.value.runs ?? []) {
+          if (options?.scheduleId && run.scheduleId !== options.scheduleId) {
+            continue;
+          }
+          const threadId = await this.#findProjectedThreadId(rt.config.id, {
+            scheduleRunId: run.id,
+          });
           all.push({
             workspaceId: rt.config.id,
             workspaceName: rt.config.name,
@@ -1219,11 +1563,16 @@ export class PairedRunner {
             summary: run.stdoutSummary,
             error: run.error,
             scheduledRun: run,
+            scheduleId: run.scheduleId,
+            threadId,
           });
         }
       }
       if (agentRunsRes.status === "fulfilled") {
         for (const run of agentRunsRes.value ?? []) {
+          const threadId = await this.#findProjectedThreadId(rt.config.id, {
+            agentRunId: run.id,
+          });
           all.push({
             workspaceId: rt.config.id,
             workspaceName: rt.config.name,
@@ -1236,12 +1585,14 @@ export class PairedRunner {
             summary: run.summary,
             error: run.errorMessage,
             agentRun: run,
+            scheduleId: null,
+            threadId,
           });
         }
       }
     }
     all.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    return all;
+    return all.slice(0, options?.limit ? limit : all.length);
   }
 
   async close(): Promise<void> {
@@ -1321,8 +1672,11 @@ export class PairedRunner {
         }
       }
     } catch (err) {
-      if (err instanceof WorkspaceActionError && err.status === 403) {
-        // User may not have approval:read role permission; continue checking checkpoints.
+      if (
+        err instanceof WorkspaceActionError &&
+        (err.status === 403 || err.status === 404)
+      ) {
+        // User may not have approval:read role permission or endpoint not mounted; continue checking checkpoints.
       } else {
         throw err;
       }
@@ -1348,25 +1702,87 @@ export class PairedRunner {
         continue;
       }
 
-      if (approval.status === "pending") continue;
+      if (approval.status === "pending") {
+        if (
+          typeof approval.version === "number" &&
+          approval.version !== entry.expectedVersion
+        ) {
+          const refreshedEntry: PausedCheckpointEntry = {
+            ...entry,
+            expectedVersion: approval.version,
+          };
+          this.#pausedCheckpoints.set(entry.approvalId, refreshedEntry);
+          await this.#persistPausedCheckpoint(refreshedEntry);
+          await this.#threadHost
+            ?.refreshWorkspaceApprovalLink({
+              workspaceId: rt.config.id,
+              workspaceName: rt.config.name,
+              approval,
+            })
+            .catch(() => {});
+        }
+        continue;
+      }
 
-      if (approval.status === "rejected") {
-        await rt.client.callAction(
-          "automations.schedule.reportPaired",
-          {
-            runId: entry.scheduleRunId,
-            leaseToken: entry.leaseToken,
-            approvalId: entry.approvalId,
-            exitCode: 1,
-            error: truncateText(
-              approval.resolutionNote
-                ? `Checkpoint approval rejected: ${approval.resolutionNote}`
-                : "Checkpoint approval rejected",
-              MAX_REPORT_ERROR_CHARS,
-            ),
-          },
-          `reject:${entry.scheduleRunId}:${entry.approvalId}`,
-        );
+      const approvalStatusStr = String(approval.status);
+      if (
+        approvalStatusStr === "rejected" ||
+        approvalStatusStr === "expired" ||
+        approvalStatusStr === "cancelled"
+      ) {
+        const failReason =
+          approvalStatusStr === "rejected"
+            ? approval.resolutionNote
+              ? `Checkpoint approval rejected: ${approval.resolutionNote}`
+              : "Checkpoint approval rejected"
+            : `Checkpoint approval ${approvalStatusStr}`;
+        await rt.client
+          .callAction(
+            "automations.schedule.reportPaired",
+            {
+              runId: entry.scheduleRunId,
+              leaseToken: entry.leaseToken,
+              approvalId: entry.approvalId,
+              exitCode: 1,
+              error: truncateText(failReason, MAX_REPORT_ERROR_CHARS),
+            },
+            `reject:${entry.scheduleRunId}:${entry.approvalId}`,
+          )
+          .catch(() => {});
+
+        if (this.#threadHost) {
+          if (approvalStatusStr === "rejected") {
+            await this.#threadHost
+              .syncResolvedWorkspaceApproval({
+                workspaceId: rt.config.id,
+                approvalId: entry.approvalId,
+                decision: "reject",
+                ...(approval.resolutionNote
+                  ? { note: approval.resolutionNote }
+                  : {}),
+              })
+              .catch(() => {});
+          } else {
+            await this.#threadHost
+              .refreshWorkspaceApprovalLink({
+                workspaceId: rt.config.id,
+                workspaceName: rt.config.name,
+                approval,
+              })
+              .catch(() => {});
+          }
+          if (entry.threadId) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: entry.threadId,
+                turnId: `turn-${entry.scheduleRunId}-s${entry.checkpoint.stepIndex}`,
+                status: "failed",
+                errorMessage: failReason,
+              })
+              .catch(() => {});
+          }
+        }
+
         this.#pausedCheckpoints.delete(entry.approvalId);
         await this.#removePersistedPausedCheckpoint(entry.approvalId);
         this.#hooks.onRunUpdate?.({
@@ -1374,7 +1790,7 @@ export class PairedRunner {
           kind: "scheduled_run",
           id: entry.scheduleRunId,
           status: "failed",
-          error: "Checkpoint approval rejected",
+          error: failReason,
         });
         continue;
       }
@@ -1392,6 +1808,16 @@ export class PairedRunner {
             },
             `claim-resume:${entry.approvalId}:${approval.version}`,
           );
+        await this.#threadHost
+          ?.syncResolvedWorkspaceApproval({
+            workspaceId: rt.config.id,
+            approvalId: entry.approvalId,
+            decision: "approve",
+            ...(approval.resolutionNote
+              ? { note: approval.resolutionNote }
+              : {}),
+          })
+          .catch(() => {});
         this.#pausedCheckpoints.delete(entry.approvalId);
         await this.#removePersistedPausedCheckpoint(entry.approvalId);
         const resumedPriorOutputs = Array.isArray(
@@ -1429,15 +1855,19 @@ export class PairedRunner {
                 entry.checkpoint.resumeContext["threadMode"].trim()
               ? entry.checkpoint.resumeContext["threadMode"].trim()
               : "fresh";
-        await this.#executePipelineSteps({
+        await this.#runPipelineWithLeaseRenewal({
           rt,
           scheduleId: entry.scheduleId,
+          scheduleName:
+            typeof entry.checkpoint.resumeContext?.["scheduleName"] === "string"
+              ? entry.checkpoint.resumeContext["scheduleName"]
+              : undefined,
           scheduleRunId: entry.scheduleRunId,
           leaseToken: entry.leaseToken,
           configVersion: resumedConfigVersion,
           threadMode: resumedThreadMode,
           threadKey: resumedThreadKey,
-          wakeAgentId: entry.wakeAgentId,
+          wakeAgentId: entry.wakeAgentId ?? null,
           steps: resumed.checkpoint.remainingSteps.map((s) => ({
             stepIndex: s.stepIndex,
             title: s.title,
@@ -1466,7 +1896,10 @@ export class PairedRunner {
           `claim-paired:${rt.config.id}:${Date.now()}:${claimIdx}`,
         );
       } catch (err) {
-        if (err instanceof WorkspaceActionError && err.status === 403) {
+        if (
+          err instanceof WorkspaceActionError &&
+          (err.status === 403 || err.status === 404)
+        ) {
           return;
         }
         throw err;
@@ -1500,31 +1933,28 @@ export class PairedRunner {
 
       const cfg = job.scriptConfig;
       if (cfg?.steps && cfg.steps.length > 0) {
-        await this.#withLeaseRenewal(
+        await this.#runPipelineWithLeaseRenewal({
           rt,
-          "schedule",
-          run.id,
+          scheduleId: job.id,
+          scheduleName: job.name,
+          scheduleRunId: run.id,
           leaseToken,
-          () =>
-            this.#executePipelineSteps({
-              rt,
-              scheduleId: job.id,
-              scheduleRunId: run.id,
-              leaseToken,
-              configVersion: jobVersion,
-              threadMode: jobThreadMode,
-              threadKey: jobThreadKey,
-              wakeAgentId: job.agentId,
-              steps: cfg.steps!,
-              totalSteps: cfg.steps!.length,
-              defaultWorkingDir: cfg.workingDir,
-              alreadyApprovedFirstStep: false,
-            }),
-        );
+          configVersion: jobVersion,
+          threadMode: jobThreadMode,
+          threadKey: jobThreadKey,
+          wakeAgentId: job.agentId ?? null,
+          steps: cfg.steps,
+          totalSteps: cfg.steps.length,
+          defaultWorkingDir: cfg.workingDir,
+          alreadyApprovedFirstStep: false,
+        });
         continue;
       }
 
       // Single script execution
+      const turnId = `turn-${run.id}`;
+      let projectedThreadId: string | null = null;
+      const scriptAbort = new AbortController();
       try {
         const workingDir = resolveRequestedWorkingDir(
           cfg?.workingDir,
@@ -1549,22 +1979,71 @@ export class PairedRunner {
           configVersion: jobVersion,
           spec,
         });
+        const scriptPrompt =
+          job.prompt ||
+          `Run script: ${[spec.command, ...spec.args].join(" ").trim()}`;
+        const projected = await this.#projectScheduledThreadTurn({
+          workspaceConnectionId: rt.config.id,
+          scheduleId: job.id,
+          scheduleName: job.name,
+          runId: run.id,
+          threadMode: jobThreadMode,
+          threadKey: jobThreadKey,
+          workingDir,
+          preset: "script",
+          turnId,
+          prompt: scriptPrompt,
+          onInterrupt: () => {
+            scriptAbort.abort();
+          },
+        });
+        projectedThreadId = projected?.threadId ?? null;
+        const turnSignal = projected?.abortController.signal;
+
         const result = await this.#withLeaseRenewal(
           rt,
           "schedule",
           run.id,
           leaseToken,
-          () =>
+          (leaseSignal) =>
             spawnScrubbedProcess({
               command: spec.command,
               args: spec.args,
               cwd: spec.workingDir,
               env: buildScrubbedEnv({ tempDir: tmpdir() }),
               timeoutMs: spec.timeoutMs,
-              signal: this.#abortController.signal,
+              signal: turnSignal
+                ? AbortSignal.any([
+                    this.#abortController.signal,
+                    scriptAbort.signal,
+                    turnSignal,
+                    leaseSignal,
+                  ])
+                : AbortSignal.any([
+                    this.#abortController.signal,
+                    scriptAbort.signal,
+                    leaseSignal,
+                  ]),
               processLedger: this.#processLedger,
               processKind: "script",
+              threadId: projectedThreadId,
             }),
+          {
+            abortController: scriptAbort,
+            onLeaseLost: async () => {
+              if (projectedThreadId && this.#threadHost) {
+                await this.#threadHost
+                  .finishProjectedTurn({
+                    threadId: projectedThreadId,
+                    turnId,
+                    status: "failed",
+                    errorCode: "LEASE_LOST",
+                    errorMessage: "Paired lease expired before script completion",
+                  })
+                  .catch(() => {});
+              }
+            },
+          },
         );
 
         const exitCode = result.timedOut ? 1 : (result.code ?? 1);
@@ -1572,14 +2051,53 @@ export class PairedRunner {
           normalizeGatekeeperStdout(exitCode, result.stdout),
           MAX_SCHEDULE_STDOUT_CHARS,
         );
-        const errorMsg = result.timedOut
-          ? "Paired script timed out"
-          : exitCode !== 0
-            ? truncateText(
-                result.stderr.trim() || `Exited with code ${exitCode}`,
-                MAX_REPORT_ERROR_CHARS,
-              )
-            : undefined;
+        const errorMsg = result.aborted
+          ? "Paired script aborted"
+          : result.timedOut
+            ? "Paired script timed out"
+            : exitCode !== 0
+              ? truncateText(
+                  result.stderr.trim() || `Exited with code ${exitCode}`,
+                  MAX_REPORT_ERROR_CHARS,
+                )
+              : undefined;
+
+        if (projectedThreadId && this.#threadHost) {
+          await this.#threadHost
+            .appendProjectedOutput({
+              threadId: projectedThreadId,
+              turnId,
+              toolSummary: {
+                text: `${spec.command} (${workingDir}) exited ${exitCode}`,
+                metadata: {
+                  kind: "script",
+                  command: spec.command,
+                  workingDir,
+                  exitCode,
+                },
+              },
+            })
+            .catch(() => {});
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: projectedThreadId,
+              turnId,
+              status: exitCode === 0 ? "completed" : "failed",
+              ...(exitCode === 0
+                ? { finalText: normalizedStdout || "Completed" }
+                : { errorMessage: errorMsg ?? `Exited with code ${exitCode}` }),
+            })
+            .catch(() => {});
+        } else if (projectedThreadId && this.#store) {
+          await this.#store
+            .updateTurnStatus({
+              turnId,
+              threadId: projectedThreadId,
+              status: exitCode === 0 ? "completed" : "failed",
+              ...(errorMsg ? { errorMessage: errorMsg } : {}),
+            })
+            .catch(() => {});
+        }
 
         const reported = await rt.client.callAction<{ status: string }>(
           "automations.schedule.reportPaired",
@@ -1605,16 +2123,38 @@ export class PairedRunner {
           err instanceof Error ? err.message : "Paired script execution failed",
           MAX_REPORT_ERROR_CHARS,
         );
-        await rt.client.callAction(
-          "automations.schedule.reportPaired",
-          {
-            runId: run.id,
-            leaseToken,
-            exitCode: 1,
-            error: errorMsg,
-          },
-          `report-paired-err:${run.id}`,
-        );
+        if (projectedThreadId && this.#threadHost) {
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: projectedThreadId,
+              turnId,
+              status: "failed",
+              ...(err instanceof PolicyError ? { errorCode: err.code } : {}),
+              errorMessage: errorMsg,
+            })
+            .catch(() => {});
+        } else if (projectedThreadId && this.#store) {
+          await this.#store
+            .updateTurnStatus({
+              turnId,
+              threadId: projectedThreadId,
+              status: "failed",
+              errorMessage: errorMsg,
+            })
+            .catch(() => {});
+        }
+        await rt.client
+          .callAction(
+            "automations.schedule.reportPaired",
+            {
+              runId: run.id,
+              leaseToken,
+              exitCode: 1,
+              error: errorMsg,
+            },
+            `report-paired-err:${run.id}`,
+          )
+          .catch(() => {});
         this.#hooks.onRunUpdate?.({
           workspaceId: rt.config.id,
           kind: "scheduled_run",
@@ -1672,6 +2212,7 @@ export class PairedRunner {
         : "1";
     const turnId = `turn-${runId}`;
     let projectedThreadId: string | null = null;
+    const jobAbort = new AbortController();
 
     try {
       const cfg = job.scriptConfig;
@@ -1693,40 +2234,64 @@ export class PairedRunner {
       // Scheduled CLI/agent jobs without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
       const projected = await this.#projectScheduledThreadTurn({
         workspaceConnectionId: rt.config.id,
+        scheduleId: job.id,
+        scheduleName: job.name,
         runId,
         threadMode: job.threadMode,
         threadKey: job.threadKey,
         workingDir,
+        preset: presetRaw,
         turnId,
         prompt,
+        onInterrupt: () => {
+          jobAbort.abort();
+        },
       });
       projectedThreadId = projected?.threadId ?? null;
+      const turnSignal = projected?.abortController.signal;
 
       const outcome = await this.#withLeaseRenewal(
         rt,
         "schedule",
         runId,
         leaseToken,
-        () =>
+        (leaseSignal) =>
           this.#runCliExecution({
             preset: presetRaw,
             prompt,
             workingDir,
             timeoutMs,
-          }),
-      );
-      if (projectedThreadId && this.#store) {
-        await this.#store
-          .updateTurnStatus({
-            turnId,
             threadId: projectedThreadId,
-            status: outcome.exitCode === 0 ? "completed" : "failed",
-            ...(outcome.exitCode !== 0 && outcome.error
-              ? { errorMessage: outcome.error }
-              : {}),
-          })
-          .catch(() => {});
-      }
+            signal: turnSignal
+              ? AbortSignal.any([
+                  this.#abortController.signal,
+                  jobAbort.signal,
+                  turnSignal,
+                  leaseSignal,
+                ])
+              : AbortSignal.any([
+                  this.#abortController.signal,
+                  jobAbort.signal,
+                  leaseSignal,
+                ]),
+          }),
+        {
+          abortController: jobAbort,
+          onLeaseLost: async () => {
+            if (projectedThreadId && this.#threadHost) {
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: projectedThreadId,
+                  turnId,
+                  status: "failed",
+                  errorCode: "LEASE_LOST",
+                  errorMessage: "Paired lease expired before scheduled agent completion",
+                })
+                .catch(() => {});
+            }
+          },
+        },
+      );
 
       const safeStdout = truncateText(
         outcome.stdout,
@@ -1735,6 +2300,28 @@ export class PairedRunner {
       const safeError = outcome.error
         ? truncateText(outcome.error, MAX_REPORT_ERROR_CHARS)
         : undefined;
+
+      if (projectedThreadId && this.#threadHost) {
+        await this.#threadHost
+          .finishProjectedTurn({
+            threadId: projectedThreadId,
+            turnId,
+            status: outcome.exitCode === 0 ? "completed" : "failed",
+            ...(outcome.exitCode === 0
+              ? { finalText: safeStdout || "Completed" }
+              : { errorMessage: safeError ?? `CLI exited with code ${outcome.exitCode}` }),
+          })
+          .catch(() => {});
+      } else if (projectedThreadId && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId: projectedThreadId,
+            status: outcome.exitCode === 0 ? "completed" : "failed",
+            ...(safeError ? { errorMessage: safeError } : {}),
+          })
+          .catch(() => {});
+      }
 
       const reported = await rt.client.callAction<{ status: string }>(
         "automations.schedule.reportPaired",
@@ -1756,31 +2343,42 @@ export class PairedRunner {
         error: safeError ?? null,
       });
     } catch (err) {
-      if (projectedThreadId && this.#store) {
+      const errorMsg = truncateText(
+        err instanceof Error ? err.message : "Paired CLI execution failed",
+        MAX_REPORT_ERROR_CHARS,
+      );
+      if (projectedThreadId && this.#threadHost) {
+        await this.#threadHost
+          .finishProjectedTurn({
+            threadId: projectedThreadId,
+            turnId,
+            status: "failed",
+            ...(err instanceof PolicyError ? { errorCode: err.code } : {}),
+            errorMessage: errorMsg,
+          })
+          .catch(() => {});
+      } else if (projectedThreadId && this.#store) {
         await this.#store
           .updateTurnStatus({
             turnId,
             threadId: projectedThreadId,
             status: "failed",
-            errorMessage:
-              err instanceof Error ? err.message : "Paired CLI execution failed",
+            errorMessage: errorMsg,
           })
           .catch(() => {});
       }
-      const errorMsg = truncateText(
-        err instanceof Error ? err.message : "Paired CLI execution failed",
-        MAX_REPORT_ERROR_CHARS,
-      );
-      await rt.client.callAction(
-        "automations.schedule.reportPaired",
-        {
-          runId,
-          leaseToken,
-          exitCode: 1,
-          error: errorMsg,
-        },
-        `report-paired-agent-err:${runId}`,
-      );
+      await rt.client
+        .callAction(
+          "automations.schedule.reportPaired",
+          {
+            runId,
+            leaseToken,
+            exitCode: 1,
+            error: errorMsg,
+          },
+          `report-paired-agent-err:${runId}`,
+        )
+        .catch(() => {});
       this.#hooks.onRunUpdate?.({
         workspaceId: rt.config.id,
         kind: "scheduled_run",
@@ -1791,9 +2389,10 @@ export class PairedRunner {
     }
   }
 
-  async #executePipelineSteps(params: {
+  async #runPipelineWithLeaseRenewal(params: {
     readonly rt: WorkspaceRuntime;
     readonly scheduleId: string;
+    readonly scheduleName?: string | undefined;
     readonly scheduleRunId: string;
     readonly leaseToken: string;
     readonly configVersion?: string | undefined;
@@ -1807,12 +2406,314 @@ export class PairedRunner {
     readonly alreadyApprovedFirstStep: boolean;
     readonly priorOutputs?: readonly string[] | undefined;
   }): Promise<void> {
+    const pipelineAbort = new AbortController();
+    let currentThreadId: string | null = null;
+    let currentStepTurnId: string | null = null;
+    const leaseState = { lost: false };
+    try {
+      await this.#withLeaseRenewal(
+        params.rt,
+        "schedule",
+        params.scheduleRunId,
+        params.leaseToken,
+        (leaseSignal) =>
+          this.#executePipelineSteps({
+            ...params,
+            signal: AbortSignal.any([
+              this.#abortController.signal,
+              pipelineAbort.signal,
+              leaseSignal,
+            ]),
+            leaseState,
+            onStepProjected: (threadId, stepTurnId) => {
+              currentThreadId = threadId;
+              currentStepTurnId = stepTurnId;
+            },
+          }),
+        {
+          abortController: pipelineAbort,
+          onLeaseLost: async () => {
+            leaseState.lost = true;
+            if (currentThreadId && currentStepTurnId && this.#threadHost) {
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: currentThreadId,
+                  turnId: currentStepTurnId,
+                  status: "failed",
+                  errorCode: "LEASE_LOST",
+                  errorMessage: "Paired lease expired before pipeline completion",
+                })
+                .catch(() => {});
+            }
+          },
+        },
+      );
+    } catch (err) {
+      const errorMsg = truncateText(
+        err instanceof Error ? err.message : "Paired pipeline execution failed",
+        MAX_REPORT_ERROR_CHARS,
+      );
+      if (currentThreadId && currentStepTurnId && this.#threadHost) {
+        await this.#threadHost
+          .finishProjectedTurn({
+            threadId: currentThreadId,
+            turnId: currentStepTurnId,
+            status: "failed",
+            ...(err instanceof PolicyError ? { errorCode: err.code } : {}),
+            errorMessage: errorMsg,
+          })
+          .catch(() => {});
+      }
+      await params.rt.client
+        .callAction(
+          "automations.schedule.reportPaired",
+          {
+            runId: params.scheduleRunId,
+            leaseToken: params.leaseToken,
+            ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+            exitCode: 1,
+            error: errorMsg,
+          },
+          `report-pipeline-err:${params.scheduleRunId}`,
+        )
+        .catch(() => {});
+      this.#hooks.onRunUpdate?.({
+        workspaceId: params.rt.config.id,
+        kind: "scheduled_run",
+        id: params.scheduleRunId,
+        status: "failed",
+        error: errorMsg,
+      });
+    }
+  }
+
+  async #executePipelineSteps(params: {
+    readonly rt: WorkspaceRuntime;
+    readonly scheduleId: string;
+    readonly scheduleName?: string | undefined;
+    readonly scheduleRunId: string;
+    readonly leaseToken: string;
+    readonly configVersion?: string | undefined;
+    readonly threadMode?: string | null | undefined;
+    readonly threadKey?: string | null | undefined;
+    readonly wakeAgentId: string | null;
+    readonly steps: readonly ScheduledScriptStep[];
+    readonly totalSteps: number;
+    readonly defaultWorkingDir?: string | null | undefined;
+    readonly approvalId?: string | undefined;
+    readonly alreadyApprovedFirstStep: boolean;
+    readonly priorOutputs?: readonly string[] | undefined;
+    readonly signal?: AbortSignal | undefined;
+    readonly leaseState?: { readonly lost: boolean } | undefined;
+    readonly onStepProjected?: ((threadId: string, stepTurnId: string) => void) | undefined;
+  }): Promise<void> {
     const outputs: string[] = [...(params.priorOutputs ?? [])];
     let lastExitCode = 0;
+
+    const conn = this.#connectionRegistry?.getConnection(params.rt.config.id);
+    const pipelineThreadId =
+      conn && conn.status === "connected"
+        ? resolveScheduledProjectionThreadId({
+            workspaceId: conn.id,
+            memberId: conn.memberId,
+            runId: params.scheduleRunId,
+            scheduleId: params.scheduleId,
+            threadMode: params.threadMode,
+            threadKey: params.threadKey,
+          })
+        : null;
+    const modeNormalized = (params.threadMode ?? "fresh").trim().toLowerCase();
+    const isPersistentPipeline =
+      modeNormalized === "persistent" ||
+      modeNormalized === "keyed" ||
+      modeNormalized === "reuse";
+    const effectivePipelineKey =
+      params.threadKey?.trim() ||
+      (isPersistentPipeline ? `schedule:${params.scheduleId}` : null);
+    const pipelineCwdCandidate =
+      typeof params.defaultWorkingDir === "string" &&
+      params.defaultWorkingDir.trim()
+        ? params.defaultWorkingDir.trim()
+        : typeof params.steps[0]?.spec["workingDir"] === "string" &&
+            params.steps[0].spec["workingDir"].trim()
+          ? params.steps[0].spec["workingDir"].trim()
+          : null;
+    let validatedPipelineCwd: string | null = null;
+    if (pipelineCwdCandidate) {
+      try {
+        validatedPipelineCwd = assertGrantedWorkingDir(
+          pipelineCwdCandidate,
+          this.#grantedFolders,
+        );
+      } catch {
+        validatedPipelineCwd = null;
+      }
+    }
+    if (pipelineThreadId && this.#threadHost) {
+      await this.#threadHost
+        .ensureAutomationThread({
+          threadId: pipelineThreadId,
+          title:
+            params.scheduleName?.trim() ||
+            `Pipeline ${effectivePipelineKey || params.scheduleRunId}`,
+          workspaceConnectionId: params.rt.config.id,
+          executionPolicy: validatedPipelineCwd
+            ? UNATTENDED_GRANTED_FOLDER_POLICY
+            : UNATTENDED_WORKSPACE_POLICY,
+          environmentKind: validatedPipelineCwd
+            ? "granted-folder"
+            : "workspace-only",
+          environmentConfig: {
+            ...(validatedPipelineCwd ? { cwd: validatedPipelineCwd } : {}),
+            preset: "script",
+            providerId: "script",
+          },
+          originKind: "automation",
+          originRef:
+            params.scheduleName?.trim() ||
+            effectivePipelineKey ||
+            params.scheduleRunId,
+          scheduleId: params.scheduleId,
+          scheduleRunId: params.scheduleRunId,
+          threadKey: effectivePipelineKey,
+        })
+        .catch(() => {});
+    }
 
     for (let i = 0; i < params.steps.length; i++) {
       const step = params.steps[i]!;
       const stepIndex = step.stepIndex ?? i;
+      const stepTurnId = `turn-${params.scheduleRunId}-s${stepIndex}`;
+
+      if (params.signal?.aborted) {
+        const abortMsg = params.leaseState?.lost
+          ? "Paired lease expired before step execution"
+          : "Pipeline execution aborted";
+        if (pipelineThreadId && this.#threadHost) {
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: pipelineThreadId,
+              turnId: stepTurnId,
+              status: "failed",
+              ...(params.leaseState?.lost ? { errorCode: "LEASE_LOST" } : {}),
+              errorMessage: abortMsg,
+            })
+            .catch(() => {});
+        }
+        await params.rt.client
+          .callAction(
+            "automations.schedule.reportPaired",
+            {
+              runId: params.scheduleRunId,
+              leaseToken: params.leaseToken,
+              ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+              exitCode: 1,
+              error: abortMsg,
+            },
+            `report-step-abort:${params.scheduleRunId}:${stepIndex}`,
+          )
+          .catch(() => {});
+        this.#hooks.onRunUpdate?.({
+          workspaceId: params.rt.config.id,
+          kind: "scheduled_run",
+          id: params.scheduleRunId,
+          status: "failed",
+          error: abortMsg,
+        });
+        return;
+      }
+
+      const stepAbort = new AbortController();
+      let stepTurnSignal: AbortSignal | undefined;
+      let stepProjected = false;
+
+      if (pipelineThreadId && this.#threadHost) {
+        if (i === 0 && params.alreadyApprovedFirstStep) {
+          const resumed = await this.#threadHost
+            .resumeProjectedTurn({
+              threadId: pipelineThreadId,
+              turnId: stepTurnId,
+              onInterrupt: () => {
+                stepAbort.abort();
+              },
+            })
+            .catch(() => null);
+          if (resumed?.resumed) {
+            stepTurnSignal = resumed.abortController.signal;
+            stepProjected = true;
+            params.onStepProjected?.(pipelineThreadId, stepTurnId);
+          } else {
+            const existingTurn = (
+              await this.#threadHost
+                .getThreadSnapshot(pipelineThreadId)
+                .catch(() => null)
+            )?.turns.find((t) => t.id === stepTurnId);
+            if (existingTurn) {
+              const cancelMsg =
+                existingTurn.status === "interrupted"
+                  ? "Pipeline step was interrupted before approval resume"
+                  : `Pipeline step cannot resume from status "${existingTurn.status}"`;
+              await params.rt.client
+                .callAction(
+                  "automations.schedule.reportPaired",
+                  {
+                    runId: params.scheduleRunId,
+                    leaseToken: params.leaseToken,
+                    ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                    exitCode: 1,
+                    error: cancelMsg,
+                  },
+                  `report-step-interrupted:${params.scheduleRunId}:${stepIndex}`,
+                )
+                .catch(() => {});
+              this.#hooks.onRunUpdate?.({
+                workspaceId: params.rt.config.id,
+                kind: "scheduled_run",
+                id: params.scheduleRunId,
+                status: "failed",
+                error: cancelMsg,
+              });
+              return;
+            }
+            const started = await this.#threadHost
+              .beginProjectedTurn({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                prompt: `Step ${stepIndex + 1}/${params.totalSteps}: ${step.title}`,
+                principalKind: "automation",
+                triggerKind: "scheduled",
+                onInterrupt: () => {
+                  stepAbort.abort();
+                },
+              })
+              .catch(() => null);
+            if (started) {
+              stepTurnSignal = started.abortController.signal;
+              stepProjected = true;
+              params.onStepProjected?.(pipelineThreadId, stepTurnId);
+            }
+          }
+        } else {
+          const started = await this.#threadHost
+            .beginProjectedTurn({
+              threadId: pipelineThreadId,
+              turnId: stepTurnId,
+              prompt: `Step ${stepIndex + 1}/${params.totalSteps}: ${step.title}`,
+              principalKind: "automation",
+              triggerKind: "scheduled",
+              onInterrupt: () => {
+                stepAbort.abort();
+              },
+            })
+            .catch(() => null);
+          if (started) {
+            stepTurnSignal = started.abortController.signal;
+            stepProjected = true;
+            params.onStepProjected?.(pipelineThreadId, stepTurnId);
+          }
+        }
+      }
+
       const needsApproval =
         !(i === 0 && params.alreadyApprovedFirstStep) &&
         (step.requiresApproval === true ||
@@ -1854,10 +2755,49 @@ export class PairedRunner {
             ...(params.configVersion
               ? { configVersion: params.configVersion }
               : {}),
+            ...(params.scheduleName ? { scheduleName: params.scheduleName } : {}),
             ...(params.threadMode ? { threadMode: params.threadMode } : {}),
             ...(params.threadKey ? { threadKey: params.threadKey } : {}),
           },
         };
+
+        if (params.signal?.aborted) {
+          const abortMsg = params.leaseState?.lost
+            ? "Paired lease expired before checkpoint request"
+            : "Pipeline aborted before checkpoint request";
+          if (pipelineThreadId && this.#threadHost && stepProjected) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                status: "failed",
+                ...(params.leaseState?.lost ? { errorCode: "LEASE_LOST" } : {}),
+                errorMessage: abortMsg,
+              })
+              .catch(() => {});
+          }
+          await params.rt.client
+            .callAction(
+              "automations.schedule.reportPaired",
+              {
+                runId: params.scheduleRunId,
+                leaseToken: params.leaseToken,
+                ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                exitCode: 1,
+                error: abortMsg,
+              },
+              `report-cp-abort:${params.scheduleRunId}:${stepIndex}`,
+            )
+            .catch(() => {});
+          this.#hooks.onRunUpdate?.({
+            workspaceId: params.rt.config.id,
+            kind: "scheduled_run",
+            id: params.scheduleRunId,
+            status: "failed",
+            error: abortMsg,
+          });
+          return;
+        }
 
         const pending =
           await params.rt.client.callAction<RequestApprovalCheckpointResult>(
@@ -1876,11 +2816,40 @@ export class PairedRunner {
           scheduleId: params.scheduleId,
           scheduleRunId: params.scheduleRunId,
           leaseToken: params.leaseToken,
-          wakeAgentId: params.wakeAgentId,
+          wakeAgentId: params.wakeAgentId ?? null,
+          ...(pipelineThreadId ? { threadId: pipelineThreadId } : {}),
           checkpoint,
           priorOutputs: outputs,
         };
         await this.#persistPausedCheckpoint(cpEntry);
+
+        if (pipelineThreadId && this.#threadHost && stepProjected) {
+          await this.#threadHost
+            .attachWorkspaceApprovalLink({
+              threadId: pipelineThreadId,
+              sourceTurnId: stepTurnId,
+              workspaceConnectionId: params.rt.config.id,
+              workspaceName: params.rt.config.name,
+              approvalId: pending.approvalId,
+              canonicalAction: "runner.step.checkpoint",
+              viaTool: "pipeline.checkpoint",
+              riskTier: "external_effect",
+              inputSummary: {
+                stepTitle: step.title,
+                commandPreview: checkpoint.commandPreview,
+                ...(validatedWd ? { workingDir: validatedWd } : {}),
+              },
+              expectedVersion: pending.version,
+            })
+            .catch(() => {});
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: pipelineThreadId,
+              turnId: stepTurnId,
+              status: "waiting_interaction",
+            })
+            .catch(() => {});
+        }
 
         await params.rt.client.callAction(
           "automations.schedule.reportPaired",
@@ -1893,6 +2862,15 @@ export class PairedRunner {
           `pause:${params.scheduleRunId}:${pending.approvalId}`,
         );
         this.#pausedCheckpoints.set(pending.approvalId, cpEntry);
+        this.#hooks.onApprovalNotification?.({
+          workspaceId: params.rt.config.id,
+          workspaceName: params.rt.config.name,
+          approvalId: pending.approvalId,
+          action: "runner.step.checkpoint",
+          riskTier: "external_effect",
+          stepTitle: step.title,
+          ...(pipelineThreadId ? { threadId: pipelineThreadId } : {}),
+        });
         this.#hooks.onRunUpdate?.({
           workspaceId: params.rt.config.id,
           kind: "scheduled_run",
@@ -1901,6 +2879,13 @@ export class PairedRunner {
         });
         return;
       }
+
+      const stepComposedSignal = AbortSignal.any([
+        this.#abortController.signal,
+        stepAbort.signal,
+        ...(params.signal ? [params.signal] : []),
+        ...(stepTurnSignal ? [stepTurnSignal] : []),
+      ]);
 
       try {
         if (step.kind === "script") {
@@ -1955,18 +2940,49 @@ export class PairedRunner {
             cwd: spec.workingDir,
             env: buildScrubbedEnv({ tempDir: tmpdir() }),
             timeoutMs: spec.timeoutMs,
-            signal: this.#abortController.signal,
+            signal: stepComposedSignal,
             processLedger: this.#processLedger,
             processKind: "script",
+            threadId: pipelineThreadId,
           });
           lastExitCode = res.timedOut ? 1 : (res.code ?? 1);
+          if (pipelineThreadId && this.#threadHost && stepProjected) {
+            await this.#threadHost
+              .appendProjectedOutput({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                toolSummary: {
+                  text: `Script step "${step.title}" (${spec.command}) exited ${lastExitCode}`,
+                  metadata: {
+                    kind: "script",
+                    stepIndex,
+                    command: spec.command,
+                    workingDir,
+                    exitCode: lastExitCode,
+                  },
+                },
+              })
+              .catch(() => {});
+          }
           if (lastExitCode !== 0) {
             const errMsg = truncateText(
-              res.timedOut
-                ? `Step "${step.title}" timed out`
-                : res.stderr.trim() || `Step "${step.title}" exited ${lastExitCode}`,
+              res.aborted
+                ? `Step "${step.title}" aborted`
+                : res.timedOut
+                  ? `Step "${step.title}" timed out`
+                  : res.stderr.trim() || `Step "${step.title}" exited ${lastExitCode}`,
               MAX_REPORT_ERROR_CHARS,
             );
+            if (pipelineThreadId && this.#threadHost && stepProjected) {
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: pipelineThreadId,
+                  turnId: stepTurnId,
+                  status: "failed",
+                  errorMessage: errMsg,
+                })
+                .catch(() => {});
+            }
             await params.rt.client.callAction(
               "automations.schedule.reportPaired",
               {
@@ -1987,7 +3003,21 @@ export class PairedRunner {
             });
             return;
           }
-          if (res.stdout.trim()) outputs.push(res.stdout.trim());
+          const stepOut = res.stdout.trim();
+          if (stepOut) outputs.push(stepOut);
+          if (pipelineThreadId && this.#threadHost && stepProjected) {
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                status: "completed",
+                finalText: truncateText(
+                  stepOut || `Step "${step.title}" succeeded`,
+                  MAX_SCHEDULE_STDOUT_CHARS,
+                ),
+              })
+              .catch(() => {});
+          }
         } else if (step.kind === "cli") {
           const workingDir = resolveRequestedWorkingDir(
             typeof step.spec["workingDir"] === "string"
@@ -2015,17 +3045,23 @@ export class PairedRunner {
             typeof step.spec["prompt"] === "string"
               ? step.spec["prompt"]
               : step.title;
-          const stepTurnId = `turn-${params.scheduleRunId}-s${stepIndex}`;
           // Scheduled CLI steps without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
-          const projectedStep = await this.#projectScheduledThreadTurn({
-            workspaceConnectionId: params.rt.config.id,
-            runId: params.scheduleRunId,
-            threadMode: params.threadMode,
-            threadKey: params.threadKey,
-            workingDir,
-            turnId: stepTurnId,
-            prompt: stepPrompt,
-          });
+          let fallbackCliThreadId: string | null = pipelineThreadId;
+          if (!stepProjected) {
+            const legacyProjected = await this.#projectScheduledThreadTurn({
+              workspaceConnectionId: params.rt.config.id,
+              scheduleId: params.scheduleId,
+              scheduleName: params.scheduleName,
+              runId: params.scheduleRunId,
+              threadMode: params.threadMode,
+              threadKey: params.threadKey,
+              workingDir,
+              preset,
+              turnId: stepTurnId,
+              prompt: stepPrompt,
+            }).catch(() => null);
+            fallbackCliThreadId = legacyProjected?.threadId ?? null;
+          }
           const outcome = await this.#runCliExecution({
             preset,
             prompt: stepPrompt,
@@ -2035,12 +3071,49 @@ export class PairedRunner {
                 ? step.spec["model"]
                 : undefined,
             timeoutMs,
+            signal: stepComposedSignal,
+            threadId: fallbackCliThreadId,
           });
-          if (projectedStep && this.#store) {
+          if (fallbackCliThreadId && this.#threadHost && stepProjected) {
+            await this.#threadHost
+              .appendProjectedOutput({
+                threadId: fallbackCliThreadId,
+                turnId: stepTurnId,
+                toolSummary: {
+                  text: `CLI step "${step.title}" (${preset}) exited ${outcome.exitCode}`,
+                  metadata: {
+                    kind: "cli",
+                    stepIndex,
+                    preset,
+                    workingDir,
+                    exitCode: outcome.exitCode,
+                  },
+                },
+              })
+              .catch(() => {});
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: fallbackCliThreadId,
+                turnId: stepTurnId,
+                status: outcome.exitCode === 0 ? "completed" : "failed",
+                ...(outcome.exitCode === 0
+                  ? {
+                      finalText: truncateText(
+                        outcome.stdout || `CLI step "${step.title}" completed`,
+                        MAX_SCHEDULE_STDOUT_CHARS,
+                      ),
+                    }
+                  : {
+                      errorMessage:
+                        outcome.error ?? `CLI step "${step.title}" failed`,
+                    }),
+              })
+              .catch(() => {});
+          } else if (fallbackCliThreadId && this.#store) {
             await this.#store
               .updateTurnStatus({
                 turnId: stepTurnId,
-                threadId: projectedStep.threadId,
+                threadId: fallbackCliThreadId,
                 status: outcome.exitCode === 0 ? "completed" : "failed",
                 ...(outcome.exitCode !== 0 && outcome.error
                   ? { errorMessage: outcome.error }
@@ -2085,13 +3158,82 @@ export class PairedRunner {
             step.spec["input"] ?? {},
             `step-action:${params.scheduleRunId}:${stepIndex}`,
           );
-          outputs.push(JSON.stringify(res));
+          if (params.signal?.aborted) {
+            const abortMsg = params.leaseState?.lost
+              ? "Paired lease expired during action step"
+              : "Pipeline aborted during action step";
+            if (pipelineThreadId && this.#threadHost && stepProjected) {
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: pipelineThreadId,
+                  turnId: stepTurnId,
+                  status: "failed",
+                  ...(params.leaseState?.lost ? { errorCode: "LEASE_LOST" } : {}),
+                  errorMessage: abortMsg,
+                })
+                .catch(() => {});
+            }
+            await params.rt.client
+              .callAction(
+                "automations.schedule.reportPaired",
+                {
+                  runId: params.scheduleRunId,
+                  leaseToken: params.leaseToken,
+                  ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                  exitCode: 1,
+                  error: abortMsg,
+                },
+                `report-action-abort:${params.scheduleRunId}:${stepIndex}`,
+              )
+              .catch(() => {});
+            this.#hooks.onRunUpdate?.({
+              workspaceId: params.rt.config.id,
+              kind: "scheduled_run",
+              id: params.scheduleRunId,
+              status: "failed",
+              error: abortMsg,
+            });
+            return;
+          }
+          const jsonOut = JSON.stringify(res);
+          outputs.push(jsonOut);
+          if (pipelineThreadId && this.#threadHost && stepProjected) {
+            await this.#threadHost
+              .appendProjectedOutput({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                toolSummary: {
+                  text: `Action step "${step.title}" (${actionName}) succeeded`,
+                  metadata: { kind: "action", stepIndex, action: actionName },
+                },
+              })
+              .catch(() => {});
+            await this.#threadHost
+              .finishProjectedTurn({
+                threadId: pipelineThreadId,
+                turnId: stepTurnId,
+                status: "completed",
+                finalText: truncateText(jsonOut, MAX_SCHEDULE_STDOUT_CHARS),
+              })
+              .catch(() => {});
+          }
         }
       } catch (err) {
         const msg = truncateText(
           err instanceof Error ? err.message : "Pipeline step failed",
           MAX_REPORT_ERROR_CHARS,
         );
+        if (pipelineThreadId && this.#threadHost && stepProjected) {
+          await this.#threadHost
+            .finishProjectedTurn({
+              threadId: pipelineThreadId,
+              turnId: stepTurnId,
+              status: "failed",
+              ...(err instanceof PolicyError ? { errorCode: err.code } : {}),
+              errorMessage: msg,
+            })
+            .catch(() => {});
+        }
         await params.rt.client.callAction(
           "automations.schedule.reportPaired",
           {
@@ -2178,6 +3320,9 @@ export class PairedRunner {
     } | null = null;
     const threadId = `paired-agent:${run.id}`;
     const turnId = `turn-${run.id}`;
+    const runAbort = new AbortController();
+    let projectedTurnAbort: AbortController | null = null;
+    let threadProjected = false;
 
     try {
       const workingDir = resolveRequestedWorkingDir(
@@ -2202,6 +3347,35 @@ export class PairedRunner {
         .filter(Boolean)
         .join("\n\n");
 
+      if (this.#threadHost) {
+        await this.#threadHost.ensureAutomationThread({
+          threadId,
+          title: `Agent run · ${request.agentId}`,
+          workspaceConnectionId: rt.config.id,
+          executionPolicy: UNATTENDED_GRANTED_FOLDER_POLICY,
+          environmentKind: "granted-folder",
+          environmentConfig: { cwd: workingDir, preset, providerId: preset },
+          originKind: "agent_run",
+          originRef: request.agentId,
+          agentRunId: run.id,
+        });
+        const begun = await this.#threadHost.beginProjectedTurn({
+          threadId,
+          turnId,
+          prompt,
+          principalKind: "automation",
+          triggerKind: "agent_run",
+          onInterrupt: () => {
+            runAbort.abort();
+            if (gwSession) {
+              this.#gateway?.revokeSession(gwSession.sessionId);
+            }
+          },
+        });
+        projectedTurnAbort = begun.abortController;
+        threadProjected = true;
+      }
+
       // Route CLI tool calls through SemanticMcpGateway using the run-scoped oe_run_
       // WorkspaceClient so server-side oe_run_ scopes AND desktop unattended policy both apply.
       if (this.#gateway && this.#connectionRegistry && runToken) {
@@ -2219,6 +3393,10 @@ export class PairedRunner {
           prompt,
           workingDir,
           upstreamClient: scopedUpstreamClient,
+          actorKind: "agent",
+          agentId: request.agentId,
+          runId: run.id,
+          skipThreadTurnCreation: threadProjected,
         });
       }
 
@@ -2247,7 +3425,7 @@ export class PairedRunner {
         "agent",
         run.id,
         leaseToken,
-        () =>
+        (leaseSignal) =>
           this.#runCliExecution({
             preset,
             prompt,
@@ -2258,22 +3436,31 @@ export class PairedRunner {
             agentId: request.agentId,
             runId: request.runId,
             timeoutMs,
+            threadId: threadProjected ? threadId : null,
+            signal: projectedTurnAbort
+              ? AbortSignal.any([
+                  this.#abortController.signal,
+                  runAbort.signal,
+                  projectedTurnAbort.signal,
+                  leaseSignal,
+                ])
+              : AbortSignal.any([
+                  this.#abortController.signal,
+                  runAbort.signal,
+                  leaseSignal,
+                ]),
           }),
+        {
+          abortController: runAbort,
+          onLeaseLost: () => {
+            if (gwSession) {
+              this.#gateway?.revokeSession(gwSession.sessionId);
+            }
+          },
+        },
       );
 
       const finalStatus = outcome.exitCode === 0 ? "completed" : "failed";
-      if (gwSession && this.#store) {
-        await this.#store
-          .updateTurnStatus({
-            turnId,
-            threadId,
-            status: finalStatus === "completed" ? "completed" : "failed",
-            ...(finalStatus === "failed" && outcome.error
-              ? { errorMessage: outcome.error }
-              : {}),
-          })
-          .catch(() => {});
-      }
       const safeSummary =
         outcome.exitCode === 0
           ? truncateText(
@@ -2288,6 +3475,29 @@ export class PairedRunner {
               MAX_REPORT_ERROR_CHARS,
             )
           : null;
+
+      if (threadProjected && this.#threadHost) {
+        await this.#threadHost
+          .finishProjectedTurn({
+            threadId,
+            turnId,
+            status: finalStatus === "completed" ? "completed" : "failed",
+            ...(safeSummary !== null ? { finalText: safeSummary } : {}),
+            ...(safeError !== null ? { errorMessage: safeError } : {}),
+          })
+          .catch(() => {});
+      } else if (gwSession && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId,
+            status: finalStatus === "completed" ? "completed" : "failed",
+            ...(finalStatus === "failed" && outcome.error
+              ? { errorMessage: outcome.error }
+              : {}),
+          })
+          .catch(() => {});
+      }
 
       await rt.client.callAction(
         "agents.paired.reportRun",
@@ -2310,31 +3520,60 @@ export class PairedRunner {
         error: safeError,
       });
     } catch (err) {
-      if (gwSession && this.#store) {
-        await this.#store
-          .updateTurnStatus({
-            turnId,
-            threadId,
-            status: "failed",
-            errorMessage:
-              err instanceof Error ? err.message : "Paired agent execution failed",
-          })
-          .catch(() => {});
-      }
       const msg = truncateText(
         err instanceof Error ? err.message : "Paired agent execution failed",
         MAX_REPORT_ERROR_CHARS,
       );
-      await rt.client.callAction(
-        "agents.paired.reportRun",
-        {
-          runId: run.id,
-          ...(leaseToken ? { leaseToken } : {}),
-          status: "failed",
-          errorMessage: msg,
-        },
-        `report-agent-err:${run.id}`,
-      );
+      let projectedFinishStatus: "failed" | "unknown_outcome" = "failed";
+      if (
+        err instanceof PolicyError &&
+        err.code === "LEASE_LOST" &&
+        this.#store &&
+        threadProjected
+      ) {
+        const snap = await this.#store.getThreadSnapshot(threadId).catch(() => null);
+        if (
+          snap?.toolExecutions.some(
+            (te) =>
+              te.turnId === turnId &&
+              (te.status === "dispatched" || te.status === "unknown_outcome"),
+          )
+        ) {
+          projectedFinishStatus = "unknown_outcome";
+        }
+      }
+      if (threadProjected && this.#threadHost) {
+        await this.#threadHost
+          .finishProjectedTurn({
+            threadId,
+            turnId,
+            status: projectedFinishStatus,
+            ...(err instanceof PolicyError ? { errorCode: err.code } : {}),
+            errorMessage: msg,
+          })
+          .catch(() => {});
+      } else if (gwSession && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId,
+            status: projectedFinishStatus,
+            errorMessage: msg,
+          })
+          .catch(() => {});
+      }
+      await rt.client
+        .callAction(
+          "agents.paired.reportRun",
+          {
+            runId: run.id,
+            ...(leaseToken ? { leaseToken } : {}),
+            status: "failed",
+            errorMessage: msg,
+          },
+          `report-agent-err:${run.id}`,
+        )
+        .catch(() => {});
       this.#hooks.onRunUpdate?.({
         workspaceId: rt.config.id,
         kind: "agent_run",
@@ -2359,6 +3598,8 @@ export class PairedRunner {
     readonly agentId?: string | undefined;
     readonly runId?: string | undefined;
     readonly timeoutMs: number;
+    readonly signal?: AbortSignal | undefined;
+    readonly threadId?: string | null | undefined;
   }): Promise<{
     readonly exitCode: number;
     readonly stdout: string;
@@ -2419,13 +3660,21 @@ export class PairedRunner {
         env,
         timeoutMs: params.timeoutMs,
         stdinData: params.prompt,
-        signal: this.#abortController.signal,
+        signal: params.signal ?? this.#abortController.signal,
         processLedger: this.#processLedger,
         processKind: "cli",
+        threadId: params.threadId,
       });
 
       const cleanOut = scrubToken(res.stdout.trim(), params.runToken);
       const cleanErr = scrubToken(res.stderr.trim(), params.runToken);
+      if (res.aborted) {
+        return {
+          exitCode: 1,
+          stdout: cleanOut,
+          error: "CLI subprocess aborted",
+        };
+      }
       if (res.timedOut) {
         return {
           exitCode: 1,
