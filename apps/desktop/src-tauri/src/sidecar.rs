@@ -208,9 +208,32 @@ struct ChannelSubKey {
     thread_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WorkspaceChannelSubKey {
+    generation: u64,
+    subscription_id: String,
+    workspace_connection_id: String,
+}
+
+enum PendingSubscription {
+    Thread {
+        generation: u64,
+        thread_id: String,
+        subscription_id: String,
+        channel: tauri::ipc::Channel<Value>,
+    },
+    Workspace {
+        generation: u64,
+        workspace_connection_id: String,
+        subscription_id: String,
+        channel: tauri::ipc::Channel<Value>,
+    },
+}
+
 struct PendingRpc {
     generation: u64,
     tx: oneshot::Sender<Result<Value, String>>,
+    pending_sub: Option<PendingSubscription>,
 }
 
 pub type SidecarEventCallback = Arc<dyn Fn(String, Value) + Send + Sync>;
@@ -240,6 +263,7 @@ struct SidecarInner {
     startup_lock: Mutex<()>,
     pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
     channels: Arc<Mutex<HashMap<ChannelSubKey, tauri::ipc::Channel<Value>>>>,
+    workspace_channels: Arc<Mutex<HashMap<WorkspaceChannelSubKey, tauri::ipc::Channel<Value>>>>,
     process: Arc<Mutex<Option<RunningSidecar>>>,
     on_event: SidecarEventCallback,
     ready_timeout: Duration,
@@ -600,16 +624,25 @@ impl SidecarInner {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let id = format!("cmd-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            id.clone(),
-            PendingRpc {
-                generation: expected_generation,
-                tx,
-            },
-        );
+        self.write_command_for_generation_with_sub(
+            expected_generation,
+            method,
+            params,
+            timeout,
+            None,
+        )
+        .await
+    }
 
+    async fn write_command_for_generation_with_sub(
+        &self,
+        expected_generation: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        pending_sub: Option<PendingSubscription>,
+    ) -> Result<Value, String> {
+        let id = format!("cmd-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let payload = serde_json::json!({
             "id": id,
             "method": method,
@@ -619,23 +652,38 @@ impl SidecarInner {
             .map_err(|e| format!("Failed to serialize sidecar command: {e}"))?;
         line.push('\n');
 
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(
+            id.clone(),
+            PendingRpc {
+                generation: expected_generation,
+                tx,
+                pending_sub,
+            },
+        );
+
         {
             let mut guard = self.process.lock().await;
-            let running = guard
-                .as_mut()
-                .ok_or_else(|| "Sidecar is not running".to_string())?;
+            let Some(running) = guard.as_mut() else {
+                drop(guard);
+                self.pending.lock().await.remove(&id);
+                return Err("Sidecar is not running".to_string());
+            };
             if running.generation != expected_generation {
+                let active_gen = running.generation;
+                drop(guard);
                 self.pending.lock().await.remove(&id);
                 return Err(format!(
-                    "Sidecar generation mismatch (expected {expected_generation}, active {})",
-                    running.generation
+                    "Sidecar generation mismatch (expected {expected_generation}, active {active_gen})"
                 ));
             }
             if let Err(err) = running.stdin.write_all(line.as_bytes()).await {
+                drop(guard);
                 self.pending.lock().await.remove(&id);
                 return Err(format!("Failed to write to sidecar stdin: {err}"));
             }
             if let Err(err) = running.stdin.flush().await {
+                drop(guard);
                 self.pending.lock().await.remove(&id);
                 return Err(format!("Failed to flush sidecar stdin: {err}"));
             }
@@ -665,21 +713,42 @@ impl SidecarInner {
     }
 
     async fn reset_generation_channels(&self, generation: u64, reason: &str) {
-        let mut map = self.channels.lock().await;
-        let stale_keys: Vec<ChannelSubKey> = map
-            .keys()
-            .filter(|k| k.generation == generation)
-            .cloned()
-            .collect();
-        for key in stale_keys {
-            if let Some(ch) = map.remove(&key) {
-                let _ = ch.send(serde_json::json!({
-                    "type": "subscription_reset",
-                    "reason": reason,
-                    "generation": generation,
-                    "subscriptionId": key.subscription_id,
-                    "threadId": key.thread_id,
-                }));
+        {
+            let mut map = self.channels.lock().await;
+            let stale_keys: Vec<ChannelSubKey> = map
+                .keys()
+                .filter(|k| k.generation == generation)
+                .cloned()
+                .collect();
+            for key in stale_keys {
+                if let Some(ch) = map.remove(&key) {
+                    let _ = ch.send(serde_json::json!({
+                        "type": "subscription_reset",
+                        "reason": reason,
+                        "generation": generation,
+                        "subscriptionId": key.subscription_id,
+                        "threadId": key.thread_id,
+                    }));
+                }
+            }
+        }
+        {
+            let mut ws_map = self.workspace_channels.lock().await;
+            let stale_ws_keys: Vec<WorkspaceChannelSubKey> = ws_map
+                .keys()
+                .filter(|k| k.generation == generation)
+                .cloned()
+                .collect();
+            for key in stale_ws_keys {
+                if let Some(ch) = ws_map.remove(&key) {
+                    let _ = ch.send(serde_json::json!({
+                        "type": "subscription_reset",
+                        "reason": reason,
+                        "generation": generation,
+                        "subscriptionId": key.subscription_id,
+                        "workspaceConnectionId": key.workspace_connection_id,
+                    }));
+                }
             }
         }
     }
@@ -1078,8 +1147,13 @@ impl SidecarInner {
                 };
                 if let Some(entry) = removed {
                     if ok {
+                        if let Some(sub) = entry.pending_sub {
+                            self.promote_pending_subscription(my_generation, sub, &result)
+                                .await;
+                        }
                         let _ = entry.tx.send(Ok(result));
                     } else {
+                        drop(entry.pending_sub);
                         let rpc_err = SidecarRpcError {
                             code,
                             message: error.unwrap_or_else(|| {
@@ -1109,6 +1183,10 @@ impl SidecarInner {
             InboundMessage::Event { event, payload } => match event.as_str() {
                 "stream_delta" | "thread_event" => {
                     self.dispatch_channel_notification(my_generation, &event, None, payload)
+                        .await;
+                }
+                "workspace_thread_updated" | "workspace_thread_removed" => {
+                    self.dispatch_workspace_channel_notification(my_generation, &event, payload)
                         .await;
                 }
                 "active_turns" => {
@@ -1142,7 +1220,29 @@ impl SidecarInner {
                     {
                         thread_ids.push(single_tid.to_string());
                     }
-                    self.revoke_thread_channels(my_generation, &thread_ids)
+
+                    let mut workspace_ids: Vec<String> = payload
+                        .get("workspaceConnectionIds")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(single_ws_id) = payload
+                        .get("workspaceConnectionId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        workspace_ids.push(single_ws_id.to_string());
+                    }
+
+                    self.revoke_subscriptions(my_generation, &thread_ids, &workspace_ids)
                         .await;
                 }
                 _ => {
@@ -1152,27 +1252,209 @@ impl SidecarInner {
         }
     }
 
-    async fn revoke_thread_channels(&self, generation: u64, thread_ids: &[String]) {
-        if thread_ids.is_empty() || self.active_generation.load(Ordering::SeqCst) != generation {
+    async fn promote_pending_subscription(
+        &self,
+        expected_generation: u64,
+        sub: PendingSubscription,
+        result: &Value,
+    ) {
+        if self.active_generation.load(Ordering::SeqCst) != expected_generation {
             return;
         }
-        let mut map = self.channels.lock().await;
-        let revoked_keys: Vec<ChannelSubKey> = map
-            .keys()
-            .filter(|k| {
-                k.generation == generation && thread_ids.iter().any(|tid| tid == &k.thread_id)
+        let confirmed_sub_id = result
+            .get("subscriptionId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        match sub {
+            PendingSubscription::Thread {
+                generation,
+                thread_id,
+                subscription_id,
+                channel,
+            } => {
+                if generation != expected_generation {
+                    return;
+                }
+                let final_sub_id = confirmed_sub_id.unwrap_or(subscription_id);
+                let mut map = self.channels.lock().await;
+                map.retain(|k, _| !(k.generation == generation && k.thread_id == thread_id));
+                map.insert(
+                    ChannelSubKey {
+                        generation,
+                        subscription_id: final_sub_id,
+                        thread_id,
+                    },
+                    channel,
+                );
+            }
+            PendingSubscription::Workspace {
+                generation,
+                workspace_connection_id,
+                subscription_id,
+                channel,
+            } => {
+                if generation != expected_generation {
+                    return;
+                }
+                let final_sub_id = confirmed_sub_id.unwrap_or(subscription_id);
+                let mut map = self.workspace_channels.lock().await;
+                map.retain(|k, _| {
+                    !(k.generation == generation
+                        && k.workspace_connection_id == workspace_connection_id)
+                });
+                map.insert(
+                    WorkspaceChannelSubKey {
+                        generation,
+                        subscription_id: final_sub_id,
+                        workspace_connection_id,
+                    },
+                    channel,
+                );
+            }
+        }
+    }
+
+    async fn revoke_subscriptions(
+        &self,
+        generation: u64,
+        thread_ids: &[String],
+        workspace_ids: &[String],
+    ) {
+        if (thread_ids.is_empty() && workspace_ids.is_empty())
+            || self.active_generation.load(Ordering::SeqCst) != generation
+        {
+            return;
+        }
+        {
+            let mut pending = self.pending.lock().await;
+            for entry in pending.values_mut() {
+                if entry.generation != generation {
+                    continue;
+                }
+                let should_clear = match entry.pending_sub.as_ref() {
+                    Some(PendingSubscription::Thread { thread_id, .. }) => {
+                        thread_ids.iter().any(|tid| tid == thread_id)
+                    }
+                    Some(PendingSubscription::Workspace {
+                        workspace_connection_id,
+                        ..
+                    }) => workspace_ids
+                        .iter()
+                        .any(|ws_id| ws_id == workspace_connection_id),
+                    None => false,
+                };
+                if should_clear {
+                    entry.pending_sub = None;
+                }
+            }
+        }
+        if !thread_ids.is_empty() {
+            let mut map = self.channels.lock().await;
+            let revoked_keys: Vec<ChannelSubKey> = map
+                .keys()
+                .filter(|k| {
+                    k.generation == generation && thread_ids.iter().any(|tid| tid == &k.thread_id)
+                })
+                .cloned()
+                .collect();
+            for key in revoked_keys {
+                if let Some(ch) = map.remove(&key) {
+                    let _ = ch.send(serde_json::json!({
+                        "type": "subscription_reset",
+                        "reason": "principal_revoked",
+                        "generation": generation,
+                        "subscriptionId": key.subscription_id,
+                        "threadId": key.thread_id,
+                    }));
+                }
+            }
+        }
+        if !workspace_ids.is_empty() {
+            let mut ws_map = self.workspace_channels.lock().await;
+            let revoked_ws_keys: Vec<WorkspaceChannelSubKey> = ws_map
+                .keys()
+                .filter(|k| {
+                    k.generation == generation
+                        && workspace_ids
+                            .iter()
+                            .any(|ws_id| ws_id == &k.workspace_connection_id)
+                })
+                .cloned()
+                .collect();
+            for key in revoked_ws_keys {
+                if let Some(ch) = ws_map.remove(&key) {
+                    let _ = ch.send(serde_json::json!({
+                        "type": "subscription_reset",
+                        "reason": "principal_revoked",
+                        "generation": generation,
+                        "subscriptionId": key.subscription_id,
+                        "workspaceConnectionId": key.workspace_connection_id,
+                    }));
+                }
+            }
+        }
+    }
+
+    async fn dispatch_workspace_channel_notification(
+        &self,
+        generation: u64,
+        kind: &str,
+        payload: Value,
+    ) {
+        if self.active_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let ws_conn_id = payload
+            .get("workspaceConnectionId")
+            .or_else(|| {
+                payload
+                    .get("thread")
+                    .and_then(|t| t.get("workspaceConnectionId"))
             })
-            .cloned()
-            .collect();
-        for key in revoked_keys {
-            if let Some(ch) = map.remove(&key) {
-                let _ = ch.send(serde_json::json!({
-                    "type": "subscription_reset",
-                    "reason": "principal_revoked",
-                    "generation": generation,
-                    "subscriptionId": key.subscription_id,
-                    "threadId": key.thread_id,
-                }));
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let Some(ws_id) = ws_conn_id else {
+            return;
+        };
+
+        let targets: Vec<(WorkspaceChannelSubKey, tauri::ipc::Channel<Value>)> = {
+            let map = self.workspace_channels.lock().await;
+            map.iter()
+                .filter(|(k, _)| k.generation == generation && k.workspace_connection_id == ws_id)
+                .map(|(k, ch)| (k.clone(), ch.clone()))
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        let mut failed_keys = Vec::new();
+        for (key, channel) in targets {
+            let mut obj = payload.as_object().cloned().unwrap_or_default();
+            obj.insert("type".to_string(), Value::String(kind.to_string()));
+            obj.insert(
+                "workspaceConnectionId".to_string(),
+                Value::String(ws_id.clone()),
+            );
+            obj.insert(
+                "subscriptionId".to_string(),
+                Value::String(key.subscription_id.clone()),
+            );
+            if channel.send(Value::Object(obj)).is_err() {
+                failed_keys.push(key);
+            }
+        }
+
+        if !failed_keys.is_empty() {
+            let mut map = self.workspace_channels.lock().await;
+            for key in failed_keys {
+                map.remove(&key);
             }
         }
     }
@@ -1232,9 +1514,20 @@ impl SidecarInner {
 
     async fn handle_reader_exit(self: &Arc<Self>, exited_generation: u64) {
         // Always clean up pending RPCs and subscribed channels for this exited generation.
-        self.fail_generation_pending(exited_generation, "Sidecar process exited unexpectedly")
+        let is_shutdown = self.shutting_down.load(Ordering::SeqCst);
+        let pending_reason = if is_shutdown {
+            "Sidecar shut down"
+        } else {
+            "Sidecar process exited unexpectedly"
+        };
+        let channel_reset_reason = if is_shutdown {
+            "sidecar_shutdown"
+        } else {
+            "sidecar_restarted"
+        };
+        self.fail_generation_pending(exited_generation, pending_reason)
             .await;
-        self.reset_generation_channels(exited_generation, "sidecar_restarted")
+        self.reset_generation_channels(exited_generation, channel_reset_reason)
             .await;
 
         let taken = {
@@ -1371,6 +1664,7 @@ impl SidecarSupervisor {
                 startup_lock: Mutex::new(()),
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 channels: Arc::new(Mutex::new(HashMap::new())),
+                workspace_channels: Arc::new(Mutex::new(HashMap::new())),
                 process: Arc::new(Mutex::new(None)),
                 on_event,
                 ready_timeout: SIDECAR_READY_TIMEOUT,
@@ -1538,7 +1832,7 @@ impl SidecarSupervisor {
         self.inner.ensure_started().await?;
         let generation = self.inner.active_generation.load(Ordering::SeqCst);
 
-        let registered_sub_key = if method == "thread.subscribe" {
+        let pending_sub = if method == "thread.subscribe" {
             let thread_id = params
                 .get("threadId")
                 .and_then(|v| v.as_str())
@@ -1569,17 +1863,87 @@ impl SidecarSupervisor {
                 }
             };
 
-            if let Some(channel) = on_event {
-                let key = ChannelSubKey {
-                    generation,
-                    subscription_id,
-                    thread_id,
-                };
-                self.inner.channels.lock().await.insert(key.clone(), channel);
-                Some(key)
-            } else {
-                None
+            {
+                let mut pending = self.inner.pending.lock().await;
+                for entry in pending.values_mut() {
+                    if entry.generation != generation {
+                        continue;
+                    }
+                    if matches!(
+                        entry.pending_sub.as_ref(),
+                        Some(PendingSubscription::Thread {
+                            thread_id: pending_tid,
+                            ..
+                        }) if pending_tid == &thread_id
+                    ) {
+                        entry.pending_sub = None;
+                    }
+                }
             }
+
+            on_event.map(|channel| PendingSubscription::Thread {
+                generation,
+                thread_id,
+                subscription_id,
+                channel,
+            })
+        } else if method == "workspace.subscribe" {
+            let workspace_connection_id = params
+                .get("workspaceConnectionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "workspace.subscribe requires non-empty workspaceConnectionId".to_string()
+                })?
+                .to_string();
+
+            let subscription_id = match params
+                .get("subscriptionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(existing) => existing.to_string(),
+                None => {
+                    let generated = format!(
+                        "sub-{}",
+                        self.inner.next_id.fetch_add(1, Ordering::Relaxed)
+                    );
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert(
+                            "subscriptionId".to_string(),
+                            Value::String(generated.clone()),
+                        );
+                    }
+                    generated
+                }
+            };
+
+            {
+                let mut pending = self.inner.pending.lock().await;
+                for entry in pending.values_mut() {
+                    if entry.generation != generation {
+                        continue;
+                    }
+                    if matches!(
+                        entry.pending_sub.as_ref(),
+                        Some(PendingSubscription::Workspace {
+                            workspace_connection_id: pending_ws_id,
+                            ..
+                        }) if pending_ws_id == &workspace_connection_id
+                    ) {
+                        entry.pending_sub = None;
+                    }
+                }
+            }
+
+            on_event.map(|channel| PendingSubscription::Workspace {
+                generation,
+                workspace_connection_id,
+                subscription_id,
+                channel,
+            })
         } else if method == "thread.unsubscribe" {
             let sub_id = params
                 .get("subscriptionId")
@@ -1594,36 +1958,119 @@ impl SidecarSupervisor {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
 
-            let mut map = self.inner.channels.lock().await;
-            map.retain(|k, _| {
-                if k.generation != generation {
-                    return true;
+            {
+                let mut map = self.inner.channels.lock().await;
+                map.retain(|k, _| {
+                    if k.generation != generation {
+                        return true;
+                    }
+                    if let Some(ref sid) = sub_id {
+                        return &k.subscription_id != sid;
+                    }
+                    if let Some(ref tid) = thread_id {
+                        return &k.thread_id != tid;
+                    }
+                    true
+                });
+            }
+            {
+                let mut pending = self.inner.pending.lock().await;
+                for entry in pending.values_mut() {
+                    if entry.generation != generation {
+                        continue;
+                    }
+                    let matches = match entry.pending_sub.as_ref() {
+                        Some(PendingSubscription::Thread {
+                            subscription_id,
+                            thread_id: pending_tid,
+                            ..
+                        }) => {
+                            if let Some(ref sid) = sub_id {
+                                subscription_id == sid
+                            } else if let Some(ref tid) = thread_id {
+                                pending_tid == tid
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if matches {
+                        entry.pending_sub = None;
+                    }
                 }
-                if let Some(ref sid) = sub_id {
-                    return &k.subscription_id != sid;
+            }
+            None
+        } else if method == "workspace.unsubscribe" {
+            let sub_id = params
+                .get("subscriptionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let workspace_connection_id = params
+                .get("workspaceConnectionId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            {
+                let mut map = self.inner.workspace_channels.lock().await;
+                map.retain(|k, _| {
+                    if k.generation != generation {
+                        return true;
+                    }
+                    if let Some(ref sid) = sub_id {
+                        return &k.subscription_id != sid;
+                    }
+                    if let Some(ref wsid) = workspace_connection_id {
+                        return &k.workspace_connection_id != wsid;
+                    }
+                    true
+                });
+            }
+            {
+                let mut pending = self.inner.pending.lock().await;
+                for entry in pending.values_mut() {
+                    if entry.generation != generation {
+                        continue;
+                    }
+                    let matches = match entry.pending_sub.as_ref() {
+                        Some(PendingSubscription::Workspace {
+                            subscription_id,
+                            workspace_connection_id: pending_ws_id,
+                            ..
+                        }) => {
+                            if let Some(ref sid) = sub_id {
+                                subscription_id == sid
+                            } else if let Some(ref wsid) = workspace_connection_id {
+                                pending_ws_id == wsid
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if matches {
+                        entry.pending_sub = None;
+                    }
                 }
-                if let Some(ref tid) = thread_id {
-                    return &k.thread_id != tid;
-                }
-                true
-            });
+            }
             None
         } else {
             None
         };
 
-        let result = self
-            .inner
-            .write_command_for_generation(generation, method, params, Duration::from_secs(60))
-            .await;
-
-        if result.is_err()
-            && let Some(key) = registered_sub_key
-        {
-            self.inner.channels.lock().await.remove(&key);
-        }
-
-        result
+        self.inner
+            .write_command_for_generation_with_sub(
+                generation,
+                method,
+                params,
+                Duration::from_secs(60),
+                pending_sub,
+            )
+            .await
     }
 
     pub async fn is_running(&self) -> bool {
@@ -2465,6 +2912,7 @@ if (fs.existsSync({ready_flag})) {{
                 startup_lock: tokio::sync::Mutex::new(()),
                 pending: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 channels: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                workspace_channels: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
                 process: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
                 on_event: std::sync::Arc::new(|_, _| {}),
                 ready_timeout: Duration::from_millis(80),
@@ -2801,6 +3249,713 @@ rl.on("line", (line) => {{
             "sk-ant-updated-1111"
         );
         assert!(recorded["updates"][1]["openai"].is_null());
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unauthorized_subscribe_never_delivers_frames_to_channel() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("unauth-subscribe");
+        let script = base.join("unauth-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.subscribe") {
+    // Emit pre-auth and post-error frames in the same batch; none may reach the denied channel.
+    process.stdout.write(
+      JSON.stringify({ type: "event", event: "stream_delta", payload: { threadId: msg.params.threadId, delta: "pre-auth-leak" } }) + "\n" +
+      JSON.stringify({ type: "event", event: "thread_event", payload: { threadId: msg.params.threadId, seq: 1, kind: "turn_completed" } }) + "\n" +
+      JSON.stringify({ type: "response", id: msg.id, ok: false, code: "PRINCIPAL_MISMATCH", error: "Unauthorized thread" }) + "\n" +
+      JSON.stringify({ type: "event", event: "stream_delta", payload: { threadId: msg.params.threadId, delta: "post-deny-leak" } }) + "\n"
+    );
+    return;
+  }
+  if (msg.method === "workspace.subscribe") {
+    process.stdout.write(
+      JSON.stringify({ type: "event", event: "workspace_thread_updated", payload: { workspaceConnectionId: msg.params.workspaceConnectionId, thread: { id: "t-leak" } } }) + "\n" +
+      JSON.stringify({ type: "response", id: msg.id, ok: false, code: "WORKSPACE_REVOKED", error: "Unauthorized workspace" }) + "\n" +
+      JSON.stringify({ type: "event", event: "workspace_thread_removed", payload: { workspaceConnectionId: msg.params.workspaceConnectionId, threadId: "t-leak" } }) + "\n"
+    );
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+
+        let thread_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let thread_msgs_cb = Arc::clone(&thread_msgs);
+        let thread_channel = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                thread_msgs_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let thread_err = sup
+            .send_thread_rpc(
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "thread-denied" }),
+                Some(thread_channel),
+            )
+            .await
+            .unwrap_err();
+        assert!(thread_err.contains("PRINCIPAL_MISMATCH"));
+
+        let ws_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_msgs_cb = Arc::clone(&ws_msgs);
+        let ws_channel = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                ws_msgs_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let ws_err = sup
+            .send_thread_rpc(
+                "workspace.subscribe",
+                serde_json::json!({ "workspaceConnectionId": "ws-denied" }),
+                Some(ws_channel),
+            )
+            .await
+            .unwrap_err();
+        assert!(ws_err.contains("WORKSPACE_REVOKED"));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            thread_msgs.lock().unwrap().is_empty(),
+            "denied thread channel must receive zero frames: {:?}",
+            *thread_msgs.lock().unwrap()
+        );
+        assert!(
+            ws_msgs.lock().unwrap().is_empty(),
+            "denied workspace channel must receive zero frames: {:?}",
+            *ws_msgs.lock().unwrap()
+        );
+        assert!(sup.inner.channels.lock().await.is_empty());
+        assert!(sup.inner.workspace_channels.lock().await.is_empty());
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn synchronous_promotion_delivers_immediate_stdout_event_and_replaces_stale_channel() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("sync-promotion");
+        let script = base.join("sync-promo-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+let subCount = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.subscribe") {
+    subCount += 1;
+    const confirmedSubId = `confirmed-sub-${subCount}`;
+    // Single write containing ok:true response followed immediately by events:
+    // proves synchronous promotion occurs before reading the next NDJSON line.
+    process.stdout.write(
+      JSON.stringify({ type: "response", id: msg.id, ok: true, result: { subscriptionId: confirmedSubId, events: [] } }) + "\n" +
+      JSON.stringify({ type: "event", event: "stream_delta", payload: { threadId: msg.params.threadId, delta: `delta-${subCount}` } }) + "\n" +
+      JSON.stringify({ type: "event", event: "thread_event", payload: { threadId: msg.params.threadId, seq: subCount, kind: "turn_completed" } }) + "\n"
+    );
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+
+        let ch1_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ch1_cb = Arc::clone(&ch1_msgs);
+        let ch1 = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                ch1_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let res1 = sup
+            .send_thread_rpc(
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "thread-sync-1" }),
+                Some(ch1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res1["subscriptionId"], "confirmed-sub-1");
+
+        // Wait briefly for the two immediate stdout events
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && ch1_msgs.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let m1 = ch1_msgs.lock().unwrap().clone();
+            assert_eq!(m1.len(), 2, "expected immediate delta+event on ch1, got: {m1:?}");
+            assert_eq!(m1[0]["type"], "stream_delta");
+            assert_eq!(m1[0]["subscriptionId"], "confirmed-sub-1");
+            assert_eq!(m1[0]["payload"]["delta"], "delta-1");
+            assert_eq!(m1[1]["type"], "thread_event");
+            assert_eq!(m1[1]["subscriptionId"], "confirmed-sub-1");
+        }
+
+        // Second subscribe on same thread must replace stale ch1 entry cleanly
+        let ch2_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ch2_cb = Arc::clone(&ch2_msgs);
+        let ch2 = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                ch2_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let res2 = sup
+            .send_thread_rpc(
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "thread-sync-1" }),
+                Some(ch2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2["subscriptionId"], "confirmed-sub-2");
+
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 && ch2_msgs.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(sup.inner.channels.lock().await.len(), 1);
+        assert_eq!(
+            ch1_msgs.lock().unwrap().len(),
+            2,
+            "stale ch1 must not receive events from second subscription"
+        );
+        let m2 = ch2_msgs.lock().unwrap().clone();
+        assert_eq!(m2.len(), 2);
+        assert_eq!(m2[0]["subscriptionId"], "confirmed-sub-2");
+        assert_eq!(m2[0]["payload"]["delta"], "delta-2");
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn workspace_subscribe_routes_updated_and_removed_and_cleans_up_on_unsubscribe_and_shutdown()
+    {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("workspace-channels");
+        let script = base.join("ws-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "workspace.subscribe") {
+    const wsId = msg.params.workspaceConnectionId;
+    process.stdout.write(
+      JSON.stringify({ type: "response", id: msg.id, ok: true, result: { subscriptionId: msg.params.subscriptionId, threads: [] } }) + "\n" +
+      JSON.stringify({ type: "event", event: "workspace_thread_updated", payload: { workspaceConnectionId: "other-ws", thread: { id: "ignored-t" } } }) + "\n" +
+      JSON.stringify({ type: "event", event: "workspace_thread_updated", payload: { workspaceConnectionId: wsId, thread: { id: "t-1", title: "Alpha" } } }) + "\n" +
+      JSON.stringify({ type: "event", event: "workspace_thread_removed", payload: { workspaceConnectionId: wsId, threadId: "t-2" } }) + "\n"
+    );
+    return;
+  }
+  if (msg.method === "workspace.unsubscribe") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    // Must not reach unsubscribed workspace channel
+    process.stdout.write(JSON.stringify({
+      type: "event",
+      event: "workspace_thread_updated",
+      payload: { workspaceConnectionId: msg.params.workspaceConnectionId, thread: { id: "after-unsub" } }
+    }) + "\n");
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+
+        let ws1_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws1_cb = Arc::clone(&ws1_msgs);
+        let ws1_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                ws1_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let sub1 = sup
+            .send_thread_rpc(
+                "workspace.subscribe",
+                serde_json::json!({ "workspaceConnectionId": "ws-alpha" }),
+                Some(ws1_ch),
+            )
+            .await
+            .unwrap();
+        let sub1_id = sub1["subscriptionId"].as_str().unwrap().to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && ws1_msgs.lock().unwrap().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        {
+            let msgs = ws1_msgs.lock().unwrap().clone();
+            assert_eq!(msgs.len(), 2, "got: {msgs:?}");
+            assert!(msgs.iter().all(|m| m["workspaceConnectionId"] == "ws-alpha" && m["subscriptionId"] == sub1_id));
+            assert_eq!(msgs[0]["type"], "workspace_thread_updated");
+            assert_eq!(msgs[0]["thread"]["id"], "t-1");
+            assert_eq!(msgs[1]["type"], "workspace_thread_removed");
+            assert_eq!(msgs[1]["threadId"], "t-2");
+        }
+
+        // Unsubscribe removes ws-alpha channel cleanly
+        sup.send_thread_rpc(
+            "workspace.unsubscribe",
+            serde_json::json!({ "workspaceConnectionId": "ws-alpha", "subscriptionId": sub1_id }),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(ws1_msgs.lock().unwrap().len(), 2);
+        assert!(sup.inner.workspace_channels.lock().await.is_empty());
+
+        // Second workspace subscription gets subscription_reset on shutdown
+        let ws2_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws2_cb = Arc::clone(&ws2_msgs);
+        let ws2_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                ws2_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        sup.send_thread_rpc(
+            "workspace.subscribe",
+            serde_json::json!({ "workspaceConnectionId": "ws-beta" }),
+            Some(ws2_ch),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sup.inner.workspace_channels.lock().await.len(), 1);
+
+        sup.shutdown().await;
+        assert!(sup.inner.workspace_channels.lock().await.is_empty());
+        assert!(
+            ws2_msgs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m["type"] == "subscription_reset"
+                    && m["reason"] == "sidecar_shutdown"
+                    && m["workspaceConnectionId"] == "ws-beta"),
+            "expected sidecar_shutdown reset on workspace channel, got: {:?}",
+            *ws2_msgs.lock().unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thread_subscription_revoked_cleans_up_both_thread_and_workspace_channels() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("revoke-both");
+        let script = base.join("revoke-both-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.subscribe" || msg.method === "workspace.subscribe") {
+    process.stdout.write(JSON.stringify({
+      type: "response",
+      id: msg.id,
+      ok: true,
+      result: { subscriptionId: msg.params.subscriptionId }
+    }) + "\n");
+    if (msg.method === "workspace.subscribe") {
+      process.stdout.write(JSON.stringify({
+        type: "event",
+        event: "thread_subscription_revoked",
+        payload: { threadIds: ["t-rev"], workspaceConnectionId: msg.params.workspaceConnectionId }
+      }) + "\n");
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({
+          type: "event",
+          event: "stream_delta",
+          payload: { threadId: "t-rev", delta: "leaked" }
+        }) + "\n");
+        process.stdout.write(JSON.stringify({
+          type: "event",
+          event: "workspace_thread_updated",
+          payload: { workspaceConnectionId: msg.params.workspaceConnectionId, thread: { id: "t-rev" } }
+        }) + "\n");
+      }, 30);
+    }
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+
+        let t_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let t_cb = Arc::clone(&t_msgs);
+        let t_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                t_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let w_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let w_cb = Arc::clone(&w_msgs);
+        let w_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                w_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        sup.send_thread_rpc(
+            "thread.subscribe",
+            serde_json::json!({ "threadId": "t-rev" }),
+            Some(t_ch),
+        )
+        .await
+        .unwrap();
+
+        sup.send_thread_rpc(
+            "workspace.subscribe",
+            serde_json::json!({ "workspaceConnectionId": "ws-rev" }),
+            Some(w_ch),
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        assert!(sup.inner.channels.lock().await.is_empty());
+        assert!(sup.inner.workspace_channels.lock().await.is_empty());
+
+        let t_list = t_msgs.lock().unwrap().clone();
+        assert!(t_list.iter().any(|m| m["type"] == "subscription_reset" && m["reason"] == "principal_revoked" && m["threadId"] == "t-rev"));
+        assert!(!t_list.iter().any(|m| m["type"] == "stream_delta"));
+
+        let w_list = w_msgs.lock().unwrap().clone();
+        assert!(w_list.iter().any(|m| m["type"] == "subscription_reset" && m["reason"] == "principal_revoked" && m["workspaceConnectionId"] == "ws-rev"));
+        assert!(!w_list.iter().any(|m| m["type"] == "workspace_thread_updated"));
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn write_command_cleans_up_pending_rpc_when_process_is_none() {
+        let sup = SidecarSupervisor::new(PathBuf::from("/nonexistent/sidecar.mjs"), Arc::new(|_, _| {}));
+        let ch = tauri::ipc::Channel::new(|_| Ok(()));
+        let err = sup
+            .inner
+            .write_command_for_generation_with_sub(
+                1,
+                "thread.subscribe",
+                serde_json::json!({ "threadId": "t-none" }),
+                Duration::from_secs(1),
+                Some(super::PendingSubscription::Thread {
+                    generation: 1,
+                    thread_id: "t-none".to_string(),
+                    subscription_id: "sub-none".to_string(),
+                    channel: ch,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err, "Sidecar is not running");
+        assert!(sup.inner.pending.lock().await.is_empty());
+        assert!(sup.inner.channels.lock().await.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_subscribes_prevent_stale_out_of_order_promotion() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("concurrent-sub-race");
+        let script = base.join("race-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const pendingThreadSubs = [];
+const pendingWsSubs = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.subscribe") {
+    pendingThreadSubs.push(msg);
+    if (pendingThreadSubs.length === 2) {
+      const [first, second] = pendingThreadSubs;
+      // Deliberately respond to the NEWER subscribe first, then the OLDER slow subscribe.
+      process.stdout.write(
+        JSON.stringify({ type: "response", id: second.id, ok: true, result: { subscriptionId: second.params.subscriptionId } }) + "\n" +
+        JSON.stringify({ type: "response", id: first.id, ok: true, result: { subscriptionId: first.params.subscriptionId } }) + "\n" +
+        JSON.stringify({ type: "event", event: "stream_delta", payload: { threadId: "t-race", delta: "only-for-newer" } }) + "\n"
+      );
+    }
+    return;
+  }
+  if (msg.method === "workspace.subscribe") {
+    pendingWsSubs.push(msg);
+    if (pendingWsSubs.length === 2) {
+      const [first, second] = pendingWsSubs;
+      process.stdout.write(
+        JSON.stringify({ type: "response", id: second.id, ok: true, result: { subscriptionId: second.params.subscriptionId } }) + "\n" +
+        JSON.stringify({ type: "response", id: first.id, ok: true, result: { subscriptionId: first.params.subscriptionId } }) + "\n" +
+        JSON.stringify({ type: "event", event: "workspace_thread_updated", payload: { workspaceConnectionId: "ws-race", thread: { id: "t-ws" } } }) + "\n"
+      );
+    }
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let sup = Arc::new(SidecarSupervisor::new(script, Arc::new(|_, _| {})));
+
+        let t1_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let t1_cb = Arc::clone(&t1_msgs);
+        let t1_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                t1_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let t2_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let t2_cb = Arc::clone(&t2_msgs);
+        let t2_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                t2_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let sup_a = Arc::clone(&sup);
+        let fut1 = tokio::spawn(async move {
+            sup_a
+                .send_thread_rpc(
+                    "thread.subscribe",
+                    serde_json::json!({ "threadId": "t-race", "subscriptionId": "sub-old" }),
+                    Some(t1_ch),
+                )
+                .await
+        });
+        // Ensure first RPC is queued in `pending` before issuing the second concurrent subscribe
+        while sup.inner.pending.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sup_b = Arc::clone(&sup);
+        let fut2 = tokio::spawn(async move {
+            sup_b
+                .send_thread_rpc(
+                    "thread.subscribe",
+                    serde_json::json!({ "threadId": "t-race", "subscriptionId": "sub-new" }),
+                    Some(t2_ch),
+                )
+                .await
+        });
+
+        fut1.await.unwrap().unwrap();
+        fut2.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(t1_msgs.lock().unwrap().is_empty(), "stale thread channel must receive zero events: {:?}", *t1_msgs.lock().unwrap());
+        let t2_list = t2_msgs.lock().unwrap().clone();
+        assert_eq!(t2_list.len(), 1);
+        assert_eq!(t2_list[0]["subscriptionId"], "sub-new");
+        assert_eq!(t2_list[0]["payload"]["delta"], "only-for-newer");
+
+        let w1_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let w1_cb = Arc::clone(&w1_msgs);
+        let w1_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                w1_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let w2_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let w2_cb = Arc::clone(&w2_msgs);
+        let w2_ch = tauri::ipc::Channel::new(move |body| {
+            if let tauri::ipc::InvokeResponseBody::Json(raw) = body
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                w2_cb.lock().unwrap().push(val);
+            }
+            Ok(())
+        });
+
+        let sup_c = Arc::clone(&sup);
+        let wfut1 = tokio::spawn(async move {
+            sup_c
+                .send_thread_rpc(
+                    "workspace.subscribe",
+                    serde_json::json!({ "workspaceConnectionId": "ws-race", "subscriptionId": "ws-old" }),
+                    Some(w1_ch),
+                )
+                .await
+        });
+        while sup.inner.pending.lock().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let sup_d = Arc::clone(&sup);
+        let wfut2 = tokio::spawn(async move {
+            sup_d
+                .send_thread_rpc(
+                    "workspace.subscribe",
+                    serde_json::json!({ "workspaceConnectionId": "ws-race", "subscriptionId": "ws-new" }),
+                    Some(w2_ch),
+                )
+                .await
+        });
+
+        wfut1.await.unwrap().unwrap();
+        wfut2.await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(w1_msgs.lock().unwrap().is_empty(), "stale workspace channel must receive zero events: {:?}", *w1_msgs.lock().unwrap());
+        let w2_list = w2_msgs.lock().unwrap().clone();
+        assert_eq!(w2_list.len(), 1);
+        assert_eq!(w2_list[0]["subscriptionId"], "ws-new");
+        assert_eq!(w2_list[0]["thread"]["id"], "t-ws");
 
         sup.shutdown().await;
         let _ = fs::remove_dir_all(&base);

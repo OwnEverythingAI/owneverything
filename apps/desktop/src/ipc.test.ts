@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { desktopIpc, isTauriRuntime } from "./ipc.ts";
+import {
+  FRAME_GAP_TIMEOUT_MS,
+  MAX_PENDING_FRAMES,
+  type TauriChannelHandle,
+  createTauriChannel,
+  desktopIpc,
+  desktopThreadRpc,
+  isTauriRuntime,
+} from "./ipc.ts";
 
 function collectSourceFiles(dir: string): string[] {
   const collected: string[] = [];
@@ -283,6 +291,281 @@ describe("Cockpit IPC isolation boundary", () => {
           "plugin:event|unlisten",
         ],
       );
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+
+  it("bounds pending channel buffer (> MAX_PENDING_FRAMES), emits synthetic channel_gap reset, and disposes", () => {
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    const unregistered: number[] = [];
+    let nextCbId = 100;
+
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+              transformCallback?: (cb: (payload: unknown) => void) => number;
+              unregisterCallback?: (id: number) => void;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        transformCallback: (cb) => {
+          const id = nextCbId++;
+          callbacks.set(id, cb);
+          return id;
+        },
+        unregisterCallback: (id) => {
+          unregistered.push(id);
+          callbacks.delete(id);
+        },
+        invoke: async () => ({}),
+      },
+    };
+
+    try {
+      const received: unknown[] = [];
+      const handle = createTauriChannel<Record<string, unknown>>(
+        (msg) => received.push(msg),
+        { resetMeta: { threadId: "th_overflow" } },
+      );
+      const cb = callbacks.get(handle.id);
+      assert.ok(cb);
+
+      // Buffer MAX_PENDING_FRAMES (512) out-of-order frames (skipping index 0).
+      for (let i = 1; i <= MAX_PENDING_FRAMES; i += 1) {
+        cb({ index: i, message: { type: "stream_delta", seq: i } });
+      }
+      assert.equal(received.length, 0);
+      assert.equal(unregistered.length, 0);
+
+      // Frame 513 exceeds MAX_PENDING_FRAMES -> emits channel_gap subscription_reset and disposes.
+      cb({
+        index: MAX_PENDING_FRAMES + 1,
+        message: { type: "stream_delta", seq: MAX_PENDING_FRAMES + 1 },
+      });
+      assert.deepEqual(received, [
+        {
+          type: "subscription_reset",
+          reason: "channel_gap",
+          threadId: "th_overflow",
+        },
+      ]);
+      assert.deepEqual(unregistered, [handle.id]);
+
+      // Subsequent frames (including index 0) are ignored after disposal.
+      cb({ index: 0, message: { type: "stream_delta", seq: 0 } });
+      assert.equal(received.length, 1);
+    } finally {
+      globalObj.window = prevWindow;
+    }
+  });
+
+  it("emits synthetic channel_gap reset and disposes when frame gap persists past FRAME_GAP_TIMEOUT_MS", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    const unregistered: number[] = [];
+    let nextCbId = 200;
+
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+              transformCallback?: (cb: (payload: unknown) => void) => number;
+              unregisterCallback?: (id: number) => void;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        transformCallback: (cb) => {
+          const id = nextCbId++;
+          callbacks.set(id, cb);
+          return id;
+        },
+        unregisterCallback: (id) => {
+          unregistered.push(id);
+          callbacks.delete(id);
+        },
+        invoke: async () => ({}),
+      },
+    };
+
+    try {
+      const received: unknown[] = [];
+      const handle = createTauriChannel<Record<string, unknown>>(
+        (msg) => received.push(msg),
+        { resetMeta: { workspaceConnectionId: "ws_gap" } },
+      );
+      const cb = callbacks.get(handle.id);
+      assert.ok(cb);
+
+      // Deliver index 1 before index 0 and advance past FRAME_GAP_TIMEOUT_MS.
+      cb({ index: 1, message: { type: "workspace_thread_updated" } });
+      assert.equal(received.length, 0);
+
+      t.mock.timers.tick(FRAME_GAP_TIMEOUT_MS - 1);
+      assert.equal(received.length, 0);
+      assert.equal(unregistered.length, 0);
+
+      t.mock.timers.tick(1);
+      assert.deepEqual(received, [
+        {
+          type: "subscription_reset",
+          reason: "channel_gap",
+          workspaceConnectionId: "ws_gap",
+        },
+      ]);
+      assert.deepEqual(unregistered, [handle.id]);
+    } finally {
+      globalObj.window = prevWindow;
+      t.mock.timers.reset();
+    }
+  });
+
+  it("exposes onChannel handles for disposal and routes Stage 1 workspace/thread pagination & blob RPCs", async () => {
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    const unregistered: number[] = [];
+    const recorded: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    let nextCbId = 300;
+    let shouldFailRpc = false;
+
+    const globalObj = globalThis as unknown as {
+      window?:
+        | {
+            __TAURI_INTERNALS__?: {
+              invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+              transformCallback?: (cb: (payload: unknown) => void) => number;
+              unregisterCallback?: (id: number) => void;
+            };
+          }
+        | undefined;
+    };
+    const prevWindow = globalObj.window;
+    globalObj.window = {
+      __TAURI_INTERNALS__: {
+        transformCallback: (cb) => {
+          const id = nextCbId++;
+          callbacks.set(id, cb);
+          return id;
+        },
+        unregisterCallback: (id) => {
+          unregistered.push(id);
+          callbacks.delete(id);
+        },
+        invoke: async (cmd, args) => {
+          recorded.push({ cmd, ...(args !== undefined ? { args } : {}) });
+          if (shouldFailRpc) {
+            throw new Error("RPC rejected");
+          }
+          return { ok: true };
+        },
+      },
+    };
+
+    try {
+      let capturedHandle: TauriChannelHandle | null = null;
+      const wsEvents: unknown[] = [];
+      await desktopIpc.workspaceSubscribe(
+        { workspaceConnectionId: "ws_1" },
+        (ev) => wsEvents.push(ev),
+        {
+          onChannel: (handle) => {
+            capturedHandle = handle;
+          },
+        },
+      );
+      assert.ok(capturedHandle);
+      const handle = capturedHandle as TauriChannelHandle;
+      assert.equal(recorded[0]?.cmd, "desktop_thread_rpc");
+      assert.equal(recorded[0]?.args?.["method"], "workspace.subscribe");
+      assert.deepEqual(recorded[0]?.args?.["params"], {
+        workspaceConnectionId: "ws_1",
+      });
+      assert.equal(recorded[0]?.args?.["onEvent"], handle.serialize());
+
+      // Deliver frame 0 before disposing, then dispose handle and confirm frame 1 is ignored.
+      const cb = callbacks.get(handle.id);
+      assert.ok(cb);
+      cb({ index: 0, message: { type: "workspace_thread_removed", threadId: "t1" } });
+      assert.equal(wsEvents.length, 1);
+
+      handle.dispose();
+      assert.deepEqual(unregistered, [handle.id]);
+      cb({ index: 1, message: { type: "workspace_thread_removed", threadId: "t2" } });
+      assert.equal(wsEvents.length, 1);
+
+      await desktopIpc.workspaceUnsubscribe({
+        workspaceConnectionId: "ws_1",
+        subscriptionId: "wsub_1",
+      });
+      await desktopIpc.getThreadEvents({
+        threadId: "th_1",
+        afterSeq: 5,
+        limit: 100,
+      });
+      await desktopIpc.getThreadMessages({
+        threadId: "th_1",
+        beforeSeq: 25,
+        limit: 50,
+      });
+      await desktopIpc.getMessageBlob({
+        threadId: "th_1",
+        messageId: "msg_big",
+      });
+
+      assert.deepEqual(
+        recorded.slice(1).map((r) => ({
+          method: r.args?.["method"],
+          params: r.args?.["params"],
+        })),
+        [
+          {
+            method: "workspace.unsubscribe",
+            params: { workspaceConnectionId: "ws_1", subscriptionId: "wsub_1" },
+          },
+          {
+            method: "thread.getEvents",
+            params: { threadId: "th_1", afterSeq: 5, limit: 100 },
+          },
+          {
+            method: "thread.getMessages",
+            params: { threadId: "th_1", beforeSeq: 25, limit: 50 },
+          },
+          {
+            method: "thread.getMessageBlob",
+            params: { threadId: "th_1", messageId: "msg_big" },
+          },
+        ],
+      );
+
+      // Rejected RPC auto-disposes the opened channel handle.
+      shouldFailRpc = true;
+      let failedHandle: TauriChannelHandle | null = null;
+      await assert.rejects(
+        () =>
+          desktopThreadRpc(
+            "thread.subscribe",
+            { threadId: "th_fail" },
+            () => {},
+            {
+              onChannel: (h) => {
+                failedHandle = h;
+              },
+            },
+          ),
+        /RPC rejected/,
+      );
+      assert.ok(failedHandle);
+      assert.ok(unregistered.includes((failedHandle as TauriChannelHandle).id));
     } finally {
       globalObj.window = prevWindow;
     }

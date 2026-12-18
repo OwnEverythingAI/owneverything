@@ -445,7 +445,14 @@ describe("SemanticMcpGateway", () => {
     });
     const upstream = await startMockWorkspaceServer();
     const registry = new WorkspaceConnectionRegistry({ store });
-    const gateway = new SemanticMcpGateway({ registry, store });
+    const liveSseEvents: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (ev) => liveSseEvents.push(ev),
+      },
+    });
 
     try {
       const { baseUrl, port } = await gateway.start();
@@ -568,7 +575,14 @@ describe("SemanticMcpGateway", () => {
     });
     const upstream = await startMockWorkspaceServer();
     const registry = new WorkspaceConnectionRegistry({ store });
-    const gateway = new SemanticMcpGateway({ registry, store });
+    const liveSseEvents: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (ev) => liveSseEvents.push(ev),
+      },
+    });
 
     try {
       await gateway.start();
@@ -1223,10 +1237,14 @@ describe("SemanticMcpGateway", () => {
     const upstreamBaseUrl = `http://127.0.0.1:${(upstreamServer.address() as { port: number }).port}`;
 
     const registry = new WorkspaceConnectionRegistry({ store });
+    const live5xxEvents: ThreadEvent[] = [];
     const gateway = new SemanticMcpGateway({
       registry,
       store,
       externalReadPolicy: "workspace_read",
+      hooks: {
+        onThreadEvent: (ev) => live5xxEvents.push(ev),
+      },
     });
 
     try {
@@ -1359,6 +1377,15 @@ describe("SemanticMcpGateway", () => {
       );
       assert.equal(exec502?.status, "unknown_outcome");
       assert.ok(exec502?.inputSummary?.["_argsHash"]);
+      assert.ok(
+        live5xxEvents.some(
+          (e) =>
+            e.kind === "tool_execution" &&
+            e.payload.toolExecution.retryKey === "rk-uncertain-502" &&
+            e.payload.toolExecution.status === "unknown_outcome",
+        ),
+        "5xx unknown_outcome must emit a live tool_execution thread_event",
+      );
 
       // 5. Duplicate retryKey on unknown_outcome returns UNCERTAIN_OUTCOME without SQLite UNIQUE throw or upstream call
       nextCallBehavior = "ok";
@@ -1553,7 +1580,14 @@ describe("SemanticMcpGateway", () => {
     const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
     const registry = new WorkspaceConnectionRegistry({ store });
-    const gateway = new SemanticMcpGateway({ registry, store });
+    const liveSseEvents: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (ev) => liveSseEvents.push(ev),
+      },
+    });
 
     try {
       await gateway.start();
@@ -1806,7 +1840,14 @@ describe("SemanticMcpGateway", () => {
     const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
     const registry = new WorkspaceConnectionRegistry({ store });
-    const gateway = new SemanticMcpGateway({ registry, store });
+    const liveSseEvents: ThreadEvent[] = [];
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (ev) => liveSseEvents.push(ev),
+      },
+    });
 
     try {
       await gateway.start();
@@ -1893,6 +1934,24 @@ describe("SemanticMcpGateway", () => {
       assert.equal(
         snap.toolExecutions.find((e) => e.retryKey === "rk-missing-res")?.status,
         "unknown_outcome",
+      );
+      assert.ok(
+        liveSseEvents.some(
+          (e) =>
+            e.kind === "tool_execution" &&
+            e.payload.toolExecution.retryKey === "rk-notif-sse" &&
+            e.payload.toolExecution.status === "unknown_outcome",
+        ),
+        "Notification-only SSE unknown_outcome must emit live tool_execution thread_event",
+      );
+      assert.ok(
+        liveSseEvents.some(
+          (e) =>
+            e.kind === "tool_execution" &&
+            e.payload.toolExecution.retryKey === "rk-missing-res" &&
+            e.payload.toolExecution.status === "unknown_outcome",
+        ),
+        "Malformed CallToolResult unknown_outcome must emit live tool_execution thread_event",
       );
 
       // 2b. Contradictory { result, error } envelope and bare {} CallToolResult MUST both record unknown_outcome

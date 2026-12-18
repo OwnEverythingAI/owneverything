@@ -1122,17 +1122,18 @@ describe("Recovery & Isolation Release Tests", () => {
         events.some(
           (e) =>
             e.kind === "interaction_requested" &&
-            e.payload["kind"] === "desktop_confirmation",
+            e.payload.kind === "desktop_confirmation",
         ),
       );
 
       const confirmEv = events.find(
         (e) =>
           e.kind === "interaction_requested" &&
-          e.payload["kind"] === "desktop_confirmation",
+          e.payload.kind === "desktop_confirmation",
       )!;
+      assert.equal(confirmEv.kind, "interaction_requested");
       await gateway.resolveConfirmation({
-        interactionId: String(confirmEv.payload["interactionId"]),
+        interactionId: String(confirmEv.payload.interactionId),
         decision: "approve",
       });
 

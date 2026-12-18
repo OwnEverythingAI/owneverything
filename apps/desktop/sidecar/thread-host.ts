@@ -30,19 +30,27 @@ import type {
 import type { ThreadStore } from "./store/thread-store.ts";
 import type {
   InteractionDecision,
+  MessageContentBlock,
   ProviderSession,
   QueuedInput,
+  SendTurnResult,
   StreamDeltaPayload,
   ThreadEvent,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
   ThreadInteraction,
   ThreadMessage,
   ThreadNotificationEvent,
   ThreadRecord,
   ThreadSearchHit,
   ThreadSnapshot,
+  ThreadSubscribeResult,
   ThreadSummary,
   ToolExecution,
+  TurnStatus,
   WorkspaceConnection,
+  WorkspaceSubscribeResult,
 } from "./types.ts";
 import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 import {
@@ -420,6 +428,14 @@ export interface ThreadHostHooks {
     threadIds: readonly string[],
     workspaceConnectionId?: string,
   ) => void;
+  readonly onWorkspaceThreadUpdated?: (
+    workspaceConnectionId: string,
+    thread: ThreadSummary,
+  ) => void;
+  readonly onWorkspaceThreadRemoved?: (
+    workspaceConnectionId: string,
+    threadId: string,
+  ) => void;
   readonly onActiveTurnsChanged?: (activeTurnsCount: number) => void;
   readonly onDiagnostic?: (message: string) => void;
   readonly onResolveDesktopConfirmation?: (params: {
@@ -459,10 +475,15 @@ interface StreamBuffer {
   readonly threadId: string;
   readonly turnId: string;
   readonly messageId: string;
+  readonly answerBlockId: string;
+  readonly reasoningBlockId: string;
+  readonly sessionId: string | null;
   accumulatedText: string;
   accumulatedReasoning: string;
-  pendingDelta: string;
-  pendingReasoning: boolean;
+  pendingAnswerDelta: string;
+  pendingReasoningDelta: string;
+  readonly blockOrder: Array<"reasoning" | "answer">;
+  persisted: boolean;
   timer: ReturnType<typeof setTimeout> | null;
 }
 
@@ -514,6 +535,9 @@ export class ThreadHost {
   readonly #streamBuffers = new Map<string, StreamBuffer>();
   readonly #activeTurns = new Map<string, ActiveTurnEntry>();
   readonly #subscriptions = new Map<string, Set<string>>();
+  readonly #threadEpochs = new Map<string, number>();
+  readonly #workspaceSubscriptions = new Map<string, Set<string>>();
+  readonly #workspaceEpochs = new Map<string, number>();
   readonly #threadConnections = new Map<string, string>();
 
   #unsubscribeRevocation: (() => void) | null = null;
@@ -609,8 +633,27 @@ export class ThreadHost {
         toEvict.push({ threadId, active });
       }
     }
-    for (const { active } of toEvict) {
+    for (const { threadId, active } of toEvict) {
+      const affectedTurnIds: string[] = [];
+      for (const [turnId, entry] of this.#activeTurns.entries()) {
+        if (entry.threadId === threadId) {
+          entry.abortController.abort();
+          affectedTurnIds.push(turnId);
+        }
+      }
       await this.#closeActiveSession(active, "manual");
+      for (const turnId of affectedTurnIds) {
+        await this.#enqueueThread(threadId, () =>
+          this.#terminalizeTurn({
+            threadId,
+            turnId,
+            status: "failed",
+            errorCode: "UNSUPPORTED_PROFILE",
+            errorMessage: "Granted folder access was revoked",
+            dispatchNextQueued: false,
+          }),
+        ).catch(() => {});
+      }
     }
   }
 
@@ -647,6 +690,38 @@ export class ThreadHost {
 
   #emitThreadEvent(event: ThreadEvent): void {
     this.#hooks.onThreadEvent?.(event);
+  }
+
+  #notifyWorkspaceThreadSummary(thread: ThreadSummary): void {
+    const subs = this.#workspaceSubscriptions.get(thread.workspaceConnectionId);
+    if (!subs || subs.size === 0) return;
+    if (thread.archivedAt !== null) {
+      this.#hooks.onWorkspaceThreadRemoved?.(
+        thread.workspaceConnectionId,
+        thread.id,
+      );
+    } else {
+      this.#hooks.onWorkspaceThreadUpdated?.(
+        thread.workspaceConnectionId,
+        thread,
+      );
+    }
+  }
+
+  async #notifyWorkspaceThreadById(threadId: string): Promise<void> {
+    const knownWsId = this.#threadConnections.get(threadId);
+    if (
+      knownWsId &&
+      (!this.#workspaceSubscriptions.has(knownWsId) ||
+        this.#workspaceSubscriptions.get(knownWsId)!.size === 0)
+    ) {
+      return;
+    }
+    const thread = await this.#store.getThread(threadId).catch(() => null);
+    if (thread) {
+      this.#threadConnections.set(threadId, thread.workspaceConnectionId);
+      this.#notifyWorkspaceThreadSummary(thread);
+    }
   }
 
   #notifyActiveTurns(): void {
@@ -1083,6 +1158,15 @@ export class ThreadHost {
         toClose.push({ threadId, active });
       }
     }
+    this.#workspaceSubscriptions.delete(workspaceConnectionId);
+
+    const turnsToTerminalize: Array<{ threadId: string; turnId: string }> = [];
+    for (const [turnId, entry] of this.#activeTurns.entries()) {
+      if (evictedThreadIds.has(entry.threadId)) {
+        entry.abortController.abort();
+        turnsToTerminalize.push({ threadId: entry.threadId, turnId });
+      }
+    }
 
     if (evictedThreadIds.size > 0) {
       this.#hooks.onThreadSubscriptionsRevoked?.(
@@ -1093,6 +1177,19 @@ export class ThreadHost {
 
     for (const { active } of toClose) {
       await this.#closeActiveSession(active, "connection_revoked");
+    }
+
+    for (const { threadId, turnId } of turnsToTerminalize) {
+      await this.#enqueueThread(threadId, () =>
+        this.#terminalizeTurn({
+          threadId,
+          turnId,
+          status: "failed",
+          errorCode: "UNAUTHENTICATED",
+          errorMessage: "Workspace connection was revoked",
+          dispatchNextQueued: false,
+        }),
+      ).catch(() => {});
     }
 
     if (this.#sessionPool) {
@@ -1444,15 +1541,129 @@ export class ThreadHost {
     return visible;
   }
 
-  async getThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
+  async getThreadSnapshot(
+    threadId: string,
+    options?: { readonly messageLimit?: number },
+  ): Promise<ThreadSnapshot> {
     return this.#enqueueThread(threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(threadId);
+      const snapshot = await this.#store.getThreadSnapshot(threadId, options);
       await this.#assertThreadPrincipalAccess(
         threadId,
         snapshot.thread.workspaceConnectionId,
       );
       return snapshot;
     });
+  }
+
+  async getMessages(params: {
+    readonly threadId: string;
+    readonly beforeSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetMessagesResult> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Thread not found: ${params.threadId}`,
+        );
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      return this.#store.getMessages(params);
+    });
+  }
+
+  async getEvents(params: {
+    readonly threadId: string;
+    readonly afterSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetEventsResult> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Thread not found: ${params.threadId}`,
+        );
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      return this.#store.listThreadEventsAfter(
+        params.threadId,
+        params.afterSeq,
+        params.limit,
+      );
+    });
+  }
+
+  async getMessageBlob(params: {
+    readonly threadId: string;
+    readonly messageId: string;
+  }): Promise<ThreadGetMessageBlobResult> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Thread not found: ${params.threadId}`,
+        );
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      return this.#store.getMessageBlob(params.threadId, params.messageId);
+    });
+  }
+
+  async subscribeWorkspace(params: {
+    readonly workspaceConnectionId: string;
+    readonly subscriptionId?: string;
+  }): Promise<WorkspaceSubscribeResult> {
+    const wsId = params.workspaceConnectionId;
+    if (this.#connectionRegistry) {
+      const conn = this.#connectionRegistry.getConnection(wsId);
+      if (!conn || conn.status === "revoked") {
+        throw new SidecarRpcError(
+          "WORKSPACE_REVOKED",
+          `Workspace connection '${wsId}' is not available`,
+        );
+      }
+    }
+    const subscriptionId = params.subscriptionId ?? `wsub-${randomUUID()}`;
+    let subs = this.#workspaceSubscriptions.get(wsId);
+    if (!subs) {
+      subs = new Set();
+      this.#workspaceSubscriptions.set(wsId, subs);
+    }
+    subs.add(subscriptionId);
+    const epoch = (this.#workspaceEpochs.get(wsId) ?? 0) + 1;
+    this.#workspaceEpochs.set(wsId, epoch);
+    const threads = await this.listThreads({ workspaceConnectionId: wsId });
+    return { subscriptionId, epoch, threads };
+  }
+
+  async unsubscribeWorkspace(params: {
+    readonly workspaceConnectionId: string;
+    readonly subscriptionId?: string;
+  }): Promise<{ readonly ok: true }> {
+    const subs = this.#workspaceSubscriptions.get(params.workspaceConnectionId);
+    if (subs) {
+      if (params.subscriptionId) {
+        subs.delete(params.subscriptionId);
+        if (subs.size === 0) {
+          this.#workspaceSubscriptions.delete(params.workspaceConnectionId);
+        }
+      } else {
+        this.#workspaceSubscriptions.delete(params.workspaceConnectionId);
+      }
+    }
+    return { ok: true as const };
   }
 
   async createThread(params: {
@@ -1628,6 +1839,7 @@ export class ThreadHost {
         });
         this.#emitThreadEvent(created.event);
         const snapshot = await this.#store.getThreadSnapshot(id);
+        this.#notifyWorkspaceThreadSummary(snapshot.thread);
         return { thread: snapshot.thread, snapshot };
       } catch (err) {
         if (createdWorktreeInfo) {
@@ -1736,6 +1948,7 @@ export class ThreadHost {
 
       const res = await this.#store.archiveThread(threadId, archived);
       this.#emitThreadEvent(res.event);
+      this.#notifyWorkspaceThreadSummary(res.thread);
       if (archived) {
         const state = await this.#collectProtectedAttachmentPaths(threadId);
         await this.#cleanupThreadAttachments(threadId, state.paths);
@@ -2136,6 +2349,7 @@ export class ThreadHost {
       }
 
       const updatedSnap = await this.#store.getThreadSnapshot(params.threadId);
+      this.#notifyWorkspaceThreadSummary(updatedSnap.thread);
       return { thread: updatedSnap.thread, snapshot: updatedSnap };
     });
   }
@@ -2393,6 +2607,7 @@ export class ThreadHost {
         threadId: params.threadId,
         lastReadSeq: params.lastReadSeq,
       });
+      await this.#notifyWorkspaceThreadById(params.threadId);
       return { viewState };
     });
   }
@@ -2959,6 +3174,7 @@ export class ThreadHost {
       });
       this.#threadConnections.set(id, params.workspaceConnectionId);
       this.#emitThreadEvent(created.event);
+      this.#notifyWorkspaceThreadSummary(created.thread);
       return { thread: created.thread, created: true };
     });
   }
@@ -3071,7 +3287,7 @@ export class ThreadHost {
 
       if (params.toolSummary) {
         const msgId = params.toolSummary.id ?? `msg-${randomUUID()}`;
-        await this.#store.upsertMessage({
+        const msg = await this.#store.upsertMessage({
           id: msgId,
           threadId,
           turnId: params.turnId,
@@ -3090,6 +3306,7 @@ export class ThreadHost {
             turnId: params.turnId,
             messageId: msgId,
             text: params.toolSummary.text,
+            message: msg,
             ...(params.toolSummary.metadata ?? {}),
           },
         });
@@ -3097,11 +3314,13 @@ export class ThreadHost {
       }
 
       if (params.text && params.text.length > 0) {
-        const buf = this.#getOrCreateStreamBuffer(threadId, params.turnId);
+        const buf = this.#getOrCreateStreamBuffer(threadId, params.turnId, null);
+        if (!buf.blockOrder.includes("answer")) {
+          buf.blockOrder.push("answer");
+        }
         buf.accumulatedText += params.text;
-        buf.pendingDelta += params.text;
-        buf.pendingReasoning = false;
-        await this.#flushStreamBuffer(threadId, false);
+        buf.pendingAnswerDelta += params.text;
+        await this.#flushStreamBuffer(params.turnId, false);
       }
     });
   }
@@ -3130,16 +3349,16 @@ export class ThreadHost {
         turn.status === "unknown_outcome"
       ) {
         this.#markTurnInactive(params.turnId);
-        const staleBuf = this.#streamBuffers.get(threadId);
-        if (staleBuf?.turnId === params.turnId) {
+        const staleBuf = this.#streamBuffers.get(params.turnId);
+        if (staleBuf) {
           if (staleBuf.timer) clearTimeout(staleBuf.timer);
-          this.#streamBuffers.delete(threadId);
+          this.#streamBuffers.delete(params.turnId);
         }
         return;
       }
 
       if (params.status === "waiting_interaction") {
-        await this.#flushStreamBuffer(threadId, false);
+        await this.#flushStreamBuffer(params.turnId, false);
         const res = await this.#store.updateTurnStatus({
           turnId: params.turnId,
           threadId,
@@ -3151,6 +3370,7 @@ export class ThreadHost {
         if (res.event) {
           this.#emitThreadEvent(res.event);
         }
+        await this.#notifyWorkspaceThreadById(threadId);
         await this.#emitThreadNotification({
           kind: "attention",
           thread: snapshot.thread,
@@ -3159,29 +3379,40 @@ export class ThreadHost {
         return;
       }
 
-      const existingBuf = this.#streamBuffers.get(threadId);
-      if (existingBuf && existingBuf.turnId === params.turnId) {
+      let assistantMessageId: string | null = null;
+      const existingBuf = this.#streamBuffers.get(params.turnId);
+      if (existingBuf) {
         if (params.finalText && existingBuf.accumulatedText.length === 0) {
+          if (!existingBuf.blockOrder.includes("answer")) {
+            existingBuf.blockOrder.push("answer");
+          }
           existingBuf.accumulatedText = params.finalText;
-          existingBuf.pendingDelta = params.finalText;
+          existingBuf.pendingAnswerDelta = params.finalText;
         }
-        await this.#flushStreamBuffer(threadId, true);
+        const msg = await this.#flushStreamBuffer(params.turnId, true);
+        assistantMessageId = msg?.id ?? null;
       } else if (params.finalText && params.finalText.length > 0) {
         const messageId = `msg-${randomUUID()}`;
+        const answerBlockId = `blk-${randomUUID()}`;
         await this.#store.upsertMessage({
           id: messageId,
           threadId,
           turnId: params.turnId,
           role: "assistant",
-          content: { text: params.finalText },
+          content: {
+            text: params.finalText,
+            blocks: [{ id: answerBlockId, kind: "answer", text: params.finalText }],
+          },
           finalized: true,
         });
+        assistantMessageId = messageId;
         this.#hooks.onStreamDelta?.({
           threadId,
           turnId: params.turnId,
           messageId,
+          blockId: answerBlockId,
+          blockKind: "answer",
           delta: params.finalText,
-          fullText: params.finalText,
         });
       }
 
@@ -3197,6 +3428,7 @@ export class ThreadHost {
         status: params.status,
         errorCode: params.errorCode ?? null,
         errorMessage: params.errorMessage ?? null,
+        assistantMessageId,
         eventKind,
         eventPayload: {
           turnId: params.turnId,
@@ -3208,6 +3440,7 @@ export class ThreadHost {
       if (res.event) {
         this.#emitThreadEvent(res.event);
       }
+      await this.#notifyWorkspaceThreadById(threadId);
 
       const semanticOrigin = snapshot.thread.originRef
         ? sanitizeNotificationText(snapshot.thread.originRef, 60)
@@ -3230,7 +3463,9 @@ export class ThreadHost {
         body: semanticBody,
       });
 
-      await this.#dispatchNextQueuedInput(threadId);
+      if (params.status === "completed") {
+        await this.#dispatchNextQueuedInput(threadId);
+      }
     });
   }
 
@@ -3272,14 +3507,15 @@ export class ThreadHost {
     readonly threadId: string;
     readonly afterSeq?: number;
     readonly subscriptionId?: string;
-  }): Promise<{
-    readonly subscriptionId: string;
-    readonly snapshot: ThreadSnapshot;
-    readonly events: readonly ThreadEvent[];
-    readonly gapDetected: boolean;
-  }> {
+    readonly eventLimit?: number;
+    readonly messageLimit?: number;
+  }): Promise<ThreadSubscribeResult> {
     return this.#enqueueThread(params.threadId, async () => {
-      const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+      const snapshot = await this.#store.getThreadSnapshot(params.threadId, {
+        ...(params.messageLimit !== undefined
+          ? { messageLimit: params.messageLimit }
+          : {}),
+      });
       await this.#assertThreadPrincipalAccess(
         params.threadId,
         snapshot.thread.workspaceConnectionId,
@@ -3292,11 +3528,31 @@ export class ThreadHost {
         this.#subscriptions.set(params.threadId, subs);
       }
       subs.add(subscriptionId);
+      const epoch = (this.#threadEpochs.get(params.threadId) ?? 0) + 1;
+      this.#threadEpochs.set(params.threadId, epoch);
 
-      const afterSeq = params.afterSeq ?? 0;
+      if (params.afterSeq === undefined) {
+        const tailRes = await this.#store.listThreadEventsAfter(
+          params.threadId,
+          snapshot.lastSeq,
+          params.eventLimit,
+        );
+        return {
+          subscriptionId,
+          epoch,
+          snapshot,
+          events: tailRes.events,
+          hasMoreEvents: tailRes.hasMore,
+          nextAfterSeq: tailRes.nextAfterSeq,
+          gapDetected: false,
+        };
+      }
+
+      const afterSeq = params.afterSeq;
       const res = await this.#store.listThreadEventsAfter(
         params.threadId,
         afterSeq,
+        params.eventLimit,
       );
       const gapDetected =
         afterSeq > snapshot.lastSeq ||
@@ -3304,8 +3560,11 @@ export class ThreadHost {
 
       return {
         subscriptionId,
+        epoch,
         snapshot,
         events: res.events,
+        hasMoreEvents: res.hasMore,
+        nextAfterSeq: res.nextAfterSeq,
         gapDetected,
       };
     });
@@ -3340,40 +3599,32 @@ export class ThreadHost {
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
-  }): Promise<{
-    readonly threadId: string;
-    readonly turnId: string | null;
-    readonly acceptedSeq: number;
-    readonly queued: boolean;
-    readonly queuedInputId?: string;
-  }> {
+    readonly clientRequestId?: string;
+  }): Promise<SendTurnResult> {
     if (this.#closed) {
       throw new Error("ThreadHost is closed");
     }
     return this.#enqueueThread(params.threadId, () =>
-      this.#sendTurnSerialized(params),
+      this.#submitOrEnqueueSerialized(params),
     );
   }
 
-  async #sendTurnSerialized(params: {
+  async #submitOrEnqueueSerialized(params: {
     readonly threadId: string;
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly providerId?: string;
     readonly model?: string | null;
+    readonly modelOverride?: string | null;
     readonly effort?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
     readonly queuedInputId?: string;
-  }): Promise<{
-    readonly threadId: string;
-    readonly turnId: string | null;
-    readonly acceptedSeq: number;
-    readonly queued: boolean;
-    readonly queuedInputId?: string;
-  }> {
+    readonly clientRequestId?: string;
+    readonly mode?: "normal" | "drain_queued";
+  }): Promise<SendTurnResult> {
     const snapshot = await this.#store.getThreadSnapshot(params.threadId);
     const thread = snapshot.thread;
     await this.#assertThreadPrincipalAccess(
@@ -3397,31 +3648,6 @@ export class ThreadHost {
       params.threadId,
       params.attachments,
     );
-
-    const activeTurn = snapshot.turns.find(
-      (t) =>
-        t.status === "accepted" ||
-        t.status === "running" ||
-        t.status === "waiting_interaction",
-    );
-
-    if (activeTurn && !params.queuedInputId) {
-      const queued = await this.#store.enqueueInput({
-        id: `qi-${randomUUID()}`,
-        threadId: params.threadId,
-        text: params.text,
-        attachments: validatedAttachments,
-        modelOverride: params.model ?? null,
-      });
-      this.#emitThreadEvent(queued.event);
-      return {
-        threadId: params.threadId,
-        turnId: null,
-        acceptedSeq: queued.event.seq,
-        queued: true,
-        queuedInputId: queued.queuedInput.id,
-      };
-    }
 
     const rawPolicy: ExecutionPolicy = params.executionPolicy
       ? {
@@ -3467,7 +3693,6 @@ export class ThreadHost {
       );
     }
 
-    // Validate cwd synchronously and worktree registration before accepting turn
     const resolvedCwd = this.#resolveSessionCwd(
       thread.id,
       thread.environmentKind,
@@ -3519,9 +3744,14 @@ export class ThreadHost {
     const principalKind = params.principalKind ?? "human";
     const triggerKind = params.triggerKind ?? "user_message";
     const userMessageId = `msg-${randomUUID()}`;
-    const abortController = new AbortController();
+    const effectiveModel =
+      params.model !== undefined
+        ? params.model
+        : params.modelOverride !== undefined
+          ? params.modelOverride
+          : undefined;
 
-    const accepted = await this.#store.acceptTurn({
+    const acceptedOrQueued = await this.#store.acceptOrEnqueueTurn({
       threadId: params.threadId,
       turnId,
       userMessageId,
@@ -3530,36 +3760,80 @@ export class ThreadHost {
       providerSessionId: null,
       principalKind,
       triggerKind,
+      ...(params.providerId !== undefined ? { providerId: params.providerId } : {}),
+      ...(effectiveModel !== undefined ? { model: effectiveModel } : {}),
+      ...(params.modelOverride !== undefined
+        ? { modelOverride: params.modelOverride }
+        : {}),
       ...(params.queuedInputId ? { queuedInputId: params.queuedInputId } : {}),
+      ...(params.clientRequestId
+        ? { clientRequestId: params.clientRequestId }
+        : {}),
+      ...(params.mode ? { mode: params.mode } : {}),
     });
 
-    this.#markTurnActive(turnId, params.threadId, null, abortController);
-    this.#emitThreadEvent(accepted.event);
+    if (acceptedOrQueued.queued) {
+      if (!acceptedOrQueued.idempotentHit) {
+        this.#emitThreadEvent(acceptedOrQueued.event);
+        this.#notifyWorkspaceThreadSummary(acceptedOrQueued.thread);
+      }
+      return {
+        threadId: params.threadId,
+        turnId: null,
+        acceptedSeq: acceptedOrQueued.event.seq,
+        queued: true,
+        queuedInput: acceptedOrQueued.queuedInput,
+        queuedInputId: acceptedOrQueued.queuedInput.id,
+        ...(acceptedOrQueued.clientRequestId
+          ? { clientRequestId: acceptedOrQueued.clientRequestId }
+          : {}),
+      };
+    }
 
-    void this.#launchTurnAsync({
-      thread,
-      snapshot,
-      driver,
-      providerId,
-      model: params.model !== undefined ? params.model : thread.model,
-      effort: params.effort ?? null,
-      prompt: params.text,
-      attachments: validatedAttachments,
-      capabilityProfile: effectivePolicy.capabilityProfile,
-      executionPolicy: effectivePolicy,
-      turnId,
-      principalKind,
-      triggerKind,
-      memberId: connectionMemberId,
-      connectionGeneration,
-      abortController,
-    });
+    if (!acceptedOrQueued.idempotentHit) {
+      const abortController = new AbortController();
+      this.#markTurnActive(
+        acceptedOrQueued.turn.id,
+        params.threadId,
+        null,
+        abortController,
+      );
+      for (const ev of acceptedOrQueued.updatedThreadEvents) {
+        this.#emitThreadEvent(ev);
+      }
+      this.#emitThreadEvent(acceptedOrQueued.event);
+      this.#notifyWorkspaceThreadSummary(acceptedOrQueued.thread);
+
+      const resolvedModel =
+        effectiveModel !== undefined ? effectiveModel : acceptedOrQueued.thread.model;
+      void this.#launchTurnAsync({
+        thread: acceptedOrQueued.thread,
+        snapshot,
+        driver,
+        providerId,
+        model: resolvedModel,
+        effort: params.effort ?? null,
+        prompt: params.text,
+        attachments: validatedAttachments,
+        capabilityProfile: effectivePolicy.capabilityProfile,
+        executionPolicy: effectivePolicy,
+        turnId: acceptedOrQueued.turn.id,
+        principalKind,
+        triggerKind,
+        memberId: connectionMemberId,
+        connectionGeneration,
+        abortController,
+      });
+    }
 
     return {
       threadId: params.threadId,
-      turnId,
-      acceptedSeq: accepted.event.seq,
+      turnId: acceptedOrQueued.turn.id,
+      acceptedSeq: acceptedOrQueued.event.seq,
       queued: false,
+      ...(acceptedOrQueued.clientRequestId
+        ? { clientRequestId: acceptedOrQueued.clientRequestId }
+        : {}),
     };
   }
 
@@ -3628,25 +3902,21 @@ export class ThreadHost {
         return;
       }
 
-      const activeSession = await this.#enqueueThread(thread.id, async () => {
-        if (abortController.signal.aborted || this.#closed) {
-          return null;
-        }
-        return this.#ensureDriverSession({
-          thread,
-          snapshot: params.snapshot,
-          driver: params.driver,
-          providerId: params.providerId,
-          model: params.model,
-          effort: params.effort,
-          capabilityProfile: params.capabilityProfile,
-          executionPolicy: params.executionPolicy,
-          turnId,
-          principalKind: params.principalKind,
-          triggerKind: params.triggerKind,
-          memberId: params.memberId,
-          connectionGeneration: params.connectionGeneration,
-        });
+      const activeSession = await this.#ensureDriverSessionOutsideQueue({
+        thread,
+        snapshot: params.snapshot,
+        driver: params.driver,
+        providerId: params.providerId,
+        model: params.model,
+        effort: params.effort,
+        capabilityProfile: params.capabilityProfile,
+        executionPolicy: params.executionPolicy,
+        turnId,
+        principalKind: params.principalKind,
+        triggerKind: params.triggerKind,
+        memberId: params.memberId,
+        connectionGeneration: params.connectionGeneration,
+        abortController,
       });
 
       if (!activeSession || abortController.signal.aborted || this.#closed) {
@@ -3677,92 +3947,131 @@ export class ThreadHost {
       activeEntry.releaseSlot = releaseSlot;
 
       let latestDeadSession: ProviderSession = activeSession.session;
-      const retryFromResumeFailure = async () => {
-        if (abortController.signal.aborted || this.#closed) return;
-        const freshSummary = buildConversationResumeSummary(
-          params.snapshot.messages,
-        );
-        const deadRemoteId =
-          latestDeadSession.remoteSessionId ??
-          activeEntry.resumedFromRemoteSessionId;
-        const currentLive = this.#sessionsByThread.get(thread.id);
-        if (currentLive && currentLive.session.id === latestDeadSession.id) {
-          this.#sessionsByThread.delete(thread.id);
-          await this.#closeActiveSession(currentLive, "manual");
-        }
-        await this.#store
-          .upsertProviderSession({
-            ...latestDeadSession,
-            status: "closed",
-            remoteSessionId: null,
-            updatedAt: new Date().toISOString(),
-          })
-          .catch(() => {});
-        if (deadRemoteId) {
-          const allSessions = await this.#store
-            .listProviderSessions(thread.id)
-            .catch(() => []);
-          for (const ps of allSessions) {
-            if (ps.id !== latestDeadSession.id && ps.remoteSessionId === deadRemoteId) {
-              await this.#store
-                .upsertProviderSession({
-                  ...ps,
-                  status: "closed",
-                  remoteSessionId: null,
-                  updatedAt: new Date().toISOString(),
-                })
-                .catch(() => {});
-            }
-          }
-        }
-
+      const runResumeFallbackOutsideQueue = async () => {
         try {
-          activeEntry.releaseSlot?.();
-        } catch {
-          // ignore
-        }
-        activeEntry.releaseSlot = undefined;
-
-        const freshSession = await this.#ensureDriverSession({
-          thread,
-          snapshot: params.snapshot,
-          driver: params.driver,
-          providerId: params.providerId,
-          model: params.model,
-          effort: params.effort,
-          capabilityProfile: params.capabilityProfile,
-          executionPolicy: params.executionPolicy,
-          turnId,
-          principalKind: params.principalKind,
-          triggerKind: params.triggerKind,
-          memberId: params.memberId,
-          connectionGeneration: params.connectionGeneration,
-          forceFreshFallbackSummary: freshSummary,
-        });
-        latestDeadSession = freshSession.session;
-
-        if (abortController.signal.aborted || this.#closed) {
-          return;
-        }
-        let freshSlot: (() => void) | undefined;
-        if (
-          this.#sessionPool &&
-          this.#sessionPool.getSession(freshSession.session.id)
-        ) {
-          freshSlot = await this.#sessionPool.acquireTurnSlot(
-            freshSession.session.id,
-            abortController.signal,
+          if (abortController.signal.aborted || this.#closed) return;
+          const freshSummary = buildConversationResumeSummary(
+            params.snapshot.messages,
           );
+          const deadRemoteId =
+            latestDeadSession.remoteSessionId ??
+            activeEntry.resumedFromRemoteSessionId;
+
+          await this.#enqueueThread(thread.id, async () => {
+            const currentLive = this.#sessionsByThread.get(thread.id);
+            if (currentLive && currentLive.session.id === latestDeadSession.id) {
+              this.#sessionsByThread.delete(thread.id);
+              await this.#closeActiveSession(currentLive, "manual");
+            }
+            await this.#store
+              .upsertProviderSession({
+                ...latestDeadSession,
+                status: "closed",
+                remoteSessionId: null,
+                updatedAt: new Date().toISOString(),
+              })
+              .catch(() => {});
+            if (deadRemoteId) {
+              const allSessions = await this.#store
+                .listProviderSessions(thread.id)
+                .catch(() => []);
+              for (const ps of allSessions) {
+                if (
+                  ps.id !== latestDeadSession.id &&
+                  ps.remoteSessionId === deadRemoteId
+                ) {
+                  await this.#store
+                    .upsertProviderSession({
+                      ...ps,
+                      status: "closed",
+                      remoteSessionId: null,
+                      updatedAt: new Date().toISOString(),
+                    })
+                    .catch(() => {});
+                }
+              }
+            }
+            try {
+              activeEntry.releaseSlot?.();
+            } catch {
+              // ignore
+            }
+            activeEntry.releaseSlot = undefined;
+          });
+
+          if (abortController.signal.aborted || this.#closed) return;
+
+          const freshSession = await this.#ensureDriverSessionOutsideQueue({
+            thread,
+            snapshot: params.snapshot,
+            driver: params.driver,
+            providerId: params.providerId,
+            model: params.model,
+            effort: params.effort,
+            capabilityProfile: params.capabilityProfile,
+            executionPolicy: params.executionPolicy,
+            turnId,
+            principalKind: params.principalKind,
+            triggerKind: params.triggerKind,
+            memberId: params.memberId,
+            connectionGeneration: params.connectionGeneration,
+            abortController,
+            forceFreshFallbackSummary: freshSummary,
+          });
+          if (!freshSession || abortController.signal.aborted || this.#closed) {
+            return;
+          }
+          latestDeadSession = freshSession.session;
+
+          let freshSlot: (() => void) | undefined;
+          if (
+            this.#sessionPool &&
+            this.#sessionPool.getSession(freshSession.session.id)
+          ) {
+            freshSlot = await this.#sessionPool.acquireTurnSlot(
+              freshSession.session.id,
+              abortController.signal,
+            );
+          }
+          if (abortController.signal.aborted || this.#closed) {
+            freshSlot?.();
+            return;
+          }
+          if (!this.#activeTurns.has(turnId)) {
+            freshSlot?.();
+            return;
+          }
+          activeEntry.releaseSlot = freshSlot;
+          await sendTurnOnActiveSession(freshSession, activeEntry);
+        } catch (fallbackErr) {
+          if (abortController.signal.aborted || this.#closed) {
+            this.#markTurnInactive(turnId);
+            return;
+          }
+          const message =
+            fallbackErr instanceof Error
+              ? fallbackErr.message
+              : String(fallbackErr);
+          const errorCode =
+            fallbackErr &&
+            typeof fallbackErr === "object" &&
+            typeof (fallbackErr as { code?: unknown }).code === "string"
+              ? (fallbackErr as { code: string }).code
+              : "PROTOCOL_ERROR";
+          await this.#enqueueThread(thread.id, () =>
+            this.#terminalizeTurn({
+              threadId: thread.id,
+              turnId,
+              status: "failed",
+              errorCode,
+              errorMessage: message,
+              dispatchNextQueued: false,
+            }),
+          ).catch(() => {});
         }
-        if (abortController.signal.aborted || this.#closed) {
-          freshSlot?.();
-          return;
-        }
-        activeEntry.releaseSlot = freshSlot;
-        await sendTurnOnActiveSession(freshSession, activeEntry);
       };
 
-      activeEntry.retryFromResumeFailure = retryFromResumeFailure;
+      activeEntry.retryFromResumeFailure = runResumeFallbackOutsideQueue;
 
       try {
         await sendTurnOnActiveSession(activeSession, activeEntry);
@@ -3782,7 +4091,7 @@ export class ThreadHost {
           !this.#closed
         ) {
           activeEntry.resumeFallbackAttempted = true;
-          await this.#enqueueThread(thread.id, retryFromResumeFailure);
+          await runResumeFallbackOutsideQueue();
         } else {
           throw sendErr;
         }
@@ -3796,42 +4105,27 @@ export class ThreadHost {
         this.#markTurnInactive(turnId);
         return;
       }
-      await this.#enqueueThread(thread.id, async () => {
-        const snap = await this.#store.getThreadSnapshot(thread.id);
-        const turn = snap.turns.find((t) => t.id === turnId);
-        this.#markTurnInactive(turnId);
-        if (
-          !turn ||
-          (turn.status !== "accepted" &&
-            turn.status !== "running" &&
-            turn.status !== "waiting_interaction")
-        ) {
-          return;
-        }
-        const message = err instanceof Error ? err.message : String(err);
-        const errorCode =
-          err &&
-          typeof err === "object" &&
-          typeof (err as { code?: unknown }).code === "string"
-            ? ((err as { code: string }).code as string)
-            : "PROTOCOL_ERROR";
-        const failed = await this.#store.updateTurnStatus({
-          turnId,
+      const message = err instanceof Error ? err.message : String(err);
+      const errorCode =
+        err &&
+        typeof err === "object" &&
+        typeof (err as { code?: unknown }).code === "string"
+          ? ((err as { code: string }).code as string)
+          : "PROTOCOL_ERROR";
+      await this.#enqueueThread(thread.id, () =>
+        this.#terminalizeTurn({
           threadId: thread.id,
+          turnId,
           status: "failed",
           errorCode,
           errorMessage: message,
-          eventKind: "turn_failed",
-          eventPayload: { turnId, errorCode, errorMessage: message },
-        });
-        if (failed.event) {
-          this.#emitThreadEvent(failed.event);
-        }
-      }).catch(() => {});
+          dispatchNextQueued: false,
+        }),
+      ).catch(() => {});
     }
   }
 
-  async #ensureDriverSession(params: {
+  async #ensureDriverSessionOutsideQueue(params: {
     readonly thread: ThreadSummary;
     readonly snapshot: ThreadSnapshot;
     readonly driver: ProviderDriver;
@@ -3845,108 +4139,127 @@ export class ThreadHost {
     readonly triggerKind: string;
     readonly memberId: string;
     readonly connectionGeneration: number;
+    readonly abortController: AbortController;
     readonly forceFreshFallbackSummary?: string | null | undefined;
-  }): Promise<
-    ActiveThreadSession & {
-      readonly gatewayUrl: string | null;
-      readonly gatewayToken: string | null;
-      readonly fallbackHistorySummary: string | null;
-      readonly resumedFromRemoteSessionId: string | null;
-    }
-  > {
+  }): Promise<EnsuredDriverSession | null> {
     const desiredCwd = this.#resolveSessionCwd(
       params.thread.id,
       params.thread.environmentKind,
       params.thread.environmentConfig,
     );
-
     const forceFresh = params.forceFreshFallbackSummary !== undefined;
-    const existing = this.#sessionsByThread.get(params.thread.id);
-    const inPool =
-      !this.#sessionPool ||
-      !existing ||
-      Boolean(this.#sessionPool.getSession(existing.session.id));
-    if (
-      !forceFresh &&
-      existing &&
-      inPool &&
-      existing.session.providerId === params.providerId &&
-      existing.capabilityProfile === params.capabilityProfile &&
-      existing.session.capabilityProfile === params.capabilityProfile &&
-      existing.session.environmentKind === params.thread.environmentKind &&
-      existing.session.cwd === desiredCwd &&
-      existing.workspaceConnectionId === params.thread.workspaceConnectionId &&
-      existing.memberId === params.memberId &&
-      existing.connectionGeneration === params.connectionGeneration &&
-      existing.session.status !== "closed" &&
-      existing.session.status !== "broken"
-    ) {
-      let reusedOk = Boolean(
-        !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
-      );
-      if (reusedOk && this.#gateway && existing.gatewaySessionId) {
-        try {
-          this.#gateway.updateSessionTurn(existing.gatewaySessionId, {
-            turnId: params.turnId,
-            executionPolicy: params.executionPolicy,
-            principalKind: params.principalKind,
-            triggerKind: params.triggerKind,
-          });
-        } catch {
-          reusedOk = false;
-        }
-      }
-      if (reusedOk) {
-        return {
-          ...existing,
-          gatewayUrl:
-            this.#gateway?.baseUrl && existing.gatewaySessionId
-              ? `${this.#gateway.baseUrl}/mcp/${existing.gatewaySessionId}`
-              : null,
-          gatewayToken: null,
-          fallbackHistorySummary: existing.fallbackHistorySummary,
-          resumedFromRemoteSessionId: null,
-        };
-      }
-    }
 
-    let resumeRemoteSessionId: string | null = null;
-    let failedPriorSession: ProviderSession | null = null;
-    if (existing) {
-      // Never reuse remoteSessionId across capabilityProfile, environmentKind, or cwd changes
+    // Step 1: Under #enqueueThread, inspect reusable session or prepare to start a fresh one.
+    const prep = await this.#enqueueThread(params.thread.id, async () => {
+      if (
+        params.abortController.signal.aborted ||
+        this.#closed ||
+        !this.#activeTurns.has(params.turnId)
+      ) {
+        return { kind: "aborted" as const };
+      }
+
+      const existing = this.#sessionsByThread.get(params.thread.id);
+      const inPool =
+        !this.#sessionPool ||
+        !existing ||
+        Boolean(this.#sessionPool.getSession(existing.session.id));
       if (
         !forceFresh &&
-        params.driver.capabilities.durableResume &&
+        existing &&
+        inPool &&
         existing.session.providerId === params.providerId &&
         existing.capabilityProfile === params.capabilityProfile &&
         existing.session.capabilityProfile === params.capabilityProfile &&
         existing.session.environmentKind === params.thread.environmentKind &&
-        existing.session.cwd === desiredCwd
+        existing.session.cwd === desiredCwd &&
+        existing.workspaceConnectionId === params.thread.workspaceConnectionId &&
+        existing.memberId === params.memberId &&
+        existing.connectionGeneration === params.connectionGeneration &&
+        existing.session.status !== "closed" &&
+        existing.session.status !== "broken"
       ) {
-        resumeRemoteSessionId = existing.session.remoteSessionId;
-        failedPriorSession = existing.session;
-      }
-      this.#sessionsByThread.delete(params.thread.id);
-      await this.#closeActiveSession(existing, "manual");
-    } else if (!forceFresh && params.driver.capabilities.durableResume) {
-      const prior = [...params.snapshot.providerSessions]
-        .reverse()
-        .find(
-          (ps) =>
-            ps.providerId === params.providerId &&
-            ps.capabilityProfile !== null &&
-            ps.capabilityProfile === params.capabilityProfile &&
-            ps.environmentKind === params.thread.environmentKind &&
-            ps.cwd === desiredCwd &&
-            ps.remoteSessionId !== null &&
-            ps.status !== "broken",
+        let reusedOk = Boolean(
+          !this.#gateway || !this.#connectionRegistry || existing.gatewaySessionId,
         );
-      if (prior) {
-        resumeRemoteSessionId = prior.remoteSessionId;
-        failedPriorSession = prior;
+        if (reusedOk && this.#gateway && existing.gatewaySessionId) {
+          try {
+            this.#gateway.updateSessionTurn(existing.gatewaySessionId, {
+              turnId: params.turnId,
+              executionPolicy: params.executionPolicy,
+              principalKind: params.principalKind,
+              triggerKind: params.triggerKind,
+            });
+          } catch {
+            reusedOk = false;
+          }
+        }
+        if (reusedOk) {
+          const reused: EnsuredDriverSession = {
+            ...existing,
+            gatewayUrl:
+              this.#gateway?.baseUrl && existing.gatewaySessionId
+                ? `${this.#gateway.baseUrl}/mcp/${existing.gatewaySessionId}`
+                : null,
+            gatewayToken: null,
+            fallbackHistorySummary: existing.fallbackHistorySummary,
+            resumedFromRemoteSessionId: null,
+          };
+          return { kind: "reused" as const, session: reused };
+        }
       }
+
+      let resumeRemoteSessionId: string | null = null;
+      let failedPriorSession: ProviderSession | null = null;
+      if (existing) {
+        if (
+          !forceFresh &&
+          params.driver.capabilities.durableResume &&
+          existing.session.providerId === params.providerId &&
+          existing.capabilityProfile === params.capabilityProfile &&
+          existing.session.capabilityProfile === params.capabilityProfile &&
+          existing.session.environmentKind === params.thread.environmentKind &&
+          existing.session.cwd === desiredCwd
+        ) {
+          resumeRemoteSessionId = existing.session.remoteSessionId;
+          failedPriorSession = existing.session;
+        }
+        this.#sessionsByThread.delete(params.thread.id);
+        await this.#closeActiveSession(existing, "manual");
+      } else if (!forceFresh && params.driver.capabilities.durableResume) {
+        const prior = [...params.snapshot.providerSessions]
+          .reverse()
+          .find(
+            (ps) =>
+              ps.providerId === params.providerId &&
+              ps.capabilityProfile !== null &&
+              ps.capabilityProfile === params.capabilityProfile &&
+              ps.environmentKind === params.thread.environmentKind &&
+              ps.cwd === desiredCwd &&
+              ps.remoteSessionId !== null &&
+              ps.status !== "broken",
+          );
+        if (prior) {
+          resumeRemoteSessionId = prior.remoteSessionId;
+          failedPriorSession = prior;
+        }
+      }
+
+      return {
+        kind: "start" as const,
+        resumeRemoteSessionId,
+        failedPriorSession,
+      };
+    });
+
+    if (prep.kind === "aborted") {
+      return null;
+    }
+    if (prep.kind === "reused") {
+      return prep.session;
     }
 
+    // Step 2: Start or resume driver session OUTSIDE #enqueueThread so hung driver init never blocks queue.
     const startNewSession = async (
       remoteIdToTry: string | null,
       historySummary: string | null = null,
@@ -3957,6 +4270,9 @@ export class ThreadHost {
       readonly gatewayToken: string | null;
       readonly gatewaySessionId: string | null;
     }> => {
+      if (params.abortController.signal.aborted || this.#closed) {
+        throw new SidecarRpcError("INTERRUPTED", "Turn interrupted before driver startup");
+      }
       const sessionId = `ps-${randomUUID()}`;
       let gatewayUrl: string | null = null;
       let gatewayToken: string | null = null;
@@ -4022,6 +4338,7 @@ export class ThreadHost {
           gatewayToken,
           appDataDir: this.#appDataDir,
           resolvedPath: this.#resolvedPath,
+          signal: params.abortController.signal,
           ...(this.#providerOverrides[params.providerId] !== undefined
             ? { overridePath: this.#providerOverrides[params.providerId]! }
             : {}),
@@ -4057,6 +4374,9 @@ export class ThreadHost {
       }
     };
 
+    const resumeRemoteSessionId = prep.resumeRemoteSessionId;
+    const failedPriorSession = prep.failedPriorSession;
+
     let started: Awaited<ReturnType<typeof startNewSession>>;
     let fallbackHistorySummary: string | null =
       params.forceFreshFallbackSummary ?? null;
@@ -4079,10 +4399,13 @@ export class ThreadHost {
         fallbackHistorySummary,
       );
     } catch (resumeErr) {
-      if (!resumeRemoteSessionId) {
+      if (
+        !resumeRemoteSessionId ||
+        params.abortController.signal.aborted ||
+        this.#closed
+      ) {
         throw resumeErr;
       }
-      // Durable resume fallback: retire dead remoteSessionId and start fresh with history summary
       resumedFromRemoteSessionId = null;
       if (failedPriorSession) {
         await this.#store
@@ -4118,113 +4441,459 @@ export class ThreadHost {
       started = await startNewSession(null, fallbackHistorySummary);
     }
 
-    const sessionId = started.sessionRecord.id;
-    if (this.#sessionPool && !this.#sessionPool.getSession(sessionId)) {
-      await this.#sessionPool.registerSession({
-        sessionId,
-        threadId: params.thread.id,
-        providerId: params.providerId,
-        workspaceConnectionId: params.thread.workspaceConnectionId,
+    // Step 3: Post-abort / post-revocation session commit fence inside #enqueueThread.
+    const committed = await this.#enqueueThread(params.thread.id, async () => {
+      let fenceFailed =
+        params.abortController.signal.aborted ||
+        this.#closed ||
+        !this.#activeTurns.has(params.turnId);
+
+      if (!fenceFailed) {
+        try {
+          const latestSnap = await this.#store.getThreadSnapshot(params.thread.id);
+          const latestTurn = latestSnap.turns.find((t) => t.id === params.turnId);
+          if (
+            !latestTurn ||
+            (latestTurn.status !== "accepted" && latestTurn.status !== "running")
+          ) {
+            fenceFailed = true;
+          } else {
+            await this.#assertThreadPrincipalAccess(
+              params.thread.id,
+              latestSnap.thread.workspaceConnectionId,
+            );
+            const currentCwd = this.#resolveSessionCwd(
+              params.thread.id,
+              latestSnap.thread.environmentKind,
+              latestSnap.thread.environmentConfig,
+            );
+            if (
+              latestSnap.thread.workspaceConnectionId !==
+                params.thread.workspaceConnectionId ||
+              latestSnap.thread.executionPolicy.capabilityProfile !==
+                params.capabilityProfile ||
+              latestSnap.thread.environmentKind !==
+                params.thread.environmentKind ||
+              currentCwd !== desiredCwd
+            ) {
+              fenceFailed = true;
+            }
+            if (!fenceFailed && this.#connectionRegistry) {
+              const liveConn = this.#connectionRegistry.getConnection(
+                latestSnap.thread.workspaceConnectionId,
+              );
+              if (
+                !liveConn ||
+                liveConn.status !== "connected" ||
+                liveConn.memberId !== params.memberId ||
+                liveConn.generation !== params.connectionGeneration
+              ) {
+                fenceFailed = true;
+              }
+            }
+          }
+        } catch {
+          fenceFailed = true;
+        }
+      }
+
+      if (fenceFailed) {
+        if (started.gatewaySessionId && this.#gateway) {
+          this.#gateway.revokeSession(started.gatewaySessionId);
+        }
+        if (
+          this.#sessionPool &&
+          this.#sessionPool.getSession(started.sessionRecord.id)
+        ) {
+          await this.#sessionPool
+            .evictSession(started.sessionRecord.id, "manual")
+            .catch(() => {});
+        } else {
+          await started.handle.close().catch(() => {});
+        }
+        await this.#store
+          .upsertProviderSession({
+            ...started.sessionRecord,
+            status: "closed",
+            remoteSessionId: null,
+            updatedAt: new Date().toISOString(),
+          })
+          .catch(() => {});
+        return null;
+      }
+
+      const sessionId = started.sessionRecord.id;
+      if (this.#sessionPool && !this.#sessionPool.getSession(sessionId)) {
+        await this.#sessionPool.registerSession({
+          sessionId,
+          threadId: params.thread.id,
+          providerId: params.providerId,
+          workspaceConnectionId: params.thread.workspaceConnectionId,
+          handle: started.handle,
+          gatewayToken: started.gatewayToken,
+        });
+      }
+
+      const updatedRecord: ProviderSession = {
+        ...started.sessionRecord,
+        providerVersion: started.handle.providerVersion,
+        remoteSessionId: started.handle.remoteSessionId,
+        updatedAt: new Date().toISOString(),
+      };
+      await this.#store.upsertProviderSession(updatedRecord);
+
+      const active: ActiveThreadSession = {
+        session: updatedRecord,
         handle: started.handle,
+        capabilityProfile: params.capabilityProfile,
+        workspaceConnectionId: params.thread.workspaceConnectionId,
+        memberId: params.memberId,
+        connectionGeneration: params.connectionGeneration,
+        gatewaySessionId: started.gatewaySessionId,
+        fallbackHistorySummary,
+      };
+      this.#sessionsByThread.set(params.thread.id, active);
+      return {
+        ...active,
+        gatewayUrl: started.gatewayUrl,
         gatewayToken: started.gatewayToken,
-      });
-    }
+        fallbackHistorySummary,
+        resumedFromRemoteSessionId,
+      };
+    });
 
-    const updatedRecord: ProviderSession = {
-      ...started.sessionRecord,
-      providerVersion: started.handle.providerVersion,
-      remoteSessionId: started.handle.remoteSessionId,
-      updatedAt: new Date().toISOString(),
-    };
-    await this.#store.upsertProviderSession(updatedRecord);
-
-    const active: ActiveThreadSession = {
-      session: updatedRecord,
-      handle: started.handle,
-      capabilityProfile: params.capabilityProfile,
-      workspaceConnectionId: params.thread.workspaceConnectionId,
-      memberId: params.memberId,
-      connectionGeneration: params.connectionGeneration,
-      gatewaySessionId: started.gatewaySessionId,
-      fallbackHistorySummary,
-    };
-    this.#sessionsByThread.set(params.thread.id, active);
-    return {
-      ...active,
-      gatewayUrl: started.gatewayUrl,
-      gatewayToken: started.gatewayToken,
-      fallbackHistorySummary,
-      resumedFromRemoteSessionId,
-    };
+    return committed;
   }
 
-  #getOrCreateStreamBuffer(threadId: string, turnId: string): StreamBuffer {
-    const existing = this.#streamBuffers.get(threadId);
-    if (existing && existing.turnId === turnId) {
+  #getOrCreateStreamBuffer(
+    threadId: string,
+    turnId: string,
+    sessionId: string | null,
+  ): StreamBuffer {
+    const existing = this.#streamBuffers.get(turnId);
+    if (existing) {
       return existing;
-    }
-    if (existing?.timer) {
-      clearTimeout(existing.timer);
     }
     const created: StreamBuffer = {
       threadId,
       turnId,
       messageId: `msg-${randomUUID()}`,
+      answerBlockId: `blk-${randomUUID()}`,
+      reasoningBlockId: `blk-${randomUUID()}`,
+      sessionId,
       accumulatedText: "",
       accumulatedReasoning: "",
-      pendingDelta: "",
-      pendingReasoning: false,
+      pendingAnswerDelta: "",
+      pendingReasoningDelta: "",
+      blockOrder: [],
+      persisted: false,
       timer: null,
     };
-    this.#streamBuffers.set(threadId, created);
+    this.#streamBuffers.set(turnId, created);
     return created;
   }
 
+  #buildMessageBlocks(buf: StreamBuffer): MessageContentBlock[] {
+    const blocks: MessageContentBlock[] = [];
+    for (const kind of buf.blockOrder) {
+      if (kind === "reasoning" && buf.accumulatedReasoning.length > 0) {
+        blocks.push({
+          id: buf.reasoningBlockId,
+          kind: "reasoning",
+          text: buf.accumulatedReasoning,
+        });
+      } else if (kind === "answer" && buf.accumulatedText.length > 0) {
+        blocks.push({
+          id: buf.answerBlockId,
+          kind: "answer",
+          text: buf.accumulatedText,
+        });
+      }
+    }
+    if (
+      buf.accumulatedReasoning.length > 0 &&
+      !blocks.some((b) => b.kind === "reasoning")
+    ) {
+      blocks.unshift({
+        id: buf.reasoningBlockId,
+        kind: "reasoning",
+        text: buf.accumulatedReasoning,
+      });
+    }
+    if (
+      buf.accumulatedText.length > 0 &&
+      !blocks.some((b) => b.kind === "answer")
+    ) {
+      blocks.push({
+        id: buf.answerBlockId,
+        kind: "answer",
+        text: buf.accumulatedText,
+      });
+    }
+    return blocks;
+  }
+
   async #flushStreamBuffer(
-    threadId: string,
+    turnId: string,
     finalize: boolean,
-  ): Promise<void> {
-    const buf = this.#streamBuffers.get(threadId);
-    if (!buf) return;
+  ): Promise<ThreadMessage | undefined> {
+    const buf = this.#streamBuffers.get(turnId);
+    if (!buf) return undefined;
     if (buf.timer) {
       clearTimeout(buf.timer);
       buf.timer = null;
     }
 
+    let persistedMessage: ThreadMessage | undefined;
     const hasContent =
       buf.accumulatedText.length > 0 || buf.accumulatedReasoning.length > 0;
-    if (hasContent || finalize) {
-      if (hasContent) {
-        await this.#store.upsertMessage({
-          id: buf.messageId,
-          threadId: buf.threadId,
-          turnId: buf.turnId,
-          role: "assistant",
-          content: {
-            text: buf.accumulatedText,
-            ...(buf.accumulatedReasoning
-              ? { reasoning: buf.accumulatedReasoning }
-              : {}),
-          },
-          finalized: finalize,
-        });
-      }
-      if (buf.pendingDelta.length > 0) {
+    if (hasContent || (finalize && buf.persisted)) {
+      const blocks = this.#buildMessageBlocks(buf);
+      persistedMessage = await this.#store.upsertMessage({
+        id: buf.messageId,
+        threadId: buf.threadId,
+        turnId: buf.turnId,
+        role: "assistant",
+        content: {
+          text: buf.accumulatedText,
+          ...(buf.accumulatedReasoning
+            ? { reasoning: buf.accumulatedReasoning }
+            : {}),
+          ...(blocks.length > 0 ? { blocks } : {}),
+        },
+        finalized: finalize,
+      });
+      buf.persisted = true;
+
+      if (buf.pendingReasoningDelta.length > 0) {
         this.#hooks.onStreamDelta?.({
           threadId: buf.threadId,
           turnId: buf.turnId,
           messageId: buf.messageId,
-          delta: buf.pendingDelta,
-          fullText: buf.accumulatedText,
-          ...(buf.pendingReasoning ? { reasoning: true } : {}),
+          blockId: buf.reasoningBlockId,
+          blockKind: "reasoning",
+          delta: buf.pendingReasoningDelta,
         });
-        buf.pendingDelta = "";
+        buf.pendingReasoningDelta = "";
+      }
+      if (buf.pendingAnswerDelta.length > 0) {
+        this.#hooks.onStreamDelta?.({
+          threadId: buf.threadId,
+          turnId: buf.turnId,
+          messageId: buf.messageId,
+          blockId: buf.answerBlockId,
+          blockKind: "answer",
+          delta: buf.pendingAnswerDelta,
+        });
+        buf.pendingAnswerDelta = "";
       }
     }
 
     if (finalize) {
-      this.#streamBuffers.delete(threadId);
+      this.#streamBuffers.delete(turnId);
     }
+    return persistedMessage;
+  }
+
+  async #terminalizeTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly status: "completed" | "interrupted" | "failed" | "unknown_outcome";
+    readonly providerSessionId?: string | null;
+    readonly errorCode?: string | null;
+    readonly errorMessage?: string | null;
+    readonly rateLimitResetAt?: string | null;
+    readonly reason?: string | null;
+    readonly finalText?: string | undefined;
+    readonly dispatchNextQueued?: boolean;
+  }): Promise<boolean> {
+    const snapshot = await this.#store.getThreadSnapshot(params.threadId);
+    const turn = snapshot.turns.find((t) => t.id === params.turnId);
+    if (
+      !turn ||
+      turn.status === "completed" ||
+      turn.status === "interrupted" ||
+      turn.status === "failed" ||
+      turn.status === "unknown_outcome"
+    ) {
+      this.#markTurnInactive(params.turnId);
+      const staleBuf = this.#streamBuffers.get(params.turnId);
+      if (staleBuf) {
+        if (staleBuf.timer) clearTimeout(staleBuf.timer);
+        this.#streamBuffers.delete(params.turnId);
+      }
+      return false;
+    }
+
+    const activeSess = this.#sessionsByThread.get(params.threadId);
+    if (activeSess?.gatewaySessionId && this.#gateway) {
+      this.#gateway.fenceTurn(activeSess.gatewaySessionId, params.turnId);
+      if (params.status === "interrupted") {
+        this.#gateway.revokeSession(activeSess.gatewaySessionId);
+        activeSess.gatewaySessionId = null;
+      }
+    } else if (params.status === "interrupted") {
+      this.#gateway?.cancelPendingForTurn(params.turnId);
+    }
+
+    if (params.status === "completed" && params.finalText) {
+      const existingBuf = this.#streamBuffers.get(params.turnId);
+      if (!existingBuf || existingBuf.accumulatedText.length === 0) {
+        const buf = this.#getOrCreateStreamBuffer(
+          params.threadId,
+          params.turnId,
+          params.providerSessionId ?? null,
+        );
+        if (!buf.blockOrder.includes("answer")) {
+          buf.blockOrder.push("answer");
+        }
+        buf.accumulatedText = params.finalText;
+        buf.pendingAnswerDelta += params.finalText;
+      }
+    }
+
+    const flushedMsg = await this.#flushStreamBuffer(params.turnId, true);
+    const existingAssistantMsg =
+      flushedMsg ??
+      [...snapshot.messages]
+        .reverse()
+        .find((m) => m.turnId === params.turnId && m.role === "assistant");
+
+    let effectiveStatus: TurnStatus = params.status;
+    let effectiveErrorMessage = params.errorMessage ?? null;
+    if (
+      snapshot.toolExecutions.some(
+        (te) =>
+          te.turnId === params.turnId && te.status === "unknown_outcome",
+      )
+    ) {
+      effectiveStatus = "unknown_outcome";
+      effectiveErrorMessage =
+        effectiveErrorMessage ??
+        "Turn ended with an unverified external tool execution";
+    }
+
+    const interactionResolutionStatus =
+      effectiveStatus === "interrupted" ? "cancelled" : "expired";
+    const interactionReason =
+      effectiveStatus === "interrupted"
+        ? (params.reason ?? "turn_interrupted")
+        : (params.errorCode ?? effectiveStatus);
+    for (const inter of snapshot.interactions) {
+      if (
+        inter.turnId === params.turnId &&
+        inter.status === "pending" &&
+        inter.kind !== "workspace_approval_link"
+      ) {
+        try {
+          const resolved = await this.#store.resolveInteraction({
+            id: inter.id,
+            threadId: params.threadId,
+            status: interactionResolutionStatus,
+            resolution: { reason: interactionReason },
+          });
+          this.#emitThreadEvent(resolved.event);
+        } catch {
+          // Interaction may already be expired/resolved concurrently
+        }
+      }
+    }
+
+    const eventKind =
+      effectiveStatus === "completed"
+        ? "turn_completed"
+        : effectiveStatus === "interrupted"
+          ? "turn_interrupted"
+          : effectiveStatus === "unknown_outcome"
+            ? "turn_unknown_outcome"
+            : "turn_failed";
+
+    const eventPayload: Record<string, unknown> =
+      effectiveStatus === "completed"
+        ? { turnId: params.turnId }
+        : effectiveStatus === "interrupted"
+          ? { turnId: params.turnId, reason: params.reason ?? null }
+          : effectiveStatus === "unknown_outcome"
+            ? {
+                turnId: params.turnId,
+                ...(effectiveErrorMessage
+                  ? { errorMessage: effectiveErrorMessage }
+                  : {}),
+              }
+            : {
+                turnId: params.turnId,
+                errorCode: params.errorCode ?? "PROTOCOL_ERROR",
+                errorMessage: effectiveErrorMessage ?? "Turn failed",
+                ...(params.rateLimitResetAt !== undefined &&
+                params.rateLimitResetAt !== null
+                  ? { rateLimitResetAt: params.rateLimitResetAt }
+                  : {}),
+              };
+
+    const res = await this.#store.updateTurnStatus({
+      turnId: params.turnId,
+      threadId: params.threadId,
+      status: effectiveStatus,
+      ...(params.providerSessionId !== undefined
+        ? { providerSessionId: params.providerSessionId }
+        : {}),
+      ...(effectiveStatus === "failed"
+        ? { errorCode: params.errorCode ?? "PROTOCOL_ERROR" }
+        : {}),
+      ...(effectiveErrorMessage !== null
+        ? { errorMessage: effectiveErrorMessage }
+        : {}),
+      ...(params.rateLimitResetAt !== undefined
+        ? { rateLimitResetAt: params.rateLimitResetAt }
+        : {}),
+      ...(existingAssistantMsg
+        ? { assistantMessageId: existingAssistantMsg.id }
+        : {}),
+      eventKind,
+      eventPayload,
+    });
+    this.#markTurnInactive(params.turnId);
+    if (res.event) {
+      this.#emitThreadEvent(res.event);
+    }
+    await this.#notifyWorkspaceThreadById(params.threadId);
+
+    if (effectiveStatus === "failed") {
+      await this.#emitThreadNotification({
+        kind: "failed",
+        thread: snapshot.thread,
+        body: "Turn failed — open thread to inspect.",
+      });
+    } else if (effectiveStatus === "unknown_outcome") {
+      await this.#emitThreadNotification({
+        kind: "failed",
+        thread: snapshot.thread,
+        body: "Turn ended with an unverified outcome — open thread to inspect.",
+      });
+    } else if (
+      effectiveStatus === "completed" &&
+      (snapshot.thread.originKind === "automation" ||
+        snapshot.thread.originKind === "schedule" ||
+        snapshot.thread.originKind === "agent_run")
+    ) {
+      const origin = snapshot.thread.originRef
+        ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+        : "";
+      await this.#emitThreadNotification({
+        kind: "completed",
+        thread: snapshot.thread,
+        body: origin ? `${origin} completed.` : "Run completed.",
+      });
+    }
+
+    if (
+      params.dispatchNextQueued !== false &&
+      (effectiveStatus === "completed" || effectiveStatus === "interrupted")
+    ) {
+      await this.#dispatchNextQueuedInput(params.threadId);
+    }
+
+    return true;
   }
 
   async #handleDriverEvent(
@@ -4233,6 +4902,17 @@ export class ThreadHost {
     event: DriverSessionEvent,
   ): Promise<void> {
     if (this.#closed) return;
+
+    if ("turnId" in event && typeof event.turnId === "string") {
+      const activeEntry = this.#activeTurns.get(event.turnId);
+      if (
+        activeEntry &&
+        activeEntry.sessionId !== null &&
+        activeEntry.sessionId !== sessionId
+      ) {
+        return;
+      }
+    }
 
     switch (event.type) {
       case "session_updated": {
@@ -4253,6 +4933,10 @@ export class ThreadHost {
       }
 
       case "turn_started": {
+        const activeEntry = this.#activeTurns.get(event.turnId);
+        if (!activeEntry) {
+          return;
+        }
         const snapshot = await this.#store.getThreadSnapshot(threadId);
         const turn = snapshot.turns.find((t) => t.id === event.turnId);
         if (!turn || turn.status !== "accepted") return;
@@ -4262,32 +4946,43 @@ export class ThreadHost {
           status: "running",
           providerSessionId: sessionId,
           eventKind: "turn_started",
-          eventPayload: { turnId: event.turnId },
+          eventPayload: { turnId: event.turnId, providerSessionId: sessionId },
         });
         if (res.event) this.#emitThreadEvent(res.event);
+        await this.#notifyWorkspaceThreadById(threadId);
         return;
       }
 
       case "assistant_delta": {
+        const activeEntry = this.#activeTurns.get(event.turnId);
+        if (!activeEntry) {
+          return;
+        }
         if (event.delta.length > 0) {
-          const activeEntry = this.#activeTurns.get(event.turnId);
-          if (activeEntry) {
-            activeEntry.hadOutputOrToolCall = true;
-          }
+          activeEntry.hadOutputOrToolCall = true;
         }
-        const buf = this.#getOrCreateStreamBuffer(threadId, event.turnId);
+        const buf = this.#getOrCreateStreamBuffer(
+          threadId,
+          event.turnId,
+          sessionId,
+        );
         if (event.reasoning) {
+          if (!buf.blockOrder.includes("reasoning")) {
+            buf.blockOrder.push("reasoning");
+          }
           buf.accumulatedReasoning += event.delta;
-          buf.pendingReasoning = true;
+          buf.pendingReasoningDelta += event.delta;
         } else {
+          if (!buf.blockOrder.includes("answer")) {
+            buf.blockOrder.push("answer");
+          }
           buf.accumulatedText += event.delta;
-          buf.pendingReasoning = false;
+          buf.pendingAnswerDelta += event.delta;
         }
-        buf.pendingDelta += event.delta;
         if (!buf.timer) {
           buf.timer = setTimeout(() => {
             void this.#enqueueThread(threadId, () =>
-              this.#flushStreamBuffer(threadId, false),
+              this.#flushStreamBuffer(event.turnId, false),
             );
           }, this.#streamFlushMs);
           buf.timer.unref?.();
@@ -4297,10 +4992,11 @@ export class ThreadHost {
 
       case "tool_call": {
         const activeEntry = this.#activeTurns.get(event.turnId);
-        if (activeEntry) {
-          activeEntry.hadOutputOrToolCall = true;
+        if (!activeEntry) {
+          return;
         }
-        await this.#flushStreamBuffer(threadId, false);
+        activeEntry.hadOutputOrToolCall = true;
+        await this.#flushStreamBuffer(event.turnId, false);
         let outputFields: Record<string, unknown> = {};
         if (event.output !== undefined) {
           const spill = await this.#store.spillBlob(event.output);
@@ -4336,7 +5032,11 @@ export class ThreadHost {
       }
 
       case "interaction_requested": {
-        await this.#flushStreamBuffer(threadId, false);
+        const activeEntry = this.#activeTurns.get(event.turnId);
+        if (!activeEntry) {
+          return;
+        }
+        await this.#flushStreamBuffer(event.turnId, false);
         const created = await this.#store.createInteraction({
           id: event.interactionId,
           threadId,
@@ -4347,6 +5047,7 @@ export class ThreadHost {
           transitionTurnToWaiting: true,
         });
         this.#emitThreadEvent(created.event);
+        await this.#notifyWorkspaceThreadById(threadId);
         const snapForNotice = await this.#store
           .getThread(threadId)
           .catch(() => null);
@@ -4382,101 +5083,25 @@ export class ThreadHost {
       }
 
       case "turn_completed": {
-        const snapshot = await this.#store.getThreadSnapshot(threadId);
-        const turn = snapshot.turns.find((t) => t.id === event.turnId);
-        if (
-          !turn ||
-          (turn.status !== "accepted" &&
-            turn.status !== "running" &&
-            turn.status !== "waiting_interaction")
-        ) {
-          return;
-        }
-        const activeSess = this.#sessionsByThread.get(threadId);
-        if (activeSess?.gatewaySessionId && this.#gateway) {
-          this.#gateway.fenceTurn(activeSess.gatewaySessionId, event.turnId);
-        }
-        if (event.finalText && !this.#streamBuffers.has(threadId)) {
-          const buf = this.#getOrCreateStreamBuffer(threadId, event.turnId);
-          buf.accumulatedText = event.finalText;
-          buf.pendingDelta = event.finalText;
-        }
-        await this.#flushStreamBuffer(threadId, true);
-        const res = await this.#store.updateTurnStatus({
-          turnId: event.turnId,
+        await this.#terminalizeTurn({
           threadId,
+          turnId: event.turnId,
           status: "completed",
           providerSessionId: sessionId,
-          eventKind: "turn_completed",
-          eventPayload: { turnId: event.turnId },
+          finalText: event.finalText,
         });
-        this.#markTurnInactive(event.turnId);
-        if (res.event) this.#emitThreadEvent(res.event);
-        if (
-          snapshot.thread.originKind === "automation" ||
-          snapshot.thread.originKind === "schedule" ||
-          snapshot.thread.originKind === "agent_run"
-        ) {
-          const origin = snapshot.thread.originRef
-            ? sanitizeNotificationText(snapshot.thread.originRef, 60)
-            : "";
-          await this.#emitThreadNotification({
-            kind: "completed",
-            thread: snapshot.thread,
-            body: origin ? `${origin} completed.` : "Run completed.",
-          });
-        }
-        await this.#dispatchNextQueuedInput(threadId);
         return;
       }
 
       case "turn_interrupted": {
-        const snapshot = await this.#store.getThreadSnapshot(threadId);
-        const turn = snapshot.turns.find((t) => t.id === event.turnId);
-        if (
-          !turn ||
-          (turn.status !== "accepted" &&
-            turn.status !== "running" &&
-            turn.status !== "waiting_interaction")
-        ) {
-          return;
-        }
-        const activeSess = this.#sessionsByThread.get(threadId);
-        if (activeSess?.gatewaySessionId && this.#gateway) {
-          this.#gateway.fenceTurn(activeSess.gatewaySessionId, event.turnId);
-        }
-        await this.#flushStreamBuffer(threadId, true);
-        for (const inter of snapshot.interactions) {
-          if (
-            inter.turnId === event.turnId &&
-            inter.status === "pending" &&
-            inter.kind !== "workspace_approval_link"
-          ) {
-            try {
-              const expired = await this.#store.resolveInteraction({
-                id: inter.id,
-                threadId,
-                status: "cancelled",
-                resolution: { reason: event.reason ?? "turn_interrupted" },
-              });
-              this.#emitThreadEvent(expired.event);
-            } catch {
-              // Interaction may already be expired/resolved concurrently
-            }
-          }
-        }
-        const res = await this.#store.updateTurnStatus({
-          turnId: event.turnId,
+        await this.#terminalizeTurn({
           threadId,
+          turnId: event.turnId,
           status: "interrupted",
           providerSessionId: sessionId,
+          reason: event.reason ?? null,
           errorMessage: event.reason ?? null,
-          eventKind: "turn_interrupted",
-          eventPayload: { turnId: event.turnId, reason: event.reason ?? null },
         });
-        this.#markTurnInactive(event.turnId);
-        if (res.event) this.#emitThreadEvent(res.event);
-        await this.#dispatchNextQueuedInput(threadId);
         return;
       }
 
@@ -4491,69 +5116,18 @@ export class ThreadHost {
           activeEntry.retryFromResumeFailure
         ) {
           activeEntry.resumeFallbackAttempted = true;
-          try {
-            await activeEntry.retryFromResumeFailure();
-            return;
-          } catch {
-            // Fall through to fail turn if fresh fallback session also failed
-          }
-        }
-        const snapshot = await this.#store.getThreadSnapshot(threadId);
-        const turn = snapshot.turns.find((t) => t.id === event.turnId);
-        if (
-          !turn ||
-          (turn.status !== "accepted" &&
-            turn.status !== "running" &&
-            turn.status !== "waiting_interaction")
-        ) {
+          void activeEntry.retryFromResumeFailure();
           return;
         }
-        const activeSess = this.#sessionsByThread.get(threadId);
-        if (activeSess?.gatewaySessionId && this.#gateway) {
-          this.#gateway.fenceTurn(activeSess.gatewaySessionId, event.turnId);
-        }
-        await this.#flushStreamBuffer(threadId, true);
-        for (const inter of snapshot.interactions) {
-          if (
-            inter.turnId === event.turnId &&
-            inter.status === "pending" &&
-            inter.kind !== "workspace_approval_link"
-          ) {
-            try {
-              const expired = await this.#store.resolveInteraction({
-                id: inter.id,
-                threadId,
-                status: "expired",
-                resolution: { reason: event.errorCode },
-              });
-              this.#emitThreadEvent(expired.event);
-            } catch {
-              // Interaction may already be expired/resolved concurrently
-            }
-          }
-        }
-        const res = await this.#store.updateTurnStatus({
-          turnId: event.turnId,
+        await this.#terminalizeTurn({
           threadId,
+          turnId: event.turnId,
           status: "failed",
           providerSessionId: sessionId,
           errorCode: event.errorCode,
           errorMessage: event.errorMessage,
           rateLimitResetAt: event.rateLimitResetAt ?? null,
-          eventKind: "turn_failed",
-          eventPayload: {
-            turnId: event.turnId,
-            errorCode: event.errorCode,
-            errorMessage: event.errorMessage,
-            rateLimitResetAt: event.rateLimitResetAt ?? null,
-          },
-        });
-        this.#markTurnInactive(event.turnId);
-        if (res.event) this.#emitThreadEvent(res.event);
-        await this.#emitThreadNotification({
-          kind: "failed",
-          thread: snapshot.thread,
-          body: "Turn failed — open thread to inspect.",
+          dispatchNextQueued: false,
         });
         return;
       }
@@ -4576,6 +5150,20 @@ export class ThreadHost {
           };
           await this.#store.upsertProviderSession(updated);
         }
+        for (const [turnId, entry] of this.#activeTurns.entries()) {
+          if (entry.threadId === threadId && entry.sessionId === sessionId) {
+            entry.abortController.abort();
+            await this.#terminalizeTurn({
+              threadId,
+              turnId,
+              status: "failed",
+              providerSessionId: sessionId,
+              errorCode: "PROCESS_EXITED",
+              errorMessage: `Provider process exited unexpectedly (code=${event.code ?? "null"}, signal=${event.signal ?? "null"})`,
+              dispatchNextQueued: false,
+            });
+          }
+        }
         return;
       }
     }
@@ -4583,31 +5171,38 @@ export class ThreadHost {
 
   async #dispatchNextQueuedInput(threadId: string): Promise<void> {
     if (this.#closed) return;
-    const popped = await this.#store.popHeadQueuedInput(threadId);
-    if (!popped) return;
-    this.#emitThreadEvent(popped.event);
+    const head = await this.#store.peekHeadQueuedInput(threadId);
+    if (!head) return;
     try {
-      await this.#sendTurnSerialized({
+      await this.#submitOrEnqueueSerialized({
         threadId,
-        text: popped.queuedInput.text,
-        attachments: popped.queuedInput.attachments,
-        ...(popped.queuedInput.modelOverride
-          ? { model: popped.queuedInput.modelOverride }
-          : {}),
+        text: head.text,
+        attachments: head.attachments,
+        ...(head.modelOverride ? { model: head.modelOverride } : {}),
         principalKind: "human",
         triggerKind: "queued_follow_up",
-        queuedInputId: popped.queuedInput.id,
+        queuedInputId: head.id,
+        mode: "drain_queued",
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
+      if (/Cannot drain queued input while turn/i.test(errorMessage)) {
+        return;
+      }
       const errorCode =
         err instanceof SidecarRpcError ? err.code : "QUEUED_DISPATCH_FAILED";
+      const cancelled = await this.#store
+        .cancelQueuedInput({ threadId, inputId: head.id })
+        .catch(() => null);
+      if (cancelled) {
+        this.#emitThreadEvent(cancelled.event);
+      }
       const ev = await this.#store
         .appendThreadEvent({
           threadId,
           kind: "turn_failed",
           payload: {
-            queuedInputId: popped.queuedInput.id,
+            queuedInputId: head.id,
             errorCode,
             errorMessage,
           },
@@ -4616,6 +5211,7 @@ export class ThreadHost {
       if (ev) {
         this.#emitThreadEvent(ev);
       }
+      await this.#notifyWorkspaceThreadById(threadId);
       this.#hooks.onDiagnostic?.(
         `Queued follow-up dispatch failed on thread ${threadId}: ${errorMessage}`,
       );
@@ -4625,6 +5221,13 @@ export class ThreadHost {
   async interrupt(
     threadId: string,
   ): Promise<{ readonly ok: true; readonly interrupted: boolean }> {
+    const activeBeforeQueue: ActiveTurnEntry[] = [];
+    for (const entry of this.#activeTurns.values()) {
+      if (entry.threadId === threadId) {
+        entry.abortController.abort();
+        activeBeforeQueue.push(entry);
+      }
+    }
     return this.#enqueueThread(threadId, async () => {
       const snapshot = await this.#store.getThreadSnapshot(threadId);
       await this.#assertThreadPrincipalAccess(
@@ -4641,53 +5244,20 @@ export class ThreadHost {
         return { ok: true as const, interrupted: false };
       }
 
-      // Abort any pending SessionPool waiter / launch right away
-      const activeEntry = this.#activeTurns.get(activeTurn.id);
+      const activeEntry =
+        this.#activeTurns.get(activeTurn.id) ?? activeBeforeQueue[0];
       if (activeEntry) {
         activeEntry.abortController.abort();
       }
 
-      const session = this.#sessionsByThread.get(threadId);
-      if (session?.gatewaySessionId && this.#gateway) {
-        this.#gateway.fenceTurn(session.gatewaySessionId, activeTurn.id);
-        this.#gateway.revokeSession(session.gatewaySessionId);
-        session.gatewaySessionId = null;
-      } else {
-        this.#gateway?.cancelPendingForTurn(activeTurn.id);
-      }
-
-      await this.#flushStreamBuffer(threadId, true);
-
-      for (const inter of snapshot.interactions) {
-        if (
-          inter.turnId === activeTurn.id &&
-          inter.status === "pending" &&
-          inter.kind !== "workspace_approval_link"
-        ) {
-          try {
-            const cancelled = await this.#store.resolveInteraction({
-              id: inter.id,
-              threadId,
-              status: "cancelled",
-              resolution: { reason: "user_interrupt" },
-            });
-            this.#emitThreadEvent(cancelled.event);
-          } catch {
-            // Gateway revocation may have already expired this interaction
-          }
-        }
-      }
-
-      const res = await this.#store.updateTurnStatus({
-        turnId: activeTurn.id,
+      await this.#terminalizeTurn({
         threadId,
+        turnId: activeTurn.id,
         status: "interrupted",
+        reason: "user_interrupt",
         errorMessage: "Interrupted by user",
-        eventKind: "turn_interrupted",
-        eventPayload: { turnId: activeTurn.id, reason: "user_interrupt" },
+        dispatchNextQueued: false,
       });
-      this.#markTurnInactive(activeTurn.id);
-      if (res.event) this.#emitThreadEvent(res.event);
 
       if (activeEntry?.onInterrupt) {
         try {
@@ -4697,11 +5267,17 @@ export class ThreadHost {
         }
       }
 
+      const session = this.#sessionsByThread.get(threadId);
       if (session) {
         await session.handle.interrupt().catch(() => {});
       }
 
-      await this.#dispatchNextQueuedInput(threadId);
+      const postTurnThread = await this.#store
+        .getThread(threadId)
+        .catch(() => null);
+      if (postTurnThread?.status !== "unknown_outcome") {
+        await this.#dispatchNextQueuedInput(threadId);
+      }
       return { ok: true as const, interrupted: true };
     });
   }
@@ -4713,41 +5289,34 @@ export class ThreadHost {
     readonly modelOverride?: string | null;
     readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
-  }): Promise<{ readonly queuedInput: QueuedInput }> {
-    return this.#enqueueThread(params.threadId, async () => {
-      const thread = await this.#store.getThread(params.threadId);
-      if (!thread) {
-        throw new Error(`Thread not found: ${params.threadId}`);
-      }
-      await this.#assertThreadPrincipalAccess(
-        params.threadId,
-        thread.workspaceConnectionId,
-      );
-      const requestedProfile =
-        params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
-      if (
-        requestedProfile !== undefined &&
-        requestedProfile !== thread.executionPolicy.capabilityProfile
-      ) {
-        throw new SidecarRpcError(
-          "ESCALATION_CONFIRMATION_REQUIRED",
-          "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
-        );
-      }
-      const validatedAttachments = this.#validateSubmittedAttachments(
-        params.threadId,
-        params.attachments,
-      );
-      const res = await this.#store.enqueueInput({
-        id: `qi-${randomUUID()}`,
+    readonly clientRequestId?: string;
+  }): Promise<SendTurnResult> {
+    if (this.#closed) {
+      throw new Error("ThreadHost is closed");
+    }
+    return this.#enqueueThread(params.threadId, () =>
+      this.#submitOrEnqueueSerialized({
         threadId: params.threadId,
         text: params.text,
-        attachments: validatedAttachments,
-        modelOverride: params.modelOverride ?? null,
-      });
-      this.#emitThreadEvent(res.event);
-      return { queuedInput: res.queuedInput };
-    });
+        ...(params.attachments !== undefined
+          ? { attachments: params.attachments }
+          : {}),
+        ...(params.modelOverride !== undefined
+          ? { modelOverride: params.modelOverride }
+          : {}),
+        ...(params.capabilityProfile !== undefined
+          ? { capabilityProfile: params.capabilityProfile }
+          : {}),
+        ...(params.executionPolicy !== undefined
+          ? { executionPolicy: params.executionPolicy }
+          : {}),
+        ...(params.clientRequestId !== undefined
+          ? { clientRequestId: params.clientRequestId }
+          : {}),
+        principalKind: "human",
+        triggerKind: "user_message",
+      }),
+    );
   }
 
   async editQueuedInput(params: {
@@ -4759,6 +5328,7 @@ export class ThreadHost {
       await this.#assertThreadPrincipalAccess(params.threadId);
       const res = await this.#store.editQueuedInput(params);
       this.#emitThreadEvent(res.event);
+      await this.#notifyWorkspaceThreadById(params.threadId);
       return { queuedInput: res.queuedInput };
     });
   }
@@ -4774,6 +5344,7 @@ export class ThreadHost {
         orderedIds: [...params.orderedIds],
       });
       this.#emitThreadEvent(res.event);
+      await this.#notifyWorkspaceThreadById(params.threadId);
       return { queuedInputs: res.queuedInputs };
     });
   }
@@ -4786,6 +5357,7 @@ export class ThreadHost {
       await this.#assertThreadPrincipalAccess(params.threadId);
       const res = await this.#store.cancelQueuedInput(params);
       this.#emitThreadEvent(res.event);
+      await this.#notifyWorkspaceThreadById(params.threadId);
       await this.#maybeCleanupArchivedThreadAttachments(params.threadId);
       return { ok: true as const };
     });

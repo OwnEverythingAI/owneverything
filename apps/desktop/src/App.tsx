@@ -614,6 +614,22 @@ export function App() {
                 ? (state.toolExecutionsByThread[activeThread.id] ?? [])
                 : []
             }
+            toolCalls={
+              activeThread
+                ? (state.toolCallsByThread[activeThread.id] ?? [])
+                : []
+            }
+            hasMoreMessages={
+              activeThread
+                ? Boolean(state.hasMoreMessagesByThread[activeThread.id])
+                : false
+            }
+            loadingOlderMessages={
+              activeThread
+                ? (state.operationsByKey[`thread:older:${activeThread.id}`]
+                    ?.busy ?? false)
+                : false
+            }
             rateLimitState={
               activeThread
                 ? (state.rateLimitByThread[activeThread.id] ?? null)
@@ -798,6 +814,14 @@ export function App() {
             onViewAutomations={() => {
               setSubNavIndex(0);
               cockpitStore.setInlineView("automations");
+            }}
+            onLoadFullMessage={async (messageId) => {
+              if (!activeThread) return;
+              await cockpitStore.loadFullMessage(activeThread.id, messageId);
+            }}
+            onLoadOlderMessages={async () => {
+              if (!activeThread) return;
+              await cockpitStore.loadOlderMessages(activeThread.id);
             }}
           />
 

@@ -115,12 +115,17 @@ describe("CodexDriver & SessionPool", () => {
     assert.equal(oldHealth.errorCode, "PROTOCOL_ERROR");
 
     const futureHealth = await driver.probe(newBinDir);
-    assert.equal(futureHealth.available, false);
-    assert.equal(futureHealth.errorCode, "PROTOCOL_ERROR");
+    assert.equal(futureHealth.available, true);
+    assert.equal(futureHealth.errorCode, null);
+    assert.ok(
+      futureHealth.warning && futureHealth.warning.includes("0.178.0"),
+      "Expected non-blocking warning for Codex >= 0.178.0",
+    );
 
     const unverifiedDriver = new CodexDriver({ allowUnverifiedVersion: true });
     const futureAllowedHealth = await unverifiedDriver.probe(newBinDir);
     assert.equal(futureAllowedHealth.available, true);
+    assert.equal(futureAllowedHealth.warning ?? null, null);
 
     const badHealth = await driver.probe(badBinDir);
     assert.equal(badHealth.available, false);
@@ -1329,6 +1334,177 @@ rl.on("line", (line) => {
       assert.deepEqual(saved.find((r) => r.id === 28)?.result, { decision: "decline" });
     } finally {
       await handle.close();
+    }
+  });
+
+  it("warns without blocking on >= 0.178.0 userAgent while keeping runtime sandbox assertions fail-closed, supports startup signal cancel, and enforces turn watchdog paused during interactions", async () => {
+    const base = makeTempDir("oe-codex-m1-");
+    const binDir = path.join(base, "bin");
+    const cwd = path.join(base, "cwd");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(cwd, { recursive: true });
+
+    // 1. >= 0.178.0 with unsafe sandbox response still fails closed
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.179.0" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        thread: { id: "t-unsafe" },
+        sandbox: { type: "workspaceWrite", networkAccess: true }
+      }
+    }) + "\\n");
+  }
+});
+`,
+      { versionOutput: "codex-cli 0.179.0" },
+    );
+
+    const diagnostics: string[] = [];
+    const unsafeDriver = new CodexDriver({
+      sourceCodexHome: path.join(base, "none"),
+      onDiagnostic: (m) => diagnostics.push(m),
+    });
+    await assert.rejects(
+      () =>
+        unsafeDriver.startOrResumeSession(
+          {
+            sessionId: "ps-unsafe-179",
+            threadId: "th-unsafe-179",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd,
+            appDataDir: base,
+            resolvedPath: binDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === "PROTOCOL_ERROR" &&
+        /readOnly isolation/i.test(err.message),
+    );
+    assert.ok(diagnostics.some((d) => d.includes("0.179.0")));
+
+    // 2. params.signal cancels hung initialize cleanly
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", () => { /* hang initialize */ });
+`,
+      { versionOutput: "codex-cli 0.179.0" },
+    );
+    const hungController = new AbortController();
+    const cancelTimer = setTimeout(() => hungController.abort(), 80);
+    await assert.rejects(
+      () =>
+        unsafeDriver.startOrResumeSession(
+          {
+            sessionId: "ps-cancel-init",
+            threadId: "th-cancel-init",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd,
+            appDataDir: base,
+            resolvedPath: binDir,
+            signal: hungController.signal,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && /cancelled/i.test(err.message),
+    );
+    clearTimeout(cancelTimer);
+
+    // 3. Turn watchdog pauses during pending interaction, then fires if silent after resume
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-wd" }, sandbox: { type: "readOnly", networkAccess: false } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "rt-wd" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ method: "turn/started", params: { turn: { id: "rt-wd" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      id: 99,
+      method: "item/tool/requestUserInput",
+      params: { turnId: "rt-wd", questions: [] }
+    }) + "\\n");
+  }
+});
+`,
+      { versionOutput: "codex-cli 0.177.3" },
+    );
+    const wdDriver = new CodexDriver({
+      sourceCodexHome: path.join(base, "none"),
+      firstResponseTimeoutMs: 120,
+      inactivityTimeoutMs: 120,
+    });
+    const wdEvents: DriverSessionEvent[] = [];
+    const wdHandle = await wdDriver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-wd",
+        threadId: "th-codex-wd",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => wdEvents.push(e),
+    );
+    try {
+      await wdHandle.sendTurn({
+        turnId: "turn-wd",
+        prompt: "Ask then stall",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() =>
+        wdEvents.some((e) => e.type === "interaction_requested"),
+      );
+      // Wait longer than firstResponseTimeoutMs while interaction is pending: must NOT timeout!
+      await new Promise((r) => setTimeout(r, 220));
+      assert.equal(
+        wdEvents.some((e) => e.type === "turn_failed"),
+        false,
+      );
+      const inter = wdEvents.find(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      )!;
+      await wdHandle.resolveInteraction(inter.interactionId, {
+        decision: "answer",
+        input: {},
+      });
+      await waitUntil(() =>
+        wdEvents.some(
+          (e) => e.type === "turn_failed" && e.errorCode === "PROTOCOL_ERROR",
+        ),
+      );
+    } finally {
+      await wdHandle.close();
     }
   });
 });

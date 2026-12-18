@@ -56,6 +56,9 @@ const execFileAsync = promisify(execFile);
 const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
 const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
 const DEFAULT_USAGE_TIMEOUT_MS = 10_000;
+const DEFAULT_INIT_TIMEOUT_MS = 15_000;
+const DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 45_000;
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 120_000;
 const PROCESS_KILL_GRACE_MS = 1_500;
 
 export const MIN_AGY_VERSION = "1.6.0";
@@ -131,6 +134,9 @@ export interface GeminiAcpDriverOptions {
   readonly interruptGraceMs?: number;
   readonly probeTimeoutMs?: number;
   readonly usageTimeoutMs?: number;
+  readonly initTimeoutMs?: number;
+  readonly firstResponseTimeoutMs?: number;
+  readonly inactivityTimeoutMs?: number;
 }
 
 export interface GeminiAcpSessionHandle extends ProviderSessionHandle {
@@ -584,6 +590,9 @@ export class GeminiAcpDriver implements ProviderDriver {
   readonly #interruptGraceMs: number;
   readonly #probeTimeoutMs: number;
   readonly #usageTimeoutMs: number;
+  readonly #initTimeoutMs: number;
+  readonly #firstResponseTimeoutMs: number;
+  readonly #inactivityTimeoutMs: number;
   #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
 
   constructor(options: GeminiAcpDriverOptions = {}) {
@@ -626,6 +635,11 @@ export class GeminiAcpDriver implements ProviderDriver {
       options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.#usageTimeoutMs = options.usageTimeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
+    this.#initTimeoutMs = options.initTimeoutMs ?? DEFAULT_INIT_TIMEOUT_MS;
+    this.#firstResponseTimeoutMs =
+      options.firstResponseTimeoutMs ?? DEFAULT_FIRST_RESPONSE_TIMEOUT_MS;
+    this.#inactivityTimeoutMs =
+      options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
   }
 
   getUsageSnapshot(): ProviderUsageSnapshot | null {
@@ -732,6 +746,9 @@ export class GeminiAcpDriver implements ProviderDriver {
     params: StartGeminiAcpSessionParams,
     emit: (event: DriverSessionEvent) => void,
   ): Promise<GeminiAcpSessionHandle> {
+    if (params.signal?.aborted) {
+      throw makeDriverError("PROTOCOL_ERROR", `${this.#kind} session startup cancelled`);
+    }
     if (
       !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
     ) {
@@ -862,7 +879,110 @@ export class GeminiAcpDriver implements ProviderDriver {
         stdio: ["pipe", "pipe", "pipe"],
       });
 
+      let closed = false;
+      let childExited = false;
+      let remoteSessionId: string | null = params.remoteSessionId ?? null;
+      let providerVersion: string | null = health.version;
+      let lastTurnUsage: AntigravityTurnUsage | null = null;
+      let startupReject: ((err: Error) => void) | null = null;
+
+      let activeTurn: {
+        localTurnId: string;
+        terminated: boolean;
+        hadDelta: boolean;
+        receivedFirstResponse: boolean;
+        accumulatedText: string;
+        toolStates: Map<
+          string,
+          {
+            toolName: string;
+            canonicalAction?: string;
+            inputSummary: Record<string, unknown>;
+            startedEmitted: boolean;
+            terminalEmitted: boolean;
+          }
+        >;
+        watchdogTimer: ReturnType<typeof setTimeout> | null;
+        resolveWaiter?: (() => void) | undefined;
+      } | null = null;
+
+      const pendingInteractions = new Map<
+        string,
+        {
+          req: RequestPermissionRequest;
+          resolve: (res: DriverInteractionResolution) => void;
+          reject: (err: Error) => void;
+        }
+      >();
+      const stderrLines: string[] = [];
+
+      const clearTurnWatchdog = (
+        turn: NonNullable<typeof activeTurn> | null = activeTurn,
+      ): void => {
+        if (turn?.watchdogTimer) {
+          clearTimeout(turn.watchdogTimer);
+          turn.watchdogTimer = null;
+        }
+      };
+
+      const finalizeChildExit = (
+        code: number | null,
+        signal: string | null,
+        spawnErr?: Error,
+      ): void => {
+        if (childExited) return;
+        childExited = true;
+        clearTurnWatchdog();
+        if (child.pid && this.#processLedger) {
+          void this.#processLedger.markChildExited(child.pid, startedAtMs).catch(() => {});
+        }
+        for (const [id, waiter] of pendingInteractions.entries()) {
+          pendingInteractions.delete(id);
+          waiter.reject(
+            spawnErr ?? new Error(`${this.#kind} ACP process exited`),
+          );
+        }
+        if (startupReject) {
+          const rejectFn = startupReject;
+          startupReject = null;
+          rejectFn(
+            makeDriverError(
+              "PROCESS_EXITED",
+              spawnErr
+                ? `${this.#kind} ACP process spawn error: ${spawnErr.message}`
+                : `${this.#kind} ACP process exited during startup (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            ),
+          );
+        }
+        if (!closed) {
+          emit({ type: "process_exited", code, signal });
+          if (activeTurn && !activeTurn.terminated) {
+            const t = activeTurn;
+            activeTurn.terminated = true;
+            activeTurn.resolveWaiter?.();
+            activeTurn = null;
+            const stderrMsg = stderrLines.join(" | ");
+            emit({
+              type: "turn_failed",
+              turnId: t.localTurnId,
+              errorCode: "PROCESS_EXITED",
+              errorMessage:
+                spawnErr?.message ||
+                stderrMsg ||
+                `${this.#kind} ACP process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            });
+          }
+        }
+        cleanupIsolatedHome();
+      };
+
       child.stdin.on("error", () => {});
+      child.on("error", (err) => {
+        finalizeChildExit(null, null, err instanceof Error ? err : new Error(String(err)));
+      });
+      child.on("close", (code, signal) => {
+        finalizeChildExit(code, signal);
+      });
 
       const binaryCommandName = path.basename(health.binaryPath);
       if (child.pid && this.#processLedger) {
@@ -882,40 +1002,16 @@ export class GeminiAcpDriver implements ProviderDriver {
           throw regErr;
         }
       }
-
-      let closed = false;
-      let childExited = false;
-      let remoteSessionId: string | null = params.remoteSessionId ?? null;
-      let providerVersion: string | null = health.version;
-      let lastTurnUsage: AntigravityTurnUsage | null = null;
-
-      let activeTurn: {
-        localTurnId: string;
-        terminated: boolean;
-        hadDelta: boolean;
-        accumulatedText: string;
-        toolStates: Map<
-          string,
-          {
-            toolName: string;
-            canonicalAction?: string;
-            inputSummary: Record<string, unknown>;
-            startedEmitted: boolean;
-            terminalEmitted: boolean;
-          }
-        >;
-        resolveWaiter?: (() => void) | undefined;
-      } | null = null;
-
-      const pendingInteractions = new Map<
-        string,
-        {
-          req: RequestPermissionRequest;
-          resolve: (res: DriverInteractionResolution) => void;
-          reject: (err: Error) => void;
-        }
-      >();
-      const stderrLines: string[] = [];
+      if (childExited || params.signal?.aborted) {
+        signalProcessGroup(child, "SIGTERM");
+        cleanupIsolatedHome();
+        throw makeDriverError(
+          childExited ? "PROCESS_EXITED" : "PROTOCOL_ERROR",
+          childExited
+            ? `${this.#kind} ACP process exited during startup`
+            : `${this.#kind} session startup cancelled`,
+        );
+      }
 
       child.stderr.on("data", (chunk: Buffer) => {
         const text = chunk.toString("utf8").trim();
@@ -965,6 +1061,8 @@ export class GeminiAcpDriver implements ProviderDriver {
 
         switch (u.sessionUpdate) {
           case "agent_message_chunk": {
+            turn.receivedFirstResponse = true;
+            armTurnWatchdog(turn);
             if (u.content.type === "text" && u.content.text) {
               turn.hadDelta = true;
               turn.accumulatedText += u.content.text;
@@ -978,6 +1076,8 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
 
           case "agent_thought_chunk": {
+            turn.receivedFirstResponse = true;
+            armTurnWatchdog(turn);
             if (u.content.type === "text" && u.content.text) {
               emit({
                 type: "assistant_delta",
@@ -990,6 +1090,8 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
 
           case "plan": {
+            turn.receivedFirstResponse = true;
+            armTurnWatchdog(turn);
             if (Array.isArray(u.entries) && u.entries.length > 0) {
               const summary = u.entries
                 .map((entry) => `[${entry.status}] ${entry.content}`)
@@ -1006,6 +1108,8 @@ export class GeminiAcpDriver implements ProviderDriver {
 
           case "tool_call":
           case "tool_call_update": {
+            turn.receivedFirstResponse = true;
+            armTurnWatchdog(turn);
             const toolCallId = u.toolCallId;
             const rawInput = asRecord(u.rawInput);
             const serverName =
@@ -1160,6 +1264,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         const resolution = await new Promise<DriverInteractionResolution>(
           (resolve, reject) => {
             pendingInteractions.set(interactionId, { req, resolve, reject });
+            clearTurnWatchdog(turn);
             emit({
               type: "interaction_requested",
               turnId: turn.localTurnId,
@@ -1174,6 +1279,9 @@ export class GeminiAcpDriver implements ProviderDriver {
             });
           },
         ).catch(() => null);
+        if (pendingInteractions.size === 0 && activeTurn === turn && !turn.terminated) {
+          armTurnWatchdog(turn);
+        }
 
         if (resolution?.decision === "approve") {
           const allowAlways = resolution.input?.["scope"] === "always";
@@ -1207,36 +1315,6 @@ export class GeminiAcpDriver implements ProviderDriver {
       );
       const connection = new ClientSideConnection(() => clientImpl, stream);
 
-      child.on("close", (code, signal) => {
-        childExited = true;
-        if (child.pid && this.#processLedger) {
-          void this.#processLedger.markChildExited(child.pid, startedAtMs).catch(() => {});
-        }
-        for (const [id, waiter] of pendingInteractions.entries()) {
-          pendingInteractions.delete(id);
-          waiter.reject(new Error(`${this.#kind} ACP process exited`));
-        }
-        if (!closed) {
-          emit({ type: "process_exited", code, signal });
-          if (activeTurn && !activeTurn.terminated) {
-            const t = activeTurn;
-            activeTurn.terminated = true;
-            activeTurn.resolveWaiter?.();
-            activeTurn = null;
-            const stderrMsg = stderrLines.join(" | ");
-            emit({
-              type: "turn_failed",
-              turnId: t.localTurnId,
-              errorCode: "PROCESS_EXITED",
-              errorMessage:
-                stderrMsg ||
-                `${this.#kind} ACP process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-            });
-          }
-        }
-        cleanupIsolatedHome();
-      });
-
       const terminateProcess = async (): Promise<void> => {
         if (childExited) return;
         await new Promise<void>((resolve) => {
@@ -1257,6 +1335,96 @@ export class GeminiAcpDriver implements ProviderDriver {
         });
       };
 
+      const armTurnWatchdog = (turn: NonNullable<typeof activeTurn>): void => {
+        clearTurnWatchdog(turn);
+        if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+          return;
+        }
+        const timeoutMs = turn.receivedFirstResponse
+          ? this.#inactivityTimeoutMs
+          : this.#firstResponseTimeoutMs;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return;
+        const kindLabel = turn.receivedFirstResponse
+          ? `inactivity (${timeoutMs}ms)`
+          : `first response (${timeoutMs}ms)`;
+        turn.watchdogTimer = setTimeout(() => {
+          turn.watchdogTimer = null;
+          if (turn.terminated || pendingInteractions.size > 0 || closed || childExited) {
+            return;
+          }
+          turn.terminated = true;
+          turn.resolveWaiter?.();
+          if (activeTurn === turn) {
+            activeTurn = null;
+          }
+          emit({
+            type: "turn_failed",
+            turnId: turn.localTurnId,
+            errorCode: "PROTOCOL_ERROR",
+            errorMessage: `${this.#kind} ACP turn timed out waiting for ${kindLabel}`,
+          });
+          if (remoteSessionId) {
+            void connection
+              .cancel({ sessionId: remoteSessionId })
+              .catch(() => {})
+              .finally(() => {
+                void terminateProcess();
+              });
+          } else {
+            void terminateProcess();
+          }
+        }, timeoutMs);
+        turn.watchdogTimer.unref?.();
+      };
+
+      const withStartupDeadline = async <T>(
+        op: Promise<T>,
+        label: string,
+      ): Promise<T> => {
+        if (params.signal?.aborted) {
+          throw makeDriverError(
+            "PROTOCOL_ERROR",
+            `${this.#kind} session startup cancelled`,
+          );
+        }
+        if (childExited) {
+          throw makeDriverError(
+            "PROCESS_EXITED",
+            `${this.#kind} ACP process exited during ${label}`,
+          );
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let onAbort: (() => void) | undefined;
+        try {
+          return await new Promise<T>((resolve, reject) => {
+            startupReject = reject;
+            onAbort = () => {
+              reject(
+                makeDriverError(
+                  "PROTOCOL_ERROR",
+                  `${this.#kind} session startup cancelled`,
+                ),
+              );
+            };
+            params.signal?.addEventListener("abort", onAbort, { once: true });
+            timer = setTimeout(() => {
+              reject(
+                makeDriverError(
+                  "PROTOCOL_ERROR",
+                  `${this.#kind} ACP ${label} timed out after ${this.#initTimeoutMs}ms`,
+                ),
+              );
+            }, this.#initTimeoutMs);
+            timer.unref?.();
+            op.then(resolve, reject);
+          });
+        } finally {
+          startupReject = null;
+          if (timer) clearTimeout(timer);
+          if (onAbort) params.signal?.removeEventListener("abort", onAbort);
+        }
+      };
+
       const fallbackSummary =
         typeof params.fallbackHistorySummary === "string" &&
         params.fallbackHistorySummary.trim().length > 0
@@ -1265,14 +1433,17 @@ export class GeminiAcpDriver implements ProviderDriver {
       let pendingFallbackHistorySummary: string | null = fallbackSummary;
 
       try {
-        const initRes = await connection.initialize({
-          protocolVersion: PROTOCOL_VERSION,
-          clientInfo: { name: "owneverything-desktop", version: "0.8.2" },
-          clientCapabilities: {
-            fs: { readTextFile: false, writeTextFile: false },
-            terminal: false,
-          },
-        });
+        const initRes = await withStartupDeadline(
+          connection.initialize({
+            protocolVersion: PROTOCOL_VERSION,
+            clientInfo: { name: "owneverything-desktop", version: "0.8.2" },
+            clientCapabilities: {
+              fs: { readTextFile: false, writeTextFile: false },
+              terminal: false,
+            },
+          }),
+          "initialize",
+        );
         if (initRes.agentInfo?.version) {
           const minSemver = this.#kind === "agy" ? MIN_AGY_SEMVER : MIN_GEMINI_SEMVER;
           const minVersion = this.#kind === "agy" ? MIN_AGY_VERSION : MIN_GEMINI_VERSION;
@@ -1306,13 +1477,19 @@ export class GeminiAcpDriver implements ProviderDriver {
         if (params.remoteSessionId) {
           if (initRes.agentCapabilities?.loadSession) {
             try {
-              await connection.loadSession({
-                sessionId: params.remoteSessionId,
-                cwd: params.cwd,
-                mcpServers,
-              });
+              await withStartupDeadline(
+                connection.loadSession({
+                  sessionId: params.remoteSessionId,
+                  cwd: params.cwd,
+                  mcpServers,
+                }),
+                "loadSession",
+              );
               remoteSessionId = params.remoteSessionId;
             } catch (resumeErr) {
+              if (params.signal?.aborted) {
+                throw resumeErr;
+              }
               if (!fallbackSummary) {
                 throw makeDriverError(
                   "RESUME_FAILED",
@@ -1321,10 +1498,13 @@ export class GeminiAcpDriver implements ProviderDriver {
                   }`,
                 );
               }
-              const created = await connection.newSession({
-                cwd: params.cwd,
-                mcpServers,
-              });
+              const created = await withStartupDeadline(
+                connection.newSession({
+                  cwd: params.cwd,
+                  mcpServers,
+                }),
+                "newSession",
+              );
               remoteSessionId = created.sessionId;
             }
           } else if (!fallbackSummary) {
@@ -1333,17 +1513,23 @@ export class GeminiAcpDriver implements ProviderDriver {
               `${this.#kind} ACP agent does not advertise loadSession capability for resuming '${params.remoteSessionId}'`,
             );
           } else {
-            const created = await connection.newSession({
-              cwd: params.cwd,
-              mcpServers,
-            });
+            const created = await withStartupDeadline(
+              connection.newSession({
+                cwd: params.cwd,
+                mcpServers,
+              }),
+              "newSession",
+            );
             remoteSessionId = created.sessionId;
           }
         } else {
-          const created = await connection.newSession({
-            cwd: params.cwd,
-            mcpServers,
-          });
+          const created = await withStartupDeadline(
+            connection.newSession({
+              cwd: params.cwd,
+              mcpServers,
+            }),
+            "newSession",
+          );
           remoteSessionId = created.sessionId;
         }
 
@@ -1391,12 +1577,15 @@ export class GeminiAcpDriver implements ProviderDriver {
             localTurnId: input.turnId,
             terminated: false,
             hadDelta: false,
+            receivedFirstResponse: false,
             accumulatedText: "",
             toolStates: new Map(),
+            watchdogTimer: null as ReturnType<typeof setTimeout> | null,
             resolveWaiter: undefined as (() => void) | undefined,
           };
           activeTurn = turnState;
           emit({ type: "turn_started", turnId: input.turnId });
+          armTurnWatchdog(turnState);
 
           let effectivePrompt = input.prompt;
           if (
@@ -1449,6 +1638,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               prompt: promptBlocks,
             })
             .then((promptRes) => {
+              clearTurnWatchdog(turnState);
               if (turnState.terminated) return;
               turnState.terminated = true;
               turnState.resolveWaiter?.();
@@ -1472,6 +1662,7 @@ export class GeminiAcpDriver implements ProviderDriver {
               }
             })
             .catch((err) => {
+              clearTurnWatchdog(turnState);
               if (turnState.terminated) return;
               turnState.terminated = true;
               turnState.resolveWaiter?.();
@@ -1492,6 +1683,7 @@ export class GeminiAcpDriver implements ProviderDriver {
         interrupt: async () => {
           const current = activeTurn;
           if (!current || current.terminated || !remoteSessionId) return;
+          clearTurnWatchdog(current);
 
           const settled = new Promise<void>((resolve) => {
             if (current.terminated) {
@@ -1541,11 +1733,15 @@ export class GeminiAcpDriver implements ProviderDriver {
           }
           pendingInteractions.delete(interactionId);
           waiter.resolve(resolution);
+          if (pendingInteractions.size === 0 && activeTurn && !activeTurn.terminated) {
+            armTurnWatchdog(activeTurn);
+          }
         },
 
         close: async () => {
           if (closed) return;
           closed = true;
+          clearTurnWatchdog();
           for (const [id, waiter] of pendingInteractions.entries()) {
             pendingInteractions.delete(id);
             waiter.reject(new Error(`${this.#kind} ACP session closed`));
@@ -1557,6 +1753,16 @@ export class GeminiAcpDriver implements ProviderDriver {
           cleanupIsolatedHome();
         },
       };
+
+      if (params.signal?.aborted || closed || childExited) {
+        await handle.close().catch(() => {});
+        throw makeDriverError(
+          childExited ? "PROCESS_EXITED" : "PROTOCOL_ERROR",
+          childExited
+            ? `${this.#kind} ACP process exited before session registration`
+            : `${this.#kind} session startup cancelled`,
+        );
+      }
 
       if (this.#sessionPool) {
         await this.#sessionPool.registerSession({

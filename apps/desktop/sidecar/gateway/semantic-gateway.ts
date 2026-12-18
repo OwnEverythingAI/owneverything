@@ -3,7 +3,11 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from "no
 import type { Socket } from "node:net";
 import type { ExecutionPolicy, RiskTier, TierDecision } from "../providers/types.ts";
 import type { ThreadStore } from "../store/thread-store.ts";
-import type { ThreadEvent } from "../types.ts";
+import type {
+  ThreadEvent,
+  ToolExecution,
+  ToolExecutionStatus,
+} from "../types.ts";
 import { WorkspaceActionError, type WorkspaceClient } from "../workspace-client.ts";
 import type {
   WorkspaceConnectionRecord,
@@ -997,6 +1001,34 @@ export class SemanticMcpGateway {
       .catch(() => {});
 
     pending.resolve({ approved: false, expired: true });
+  }
+
+  async #updateToolExecutionAndEmit(params: {
+    readonly id: string;
+    readonly status: ToolExecutionStatus;
+    readonly receipt?: Record<string, unknown> | null;
+    readonly errorMessage?: string | null;
+  }): Promise<ToolExecution> {
+    const updated = await this.#store.updateToolExecution(params);
+    if (
+      params.status === "unknown_outcome" ||
+      params.status === "pending_approval" ||
+      params.status === "failed" ||
+      params.status === "succeeded"
+    ) {
+      try {
+        const ev = await this.#store.appendThreadEvent({
+          threadId: updated.threadId,
+          turnId: updated.turnId,
+          kind: "tool_execution",
+          payload: { toolExecution: updated },
+        });
+        this.#hooks.onThreadEvent?.(ev);
+      } catch {
+        // Best-effort live event broadcast; durable updateToolExecution already committed
+      }
+    }
+    return updated;
   }
 
   #isAllowedHost(hostHeader: string | undefined): boolean {
@@ -2687,7 +2719,7 @@ export class SemanticMcpGateway {
           err.status !== 408 &&
           err.status !== 429;
         if (isDeterministic4xx) {
-          await this.#store.updateToolExecution({
+          await this.#updateToolExecutionAndEmit({
             id: executionId,
             status: "failed",
             errorMessage: message,
@@ -2697,7 +2729,7 @@ export class SemanticMcpGateway {
             content: [{ type: "text", text: `UPSTREAM_ERROR: ${message}` }],
           };
         }
-        await this.#store.updateToolExecution({
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
           status: "unknown_outcome",
           errorMessage: message,
@@ -2715,7 +2747,7 @@ export class SemanticMcpGateway {
 
       if (upstream?.error) {
         const message = upstream.error.message ?? "Upstream MCP error";
-        await this.#store.updateToolExecution({
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
           status: "failed",
           errorMessage: message,
@@ -2745,7 +2777,7 @@ export class SemanticMcpGateway {
       if (!hasValidCallToolShape) {
         const message =
           "Upstream MCP tool call returned missing or malformed CallToolResult";
-        await this.#store.updateToolExecution({
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
           status: "unknown_outcome",
           errorMessage: message,
@@ -2767,7 +2799,7 @@ export class SemanticMcpGateway {
         structuredContent?: unknown;
       };
       if (toolResult.isError === true) {
-        await this.#store.updateToolExecution({
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
           status: "failed",
           receipt: {
@@ -2816,7 +2848,7 @@ export class SemanticMcpGateway {
           ? extractPendingApprovalId(toolResult)
           : null;
       if (pendingApprovalId) {
-        await this.#store.updateToolExecution({
+        await this.#updateToolExecutionAndEmit({
           id: executionId,
           status: "pending_approval",
           receipt: {
@@ -2844,7 +2876,7 @@ export class SemanticMcpGateway {
         return toolResult;
       }
 
-      await this.#store.updateToolExecution({
+      await this.#updateToolExecutionAndEmit({
         id: executionId,
         status: "succeeded",
         receipt: {

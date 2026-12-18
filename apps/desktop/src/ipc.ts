@@ -35,6 +35,9 @@ import type {
   SidecarStatusEvent,
   StartOAuthPairingInput,
   ThreadAttachment,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
   ThreadSearchHit,
   ThreadSnapshot,
   ThreadStreamEvent,
@@ -43,6 +46,8 @@ import type {
   TrayActionPayload,
   WorktreeInspection,
   WorkspaceRouteTarget,
+  WorkspaceStreamEvent,
+  WorkspaceSubscribeResult,
   WorkspaceSummary,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
@@ -126,6 +131,18 @@ async function invokeDesktop<T>(
   return getInternals().invoke<T>(command, args);
 }
 
+export const MAX_PENDING_FRAMES = 512;
+export const FRAME_GAP_TIMEOUT_MS = 2_000;
+
+export interface CreateTauriChannelOptions {
+  readonly resetMeta?: Readonly<Record<string, unknown>>;
+}
+
+export interface ThreadRpcOptions {
+  readonly onChannel?: (handle: TauriChannelHandle) => void;
+  readonly resetMeta?: Readonly<Record<string, unknown>>;
+}
+
 /**
  * Lightweight Tauri v2 IPC Channel wrapper using `window.__TAURI_INTERNALS__.transformCallback`
  * without requiring `@tauri-apps/api`. Matches `tauri::ipc::Channel` (`__CHANNEL__:<id>`
@@ -133,6 +150,7 @@ async function invokeDesktop<T>(
  */
 export function createTauriChannel<T>(
   onMessage: (payload: T) => void,
+  options?: CreateTauriChannelOptions,
 ): TauriChannelHandle {
   const internals = getInternals();
   if (typeof internals.transformCallback !== "function") {
@@ -143,14 +161,58 @@ export function createTauriChannel<T>(
 
   let nextIndex = 0;
   let disposed = false;
+  let gapTimer: ReturnType<typeof setTimeout> | null = null;
   const pending = new Map<number, { message?: T; end?: boolean }>();
 
+  const clearGapTimer = () => {
+    if (gapTimer !== null) {
+      clearTimeout(gapTimer);
+      gapTimer = null;
+    }
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearGapTimer();
+    pending.clear();
+    if (typeof internals.unregisterCallback === "function") {
+      try {
+        internals.unregisterCallback(callbackId);
+      } catch {
+        // Ignore teardown races when WebView is closing.
+      }
+    }
+  };
+
+  const emitGapResetAndDispose = () => {
+    if (disposed) return;
+    dispose();
+    onMessage({
+      type: "subscription_reset",
+      reason: "channel_gap",
+      ...(options?.resetMeta ?? {}),
+    } as T);
+  };
+
+  const armGapTimer = () => {
+    if (disposed || pending.size === 0 || gapTimer !== null) return;
+    gapTimer = setTimeout(() => {
+      gapTimer = null;
+      if (!disposed && pending.size > 0) {
+        emitGapResetAndDispose();
+      }
+    }, FRAME_GAP_TIMEOUT_MS);
+  };
+
   const flush = () => {
+    let advanced = false;
     while (!disposed) {
       const entry = pending.get(nextIndex);
       if (!entry) break;
       pending.delete(nextIndex);
       nextIndex += 1;
+      advanced = true;
       if (entry.end) {
         dispose();
         break;
@@ -158,6 +220,13 @@ export function createTauriChannel<T>(
       if ("message" in entry && entry.message !== undefined) {
         onMessage(entry.message);
       }
+    }
+    if (disposed) return;
+    if (pending.size === 0) {
+      clearGapTimer();
+    } else if (advanced || gapTimer === null) {
+      clearGapTimer();
+      armGapTimer();
     }
   };
 
@@ -169,25 +238,19 @@ export function createTauriChannel<T>(
       typeof (raw as { index?: unknown }).index === "number"
     ) {
       const frame = raw as { index: number; message?: T; end?: boolean };
+      if (frame.index < nextIndex) {
+        return;
+      }
+      if (!pending.has(frame.index) && pending.size >= MAX_PENDING_FRAMES) {
+        emitGapResetAndDispose();
+        return;
+      }
       pending.set(frame.index, frame);
       flush();
       return;
     }
     onMessage(raw as T);
   }, false);
-
-  const dispose = () => {
-    if (disposed) return;
-    disposed = true;
-    pending.clear();
-    if (typeof internals.unregisterCallback === "function") {
-      try {
-        internals.unregisterCallback(callbackId);
-      } catch {
-        // Ignore teardown races when WebView is closing.
-      }
-    }
-  };
 
   return {
     id: callbackId,
@@ -198,10 +261,11 @@ export function createTauriChannel<T>(
   };
 }
 
-export async function desktopThreadRpc<T>(
+export async function desktopThreadRpc<T, E = ThreadStreamEvent>(
   method: string,
   params: Record<string, unknown> = {},
-  onEvent?: (ev: ThreadStreamEvent) => void,
+  onEvent?: (ev: E) => void,
+  options?: ThreadRpcOptions,
 ): Promise<T> {
   if (!onEvent) {
     return invokeDesktop<T>("desktop_thread_rpc", {
@@ -210,7 +274,11 @@ export async function desktopThreadRpc<T>(
     });
   }
 
-  const channel = createTauriChannel<ThreadStreamEvent>(onEvent);
+  const channel = createTauriChannel<E>(
+    onEvent,
+    options?.resetMeta ? { resetMeta: options.resetMeta } : undefined,
+  );
+  options?.onChannel?.(channel);
   try {
     return await invokeDesktop<T>("desktop_thread_rpc", {
       method,
@@ -327,12 +395,71 @@ export const desktopIpc = {
     return desktopOpenExternalUrl(url);
   },
 
-  threadRpc<T>(
+  threadRpc<T, E = ThreadStreamEvent>(
     method: string,
     params: Record<string, unknown> = {},
-    onEvent?: (ev: ThreadStreamEvent) => void,
+    onEvent?: (ev: E) => void,
+    options?: ThreadRpcOptions,
   ): Promise<T> {
-    return desktopThreadRpc<T>(method, params, onEvent);
+    return desktopThreadRpc<T, E>(method, params, onEvent, options);
+  },
+
+  workspaceSubscribe(
+    params: {
+      readonly workspaceConnectionId: string;
+      readonly subscriptionId?: string;
+    },
+    onEvent: (ev: WorkspaceStreamEvent) => void,
+    options?: ThreadRpcOptions,
+  ): Promise<WorkspaceSubscribeResult> {
+    return desktopThreadRpc<WorkspaceSubscribeResult, WorkspaceStreamEvent>(
+      "workspace.subscribe",
+      params,
+      onEvent,
+      {
+        resetMeta: { workspaceConnectionId: params.workspaceConnectionId },
+        ...options,
+      },
+    );
+  },
+
+  workspaceUnsubscribe(params: {
+    readonly workspaceConnectionId: string;
+    readonly subscriptionId?: string;
+  }): Promise<{ readonly ok: true }> {
+    return desktopThreadRpc<{ readonly ok: true }>(
+      "workspace.unsubscribe",
+      params,
+    );
+  },
+
+  getThreadEvents(params: {
+    readonly threadId: string;
+    readonly afterSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetEventsResult> {
+    return desktopThreadRpc<ThreadGetEventsResult>("thread.getEvents", params);
+  },
+
+  getThreadMessages(params: {
+    readonly threadId: string;
+    readonly beforeSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetMessagesResult> {
+    return desktopThreadRpc<ThreadGetMessagesResult>(
+      "thread.getMessages",
+      params,
+    );
+  },
+
+  getMessageBlob(params: {
+    readonly threadId: string;
+    readonly messageId: string;
+  }): Promise<ThreadGetMessageBlobResult> {
+    return desktopThreadRpc<ThreadGetMessageBlobResult>(
+      "thread.getMessageBlob",
+      params,
+    );
   },
 
   setViewState(params: {

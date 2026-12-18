@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "sidecar", "vite.config.ts"]
+  "include": ["src", "sidecar", "shared", "vite.config.ts"]
 }

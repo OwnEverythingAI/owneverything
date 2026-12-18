@@ -15,6 +15,9 @@ import type {
   ProviderSession,
   QueuedInput,
   ThreadEvent,
+  ThreadGetEventsResult,
+  ThreadGetMessageBlobResult,
+  ThreadGetMessagesResult,
   ThreadInteraction,
   ThreadMessage,
   ThreadMessageContent,
@@ -252,8 +255,57 @@ export class ThreadStore {
     return this.#call("get_thread", { threadId });
   }
 
-  getThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
-    return this.#call("get_thread_snapshot", { threadId });
+  getThreadSnapshot(
+    threadId: string,
+    options?: { readonly messageLimit?: number },
+  ): Promise<ThreadSnapshot> {
+    return this.#call("get_thread_snapshot", {
+      threadId,
+      ...(options?.messageLimit !== undefined
+        ? { messageLimit: options.messageLimit }
+        : {}),
+    });
+  }
+
+  getMessages(params: {
+    readonly threadId: string;
+    readonly beforeSeq: number;
+    readonly limit?: number;
+  }): Promise<ThreadGetMessagesResult> {
+    return this.#call("get_messages", params);
+  }
+
+  getMessage(
+    threadId: string,
+    messageId: string,
+  ): Promise<ThreadMessage | null> {
+    return this.#call("get_message", { threadId, messageId });
+  }
+
+  async getMessageBlob(
+    threadId: string,
+    messageId: string,
+  ): Promise<ThreadGetMessageBlobResult> {
+    const msg = await this.getMessage(threadId, messageId);
+    if (!msg) {
+      throw new Error(`Message not found: ${messageId}`);
+    }
+    const text =
+      msg.blobPath !== null
+        ? await this.readBlob(msg.blobPath)
+        : (msg.content.text ?? "");
+    const rawReasoningBlobPath = msg.content["reasoningBlobPath"];
+    const reasoning =
+      typeof rawReasoningBlobPath === "string" && rawReasoningBlobPath.length > 0
+        ? await this.readBlob(rawReasoningBlobPath)
+        : msg.content.reasoning;
+    const byteLen = Buffer.byteLength(text, "utf8");
+    return {
+      messageId: msg.id,
+      text,
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      byteLen,
+    };
   }
 
   archiveThread(
@@ -278,6 +330,50 @@ export class ThreadStore {
 
   listProviderSessions(threadId: string): Promise<ProviderSession[]> {
     return this.#call("list_provider_sessions", { threadId });
+  }
+
+  acceptOrEnqueueTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly userMessageId: string;
+    readonly queuedInputIdForEnqueue?: string;
+    readonly queuedInputId?: string;
+    readonly text: string;
+    readonly attachments: readonly ThreadAttachment[];
+    readonly providerSessionId: string | null;
+    readonly principalKind: string;
+    readonly triggerKind: string;
+    readonly providerId?: string;
+    readonly model?: string | null;
+    readonly modelOverride?: string | null;
+    readonly clientRequestId?: string;
+    readonly mode?: "normal" | "drain_queued";
+  }): Promise<
+    | {
+        readonly queued: true;
+        readonly idempotentHit: boolean;
+        readonly queuedInput: QueuedInput;
+        readonly event: ThreadEvent;
+        readonly updatedThreadEvents: readonly ThreadEvent[];
+        readonly thread: ThreadSummary;
+        readonly clientRequestId?: string;
+      }
+    | {
+        readonly queued: false;
+        readonly idempotentHit: boolean;
+        readonly turn: ThreadTurn;
+        readonly userMessage: ThreadMessage;
+        readonly event: ThreadEvent;
+        readonly updatedThreadEvents: readonly ThreadEvent[];
+        readonly thread: ThreadSummary;
+        readonly clientRequestId?: string;
+      }
+  > {
+    return this.#call("accept_or_enqueue_turn", params);
+  }
+
+  peekHeadQueuedInput(threadId: string): Promise<QueuedInput | null> {
+    return this.#call("peek_head_queued_input", { threadId });
   }
 
   acceptTurn(params: {
@@ -307,9 +403,14 @@ export class ThreadStore {
     readonly errorMessage?: string | null;
     readonly rateLimitResetAt?: string | null;
     readonly finishedAt?: string | null;
+    readonly assistantMessageId?: string | null;
     readonly eventKind?: string;
     readonly eventPayload?: Record<string, unknown>;
-  }): Promise<{ turn: ThreadTurn; event: ThreadEvent | null }> {
+  }): Promise<{
+    turn: ThreadTurn;
+    event: ThreadEvent | null;
+    message?: ThreadMessage;
+  }> {
     return this.#call("update_turn_status", params);
   }
 
@@ -320,6 +421,7 @@ export class ThreadStore {
     readonly role: MessageRole;
     readonly content: ThreadMessageContent;
     readonly attachments?: readonly ThreadAttachment[];
+    readonly eventSeq?: number | null;
     readonly finalized: boolean;
   }): Promise<ThreadMessage> {
     return this.#call("upsert_message", params);
@@ -338,8 +440,13 @@ export class ThreadStore {
   listThreadEventsAfter(
     threadId: string,
     afterSeq: number,
-  ): Promise<{ events: ThreadEvent[]; minSeq: number; maxSeq: number }> {
-    return this.#call("list_thread_events_after", { threadId, afterSeq });
+    limit?: number,
+  ): Promise<ThreadGetEventsResult> {
+    return this.#call("list_thread_events_after", {
+      threadId,
+      afterSeq,
+      ...(limit !== undefined ? { limit } : {}),
+    });
   }
 
   createInteraction(params: {
@@ -389,6 +496,7 @@ export class ThreadStore {
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly modelOverride?: string | null;
+    readonly clientRequestId?: string;
   }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
     return this.#call("enqueue_input", params);
   }

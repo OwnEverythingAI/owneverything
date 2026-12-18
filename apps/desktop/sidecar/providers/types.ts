@@ -1,100 +1,36 @@
-export type CapabilityProfile =
-  | "business"
-  | "folder-read"
-  | "folder-write"
-  | "code-execution";
+import type {
+  ByokProviderId,
+  CapabilityProfile,
+  DriverCapabilities,
+  DriverErrorCode,
+  DriverHealth,
+  DriverModelOption,
+  EnvironmentKind,
+  ExecutionPolicy,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
+  RiskTier,
+  ThreadAttachment,
+  TierDecision,
+  WorkspaceAuthority,
+} from "../../shared/thread-contract.ts";
 
-export type EnvironmentKind =
-  | "workspace-only"
-  | "granted-folder"
-  | "git-worktree";
-
-export type RiskTier =
-  | "read"
-  | "internal_write"
-  | "external_effect"
-  | "destructive"
-  | "admin";
-
-export type TierDecision = "allow" | "confirm" | "deny";
-
-export interface WorkspaceAuthority {
-  readonly read: TierDecision;
-  readonly internal_write: TierDecision;
-  readonly external_effect: TierDecision;
-  readonly destructive: TierDecision;
-  readonly admin: TierDecision;
-}
-
-export interface ExecutionPolicy {
-  readonly workspaceAuthority: WorkspaceAuthority;
-  readonly capabilityProfile: CapabilityProfile;
-}
-
-export interface ThreadAttachment {
-  readonly id: string;
-  readonly name: string;
-  readonly mimeType?: string | null;
-  readonly byteLen?: number;
-  readonly path?: string | null;
-}
-
-export type ByokProviderId = "anthropic" | "openai" | "google";
-
-export interface DriverModelOption {
-  readonly id: string;
-  readonly provider: string;
-  readonly label: string;
-  readonly ready: boolean;
-}
-
-export interface DriverCapabilities {
-  readonly id: string;
-  readonly displayName: string;
-  readonly supportedProfiles: readonly CapabilityProfile[];
-  readonly streaming: boolean;
-  readonly durableResume: boolean;
-  readonly cooperativeInterrupt: boolean;
-  readonly steerWhileRunning: boolean;
-  readonly compaction: boolean;
-  readonly supportsMcpHttp: boolean;
-  readonly models?: readonly DriverModelOption[];
-}
-
-export type DriverErrorCode =
-  | "BINARY_MISSING"
-  | "UNAUTHENTICATED"
-  | "UNSUPPORTED_PROFILE"
-  | "RESUME_FAILED"
-  | "RATE_LIMITED"
-  | "OVERLOADED"
-  | "PROTOCOL_ERROR"
-  | "PROCESS_EXITED";
-
-export interface ProviderUsageWindow {
-  readonly id: string;
-  readonly label: string;
-  readonly window: string;
-  readonly remainingFraction: number | null;
-  readonly usedPercent: number | null;
-  readonly resetAt: string | null;
-}
-
-export interface ProviderUsageSnapshot {
-  readonly providerId: string;
-  readonly status: "ok" | "warning" | "rate_limited" | "unavailable";
-  readonly windows: readonly ProviderUsageWindow[];
-  readonly note?: string | null;
-  readonly updatedAt: string;
-}
-
-export interface DriverHealth {
-  readonly available: boolean;
-  readonly version: string | null;
-  readonly binaryPath: string | null;
-  readonly errorCode?: DriverErrorCode | null;
-  readonly error?: string | null;
-}
+export type {
+  ByokProviderId,
+  CapabilityProfile,
+  DriverCapabilities,
+  DriverErrorCode,
+  DriverHealth,
+  DriverModelOption,
+  EnvironmentKind,
+  ExecutionPolicy,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
+  RiskTier,
+  ThreadAttachment,
+  TierDecision,
+  WorkspaceAuthority,
+};
 
 export interface DriverTurnInput {
   readonly turnId: string;
@@ -129,6 +65,7 @@ export interface StartDriverSessionParams {
   readonly appDataDir?: string;
   readonly resolvedPath?: string;
   readonly overridePath?: string;
+  readonly signal?: AbortSignal;
 }
 
 export type DriverSessionEvent =

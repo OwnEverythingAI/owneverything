@@ -126,6 +126,9 @@ export class FakeDriver implements ProviderDriver {
     params: StartDriverSessionParams,
     emit: (event: DriverSessionEvent) => void,
   ): Promise<ProviderSessionHandle> {
+    if (params.signal?.aborted) {
+      throw makeDriverError("PROTOCOL_ERROR", "FakeDriver session startup cancelled");
+    }
     if (
       !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
     ) {
@@ -402,6 +405,7 @@ export class FakeDriver implements ProviderDriver {
       }
 
       // 6. Normal / slow / custom chunk streaming
+      const reasoningMatch = /\[reasoning:([^\]]+)\]/.exec(prompt);
       const chunksMatch = /\[chunks:([^\]]+)\]/.exec(prompt);
       const delayMatch = /\[delay:(\d+)\]/.exec(prompt);
       const perChunkDelay = delayMatch
@@ -411,10 +415,25 @@ export class FakeDriver implements ProviderDriver {
           : this.#chunkDelayMs;
 
       const cleanPrompt = prompt
+        .replace(/\[reasoning:[^\]]+\]/g, "")
         .replace(/\[chunks:[^\]]+\]/g, "")
         .replace(/\[delay:\d+\]/g, "")
         .replace(/\[script:[^\]]+\]/g, "")
         .trim();
+
+      if (reasoningMatch?.[1]) {
+        emit({
+          type: "assistant_delta",
+          turnId,
+          delta: reasoningMatch[1],
+          reasoning: true,
+        });
+        const ok = await sleepAbortable(perChunkDelay, abort.signal);
+        if (!ok) {
+          emit({ type: "turn_interrupted", turnId, reason: "interrupted" });
+          return;
+        }
+      }
 
       const chunks = chunksMatch
         ? chunksMatch[1]!.split("|")

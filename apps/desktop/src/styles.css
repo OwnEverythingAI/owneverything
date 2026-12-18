@@ -769,6 +769,35 @@ p:last-child {
   overflow-wrap: anywhere;
 }
 
+.reasoning-block {
+  margin-bottom: 10px;
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.reasoning-block > summary {
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  color: var(--faint);
+}
+
+.reasoning-block > summary:hover {
+  color: var(--muted);
+}
+
+.reasoning-body {
+  margin-top: 6px;
+}
+
+.load-more-row {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 14px;
+}
+
 .a ul,
 .a ol {
   margin: 2px 0 10px;
@@ -1520,6 +1549,11 @@ input[type="password"] {
   justify-content: center;
   padding: 20px;
   z-index: 100;
+}
+
+.comp > .modal-backdrop {
+  max-width: none;
+  margin: 0;
 }
 
 .modal-card {

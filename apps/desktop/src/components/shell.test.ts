@@ -9,7 +9,11 @@ import {
   isWorkspaceAppsInvalidationHint,
   shouldSkipRedundantInlineSync,
 } from "../App.tsx";
-import type { LocalModeStatus } from "../types.ts";
+import type {
+  LocalModeStatus,
+  ThreadSummary,
+  ThreadTurn,
+} from "../types.ts";
 import { AppViewport, formatOAuthHost } from "./AppViewport.tsx";
 import {
   PairWorkspaceModal,
@@ -21,6 +25,7 @@ import {
   buildWorkspaceOptions,
   type SidebarWorkspaceOption,
 } from "./Sidebar.tsx";
+import { ThreadCanvas, type ThreadCanvasProps } from "./ThreadCanvas.tsx";
 
 const SAMPLE_WORKSPACES: readonly SidebarWorkspaceOption[] = [
   {
@@ -549,5 +554,557 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(css, /\.win\.app-active\s+\.rb::after\s*\{[\s\S]*?display:\s*none/);
     assert.match(css, /\.brand-mark\s*\{[\s\S]*?width:\s*26px;[\s\S]*?height:\s*26px;[\s\S]*?border-radius:\s*6px;/);
     assert.match(css, /\.pop\.rail-ws\s*\{[\s\S]*?left:\s*54px;[\s\S]*?top:\s*10px;/);
+    assert.match(css, /\.comp\s*>\s*\.modal-backdrop\s*\{[\s\S]*?max-width:\s*none/);
+  });
+
+  it("ThreadCanvas SSR renders Starting/Working state, inline turn_failed, unknown_outcome without Retry, reasoning + live toolCalls, and disabled composer on PRINCIPAL_MISMATCH", () => {
+    const makeCanvasThread = (
+      overrides: Partial<ThreadSummary> = {},
+    ): ThreadSummary => ({
+      id: "th_ssr",
+      title: "SSR Thread",
+      workspaceConnectionId: "ws_north",
+      archivedAt: null,
+      pinned: false,
+      section: "default",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: { providerId: "codex" },
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "codex",
+      model: null,
+      lastSeq: 1,
+      lastReadSeq: 1,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+      ...overrides,
+    });
+
+    const baseProps = (
+      overrides: Partial<ThreadCanvasProps> = {},
+    ): ThreadCanvasProps => ({
+      workspaceName: "Northstar Studio",
+      workspaceId: "ws_north",
+      thread: makeCanvasThread(),
+      messages: [],
+      turns: [],
+      streamingDelta: null,
+      interactions: [],
+      queuedInputs: [],
+      records: [],
+      toolExecutions: [],
+      toolCalls: [],
+      rateLimitState: null,
+      principalMismatchError: null,
+      draftText: "",
+      scrollOffset: 0,
+      snapshotLoaded: true,
+      unreadCutoffSeq: null,
+      stagedAttachments: [],
+      contextRailOpen: false,
+      providers: [
+        {
+          id: "codex",
+          displayName: "Codex",
+          supportedProfiles: ["business", "code-execution"],
+          streaming: true,
+          durableResume: true,
+          cooperativeInterrupt: true,
+          steerWhileRunning: false,
+          compaction: false,
+          supportsMcpHttp: true,
+        },
+      ],
+      providerHealthById: {
+        codex: {
+          available: true,
+          version: "0.177.3",
+          binaryPath: "/usr/local/bin/codex",
+        },
+      },
+      grantedFolders: [],
+      operationsByKey: {},
+      onToggleContextRail: () => {},
+      onCreateThread: async () => {},
+      onSendTurn: async () => {},
+      onEnqueueFollowUp: async () => {},
+      onAddGrantedFolder: async () => null,
+      onInspectGitRepo: async () => ({
+        isGitRepo: false,
+        repoRoot: null,
+        currentBranch: null,
+        headSha: null,
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: [],
+      }),
+      onUpdateThreadEnvironment: async () => {},
+      onEditQueuedInput: async () => {},
+      onReorderQueuedInput: async () => {},
+      onCancelQueuedInput: async () => {},
+      onInterruptTurn: async () => {},
+      onResolveInteraction: async () => {},
+      onDraftChange: () => {},
+      onScrollOffsetChange: () => {},
+      onStageAttachment: async () => ({ threadId: "th_ssr" }),
+      onRemoveStagedAttachment: async () => {},
+      onOpenExternalUrl: () => {},
+      onOpenRecord: () => {},
+      onLoadFullMessage: async () => {},
+      ...overrides,
+    });
+
+    // 1. isRunning on empty turn renders Starting / Working state instead of .empty
+    const runningHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "running", activeTurnId: "t_run" }),
+          turns: [
+            {
+              id: "t_run",
+              threadId: "th_ssr",
+              providerSessionId: null,
+              turnSeq: 1,
+              status: "running",
+              principalKind: "human",
+              triggerKind: "user_message",
+              errorCode: null,
+              errorMessage: null,
+              rateLimitResetAt: null,
+              startedAt: "2026-12-18T00:00:00.000Z",
+              finishedAt: null,
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(runningHtml, /class="stream"/);
+    assert.match(runningHtml, /Starting \/ Working in Northstar Studio\.\.\./);
+    assert.equal(runningHtml.includes('class="empty"'), false);
+
+    // 2. Non-rate-limit turn_failed renders inline role="alert" error
+    const failedTurn: ThreadTurn = {
+      id: "t_fail",
+      threadId: "th_ssr",
+      providerSessionId: null,
+      turnSeq: 1,
+      status: "failed",
+      principalKind: "human",
+      triggerKind: "user_message",
+      errorCode: "PROTOCOL_ERROR",
+      errorMessage: "Driver process exited unexpectedly",
+      rateLimitResetAt: null,
+      startedAt: "2026-12-18T00:00:00.000Z",
+      finishedAt: "2026-12-18T00:00:01.000Z",
+    };
+    const failedHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "failed" }),
+          turns: [failedTurn],
+        }),
+      ),
+    );
+    assert.match(failedHtml, /role="alert"/);
+    assert.match(failedHtml, /Turn failed \(PROTOCOL_ERROR\)/);
+    assert.match(failedHtml, /Driver process exited unexpectedly/);
+    assert.equal(failedHtml.includes('class="empty"'), false);
+
+    // 3. unknown_outcome renders recovery card with toolExecutions and NO blind Retry button
+    const unknownHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "unknown_outcome" }),
+          turns: [
+            {
+              ...failedTurn,
+              id: "t_unk",
+              status: "unknown_outcome",
+              errorCode: null,
+              errorMessage: "Unverified external dispatch",
+            },
+          ],
+          toolExecutions: [
+            {
+              id: "te_unk_1",
+              threadId: "th_ssr",
+              turnId: "t_unk",
+              workspaceConnectionId: "ws_north",
+              canonicalAction: "crm.deal.update",
+              viaTool: "actions_run",
+              riskTier: "external_effect",
+              retryKey: "rk-unk-123",
+              inputSummary: { dealId: "deal_9" },
+              status: "unknown_outcome",
+              receipt: null,
+              errorMessage: "Upstream 502 after send",
+              actorKind: "user",
+              agentId: null,
+              runId: null,
+              createdAt: "2026-12-18T00:00:00.000Z",
+              updatedAt: "2026-12-18T00:00:01.000Z",
+            },
+          ],
+          records: [
+            {
+              threadId: "th_ssr",
+              workspaceId: "ws_north",
+              module: "crm",
+              entity: "deal",
+              recordId: "deal_9",
+              label: "Acme Deal",
+              createdAt: "2026-12-18T00:00:01.000Z",
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(unknownHtml, /role="alert"/);
+    assert.match(unknownHtml, /Crash recovery · uncertain outcome/);
+    assert.match(unknownHtml, /crm\.deal\.update/);
+    assert.match(unknownHtml, /rk-unk-123/);
+    assert.match(unknownHtml, /Upstream 502 after send/);
+    assert.match(unknownHtml, /Inspect deal: Acme Deal/);
+    assert.equal(/\bRetry\b/i.test(unknownHtml), false);
+
+    // 4. Reasoning renders in .reasoning-block separately from answer text, plus live toolCalls & truncated blob button
+    const reasoningHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "running", activeTurnId: "t_stream" }),
+          messages: [
+            {
+              id: "m_persisted",
+              threadId: "th_ssr",
+              turnId: "t_prev",
+              role: "assistant",
+              content: {
+                text: "Short preview...",
+                reasoning: "Persisted chain of thought",
+                truncated: true,
+                byteLen: 40000,
+              },
+              attachments: [],
+              blobPath: "/tmp/blob.txt",
+              seq: 1,
+              eventSeq: 2,
+              finalized: true,
+              createdAt: "2026-12-18T00:00:00.000Z",
+              updatedAt: "2026-12-18T00:00:00.000Z",
+            },
+          ],
+          toolCalls: [
+            {
+              toolCallId: "tc_live_1",
+              turnId: "t_stream",
+              providerSessionId: null,
+              toolName: "crm_deal_search",
+              canonicalAction: "crm.deal.search",
+              riskTier: "read",
+              inputSummary: { q: "Acme" },
+              status: "started",
+              seq: 5,
+              createdAt: "2026-12-18T00:00:02.000Z",
+              updatedAt: "2026-12-18T00:00:02.000Z",
+            },
+          ],
+          streamingDelta: {
+            turnId: "t_stream",
+            messageId: "m_stream",
+            reasoningText: "Live thinking step",
+            answerText: "Live answer chunk",
+          },
+        }),
+      ),
+    );
+    assert.match(reasoningHtml, /class="reasoning-block"/);
+    assert.match(reasoningHtml, /Persisted chain of thought/);
+    assert.match(reasoningHtml, /Live thinking step/);
+    assert.match(reasoningHtml, /Live answer chunk/);
+    assert.match(reasoningHtml, /Used 1 tool/);
+    assert.match(reasoningHtml, /crm\.deal\.search/);
+    assert.match(reasoningHtml, /Load full message/);
+
+    // 5. principalMismatchError disables composer controls and shows PRINCIPAL_MISMATCH alert
+    const revokedHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          draftText: "Should not send",
+          principalMismatchError:
+            "Thread belongs to a different workspace principal",
+        }),
+      ),
+    );
+    assert.match(revokedHtml, /Principal mismatch \(PRINCIPAL_MISMATCH\)/);
+    assert.match(
+      revokedHtml,
+      /Thread belongs to a different workspace principal/,
+    );
+    assert.match(revokedHtml, /<textarea[^>]*disabled=""/);
+    assert.match(
+      revokedHtml,
+      /<button[^>]*aria-label="Send"[^>]*disabled=""/,
+    );
+    assert.match(
+      revokedHtml,
+      /<button[^>]*aria-label="Attach file"[^>]*disabled=""/,
+    );
+
+    // 6. .modal-backdrop renders directly under <section className="main"> outside .comp (no createPortal)
+    const canvasSource = fs.readFileSync(
+      path.join(
+        path.dirname(new URL(import.meta.url).pathname),
+        "ThreadCanvas.tsx",
+      ),
+      "utf8",
+    );
+    assert.equal(canvasSource.includes("createPortal"), false);
+    const compCloseIdx = canvasSource.indexOf("{envModalOpen && (");
+    const sectionCloseIdx = canvasSource.lastIndexOf("</section>");
+    assert.ok(compCloseIdx > 0 && sectionCloseIdx > compCloseIdx);
+    const modalSlice = canvasSource.slice(compCloseIdx, sectionCloseIdx);
+    assert.match(modalSlice, /className="modal-backdrop"/);
+    const beforeModal = canvasSource.slice(
+      canvasSource.indexOf('<div className="comp"'),
+      compCloseIdx,
+    );
+    assert.equal(beforeModal.includes("modal-backdrop"), false);
+  });
+
+  it("Gate 2 regressions: ThreadCanvas renders Load full message for >32 KiB reasoning, hides stale failed turn while newer turn runs, and avoids duplicate bubble on mid-stream reconnect", () => {
+    const makeCanvasThread = (
+      overrides: Partial<ThreadSummary> = {},
+    ): ThreadSummary => ({
+      id: "th_ssr",
+      title: "SSR Thread",
+      workspaceConnectionId: "ws_north",
+      archivedAt: null,
+      pinned: false,
+      section: "default",
+      executionPolicy: {
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+        capabilityProfile: "business",
+      },
+      environmentKind: "workspace-only",
+      environmentConfig: { providerId: "codex" },
+      originKind: "user",
+      originRef: null,
+      scheduleId: null,
+      scheduleRunId: null,
+      agentRunId: null,
+      threadKey: null,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      status: "idle",
+      activeTurnId: null,
+      providerId: "codex",
+      model: null,
+      lastSeq: 1,
+      lastReadSeq: 1,
+      unreadCount: 0,
+      pendingInteractionCount: 0,
+      queuedInputCount: 0,
+      ...overrides,
+    });
+
+    const baseProps = (
+      overrides: Partial<ThreadCanvasProps> = {},
+    ): ThreadCanvasProps => ({
+      workspaceName: "Northstar Studio",
+      workspaceId: "ws_north",
+      thread: makeCanvasThread(),
+      messages: [],
+      turns: [],
+      streamingDelta: null,
+      interactions: [],
+      queuedInputs: [],
+      records: [],
+      toolExecutions: [],
+      toolCalls: [],
+      rateLimitState: null,
+      principalMismatchError: null,
+      draftText: "",
+      scrollOffset: 0,
+      snapshotLoaded: true,
+      unreadCutoffSeq: null,
+      stagedAttachments: [],
+      contextRailOpen: false,
+      providers: [],
+      providerHealthById: {},
+      grantedFolders: [],
+      operationsByKey: {},
+      onToggleContextRail: () => {},
+      onCreateThread: async () => {},
+      onSendTurn: async () => {},
+      onEnqueueFollowUp: async () => {},
+      onAddGrantedFolder: async () => null,
+      onInspectGitRepo: async () => ({
+        isGitRepo: false,
+        repoRoot: null,
+        currentBranch: null,
+        headSha: null,
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: [],
+      }),
+      onUpdateThreadEnvironment: async () => {},
+      onEditQueuedInput: async () => {},
+      onReorderQueuedInput: async () => {},
+      onCancelQueuedInput: async () => {},
+      onInterruptTurn: async () => {},
+      onResolveInteraction: async () => {},
+      onDraftChange: () => {},
+      onScrollOffsetChange: () => {},
+      onStageAttachment: async () => ({ threadId: "th_ssr" }),
+      onRemoveStagedAttachment: async () => {},
+      onOpenExternalUrl: () => {},
+      onOpenRecord: () => {},
+      onLoadFullMessage: async () => {},
+      ...overrides,
+    });
+
+    const failedTurn: ThreadTurn = {
+      id: "t_fail",
+      threadId: "th_ssr",
+      providerSessionId: null,
+      turnSeq: 1,
+      status: "failed",
+      principalKind: "human",
+      triggerKind: "user_message",
+      errorCode: "PROTOCOL_ERROR",
+      errorMessage: "Driver process exited unexpectedly",
+      rateLimitResetAt: null,
+      startedAt: "2026-12-18T00:00:00.000Z",
+      finishedAt: "2026-12-18T00:00:01.000Z",
+    };
+
+    // 7. Regression: >32 KiB reasoning with short answer (reasoningTruncated: true, truncated: undefined) still renders Load full message
+    const reasoningTruncatedHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          messages: [
+            {
+              id: "m_rtrunc",
+              threadId: "th_ssr",
+              turnId: "t_prev",
+              role: "assistant",
+              content: {
+                text: "Short answer",
+                reasoning: "R".repeat(4096),
+                reasoningPreview: "R".repeat(4096),
+                reasoningByteLen: 36864,
+                reasoningTruncated: true,
+              },
+              attachments: [],
+              blobPath: null,
+              seq: 1,
+              eventSeq: 2,
+              finalized: true,
+              createdAt: "2026-12-18T00:00:00.000Z",
+              updatedAt: "2026-12-18T00:00:00.000Z",
+            },
+          ],
+        }),
+      ),
+    );
+    assert.match(reasoningTruncatedHtml, /Load full message/);
+
+    // 8. Regression: stale failed Turn 1 does not render failure card while Turn 2 is running
+    const newerTurnRunningHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "running", activeTurnId: "t2" }),
+          turns: [
+            failedTurn,
+            {
+              id: "t2",
+              threadId: "th_ssr",
+              providerSessionId: null,
+              turnSeq: 2,
+              status: "running",
+              principalKind: "human",
+              triggerKind: "user_message",
+              errorCode: null,
+              errorMessage: null,
+              rateLimitResetAt: null,
+              startedAt: "2026-12-18T00:00:02.000Z",
+              finishedAt: null,
+            },
+          ],
+        }),
+      ),
+    );
+    assert.equal(
+      newerTurnRunningHtml.includes("Driver process exited unexpectedly"),
+      false,
+    );
+
+    // 9. Regression: mid-stream reconnect with unfinalized snapshot assistant message + streamingDelta renders a single assistant bubble
+    const midStreamReconnectHtml = renderToStaticMarkup(
+      createElement(
+        ThreadCanvas,
+        baseProps({
+          thread: makeCanvasThread({ status: "running", activeTurnId: "t_mid" }),
+          messages: [
+            {
+              id: "m_mid_a",
+              threadId: "th_ssr",
+              turnId: "t_mid",
+              role: "assistant",
+              content: { text: "Partial persisted" },
+              attachments: [],
+              blobPath: null,
+              seq: 1,
+              eventSeq: 2,
+              finalized: false,
+              createdAt: "2026-12-18T00:00:00.000Z",
+              updatedAt: "2026-12-18T00:00:00.000Z",
+            },
+          ],
+          streamingDelta: {
+            turnId: "t_mid",
+            messageId: "m_mid_a",
+            answerText: " + live delta",
+            reasoningText: "",
+          },
+        }),
+      ),
+    );
+    assert.equal(
+      (midStreamReconnectHtml.match(/<div class="a">/g) ?? []).length,
+      1,
+    );
   });
 });
