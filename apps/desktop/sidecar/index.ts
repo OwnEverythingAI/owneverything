@@ -13,6 +13,8 @@ import {
 } from "./local-runtime.ts";
 import {
   exchangeOAuthCode,
+  fetchDesktopEnabledApps,
+  mintDesktopHandoff,
   prepareOAuthPairing,
 } from "./oauth-client.ts";
 import { ProcessLedger } from "./process-ledger.ts";
@@ -1762,6 +1764,115 @@ async function main(): Promise<void> {
             codeVerifier: p.codeVerifier,
           });
           emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "workspace_mint_desktop_handoff": {
+          const p = (cmd.params ?? {}) as {
+            readonly workspaceId?: unknown;
+            readonly baseUrl?: unknown;
+            readonly token?: unknown;
+          };
+          const wsId =
+            typeof p.workspaceId === "string" && p.workspaceId.trim()
+              ? p.workspaceId.trim()
+              : null;
+          const regConn = wsId ? connectionRegistry?.getConnection(wsId) : null;
+          const regToken = wsId ? connectionRegistry?.getToken(wsId) : null;
+          const baseUrl =
+            typeof p.baseUrl === "string" && p.baseUrl.trim()
+              ? p.baseUrl.trim()
+              : regConn?.baseUrl ?? "";
+          const token =
+            typeof p.token === "string" && p.token.trim()
+              ? p.token.trim()
+              : regToken ?? "";
+          if (!baseUrl || !token) {
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: {
+                supported: false,
+                token: null,
+                exchangeUrl: null,
+                expiresInSeconds: null,
+                enabledApps: null,
+              },
+            });
+            break;
+          }
+          const result = await mintDesktopHandoff({
+            baseUrl,
+            token,
+          });
+          emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "workspace.enabledApps": {
+          const p = (cmd.params ?? {}) as {
+            readonly workspaceId?: unknown;
+          };
+          const wsId =
+            typeof p.workspaceId === "string" && p.workspaceId.trim()
+              ? p.workspaceId.trim()
+              : null;
+          if (!wsId) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "workspace.enabledApps requires workspaceId",
+            );
+          }
+          const conn = connectionRegistry?.getConnection(wsId) ?? null;
+          const token = connectionRegistry?.getToken(wsId) ?? null;
+          let enabledApps: readonly string[] | null = null;
+          if (conn && token) {
+            try {
+              const res = await fetchDesktopEnabledApps({
+                baseUrl: conn.baseUrl,
+                token,
+              });
+              if (res.supported && res.enabledApps) {
+                enabledApps = res.enabledApps;
+              }
+            } catch {
+              // Best-effort lookup; fall back below.
+            }
+            if (!enabledApps) {
+              const client = connectionRegistry?.getClient(wsId);
+              if (client) {
+                try {
+                  const apps = await client.callAction<
+                    Array<{ readonly id?: unknown; readonly enabled?: unknown }>
+                  >("workspace.app.list", {});
+                  if (Array.isArray(apps)) {
+                    const parsed = apps
+                      .filter(
+                        (row) =>
+                          row &&
+                          row.enabled === true &&
+                          typeof row.id === "string" &&
+                          /^[a-z][a-z0-9-]{0,79}$/.test(row.id),
+                      )
+                      .map((row) => row.id as string);
+                    if (parsed.length > 0) {
+                      enabledApps = parsed;
+                    }
+                  }
+                } catch {
+                  // Pre-v0.8.2 non-owner or offline: let frontend fall back cleanly.
+                }
+              }
+            }
+          }
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: {
+              workspaceId: wsId,
+              enabledApps,
+            },
+          });
           break;
         }
         case "shutdown": {

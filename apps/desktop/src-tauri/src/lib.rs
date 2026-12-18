@@ -12,10 +12,10 @@ use crate::binary_resolver::{
 };
 use crate::ipc_policy::{
     InlineWebviewBounds, WorkspaceNavigationPolicy, WorkspaceRouteTarget,
-    assert_main_cockpit_caller, build_workspace_target_url, is_allowed_remote_navigation,
-    normalize_local_origin, normalize_optional_https_origin, normalize_optional_https_origin_string,
-    normalize_paired_origin, validate_external_https_url, validate_inline_bounds,
-    validate_thread_rpc_method,
+    assert_main_cockpit_caller, build_desktop_handoff_url, build_workspace_target_url,
+    is_allowed_remote_navigation, normalize_local_origin, normalize_optional_https_origin,
+    normalize_optional_https_origin_string, normalize_paired_origin, validate_external_https_url,
+    validate_inline_bounds, validate_thread_rpc_method,
 };
 use crate::keychain::{
     ALLOWED_BYOK_PROVIDERS, KeyringTokenStore, SecretString, TokenStore, delete_byok_credential,
@@ -26,10 +26,10 @@ use crate::keychain::{
     set_paired_workspace_token, validate_allowed_byok_provider_id, validate_paired_workspace_id,
 };
 use crate::oauth::{
-    ActiveOAuthFlow, OAUTH_FLOW_TIMEOUT, OAUTH_WEBVIEW_LABEL_PREFIX, OAuthAutoResumeTracker,
-    OAuthCallbackOutcome, OAuthExchangeRequest, OAuthPairingStartResult, OAuthPairingStateEvent,
-    StartOAuthPairingInput, await_oauth_callback, build_oauth_authorize_url, generate_flow_id,
-    generate_pkce_pair, oauth_webview_label,
+    ActiveOAuthFlow, OAUTH_FLOW_TIMEOUT, OAUTH_WEBVIEW_LABEL_PREFIX, OAuthCallbackOutcome,
+    OAuthExchangeRequest, OAuthPairingStartResult, OAuthPairingStateEvent, StartOAuthPairingInput,
+    await_oauth_callback, build_oauth_authorize_url, generate_flow_id, generate_pkce_pair,
+    oauth_webview_label,
 };
 use crate::pg_supervisor::{
     DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
@@ -41,7 +41,7 @@ use crate::sidecar::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -60,6 +60,28 @@ use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
 const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
+const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
+  function mark(){
+    try {
+      if (document.documentElement) {
+        document.documentElement.dataset.oeDesktopEmbed = "1";
+      }
+    } catch (_) {}
+  }
+  function hideLegacyRail(){
+    try {
+      var rail = document.querySelector(".app-rail");
+      if (rail && window.getComputedStyle(rail).display !== "none") {
+        rail.style.setProperty("display", "none", "important");
+      }
+    } catch (_) {}
+  }
+  mark();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mark, { once: true });
+  }
+  window.addEventListener("load", function(){ mark(); hideLegacyRail(); }, { once: true });
+})();"#;
 const NOTIFICATION_THREAD_COOLDOWN: Duration = Duration::from_secs(10);
 const NOTIFICATION_APPROVAL_DEDUP_TTL: Duration = Duration::from_secs(300);
 const MAX_NOTIFICATION_DEDUP_ENTRIES: usize = 256;
@@ -883,6 +905,7 @@ pub struct AppState {
     tray_available: AtomicBool,
     oauth_flow: Mutex<Option<ActiveOAuthFlow>>,
     workspace_policies: Mutex<HashMap<String, Arc<Mutex<WorkspaceNavigationPolicy>>>>,
+    handed_off_workspaces: Mutex<HashSet<String>>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -1213,6 +1236,10 @@ async fn stop_local_mode_inner<R: tauri::Runtime>(
         rt.external_database_url = None;
     }
 
+    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
+        handed.remove("local");
+    }
+
     if let Some(app_handle) = app {
         close_workspace_child_webview(app_handle, state, LOCAL_WORKSPACE_WINDOW_LABEL);
     }
@@ -1269,6 +1296,13 @@ fn close_workspace_child_webview<R: tauri::Runtime>(
 ) {
     if let Ok(mut policies) = state.workspace_policies.lock() {
         policies.remove(label);
+    }
+    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
+        if label == LOCAL_WORKSPACE_WINDOW_LABEL {
+            handed.remove("local");
+        } else if let Some(ws_id) = label.strip_prefix("workspace-") {
+            handed.remove(ws_id);
+        }
     }
     if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
@@ -1340,6 +1374,7 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
     let nav_policy = Arc::clone(&policy);
     let load_policy = Arc::clone(&policy);
     let builder = WebviewBuilder::new(label, WebviewUrl::External(target_url))
+        .initialization_script(DESKTOP_EMBED_INIT_SCRIPT)
         .on_navigation(move |target| {
             nav_policy
                 .lock()
@@ -1423,6 +1458,10 @@ pub(crate) fn upsert_paired_workspace(
     }
     save_config(&state.config_path, &cfg)?;
 
+    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
+        handed.remove(&id);
+    }
+
     let sync = state
         .sync_states
         .lock()
@@ -1445,6 +1484,7 @@ fn emit_oauth_pairing_state<R: tauri::Runtime>(
     status: &str,
     flow_id: &str,
     base_url: &str,
+    authorize_url: Option<String>,
     workspace: Option<WorkspaceSummary>,
     error: Option<String>,
 ) {
@@ -1452,6 +1492,7 @@ fn emit_oauth_pairing_state<R: tauri::Runtime>(
         status: status.to_string(),
         flow_id: flow_id.to_string(),
         base_url: base_url.to_string(),
+        authorize_url,
         workspace,
         error,
     };
@@ -1500,7 +1541,15 @@ fn cancel_active_oauth_flow<R: tauri::Runtime>(
             let _ = wv.close();
         }
         if emit_event {
-            emit_oauth_pairing_state(app, "cancelled", &flow.flow_id, &flow.base_url, None, None);
+            emit_oauth_pairing_state(
+                app,
+                "cancelled",
+                &flow.flow_id,
+                &flow.base_url,
+                None,
+                None,
+                None,
+            );
         }
     } else if target_flow_id.is_none()
         && let Some(main_window) = app.get_window("main")
@@ -1513,7 +1562,87 @@ fn cancel_active_oauth_flow<R: tauri::Runtime>(
     }
 }
 
-fn set_inline_workspace_view_inner<R: tauri::Runtime>(
+async fn maybe_mint_desktop_handoff<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    workspace_id: &str,
+    paired_origin: &Url,
+    target_url: &Url,
+) -> Option<Url> {
+    let already_handed_off = state
+        .handed_off_workspaces
+        .lock()
+        .ok()
+        .is_some_and(|set| set.contains(workspace_id));
+    if already_handed_off {
+        return None;
+    }
+
+    let token_opt = if workspace_id == "local" {
+        get_local_personal_token(state.token_store.as_ref()).ok().flatten()
+    } else {
+        get_paired_workspace_token(state.token_store.as_ref(), workspace_id)
+            .ok()
+            .flatten()
+    };
+    let token = token_opt.filter(|t| !t.trim().is_empty())?;
+
+    if !state.sidecar.is_running().await {
+        return None;
+    }
+
+    let base_url = paired_origin.as_str().trim_end_matches('/');
+    let res = state
+        .sidecar
+        .send_command_with_timeout(
+            "workspace_mint_desktop_handoff",
+            serde_json::json!({
+                "workspaceId": workspace_id,
+                "baseUrl": base_url,
+                "token": token,
+            }),
+            Duration::from_secs(10),
+        )
+        .await
+        .ok()?;
+
+    if let Some(apps_val) = res.get("enabledApps").and_then(|v| v.as_array()) {
+        let apps: Vec<String> = apps_val
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        let _ = app.emit_to(
+            "main",
+            "desktop://workspace-apps",
+            serde_json::json!({
+                "workspaceId": workspace_id,
+                "enabledApps": apps,
+            }),
+        );
+    }
+
+    let supported = res
+        .get("supported")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !supported {
+        if let Ok(mut set) = state.handed_off_workspaces.lock() {
+            set.insert(workspace_id.to_string());
+        }
+        return None;
+    }
+
+    let handoff_token = res.get("token").and_then(|v| v.as_str())?;
+    let exchange_url = res.get("exchangeUrl").and_then(|v| v.as_str())?;
+    let handoff_url =
+        build_desktop_handoff_url(paired_origin, exchange_url, handoff_token, target_url).ok()?;
+    if let Ok(mut set) = state.handed_off_workspaces.lock() {
+        set.insert(workspace_id.to_string());
+    }
+    Some(handoff_url)
+}
+
+async fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     input: SetInlineWorkspaceViewInput,
@@ -1522,27 +1651,19 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
         .get_window("main")
         .ok_or_else(|| "Main cockpit window is not available".to_string())?;
 
-    let active_oauth_label = state
+    let has_active_oauth = state
         .oauth_flow
         .lock()
         .ok()
-        .and_then(|guard| guard.as_ref().map(|f| f.webview_label.clone()));
+        .is_some_and(|guard| guard.is_some());
 
-    if let Some(oauth_label) = active_oauth_label {
-        if !input.visible {
-            hide_workspace_child_webviews(&main_window, None);
-            return Ok(());
-        }
+    if has_active_oauth {
         if let Some(ref bounds) = input.bounds {
             validate_inline_bounds(bounds)?;
         }
-        hide_workspace_child_webviews(&main_window, Some(&oauth_label));
-        if let Some(oauth_wv) = app.get_webview(&oauth_label) {
-            if let Some(ref bounds) = input.bounds {
-                let _ = oauth_wv.set_bounds(logical_rect_from_bounds(bounds));
-            }
-            let _ = oauth_wv.show();
-        }
+        // System-browser OAuth keeps all child WebViews hidden so the main UI
+        // browser-sign-in card ("Open in browser" + "Copy sign-in link") stays visible.
+        hide_workspace_child_webviews(&main_window, None);
         return Ok(());
     }
 
@@ -1600,6 +1721,9 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     };
 
     let target_url = build_workspace_target_url(&paired_origin, input.route.as_ref())?;
+    let handoff_url =
+        maybe_mint_desktop_handoff(app, state, workspace_id, &paired_origin, &target_url).await;
+    let initial_or_nav_url = handoff_url.clone().unwrap_or_else(|| target_url.clone());
     let rect = logical_rect_from_bounds(bounds);
 
     hide_workspace_child_webviews(&main_window, Some(&label));
@@ -1615,8 +1739,8 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
             policy.oidc_origin = oidc_origin;
         }
         let _ = existing.set_bounds(rect);
-        if input.route.is_some() {
-            let _ = existing.navigate(target_url);
+        if handoff_url.is_some() || input.route.is_some() {
+            let _ = existing.navigate(initial_or_nav_url);
         }
         let _ = existing.show();
         return Ok(());
@@ -1625,7 +1749,7 @@ fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     let builder = build_workspace_child_webview(
         app,
         &label,
-        target_url,
+        initial_or_nav_url,
         paired_origin,
         console_origin,
         oidc_origin,
@@ -1727,21 +1851,22 @@ async fn desktop_open_workspace_window<R: tauri::Runtime>(
             route,
             bounds: Some(bounds),
         },
-    )?;
+    )
+    .await?;
     let _ = main_window.unminimize();
     let _ = main_window.show();
     Ok(())
 }
 
 #[tauri::command]
-fn desktop_set_inline_workspace_view<R: tauri::Runtime>(
+async fn desktop_set_inline_workspace_view<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     input: SetInlineWorkspaceViewInput,
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
-    set_inline_workspace_view_inner(&app, &state, input)
+    set_inline_workspace_view_inner(&app, &state, input).await
 }
 
 #[tauri::command]
@@ -1752,7 +1877,9 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
     input: StartOAuthPairingInput,
 ) -> Result<OAuthPairingStartResult, String> {
     assert_main_cockpit_caller(&webview)?;
-    validate_inline_bounds(&input.bounds)?;
+    if let Some(ref bounds) = input.bounds {
+        validate_inline_bounds(bounds)?;
+    }
     let origin = normalize_paired_origin(&input.base_url)?;
     let base_url = origin.as_str().trim_end_matches('/').to_string();
 
@@ -1781,8 +1908,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
             flow_id: flow_id.clone(),
             webview_label: webview_label.clone(),
             base_url: base_url.clone(),
+            authorize_url: None,
             cancel_tx,
         });
+    }
+
+    if let Some(main_window) = app.get_window("main") {
+        hide_workspace_child_webviews(&main_window, None);
     }
 
     let prepare_fut = state.sidecar.send_command_with_timeout(
@@ -1813,7 +1945,15 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
         Ok(val) => val,
         Err(err) => {
             clear_oauth_flow_if_matches(&state, &flow_id);
-            emit_oauth_pairing_state(&app, "error", &flow_id, &base_url, None, Some(err.clone()));
+            emit_oauth_pairing_state(
+                &app,
+                "error",
+                &flow_id,
+                &base_url,
+                None,
+                None,
+                Some(err.clone()),
+            );
             return Err(err);
         }
     };
@@ -1866,76 +2006,27 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
         &code_challenge,
         &pkce.state,
     )?;
+    let authorize_url_str = authorize_url.as_str().to_string();
 
-    let main_window = match app.get_window("main") {
-        Some(win) => win,
-        None => {
-            clear_oauth_flow_if_matches(&state, &flow_id);
-            return Err("Main cockpit window is not available".to_string());
-        }
-    };
-
-    hide_workspace_child_webviews(&main_window, None);
-
-    let policy = Arc::new(Mutex::new(WorkspaceNavigationPolicy::new(
-        origin.clone(),
-        normalize_optional_https_origin(console_origin_str.as_deref()),
-        normalize_optional_https_origin(oidc_origin_str.as_deref()),
-        Some(port),
-        true,
-    )));
-    let tracker = Arc::new(Mutex::new(OAuthAutoResumeTracker::new(
-        origin.clone(),
-        authorize_url.clone(),
-    )));
-
-    let nav_policy = Arc::clone(&policy);
-    let nav_tracker = Arc::clone(&tracker);
-    let load_tracker = Arc::clone(&tracker);
-    let load_state = Arc::clone(&state);
-    let load_flow_id = flow_id.clone();
-
-    let builder = WebviewBuilder::new(&webview_label, WebviewUrl::External(authorize_url))
-        .on_navigation(move |target| {
-            let allowed = nav_policy
-                .lock()
-                .map(|mut p| p.evaluate_navigation(target))
-                .unwrap_or(false);
-            if allowed && let Ok(mut tr) = nav_tracker.lock() {
-                tr.record_navigation_url(target);
-            }
-            allowed
-        })
-        .on_page_load(move |wv, payload| {
-            let is_finished = payload.event() == PageLoadEvent::Finished;
-            let resume_url = load_tracker
-                .lock()
-                .ok()
-                .and_then(|mut tr| tr.on_top_level_page_load(is_finished, payload.url()));
-            if let Some(target_url) = resume_url
-                && is_oauth_flow_active(&load_state, &load_flow_id)
-            {
-                let _ = wv.navigate(target_url);
-            }
-        });
-    let builder = attach_new_window_handler(builder, &app, &webview_label, origin);
-
-    if let Err(err) = main_window.add_child(
-        builder,
-        LogicalPosition::new(input.bounds.x, input.bounds.y),
-        LogicalSize::new(input.bounds.width, input.bounds.height),
-    ) {
-        clear_oauth_flow_if_matches(&state, &flow_id);
-        let msg = format!("Failed to attach OAuth sign-in WebView: {err}");
-        emit_oauth_pairing_state(&app, "error", &flow_id, &base_url, None, Some(msg.clone()));
-        return Err(msg);
+    if let Ok(mut guard) = state.oauth_flow.lock()
+        && let Some(active) = guard.as_mut()
+        && active.flow_id == flow_id
+    {
+        active.authorize_url = Some(authorize_url_str.clone());
     }
+
+    // Open sign-in in the user's system default browser (where existing cloud /
+    // SSO / passkey sessions live). Failure to launch is non-fatal because the
+    // Desktop UI also presents "Open in browser" and "Copy sign-in link".
+    #[cfg(not(test))]
+    let _ = open_url_in_os_browser(&authorize_url_str);
 
     let bg_app = app.clone();
     let bg_state = Arc::clone(&state);
     let bg_flow_id = flow_id.clone();
     let bg_base_url = base_url.clone();
     let bg_label = webview_label.clone();
+    let bg_authorize_url = authorize_url_str.clone();
 
     tauri::async_runtime::spawn(async move {
         let outcome =
@@ -1951,6 +2042,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
+                        Some(bg_authorize_url),
                         None,
                         Some("Sign-in timed out after 5 minutes".to_string()),
                     );
@@ -1966,6 +2058,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         &bg_base_url,
                         None,
                         None,
+                        None,
                     );
                 }
             }
@@ -1977,6 +2070,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
+                        Some(bg_authorize_url),
                         None,
                         Some(err),
                     );
@@ -1991,6 +2085,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                     "exchanging",
                     &bg_flow_id,
                     &bg_base_url,
+                    Some(bg_authorize_url.clone()),
                     None,
                     None,
                 );
@@ -2026,6 +2121,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                                 "error",
                                 &bg_flow_id,
                                 &bg_base_url,
+                                Some(bg_authorize_url),
                                 None,
                                 Some(err),
                             );
@@ -2047,6 +2143,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                             "error",
                             &bg_flow_id,
                             &bg_base_url,
+                            Some(bg_authorize_url),
                             None,
                             Some("OAuth token exchange did not return an oe_user_ token".to_string()),
                         );
@@ -2070,11 +2167,13 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         let _ = sync_sidecar(&bg_state).await;
                         if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
                             close_workspace_child_webview(&bg_app, &bg_state, &bg_label);
+                            restore_main_window(&bg_app);
                             emit_oauth_pairing_state(
                                 &bg_app,
                                 "completed",
                                 &bg_flow_id,
                                 &bg_base_url,
+                                None,
                                 Some(summary),
                                 None,
                             );
@@ -2088,6 +2187,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                                 "error",
                                 &bg_flow_id,
                                 &bg_base_url,
+                                Some(bg_authorize_url),
                                 None,
                                 Some(err),
                             );
@@ -2098,9 +2198,21 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
         }
     });
 
-    emit_oauth_pairing_state(&app, "awaiting_user", &flow_id, &base_url, None, None);
+    emit_oauth_pairing_state(
+        &app,
+        "awaiting_user",
+        &flow_id,
+        &base_url,
+        Some(authorize_url_str.clone()),
+        None,
+        None,
+    );
 
-    Ok(OAuthPairingStartResult { flow_id, base_url })
+    Ok(OAuthPairingStartResult {
+        flow_id,
+        base_url,
+        authorize_url: Some(authorize_url_str),
+    })
 }
 
 #[tauri::command]
@@ -2276,7 +2388,8 @@ async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
             route,
             bounds: Some(bounds),
         },
-    )?;
+    )
+    .await?;
     let _ = main_window.unminimize();
     let _ = main_window.show();
     Ok(())
@@ -2693,9 +2806,19 @@ async fn desktop_set_provider_overrides<R: tauri::Runtime>(
 #[tauri::command]
 async fn desktop_open_external_url<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
+    state: State<'_, Arc<AppState>>,
     url: String,
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
+    let matches_active_oauth = state
+        .oauth_flow
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|f| f.authorize_url.clone()))
+        .is_some_and(|active| active == url.trim());
+    if matches_active_oauth {
+        return open_url_in_os_browser(url.trim());
+    }
     let parsed = validate_external_https_url(&url)?;
     open_url_in_os_browser(parsed.as_str())
 }
@@ -3461,6 +3584,7 @@ pub fn run() {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
+            handed_off_workspaces: Mutex::new(HashSet::new()),
         });
         {
             let init_state = Arc::downgrade(&state);
@@ -3572,6 +3696,7 @@ pub fn run() {
                 tray_handles: Mutex::new(None),
                 oauth_flow: Mutex::new(None),
                 workspace_policies: Mutex::new(HashMap::new()),
+                handed_off_workspaces: Mutex::new(HashSet::new()),
             });
             {
                 let init_state = Arc::downgrade(&state);
@@ -3832,7 +3957,7 @@ mod tests {
     };
     use crate::pg_supervisor::{DesktopLifecycleAction, DesktopRunEventKind, PgSupervisor};
     use crate::sidecar::SidecarSupervisor;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
@@ -3906,6 +4031,7 @@ mod tests {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
+            handed_off_workspaces: Mutex::new(HashSet::new()),
         };
 
         let status = build_local_mode_status(&state);
@@ -3966,6 +4092,7 @@ mod tests {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
+            handed_off_workspaces: Mutex::new(HashSet::new()),
         })
     }
 
@@ -5293,8 +5420,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
-    #[test]
-    fn inline_workspace_view_attaches_and_respects_oauth_precedence() {
+    #[tokio::test]
+    async fn inline_workspace_view_attaches_and_respects_oauth_precedence() {
         use tauri::Manager;
 
         let temp_root = std::env::temp_dir().join(format!(
@@ -5354,28 +5481,22 @@ mod tests {
                 bounds: Some(bounds),
             },
         )
+        .await
         .unwrap();
 
         let ws_label = super::workspace_window_label(&ws.id);
         assert!(app.get_webview(&ws_label).is_some());
 
-        // Active OAuth child webview takes precedence over workspace switch until cancelled
+        // Active system-browser OAuth flow hides workspace child webviews until cancelled
         let oauth_label = crate::oauth::oauth_webview_label("flowabc123");
         let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
-        main_window
-            .add_child(
-                tauri::webview::WebviewBuilder::new(
-                    &oauth_label,
-                    tauri::WebviewUrl::External("https://workspace.example.com/login".parse().unwrap()),
-                ),
-                tauri::LogicalPosition::new(48.0, 44.0),
-                tauri::LogicalSize::new(1172.0, 776.0),
-            )
-            .unwrap();
         *state.oauth_flow.lock().unwrap() = Some(crate::oauth::ActiveOAuthFlow {
             flow_id: "flowabc123".to_string(),
             webview_label: oauth_label.clone(),
             base_url: "https://workspace.example.com".to_string(),
+            authorize_url: Some(
+                "https://workspace.example.com/api/mcp/oauth/authorize?client_id=c1".to_string(),
+            ),
             cancel_tx,
         });
 
@@ -5389,6 +5510,7 @@ mod tests {
                 bounds: None,
             },
         )
+        .await
         .unwrap();
         super::set_inline_workspace_view_inner(
             app.handle(),
@@ -5405,8 +5527,9 @@ mod tests {
                 }),
             },
         )
+        .await
         .unwrap();
-        assert!(app.get_webview(&oauth_label).is_some());
+        assert!(app.get_webview(&oauth_label).is_none());
 
         super::cancel_active_oauth_flow(app.handle(), &state, None, false);
         assert!(state.oauth_flow.lock().unwrap().is_none());
@@ -5414,8 +5537,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
-    #[test]
-    fn inline_workspace_view_succeeds_while_oauth_flow_is_preparing_without_webview() {
+    #[tokio::test]
+    async fn inline_workspace_view_succeeds_while_oauth_flow_is_preparing_without_webview() {
         use tauri::Manager;
 
         let temp_root = std::env::temp_dir().join(format!(
@@ -5452,6 +5575,7 @@ mod tests {
             flow_id: "preparingflow1".to_string(),
             webview_label: oauth_label.clone(),
             base_url: "https://workspace.example.com".to_string(),
+            authorize_url: None,
             cancel_tx,
         });
         assert!(app.get_webview(&oauth_label).is_none());
@@ -5472,6 +5596,7 @@ mod tests {
                 }),
             },
         )
+        .await
         .unwrap();
 
         // visible=false while preparing must also return Ok(()).
@@ -5485,6 +5610,7 @@ mod tests {
                 bounds: None,
             },
         )
+        .await
         .unwrap();
 
         // Invalid bounds must still be rejected.
@@ -5504,6 +5630,7 @@ mod tests {
                     }),
                 },
             )
+            .await
             .is_err()
         );
 

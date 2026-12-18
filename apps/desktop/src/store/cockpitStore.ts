@@ -56,6 +56,7 @@ import {
   type TrayActionPayload,
   type WorktreeInspection,
   type WorkspaceConnection,
+  type WorkspaceEnabledAppsEvent,
   type WorkspaceRouteTarget,
   type WorkspaceSummary,
   type WorkspaceSyncStateEvent,
@@ -242,6 +243,8 @@ export interface CockpitState {
 
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly activeInlineView: InlineView;
+  readonly activeAppModule: string;
+  readonly enabledAppsByWorkspace: Readonly<Record<string, readonly string[]>>;
   readonly oauthFlow: OAuthFlowState | null;
   readonly pendingAppRoute: PendingAppRoute | null;
   readonly contextRailOpenByThread: Readonly<Record<string, boolean>>;
@@ -405,6 +408,8 @@ function createInitialState(): CockpitState {
     stagedAttachmentsByThread: {},
     operationsByKey: {},
     activeInlineView: "threads",
+    activeAppModule: "home",
+    enabledAppsByWorkspace: {},
     oauthFlow: null,
     pendingAppRoute: null,
     contextRailOpenByThread: {},
@@ -1281,6 +1286,53 @@ export function createCockpitStore(
       setState((prev) => ({ ...prev, activeInlineView: view }));
     },
 
+    selectAppModule(module: string) {
+      const normalized = module === "docs" ? "documents" : module.trim() || "home";
+      const wsId =
+        state.activeWorkspaceId ?? state.workspaceOrder[0] ?? "local";
+      setState((prev) => ({
+        ...prev,
+        activeInlineView: "app",
+        activeAppModule: normalized,
+        pendingAppRoute: {
+          workspaceId: wsId,
+          route: { module: normalized },
+        },
+      }));
+    },
+
+    applyWorkspaceAppsEvent(ev: WorkspaceEnabledAppsEvent) {
+      if (!ev?.workspaceId || !Array.isArray(ev.enabledApps)) return;
+      setState((prev) => ({
+        ...prev,
+        enabledAppsByWorkspace: {
+          ...prev.enabledAppsByWorkspace,
+          [ev.workspaceId]: ev.enabledApps,
+        },
+      }));
+    },
+
+    async refreshWorkspaceEnabledApps(workspaceId: string): Promise<void> {
+      if (!transport.isTauri() || !workspaceId) return;
+      try {
+        const res = await transport.threadRpc<{
+          workspaceId?: string;
+          enabledApps?: readonly string[] | null;
+        }>("workspace.enabledApps", { workspaceId });
+        if (Array.isArray(res?.enabledApps)) {
+          setState((prev) => ({
+            ...prev,
+            enabledAppsByWorkspace: {
+              ...prev.enabledAppsByWorkspace,
+              [workspaceId]: res.enabledApps!,
+            },
+          }));
+        }
+      } catch {
+        // Non-fatal: rail gracefully falls back to starter modules.
+      }
+    },
+
     setContextRailOpen(threadId: string, open: boolean) {
       setState((prev) => {
         const existingVs = prev.viewStateByThread[threadId];
@@ -1382,6 +1434,7 @@ export function createCockpitStore(
         if (wsId) {
           await actions.refreshThreads(wsId);
           await actions.refreshOperationalLists(wsId);
+          void actions.refreshWorkspaceEnabledApps(wsId);
         } else {
           await actions.refreshOperationalLists();
         }
@@ -1571,6 +1624,9 @@ export function createCockpitStore(
           )
         ) {
           actions.clearSearch();
+        }
+        if (state.activeWorkspaceId) {
+          void actions.refreshWorkspaceEnabledApps(state.activeWorkspaceId);
         }
       });
     },
@@ -2040,8 +2096,12 @@ export function createCockpitStore(
       setState((prev) => ({
         ...prev,
         ...applyWorkspaceSwitchSlice(prev, workspaceId),
+        ...(prev.activeWorkspaceId !== workspaceId
+          ? { activeAppModule: "home" }
+          : {}),
       }));
       if (transport.isTauri()) {
+        void actions.refreshWorkspaceEnabledApps(workspaceId);
         await Promise.all([
           actions.refreshThreads(workspaceId),
           actions.refreshOperationalLists(workspaceId),
@@ -3138,10 +3198,13 @@ export function createCockpitStore(
           workspaceSwitchSeq += 1;
           operationalListRequestSeq += 1;
         }
+        const normalizedMod =
+          route?.module === "docs" ? "documents" : (route?.module ?? "home");
         setState((prev) => ({
           ...prev,
           ...applyWorkspaceSwitchSlice(prev, workspaceId),
           activeInlineView: "app",
+          activeAppModule: normalizedMod,
           pendingAppRoute: {
             workspaceId,
             ...(route ? { route } : {}),
@@ -3151,6 +3214,7 @@ export function createCockpitStore(
           void Promise.allSettled([
             actions.refreshThreads(workspaceId),
             actions.refreshOperationalLists(workspaceId),
+            actions.refreshWorkspaceEnabledApps(workspaceId),
           ]);
         }
         return;
@@ -3199,7 +3263,7 @@ export function createCockpitStore(
       }));
     },
 
-    async launchOAuthPairing(bounds: InlineWebviewBounds): Promise<void> {
+    async launchOAuthPairing(bounds?: InlineWebviewBounds): Promise<void> {
       const flow = state.oauthFlow;
       if (!flow || flow.status !== "preparing" || flow.flowId || oauthStartInFlight) {
         return;
@@ -3225,7 +3289,7 @@ export function createCockpitStore(
         const res = await transport.startOAuthPairing({
           baseUrl: flow.baseUrl,
           ...(flow.name ? { name: flow.name } : {}),
-          bounds,
+          ...(bounds ? { bounds } : {}),
         });
         if (gen !== oauthGeneration || !state.oauthFlow) {
           return;
@@ -3236,8 +3300,14 @@ export function createCockpitStore(
             ...prev,
             oauthFlow: {
               ...prev.oauthFlow,
+              status:
+                prev.oauthFlow.status === "preparing"
+                  ? "awaiting_user"
+                  : prev.oauthFlow.status,
               flowId: prev.oauthFlow.flowId ?? res.flowId,
               baseUrl: res.baseUrl || prev.oauthFlow.baseUrl,
+              authorizeUrl:
+                res.authorizeUrl ?? prev.oauthFlow.authorizeUrl ?? null,
             },
           };
         });
@@ -3291,6 +3361,8 @@ export function createCockpitStore(
                   status: nextStatus,
                   flowId: event.flowId,
                   baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
+                  authorizeUrl:
+                    event.authorizeUrl ?? prev.oauthFlow.authorizeUrl ?? null,
                   ...(prev.oauthFlow.name ? { name: prev.oauthFlow.name } : {}),
                 },
               }
@@ -3318,6 +3390,8 @@ export function createCockpitStore(
                   status: "error",
                   flowId: event.flowId,
                   baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
+                  authorizeUrl:
+                    event.authorizeUrl ?? prev.oauthFlow.authorizeUrl ?? null,
                   ...(prev.oauthFlow.name ? { name: prev.oauthFlow.name } : {}),
                   error: event.error ?? "Sign-in failed",
                 },
@@ -3335,6 +3409,7 @@ export function createCockpitStore(
           ...prev,
           oauthFlow: null,
           activeInlineView: "app",
+          activeAppModule: "home",
           pendingAppRoute: null,
           ...(ws
             ? {
@@ -3357,6 +3432,7 @@ export function createCockpitStore(
           await Promise.allSettled([
             actions.refreshThreads(ws.id),
             actions.refreshOperationalLists(ws.id),
+            actions.refreshWorkspaceEnabledApps(ws.id),
           ]);
         }
       }

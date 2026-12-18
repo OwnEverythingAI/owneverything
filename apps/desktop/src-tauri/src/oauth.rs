@@ -22,7 +22,8 @@ pub struct StartOAuthPairingInput {
     pub base_url: String,
     #[serde(default)]
     pub name: Option<String>,
-    pub bounds: InlineWebviewBounds,
+    #[serde(default)]
+    pub bounds: Option<InlineWebviewBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct StartOAuthPairingInput {
 pub struct OAuthPairingStartResult {
     pub flow_id: String,
     pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub struct OAuthPairingStateEvent<W = crate::WorkspaceSummary> {
     pub status: String,
     pub flow_id: String,
     pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<W>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -96,6 +101,7 @@ pub struct ActiveOAuthFlow {
     pub flow_id: String,
     pub webview_label: String,
     pub base_url: String,
+    pub authorize_url: Option<String>,
     pub cancel_tx: watch::Sender<bool>,
 }
 
@@ -105,6 +111,10 @@ impl fmt::Debug for ActiveOAuthFlow {
             .field("flow_id", &self.flow_id)
             .field("webview_label", &self.webview_label)
             .field("base_url", &self.base_url)
+            .field(
+                "authorize_url",
+                &self.authorize_url.as_ref().map(|_| "[PRESENT]"),
+            )
             .finish()
     }
 }
@@ -171,6 +181,7 @@ pub fn build_oauth_authorize_url(
     Ok(url)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct OAuthAutoResumeTracker {
     pub paired_origin: Url,
@@ -179,6 +190,7 @@ pub struct OAuthAutoResumeTracker {
     pub auto_resumed_oauth: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl OAuthAutoResumeTracker {
     pub fn new(paired_origin: Url, authorize_url: Url) -> Self {
         Self {
@@ -416,7 +428,7 @@ async fn handle_callback_connection(
             &format_html_response(
                 "200 OK",
                 "Sign-in complete",
-                "Sign-in complete — connecting workspace...",
+                "Sign-in complete — you can close this tab and return to OwnEverything Desktop.",
             ),
         )
         .await;

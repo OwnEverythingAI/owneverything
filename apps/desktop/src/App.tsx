@@ -39,6 +39,7 @@ import type {
   SidecarStatusEvent,
   ThreadSummary,
   TrayActionPayload,
+  WorkspaceEnabledAppsEvent,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
@@ -57,31 +58,10 @@ export function computeInlineWebviewSyncInput(params: {
   if (
     params.activeInlineView !== "app" ||
     params.overlayActive ||
-    (params.activeWorkspaceId === "local" &&
-      !params.localRunning &&
-      !params.oauthFlow)
+    params.oauthFlow !== null ||
+    (params.activeWorkspaceId === "local" && !params.localRunning)
   ) {
     return { input: { visible: false }, consumePendingRoute: false };
-  }
-
-  if (params.oauthFlow) {
-    if (
-      params.oauthFlow.status !== "awaiting_user" &&
-      params.oauthFlow.status !== "exchanging"
-    ) {
-      return { input: { visible: false }, consumePendingRoute: false };
-    }
-    if (
-      !params.appBounds ||
-      params.appBounds.width < 1 ||
-      params.appBounds.height < 1
-    ) {
-      return { input: null, consumePendingRoute: false };
-    }
-    return {
-      input: { visible: true, bounds: params.appBounds },
-      consumePendingRoute: false,
-    };
   }
 
   if (
@@ -211,6 +191,13 @@ export function App() {
         (payload) => {
           if (!active) return;
           void cockpitStore.applyOAuthPairingState(payload);
+        },
+      ),
+      desktopIpc.listen<WorkspaceEnabledAppsEvent>(
+        "desktop://workspace-apps",
+        (payload) => {
+          if (!active) return;
+          cockpitStore.applyWorkspaceAppsEvent(payload);
         },
       ),
     ]).then((fns) => {
@@ -391,8 +378,16 @@ export function App() {
     [],
   );
 
-  const handleLaunchOAuth = useCallback((bounds: InlineWebviewBounds) => {
+  const handleLaunchOAuth = useCallback((bounds?: InlineWebviewBounds) => {
     void cockpitStore.launchOAuthPairing(bounds);
+  }, []);
+
+  const handleOpenOAuthInBrowser = useCallback((url: string) => {
+    void cockpitStore.openExternalUrl(url).catch((err) => {
+      cockpitStore.showToast(
+        err instanceof Error ? err.message : "Could not open browser",
+      );
+    });
   }, []);
 
   const handleCancelOAuth = useCallback(() => {
@@ -428,6 +423,8 @@ export function App() {
         <div className="lbody">
           <Rail
             activeInlineView={state.activeInlineView}
+            activeAppModule={state.activeAppModule}
+            enabledApps={state.enabledAppsByWorkspace[activeWorkspaceId] ?? null}
             pendingApprovalsCount={pendingApprovalsCount}
             workspaces={workspaceOptions}
             activeWorkspaceId={activeWorkspaceId}
@@ -443,6 +440,10 @@ export function App() {
             onSelectInlineView={(view) => {
               setSubNavIndex(0);
               cockpitStore.setInlineView(view);
+            }}
+            onSelectAppModule={(mod) => {
+              setSubNavIndex(0);
+              cockpitStore.selectAppModule(mod);
             }}
           />
           {state.activeInlineView !== "app" && (
@@ -475,6 +476,10 @@ export function App() {
               }
               subNavIndex={subNavIndex}
               onSelectSubNav={setSubNavIndex}
+              onSelectInlineView={(view) => {
+                setSubNavIndex(0);
+                cockpitStore.setInlineView(view);
+              }}
             />
           )}
         </div>
@@ -797,6 +802,7 @@ export function App() {
           oauthFlow={state.oauthFlow}
           onBoundsChange={setAppBounds}
           onLaunchOAuth={handleLaunchOAuth}
+          onOpenOAuthInBrowser={handleOpenOAuthInBrowser}
           onCancelOAuth={handleCancelOAuth}
           onPasteTokenManually={handlePasteTokenManually}
           onStartLocal={() => void cockpitStore.startLocalMode()}

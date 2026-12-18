@@ -3130,15 +3130,27 @@ describe("cockpitStore", () => {
         status: "awaiting_user",
         flowId: "flow_other",
         baseUrl: "https://evil.example.com",
+        authorizeUrl: "https://evil.example.com/authorize",
       });
-      assert.equal(store.getSnapshot().oauthFlow?.status, "preparing");
+      assert.equal(store.getSnapshot().oauthFlow?.flowId, "flow_1");
+      assert.equal(
+        store.getSnapshot().oauthFlow?.baseUrl,
+        "https://workspace.example.com",
+      );
+      assert.equal(store.getSnapshot().oauthFlow?.status, "awaiting_user");
 
       await store.applyOAuthPairingState({
         status: "awaiting_user",
         flowId: "flow_1",
         baseUrl: "https://workspace.example.com",
+        authorizeUrl:
+          "https://workspace.example.com/api/mcp/oauth/authorize?client_id=c1",
       });
       assert.equal(store.getSnapshot().oauthFlow?.status, "awaiting_user");
+      assert.equal(
+        store.getSnapshot().oauthFlow?.authorizeUrl,
+        "https://workspace.example.com/api/mcp/oauth/authorize?client_id=c1",
+      );
 
       await store.applyOAuthPairingState({
         status: "exchanging",
@@ -3166,10 +3178,30 @@ describe("cockpitStore", () => {
 
       assert.equal(store.getSnapshot().oauthFlow, null);
       assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeAppModule, "home");
       assert.equal(store.getSnapshot().activeWorkspaceId, "ws_new");
       assert.equal(store.getSnapshot().workspacesById["ws_new"]?.name, "Northstar");
       assert.ok(rpcMethods.includes("connection.list"));
       assert.ok(rpcMethods.includes("thread.list"));
+
+      // Single-rail module selection & enabledApps updates
+      store.applyWorkspaceAppsEvent({
+        workspaceId: "ws_new",
+        enabledApps: ["projects", "documents", "crm", "inbox"],
+      });
+      assert.deepEqual(store.getSnapshot().enabledAppsByWorkspace["ws_new"], [
+        "projects",
+        "documents",
+        "crm",
+        "inbox",
+      ]);
+      store.selectAppModule("crm");
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeAppModule, "crm");
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_new",
+        route: { module: "crm" },
+      });
 
       // Error and cancellation transitions
       store.beginOAuthPairing("https://workspace.example.com");

@@ -41,6 +41,33 @@ export interface ExchangeOAuthCodeResult {
   readonly scope: string;
 }
 
+export interface MintDesktopHandoffParams {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface MintDesktopHandoffResult {
+  readonly supported: boolean;
+  readonly token: string | null;
+  readonly exchangeUrl: string | null;
+  readonly expiresInSeconds: number | null;
+  readonly enabledApps: readonly string[] | null;
+}
+
+export interface FetchDesktopEnabledAppsParams {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface FetchDesktopEnabledAppsResult {
+  readonly supported: boolean;
+  readonly enabledApps: readonly string[] | null;
+}
+
 function isLoopbackHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
   return (
@@ -559,5 +586,146 @@ export async function exchangeOAuthCode(
     accessToken,
     tokenType,
     scope,
+  };
+}
+
+const VALID_APP_SLUG_RE = /^[a-z][a-z0-9-]{0,79}$/;
+
+function parseEnabledApps(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!VALID_APP_SLUG_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export async function mintDesktopHandoff(
+  params: MintDesktopHandoffParams,
+): Promise<MintDesktopHandoffResult> {
+  const origin = normalizeOAuthBaseUrl(params.baseUrl);
+  const token = requireNonEmptyString(params.token, "token");
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+
+  const res = await fetchStrictNoRedirect(
+    fetchFn,
+    `${origin}/api/auth/desktop/handoff`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      signal: combinedSignal(TOKEN_TIMEOUT_MS, params.signal),
+    },
+  );
+
+  if (res.status === 404 || res.status === 405) {
+    return {
+      supported: false,
+      token: null,
+      exchangeUrl: null,
+      expiresInSeconds: null,
+      enabledApps: null,
+    };
+  }
+
+  const text = await readBoundedText(res, MAX_JSON_BYTES);
+  const json = parseJsonObject(text);
+
+  if (!res.ok) {
+    throw new Error(
+      extractOAuthErrorMessage(
+        json,
+        `Desktop session handoff failed with HTTP ${res.status}`,
+      ),
+    );
+  }
+
+  const handoffToken =
+    json && typeof json["token"] === "string" ? json["token"].trim() : "";
+  if (!handoffToken) {
+    throw new Error("Desktop handoff endpoint did not return a token");
+  }
+
+  const rawExchangeUrl =
+    json && typeof json["exchangeUrl"] === "string"
+      ? json["exchangeUrl"].trim()
+      : `${origin}/api/auth/desktop/handoff`;
+  let parsedExchange: URL;
+  try {
+    parsedExchange = new URL(rawExchangeUrl);
+  } catch {
+    throw new Error("Desktop handoff endpoint returned an invalid exchangeUrl");
+  }
+  if (
+    parsedExchange.origin !== origin ||
+    parsedExchange.pathname !== "/api/auth/desktop/handoff" ||
+    parsedExchange.username !== "" ||
+    parsedExchange.password !== ""
+  ) {
+    throw new Error(
+      "Desktop handoff exchangeUrl must match the workspace origin and handoff path",
+    );
+  }
+
+  const rawExpires = json?.["expiresInSeconds"];
+  const expiresInSeconds =
+    typeof rawExpires === "number" && Number.isFinite(rawExpires) && rawExpires > 0
+      ? Math.min(Math.floor(rawExpires), 300)
+      : 60;
+
+  return {
+    supported: true,
+    token: handoffToken,
+    exchangeUrl: `${parsedExchange.origin}${parsedExchange.pathname}`,
+    expiresInSeconds,
+    enabledApps: parseEnabledApps(json?.["enabledApps"]),
+  };
+}
+
+export async function fetchDesktopEnabledApps(
+  params: FetchDesktopEnabledAppsParams,
+): Promise<FetchDesktopEnabledAppsResult> {
+  const origin = normalizeOAuthBaseUrl(params.baseUrl);
+  const token = requireNonEmptyString(params.token, "token");
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+
+  const res = await fetchStrictNoRedirect(
+    fetchFn,
+    `${origin}/api/auth/desktop/apps`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.signal),
+    },
+  );
+
+  if (res.status === 404 || res.status === 405) {
+    return { supported: false, enabledApps: null };
+  }
+
+  const text = await readBoundedText(res, MAX_JSON_BYTES);
+  const json = parseJsonObject(text);
+  if (!res.ok) {
+    throw new Error(
+      extractOAuthErrorMessage(
+        json,
+        `Desktop apps lookup failed with HTTP ${res.status}`,
+      ),
+    );
+  }
+
+  return {
+    supported: true,
+    enabledApps: parseEnabledApps(json?.["enabledApps"]),
   };
 }

@@ -58,16 +58,19 @@ const RUNNING_LOCAL: LocalModeStatus = {
   nodeRunning: true,
 };
 
-describe("Option A Desktop Shell", () => {
-  it("renders Option A rail with O workspace switcher, App item, native titles, and zero legacy module icons", () => {
+describe("True Single-Rail Desktop Shell", () => {
+  it("renders unified single rail with O workspace switcher, Threads, Home, dynamic enabled app modules, host modules, and bottom Settings", () => {
     const html = renderToStaticMarkup(
       createElement(Rail, {
         activeInlineView: "app",
+        activeAppModule: "projects",
+        enabledApps: ["projects", "documents", "crm", "inbox"],
         pendingApprovalsCount: 3,
         workspaces: SAMPLE_WORKSPACES,
         activeWorkspaceId: "ws_north",
         workspaceMenuOpen: false,
         onSelectInlineView: () => {},
+        onSelectAppModule: () => {},
       }),
     );
 
@@ -75,30 +78,24 @@ describe("Option A Desktop Shell", () => {
     assert.equal(html.includes("brand-status-dot"), false);
     assert.match(html, /data-tip="Threads"/);
     assert.match(html, /title="Threads"/);
-    assert.match(html, /data-tip="App"/);
-    assert.match(html, /title="App"/);
-    assert.match(html, /class="rb on"[^>]*data-tip="App"/);
+    assert.match(html, /class="rail-nav"/);
+    assert.match(html, /data-tip="Home"/);
+    assert.match(html, /class="rb on"[^>]*data-tip="Projects"/);
+    assert.match(html, /data-tip="Documents"/);
+    assert.match(html, /data-tip="CRM"/);
+    assert.match(html, /data-tip="Inbox"/);
+    // Disabled modules are filtered out
+    assert.equal(html.includes('data-tip="Billing"'), false);
+    assert.equal(html.includes('data-tip="Outbound"'), false);
+    assert.equal(html.includes('data-tip="App"'), false);
+    // Host modules + pending approvals dot
     assert.match(html, /data-tip="Approvals"/);
     assert.match(html, /class="dot"/);
-    assert.match(html, /data-tip="Automations"/);
+    assert.match(html, /data-tip="App Catalog"/);
+    assert.match(html, /data-tip="Notifications"/);
+    assert.match(html, /data-tip="Audit Log"/);
+    assert.match(html, /data-tip="Team &amp; Access"/);
     assert.match(html, /data-tip="Settings"/);
-    assert.match(html, /class="grow"/);
-
-    // Hardcoded workspace modules must not appear in the Option A rail.
-    for (const removed of [
-      "CRM",
-      "Projects",
-      "Support",
-      "Inbox",
-      "Documents",
-      "Business Memory",
-    ]) {
-      assert.equal(
-        html.includes(`data-tip="${removed}"`),
-        false,
-        `Legacy rail module ${removed} must be removed`,
-      );
-    }
   });
 
   it("renders status dot on O switcher when active workspace is offline/auth_required/revoked and opens Workspace Switcher Popover", () => {
@@ -182,7 +179,7 @@ describe("Option A Desktop Shell", () => {
     assert.equal(built[1]?.id, "local");
   });
 
-  it("renders AppViewport OAuth top bar and stopped Local Mode Launch CTA cleanly", () => {
+  it("renders AppViewport system-browser OAuth card with Open in browser + Copy sign-in link and stopped Local Mode Launch CTA", () => {
     assert.equal(
       formatOAuthHost("https://northstar.owneverything.cloud"),
       "northstar.owneverything.cloud",
@@ -198,19 +195,21 @@ describe("Option A Desktop Shell", () => {
           status: "awaiting_user",
           flowId: "flow_1",
           baseUrl: "https://northstar.owneverything.cloud",
+          authorizeUrl:
+            "https://northstar.owneverything.cloud/api/mcp/oauth/authorize?client_id=c1",
         },
         onBoundsChange: () => {},
         onLaunchOAuth: () => {},
+        onOpenOAuthInBrowser: () => {},
         onCancelOAuth: () => {},
         onPasteTokenManually: () => {},
         onStartLocal: () => {},
       }),
     );
-    assert.match(oauthHtml, /class="app-oauth-bar "/);
-    assert.match(
-      oauthHtml,
-      /Signing in to northstar\.owneverything\.cloud\.\.\./,
-    );
+    assert.match(oauthHtml, /class="card app-oauth-card "/);
+    assert.match(oauthHtml, /Sign in to northstar\.owneverything\.cloud/);
+    assert.match(oauthHtml, /Open in browser/);
+    assert.match(oauthHtml, /Copy sign-in link/);
     assert.match(oauthHtml, /Paste token manually/);
     assert.match(oauthHtml, /Cancel/);
     assert.equal(oauthHtml.includes("Launch Local Workspace"), false);
@@ -395,7 +394,8 @@ describe("Option A Desktop Shell", () => {
       },
     );
 
-    // 6. Active OAuth flow (awaiting_user / exchanging) -> visible: true with OAuth bounds (no workspaceId override)
+    // 6. Active system-browser OAuth flow keeps child WebViews hidden so the
+    //    "Open in browser" + "Copy sign-in link" card remains visible and clickable.
     assert.deepEqual(
       computeInlineWebviewSyncInput({
         activeInlineView: "app",
@@ -405,18 +405,14 @@ describe("Option A Desktop Shell", () => {
           status: "awaiting_user",
           flowId: "flow_1",
           baseUrl: "https://northstar.owneverything.cloud",
+          authorizeUrl:
+            "https://northstar.owneverything.cloud/api/mcp/oauth/authorize?client_id=c1",
         },
         localRunning: false,
         pendingAppRoute: null,
-        appBounds: { x: 48, y: 44, width: 960, height: 676 },
+        appBounds: { x: 48, y: 0, width: 960, height: 720 },
       }),
-      {
-        input: {
-          visible: true,
-          bounds: { x: 48, y: 44, width: 960, height: 676 },
-        },
-        consumePendingRoute: false,
-      },
+      { input: { visible: false }, consumePendingRoute: false },
     );
 
     // 7. Regression: OAuth preparing/error states have no attached OAuth child WebView in Rust;

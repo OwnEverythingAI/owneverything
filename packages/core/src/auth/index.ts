@@ -11,6 +11,7 @@ import type { Principal } from "../actions/registry.ts";
 import { createHash } from "node:crypto";
 import { authenticatePersonalToken } from "../workspace/personal-tokens.ts";
 import { consoleSignIn } from "./console-sign-in.ts";
+import { desktopHandoff } from "./desktop-handoff.ts";
 
 export { AuthConfig, readAuthConfig } from "./config.ts";
 export { memberships, user, session, account } from "./schema.ts";
@@ -99,6 +100,8 @@ export function createAuth(
       ...(config.console?.signIn
         ? [consoleSignIn({ db, config, policyVersion })]
         : []),
+      // Desktop WebView session handoff (ADR 0093): strictly gated on live oe_user_ tokens.
+      desktopHandoff({ db, config }),
     ],
   });
   return Object.assign(auth, { policyVersion });

@@ -38,6 +38,7 @@ export interface SidebarProps {
   readonly onArchiveThread: (threadId: string) => void;
   readonly subNavIndex?: number;
   readonly onSelectSubNav?: (index: number) => void;
+  readonly onSelectInlineView?: (view: InlineView) => void;
 }
 
 const SUBNAV_ITEMS: Record<
@@ -125,6 +126,7 @@ export function Sidebar({
   onArchiveThread,
   subNavIndex = 0,
   onSelectSubNav,
+  onSelectInlineView,
 }: SidebarProps) {
   const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
 
@@ -329,6 +331,43 @@ export function Sidebar({
                 <span className="tt">{label}</span>
               </button>
             ))}
+            {onSelectInlineView && (
+              <>
+                <div className="shead" style={{ marginTop: 12 }}>
+                  Desktop Tools
+                </div>
+                <button
+                  type="button"
+                  className={`srow ${activeInlineView === "settings" ? "on" : ""}`}
+                  onClick={() => {
+                    onSelectSubNav?.(0);
+                    onSelectInlineView("settings");
+                  }}
+                >
+                  <span className="tt">Desktop Settings</span>
+                </button>
+                <button
+                  type="button"
+                  className={`srow ${activeInlineView === "approvals" ? "on" : ""}`}
+                  onClick={() => {
+                    onSelectSubNav?.(0);
+                    onSelectInlineView("approvals");
+                  }}
+                >
+                  <span className="tt">Cross-Workspace Approvals</span>
+                </button>
+                <button
+                  type="button"
+                  className={`srow ${activeInlineView === "automations" ? "on" : ""}`}
+                  onClick={() => {
+                    onSelectSubNav?.(0);
+                    onSelectInlineView("automations");
+                  }}
+                >
+                  <span className="tt">Paired Runner Automations</span>
+                </button>
+              </>
+            )}
           </div>
         </>
       )}
