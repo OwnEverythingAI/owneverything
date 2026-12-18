@@ -2561,4 +2561,222 @@ setTimeout(() => {
       await store.close();
     }
   });
+
+  it("handles Phase 3 RPCs (thread.setViewState, thread.search, thread.attachment.save/delete, provider.usage, and Local Mode resolve_approval)", async () => {
+    const appDataDir = makeTempDir("oe-sidecar-p3-");
+    const sockets = new Set<Socket>();
+    const approvalCalls: Array<{ action: string; id: string; idempotencyKey?: string }> = [];
+
+    const mockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+        action?: string;
+        input?: Record<string, unknown>;
+        idempotencyKey?: string;
+      };
+      if (req.url === "/api/actions") {
+        if (body.action === "workspace.member.list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: [{ id: "local-owner", name: "Owner", role: "owner" }],
+            }),
+          );
+          return;
+        }
+        if (
+          body.action === "workspace.approval.approve" ||
+          body.action === "workspace.approval.reject"
+        ) {
+          approvalCalls.push({
+            action: body.action,
+            id: String(body.input?.["id"] ?? ""),
+            ...(typeof body.idempotencyKey === "string"
+              ? { idempotencyKey: body.idempotencyKey }
+              : {}),
+          });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                id: String(body.input?.["id"] ?? ""),
+                status: "approved",
+                version: 2,
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    mockServer.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
+    const port = (mockServer.address() as { port: number }).port;
+
+    const sidecarEntry = path.resolve(import.meta.dirname, "index.ts");
+    const child = spawn(process.execPath, [sidecarEntry], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, OWNEVERYTHING_ENABLE_FAKE_DRIVER: "1" },
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const waitUntilMsg = async (pred: () => boolean, timeoutMs = 5_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for sidecar message");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntilMsg(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntilMsg(() => messages.some((m) => m["type"] === "ready"));
+      const init = await sendRpc("i1", "initialize", {
+        protocolVersion: 1,
+        appDataDir,
+      });
+      assert.equal(init["ok"], true);
+
+      // Register connected local workspace via store/connection seed in DB
+      const syncLocal = await sendRpc("c-sync", "connection.list", {});
+      assert.equal(syncLocal["ok"], true);
+
+      // Verify provider.usage works for claude & codex
+      const claudeUsage = await sendRpc("u-claude", "provider.usage", {
+        providerId: "claude",
+      });
+      assert.equal(claudeUsage["ok"], true);
+      assert.equal(
+        (claudeUsage["result"] as { providerId: string }).providerId,
+        "claude",
+      );
+      assert.equal(
+        (claudeUsage["result"] as { report: unknown }).report,
+        null,
+      );
+
+      const codexUsage = await sendRpc("u-codex", "provider.usage", {
+        providerId: "codex",
+      });
+      assert.equal(codexUsage["ok"], true);
+      assert.equal(
+        (codexUsage["result"] as { providerId: string }).providerId,
+        "codex",
+      );
+
+      // Connect a workspace via sync_workspaces so connectionRegistry is connected
+      const pairedFallback = await sendRpc("ws-add", "sync_workspaces", {
+        workspaces: [
+          {
+            id: "local-test-conn",
+            name: "Local Test",
+            baseUrl: `http://127.0.0.1:${port}`,
+            token: "oe_user_local_fallback",
+          },
+        ],
+        grantedFolders: [],
+      });
+      assert.equal(pairedFallback["ok"], true);
+
+      // Create thread & test thread.setViewState + thread.search + thread.attachment.save/delete
+      const created = await sendRpc("th-c", "thread.create", {
+        title: "Phase3 Sidecar Integration Needle",
+        workspaceConnectionId: "local-test-conn",
+      });
+      assert.equal(created["ok"], true);
+      const threadId = (created["result"] as { thread: { id: string } }).thread.id;
+
+      const vsResp = await sendRpc("th-vs", "thread.setViewState", {
+        threadId,
+        scrollOffset: 240,
+        contextRailOpen: true,
+      });
+      assert.equal(vsResp["ok"], true);
+      assert.equal(
+        (vsResp["result"] as { viewState: { scrollOffset: number; contextRailOpen: boolean } })
+          .viewState.scrollOffset,
+        240,
+      );
+
+      const searchResp = await sendRpc("th-s", "thread.search", {
+        query: "Needle",
+      });
+      assert.equal(searchResp["ok"], true);
+      assert.equal(
+        (searchResp["result"] as { results: unknown[] }).results.length,
+        1,
+      );
+
+      const attSave = await sendRpc("att-1", "thread.attachment.save", {
+        threadId,
+        name: "notes.md",
+        mimeType: "text/markdown",
+        dataBase64: Buffer.from("# Notes").toString("base64"),
+      });
+      assert.equal(attSave["ok"], true);
+      const att = (attSave["result"] as { attachment: { id: string; path: string } })
+        .attachment;
+      assert.ok(fs.existsSync(att.path));
+
+      const attDel = await sendRpc("att-2", "thread.attachment.delete", {
+        threadId,
+        attachmentId: att.id,
+      });
+      assert.equal(attDel["ok"], true);
+      assert.ok(!fs.existsSync(att.path));
+
+      const resAppr = await sendRpc("ra-1", "resolve_approval", {
+        workspaceId: "local-test-conn",
+        approvalId: "appr-local-1",
+        decision: "approve",
+        expectedVersion: 1,
+        note: "Looks good",
+      });
+      assert.equal(resAppr["ok"], true);
+      assert.equal(approvalCalls.length, 1);
+      assert.equal(approvalCalls[0]!.action, "workspace.approval.approve");
+      assert.equal(
+        approvalCalls[0]!.idempotencyKey,
+        "desktop-approval:appr-local-1:approve",
+      );
+
+      const closePromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once("close", resolve);
+      });
+      await sendRpc("shut", "shutdown", {});
+      assert.equal(await closePromise, 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      for (const s of sockets) s.destroy();
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((r) => mockServer.close(() => r()));
+    }
+  });
 });

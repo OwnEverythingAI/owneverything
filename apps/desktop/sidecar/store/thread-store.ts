@@ -19,6 +19,7 @@ import type {
   ThreadMessage,
   ThreadMessageContent,
   ThreadRecord,
+  ThreadSearchHit,
   ThreadSnapshot,
   ThreadSummary,
   ThreadTurn,
@@ -318,6 +319,25 @@ export class ThreadStore {
     readonly resumeTurnToRunning?: boolean;
   }): Promise<{ interaction: ThreadInteraction; event: ThreadEvent }> {
     return this.#call("resolve_interaction", params);
+  }
+
+  listPendingApprovalInteractions(
+    workspaceId: string,
+    approvalId: string,
+  ): Promise<ThreadInteraction[]> {
+    return this.#call("list_pending_approval_interactions", {
+      workspaceId,
+      approvalId,
+    });
+  }
+
+  searchThreads(params: {
+    readonly query: string;
+    readonly workspaceConnectionId?: string;
+    readonly includeArchived?: boolean;
+    readonly limit?: number;
+  }): Promise<ThreadSearchHit[]> {
+    return this.#call("search_threads", params);
   }
 
   enqueueInput(params: {

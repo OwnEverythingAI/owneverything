@@ -16,6 +16,7 @@ import { PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import {
   DEFAULT_WORKSPACE_AUTHORITY,
+  SidecarRpcError,
   ThreadHost,
   computePersonalReceiptKey,
   computeReceiptLookupHashes,
@@ -1950,6 +1951,139 @@ rl.on("line", (line) => {
     } finally {
       await poolHost.close();
       await pool.close();
+      await gateway.close();
+      await store.close();
+      await ws.close();
+    }
+  });
+
+  it("isolates FTS5 search across principals/unpair, blocks symlink attachment escapes, and locks inline approvals to human resolution", async () => {
+    const appDataDir = makeTempDir("oe-adv-p3-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const ws = await startMockWorkspace({
+      token: "oe_user_alice_p3",
+      memberId: "alice-p3",
+      tokenId: "tok-alice-p3",
+    });
+
+    const store = await ThreadStore.open({ dbPath });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver({ chunkDelayMs: 5 })],
+      connectionRegistry: registry,
+      gateway,
+    });
+
+    try {
+      await registry.connectPaired({
+        id: "ws-p3",
+        name: "Phase 3 WS",
+        baseUrl: ws.baseUrl,
+        token: "oe_user_alice_p3",
+        installationId: "inst-p3",
+        memberId: "alice-p3",
+        tokenId: "tok-alice-p3",
+      });
+
+      const { thread: aliceThread } = await host.createThread({
+        title: "Confidential Alice Project",
+        workspaceConnectionId: "ws-p3",
+      });
+      await host.sendTurn({
+        threadId: aliceThread.id,
+        text: "[chunks:Secret Alice ok]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(aliceThread.id);
+        return s.turns[0]?.status === "completed";
+      });
+
+      // Alice sees her thread via search
+      const aliceHits = await host.searchThreads({ query: "Confidential" });
+      assert.equal(aliceHits.length, 1);
+      assert.equal(aliceHits[0]!.thread.id, aliceThread.id);
+
+      // Inline workspace_approval_link cannot be resolved via ThreadHost.resolveInteraction even by the owning principal
+      await host.attachWorkspaceApprovalLink({
+        threadId: aliceThread.id,
+        sourceTurnId: null,
+        workspaceConnectionId: "ws-p3",
+        workspaceName: "Phase 3 WS",
+        approvalId: "appr-adv-1",
+        canonicalAction: "crm.deal.delete",
+        viaTool: "actions_run_destructive",
+        riskTier: "destructive",
+        inputSummary: { id: "d-1" },
+      });
+      const snapWithLink = await store.getThreadSnapshot(aliceThread.id);
+      const link = snapWithLink.interactions.find(
+        (i) => i.kind === "workspace_approval_link",
+      )!;
+      await assert.rejects(
+        () =>
+          host.resolveInteraction({
+            threadId: aliceThread.id,
+            interactionId: link.id,
+            decision: "approve",
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "FORBIDDEN",
+      );
+
+      // Symlink escape inside thread .attachments/ must be rejected
+      const outsideSecret = path.join(appDataDir, "outside-secret.txt");
+      fs.writeFileSync(outsideSecret, "do not read");
+      const attRoot = path.join(appDataDir, "scratch", aliceThread.id, ".attachments");
+      fs.mkdirSync(attRoot, { recursive: true, mode: 0o700 });
+      const symlinkPath = path.join(attRoot, "att-evil-link.txt");
+      fs.symlinkSync(outsideSecret, symlinkPath);
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: aliceThread.id,
+            text: "read symlink",
+            attachments: [
+              {
+                id: "att-evil",
+                name: "link.txt",
+                mimeType: "text/plain",
+                path: symlinkPath,
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+
+      // Principal swap to Bob -> Alice's thread MUST NOT appear in searchThreads
+      ws.setIdentity({
+        token: "oe_user_bob_p3",
+        memberId: "bob-p3",
+        tokenId: "tok-bob-p3",
+      });
+      await registry.connectPaired({
+        id: "ws-p3",
+        name: "Phase 3 WS",
+        baseUrl: ws.baseUrl,
+        token: "oe_user_bob_p3",
+        installationId: "inst-p3",
+        memberId: "bob-p3",
+        tokenId: "tok-bob-p3",
+      });
+      const bobHits = await host.searchThreads({ query: "Confidential" });
+      assert.equal(bobHits.length, 0);
+
+      // Unpair workspace -> searchThreads fails closed even if workspaceConnectionId omitted
+      await registry.syncPairedWorkspaces([]);
+      const afterUnpair = await host.searchThreads({ query: "Confidential" });
+      assert.equal(afterUnpair.length, 0);
+    } finally {
+      await host.close();
       await gateway.close();
       await store.close();
       await ws.close();

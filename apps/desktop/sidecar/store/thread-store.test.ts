@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
+import { buildFts5PrefixQuery } from "./sqlite-worker.ts";
 import { ThreadStore, resolveSqliteWorkerPath } from "./thread-store.ts";
 
 const tempDirs: string[] = [];
@@ -38,10 +40,11 @@ describe("ThreadStore + SQLite worker", () => {
 
     try {
       const info = await store.getSchemaInfo();
-      assert.equal(info.migrations.length, 3);
+      assert.equal(info.migrations.length, 4);
       assert.equal(info.migrations[0]!.version, 1);
       assert.equal(info.migrations[1]!.version, 2);
       assert.equal(info.migrations[2]!.version, 3);
+      assert.equal(info.migrations[3]!.version, 4);
       assert.equal(
         String(info.pragmas["journalMode"] && (info.pragmas["journalMode"] as { journal_mode: string }).journal_mode).toLowerCase(),
         "wal",
@@ -403,6 +406,193 @@ describe("ThreadStore + SQLite worker", () => {
         );
       } finally {
         await reopened.close();
+      }
+    } finally {
+      await store.close().catch(() => {});
+    }
+  });
+
+  it("supports FTS5 search, safe query quoting, backfill triggers, and preserves workspace_approval_link on stranded turns", async () => {
+    const appDataDir = makeTempDir("oe-store-fts-");
+    const dbPath = path.join(appDataDir, "threads.db");
+
+    // Verify FTS5 prefix sanitizer neutralizes keywords and returns null for punctuation-only
+    assert.equal(buildFts5PrefixQuery("   --- ??? *** "), null);
+    assert.equal(
+      buildFts5PrefixQuery('acme AND OR NOT NEAR "deal"'),
+      '"acme"* "AND"* "OR"* "NOT"* "NEAR"* "deal"*',
+    );
+
+    const store = await ThreadStore.open({ dbPath });
+    try {
+      const conn = await store.upsertConnection({
+        id: "ws-fts",
+        kind: "local",
+        name: "FTS Workspace",
+        baseUrl: "http://127.0.0.1:4100",
+        installationId: "inst-fts",
+        memberId: "m-fts",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+        updatedAt: new Date().toISOString(),
+      });
+
+      await store.createThread({
+        id: "th-title",
+        title: "Quarterly Revenue Forecast",
+        workspaceConnectionId: "ws-fts",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+        connection: conn,
+      });
+
+      await store.createThread({
+        id: "th-msg",
+        title: "General Notes",
+        workspaceConnectionId: "ws-fts",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+        connection: conn,
+      });
+
+      await store.acceptTurn({
+        threadId: "th-msg",
+        turnId: "turn-fts-1",
+        userMessageId: "msg-fts-u1",
+        text: "Investigate <b>Acme</b> renewal pipeline AND OR NOT NEAR",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      await store.upsertThreadRecord({
+        threadId: "th-msg",
+        workspaceId: "inst-fts",
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-fts-1",
+        label: "Zeta Enterprise Expansion",
+      });
+
+      // Title match
+      const titleHits = await store.searchThreads({ query: "forecast" });
+      assert.equal(titleHits.length, 1);
+      assert.equal(titleHits[0]!.thread.id, "th-title");
+      assert.equal(titleHits[0]!.matchKind, "title");
+
+      // Message match with FTS5 operators + HTML stripping in snippet
+      const msgHits = await store.searchThreads({ query: "Acme AND OR NOT NEAR" });
+      assert.equal(msgHits.length, 1);
+      assert.equal(msgHits[0]!.thread.id, "th-msg");
+      assert.equal(msgHits[0]!.matchKind, "message");
+      assert.ok(!msgHits[0]!.snippet.includes("<b>"));
+      assert.ok(msgHits[0]!.snippet.length <= 180);
+
+      // Record match + 5-part PK update trigger sync
+      const recHits1 = await store.searchThreads({ query: "Zeta" });
+      assert.equal(recHits1.length, 1);
+      assert.equal(recHits1[0]!.matchKind, "record");
+
+      await store.upsertThreadRecord({
+        threadId: "th-msg",
+        workspaceId: "inst-fts",
+        module: "crm",
+        entity: "deal",
+        recordId: "deal-fts-1",
+        label: "Omega Enterprise Expansion",
+      });
+      assert.equal((await store.searchThreads({ query: "Zeta" })).length, 0);
+      assert.equal((await store.searchThreads({ query: "Omega" })).length, 1);
+
+      // Punctuation-only query returns [] safely without MATCH error
+      assert.deepEqual(await store.searchThreads({ query: "??? !!! ***" }), []);
+
+      // workspace_approval_link is returned by listPendingApprovalInteractions and excluded from listStrandedTurns
+      await store.createInteraction({
+        id: "int-appr-1",
+        threadId: "th-msg",
+        turnId: null,
+        kind: "workspace_approval_link",
+        title: "Approval required",
+        payload: { workspaceId: "ws-fts", approvalId: "appr-fts-1" },
+      });
+      const pendingAppr = await store.listPendingApprovalInteractions(
+        "ws-fts",
+        "appr-fts-1",
+      );
+      assert.equal(pendingAppr.length, 1);
+      const stranded = await store.listStrandedTurns();
+      assert.equal(stranded[0]!.pendingInteractions.length, 0);
+
+      // Archive filtering & limit clamping
+      await store.archiveThread("th-title", true);
+      assert.equal(
+        (await store.searchThreads({ query: "forecast" })).length,
+        0,
+      );
+      assert.equal(
+        (await store.searchThreads({ query: "forecast", includeArchived: true }))
+          .length,
+        1,
+      );
+
+      // Verify migration v4 backfill works on pre-v4 DB rows
+      await store.close();
+      const raw = new DatabaseSync(dbPath);
+      raw.exec("DELETE FROM threads_fts; DELETE FROM messages_fts; DELETE FROM thread_records_fts; DELETE FROM schema_migrations WHERE version = 4;");
+      raw.close();
+
+      const upgraded = await ThreadStore.open({ dbPath });
+      try {
+        const backfilled = await upgraded.searchThreads({
+          query: "Omega",
+        });
+        assert.equal(backfilled.length, 1);
+        assert.equal(backfilled[0]!.thread.id, "th-msg");
+        await upgraded.close();
+      } finally {
+        await upgraded.close().catch(() => {});
+      }
+
+      // Overwriting valid JSON message with malformed JSON must purge stale messages_fts row
+      const rawInvalid = new DatabaseSync(dbPath);
+      rawInvalid
+        .prepare("UPDATE messages SET content_json = ? WHERE id = ?")
+        .run("{not-valid-json", "msg-fts-u1");
+      rawInvalid.close();
+
+      const afterInvalid = await ThreadStore.open({ dbPath });
+      try {
+        const staleHits = await afterInvalid.searchThreads({ query: "Acme" });
+        assert.equal(staleHits.length, 0);
+      } finally {
+        await afterInvalid.close();
       }
     } finally {
       await store.close().catch(() => {});

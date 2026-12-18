@@ -231,6 +231,7 @@ async function main(): Promise<void> {
       "semantic-gateway",
       "codex",
       "agy",
+      "claude",
     ],
   });
 
@@ -347,6 +348,20 @@ async function main(): Promise<void> {
                   type: "event",
                   event: "thread_event",
                   payload,
+                });
+              },
+              async onPendingApprovalCreated(ev) {
+                if (!threadHost) return;
+                await threadHost.attachWorkspaceApprovalLink({
+                  threadId: ev.threadId,
+                  sourceTurnId: ev.turnId,
+                  workspaceConnectionId: ev.workspaceConnectionId,
+                  workspaceName: ev.workspaceName,
+                  approvalId: ev.approvalId,
+                  canonicalAction: ev.canonicalAction,
+                  viaTool: ev.viaTool,
+                  riskTier: ev.riskTier,
+                  inputSummary: ev.inputSummary,
                 });
               },
               onDiagnostic(message) {
@@ -581,13 +596,15 @@ async function main(): Promise<void> {
                 resolvedPath,
                 providerOverrides["agy"],
               );
+              const snapshot = agyDriver.getUsageSnapshot?.() ?? null;
               emit({
                 type: "response",
                 id: cmdId,
                 ok: true,
-                result: { providerId: "agy", report, error: null },
+                result: { providerId: "agy", report, snapshot, error: null },
               });
             } catch (err) {
+              const snapshot = agyDriver.getUsageSnapshot?.() ?? null;
               emit({
                 type: "response",
                 id: cmdId,
@@ -595,16 +612,22 @@ async function main(): Promise<void> {
                 result: {
                   providerId: "agy",
                   report: null,
+                  snapshot,
                   error: err instanceof Error ? err.message : String(err),
                 },
               });
             }
-          } else if (providerId === "codex") {
+          } else if (providerId === "codex" || providerId === "claude") {
+            const driver = reg.getDriver(providerId);
+            if (!driver) {
+              throw new Error(`Driver '${providerId}' is not registered`);
+            }
+            const snapshot = driver.getUsageSnapshot?.() ?? null;
             emit({
               type: "response",
               id: cmdId,
               ok: true,
-              result: { providerId: "codex", report: null, error: null },
+              result: { providerId, report: null, snapshot, error: null },
             });
           } else {
             throw new Error(`Usage probe not supported for provider '${providerId}'`);
@@ -951,6 +974,71 @@ async function main(): Promise<void> {
           });
           break;
         }
+        case "thread.setViewState": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.setViewState" }
+          >;
+          const result = await host.setViewState(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.search": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.search" }>;
+          const results = await host.searchThreads(c.params ?? { query: "" });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { results },
+          });
+          break;
+        }
+        case "thread.attachment.save": {
+          const host = requireHost();
+          const p = (cmd.params ?? {}) as {
+            readonly threadId: string;
+            readonly name: string;
+            readonly mimeType: string;
+            readonly dataBase64?: string;
+            readonly base64?: string;
+          };
+          const result = await host.saveAttachment({
+            threadId: p.threadId,
+            name: p.name,
+            mimeType: p.mimeType,
+            dataBase64: p.dataBase64 ?? p.base64 ?? "",
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.attachment.delete": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.attachment.delete" }
+          >;
+          const result = await host.deleteAttachment(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
         case "sync_workspaces": {
           const c = cmd as Extract<SidecarCommand, { method: "sync_workspaces" }>;
           await syncConnections(c.params.workspaces);
@@ -1001,7 +1089,55 @@ async function main(): Promise<void> {
         }
         case "resolve_approval": {
           const c = cmd as Extract<SidecarCommand, { method: "resolve_approval" }>;
-          const result = await runner.resolveApproval(c.params);
+          let result: unknown;
+          if (
+            c.params.workspaceId === "local" ||
+            !knownWorkspaceIds.has(c.params.workspaceId)
+          ) {
+            const client = connectionRegistry?.getClient(c.params.workspaceId);
+            if (!client) {
+              throw new Error(
+                `Workspace connection '${c.params.workspaceId}' is not connected`,
+              );
+            }
+            const action =
+              c.params.decision === "approve"
+                ? "workspace.approval.approve"
+                : "workspace.approval.reject";
+            result = await client.callAction(
+              action,
+              {
+                id: c.params.approvalId,
+                ...(c.params.expectedVersion !== undefined
+                  ? { expectedVersion: c.params.expectedVersion }
+                  : {}),
+                ...(c.params.note ? { note: c.params.note } : {}),
+              },
+              `desktop-approval:${c.params.approvalId}:${c.params.decision}`,
+            );
+            emit({
+              type: "event",
+              event: "invalidation",
+              payload: {
+                workspaceId: c.params.workspaceId,
+                hint: {
+                  organizationId: c.params.workspaceId,
+                  module: "workspace",
+                  entity: "approval",
+                  id: c.params.approvalId,
+                  kind: "updated",
+                },
+              },
+            });
+          } else {
+            result = await runner.resolveApproval(c.params);
+          }
+          await threadHost?.syncResolvedWorkspaceApproval({
+            workspaceId: c.params.workspaceId,
+            approvalId: c.params.approvalId,
+            decision: c.params.decision,
+            ...(c.params.note !== undefined ? { note: c.params.note } : {}),
+          });
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }

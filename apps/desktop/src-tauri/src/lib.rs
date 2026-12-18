@@ -274,13 +274,13 @@ pub struct KeepAwakeManager {
 }
 
 impl KeepAwakeManager {
-    pub fn sync_active_turns(&self, active_turns: usize) {
+    pub fn sync_active_turns(&self, active_turns: usize) -> bool {
         #[cfg(target_os = "macos")]
         {
             use std::process::{Command, Stdio};
 
             let Ok(mut guard) = self.child.lock() else {
-                return;
+                return false;
             };
             if let Some(existing) = guard.as_mut()
                 && let Ok(Some(_)) = existing.try_wait()
@@ -299,14 +299,19 @@ impl KeepAwakeManager {
                 {
                     *guard = Some(child);
                 }
-            } else if let Some(mut existing) = guard.take() {
-                let _ = existing.kill();
-                let _ = existing.wait();
+                guard.is_some()
+            } else {
+                if let Some(mut existing) = guard.take() {
+                    let _ = existing.kill();
+                    let _ = existing.wait();
+                }
+                false
             }
         }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = active_turns;
+            false
         }
     }
 }
@@ -2013,9 +2018,18 @@ pub fn run() {
                 }));
 
                 let turns_state = Arc::downgrade(&state);
+                let turns_app = app_handle.clone();
                 state.sidecar.set_active_turns_callback(Arc::new(move |count| {
                     if let Some(st) = turns_state.upgrade() {
-                        st.keep_awake.sync_active_turns(count);
+                        let keep_awake_active = st.keep_awake.sync_active_turns(count);
+                        let _ = turns_app.emit_to(
+                            "main",
+                            "desktop://active-turns",
+                            serde_json::json!({
+                                "activeTurnsCount": count,
+                                "keepAwakeActive": keep_awake_active,
+                            }),
+                        );
                     }
                 }));
             }
@@ -2927,5 +2941,20 @@ mod tests {
         assert!(!guard.node_running);
         assert!(guard.local_origin.is_none());
         assert!(guard.mcp_url.is_none());
+    }
+
+    #[test]
+    fn keep_awake_manager_reports_active_status_accurately() {
+        let mgr = KeepAwakeManager::default();
+        assert!(!mgr.sync_active_turns(0));
+
+        #[cfg(target_os = "macos")]
+        {
+            if std::path::Path::new("/usr/bin/caffeinate").is_file() {
+                assert!(mgr.sync_active_turns(1));
+                assert!(mgr.sync_active_turns(2));
+                assert!(!mgr.sync_active_turns(0));
+            }
+        }
     }
 }

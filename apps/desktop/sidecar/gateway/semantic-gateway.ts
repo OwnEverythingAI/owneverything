@@ -117,8 +117,23 @@ export interface ResolveConfirmationParams {
   } | undefined;
 }
 
+export interface PendingApprovalCreatedEvent {
+  readonly threadId: string;
+  readonly turnId: string;
+  readonly workspaceConnectionId: string;
+  readonly workspaceName: string;
+  readonly approvalId: string;
+  readonly canonicalAction: string;
+  readonly viaTool: string;
+  readonly riskTier: RiskTier;
+  readonly inputSummary: Record<string, unknown>;
+}
+
 export interface SemanticMcpGatewayHooks {
   readonly onThreadEvent?: ((event: ThreadEvent) => void) | undefined;
+  readonly onPendingApprovalCreated?:
+    | ((event: PendingApprovalCreatedEvent) => void | Promise<void>)
+    | undefined;
   readonly onDiagnostic?: ((message: string) => void) | undefined;
 }
 
@@ -349,23 +364,96 @@ function isRecordReferenceLike(
   );
 }
 
+const NAVIGABLE_RECORD_MODULES = new Set([
+  "crm",
+  "projects",
+  "support",
+  "inbox",
+  "documents",
+  "memory",
+]);
+
+const MAX_RECORD_REFS_PER_CALL = 10;
+
+const RECORD_ENVELOPE_KEYS = [
+  "record",
+  "target",
+  "reference",
+  "items",
+  "data",
+  "results",
+  "records",
+  "references",
+  "companies",
+  "contacts",
+  "deals",
+  "tasks",
+  "projects",
+  "tickets",
+  "threads",
+  "documents",
+  "entries",
+] as const;
+
+function normalizeRecordModule(mod: string): string {
+  const lower = mod.trim().toLowerCase();
+  return lower === "docs" ? "documents" : lower;
+}
+
+function pickRecordLabel(
+  obj: Record<string, unknown>,
+  entity: string,
+  id: string,
+): string {
+  for (const key of ["title", "name", "subject", "companyName", "email"]) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return `${entity} ${id}`;
+}
+
 export function extractRecordReferences(
   canonicalAction: string,
   result: unknown,
 ): ExtractedRecordReference[] {
   const found = new Map<string, ExtractedRecordReference>();
   const addRef = (ref: ExtractedRecordReference) => {
-    const key = `${ref.module}:${ref.type}:${ref.id}`;
+    if (found.size >= MAX_RECORD_REFS_PER_CALL) return;
+    const normalizedMod = normalizeRecordModule(ref.module);
+    if (!NAVIGABLE_RECORD_MODULES.has(normalizedMod)) return;
+    const normalizedRef: ExtractedRecordReference = {
+      ...ref,
+      module: normalizedMod,
+    };
+    const key = `${normalizedRef.module}:${normalizedRef.type}:${normalizedRef.id}`;
     if (!found.has(key)) {
-      found.set(key, ref);
+      found.set(key, normalizedRef);
     }
   };
 
-  const visit = (node: unknown, depth: number) => {
-    if (depth > 4 || node === null || node === undefined) return;
+  const parts = canonicalAction.split(".");
+  const rawActionMod = parts[0] ? normalizeRecordModule(parts[0]) : "";
+  const rawActionEntity = parts[1] ?? "";
+  const canInferFromAction =
+    NAVIGABLE_RECORD_MODULES.has(rawActionMod) &&
+    MODULE_OR_TYPE_RE.test(rawActionMod) &&
+    MODULE_OR_TYPE_RE.test(rawActionEntity);
+
+  const visit = (node: unknown, depth: number, inferIdAtNode: boolean) => {
+    if (
+      found.size >= MAX_RECORD_REFS_PER_CALL ||
+      depth > 4 ||
+      node === null ||
+      node === undefined
+    ) {
+      return;
+    }
     if (Array.isArray(node)) {
       for (const item of node.slice(0, 50)) {
-        visit(item, depth + 1);
+        if (found.size >= MAX_RECORD_REFS_PER_CALL) break;
+        visit(item, depth + 1, inferIdAtNode);
       }
       return;
     }
@@ -380,53 +468,67 @@ export function extractRecordReferences(
           ? { label: obj["label"].trim() }
           : {}),
       });
+    } else if (
+      inferIdAtNode &&
+      canInferFromAction &&
+      typeof obj["id"] === "string"
+    ) {
+      const id = obj["id"];
+      if (RECORD_ID_RE.test(id) && id.length >= 1 && id.length <= 200) {
+        addRef({
+          module: rawActionMod,
+          type: rawActionEntity,
+          id,
+          label: pickRecordLabel(obj, rawActionEntity, id),
+        });
+      }
     }
+
     const rec = node as Record<string, unknown>;
-    for (const key of ["record", "target", "reference", "records", "references"]) {
+    for (const key of RECORD_ENVELOPE_KEYS) {
+      if (found.size >= MAX_RECORD_REFS_PER_CALL) break;
       if (rec[key] !== undefined) {
-        visit(rec[key], depth + 1);
+        visit(rec[key], depth + 1, true);
       }
     }
   };
 
   const payloads = extractToolPayloads(result);
   for (const payload of payloads) {
-    visit(payload, 0);
-    if (
-      payload &&
-      typeof payload === "object" &&
-      !Array.isArray(payload) &&
-      typeof (payload as Record<string, unknown>)["id"] === "string"
-    ) {
-      const id = String((payload as Record<string, unknown>)["id"]);
-      const parts = canonicalAction.split(".");
-      const mod = parts[0];
-      const entity = parts[1];
-      if (
-        mod &&
-        entity &&
-        MODULE_OR_TYPE_RE.test(mod) &&
-        MODULE_OR_TYPE_RE.test(entity) &&
-        RECORD_ID_RE.test(id) &&
-        id.length <= 200
-      ) {
-        const obj = payload as Record<string, unknown>;
-        const labelCandidate =
-          obj["title"] ?? obj["name"] ?? obj["subject"] ?? `${entity} ${id}`;
-        addRef({
-          module: mod,
-          type: entity,
-          id,
-          label:
-            typeof labelCandidate === "string" && labelCandidate.trim()
-              ? labelCandidate.trim()
-              : `${entity} ${id}`,
-        });
-      }
-    }
+    if (found.size >= MAX_RECORD_REFS_PER_CALL) break;
+    visit(payload, 0, true);
   }
 
   return Array.from(found.values());
+}
+
+function extractPendingApprovalId(result: unknown): string | null {
+  if (result && typeof result === "object" && !Array.isArray(result)) {
+    const direct = (result as Record<string, unknown>)["pendingApprovalId"];
+    if (typeof direct === "string" && direct.trim().length > 0) {
+      return direct.trim();
+    }
+  }
+  for (const payload of extractToolPayloads(result)) {
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      continue;
+    }
+    const obj = payload as Record<string, unknown>;
+    if (
+      obj["status"] === "pending_approval" &&
+      typeof obj["approvalId"] === "string" &&
+      obj["approvalId"].trim().length > 0
+    ) {
+      return obj["approvalId"].trim();
+    }
+    if (
+      typeof obj["pendingApprovalId"] === "string" &&
+      obj["pendingApprovalId"].trim().length > 0
+    ) {
+      return obj["pendingApprovalId"].trim();
+    }
+  }
+  return null;
 }
 
 function extractToolPayloads(result: unknown): unknown[] {
@@ -2684,6 +2786,36 @@ export class SemanticMcpGateway {
         } catch {
           // Best-effort record attachment
         }
+      }
+
+      const pendingApprovalId = extractPendingApprovalId(toolResult);
+      if (pendingApprovalId) {
+        await this.#store.updateToolExecution({
+          id: executionId,
+          status: "pending_approval",
+          receipt: {
+            retryKey,
+            approvalId: pendingApprovalId,
+            canonicalAction: resolvedMeta.canonicalName,
+            result: toolResult,
+          },
+        });
+        try {
+          await this.#hooks.onPendingApprovalCreated?.({
+            threadId: session.threadId,
+            turnId: session.turnId,
+            workspaceConnectionId: session.workspaceConnectionId,
+            workspaceName: immediateLive.conn.name,
+            approvalId: pendingApprovalId,
+            canonicalAction: resolvedMeta.canonicalName,
+            viaTool,
+            riskTier: resolvedMeta.riskTier,
+            inputSummary: summarizeInput(actionInput),
+          });
+        } catch {
+          // Best-effort inline approval link notification
+        }
+        return toolResult;
       }
 
       await this.#store.updateToolExecution({

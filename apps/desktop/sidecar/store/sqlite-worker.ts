@@ -24,6 +24,8 @@ import type {
   ThreadMessage,
   ThreadMessageContent,
   ThreadRecord,
+  ThreadSearchHit,
+  ThreadSearchMatchKind,
   ThreadSnapshot,
   ThreadSummary,
   ThreadSummaryStatus,
@@ -302,7 +304,185 @@ const MIGRATIONS: ReadonlyArray<{
       ALTER TABLE provider_sessions ADD COLUMN capability_profile TEXT;
     `,
   },
+  {
+    version: 4,
+    sql: `
+      CREATE VIRTUAL TABLE IF NOT EXISTS threads_fts USING fts5(
+        thread_id UNINDEXED,
+        workspace_connection_id UNINDEXED,
+        title,
+        tokenize = 'unicode61'
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        message_id UNINDEXED,
+        thread_id UNINDEXED,
+        role UNINDEXED,
+        body,
+        tokenize = 'unicode61'
+      );
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS thread_records_fts USING fts5(
+        thread_id UNINDEXED,
+        workspace_id UNINDEXED,
+        module UNINDEXED,
+        entity UNINDEXED,
+        record_id UNINDEXED,
+        label,
+        tokenize = 'unicode61'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS threads_fts_ai AFTER INSERT ON threads BEGIN
+        INSERT INTO threads_fts (thread_id, workspace_connection_id, title)
+        VALUES (new.id, new.workspace_connection_id, new.title);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS threads_fts_au AFTER UPDATE OF title, workspace_connection_id ON threads BEGIN
+        DELETE FROM threads_fts WHERE thread_id = old.id;
+        INSERT INTO threads_fts (thread_id, workspace_connection_id, title)
+        VALUES (new.id, new.workspace_connection_id, new.title);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS threads_fts_ad AFTER DELETE ON threads BEGIN
+        DELETE FROM threads_fts WHERE thread_id = old.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages
+      WHEN json_valid(new.content_json) BEGIN
+        INSERT INTO messages_fts (message_id, thread_id, role, body)
+        VALUES (
+          new.id,
+          new.thread_id,
+          new.role,
+          TRIM(
+            COALESCE(
+              json_extract(new.content_json, '$.text'),
+              json_extract(new.content_json, '$.preview'),
+              ''
+            ) || ' ' || COALESCE(json_extract(new.content_json, '$.reasoning'), '')
+          )
+        );
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content_json ON messages BEGIN
+        DELETE FROM messages_fts WHERE message_id = old.id;
+        INSERT INTO messages_fts (message_id, thread_id, role, body)
+        SELECT
+          new.id,
+          new.thread_id,
+          new.role,
+          TRIM(
+            COALESCE(
+              json_extract(new.content_json, '$.text'),
+              json_extract(new.content_json, '$.preview'),
+              ''
+            ) || ' ' || COALESCE(json_extract(new.content_json, '$.reasoning'), '')
+          )
+        WHERE json_valid(new.content_json);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+        DELETE FROM messages_fts WHERE message_id = old.id;
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS thread_records_fts_ai AFTER INSERT ON thread_records BEGIN
+        INSERT INTO thread_records_fts (thread_id, workspace_id, module, entity, record_id, label)
+        VALUES (new.thread_id, new.workspace_id, new.module, new.entity, new.record_id, new.label);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS thread_records_fts_au AFTER UPDATE OF label ON thread_records BEGIN
+        DELETE FROM thread_records_fts
+        WHERE thread_id = old.thread_id
+          AND workspace_id = old.workspace_id
+          AND module = old.module
+          AND entity = old.entity
+          AND record_id = old.record_id;
+        INSERT INTO thread_records_fts (thread_id, workspace_id, module, entity, record_id, label)
+        VALUES (new.thread_id, new.workspace_id, new.module, new.entity, new.record_id, new.label);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS thread_records_fts_ad AFTER DELETE ON thread_records BEGIN
+        DELETE FROM thread_records_fts
+        WHERE thread_id = old.thread_id
+          AND workspace_id = old.workspace_id
+          AND module = old.module
+          AND entity = old.entity
+          AND record_id = old.record_id;
+      END;
+
+      INSERT INTO threads_fts (thread_id, workspace_connection_id, title)
+      SELECT id, workspace_connection_id, title FROM threads;
+
+      INSERT INTO messages_fts (message_id, thread_id, role, body)
+      SELECT
+        id,
+        thread_id,
+        role,
+        TRIM(
+          COALESCE(
+            json_extract(content_json, '$.text'),
+            json_extract(content_json, '$.preview'),
+            ''
+          ) || ' ' || COALESCE(json_extract(content_json, '$.reasoning'), '')
+        )
+      FROM messages
+      WHERE json_valid(content_json);
+
+      INSERT INTO thread_records_fts (thread_id, workspace_id, module, entity, record_id, label)
+      SELECT thread_id, workspace_id, module, entity, record_id, label FROM thread_records;
+    `,
+  },
 ];
+
+const FTS5_TOKEN_RE = /[\p{L}\p{N}]+/gu;
+
+export function extractFts5Tokens(raw: string): string[] {
+  return raw.match(FTS5_TOKEN_RE) ?? [];
+}
+
+export function buildFts5PrefixQuery(raw: string): string | null {
+  const tokens = extractFts5Tokens(raw);
+  if (tokens.length === 0) return null;
+  return tokens
+    .slice(0, 16)
+    .map((token) => `"${token.replaceAll('"', '""')}"*`)
+    .join(" ");
+}
+
+function buildPlainSearchSnippet(
+  rawText: string,
+  tokens: readonly string[],
+  maxLen = 180,
+): string {
+  const plain = rawText
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!plain) return "";
+  if (plain.length <= maxLen) return plain;
+
+  const lower = plain.toLowerCase();
+  let matchIdx = -1;
+  for (const token of tokens) {
+    const idx = lower.indexOf(token.toLowerCase());
+    if (idx !== -1 && (matchIdx === -1 || idx < matchIdx)) {
+      matchIdx = idx;
+    }
+  }
+
+  let start = 0;
+  if (matchIdx > 40) {
+    start = Math.max(0, matchIdx - 40);
+  }
+  let slice = plain.slice(start, start + maxLen);
+  if (start > 0) {
+    slice = `…${slice.slice(1)}`;
+  }
+  if (start + maxLen < plain.length) {
+    slice = `${slice.slice(0, Math.max(0, maxLen - 1))}…`;
+  }
+  return slice;
+}
 
 function ensureSecureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
@@ -2008,8 +2188,8 @@ class SqliteWorkerEngine {
                 ? Number(existing["last_read_seq"])
                 : 0;
           const nextScroll =
-            p.scrollOffset !== undefined
-              ? p.scrollOffset
+            p.scrollOffset !== undefined && Number.isFinite(Number(p.scrollOffset))
+              ? Math.max(0, Math.floor(Number(p.scrollOffset)))
               : existing
                 ? Number(existing["scroll_offset"])
                 : 0;
@@ -2131,7 +2311,7 @@ class SqliteWorkerEngine {
           const pendingInteractions = (
             this.#db
               .prepare(
-                "SELECT * FROM interactions WHERE thread_id = ? AND status = 'pending' AND (turn_id = ? OR turn_id IS NULL) ORDER BY created_at ASC",
+                "SELECT * FROM interactions WHERE thread_id = ? AND status = 'pending' AND (turn_id = ? OR turn_id IS NULL) AND kind != 'workspace_approval_link' ORDER BY created_at ASC",
               )
               .all(turn.threadId, turn.id) as Array<Record<string, unknown>>
           ).map(mapInteraction);
@@ -2343,6 +2523,167 @@ class SqliteWorkerEngine {
             String(row["prior_outputs_json"]),
             [],
           ),
+        }));
+      }
+
+      case "list_pending_approval_interactions": {
+        const workspaceId = String(params["workspaceId"] ?? "");
+        const approvalId = String(params["approvalId"] ?? "");
+        if (!workspaceId || !approvalId) return [];
+        const rows = this.#db
+          .prepare(
+            `SELECT * FROM interactions
+             WHERE kind = 'workspace_approval_link'
+               AND status = 'pending'
+               AND json_valid(payload_json)
+               AND json_extract(payload_json, '$.workspaceId') = ?
+               AND json_extract(payload_json, '$.approvalId') = ?
+             ORDER BY created_at ASC`,
+          )
+          .all(workspaceId, approvalId) as Array<Record<string, unknown>>;
+        return rows.map(mapInteraction);
+      }
+
+      case "search_threads": {
+        const rawQuery = String(params["query"] ?? "");
+        const tokens = extractFts5Tokens(rawQuery);
+        const ftsQuery = buildFts5PrefixQuery(rawQuery);
+        if (!ftsQuery) {
+          return [] satisfies ThreadSearchHit[];
+        }
+        const workspaceConnectionId =
+          typeof params["workspaceConnectionId"] === "string" &&
+          params["workspaceConnectionId"].trim()
+            ? params["workspaceConnectionId"].trim()
+            : null;
+        const includeArchived = Boolean(params["includeArchived"]);
+        const rawLimit = Number(params["limit"] ?? 20);
+        const limit = Number.isFinite(rawLimit)
+          ? Math.max(1, Math.min(50, Math.floor(rawLimit)))
+          : 20;
+        const candidateLimit = Math.min(100, limit * 3);
+
+        const candidates = new Map<
+          string,
+          {
+            readonly threadRow: Record<string, unknown>;
+            readonly matchKind: ThreadSearchMatchKind;
+            readonly rawText: string;
+            readonly priority: number;
+            readonly score: number;
+          }
+        >();
+
+        const recordCandidate = (
+          threadRow: Record<string, unknown>,
+          matchKind: ThreadSearchMatchKind,
+          rawText: string,
+          priority: number,
+          score: number,
+        ) => {
+          const tid = String(threadRow["id"]);
+          const existing = candidates.get(tid);
+          if (
+            !existing ||
+            priority < existing.priority ||
+            (priority === existing.priority && score < existing.score)
+          ) {
+            candidates.set(tid, {
+              threadRow,
+              matchKind,
+              rawText,
+              priority,
+              score,
+            });
+          }
+        };
+
+        const archiveClause = includeArchived ? "" : "AND t.archived_at IS NULL";
+        const wsClause = workspaceConnectionId
+          ? "AND t.workspace_connection_id = ?"
+          : "";
+        const filterBindings: Array<string | number> = workspaceConnectionId
+          ? [workspaceConnectionId, candidateLimit]
+          : [candidateLimit];
+
+        const titleRows = this.#db
+          .prepare(
+            `SELECT t.*, f.title AS match_text, bm25(threads_fts) AS rank_score
+             FROM threads_fts f
+             JOIN threads t ON t.id = f.thread_id
+             WHERE threads_fts MATCH ?
+               ${archiveClause}
+               ${wsClause}
+             ORDER BY rank_score ASC, t.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(ftsQuery, ...filterBindings) as Array<Record<string, unknown>>;
+        for (const row of titleRows) {
+          recordCandidate(
+            row,
+            "title",
+            String(row["match_text"] ?? row["title"] ?? ""),
+            0,
+            Number(row["rank_score"] ?? 0),
+          );
+        }
+
+        const recordRows = this.#db
+          .prepare(
+            `SELECT t.*, f.label AS match_text, bm25(thread_records_fts) AS rank_score
+             FROM thread_records_fts f
+             JOIN threads t ON t.id = f.thread_id
+             WHERE thread_records_fts MATCH ?
+               ${archiveClause}
+               ${wsClause}
+             ORDER BY rank_score ASC, t.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(ftsQuery, ...filterBindings) as Array<Record<string, unknown>>;
+        for (const row of recordRows) {
+          recordCandidate(
+            row,
+            "record",
+            String(row["match_text"] ?? ""),
+            1,
+            Number(row["rank_score"] ?? 0),
+          );
+        }
+
+        const msgRows = this.#db
+          .prepare(
+            `SELECT t.*, f.body AS match_text, bm25(messages_fts) AS rank_score
+             FROM messages_fts f
+             JOIN threads t ON t.id = f.thread_id
+             WHERE messages_fts MATCH ?
+               ${archiveClause}
+               ${wsClause}
+             ORDER BY rank_score ASC, t.updated_at DESC
+             LIMIT ?`,
+          )
+          .all(ftsQuery, ...filterBindings) as Array<Record<string, unknown>>;
+        for (const row of msgRows) {
+          recordCandidate(
+            row,
+            "message",
+            String(row["match_text"] ?? ""),
+            2,
+            Number(row["rank_score"] ?? 0),
+          );
+        }
+
+        const sorted = Array.from(candidates.values()).sort((a, b) => {
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          if (a.score !== b.score) return a.score - b.score;
+          return String(b.threadRow["updated_at"]).localeCompare(
+            String(a.threadRow["updated_at"]),
+          );
+        });
+
+        return sorted.slice(0, limit).map((item) => ({
+          thread: this.#buildThreadSummary(item.threadRow),
+          matchKind: item.matchKind,
+          snippet: buildPlainSearchSnippet(item.rawText, tokens, 180),
         }));
       }
 

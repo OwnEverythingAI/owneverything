@@ -15,6 +15,7 @@ import {
 } from "./process-ledger.ts";
 import { FakeDriver } from "./providers/fake-driver.ts";
 import { SessionPool } from "./providers/session-pool.ts";
+import type { ProviderDriver } from "./providers/types.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import {
   SidecarRpcError,
@@ -1710,10 +1711,10 @@ describe("Sidecar NDJSON thread.* RPC integration", () => {
       const listedProviders = (
         provResp["result"] as { providers: Array<{ id: string }> }
       ).providers;
-      assert.equal(listedProviders.length, 4);
+      assert.equal(listedProviders.length, 5);
       assert.deepEqual(
         listedProviders.map((p) => p.id).sort(),
-        ["agy", "codex", "fake", "gemini"],
+        ["agy", "claude", "codex", "fake", "gemini"],
       );
 
       const probeResp = await sendRpc("pr1", "provider.probe", {
@@ -1819,6 +1820,646 @@ describe("Sidecar NDJSON thread.* RPC integration", () => {
       sockets.clear();
       mockWsServer.closeAllConnections?.();
       await new Promise<void>((resolve) => mockWsServer.close(() => resolve()));
+    }
+  });
+});
+
+describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, approvals, turn RESUME_FAILED & rate limits)", () => {
+  it("persists setViewState, rejects resolveInteraction on workspace_approval_link, preserves approval links across boot, and syncs resolution", async () => {
+    const appDataDir = makeTempDir("oe-th-p3-appr-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const events: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver({ chunkDelayMs: 5 })],
+      hooks: { onThreadEvent: (ev) => events.push(ev) },
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        title: "Approval & ViewState Thread",
+        workspaceConnectionId: "local",
+      });
+
+      const vs = await host.setViewState({
+        threadId: thread.id,
+        draftText: "Draft message",
+        lastReadSeq: 2,
+        scrollOffset: -42,
+        contextRailOpen: true,
+      });
+      assert.equal(vs.viewState.draftText, "Draft message");
+      assert.equal(vs.viewState.lastReadSeq, 2);
+      assert.equal(vs.viewState.scrollOffset, 0);
+      assert.equal(vs.viewState.contextRailOpen, true);
+
+      const { interaction } = await host.attachWorkspaceApprovalLink({
+        threadId: thread.id,
+        sourceTurnId: "turn-src-1",
+        workspaceConnectionId: "local",
+        workspaceName: "Local Mode",
+        approvalId: "appr-link-1",
+        canonicalAction: "crm.deal.delete",
+        viaTool: "actions_run_destructive",
+        riskTier: "destructive",
+        inputSummary: { id: "deal-9" },
+      });
+      assert.equal(interaction.kind, "workspace_approval_link");
+      assert.equal(interaction.payload["workspaceId"], "local");
+
+      // ThreadHost.resolveInteraction MUST unconditionally reject workspace_approval_link
+      await assert.rejects(
+        () =>
+          host.resolveInteraction({
+            threadId: thread.id,
+            interactionId: interaction.id,
+            decision: "approve",
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "FORBIDDEN",
+      );
+
+      // reconcileOnBoot MUST NOT expire pending workspace_approval_link
+      await store.acceptTurn({
+        threadId: thread.id,
+        turnId: "turn-stranded-appr",
+        userMessageId: "msg-stranded-appr",
+        text: "stranded",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const boot = await host.reconcileOnBoot();
+      assert.ok(!boot.expiredInteractionIds.includes(interaction.id));
+      const snapAfterBoot = await host.getThreadSnapshot(thread.id);
+      assert.equal(
+        snapAfterBoot.interactions.find((i) => i.id === interaction.id)?.status,
+        "pending",
+      );
+
+      // Trusted human syncResolvedWorkspaceApproval resolves the link & emits interaction_resolved
+      const synced = await host.syncResolvedWorkspaceApproval({
+        workspaceId: "local",
+        approvalId: "appr-link-1",
+        decision: "approve",
+        note: "Approved in Cockpit",
+      });
+      assert.deepEqual(synced.resolvedIds, [interaction.id]);
+      const snapAfterSync = await host.getThreadSnapshot(thread.id);
+      assert.equal(
+        snapAfterSync.interactions.find((i) => i.id === interaction.id)?.status,
+        "resolved",
+      );
+      assert.ok(
+        events.some(
+          (e) =>
+            e.kind === "interaction_resolved" &&
+            e.payload["interactionId"] === interaction.id,
+        ),
+      );
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("recovers from turn-level RESUME_FAILED (thrown and async turn_failed) before output and forwards rate_limit_updated", async () => {
+    const appDataDir = makeTempDir("oe-th-p3-resume-turn-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const events: ThreadEvent[] = [];
+    const startCalls: Array<{
+      remoteSessionId?: string | null;
+      fallbackHistorySummary?: string | null;
+    }> = [];
+    let attemptIndex = 0;
+
+    const mockClaudeDriver: ProviderDriver = {
+      capabilities: {
+        id: "claude",
+        displayName: "Claude Code",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      async probe() {
+        return { available: true, version: "2.1.341", binaryPath: "/bin/claude" };
+      },
+      async startOrResumeSession(p, emit) {
+        startCalls.push({
+          ...(p.remoteSessionId !== undefined
+            ? { remoteSessionId: p.remoteSessionId }
+            : {}),
+          ...(p.fallbackHistorySummary !== undefined
+            ? { fallbackHistorySummary: p.fallbackHistorySummary }
+            : {}),
+        });
+        const myCall = ++attemptIndex;
+        const remoteId = p.remoteSessionId ?? `claude-rem-${myCall}`;
+        return {
+          sessionId: p.sessionId,
+          remoteSessionId: remoteId,
+          providerVersion: "2.1.341",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            if (p.remoteSessionId) {
+              // Simulate ClaudeCodeDriver discovering stale remoteSessionId during sendTurn()
+              setTimeout(() => {
+                emit({
+                  type: "turn_failed",
+                  turnId: input.turnId,
+                  errorCode: "RESUME_FAILED",
+                  errorMessage: "No conversation found with session ID",
+                });
+              }, 10);
+              return { accepted: true };
+            }
+            emit({
+              type: "rate_limit_updated",
+              turnId: input.turnId,
+              providerId: "claude",
+              status: "allowed_warning",
+              rateLimitResetAt: "2026-12-18T12:00:00.000Z",
+              utilization: 0.91,
+              limitLabel: "five_hour",
+            });
+            emit({
+              type: "assistant_delta",
+              turnId: input.turnId,
+              delta: `Reply to: ${input.prompt}`,
+            });
+            emit({ type: "turn_completed", turnId: input.turnId });
+            return { accepted: true };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const host1 = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [mockClaudeDriver],
+      defaultProviderId: "claude",
+      hooks: { onThreadEvent: (ev) => events.push(ev) },
+    });
+
+    try {
+      const { thread } = await host1.createThread({
+        title: "Claude Resume Recovery",
+        workspaceConnectionId: "local",
+        providerId: "claude",
+      });
+      await host1.sendTurn({
+        threadId: thread.id,
+        text: "Remember secret-omega-1",
+      });
+      await waitUntil(async () => {
+        const s = await host1.getThreadSnapshot(thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+      await host1.close();
+
+      // Restart host2: Turn 2 attempts resume -> gets async turn_failed RESUME_FAILED -> falls back to fresh session cleanly
+      const host2 = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [mockClaudeDriver],
+        defaultProviderId: "claude",
+        hooks: { onThreadEvent: (ev) => events.push(ev) },
+      });
+      await host2.sendTurn({
+        threadId: thread.id,
+        text: "Continue Turn 2",
+      });
+      await waitUntil(async () => {
+        const s = await host2.getThreadSnapshot(thread.id);
+        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+      });
+
+      assert.equal(startCalls.length, 3);
+      assert.ok(startCalls[1]!.remoteSessionId);
+      assert.equal(startCalls[2]!.remoteSessionId, null);
+      assert.ok(startCalls[2]!.fallbackHistorySummary?.includes("secret-omega-1"));
+      assert.ok(
+        events.some(
+          (e) =>
+            e.kind === "rate_limit_updated" &&
+            e.payload["providerId"] === "claude" &&
+            e.payload["limitLabel"] === "five_hour",
+        ),
+      );
+      await host2.close();
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("enforces attachment bounds/containment/MIME and preserves queued/active attachments across archiveThread", async () => {
+    const appDataDir = makeTempDir("oe-th-p3-att-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver({ chunkDelayMs: 5 })],
+    });
+
+    try {
+      const { thread } = await host.createThread({
+        title: "Attachments Thread",
+        workspaceConnectionId: "local",
+      });
+
+      // Pre-decode base64 cap -> ATTACHMENT_TOO_LARGE
+      const hugeB64 = "A".repeat(7_200_004);
+      await assert.rejects(
+        () =>
+          host.saveAttachment({
+            threadId: thread.id,
+            name: "huge.txt",
+            mimeType: "text/plain",
+            dataBase64: hugeB64,
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "ATTACHMENT_TOO_LARGE",
+      );
+
+      // Disallowed MIME -> INVALID_ATTACHMENT
+      await assert.rejects(
+        () =>
+          host.saveAttachment({
+            threadId: thread.id,
+            name: "run.sh",
+            mimeType: "application/x-sh",
+            dataBase64: Buffer.from("echo hi").toString("base64"),
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+
+      // Save two valid attachments with directory-traversal filename (sanitized)
+      const saved1 = await host.saveAttachment({
+        threadId: thread.id,
+        name: "../../etc/notes.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("hello attachment 1").toString("base64"),
+      });
+      const saved2 = await host.saveAttachment({
+        threadId: thread.id,
+        name: "unused.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("unused attachment").toString("base64"),
+      });
+      assert.equal(saved1.attachment.name, "notes.txt");
+      assert.ok(fs.existsSync(saved1.attachment.path!));
+      assert.ok(fs.existsSync(saved2.attachment.path!));
+
+      // Forged outside path on sendTurn must be rejected
+      const outsideFile = path.join(appDataDir, "secret.txt");
+      fs.writeFileSync(outsideFile, "secret");
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: thread.id,
+            text: "steal file",
+            attachments: [
+              {
+                id: "att-forged",
+                name: "secret.txt",
+                mimeType: "text/plain",
+                path: outsideFile,
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+
+      // Start a paused turn + enqueue a queued follow-up referencing saved1, then archive -> saved1 stays, saved2 deleted
+      await host.sendTurn({
+        threadId: thread.id,
+        text: "[script:permission]",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(thread.id);
+        return s.interactions.some((i) => i.status === "pending");
+      });
+      await host.enqueueFollowUp({
+        threadId: thread.id,
+        text: "follow up with attachment",
+        attachments: [saved1.attachment],
+      });
+
+      await host.archiveThread(thread.id, true);
+      assert.ok(fs.existsSync(saved1.attachment.path!));
+      assert.ok(!fs.existsSync(saved2.attachment.path!));
+
+      // Delete works for remaining unreferenced file once turn settles
+      const snapPerm = await host.getThreadSnapshot(thread.id);
+      await host.resolveInteraction({
+        threadId: thread.id,
+        interactionId: snapPerm.interactions[0]!.id,
+        decision: "approve",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(thread.id);
+        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+      });
+      await waitUntil(() => !fs.existsSync(saved1.attachment.path!));
+    } finally {
+      await host.close();
+      await store.close();
+    }
+  });
+
+  it("enforces revoked-connection isolation, thread existence on attachment RPCs, pre-queue validation, stranded archived cleanup, and full dead-session retirement", async () => {
+    const appDataDir = makeTempDir("oe-th-p3-reg-");
+    const dbPath = path.join(appDataDir, "threads.db");
+    const store = await ThreadStore.open({ dbPath });
+    const registry = new WorkspaceConnectionRegistry({ store });
+
+    const mockServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      if (req.url === "/api/actions") {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
+          action?: string;
+        };
+        if (body.action === "workspace.member.list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: [{ id: "alice-reg", name: "Alice", role: "owner" }],
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => mockServer.listen(0, "127.0.0.1", r));
+    const port = (mockServer.address() as { port: number }).port;
+
+    let sessionCounter = 0;
+    const claudeMock: ProviderDriver = {
+      capabilities: {
+        id: "claude",
+        displayName: "Claude Code",
+        supportedProfiles: ["business"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: true,
+      },
+      async probe() {
+        return { available: true, version: "2.1.341", binaryPath: "/bin/claude" };
+      },
+      async startOrResumeSession(p, emit) {
+        const idx = ++sessionCounter;
+        const remoteId = p.remoteSessionId ?? `rem-claude-${idx}`;
+        return {
+          sessionId: p.sessionId,
+          remoteSessionId: remoteId,
+          providerVersion: "2.1.341",
+          async sendTurn(input) {
+            emit({ type: "turn_started", turnId: input.turnId });
+            if (p.remoteSessionId) {
+              setTimeout(() => {
+                emit({
+                  type: "turn_failed",
+                  turnId: input.turnId,
+                  errorCode: "RESUME_FAILED",
+                  errorMessage: "Session missing",
+                });
+              }, 10);
+              return { accepted: true };
+            }
+            emit({ type: "assistant_delta", turnId: input.turnId, delta: "ok" });
+            emit({ type: "turn_completed", turnId: input.turnId });
+            return { accepted: true };
+          },
+          async interrupt() {},
+          async resolveInteraction() {},
+          async close() {},
+        };
+      },
+    };
+
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver({ chunkDelayMs: 5 }), claudeMock],
+      connectionRegistry: registry,
+    });
+
+    try {
+      await registry.connectPaired({
+        id: "ws-reg",
+        name: "Reg WS",
+        baseUrl: `http://127.0.0.1:${port}`,
+        token: "oe_user_reg",
+        installationId: "inst-reg",
+        memberId: "alice-reg",
+        tokenId: "tok-reg",
+      });
+
+      // 1. Nonexistent threadId on saveAttachment / deleteAttachment throws NOT_FOUND without creating scratch dirs
+      await assert.rejects(
+        () =>
+          host.saveAttachment({
+            threadId: "th-does-not-exist",
+            name: "a.txt",
+            mimeType: "text/plain",
+            dataBase64: Buffer.from("hi").toString("base64"),
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "NOT_FOUND",
+      );
+      assert.equal(
+        fs.existsSync(path.join(appDataDir, "scratch", "th-does-not-exist")),
+        false,
+      );
+      await assert.rejects(
+        () =>
+          host.deleteAttachment({
+            threadId: "th-does-not-exist",
+            attachmentId: "att-missing",
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "NOT_FOUND",
+      );
+
+      // 2. Forged attachment on sendTurn while another turn is active must reject BEFORE enqueueInput
+      const { thread } = await host.createThread({
+        title: "Reg Isolation Secret",
+        workspaceConnectionId: "ws-reg",
+        providerId: "fake",
+      });
+      await host.sendTurn({ threadId: thread.id, text: "[script:permission]" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(thread.id);
+        return s.interactions.some((i) => i.status === "pending");
+      });
+      const outsidePath = path.join(appDataDir, "outside.txt");
+      fs.writeFileSync(outsidePath, "no");
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: thread.id,
+            text: "queued with evil path",
+            attachments: [
+              {
+                id: "att-bad",
+                name: "outside.txt",
+                mimeType: "text/plain",
+                path: outsidePath,
+              },
+            ],
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "INVALID_ATTACHMENT",
+      );
+      const snapAfterBadQueue = await host.getThreadSnapshot(thread.id);
+      assert.equal(snapAfterBadQueue.queuedInputs.length, 0);
+
+      // Approve paused turn
+      await host.resolveInteraction({
+        threadId: thread.id,
+        interactionId: snapAfterBadQueue.interactions[0]!.id,
+        decision: "approve",
+      });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+
+      // 3. RESUME_FAILED retires BOTH prior dead session and newly created session holding dead remoteSessionId
+      const { thread: resumeThread } = await host.createThread({
+        title: "Dead Session Retire",
+        workspaceConnectionId: "ws-reg",
+        providerId: "claude",
+      });
+      await host.sendTurn({ threadId: resumeThread.id, text: "Turn 1" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(resumeThread.id);
+        return s.turns[0]?.status === "completed";
+      });
+      const snap1 = await host.getThreadSnapshot(resumeThread.id);
+      const oldSessionId = snap1.providerSessions[0]!.id;
+      const deadRemoteId = snap1.providerSessions[0]!.remoteSessionId!;
+      await host.close();
+
+      const host2 = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [new FakeDriver({ chunkDelayMs: 5 }), claudeMock],
+        connectionRegistry: registry,
+      });
+      await host2.sendTurn({ threadId: resumeThread.id, text: "Turn 2" });
+      await waitUntil(async () => {
+        const s = await host2.getThreadSnapshot(resumeThread.id);
+        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+      });
+      const snap2 = await host2.getThreadSnapshot(resumeThread.id);
+      const oldAfter = snap2.providerSessions.find((p) => p.id === oldSessionId)!;
+      assert.equal(oldAfter.status, "closed");
+      assert.equal(oldAfter.remoteSessionId, null);
+      assert.ok(
+        snap2.providerSessions
+          .filter((p) => p.id !== snap2.providerSessions[snap2.providerSessions.length - 1]!.id)
+          .every((p) => p.remoteSessionId !== deadRemoteId),
+      );
+
+      // 4. reconcileOnBoot cleans up stranded archived thread attachments
+      const { thread: archThread } = await host2.createThread({
+        title: "Archived Stranded Attachment",
+        workspaceConnectionId: "ws-reg",
+        providerId: "fake",
+      });
+      const savedArch = await host2.saveAttachment({
+        threadId: archThread.id,
+        name: "stranded.txt",
+        mimeType: "text/plain",
+        dataBase64: Buffer.from("stranded").toString("base64"),
+      });
+      await store.acceptTurn({
+        threadId: archThread.id,
+        turnId: "turn-arch-stranded",
+        userMessageId: "msg-arch-stranded",
+        text: "stranded",
+        attachments: [savedArch.attachment],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await host2.archiveThread(archThread.id, true);
+      assert.ok(fs.existsSync(savedArch.attachment.path!));
+      await host2.reconcileOnBoot();
+      assert.ok(!fs.existsSync(savedArch.attachment.path!));
+
+      // 5. Thread without thread_workspaces row still checks connectionRegistry; unpairWorkspace -> status='revoked' fails closed across searchThreads, listThreads, getThreadSnapshot
+      const unbound = await store.createThread({
+        id: "th-unbound-reg",
+        title: "Unbound Thread",
+        workspaceConnectionId: "ws-missing",
+        executionPolicy: {
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+          capabilityProfile: "business",
+        },
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        originKind: "user",
+        originRef: null,
+        connection: null,
+      });
+      assert.ok(unbound.thread.id);
+      await assert.rejects(
+        () => host2.getThreadSnapshot("th-unbound-reg"),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "UNAUTHENTICATED",
+      );
+
+      await registry.unpairWorkspace("ws-reg");
+      assert.equal(
+        (await host2.searchThreads({ query: "Reg Isolation Secret" })).length,
+        0,
+      );
+      assert.equal(
+        (await host2.listThreads({ workspaceConnectionId: "ws-reg" })).length,
+        0,
+      );
+      await assert.rejects(
+        () => host2.getThreadSnapshot(thread.id),
+        (err: unknown) =>
+          err instanceof SidecarRpcError && err.code === "WORKSPACE_REVOKED",
+      );
+      await host2.close();
+    } finally {
+      await host.close();
+      await store.close();
+      mockServer.closeAllConnections?.();
+      await new Promise<void>((r) => mockServer.close(() => r()));
     }
   });
 });

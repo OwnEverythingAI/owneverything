@@ -12,6 +12,7 @@ import type {
   ExecutionPolicy,
   ProviderDriver,
   ProviderSessionHandle,
+  RiskTier,
   ThreadAttachment,
   TierDecision,
   WorkspaceAuthority,
@@ -26,6 +27,7 @@ import type {
   ThreadInteraction,
   ThreadMessage,
   ThreadRecord,
+  ThreadSearchHit,
   ThreadSnapshot,
   ThreadSummary,
   ToolExecution,
@@ -54,6 +56,90 @@ export class SidecarRpcError extends Error {
 }
 
 const SAFE_PATH_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENT_BASE64_CHARS = 7_200_000;
+export const MAX_ATTACHMENTS_PER_THREAD_TURN = 8;
+
+export const ALLOWED_ATTACHMENT_MIME_TYPES = new Set<string>([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+]);
+
+const MIME_EXT_MAP: Readonly<Record<string, string>> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "application/pdf": "pdf",
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "text/csv": "csv",
+  "application/json": "json",
+};
+
+function sanitizeAttachmentFilename(rawName: string, mimeType: string): string {
+  const ext = MIME_EXT_MAP[mimeType] ?? "bin";
+  const fallback = `attachment.${ext}`;
+  if (typeof rawName !== "string") return fallback;
+  if (rawName.includes("\0") || /[\u0000-\u001f\u007f]/.test(rawName)) {
+    return fallback;
+  }
+  const base = path.posix.basename(rawName.replaceAll("\\", "/")).trim();
+  if (!base || base === "." || base === ".." || base.includes("..")) {
+    return fallback;
+  }
+  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    return fallback;
+  }
+  if (cleaned.length <= 120) return cleaned;
+  const parsedExt = path.posix.extname(cleaned);
+  const stem = cleaned.slice(0, Math.max(1, 120 - parsedExt.length));
+  return `${stem}${parsedExt}`;
+}
+
+function assertContainedAttachmentPath(
+  attachmentsDir: string,
+  targetPath: string,
+): string {
+  const dirStat = fs.lstatSync(attachmentsDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new SidecarRpcError(
+      "INVALID_ATTACHMENT",
+      "Attachment root directory must be a non-symlink directory",
+    );
+  }
+  const realRoot = fs.realpathSync(attachmentsDir);
+  const targetStat = fs.lstatSync(targetPath);
+  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+    throw new SidecarRpcError(
+      "INVALID_ATTACHMENT",
+      "Attachment file must be a regular non-symlink file",
+    );
+  }
+  const realTarget = fs.realpathSync(targetPath);
+  const rel = path.relative(realRoot, realTarget);
+  if (
+    !rel ||
+    rel.startsWith("..") ||
+    path.isAbsolute(rel) ||
+    rel.includes(path.sep)
+  ) {
+    throw new SidecarRpcError(
+      "INVALID_ATTACHMENT",
+      "Attachment path escapes thread .attachments directory",
+    );
+  }
+  return realTarget;
+}
 
 export function assertSafePathSegment(
   segment: string,
@@ -299,11 +385,21 @@ interface ActiveThreadSession {
   fallbackHistorySummary: string | null;
 }
 
+interface EnsuredDriverSession extends ActiveThreadSession {
+  readonly gatewayUrl: string | null;
+  readonly gatewayToken: string | null;
+  readonly resumedFromRemoteSessionId: string | null;
+}
+
 interface ActiveTurnEntry {
   readonly threadId: string;
   sessionId: string | null;
   releaseSlot?: (() => void) | undefined;
   readonly abortController: AbortController;
+  hadOutputOrToolCall: boolean;
+  resumedFromRemoteSessionId: string | null;
+  resumeFallbackAttempted: boolean;
+  retryFromResumeFailure?: (() => Promise<void>) | undefined;
 }
 
 export class ThreadHost {
@@ -465,6 +561,9 @@ export class ThreadHost {
       sessionId,
       releaseSlot,
       abortController,
+      hadOutputOrToolCall: false,
+      resumedFromRemoteSessionId: null,
+      resumeFallbackAttempted: false,
     });
     this.#notifyActiveTurns();
   }
@@ -479,6 +578,178 @@ export class ThreadHost {
       // Ignore slot release error
     }
     this.#notifyActiveTurns();
+    void this.#maybeCleanupArchivedThreadAttachments(entry.threadId);
+  }
+
+  #resolveThreadAttachmentsDir(threadId: string): string {
+    const safeThreadId = assertSafePathSegment(threadId, "threadId");
+    return path.join(this.#appDataDir, "scratch", safeThreadId, ".attachments");
+  }
+
+  #validateSubmittedAttachments(
+    threadId: string,
+    attachments: readonly ThreadAttachment[] | undefined,
+  ): ThreadAttachment[] {
+    if (!attachments || attachments.length === 0) return [];
+    if (attachments.length > MAX_ATTACHMENTS_PER_THREAD_TURN) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        `Too many attachments (max ${MAX_ATTACHMENTS_PER_THREAD_TURN} per turn)`,
+      );
+    }
+    const attachmentsDir = this.#resolveThreadAttachmentsDir(threadId);
+    if (!fs.existsSync(attachmentsDir)) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Thread attachments directory does not exist",
+      );
+    }
+    const validated: ThreadAttachment[] = [];
+    for (const att of attachments) {
+      if (
+        !att ||
+        typeof att.id !== "string" ||
+        !att.id.trim() ||
+        typeof att.name !== "string" ||
+        !att.name.trim() ||
+        typeof att.path !== "string" ||
+        !att.path.trim()
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment must include id, name, and path",
+        );
+      }
+      const mimeType =
+        typeof att.mimeType === "string"
+          ? att.mimeType.trim().toLowerCase()
+          : "";
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          `Disallowed attachment mimeType: "${String(att.mimeType)}"`,
+        );
+      }
+      const realPath = assertContainedAttachmentPath(attachmentsDir, att.path);
+      const stat = fs.statSync(realPath);
+      if (stat.size > MAX_ATTACHMENT_BYTES) {
+        throw new SidecarRpcError(
+          "ATTACHMENT_TOO_LARGE",
+          `Attachment exceeds ${MAX_ATTACHMENT_BYTES} bytes`,
+        );
+      }
+      validated.push({
+        id: att.id.trim(),
+        name: sanitizeAttachmentFilename(att.name, mimeType),
+        mimeType,
+        byteLen: stat.size,
+        path: realPath,
+      });
+    }
+    return validated;
+  }
+
+  async #cleanupThreadAttachments(
+    threadId: string,
+    protectedRealPaths: ReadonlySet<string>,
+  ): Promise<void> {
+    const attachmentsDir = this.#resolveThreadAttachmentsDir(threadId);
+    if (!fs.existsSync(attachmentsDir)) return;
+    let dirStat: fs.Stats;
+    try {
+      dirStat = fs.lstatSync(attachmentsDir);
+    } catch {
+      return;
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+    const realRoot = fs.realpathSync(attachmentsDir);
+    const entries = fs.readdirSync(realRoot, { withFileTypes: true });
+    let keptAny = false;
+    for (const entry of entries) {
+      const candidate = path.join(realRoot, entry.name);
+      try {
+        const st = fs.lstatSync(candidate);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const realFile = fs.realpathSync(candidate);
+        const rel = path.relative(realRoot, realFile);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        if (protectedRealPaths.has(realFile)) {
+          keptAny = true;
+          continue;
+        }
+        fs.unlinkSync(realFile);
+      } catch {
+        // Ignore individual unlink races
+      }
+    }
+    if (!keptAny && protectedRealPaths.size === 0) {
+      try {
+        const remaining = fs.readdirSync(realRoot);
+        if (remaining.length === 0) {
+          fs.rmdirSync(realRoot);
+        }
+      } catch {
+        // Ignore cleanup failure
+      }
+    }
+  }
+
+  async #collectProtectedAttachmentPaths(
+    threadId: string,
+  ): Promise<{ readonly archived: boolean; readonly paths: Set<string> }> {
+    const snap = await this.#store.getThreadSnapshot(threadId);
+    const activeTurnIds = new Set(
+      snap.turns
+        .filter(
+          (t) =>
+            t.status === "accepted" ||
+            t.status === "running" ||
+            t.status === "waiting_interaction",
+        )
+        .map((t) => t.id),
+    );
+    const protectedPaths = new Set<string>();
+    for (const msg of snap.messages) {
+      if (msg.turnId && activeTurnIds.has(msg.turnId)) {
+        for (const att of msg.attachments) {
+          if (att.path) {
+            try {
+              protectedPaths.add(fs.realpathSync(att.path));
+            } catch {
+              protectedPaths.add(path.resolve(att.path));
+            }
+          }
+        }
+      }
+    }
+    for (const q of snap.queuedInputs) {
+      if (q.status === "queued") {
+        for (const att of q.attachments) {
+          if (att.path) {
+            try {
+              protectedPaths.add(fs.realpathSync(att.path));
+            } catch {
+              protectedPaths.add(path.resolve(att.path));
+            }
+          }
+        }
+      }
+    }
+    return {
+      archived: snap.thread.archivedAt !== null,
+      paths: protectedPaths,
+    };
+  }
+
+  async #maybeCleanupArchivedThreadAttachments(threadId: string): Promise<void> {
+    if (this.#closed) return;
+    try {
+      const state = await this.#collectProtectedAttachmentPaths(threadId);
+      if (!state.archived) return;
+      await this.#cleanupThreadAttachments(threadId, state.paths);
+    } catch {
+      // Best-effort deferred cleanup
+    }
   }
 
   async #getConnectionForWorkspace(
@@ -497,13 +768,61 @@ export class ThreadHost {
       threadId,
       knownWorkspaceConnectionId,
     );
-    if (!binding) return;
-    this.#threadConnections.set(threadId, binding.workspaceConnectionId);
+    if (binding) {
+      this.#threadConnections.set(threadId, binding.workspaceConnectionId);
+    }
 
-    const conn = await this.#getConnectionForWorkspace(
-      binding.workspaceConnectionId,
-    );
+    if (this.#connectionRegistry) {
+      const workspaceConnectionId =
+        binding?.workspaceConnectionId ??
+        knownWorkspaceConnectionId ??
+        (await this.#store.getThread(threadId))?.workspaceConnectionId;
+      if (!workspaceConnectionId) {
+        throw new SidecarRpcError(
+          "PRINCIPAL_MISMATCH",
+          `Thread '${threadId}' has no active workspace connection`,
+        );
+      }
+      const conn =
+        this.#connectionRegistry.getConnection(workspaceConnectionId) ?? null;
+      if (!conn) {
+        throw new SidecarRpcError(
+          binding ? "PRINCIPAL_MISMATCH" : "UNAUTHENTICATED",
+          `Workspace connection '${workspaceConnectionId}' is not registered`,
+        );
+      }
+      if (conn.status === "revoked") {
+        throw new SidecarRpcError(
+          "WORKSPACE_REVOKED",
+          `Workspace connection '${workspaceConnectionId}' has been revoked`,
+        );
+      }
+      if (
+        binding &&
+        (!binding.memberId ||
+          !conn.memberId ||
+          binding.memberId !== conn.memberId ||
+          !binding.installationId ||
+          !conn.installationId ||
+          binding.installationId !== conn.installationId)
+      ) {
+        throw new SidecarRpcError(
+          "PRINCIPAL_MISMATCH",
+          `Thread '${threadId}' is bound to a different workspace principal and cannot be accessed`,
+        );
+      }
+      return;
+    }
+
+    if (!binding) return;
+    const conn = await this.#store.getConnection(binding.workspaceConnectionId);
     if (!conn) return;
+    if (conn.status === "revoked") {
+      throw new SidecarRpcError(
+        "WORKSPACE_REVOKED",
+        `Workspace connection '${binding.workspaceConnectionId}' has been revoked`,
+      );
+    }
 
     if (
       !binding.memberId ||
@@ -719,9 +1038,11 @@ export class ThreadHost {
     const reconciledTurnIds: string[] = [];
     const expiredInteractionIds: string[] = [];
     const reconciledExecIds = new Set<string>();
+    const affectedThreadIds = new Set<string>();
 
     for (const item of stranded) {
       const { turn, pendingInteractions, toolExecutions } = item;
+      affectedThreadIds.add(turn.threadId);
 
       for (const interaction of pendingInteractions) {
         try {
@@ -785,6 +1106,7 @@ export class ThreadHost {
     for (const exec of remainingUnreconciled) {
       if (reconciledExecIds.has(exec.id)) continue;
       reconciledExecIds.add(exec.id);
+      affectedThreadIds.add(exec.threadId);
       try {
         await this.#reconcileSingleToolExecution(exec, options);
       } catch {
@@ -794,6 +1116,10 @@ export class ThreadHost {
 
     this.#activeTurns.clear();
     this.#notifyActiveTurns();
+
+    for (const tid of affectedThreadIds) {
+      await this.#maybeCleanupArchivedThreadAttachments(tid);
+    }
 
     return { reconciledTurnIds, expiredInteractionIds };
   }
@@ -816,18 +1142,25 @@ export class ThreadHost {
     const visible: ThreadSummary[] = [];
     for (const t of threads) {
       const binding = bindingByKey.get(`${t.id}:${t.workspaceConnectionId}`);
+      let conn = connCache.get(t.workspaceConnectionId);
+      if (conn === undefined) {
+        conn = this.#connectionRegistry
+          ? (this.#connectionRegistry.getConnection(t.workspaceConnectionId) ??
+            null)
+          : await this.#store.getConnection(t.workspaceConnectionId);
+        connCache.set(t.workspaceConnectionId, conn);
+      }
+      if (this.#connectionRegistry && (!conn || conn.status === "revoked")) {
+        continue;
+      }
       if (!binding) {
         visible.push(t);
         continue;
       }
-      let conn = connCache.get(t.workspaceConnectionId);
-      if (conn === undefined) {
-        conn = await this.#getConnectionForWorkspace(t.workspaceConnectionId);
-        connCache.set(t.workspaceConnectionId, conn);
-      }
       if (
         conn &&
-        (!binding.memberId ||
+        (conn.status === "revoked" ||
+          !binding.memberId ||
           !conn.memberId ||
           binding.memberId !== conn.memberId ||
           !binding.installationId ||
@@ -939,6 +1272,10 @@ export class ThreadHost {
       await this.#assertThreadPrincipalAccess(threadId);
       const res = await this.#store.archiveThread(threadId, archived);
       this.#emitThreadEvent(res.event);
+      if (archived) {
+        const state = await this.#collectProtectedAttachmentPaths(threadId);
+        await this.#cleanupThreadAttachments(threadId, state.paths);
+      }
       return { thread: res.thread };
     });
   }
@@ -969,6 +1306,349 @@ export class ThreadHost {
       });
       return { viewState };
     });
+  }
+
+  async setViewState(params: {
+    readonly threadId: string;
+    readonly draftText?: string;
+    readonly lastReadSeq?: number;
+    readonly scrollOffset?: number;
+    readonly contextRailOpen?: boolean;
+  }) {
+    return this.#enqueueThread(params.threadId, async () => {
+      await this.#assertThreadPrincipalAccess(params.threadId);
+      const clampedScroll =
+        params.scrollOffset !== undefined && Number.isFinite(params.scrollOffset)
+          ? Math.max(0, Math.floor(params.scrollOffset))
+          : undefined;
+      const viewState = await this.#store.updateViewState({
+        threadId: params.threadId,
+        ...(params.draftText !== undefined
+          ? { draftText: params.draftText }
+          : {}),
+        ...(params.lastReadSeq !== undefined
+          ? { lastReadSeq: params.lastReadSeq }
+          : {}),
+        ...(clampedScroll !== undefined ? { scrollOffset: clampedScroll } : {}),
+        ...(params.contextRailOpen !== undefined
+          ? { contextRailOpen: params.contextRailOpen }
+          : {}),
+      });
+      return { viewState };
+    });
+  }
+
+  async searchThreads(params: {
+    readonly query: string;
+    readonly workspaceConnectionId?: string;
+    readonly includeArchived?: boolean;
+    readonly limit?: number;
+  }): Promise<ThreadSearchHit[]> {
+    const requestedLimit =
+      params.limit !== undefined && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(50, Math.floor(params.limit)))
+        : 20;
+
+    if (params.workspaceConnectionId && this.#connectionRegistry) {
+      const targetConn = this.#connectionRegistry.getConnection(
+        params.workspaceConnectionId,
+      );
+      if (!targetConn || targetConn.status === "revoked") {
+        return [];
+      }
+    }
+
+    const [candidates, bindings] = await Promise.all([
+      this.#store.searchThreads({
+        ...params,
+        limit: Math.min(50, Math.max(requestedLimit * 2, 25)),
+      }),
+      this.#store.listThreadWorkspaceBindings(),
+    ]);
+    if (candidates.length === 0) return [];
+
+    const bindingByKey = new Map<string, (typeof bindings)[number]>();
+    for (const b of bindings) {
+      bindingByKey.set(`${b.threadId}:${b.workspaceConnectionId}`, b);
+    }
+
+    const connCache = new Map<string, WorkspaceConnection | null>();
+    const visible: ThreadSearchHit[] = [];
+
+    for (const hit of candidates) {
+      const t = hit.thread;
+      let conn = connCache.get(t.workspaceConnectionId);
+      if (conn === undefined) {
+        conn = this.#connectionRegistry
+          ? (this.#connectionRegistry.getConnection(t.workspaceConnectionId) ??
+            null)
+          : await this.#store.getConnection(t.workspaceConnectionId);
+        connCache.set(t.workspaceConnectionId, conn);
+      }
+
+      if (this.#connectionRegistry && (!conn || conn.status === "revoked")) {
+        continue;
+      }
+
+      const binding = bindingByKey.get(`${t.id}:${t.workspaceConnectionId}`);
+      if (binding && conn) {
+        if (
+          !binding.memberId ||
+          !conn.memberId ||
+          binding.memberId !== conn.memberId ||
+          !binding.installationId ||
+          !conn.installationId ||
+          binding.installationId !== conn.installationId
+        ) {
+          continue;
+        }
+      }
+
+      visible.push(hit);
+      if (visible.length >= requestedLimit) break;
+    }
+
+    return visible;
+  }
+
+  async saveAttachment(params: {
+    readonly threadId: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly dataBase64: string;
+  }): Promise<{ readonly attachment: ThreadAttachment }> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Thread not found: ${params.threadId}`,
+        );
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      const mimeType =
+        typeof params.mimeType === "string"
+          ? params.mimeType.trim().toLowerCase()
+          : "";
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          `Unsupported attachment mimeType: "${String(params.mimeType)}"`,
+        );
+      }
+      if (typeof params.dataBase64 !== "string") {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment dataBase64 must be a string",
+        );
+      }
+      if (params.dataBase64.length > MAX_ATTACHMENT_BASE64_CHARS) {
+        throw new SidecarRpcError(
+          "ATTACHMENT_TOO_LARGE",
+          `Encoded attachment exceeds max ${MAX_ATTACHMENT_BASE64_CHARS} base64 chars`,
+        );
+      }
+      const cleanedBase64 = params.dataBase64.replace(/\s+/g, "");
+      if (
+        cleanedBase64.length === 0 ||
+        cleanedBase64.length % 4 !== 0 ||
+        !/^[A-Za-z0-9+/]*={0,2}$/.test(cleanedBase64)
+      ) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment dataBase64 is not valid base64",
+        );
+      }
+      const decoded = Buffer.from(cleanedBase64, "base64");
+      if (decoded.byteLength === 0) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment payload cannot be empty",
+        );
+      }
+      if (decoded.byteLength > MAX_ATTACHMENT_BYTES) {
+        throw new SidecarRpcError(
+          "ATTACHMENT_TOO_LARGE",
+          `Attachment exceeds maximum size of ${MAX_ATTACHMENT_BYTES} bytes`,
+        );
+      }
+
+      const safeThreadId = assertSafePathSegment(params.threadId, "threadId");
+      const threadScratchDir = path.join(this.#appDataDir, "scratch", safeThreadId);
+      const attachmentsDir = path.join(threadScratchDir, ".attachments");
+      fs.mkdirSync(threadScratchDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(threadScratchDir, 0o700);
+          fs.chmodSync(attachmentsDir, 0o700);
+        } catch {
+          // ignore if unsupported
+        }
+      }
+
+      const dirStat = fs.lstatSync(attachmentsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment root directory must be a non-symlink directory",
+        );
+      }
+
+      const attId = `att-${randomUUID()}`;
+      const safeName = sanitizeAttachmentFilename(params.name, mimeType);
+      const targetPath = path.join(attachmentsDir, `${attId}-${safeName}`);
+      fs.writeFileSync(targetPath, decoded, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        try {
+          fs.chmodSync(targetPath, 0o600);
+        } catch {
+          // ignore if unsupported
+        }
+      }
+      const realPath = assertContainedAttachmentPath(attachmentsDir, targetPath);
+
+      return {
+        attachment: {
+          id: attId,
+          name: safeName,
+          mimeType,
+          byteLen: decoded.byteLength,
+          path: realPath,
+        },
+      };
+    });
+  }
+
+  async deleteAttachment(params: {
+    readonly threadId: string;
+    readonly attachmentId: string;
+  }): Promise<{ readonly ok: true }> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new SidecarRpcError(
+          "NOT_FOUND",
+          `Thread not found: ${params.threadId}`,
+        );
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      const safeAttId = assertSafePathSegment(
+        params.attachmentId,
+        "attachmentId",
+      );
+      const attachmentsDir = this.#resolveThreadAttachmentsDir(params.threadId);
+      if (!fs.existsSync(attachmentsDir)) {
+        return { ok: true as const };
+      }
+      const dirStat = fs.lstatSync(attachmentsDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment root directory must be a non-symlink directory",
+        );
+      }
+      const realRoot = fs.realpathSync(attachmentsDir);
+      const entries = fs.readdirSync(realRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (
+          entry.name !== safeAttId &&
+          !entry.name.startsWith(`${safeAttId}-`)
+        ) {
+          continue;
+        }
+        const candidate = path.join(realRoot, entry.name);
+        const realFile = assertContainedAttachmentPath(realRoot, candidate);
+        fs.unlinkSync(realFile);
+      }
+      return { ok: true as const };
+    });
+  }
+
+  async attachWorkspaceApprovalLink(params: {
+    readonly threadId: string;
+    readonly sourceTurnId: string | null;
+    readonly workspaceConnectionId: string;
+    readonly workspaceName: string;
+    readonly approvalId: string;
+    readonly canonicalAction: string;
+    readonly viaTool: string;
+    readonly riskTier: RiskTier | string;
+    readonly inputSummary: Record<string, unknown>;
+  }): Promise<{ readonly interaction: ThreadInteraction }> {
+    return this.#enqueueThread(params.threadId, async () => {
+      const snap = await this.#store.getThreadSnapshot(params.threadId);
+      const existing = snap.interactions.find(
+        (i) =>
+          i.kind === "workspace_approval_link" &&
+          i.status === "pending" &&
+          i.payload["workspaceId"] === params.workspaceConnectionId &&
+          i.payload["approvalId"] === params.approvalId,
+      );
+      if (existing) {
+        return { interaction: existing };
+      }
+      const created = await this.#store.createInteraction({
+        id: `int-${randomUUID()}`,
+        threadId: params.threadId,
+        turnId: null,
+        kind: "workspace_approval_link",
+        title: `Approval required: ${params.canonicalAction}`,
+        payload: {
+          workspaceId: params.workspaceConnectionId,
+          workspaceName: params.workspaceName,
+          approvalId: params.approvalId,
+          canonicalAction: params.canonicalAction,
+          viaTool: params.viaTool,
+          riskTier: params.riskTier,
+          inputSummary: params.inputSummary,
+          sourceTurnId: params.sourceTurnId,
+        },
+        transitionTurnToWaiting: false,
+      });
+      this.#emitThreadEvent(created.event);
+      return { interaction: created.interaction };
+    });
+  }
+
+  async syncResolvedWorkspaceApproval(params: {
+    readonly workspaceId: string;
+    readonly approvalId: string;
+    readonly decision: "approve" | "reject";
+    readonly note?: string;
+  }): Promise<{ readonly resolvedIds: readonly string[] }> {
+    const pending = await this.#store.listPendingApprovalInteractions(
+      params.workspaceId,
+      params.approvalId,
+    );
+    const resolvedIds: string[] = [];
+    for (const inter of pending) {
+      await this.#enqueueThread(inter.threadId, async () => {
+        try {
+          const res = await this.#store.resolveInteraction({
+            id: inter.id,
+            threadId: inter.threadId,
+            status: "resolved",
+            resolution: {
+              decision: params.decision,
+              source: "desktop_resolve_approval",
+              ...(params.note !== undefined ? { note: params.note } : {}),
+            },
+          });
+          this.#emitThreadEvent(res.event);
+          resolvedIds.push(inter.id);
+        } catch {
+          // Interaction may already be resolved concurrently
+        }
+      });
+    }
+    return { resolvedIds };
   }
 
   async subscribe(params: {
@@ -1082,6 +1762,11 @@ export class ThreadHost {
       thread.workspaceConnectionId,
     );
 
+    const validatedAttachments = this.#validateSubmittedAttachments(
+      params.threadId,
+      params.attachments,
+    );
+
     const activeTurn = snapshot.turns.find(
       (t) =>
         t.status === "accepted" ||
@@ -1094,7 +1779,7 @@ export class ThreadHost {
         id: `qi-${randomUUID()}`,
         threadId: params.threadId,
         text: params.text,
-        attachments: params.attachments ?? [],
+        attachments: validatedAttachments,
         modelOverride: params.model ?? null,
       });
       this.#emitThreadEvent(queued.event);
@@ -1191,7 +1876,7 @@ export class ThreadHost {
       turnId,
       userMessageId,
       text: params.text,
-      attachments: params.attachments ?? [],
+      attachments: validatedAttachments,
       providerSessionId: null,
       principalKind,
       triggerKind,
@@ -1209,7 +1894,7 @@ export class ThreadHost {
       model: params.model !== undefined ? params.model : thread.model,
       effort: params.effort ?? null,
       prompt: params.text,
-      attachments: params.attachments,
+      attachments: validatedAttachments,
       capabilityProfile: effectivePolicy.capabilityProfile,
       executionPolicy: effectivePolicy,
       turnId,
@@ -1247,6 +1932,47 @@ export class ThreadHost {
     readonly abortController: AbortController;
   }): Promise<void> {
     const { turnId, thread, abortController } = params;
+    const sendTurnOnActiveSession = async (
+      sessionToUse: EnsuredDriverSession,
+      entry: ActiveTurnEntry,
+    ): Promise<void> => {
+      entry.sessionId = sessionToUse.session.id;
+      entry.resumedFromRemoteSessionId =
+        sessionToUse.resumedFromRemoteSessionId;
+
+      await this.#store.updateTurnStatus({
+        turnId,
+        threadId: thread.id,
+        status: "accepted",
+        providerSessionId: sessionToUse.session.id,
+      });
+
+      const summaryToUse = sessionToUse.fallbackHistorySummary;
+      if (summaryToUse) {
+        sessionToUse.fallbackHistorySummary = null;
+        const liveSession = this.#sessionsByThread.get(thread.id);
+        if (liveSession) {
+          liveSession.fallbackHistorySummary = null;
+        }
+      }
+      const effectivePrompt = summaryToUse
+        ? `[Resumed conversation context]\n${summaryToUse}\n\n[Current message]\n${params.prompt}`
+        : params.prompt;
+
+      await sessionToUse.handle.sendTurn({
+        turnId,
+        prompt: effectivePrompt,
+        ...(params.attachments !== undefined
+          ? { attachments: params.attachments }
+          : {}),
+        model: params.model,
+        effort: params.effort,
+        executionPolicy: params.executionPolicy,
+        gatewayUrl: sessionToUse.gatewayUrl,
+        gatewayToken: sessionToUse.gatewayToken,
+      });
+    };
+
     try {
       if (abortController.signal.aborted || this.#closed) {
         return;
@@ -1298,40 +2024,119 @@ export class ThreadHost {
         releaseSlot?.();
         return;
       }
-      activeEntry.sessionId = activeSession.session.id;
       activeEntry.releaseSlot = releaseSlot;
 
-      await this.#store.updateTurnStatus({
-        turnId,
-        threadId: thread.id,
-        status: "accepted",
-        providerSessionId: activeSession.session.id,
-      });
+      let latestDeadSession: ProviderSession = activeSession.session;
+      const retryFromResumeFailure = async () => {
+        if (abortController.signal.aborted || this.#closed) return;
+        const freshSummary = buildConversationResumeSummary(
+          params.snapshot.messages,
+        );
+        const deadRemoteId =
+          latestDeadSession.remoteSessionId ??
+          activeEntry.resumedFromRemoteSessionId;
+        const currentLive = this.#sessionsByThread.get(thread.id);
+        if (currentLive && currentLive.session.id === latestDeadSession.id) {
+          this.#sessionsByThread.delete(thread.id);
+          await this.#closeActiveSession(currentLive, "manual");
+        }
+        await this.#store
+          .upsertProviderSession({
+            ...latestDeadSession,
+            status: "closed",
+            remoteSessionId: null,
+            updatedAt: new Date().toISOString(),
+          })
+          .catch(() => {});
+        if (deadRemoteId) {
+          const allSessions = await this.#store
+            .listProviderSessions(thread.id)
+            .catch(() => []);
+          for (const ps of allSessions) {
+            if (ps.id !== latestDeadSession.id && ps.remoteSessionId === deadRemoteId) {
+              await this.#store
+                .upsertProviderSession({
+                  ...ps,
+                  status: "closed",
+                  remoteSessionId: null,
+                  updatedAt: new Date().toISOString(),
+                })
+                .catch(() => {});
+            }
+          }
+        }
 
-      const summaryToUse = activeSession.fallbackHistorySummary;
-      if (summaryToUse) {
-        activeSession.fallbackHistorySummary = null;
-        const liveSession = this.#sessionsByThread.get(thread.id);
-        if (liveSession) {
-          liveSession.fallbackHistorySummary = null;
+        try {
+          activeEntry.releaseSlot?.();
+        } catch {
+          // ignore
+        }
+        activeEntry.releaseSlot = undefined;
+
+        const freshSession = await this.#ensureDriverSession({
+          thread,
+          snapshot: params.snapshot,
+          driver: params.driver,
+          providerId: params.providerId,
+          model: params.model,
+          effort: params.effort,
+          capabilityProfile: params.capabilityProfile,
+          executionPolicy: params.executionPolicy,
+          turnId,
+          principalKind: params.principalKind,
+          triggerKind: params.triggerKind,
+          memberId: params.memberId,
+          connectionGeneration: params.connectionGeneration,
+          forceFreshFallbackSummary: freshSummary,
+        });
+        latestDeadSession = freshSession.session;
+
+        if (abortController.signal.aborted || this.#closed) {
+          return;
+        }
+        let freshSlot: (() => void) | undefined;
+        if (
+          this.#sessionPool &&
+          this.#sessionPool.getSession(freshSession.session.id)
+        ) {
+          freshSlot = await this.#sessionPool.acquireTurnSlot(
+            freshSession.session.id,
+            abortController.signal,
+          );
+        }
+        if (abortController.signal.aborted || this.#closed) {
+          freshSlot?.();
+          return;
+        }
+        activeEntry.releaseSlot = freshSlot;
+        await sendTurnOnActiveSession(freshSession, activeEntry);
+      };
+
+      activeEntry.retryFromResumeFailure = retryFromResumeFailure;
+
+      try {
+        await sendTurnOnActiveSession(activeSession, activeEntry);
+      } catch (sendErr) {
+        const sendCode =
+          sendErr &&
+          typeof sendErr === "object" &&
+          typeof (sendErr as { code?: unknown }).code === "string"
+            ? (sendErr as { code: string }).code
+            : null;
+        if (
+          sendCode === "RESUME_FAILED" &&
+          activeEntry.resumedFromRemoteSessionId &&
+          !activeEntry.hadOutputOrToolCall &&
+          !activeEntry.resumeFallbackAttempted &&
+          !abortController.signal.aborted &&
+          !this.#closed
+        ) {
+          activeEntry.resumeFallbackAttempted = true;
+          await this.#enqueueThread(thread.id, retryFromResumeFailure);
+        } else {
+          throw sendErr;
         }
       }
-      const effectivePrompt = summaryToUse
-        ? `[Resumed conversation context]\n${summaryToUse}\n\n[Current message]\n${params.prompt}`
-        : params.prompt;
-
-      await activeSession.handle.sendTurn({
-        turnId,
-        prompt: effectivePrompt,
-        ...(params.attachments !== undefined
-          ? { attachments: params.attachments }
-          : {}),
-        model: params.model,
-        effort: params.effort,
-        executionPolicy: params.executionPolicy,
-        gatewayUrl: activeSession.gatewayUrl,
-        gatewayToken: activeSession.gatewayToken,
-      });
     } catch (err) {
       const activeSess = this.#sessionsByThread.get(thread.id);
       if (activeSess?.gatewaySessionId && this.#gateway) {
@@ -1390,11 +2195,13 @@ export class ThreadHost {
     readonly triggerKind: string;
     readonly memberId: string;
     readonly connectionGeneration: number;
+    readonly forceFreshFallbackSummary?: string | null | undefined;
   }): Promise<
     ActiveThreadSession & {
       readonly gatewayUrl: string | null;
       readonly gatewayToken: string | null;
       readonly fallbackHistorySummary: string | null;
+      readonly resumedFromRemoteSessionId: string | null;
     }
   > {
     const desiredCwd = this.#resolveSessionCwd(
@@ -1403,12 +2210,14 @@ export class ThreadHost {
       params.thread.environmentConfig,
     );
 
+    const forceFresh = params.forceFreshFallbackSummary !== undefined;
     const existing = this.#sessionsByThread.get(params.thread.id);
     const inPool =
       !this.#sessionPool ||
       !existing ||
       Boolean(this.#sessionPool.getSession(existing.session.id));
     if (
+      !forceFresh &&
       existing &&
       inPool &&
       existing.session.providerId === params.providerId &&
@@ -1446,6 +2255,7 @@ export class ThreadHost {
               : null,
           gatewayToken: null,
           fallbackHistorySummary: existing.fallbackHistorySummary,
+          resumedFromRemoteSessionId: null,
         };
       }
     }
@@ -1455,6 +2265,7 @@ export class ThreadHost {
     if (existing) {
       // Never reuse remoteSessionId across capabilityProfile, environmentKind, or cwd changes
       if (
+        !forceFresh &&
         params.driver.capabilities.durableResume &&
         existing.session.providerId === params.providerId &&
         existing.capabilityProfile === params.capabilityProfile &&
@@ -1467,7 +2278,7 @@ export class ThreadHost {
       }
       this.#sessionsByThread.delete(params.thread.id);
       await this.#closeActiveSession(existing, "manual");
-    } else if (params.driver.capabilities.durableResume) {
+    } else if (!forceFresh && params.driver.capabilities.durableResume) {
       const prior = [...params.snapshot.providerSessions]
         .reverse()
         .find(
@@ -1595,15 +2406,21 @@ export class ThreadHost {
     };
 
     let started: Awaited<ReturnType<typeof startNewSession>>;
-    let fallbackHistorySummary: string | null = null;
+    let fallbackHistorySummary: string | null =
+      params.forceFreshFallbackSummary ?? null;
+    let resumedFromRemoteSessionId: string | null = resumeRemoteSessionId;
 
     try {
-      started = await startNewSession(resumeRemoteSessionId);
+      started = await startNewSession(
+        resumeRemoteSessionId,
+        fallbackHistorySummary,
+      );
     } catch (resumeErr) {
       if (!resumeRemoteSessionId) {
         throw resumeErr;
       }
       // Durable resume fallback: retire dead remoteSessionId and start fresh with history summary
+      resumedFromRemoteSessionId = null;
       if (failedPriorSession) {
         await this.#store
           .upsertProviderSession({
@@ -1613,6 +2430,21 @@ export class ThreadHost {
             updatedAt: new Date().toISOString(),
           })
           .catch(() => {});
+      }
+      for (const ps of params.snapshot.providerSessions) {
+        if (
+          ps.id !== failedPriorSession?.id &&
+          ps.remoteSessionId === resumeRemoteSessionId
+        ) {
+          await this.#store
+            .upsertProviderSession({
+              ...ps,
+              status: "closed",
+              remoteSessionId: null,
+              updatedAt: new Date().toISOString(),
+            })
+            .catch(() => {});
+        }
       }
       this.#hooks.onDiagnostic?.(
         `Durable resume failed for thread ${params.thread.id} (${resumeRemoteSessionId}), falling back to fresh session: ${resumeErr instanceof Error ? resumeErr.message : String(resumeErr)}`,
@@ -1659,6 +2491,7 @@ export class ThreadHost {
       gatewayUrl: started.gatewayUrl,
       gatewayToken: started.gatewayToken,
       fallbackHistorySummary,
+      resumedFromRemoteSessionId,
     };
   }
 
@@ -1773,6 +2606,12 @@ export class ThreadHost {
       }
 
       case "assistant_delta": {
+        if (event.delta.length > 0) {
+          const activeEntry = this.#activeTurns.get(event.turnId);
+          if (activeEntry) {
+            activeEntry.hadOutputOrToolCall = true;
+          }
+        }
         const buf = this.#getOrCreateStreamBuffer(threadId, event.turnId);
         if (event.reasoning) {
           buf.accumulatedReasoning += event.delta;
@@ -1794,6 +2633,10 @@ export class ThreadHost {
       }
 
       case "tool_call": {
+        const activeEntry = this.#activeTurns.get(event.turnId);
+        if (activeEntry) {
+          activeEntry.hadOutputOrToolCall = true;
+        }
         await this.#flushStreamBuffer(threadId, false);
         let outputFields: Record<string, unknown> = {};
         if (event.output !== undefined) {
@@ -1841,6 +2684,24 @@ export class ThreadHost {
           transitionTurnToWaiting: true,
         });
         this.#emitThreadEvent(created.event);
+        return;
+      }
+
+      case "rate_limit_updated": {
+        const ev = await this.#store.appendThreadEvent({
+          threadId,
+          turnId: event.turnId ?? null,
+          providerSessionId: sessionId,
+          kind: "rate_limit_updated",
+          payload: {
+            providerId: event.providerId,
+            status: event.status,
+            rateLimitResetAt: event.rateLimitResetAt ?? null,
+            utilization: event.utilization ?? null,
+            limitLabel: event.limitLabel ?? null,
+          },
+        });
+        this.#emitThreadEvent(ev);
         return;
       }
 
@@ -1896,7 +2757,11 @@ export class ThreadHost {
         }
         await this.#flushStreamBuffer(threadId, true);
         for (const inter of snapshot.interactions) {
-          if (inter.turnId === event.turnId && inter.status === "pending") {
+          if (
+            inter.turnId === event.turnId &&
+            inter.status === "pending" &&
+            inter.kind !== "workspace_approval_link"
+          ) {
             try {
               const expired = await this.#store.resolveInteraction({
                 id: inter.id,
@@ -1926,6 +2791,23 @@ export class ThreadHost {
       }
 
       case "turn_failed": {
+        const activeEntry = this.#activeTurns.get(event.turnId);
+        if (
+          event.errorCode === "RESUME_FAILED" &&
+          activeEntry &&
+          activeEntry.resumedFromRemoteSessionId &&
+          !activeEntry.hadOutputOrToolCall &&
+          !activeEntry.resumeFallbackAttempted &&
+          activeEntry.retryFromResumeFailure
+        ) {
+          activeEntry.resumeFallbackAttempted = true;
+          try {
+            await activeEntry.retryFromResumeFailure();
+            return;
+          } catch {
+            // Fall through to fail turn if fresh fallback session also failed
+          }
+        }
         const snapshot = await this.#store.getThreadSnapshot(threadId);
         const turn = snapshot.turns.find((t) => t.id === event.turnId);
         if (
@@ -1942,7 +2824,11 @@ export class ThreadHost {
         }
         await this.#flushStreamBuffer(threadId, true);
         for (const inter of snapshot.interactions) {
-          if (inter.turnId === event.turnId && inter.status === "pending") {
+          if (
+            inter.turnId === event.turnId &&
+            inter.status === "pending" &&
+            inter.kind !== "workspace_approval_link"
+          ) {
             try {
               const expired = await this.#store.resolveInteraction({
                 id: inter.id,
@@ -2078,7 +2964,11 @@ export class ThreadHost {
       await this.#flushStreamBuffer(threadId, true);
 
       for (const inter of snapshot.interactions) {
-        if (inter.turnId === activeTurn.id && inter.status === "pending") {
+        if (
+          inter.turnId === activeTurn.id &&
+          inter.status === "pending" &&
+          inter.kind !== "workspace_approval_link"
+        ) {
           try {
             const cancelled = await this.#store.resolveInteraction({
               id: inter.id,
@@ -2121,11 +3011,15 @@ export class ThreadHost {
   }): Promise<{ readonly queuedInput: QueuedInput }> {
     return this.#enqueueThread(params.threadId, async () => {
       await this.#assertThreadPrincipalAccess(params.threadId);
+      const validatedAttachments = this.#validateSubmittedAttachments(
+        params.threadId,
+        params.attachments,
+      );
       const res = await this.#store.enqueueInput({
         id: `qi-${randomUUID()}`,
         threadId: params.threadId,
         text: params.text,
-        attachments: params.attachments ?? [],
+        attachments: validatedAttachments,
         modelOverride: params.modelOverride ?? null,
       });
       this.#emitThreadEvent(res.event);
@@ -2191,6 +3085,12 @@ export class ThreadHost {
       );
       if (!target) {
         throw new Error(`Interaction not found: ${params.interactionId}`);
+      }
+      if (target.kind === "workspace_approval_link") {
+        throw new SidecarRpcError(
+          "FORBIDDEN",
+          "Workspace approvals must be resolved via desktop_resolve_approval",
+        );
       }
       if (target.status !== "pending") {
         throw new Error(

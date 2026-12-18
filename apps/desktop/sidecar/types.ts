@@ -360,6 +360,14 @@ export interface ThreadSummary {
   readonly queuedInputCount: number;
 }
 
+export type ThreadSearchMatchKind = "title" | "message" | "record";
+
+export interface ThreadSearchHit {
+  readonly thread: ThreadSummary;
+  readonly matchKind: ThreadSearchMatchKind;
+  readonly snippet: string;
+}
+
 export interface ThreadSnapshot {
   readonly thread: ThreadSummary;
   readonly viewState: ThreadViewState;
@@ -576,6 +584,45 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly lastReadSeq: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.setViewState";
+      readonly params: {
+        readonly threadId: string;
+        readonly draftText?: string;
+        readonly lastReadSeq?: number;
+        readonly scrollOffset?: number;
+        readonly contextRailOpen?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.search";
+      readonly params: {
+        readonly query: string;
+        readonly workspaceConnectionId?: string;
+        readonly includeArchived?: boolean;
+        readonly limit?: number;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.attachment.save";
+      readonly params: {
+        readonly threadId: string;
+        readonly name: string;
+        readonly mimeType: string;
+        readonly dataBase64: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.attachment.delete";
+      readonly params: {
+        readonly threadId: string;
+        readonly attachmentId: string;
       };
     }
   | {

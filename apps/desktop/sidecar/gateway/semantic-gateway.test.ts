@@ -10,8 +10,10 @@ import { DEFAULT_WORKSPACE_AUTHORITY } from "../thread-host.ts";
 import type { ThreadEvent } from "../types.ts";
 import { WorkspaceConnectionRegistry } from "../workspace-connection.ts";
 import {
+  type PendingApprovalCreatedEvent,
   SemanticMcpGateway,
   evaluateHardBlock,
+  extractRecordReferences,
 } from "./semantic-gateway.ts";
 
 const tempDirs: string[] = [];
@@ -2052,6 +2054,144 @@ describe("SemanticMcpGateway", () => {
       for (const s of sockets) s.destroy();
       server.closeAllConnections?.();
       await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("extracts normalized navigable record chips and detects pending_approval outcomes cleanly", async () => {
+    // 1. Record extraction: normalizes docs->documents, excludes non-navigable modules, traverses envelopes (max 10)
+    assert.deepEqual(
+      extractRecordReferences("workspace.audit.list", {
+        structuredContent: {
+          items: [{ id: "audit-1", name: "Audit Row" }],
+        },
+      }),
+      [],
+    );
+    assert.deepEqual(
+      extractRecordReferences("automations.schedule.list", {
+        structuredContent: {
+          records: [{ module: "automations", type: "schedule", id: "sched-1" }],
+        },
+      }),
+      [],
+    );
+
+    const docRefs = extractRecordReferences("docs.document.get", {
+      structuredContent: {
+        id: "doc-42",
+        title: "Q4 Operating Plan",
+      },
+    });
+    assert.deepEqual(docRefs, [
+      {
+        module: "documents",
+        type: "document",
+        id: "doc-42",
+        label: "Q4 Operating Plan",
+      },
+    ]);
+
+    const manyDeals = Array.from({ length: 15 }, (_, idx) => ({
+      id: `deal-${idx + 1}`,
+      companyName: `Acme ${idx + 1}`,
+    }));
+    const listRefs = extractRecordReferences("crm.deal.list", {
+      structuredContent: { deals: manyDeals },
+    });
+    assert.equal(listRefs.length, 10);
+    assert.equal(listRefs[0]!.label, "Acme 1");
+    assert.equal(listRefs[9]!.id, "deal-10");
+
+    // 2. PendingApprovalOutcome detection marks tool_executions.status='pending_approval' & fires hook
+    const appDataDir = makeTempDir("oe-gw-pending-appr-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const pendingEvents: PendingApprovalCreatedEvent[] = [];
+    const upstream = await startMockWorkspaceServer({
+      onToolCall: () => ({
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({
+              status: "pending_approval",
+              approvalId: "11111111-1111-4111-8111-111111111111",
+            }),
+          },
+        ],
+        structuredContent: {
+          status: "pending_approval",
+          approvalId: "11111111-1111-4111-8111-111111111111",
+        },
+      }),
+    });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onPendingApprovalCreated: (ev) => {
+          pendingEvents.push(ev);
+        },
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+      );
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      const res = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "appr-call-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_update",
+            arguments: { id: "deal-1", retryKey: "rk-pending-appr-1" },
+          },
+        }),
+      });
+      assert.equal(res.status, 200);
+
+      const snap = await store.getThreadSnapshot(threadId);
+      assert.equal(snap.toolExecutions.length, 1);
+      assert.equal(snap.toolExecutions[0]!.status, "pending_approval");
+      assert.equal(
+        snap.toolExecutions[0]!.receipt?.["approvalId"],
+        "11111111-1111-4111-8111-111111111111",
+      );
+      assert.equal(pendingEvents.length, 1);
+      assert.equal(pendingEvents[0]!.workspaceConnectionId, conn.id);
+      assert.equal(
+        pendingEvents[0]!.approvalId,
+        "11111111-1111-4111-8111-111111111111",
+      );
+    } finally {
+      await gateway.close();
+      await upstream.close();
       await store.close();
     }
   });

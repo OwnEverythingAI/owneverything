@@ -30,6 +30,7 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "thread.list",
     "thread.create",
     "thread.get",
+    "thread.search",
     "thread.sendTurn",
     "thread.interrupt",
     "thread.enqueueFollowUp",
@@ -44,6 +45,9 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "thread.archive",
     "thread.setDraft",
     "thread.markRead",
+    "thread.setViewState",
+    "thread.attachment.save",
+    "thread.attachment.delete",
     "thread.subscribe",
     "thread.unsubscribe",
     "provider.list",
@@ -93,6 +97,7 @@ fn is_valid_record_id(record_id: &str) -> bool {
     (1..=200).contains(&char_count)
         && record_id != "."
         && record_id != ".."
+        && !record_id.contains("..")
         && !record_id
             .chars()
             .any(|c| c.is_whitespace() || c.is_control())
@@ -113,6 +118,12 @@ pub fn build_workspace_target_url(
         ));
     }
 
+    let normalized_module = if target_route.module == "docs" {
+        "documents"
+    } else {
+        target_route.module.as_str()
+    };
+
     let mut target = origin.clone();
     target.set_query(None);
     target.set_fragment(None);
@@ -126,7 +137,7 @@ pub fn build_workspace_target_url(
                 .path_segments_mut()
                 .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
             segments.clear();
-            segments.push(&target_route.module);
+            segments.push(normalized_module);
         }
         (Some(record_type), Some(record_id)) => {
             if !is_valid_route_segment(record_type) {
@@ -135,13 +146,24 @@ pub fn build_workspace_target_url(
             if !is_valid_record_id(record_id) {
                 return Err("Invalid workspace route recordId".to_string());
             }
-            let mut segments = target
-                .path_segments_mut()
-                .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
-            segments.clear();
-            segments.push(&target_route.module);
-            segments.push(record_type);
-            segments.push(record_id);
+            {
+                let mut segments = target
+                    .path_segments_mut()
+                    .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
+                segments.clear();
+                segments.push(normalized_module);
+            }
+            if normalized_module == "documents" && record_type == "document" {
+                target
+                    .query_pairs_mut()
+                    .append_pair("documentId", record_id);
+            } else {
+                target
+                    .query_pairs_mut()
+                    .append_pair("recordModule", normalized_module)
+                    .append_pair("recordType", record_type)
+                    .append_pair("recordId", record_id);
+            }
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(
@@ -565,6 +587,7 @@ mod tests {
             "thread.list",
             "thread.create",
             "thread.get",
+            "thread.search",
             "thread.sendTurn",
             "thread.interrupt",
             "thread.enqueueFollowUp",
@@ -579,6 +602,9 @@ mod tests {
             "thread.archive",
             "thread.setDraft",
             "thread.markRead",
+            "thread.setViewState",
+            "thread.attachment.save",
+            "thread.attachment.delete",
             "thread.subscribe",
             "thread.unsubscribe",
             "provider.list",
@@ -601,6 +627,7 @@ mod tests {
             "system_wake",
             "start_local_workspace",
             "migrate_local_to_cloud",
+            "resolve_approval",
             "os.exec",
             "thread.unknown",
         ] {
@@ -632,15 +659,51 @@ mod tests {
             "https://workspace.example.com/crm"
         );
 
+        let docs_alias_only = WorkspaceRouteTarget {
+            module: "docs".to_string(),
+            record_type: None,
+            record_id: None,
+        };
+        assert_eq!(
+            build_workspace_target_url(&origin, Some(&docs_alias_only))
+                .unwrap()
+                .as_str(),
+            "https://workspace.example.com/documents"
+        );
+
+        let doc_target = WorkspaceRouteTarget {
+            module: "docs".to_string(),
+            record_type: Some("document".to_string()),
+            record_id: Some("doc_123&a=1?b=2".to_string()),
+        };
+        let doc_built = build_workspace_target_url(&origin, Some(&doc_target)).unwrap();
+        assert_eq!(
+            doc_built.as_str(),
+            "https://workspace.example.com/documents?documentId=doc_123%26a%3D1%3Fb%3D2"
+        );
+        assert!(is_allowed_remote_navigation(&origin, &doc_built));
+
+        let space_target = WorkspaceRouteTarget {
+            module: "documents".to_string(),
+            record_type: Some("space".to_string()),
+            record_id: Some("space_42".to_string()),
+        };
+        let space_built = build_workspace_target_url(&origin, Some(&space_target)).unwrap();
+        assert_eq!(
+            space_built.as_str(),
+            "https://workspace.example.com/documents?recordModule=documents&recordType=space&recordId=space_42"
+        );
+        assert!(is_allowed_remote_navigation(&origin, &space_built));
+
         let record_target = WorkspaceRouteTarget {
             module: "crm".to_string(),
             record_type: Some("deal".to_string()),
-            record_id: Some("deal_123/rev?1#frag".to_string()),
+            record_id: Some("deal_123&rev=1?frag#x".to_string()),
         };
         let built = build_workspace_target_url(&origin, Some(&record_target)).unwrap();
         assert_eq!(
             built.as_str(),
-            "https://workspace.example.com/crm/deal/deal_123%2Frev%3F1%23frag"
+            "https://workspace.example.com/crm?recordModule=crm&recordType=deal&recordId=deal_123%26rev%3D1%3Ffrag%23x"
         );
         assert!(is_allowed_remote_navigation(&origin, &built));
 
@@ -688,6 +751,11 @@ mod tests {
             WorkspaceRouteTarget {
                 module: "crm".to_string(),
                 record_type: Some("deal".to_string()),
+                record_id: Some("../secret".to_string()),
+            },
+            WorkspaceRouteTarget {
+                module: "crm".to_string(),
+                record_type: Some("deal".to_string()),
                 record_id: Some("has space".to_string()),
             },
             WorkspaceRouteTarget {
@@ -698,5 +766,9 @@ mod tests {
         ] {
             assert!(build_workspace_target_url(&origin, Some(&bad_route)).is_err());
         }
+
+        // Verify remote origin pinning rejects cross-origin target
+        let other_origin = normalize_paired_origin("https://other.example.com").unwrap();
+        assert!(!is_allowed_remote_navigation(&other_origin, &built));
     }
 }
