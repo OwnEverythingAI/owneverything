@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-outbound",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "description": "OwnEverything Outbound module: approval-gated 1:1 email sequences, multi-mailbox pacing, deliverability circuit breakers, and reply stop controls.",
   "license": "Apache-2.0",
   "type": "module",

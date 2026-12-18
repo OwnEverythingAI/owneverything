@@ -11,6 +11,43 @@ separately by `PLUGIN_API_VERSION`.
 These changes are unreleased. Release tags are cut from `main` through the
 maintainer procedure in `CONTRIBUTING.md`.
 
+## [0.8.0] - 2026-12-18
+
+### Added
+
+- **Desktop Multi-Thread Business Operating Cockpit** (ADRs 0090, 0091, 0092).
+  Evolved `apps/desktop` into a persistent multi-thread cockpit backed by a
+  supervised Node sidecar (`node:sqlite` worker store, generation-fenced IPC,
+  bundled Node 24 + Postgres 17, login-shell `PATH` discovery, and
+  `AppManifest::commands` IPC lockdown).
+  - Unified `WorkspaceConnection` across Local Mode and Paired Cloud workspaces
+    with principal-swap isolation and OS Keychain credential storage.
+  - Single-workspace loopback `SemanticMcpGateway` enforcing ADR 0077 canonical
+    action classification, pre-dispatch `ExecutionPolicy`, hard blocks on
+    human-only approval and admin mutations, write-ahead retry-key intent
+    logging, and boot-time receipt reconciliation.
+  - Multi-provider drivers for local CLI subscriptions (`CodexDriver`,
+    `GeminiAcpDriver`, `ClaudeCodeDriver`) and bring-your-own-key APIs
+    (`ByokApiDriver`), with FTS5 search (`Cmd+K`), scratch attachments, inline
+    approvals (`resolve_approval` with `expectedVersion`), typed record chips,
+    attention inbox, and provider usage telemetry.
+  - Thread-backed paired automations and agent runs (`AutomationsView`, tray
+    lifecycle, notification policy, checkpoint lease safety) plus opt-in code
+    environment capabilities (managed git worktrees, `GitInspector`,
+    conditional `CodePanel`, environment escalation).
+- **`workspace.member.whoami` read action.** Returns the acting member's ID,
+  live workspace role, organization ID, and Personal AI token ID for signed-in
+  browser sessions and Personal AI Connections (`agentInvocable: false`,
+  `personalAiCallable: true`).
+- **Opt-in MCP action risk metadata and catalog version header.** `POST /api/mcp`
+  supports `?tools=all&meta=1` returning `_meta["owneverything/catalogVersion"]`
+  and per-tool `_meta["owneverything/action"]` (`canonicalName`, `riskTier`,
+  `mutation`, `destructive`, `external`) alongside the
+  `X-OwnEverything-Catalog-Version` response header.
+- **Paired lease renewal actions.** Added `automations.schedule.renewPairedLease`
+  and `agents.paired.renewRunLease` so long-running paired desktop executions
+  can renew active leases safely.
+
 ## [0.7.4] - 2026-12-17
 
 ### Fixed

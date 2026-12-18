@@ -1,6 +1,6 @@
 {
   "name": "@example/reference-external-app",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "description": "Standalone reference external app demonstrating OwnEverything app.json discovery, HMAC-SHA256 webhook verification, and scoped /api/mcp callbacks.",

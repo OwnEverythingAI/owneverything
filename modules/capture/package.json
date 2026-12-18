@@ -1,6 +1,6 @@
 {
   "name": "@owneverything/mod-capture",
-  "version": "0.7.4",
+  "version": "0.8.0",
   "description": "OwnEverything Capture module: hardened public lead forms, anti-bombing double opt-in, UTM attribution, and idempotent CRM ingestion.",
   "license": "Apache-2.0",
   "type": "module",
