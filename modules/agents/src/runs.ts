@@ -2342,6 +2342,136 @@ export function installRunActions(
   });
 
   actions.register("agents", {
+    name: "agents.paired.renewRunLease",
+    description:
+      "Paired desktop runner only: extend the active lease on a running paired_desktop agent run and any active reserved attempts.",
+    permission: "agents:paired",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: true,
+    input: z.strictObject({
+      runId: z.uuid(),
+      leaseToken: z.uuid(),
+      leaseSeconds: z.number().int().min(10).max(3600).default(300),
+    }),
+    output: z.object({
+      runId: z.uuid(),
+      leaseExpiresAt: z.string(),
+    }),
+    touches: (_i, out) => [{ module: "agents", type: "run", id: out.runId }],
+    authorize: async (_i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may renew paired agent run leases",
+        );
+      }
+    },
+    handler: async (i, c) => {
+      if (c.actor.kind !== "user") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Paired desktop member authentication is required",
+        );
+      }
+      const role = await requireWorkspaceMember(c);
+      if (role !== "owner" && role !== "editor") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners and editors may renew paired agent run leases",
+        );
+      }
+
+      const [row] = await c.tx
+        .select()
+        .from(runs)
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, i.runId)),
+        )
+        .for("update");
+      if (!row) {
+        throw new ActionError("NOT_FOUND", "Agent run unavailable");
+      }
+      if (row.executionTarget !== "paired_desktop") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only paired_desktop runs may renew leases via agents.paired.renewRunLease",
+        );
+      }
+      const { agent } = await resolveResponsible(
+        c.tx,
+        c.organizationId,
+        row.agentId,
+      );
+      if (
+        !agent ||
+        !(
+          agent.ownerUserId === c.actor.id ||
+          (agent.ownerUserId === null && role === "owner")
+        )
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "You do not own this paired desktop agent run",
+        );
+      }
+      if (row.status !== "running") {
+        throw new ActionError("CONFLICT", `Run is ${row.status}, not running`);
+      }
+      if (!row.leaseToken || i.leaseToken !== row.leaseToken) {
+        throw new ActionError("CONFLICT", "Invalid or expired run lease token");
+      }
+
+      const now = new Date();
+      const existingExpiryMs = row.leaseExpiresAt
+        ? Date.parse(row.leaseExpiresAt)
+        : Number.NaN;
+      if (Number.isNaN(existingExpiryMs) || existingExpiryMs <= now.getTime()) {
+        throw new ActionError("CONFLICT", "Lease has already expired");
+      }
+      const nowIso = now.toISOString();
+      const leaseExpiresAt = new Date(
+        now.getTime() + i.leaseSeconds * 1000,
+      ).toISOString();
+      await c.tx
+        .update(runs)
+        .set({
+          leaseExpiresAt,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(eq(runs.organizationId, c.organizationId), eq(runs.id, row.id)),
+        );
+      await c.tx
+        .update(attempts)
+        .set({
+          leaseExpiresAt,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(
+            eq(attempts.organizationId, c.organizationId),
+            eq(attempts.runId, row.id),
+            eq(attempts.status, "reserved"),
+          ),
+        );
+
+      return {
+        runId: row.id,
+        leaseExpiresAt,
+      };
+    },
+  });
+
+  actions.register("agents", {
     name: "agents.worker.reserveAttempt",
     description: "Reserve estimated budget for a builtin model run.",
     permission: "agents:run",
