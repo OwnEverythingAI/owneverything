@@ -242,10 +242,10 @@ test("broadcasts safeDefault validation accepts valid defaults and rejects non-s
   assert.doesNotThrow(() => {
     validateSafeDefaultValue("broadcasts", "defaultFromName", "Updates Team");
     validateSafeDefaultValue("broadcasts", "defaultFromName", "Product Updates");
-    validateSafeDefaultValue("capture", "defaultConfirmationFromName", "Orderly Edge");
+    validateSafeDefaultValue("capture", "defaultConfirmationFromName", "Acme Updates");
     validateSafeDefaultsInput({
       appId: "capture",
-      defaults: { defaultConfirmationFromName: "Orderly Edge" },
+      defaults: { defaultConfirmationFromName: "Acme Updates" },
     });
     validateSafeDefaultsInput({
       appId: "broadcasts",

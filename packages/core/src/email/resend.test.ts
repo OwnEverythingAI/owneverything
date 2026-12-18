@@ -58,8 +58,8 @@ test("createResendTransactionalOutbound sends POST /emails and returns receipt",
 
 test("createResendTransactionalOutbound formats valid fromName as RFC 5322 quoted display name and rejects unsafe fromName", async () => {
   assert.equal(
-    formatEmailFromHeader("briefs@updates.example.test", "Orderly Edge"),
-    '"Orderly Edge" <briefs@updates.example.test>',
+    formatEmailFromHeader("briefs@updates.example.test", "Acme Updates"),
+    '"Acme Updates" <briefs@updates.example.test>',
   );
   assert.equal(
     formatEmailFromHeader("briefs@updates.example.test", 'Acme "Daily" \\ News'),
@@ -88,12 +88,12 @@ test("createResendTransactionalOutbound formats valid fromName as RFC 5322 quote
 
   const sent = await adapter.send({
     credentials: { apiKey: "re_test_key" },
-    message: { ...baseMessage, fromName: "Orderly Edge" },
+    message: { ...baseMessage, fromName: "Acme Updates" },
   });
   assert.equal(sent.status, "sent");
   assert.equal(
     seenBodies[0]?.["from"],
-    '"Orderly Edge" <briefs@updates.example.test>',
+    '"Acme Updates" <briefs@updates.example.test>',
   );
 
   assert.deepEqual(

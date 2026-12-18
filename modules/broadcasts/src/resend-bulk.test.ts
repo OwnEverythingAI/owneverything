@@ -76,12 +76,12 @@ test("createResendEmailBulk maps Resend batch indices, 4xx refusals, 5xx/timeout
   // When fromName is provided, Resend batch items format RFC 5322 `"Display Name" <addr>`
   const namedRes = await acceptedAdapter.sendBatch({
     credentials: { apiKey: "re_test_key" },
-    message: { ...sampleMessage, fromName: 'Orderly "Edge" Briefs' },
+    message: { ...sampleMessage, fromName: 'Acme "Daily" Briefs' },
   });
   assert.equal(namedRes.results[0]?.status, "accepted");
   assert.equal(
     (captured[1]!.body as Array<Record<string, unknown>>)[0]?.["from"],
-    '"Orderly \\"Edge\\" Briefs" <news@mail.example.test>',
+    '"Acme \\"Daily\\" Briefs" <news@mail.example.test>',
   );
 
   // Unsafe fromName (CR/LF or angle brackets) is rejected before network call

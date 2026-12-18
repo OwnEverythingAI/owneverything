@@ -460,7 +460,7 @@ test(
           organizationId: orgBroadcasts,
           appId: "broadcasts",
           enabled: true,
-          configJson: { defaultFromName: "Orderly Edge" },
+          configJson: { defaultFromName: "Acme Updates" },
           encryptedSecrets: sealAppSecrets(
             { emailApiKey: "re_from_broadcasts" },
             appKeyBuf,
@@ -487,7 +487,7 @@ test(
       assert.equal(received.at(-1)?.authorization, "Bearer re_from_broadcasts");
       assert.equal(
         received.at(-1)?.body["from"],
-        '"Orderly Edge" <briefs@updates.example.test>',
+        '"Acme Updates" <briefs@updates.example.test>',
       );
 
       // Unconfigured sender address still fails closed with sender_not_configured.
@@ -508,7 +508,7 @@ test(
         .set({
           configJson: {
             defaultConfirmationFrom: "briefs@updates.example.test",
-            defaultConfirmationFromName: "Orderly Edge Confirmations",
+            defaultConfirmationFromName: "Acme Confirmations",
           },
           encryptedSecrets: sealAppSecrets(
             { emailApiKey: "re_from_capture" },
@@ -539,7 +539,7 @@ test(
       assert.equal(received.at(-1)?.authorization, "Bearer re_from_capture");
       assert.equal(
         received.at(-1)?.body["from"],
-        '"Orderly Edge Confirmations" <briefs@updates.example.test>',
+        '"Acme Confirmations" <briefs@updates.example.test>',
       );
 
       // Explicit per-call fromName overrides workspace defaults.
