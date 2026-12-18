@@ -275,6 +275,7 @@ export const workspacePlugin: ServerPlugin = {
       permission: "member:read",
       mutation: false,
       riskTier: "read",
+      agentInvocable: false,
       personalAiCallable: true,
       input: z.strictObject({}),
       output: z.object({

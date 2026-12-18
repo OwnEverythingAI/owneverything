@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { ThreadStore } from "./store/thread-store.ts";
@@ -83,22 +84,48 @@ async function defaultInspectUnixProcess(
     const parsed = parsePsOutputLine(firstLine);
     if (!parsed) return null;
 
+    let comm = parsed.comm;
     let commandLine: string | null = null;
-    try {
-      const envOut = await execFileAsync(
-        "ps",
-        ["eww", "-p", String(pid), "-o", "command="],
-        { timeout: 2_000, env: psEnv },
-      );
-      if (envOut.stdout && envOut.stdout.trim().length > 0) {
-        commandLine = envOut.stdout.trim();
+    if (process.platform === "linux") {
+      try {
+        const exePath = (await readlink(`/proc/${pid}/exe`))
+          .replace(/ \(deleted\)$/, "")
+          .trim();
+        if (exePath.length > 0) {
+          comm = exePath;
+        }
+      } catch {
+        // Fall back to `ps` comm when /proc/<pid>/exe is unreadable.
       }
-    } catch {
-      // `ps eww` env inspection may not be readable on hardened setups; keep null so marker check fails safe.
+      try {
+        const rawEnv = await readFile(`/proc/${pid}/environ`, "utf8");
+        const formattedEnv = rawEnv.replace(/\0+/g, " ").trim();
+        if (formattedEnv.length > 0) {
+          commandLine = formattedEnv;
+        }
+      } catch {
+        // Fall back to `ps eww` below when /proc/<pid>/environ is unreadable.
+      }
+    }
+
+    if (commandLine === null) {
+      try {
+        const envOut = await execFileAsync(
+          "ps",
+          ["eww", "-p", String(pid), "-o", "command="],
+          { timeout: 2_000, env: psEnv },
+        );
+        if (envOut.stdout && envOut.stdout.trim().length > 0) {
+          commandLine = envOut.stdout.trim();
+        }
+      } catch {
+        // `ps eww` env inspection may not be readable on hardened setups; keep null so marker check fails safe.
+      }
     }
 
     return {
       ...parsed,
+      comm,
       commandLine,
     };
   } catch {

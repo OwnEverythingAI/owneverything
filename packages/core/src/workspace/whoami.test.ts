@@ -78,6 +78,8 @@ test("workspace.member.whoami returns memberId, live role, organizationId, and t
   assert.equal(action.permission, "member:read");
   assert.equal(action.mutation, false);
   assert.equal(action.riskTier, "read");
+  assert.equal(action.agentInvocable, false);
+  assert.equal(action.managedAgentCallable, false);
   assert.equal(action.personalAiCallable, true);
 
   // Personal AI Connection (oe_user_) principal returns tokenId and live role.
