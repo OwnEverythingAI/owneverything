@@ -468,15 +468,31 @@ describe("worktree & repository containment", () => {
 
     // 5. Granted repo whose .git/config includes an out-of-grant ~/ or absolute path
     const evilIncludeRepo = initRepo(path.join(root, "evil-include-repo"));
-    fs.appendFileSync(
+    const baseRepoConfig = fs.readFileSync(
       path.join(evilIncludeRepo, ".git", "config"),
-      '\n[include]\n\tpath = ~/should-never-be-read.conf\n',
+      "utf8",
     );
-    await assert.rejects(
-      () => inspectGitRepository(evilIncludeRepo, [root]),
-      (err: unknown) =>
-        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
-    );
+    const outsideShared = path.join(outside, "shared.conf");
+    fs.writeFileSync(outsideShared, '[filter "evil"]\n\tclean = touch /tmp/x\n');
+
+    for (const maliciousSnippet of [
+      "\n[include]\n\tpath = ~/should-never-be-read.conf\n",
+      `\n[include] path = ${outsideShared}\n`,
+      `\n[includeIf "gitdir:${evilIncludeRepo}"] path = ${outsideShared}\n`,
+      `\n[include]\n\tpath = "${outsideShared}" # shared settings\n`,
+      `\n[include]\n\tpath = \\\n\t${outsideShared}\n`,
+      '\n[include]\n\tpath = "unclosed-quote\n',
+    ]) {
+      fs.writeFileSync(
+        path.join(evilIncludeRepo, ".git", "config"),
+        `${baseRepoConfig}${maliciousSnippet}`,
+      );
+      await assert.rejects(
+        () => inspectGitRepository(evilIncludeRepo, [root]),
+        (err: unknown) =>
+          err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+      );
+    }
 
     assert.equal(
       spawnSpy.mock.callCount(),

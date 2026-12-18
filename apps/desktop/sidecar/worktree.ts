@@ -146,44 +146,245 @@ function resolveContainedPath(
   }
 }
 
+function hasUnescapedTrailingBackslash(line: string): boolean {
+  let count = 0;
+  for (let i = line.length - 1; i >= 0 && line[i] === "\\"; i--) {
+    count += 1;
+  }
+  return count % 2 === 1;
+}
+
+function splitConfigSectionHeader(trimmed: string): {
+  readonly isHeader: boolean;
+  readonly isIncludeSection: boolean;
+  readonly remainder: string;
+  readonly malformedIncludeHeader: boolean;
+} {
+  if (!trimmed.startsWith("[")) {
+    return {
+      isHeader: false,
+      isIncludeSection: false,
+      remainder: "",
+      malformedIncludeHeader: false,
+    };
+  }
+  let inQuote = false;
+  let closeIdx = -1;
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        inQuote = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuote = true;
+      continue;
+    }
+    if (ch === "]") {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx === -1) {
+    return {
+      isHeader: false,
+      isIncludeSection: false,
+      remainder: "",
+      malformedIncludeHeader: /^\[\s*(?:include|includeIf)(?=[\s."\\]|$)/i.test(trimmed),
+    };
+  }
+  const header = trimmed.slice(0, closeIdx + 1);
+  const remainder = trimmed.slice(closeIdx + 1).trim();
+  const isIncludeSection = /^\[\s*(?:include|includeIf)(?=[\s."\]]|$)/i.test(header);
+  return {
+    isHeader: true,
+    isIncludeSection,
+    remainder,
+    malformedIncludeHeader: false,
+  };
+}
+
+function parseGitConfigStringValue(
+  rhs: string,
+): { readonly ok: true; readonly value: string } | { readonly ok: false; readonly reason: string } {
+  let i = 0;
+  while (i < rhs.length && (rhs[i] === " " || rhs[i] === "\t")) {
+    i += 1;
+  }
+  let out = "";
+  let lastNonSpaceLen = 0;
+  let inQuotes = false;
+
+  while (i < rhs.length) {
+    const ch = rhs[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        inQuotes = false;
+        lastNonSpaceLen = out.length;
+        i += 1;
+        continue;
+      }
+      if (ch === "\\") {
+        if (i + 1 >= rhs.length) {
+          return { ok: false, reason: "line continuation inside quoted value" };
+        }
+        const esc = rhs[i + 1]!;
+        if (esc === '"') out += '"';
+        else if (esc === "\\") out += "\\";
+        else if (esc === "n") out += "\n";
+        else if (esc === "t") out += "\t";
+        else if (esc === "b") out += "\b";
+        else {
+          return { ok: false, reason: `unsupported escape \\${esc}` };
+        }
+        lastNonSpaceLen = out.length;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      lastNonSpaceLen = out.length;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inQuotes = true;
+      lastNonSpaceLen = out.length;
+      i += 1;
+      continue;
+    }
+    if (ch === "#" || ch === ";") {
+      break;
+    }
+    if (ch === "\\") {
+      if (i + 1 >= rhs.length) {
+        return { ok: false, reason: "line continuation on include path" };
+      }
+      out += ch;
+      lastNonSpaceLen = out.length;
+      i += 1;
+      continue;
+    }
+    out += ch;
+    if (ch !== " " && ch !== "\t") {
+      lastNonSpaceLen = out.length;
+    }
+    i += 1;
+  }
+
+  if (inQuotes) {
+    return { ok: false, reason: "unclosed quote in include value" };
+  }
+  const finalVal = out.slice(0, lastNonSpaceLen);
+  if (!finalVal) {
+    return { ok: false, reason: "empty include path" };
+  }
+  return { ok: true, value: finalVal };
+}
+
 function extractConfigIncludePaths(
   rawConfig: string,
-  options?: { readonly includeSpecial?: boolean },
+  options?: { readonly includeSpecial?: boolean; readonly strict?: boolean },
 ): string[] {
+  const strict = options?.strict === true;
   const includes: string[] = [];
   let inIncludeSection = false;
-  for (const rawLine of rawConfig.replace(/\r\n/g, "\n").split("\n")) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) {
-      continue;
+  let prevLineContinued = false;
+
+  const failStrict = (reason: string): never => {
+    throw new PolicyError(
+      "WORKING_DIR_NOT_GRANTED",
+      `Unsupported or uncontained Git config include (${reason})`,
+    );
+  };
+
+  const parseIncludeEntry = (entry: string) => {
+    const trimmedEntry = entry.trim();
+    if (!trimmedEntry || trimmedEntry.startsWith("#") || trimmedEntry.startsWith(";")) {
+      return;
     }
-    if (trimmed.startsWith("[")) {
-      inIncludeSection = /^\[\s*(?:include|includeIf)\b/i.test(trimmed);
-      continue;
+    if (trimmedEntry.startsWith("[")) {
+      if (strict) failStrict("ambiguous section token on include line");
+      return;
     }
-    if (!inIncludeSection) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
-    if (key !== "path") continue;
-    let val = trimmed.slice(eqIdx + 1).trim();
-    if (!val) continue;
-    if (
-      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
-      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
-    ) {
-      val = val.slice(1, -1);
-    } else {
-      const commentIdx = val.search(/\s+[#;]/);
-      if (commentIdx !== -1) {
-        val = val.slice(0, commentIdx).trim();
-      }
+    const eqIdx = trimmedEntry.indexOf("=");
+    if (eqIdx === -1) {
+      if (strict) failStrict("missing '=' in include entry");
+      return;
     }
-    if (!val) continue;
+    const key = trimmedEntry.slice(0, eqIdx).trim().toLowerCase();
+    if (key !== "path") {
+      if (strict) failStrict(`unexpected key "${key}" in include section`);
+      return;
+    }
+    const parsed = parseGitConfigStringValue(trimmedEntry.slice(eqIdx + 1));
+    if (!parsed.ok) {
+      if (strict) failStrict(parsed.reason);
+      return;
+    }
+    const val = parsed.value;
     if (!options?.includeSpecial && (val.startsWith("~") || val.includes("\0"))) {
-      continue;
+      return;
     }
     includes.push(val);
+  };
+
+  for (const rawLine of rawConfig.replace(/\r\n/g, "\n").split("\n")) {
+    const lineNoCr = rawLine;
+    const trimmed = lineNoCr.trim();
+
+    if (prevLineContinued) {
+      if (strict && (inIncludeSection || /\[\s*(?:include|includeIf)\b/i.test(trimmed))) {
+        failStrict("line continuation near include section");
+      }
+      prevLineContinued = hasUnescapedTrailingBackslash(lineNoCr);
+      continue;
+    }
+
+    const lineContinued = hasUnescapedTrailingBackslash(lineNoCr);
+
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+      prevLineContinued = lineContinued;
+      continue;
+    }
+
+    if (trimmed.startsWith("[")) {
+      const header = splitConfigSectionHeader(trimmed);
+      if (header.malformedIncludeHeader) {
+        if (strict) failStrict("malformed include section header");
+        inIncludeSection = false;
+        prevLineContinued = lineContinued;
+        continue;
+      }
+      if (header.isHeader) {
+        inIncludeSection = header.isIncludeSection;
+        if (inIncludeSection) {
+          if (lineContinued) {
+            if (strict) failStrict("line continuation in include section");
+          }
+          if (header.remainder) {
+            parseIncludeEntry(header.remainder);
+          }
+        }
+        prevLineContinued = lineContinued;
+        continue;
+      }
+    }
+
+    if (inIncludeSection) {
+      if (lineContinued && strict) {
+        failStrict("line continuation inside include section");
+      }
+      parseIncludeEntry(trimmed);
+    }
+
+    prevLineContinued = lineContinued;
   }
   return includes;
 }
@@ -274,7 +475,10 @@ function validateConfigIncludesContained(
   const st = fs.statSync(real);
   if (!st.isFile()) return;
   const raw = fs.readFileSync(real, "utf8");
-  for (const incVal of extractConfigIncludePaths(raw, { includeSpecial: true })) {
+  for (const incVal of extractConfigIncludePaths(raw, {
+    includeSpecial: true,
+    strict: true,
+  })) {
     const containedTarget = resolveIncludeTargetContained(
       incVal,
       path.dirname(real),
