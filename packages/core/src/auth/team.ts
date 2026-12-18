@@ -147,6 +147,8 @@ export const teamPlugin: ServerPlugin = {
       permission: "team:manage",
       mutation: true,
       riskTier: "admin",
+      automationCallable: false,
+      governanceExcluded: true,
       input: CreateInvitation,
       output: Invitation,
       authorize: ownerWrite,

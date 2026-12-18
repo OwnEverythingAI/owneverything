@@ -46,6 +46,7 @@
       ],
       "provides": [
         "agents.action-rate-limit",
+        "agents.run-triggerer",
         "agents.runner.builtin",
         "agents.runner.cli",
         "agents.runner.webhook"
@@ -123508,6 +123509,18 @@
               "null"
             ]
           },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "externalSend": {
             "type": "boolean"
           },
@@ -123520,9 +123533,146 @@
             "type": "string"
           },
           "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "originalInput": {
             "anyOf": [
               {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
               {
                 "type": "null"
               }
@@ -123591,6 +123741,12 @@
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
           },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requesterId": {
             "type": "string"
           },
@@ -123602,6 +123758,23 @@
               "agent"
             ],
             "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "resolutionNote": {
             "type": [
@@ -124035,6 +124208,18 @@
                             "null"
                           ]
                         },
+                        "expiresAt": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "externalSend": {
                           "type": "boolean"
                         },
@@ -124047,9 +124232,146 @@
                           "type": "string"
                         },
                         "input": {},
+                        "originKind": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "interactive",
+                                "agent_run",
+                                "automation_rule",
+                                "schedule",
+                                "mcp",
+                                "personal_token"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "originRefId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "originalInput": {
                           "anyOf": [
                             {},
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "policyDecision": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "blockedReason": {
+                                  "type": "string"
+                                },
+                                "decidingLayer": {
+                                  "enum": [
+                                    "excluded",
+                                    "read_only",
+                                    "explicit_deny",
+                                    "disabled_identity",
+                                    "schema_drift",
+                                    "emergency_pause",
+                                    "locked_floor",
+                                    "extra_check_block",
+                                    "extra_check_approval",
+                                    "agent_ceiling",
+                                    "external_tool_ceiling",
+                                    "workspace_guardrail",
+                                    "trust_grant",
+                                    "default_allow"
+                                  ],
+                                  "type": "string"
+                                },
+                                "expiresAfterHours": {
+                                  "anyOf": [
+                                    {
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 9007199254740991,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "factsSnapshot": {
+                                  "additionalProperties": {},
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "type": "object"
+                                },
+                                "matchedExtraCheckIds": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "matchedGrantId": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "originalResponsibleUserIds": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "outcome": {
+                                  "enum": [
+                                    "allow",
+                                    "require_approval",
+                                    "veto_window",
+                                    "block"
+                                  ],
+                                  "type": "string"
+                                },
+                                "requireFourEyes": {
+                                  "type": "boolean"
+                                },
+                                "requiredApproverRole": {
+                                  "enum": [
+                                    "any_approver",
+                                    "owner_only"
+                                  ],
+                                  "type": "string"
+                                },
+                                "vetoWindowMinutes": {
+                                  "anyOf": [
+                                    {
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 9007199254740991,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "decidingLayer",
+                                "factsSnapshot",
+                                "matchedExtraCheckIds",
+                                "matchedGrantId",
+                                "outcome",
+                                "requireFourEyes",
+                                "requiredApproverRole"
+                              ],
+                              "type": "object"
+                            },
                             {
                               "type": "null"
                             }
@@ -124118,6 +124440,12 @@
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
                           "type": "string"
                         },
+                        "requestedByMemberId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "requesterId": {
                           "type": "string"
                         },
@@ -124129,6 +124457,23 @@
                             "agent"
                           ],
                           "type": "string"
+                        },
+                        "requireFourEyes": {
+                          "type": "boolean"
+                        },
+                        "requiredApproverRole": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "any_approver",
+                                "owner_only"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "resolutionNote": {
                           "type": [
@@ -124605,6 +124950,18 @@
                             "null"
                           ]
                         },
+                        "expiresAt": {
+                          "anyOf": [
+                            {
+                              "format": "date-time",
+                              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "externalSend": {
                           "type": "boolean"
                         },
@@ -124617,9 +124974,146 @@
                           "type": "string"
                         },
                         "input": {},
+                        "originKind": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "interactive",
+                                "agent_run",
+                                "automation_rule",
+                                "schedule",
+                                "mcp",
+                                "personal_token"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "originRefId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "originalInput": {
                           "anyOf": [
                             {},
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "policyDecision": {
+                          "anyOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "blockedReason": {
+                                  "type": "string"
+                                },
+                                "decidingLayer": {
+                                  "enum": [
+                                    "excluded",
+                                    "read_only",
+                                    "explicit_deny",
+                                    "disabled_identity",
+                                    "schema_drift",
+                                    "emergency_pause",
+                                    "locked_floor",
+                                    "extra_check_block",
+                                    "extra_check_approval",
+                                    "agent_ceiling",
+                                    "external_tool_ceiling",
+                                    "workspace_guardrail",
+                                    "trust_grant",
+                                    "default_allow"
+                                  ],
+                                  "type": "string"
+                                },
+                                "expiresAfterHours": {
+                                  "anyOf": [
+                                    {
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 9007199254740991,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                },
+                                "factsSnapshot": {
+                                  "additionalProperties": {},
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "type": "object"
+                                },
+                                "matchedExtraCheckIds": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "matchedGrantId": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "originalResponsibleUserIds": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "outcome": {
+                                  "enum": [
+                                    "allow",
+                                    "require_approval",
+                                    "veto_window",
+                                    "block"
+                                  ],
+                                  "type": "string"
+                                },
+                                "requireFourEyes": {
+                                  "type": "boolean"
+                                },
+                                "requiredApproverRole": {
+                                  "enum": [
+                                    "any_approver",
+                                    "owner_only"
+                                  ],
+                                  "type": "string"
+                                },
+                                "vetoWindowMinutes": {
+                                  "anyOf": [
+                                    {
+                                      "exclusiveMinimum": 0,
+                                      "maximum": 9007199254740991,
+                                      "type": "integer"
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "decidingLayer",
+                                "factsSnapshot",
+                                "matchedExtraCheckIds",
+                                "matchedGrantId",
+                                "outcome",
+                                "requireFourEyes",
+                                "requiredApproverRole"
+                              ],
+                              "type": "object"
+                            },
                             {
                               "type": "null"
                             }
@@ -124688,6 +125182,12 @@
                           "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
                           "type": "string"
                         },
+                        "requestedByMemberId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
                         "requesterId": {
                           "type": "string"
                         },
@@ -124699,6 +125199,23 @@
                             "agent"
                           ],
                           "type": "string"
+                        },
+                        "requireFourEyes": {
+                          "type": "boolean"
+                        },
+                        "requiredApproverRole": {
+                          "anyOf": [
+                            {
+                              "enum": [
+                                "any_approver",
+                                "owner_only"
+                              ],
+                              "type": "string"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "resolutionNote": {
                           "type": [
@@ -125345,6 +125862,18 @@
               "null"
             ]
           },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "externalSend": {
             "type": "boolean"
           },
@@ -125357,9 +125886,146 @@
             "type": "string"
           },
           "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "originalInput": {
             "anyOf": [
               {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
               {
                 "type": "null"
               }
@@ -125428,6 +126094,12 @@
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
           },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requesterId": {
             "type": "string"
           },
@@ -125439,6 +126111,23 @@
               "agent"
             ],
             "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "resolutionNote": {
             "type": [
@@ -125818,6 +126507,18 @@
               "null"
             ]
           },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "externalSend": {
             "type": "boolean"
           },
@@ -125830,9 +126531,146 @@
             "type": "string"
           },
           "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "originalInput": {
             "anyOf": [
               {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
               {
                 "type": "null"
               }
@@ -125901,6 +126739,12 @@
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
           },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requesterId": {
             "type": "string"
           },
@@ -125912,6 +126756,23 @@
               "agent"
             ],
             "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "resolutionNote": {
             "type": [
@@ -126340,6 +127201,18 @@
                     "null"
                   ]
                 },
+                "expiresAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "externalSend": {
                   "type": "boolean"
                 },
@@ -126352,9 +127225,146 @@
                   "type": "string"
                 },
                 "input": {},
+                "originKind": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "interactive",
+                        "agent_run",
+                        "automation_rule",
+                        "schedule",
+                        "mcp",
+                        "personal_token"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "originRefId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "originalInput": {
                   "anyOf": [
                     {},
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "policyDecision": {
+                  "anyOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "blockedReason": {
+                          "type": "string"
+                        },
+                        "decidingLayer": {
+                          "enum": [
+                            "excluded",
+                            "read_only",
+                            "explicit_deny",
+                            "disabled_identity",
+                            "schema_drift",
+                            "emergency_pause",
+                            "locked_floor",
+                            "extra_check_block",
+                            "extra_check_approval",
+                            "agent_ceiling",
+                            "external_tool_ceiling",
+                            "workspace_guardrail",
+                            "trust_grant",
+                            "default_allow"
+                          ],
+                          "type": "string"
+                        },
+                        "expiresAfterHours": {
+                          "anyOf": [
+                            {
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
+                        "factsSnapshot": {
+                          "additionalProperties": {},
+                          "propertyNames": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "matchedExtraCheckIds": {
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "matchedGrantId": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "originalResponsibleUserIds": {
+                          "items": {
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "outcome": {
+                          "enum": [
+                            "allow",
+                            "require_approval",
+                            "veto_window",
+                            "block"
+                          ],
+                          "type": "string"
+                        },
+                        "requireFourEyes": {
+                          "type": "boolean"
+                        },
+                        "requiredApproverRole": {
+                          "enum": [
+                            "any_approver",
+                            "owner_only"
+                          ],
+                          "type": "string"
+                        },
+                        "vetoWindowMinutes": {
+                          "anyOf": [
+                            {
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991,
+                              "type": "integer"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "decidingLayer",
+                        "factsSnapshot",
+                        "matchedExtraCheckIds",
+                        "matchedGrantId",
+                        "outcome",
+                        "requireFourEyes",
+                        "requiredApproverRole"
+                      ],
+                      "type": "object"
+                    },
                     {
                       "type": "null"
                     }
@@ -126423,6 +127433,12 @@
                   "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
                   "type": "string"
                 },
+                "requestedByMemberId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "requesterId": {
                   "type": "string"
                 },
@@ -126434,6 +127450,23 @@
                     "agent"
                   ],
                   "type": "string"
+                },
+                "requireFourEyes": {
+                  "type": "boolean"
+                },
+                "requiredApproverRole": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "any_approver",
+                        "owner_only"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "resolutionNote": {
                   "type": [
@@ -126637,6 +127670,200 @@
           "content": {
             "additionalProperties": false,
             "properties": {
+              "extraChecks": {
+                "default": [],
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actions": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 200,
+                      "type": "array"
+                    },
+                    "actors": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "actorKinds": {
+                          "items": {
+                            "enum": [
+                              "user",
+                              "personal_ai",
+                              "automation",
+                              "agent"
+                            ],
+                            "type": "string"
+                          },
+                          "maxItems": 10,
+                          "type": "array"
+                        },
+                        "agentIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "automationRuleIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "personalTokenIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "scheduleIds": {
+                          "items": {
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "approverEligibility": {
+                      "enum": [
+                        "any_approver",
+                        "owner_only"
+                      ],
+                      "type": "string"
+                    },
+                    "conditions": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "currency": {
+                          "maxLength": 8,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "externalSendOnly": {
+                          "type": "boolean"
+                        },
+                        "minAmountMinor": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "minRecipients": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "effect": {
+                      "enum": [
+                        "require_approval",
+                        "block"
+                      ],
+                      "type": "string"
+                    },
+                    "enabled": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "expiresAfterHours": {
+                      "maximum": 720,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "governanceCategories": {
+                      "items": {
+                        "enum": [
+                          "external_send",
+                          "money_movement",
+                          "compliance",
+                          "destructive",
+                          "spend"
+                        ],
+                        "type": "string"
+                      },
+                      "maxItems": 10,
+                      "type": "array"
+                    },
+                    "id": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "installedExternalTools": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "installationId": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "schemaHash": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "toolName": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "installationId",
+                          "schemaHash",
+                          "toolName"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "modules": {
+                      "items": {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "name": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "requireFourEyes": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "effect",
+                    "enabled",
+                    "id",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
               "fourEyesApproval": {
                 "default": false,
                 "type": "boolean"
@@ -126644,11 +127871,265 @@
               "humanConfirmationForAiSends": {
                 "default": true,
                 "type": "boolean"
+              },
+              "schemaVersion": {
+                "const": 2,
+                "default": 2,
+                "type": "number"
+              },
+              "trustGrants": {
+                "default": [],
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "actor": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "personal_ai",
+                              "type": "string"
+                            },
+                            "tokenId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tokenId"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "automation_rule",
+                              "type": "string"
+                            },
+                            "ruleId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "ruleId"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "agentId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "scheduleDefinitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
+                            "scheduleId": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            "triggerKind": {
+                              "enum": [
+                                "cron",
+                                "manual",
+                                "resumed"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "agentId",
+                            "kind"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "schedule",
+                              "type": "string"
+                            },
+                            "scheduleDefinitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
+                            "scheduleId": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "scheduleDefinitionHash",
+                            "scheduleId"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "budget": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "currency": {
+                          "maxLength": 8,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "maxAmountMinorPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxExecutionsPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxRecipientsPerExecution": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxRecipientsPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "windowHours": {
+                          "maximum": 720,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "createdByUserId": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "duration": {
+                      "enum": [
+                        "30d",
+                        "90d"
+                      ],
+                      "type": "string"
+                    },
+                    "enabled": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "expiresAt": {
+                      "anyOf": [
+                        {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "id": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "mode": {
+                      "enum": [
+                        "auto",
+                        "veto_window"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "pinnedScope": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allowedRecipientScope": {
+                          "enum": [
+                            "workspace_members",
+                            "pinned_audience"
+                          ],
+                          "type": "string"
+                        },
+                        "audienceDefinitionHash": {
+                          "maxLength": 200,
+                          "minLength": 16,
+                          "type": "string"
+                        },
+                        "senderIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 50,
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "vetoWindowMinutes": {
+                      "maximum": 1440,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "actor",
+                    "budget",
+                    "createdByUserId",
+                    "duration",
+                    "enabled",
+                    "expiresAt",
+                    "id",
+                    "mode",
+                    "name",
+                    "pinnedScope"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 200,
+                "type": "array"
               }
             },
             "required": [
+              "extraChecks",
               "fourEyesApproval",
-              "humanConfirmationForAiSends"
+              "humanConfirmationForAiSends",
+              "schemaVersion",
+              "trustGrants"
             ],
             "type": "object"
           },
@@ -126681,6 +128162,199 @@
           "content": {
             "additionalProperties": false,
             "properties": {
+              "extraChecks": {
+                "default": [],
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actions": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 200,
+                      "type": "array"
+                    },
+                    "actors": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "actorKinds": {
+                          "items": {
+                            "enum": [
+                              "user",
+                              "personal_ai",
+                              "automation",
+                              "agent"
+                            ],
+                            "type": "string"
+                          },
+                          "maxItems": 10,
+                          "type": "array"
+                        },
+                        "agentIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "automationRuleIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "personalTokenIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        },
+                        "scheduleIds": {
+                          "items": {
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                            "type": "string"
+                          },
+                          "maxItems": 100,
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "approverEligibility": {
+                      "enum": [
+                        "any_approver",
+                        "owner_only"
+                      ],
+                      "type": "string"
+                    },
+                    "conditions": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "currency": {
+                          "maxLength": 8,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "externalSendOnly": {
+                          "type": "boolean"
+                        },
+                        "minAmountMinor": {
+                          "maximum": 9007199254740991,
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "minRecipients": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "effect": {
+                      "enum": [
+                        "require_approval",
+                        "block"
+                      ],
+                      "type": "string"
+                    },
+                    "enabled": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "expiresAfterHours": {
+                      "maximum": 720,
+                      "minimum": 1,
+                      "type": "integer"
+                    },
+                    "governanceCategories": {
+                      "items": {
+                        "enum": [
+                          "external_send",
+                          "money_movement",
+                          "compliance",
+                          "destructive",
+                          "spend"
+                        ],
+                        "type": "string"
+                      },
+                      "maxItems": 10,
+                      "type": "array"
+                    },
+                    "id": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "installedExternalTools": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "installationId": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "schemaHash": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "toolName": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "installationId",
+                          "schemaHash",
+                          "toolName"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "modules": {
+                      "items": {
+                        "maxLength": 120,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "name": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "requireFourEyes": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "effect",
+                    "id",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
               "fourEyesApproval": {
                 "default": false,
                 "type": "boolean"
@@ -126688,6 +128362,256 @@
               "humanConfirmationForAiSends": {
                 "default": true,
                 "type": "boolean"
+              },
+              "schemaVersion": {
+                "const": 2,
+                "default": 2,
+                "type": "number"
+              },
+              "trustGrants": {
+                "default": [],
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "action": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "actor": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "personal_ai",
+                              "type": "string"
+                            },
+                            "tokenId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "tokenId"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "automation_rule",
+                              "type": "string"
+                            },
+                            "ruleId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "ruleId"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "agentId": {
+                              "maxLength": 200,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "agent",
+                              "type": "string"
+                            },
+                            "scheduleDefinitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
+                            "scheduleId": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            },
+                            "triggerKind": {
+                              "enum": [
+                                "cron",
+                                "manual",
+                                "resumed"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "agentId",
+                            "kind"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "schedule",
+                              "type": "string"
+                            },
+                            "scheduleDefinitionHash": {
+                              "maxLength": 200,
+                              "minLength": 16,
+                              "type": "string"
+                            },
+                            "scheduleId": {
+                              "format": "uuid",
+                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "scheduleDefinitionHash",
+                            "scheduleId"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "budget": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "currency": {
+                          "maxLength": 8,
+                          "minLength": 3,
+                          "type": "string"
+                        },
+                        "maxAmountMinorPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxExecutionsPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxRecipientsPerExecution": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "maxRecipientsPerWindow": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        },
+                        "windowHours": {
+                          "maximum": 720,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "createdByUserId": {
+                      "maxLength": 200,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "duration": {
+                      "enum": [
+                        "30d",
+                        "90d"
+                      ],
+                      "type": "string"
+                    },
+                    "enabled": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "expiresAt": {
+                      "anyOf": [
+                        {
+                          "format": "date-time",
+                          "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "id": {
+                      "maxLength": 80,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "mode": {
+                      "enum": [
+                        "auto",
+                        "veto_window"
+                      ],
+                      "type": "string"
+                    },
+                    "name": {
+                      "maxLength": 120,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "pinnedScope": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "allowedRecipientScope": {
+                          "enum": [
+                            "workspace_members",
+                            "pinned_audience"
+                          ],
+                          "type": "string"
+                        },
+                        "audienceDefinitionHash": {
+                          "maxLength": 200,
+                          "minLength": 16,
+                          "type": "string"
+                        },
+                        "senderIds": {
+                          "items": {
+                            "maxLength": 200,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "maxItems": 50,
+                          "type": "array"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "vetoWindowMinutes": {
+                      "maximum": 1440,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "action",
+                    "actor",
+                    "budget",
+                    "createdByUserId",
+                    "duration",
+                    "expiresAt",
+                    "id",
+                    "mode",
+                    "name",
+                    "pinnedScope"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 200,
+                "type": "array"
               }
             },
             "type": "object"
@@ -127075,6 +128999,18 @@
               "null"
             ]
           },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "externalSend": {
             "type": "boolean"
           },
@@ -127087,9 +129023,146 @@
             "type": "string"
           },
           "input": {},
+          "originKind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "interactive",
+                  "agent_run",
+                  "automation_rule",
+                  "schedule",
+                  "mcp",
+                  "personal_token"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "originRefId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "originalInput": {
             "anyOf": [
               {},
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "policyDecision": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "blockedReason": {
+                    "type": "string"
+                  },
+                  "decidingLayer": {
+                    "enum": [
+                      "excluded",
+                      "read_only",
+                      "explicit_deny",
+                      "disabled_identity",
+                      "schema_drift",
+                      "emergency_pause",
+                      "locked_floor",
+                      "extra_check_block",
+                      "extra_check_approval",
+                      "agent_ceiling",
+                      "external_tool_ceiling",
+                      "workspace_guardrail",
+                      "trust_grant",
+                      "default_allow"
+                    ],
+                    "type": "string"
+                  },
+                  "expiresAfterHours": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "factsSnapshot": {
+                    "additionalProperties": {},
+                    "propertyNames": {
+                      "type": "string"
+                    },
+                    "type": "object"
+                  },
+                  "matchedExtraCheckIds": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "matchedGrantId": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "originalResponsibleUserIds": {
+                    "items": {
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "outcome": {
+                    "enum": [
+                      "allow",
+                      "require_approval",
+                      "veto_window",
+                      "block"
+                    ],
+                    "type": "string"
+                  },
+                  "requireFourEyes": {
+                    "type": "boolean"
+                  },
+                  "requiredApproverRole": {
+                    "enum": [
+                      "any_approver",
+                      "owner_only"
+                    ],
+                    "type": "string"
+                  },
+                  "vetoWindowMinutes": {
+                    "anyOf": [
+                      {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "decidingLayer",
+                  "factsSnapshot",
+                  "matchedExtraCheckIds",
+                  "matchedGrantId",
+                  "outcome",
+                  "requireFourEyes",
+                  "requiredApproverRole"
+                ],
+                "type": "object"
+              },
               {
                 "type": "null"
               }
@@ -127158,6 +129231,12 @@
             "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
             "type": "string"
           },
+          "requestedByMemberId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "requesterId": {
             "type": "string"
           },
@@ -127169,6 +129248,23 @@
               "agent"
             ],
             "type": "string"
+          },
+          "requireFourEyes": {
+            "type": "boolean"
+          },
+          "requiredApproverRole": {
+            "anyOf": [
+              {
+                "enum": [
+                  "any_approver",
+                  "owner_only"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "resolutionNote": {
             "type": [
@@ -160971,6 +163067,199 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": false,
         "properties": {
+          "extraChecks": {
+            "default": [],
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "actions": {
+                  "items": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 200,
+                  "type": "array"
+                },
+                "actors": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actorKinds": {
+                      "items": {
+                        "enum": [
+                          "user",
+                          "personal_ai",
+                          "automation",
+                          "agent"
+                        ],
+                        "type": "string"
+                      },
+                      "maxItems": 10,
+                      "type": "array"
+                    },
+                    "agentIds": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "automationRuleIds": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "personalTokenIds": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "scheduleIds": {
+                      "items": {
+                        "format": "uuid",
+                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "approverEligibility": {
+                  "enum": [
+                    "any_approver",
+                    "owner_only"
+                  ],
+                  "type": "string"
+                },
+                "conditions": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "currency": {
+                      "maxLength": 8,
+                      "minLength": 3,
+                      "type": "string"
+                    },
+                    "externalSendOnly": {
+                      "type": "boolean"
+                    },
+                    "minAmountMinor": {
+                      "maximum": 9007199254740991,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "minRecipients": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "effect": {
+                  "enum": [
+                    "require_approval",
+                    "block"
+                  ],
+                  "type": "string"
+                },
+                "enabled": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "expiresAfterHours": {
+                  "maximum": 720,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "governanceCategories": {
+                  "items": {
+                    "enum": [
+                      "external_send",
+                      "money_movement",
+                      "compliance",
+                      "destructive",
+                      "spend"
+                    ],
+                    "type": "string"
+                  },
+                  "maxItems": 10,
+                  "type": "array"
+                },
+                "id": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "installedExternalTools": {
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "installationId": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "schemaHash": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "toolName": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "installationId",
+                      "schemaHash",
+                      "toolName"
+                    ],
+                    "type": "object"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                "modules": {
+                  "items": {
+                    "maxLength": 120,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "maxItems": 100,
+                  "type": "array"
+                },
+                "name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "requireFourEyes": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "effect",
+                "id",
+                "name"
+              ],
+              "type": "object"
+            },
+            "maxItems": 200,
+            "type": "array"
+          },
           "fourEyesApproval": {
             "default": false,
             "type": "boolean"
@@ -160978,11 +163267,261 @@
           "humanConfirmationForAiSends": {
             "default": true,
             "type": "boolean"
+          },
+          "schemaVersion": {
+            "const": 2,
+            "default": 2,
+            "type": "number"
+          },
+          "trustGrants": {
+            "default": [],
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "actor": {
+                  "oneOf": [
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "personal_ai",
+                          "type": "string"
+                        },
+                        "tokenId": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "tokenId"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "automation_rule",
+                          "type": "string"
+                        },
+                        "ruleId": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "ruleId"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "agentId": {
+                          "maxLength": 200,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "kind": {
+                          "const": "agent",
+                          "type": "string"
+                        },
+                        "scheduleDefinitionHash": {
+                          "maxLength": 200,
+                          "minLength": 16,
+                          "type": "string"
+                        },
+                        "scheduleId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        },
+                        "triggerKind": {
+                          "enum": [
+                            "cron",
+                            "manual",
+                            "resumed"
+                          ],
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "agentId",
+                        "kind"
+                      ],
+                      "type": "object"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "const": "schedule",
+                          "type": "string"
+                        },
+                        "scheduleDefinitionHash": {
+                          "maxLength": 200,
+                          "minLength": 16,
+                          "type": "string"
+                        },
+                        "scheduleId": {
+                          "format": "uuid",
+                          "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "kind",
+                        "scheduleDefinitionHash",
+                        "scheduleId"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                },
+                "budget": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "currency": {
+                      "maxLength": 8,
+                      "minLength": 3,
+                      "type": "string"
+                    },
+                    "maxAmountMinorPerWindow": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "maxExecutionsPerWindow": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "maxRecipientsPerExecution": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "maxRecipientsPerWindow": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "windowHours": {
+                      "maximum": 720,
+                      "minimum": 1,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                },
+                "createdByUserId": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "duration": {
+                  "enum": [
+                    "30d",
+                    "90d"
+                  ],
+                  "type": "string"
+                },
+                "enabled": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "expiresAt": {
+                  "anyOf": [
+                    {
+                      "format": "date-time",
+                      "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "id": {
+                  "maxLength": 80,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "mode": {
+                  "enum": [
+                    "auto",
+                    "veto_window"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "pinnedScope": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "allowedRecipientScope": {
+                      "enum": [
+                        "workspace_members",
+                        "pinned_audience"
+                      ],
+                      "type": "string"
+                    },
+                    "audienceDefinitionHash": {
+                      "maxLength": 200,
+                      "minLength": 16,
+                      "type": "string"
+                    },
+                    "senderIds": {
+                      "items": {
+                        "maxLength": 200,
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "maxItems": 50,
+                      "type": "array"
+                    }
+                  },
+                  "type": "object"
+                },
+                "vetoWindowMinutes": {
+                  "maximum": 1440,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "action",
+                "actor",
+                "budget",
+                "createdByUserId",
+                "duration",
+                "expiresAt",
+                "id",
+                "mode",
+                "name",
+                "pinnedScope"
+              ],
+              "type": "object"
+            },
+            "maxItems": 200,
+            "type": "array"
           }
         },
         "type": "object"
       },
-      "schemaVersion": 1
+      "schemaVersion": 2
     },
     "workspace.audit": {
       "schema": {

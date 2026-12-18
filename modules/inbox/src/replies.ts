@@ -36,6 +36,7 @@ export function installReplies({
     mutation: true,
     riskTier: "internal_write",
     agentInvocable: true,
+    editableApprovalFields: ["to", "fromAddress", "body"],
     input: ReplyContent.extend({
       threadId: z.uuid(),
       id: z.uuid().optional(),
@@ -159,6 +160,7 @@ export function installReplies({
     mutation: true,
     riskTier: "internal_write",
     agentInvocable: true,
+    editableApprovalFields: ["to", "fromAddress", "subject", "body"],
     input: ComposeInboxMessage,
     output: InboxComposeResult,
     touches: (_, out) => [{ module: "inbox", type: "thread", id: out.threadId }],

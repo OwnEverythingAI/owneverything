@@ -889,6 +889,8 @@ export function createAutomationsPlugin(
         permission: "automations:run",
         mutation: true,
         riskTier: "admin",
+        automationCallable: false,
+        governanceExcluded: true,
         input: RecordInput,
         output: z.object({ recorded: z.literal(true) }),
         authorize: async (_, ctx) => service(ctx),

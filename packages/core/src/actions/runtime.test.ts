@@ -12,6 +12,11 @@ import { PluginRegistry } from "../plugins/registry.ts";
 import { PortRegistry } from "../plugins/ports.ts";
 import { ActionError, ActionRegistry } from "./registry.ts";
 import { ActionRuntime } from "./runtime.ts";
+import {
+  clearApprovalPolicyCacheForTests,
+  loadApprovalPolicyStrict,
+} from "../workspace/approval-policy.ts";
+import { configurationRevisions } from "../configuration/schema.ts";
 
 test("ActionRuntime runs preValidate before opening db.transaction and records failure outcome without holding DB locks", async () => {
   const plugins = new PluginRegistry();
@@ -65,7 +70,12 @@ test("ActionRuntime runs preValidate before opening db.transaction and records f
         execute: async () => [],
         select: () => ({
           from: () => ({
-            where: async () => [],
+            where: () =>
+              Object.assign(Promise.resolve([]), {
+                orderBy: () => ({
+                  limit: async () => [],
+                }),
+              }),
           }),
         }),
         insert: () => ({
@@ -146,7 +156,12 @@ function createFakeDb(options: {
         execute: async () => [],
         select: () => ({
           from: () => ({
-            where: async () => [],
+            where: () =>
+              Object.assign(Promise.resolve([]), {
+                orderBy: () => ({
+                  limit: async () => [],
+                }),
+              }),
           }),
         }),
         insert: () => ({
@@ -444,10 +459,17 @@ test("ActionRuntime enforces autonomy deny, validate, authorize, and CONFLICT be
         execute: async () => [],
         select: () => ({
           from: (table: unknown) => ({
-            where: async () =>
-              conflictReceipt && table === actionReceipts
-                ? [{ key: "dup-key", fingerprint: "other-fp", result: { ok: true } }]
-                : [],
+            where: () => {
+              const rows =
+                conflictReceipt && table === actionReceipts
+                  ? [{ key: "dup-key", fingerprint: "other-fp", result: { ok: true } }]
+                  : [];
+              return Object.assign(Promise.resolve(rows), {
+                orderBy: () => ({
+                  limit: async () => rows,
+                }),
+              });
+            },
           }),
         }),
         insert: () => ({
@@ -535,4 +557,159 @@ test("ActionRuntime enforces autonomy deny, validate, authorize, and CONFLICT be
     "authorize",
     "handler",
   ]);
+});
+
+test("loadApprovalPolicyStrict and ActionRuntime fail closed on DB read error or malformed policy JSON", async () => {
+  clearApprovalPolicyCacheForTests();
+  const orgId = randomUUID();
+
+  // 1. DB read error throws fail-closed (never defaults to permissive policy).
+  const errorTx = {
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          orderBy: () => ({
+            limit: async () => {
+              throw new Error("connection lost");
+            },
+          }),
+        }),
+      }),
+    }),
+  } as unknown as Db;
+  await assert.rejects(
+    () => loadApprovalPolicyStrict(errorTx, orgId),
+    /connection lost/,
+  );
+
+  // 2. Malformed JSON in configuration_revisions throws fail-closed.
+  const malformedRowTx = {
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          orderBy: () => ({
+            limit: async () => [
+              {
+                id: randomUUID(),
+                organizationId: orgId,
+                key: "workspace.approval.policy",
+                revision: 1,
+                schemaVersion: 2,
+                content: {
+                  schemaVersion: 2,
+                  humanConfirmationForAiSends: "not-a-boolean",
+                },
+                actor: { kind: "user", id: randomUUID() },
+                receiptKey: "r-1",
+                createdAt: new Date(),
+              },
+            ],
+          }),
+        }),
+      }),
+    }),
+  } as unknown as Db;
+  await assert.rejects(() => loadApprovalPolicyStrict(malformedRowTx, orgId));
+
+  // 3. ActionRuntime refuses mutation execution when approval policy fails to load or is malformed.
+  const plugins = new PluginRegistry();
+  plugins.register({
+    name: "sample",
+    version: "0.5.0",
+    apiVersion: `^${PLUGIN_API_VERSION}`,
+    entities: [],
+    permissions: ["sample:write"],
+    publishes: [],
+    subscribes: [],
+    actions: ["sample.mutate"],
+  });
+  const actions = new ActionRegistry(plugins);
+  let handlerCalls = 0;
+  actions.register("sample", {
+    name: "sample.mutate",
+    description: "Mutate",
+    permission: "sample:write",
+    mutation: true,
+    riskTier: "external_effect",
+    externalSend: true,
+    input: z.strictObject({ ok: z.boolean() }),
+    output: z.strictObject({ ok: z.boolean() }),
+    handler: async () => {
+      handlerCalls += 1;
+      return { ok: true };
+    },
+  });
+
+  const makeRuntimeWithPolicyMode = (mode: "db_error" | "malformed") => {
+    const fakeDb = {
+      insert: () => ({ values: async () => [] }),
+      async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
+        const fakeTx = {
+          execute: async () => [],
+          select: () => ({
+            from: (table: unknown) => ({
+              where: () => {
+                if (table === configurationRevisions) {
+                  return {
+                    orderBy: () => ({
+                      limit: async () => {
+                        if (mode === "db_error") {
+                          throw new Error("policy query failed");
+                        }
+                        return [
+                          {
+                            id: randomUUID(),
+                            organizationId: orgId,
+                            key: "workspace.approval.policy",
+                            revision: 2,
+                            schemaVersion: 2,
+                            content: { unexpectedKey: true },
+                            actor: { kind: "user", id: randomUUID() },
+                            receiptKey: "r-2",
+                            createdAt: new Date(),
+                          },
+                        ];
+                      },
+                    }),
+                  };
+                }
+                return Object.assign(Promise.resolve([]), {
+                  orderBy: () => ({ limit: async () => [] }),
+                });
+              },
+            }),
+          }),
+          insert: () => ({ values: async () => [] }),
+        };
+        return fn(fakeTx);
+      },
+    } as unknown as Db;
+    return new ActionRuntime(fakeDb, actions);
+  };
+
+  const principal = {
+    organizationId: orgId,
+    actor: { kind: "user" as const, id: randomUUID() },
+    permissions: ["sample:write"],
+  };
+
+  await assert.rejects(
+    () =>
+      makeRuntimeWithPolicyMode("db_error").execute(
+        "sample.mutate",
+        { ok: true },
+        principal,
+        randomUUID(),
+      ),
+    /policy query failed/,
+  );
+  await assert.rejects(() =>
+    makeRuntimeWithPolicyMode("malformed").execute(
+      "sample.mutate",
+      { ok: true },
+      principal,
+      randomUUID(),
+    ),
+  );
+  assert.equal(handlerCalls, 0);
 });

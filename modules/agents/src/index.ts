@@ -1,5 +1,6 @@
 import {
   AgentActionRateLimitPort,
+  AgentRunTriggererPort,
   BuiltinAgentRunnerPort,
   CliAgentRunnerPort,
   PLUGIN_API_VERSION,
@@ -72,6 +73,7 @@ export const manifest: PluginManifest = {
   permissions: ["agents:run", "agents:report", "agents:manage", "agents:paired"],
   provides: [
     AgentActionRateLimitPort.key,
+    AgentRunTriggererPort.key,
     BuiltinAgentRunnerPort.key,
     WebhookAgentRunnerPort.key,
     CliAgentRunnerPort.key,

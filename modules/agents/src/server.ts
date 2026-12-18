@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { z } from "zod";
 import {
+  AgentRunTriggererPort,
   BuiltinAgentRunnerPort,
   CliAgentRunnerPort,
   ExternalToolPort,
@@ -9,7 +11,9 @@ import {
 } from "@owneverything/contracts";
 import {
   listEnabledAppIds,
+  workspaceRole,
   type Db,
+  type DbExecutor,
   type OutboundUrlOptions,
   type PortRegistry,
   type ServerPlugin,
@@ -193,6 +197,22 @@ export function createAgentsServerPlugin(
           ...(options.cliCommands ? { cliCommands: options.cliCommands } : {}),
         }),
       );
+      ports.provide(manifest.name, AgentRunTriggererPort, {
+        async lookupTriggererUserId(db, { organizationId, runId }) {
+          if (!z.uuid().safeParse(runId).success) return null;
+          const tx = db as DbExecutor;
+          const [row] = await tx
+            .select({ createdBy: runs.createdBy })
+            .from(runs)
+            .where(
+              and(eq(runs.organizationId, organizationId), eq(runs.id, runId)),
+            )
+            .limit(1);
+          if (!row?.createdBy) return null;
+          const role = await workspaceRole(tx, organizationId, row.createdBy);
+          return role ? row.createdBy : null;
+        },
+      });
 
       bus.subscribe("*", async (event) => {
         if (

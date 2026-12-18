@@ -323,6 +323,8 @@ export function installTemplateActions(
     permission: "agents:manage",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: InstantiateRoleTemplate,
     output: z.object({
       identity: AgentIdentity,

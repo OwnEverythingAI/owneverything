@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  ApprovalsInlineView,
+  computeInlineWebviewSyncInput,
+} from "../App.tsx";
+import {
+  AppViewport,
+  buildWorkspaceExternalUrl,
+  buildWorkspaceWebPath,
+} from "../components/AppViewport.tsx";
 import {
   desktopOpenExternalUrl,
   desktopOpenLocalWorkspaceWindow,
@@ -16,6 +27,8 @@ import {
   createCockpitStore,
   getTotalAttentionCount,
   isAttentionThread,
+  isHumanOnlyApprovalError,
+  requiresDirectHumanConfirmation,
   selectInitialActiveWorkspaceId,
   type CockpitTransport,
 } from "./cockpitStore.ts";
@@ -4142,5 +4155,428 @@ describe("cockpitStore", () => {
     } finally {
       store._disposeTimers();
     }
+  });
+
+  it("PR #47 / Phase 0 Track C: routes human-only approvals and policy view via inline WebView handoff (/approvals?id= and /approvals?view=policy)", async () => {
+    const approvalId = "550e8400-e29b-41d4-a716-446655440000";
+    const windowRoutes: Array<{ wsId: string; route: unknown }> = [];
+    const inlineSyncCalls: unknown[] = [];
+
+    // 1. Helpers distinguish human-only approvals & Personal AI refusals from generic RBAC errors.
+    assert.equal(
+      requiresDirectHumanConfirmation({
+        id: approvalId,
+        agentId: "personal-ai:tok_1",
+        runId: null,
+        action: "broadcasts.campaign.schedule",
+        riskTier: "external_effect",
+        input: {},
+        reason: null,
+        status: "pending",
+        version: 1,
+        requestedAt: "2026-12-18T00:00:00.000Z",
+        resolvedBy: null,
+        resolvedAt: null,
+        resolutionNote: null,
+        executionReceiptKey: null,
+        externalSend: true,
+      }),
+      true,
+    );
+    assert.equal(
+      requiresDirectHumanConfirmation({
+        id: approvalId,
+        agentId: "agent_1",
+        runId: null,
+        action: "crm.deal.update",
+        riskTier: "internal_write",
+        input: {},
+        reason: null,
+        status: "pending",
+        version: 1,
+        requestedAt: "2026-12-18T00:00:00.000Z",
+        resolvedBy: null,
+        resolvedAt: null,
+        resolutionNote: null,
+        executionReceiptKey: null,
+        externalSend: false,
+      }),
+      false,
+    );
+
+    assert.equal(
+      isHumanOnlyApprovalError(
+        new Error(
+          "[FORBIDDEN] External sends require direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      isHumanOnlyApprovalError(
+        Object.assign(
+          new Error("Four-Eyes Approval is enabled: requester cannot approve their own request"),
+          { code: "FORBIDDEN" },
+        ),
+      ),
+      true,
+    );
+    assert.equal(
+      isHumanOnlyApprovalError(
+        new Error("[FORBIDDEN] Missing permission to approve action: approval:resolve"),
+      ),
+      false,
+    );
+    assert.equal(isHumanOnlyApprovalError(new Error("409 Conflict")), false);
+
+    // 2. Web path builders align with ipc_policy.rs deep links
+    assert.equal(
+      buildWorkspaceWebPath({
+        module: "approvals",
+        recordType: "approval",
+        recordId: approvalId,
+      }),
+      `/approvals?id=${approvalId}`,
+    );
+    assert.equal(
+      buildWorkspaceWebPath({
+        module: "approvals",
+        recordType: "view",
+        recordId: "policy",
+      }),
+      "/approvals?view=policy",
+    );
+    assert.equal(
+      buildWorkspaceExternalUrl("https://workspace.example.com/app", {
+        module: "approvals",
+        recordType: "approval",
+        recordId: approvalId,
+      }),
+      `https://workspace.example.com/approvals?id=${approvalId}`,
+    );
+    assert.equal(
+      buildWorkspaceExternalUrl("http://127.0.0.1:3000", {
+        module: "approvals",
+        recordType: "view",
+        recordId: "policy",
+      }),
+      null,
+    );
+
+    // 3. Explicit openApprovalInApp and openApprovalPolicyInApp set pendingAppRoute & computeInlineWebviewSyncInput
+    const store = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        setInlineWorkspaceView: async (input) => {
+          inlineSyncCalls.push(input);
+        },
+        resolveApproval: async ({ approvalId: aprId }) => {
+          if (aprId === "apr_forbidden_human") {
+            throw new Error(
+              "[FORBIDDEN] External sends require direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
+            );
+          }
+          if (aprId === "apr_forbidden_rbac") {
+            throw new Error(
+              "[FORBIDDEN] Missing permission to approve action: billing:send",
+            );
+          }
+          return {};
+        },
+      }),
+    );
+
+    try {
+      await store.openApprovalInApp("ws_north", approvalId);
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_north");
+      assert.equal(
+        store.getSnapshot().activeAppModuleByWorkspace["ws_north"],
+        "approvals",
+      );
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_north",
+        route: {
+          module: "approvals",
+          recordType: "approval",
+          recordId: approvalId,
+        },
+      });
+      assert.deepEqual(
+        computeInlineWebviewSyncInput({
+          activeInlineView: store.getSnapshot().activeInlineView,
+          activeWorkspaceId: "ws_north",
+          overlayActive: false,
+          oauthFlow: null,
+          localRunning: false,
+          pendingAppRoute: store.getSnapshot().pendingAppRoute,
+          appBounds: { x: 48, y: 0, width: 960, height: 720 },
+        }),
+        {
+          input: {
+            visible: true,
+            workspaceId: "ws_north",
+            route: {
+              module: "approvals",
+              recordType: "approval",
+              recordId: approvalId,
+            },
+            bounds: { x: 48, y: 0, width: 960, height: 720 },
+          },
+          consumePendingRoute: true,
+        },
+      );
+
+      await store.openApprovalPolicyInApp("ws_north");
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_north",
+        route: {
+          module: "approvals",
+          recordType: "view",
+          recordId: "policy",
+        },
+      });
+
+      // 4. Native approve hitting Personal AI FORBIDDEN refusal automatically hands off to /approvals?id=...
+      store.setInlineView("approvals");
+      await assert.rejects(
+        () =>
+          store.resolveWorkspaceApproval(
+            {
+              workspaceId: "ws_north",
+              workspaceName: "Northstar",
+              approval: {
+                id: "apr_forbidden_human",
+                agentId: "agent_1",
+                runId: null,
+                action: "outbound.email.send",
+                riskTier: "external_effect",
+                input: {},
+                reason: "Send email",
+                status: "pending",
+                version: 2,
+                requestedAt: "2026-12-18T00:00:00.000Z",
+                resolvedBy: null,
+                resolvedAt: null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              },
+            },
+            "approve",
+          ),
+        /direct human confirmation/,
+      );
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_north",
+        route: {
+          module: "approvals",
+          recordType: "approval",
+          recordId: "apr_forbidden_human",
+        },
+      });
+      assert.equal(
+        store.getSnapshot().operationsByKey["approval:apr_forbidden_human"]?.errorCode,
+        "FORBIDDEN",
+      );
+
+      // 5. Generic RBAC FORBIDDEN error does NOT force inline WebView switch
+      store.setInlineView("approvals");
+      await assert.rejects(
+        () =>
+          store.resolveWorkspaceApproval(
+            {
+              workspaceId: "ws_north",
+              workspaceName: "Northstar",
+              approval: {
+                id: "apr_forbidden_rbac",
+                agentId: "agent_1",
+                runId: null,
+                action: "billing.invoice.send",
+                riskTier: "external_effect",
+                input: {},
+                reason: null,
+                status: "pending",
+                version: 1,
+                requestedAt: "2026-12-18T00:00:00.000Z",
+                resolvedBy: null,
+                resolvedAt: null,
+                resolutionNote: null,
+                executionReceiptKey: null,
+              },
+            },
+            "approve",
+          ),
+        /Missing permission/,
+      );
+      assert.equal(store.getSnapshot().activeInlineView, "approvals");
+
+      // 6. workspace_approval_link thread interaction hitting Personal AI FORBIDDEN also hands off to /approvals?id=...
+      const thLink = makeThread({ id: "th_human_only", workspaceConnectionId: "ws_north" });
+      store._applySnapshotForTest({
+        ...makeSnapshot(thLink, 1),
+        interactions: [
+          {
+            id: "ix_human_only",
+            threadId: "th_human_only",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Send broadcast",
+            payload: {
+              workspaceId: "ws_north",
+              approvalId: "apr_forbidden_human",
+              expectedVersion: 2,
+              externalSend: true,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_human_only",
+            interactionId: "ix_human_only",
+            decision: "approve",
+          }),
+        /direct human confirmation/,
+      );
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_north",
+        route: {
+          module: "approvals",
+          recordType: "approval",
+          recordId: "apr_forbidden_human",
+        },
+      });
+    } finally {
+      store._disposeTimers();
+    }
+
+    // 7. Legacy window transport fallback also receives the exact approvals route target
+    const legacyStore = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        openWorkspaceWindow: async (wsId, route) => {
+          windowRoutes.push({ wsId, route });
+        },
+      }),
+    );
+    try {
+      await legacyStore.openApprovalInApp("ws_north", approvalId);
+      await legacyStore.openApprovalPolicyInApp("ws_north");
+      assert.deepEqual(windowRoutes, [
+        {
+          wsId: "ws_north",
+          route: {
+            module: "approvals",
+            recordType: "approval",
+            recordId: approvalId,
+          },
+        },
+        {
+          wsId: "ws_north",
+          route: {
+            module: "approvals",
+            recordType: "view",
+            recordId: "policy",
+          },
+        },
+      ]);
+    } finally {
+      legacyStore._disposeTimers();
+    }
+
+    // 8. ApprovalsInlineView renders Approval policy link, Open in App primary on externalSend, and Open in App on standard approvals
+    const approvalsHtml = renderToStaticMarkup(
+      createElement(ApprovalsInlineView, {
+        workspaceName: "Northstar Studio",
+        approvals: [
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            approval: {
+              id: "apr_ext_1",
+              agentId: "personal-ai:tok_1",
+              runId: null,
+              action: "broadcasts.campaign.schedule",
+              riskTier: "external_effect",
+              input: {},
+              reason: "External send",
+              status: "pending",
+              version: 1,
+              requestedAt: "2026-12-18T00:00:00.000Z",
+              resolvedBy: null,
+              resolvedAt: null,
+              resolutionNote: null,
+              executionReceiptKey: null,
+              externalSend: true,
+            },
+          },
+          {
+            workspaceId: "ws_north",
+            workspaceName: "Northstar Studio",
+            approval: {
+              id: "apr_std_1",
+              agentId: "agent_1",
+              runId: null,
+              action: "crm.deal.update",
+              riskTier: "internal_write",
+              input: {},
+              reason: "Update deal",
+              status: "pending",
+              version: 1,
+              requestedAt: "2026-12-18T00:00:00.000Z",
+              resolvedBy: null,
+              resolvedAt: null,
+              resolutionNote: null,
+              executionReceiptKey: null,
+              externalSend: false,
+            },
+          },
+        ],
+        subNavIndex: 0,
+        operationsByKey: {},
+        onResolve: () => {},
+        onOpenInApp: () => {},
+        onOpenPolicy: () => {},
+        onRefresh: () => {},
+      }),
+    );
+    assert.match(approvalsHtml, />Approval policy</);
+    assert.match(approvalsHtml, /Direct human confirmation required/);
+    assert.match(approvalsHtml, /class="btn p"[^>]*>Open in App</);
+    assert.match(approvalsHtml, />Approve</);
+
+    // 9. AppViewport renders handoff fallback card when inlineViewError or !inTauri for approvals deep link
+    const viewportFallbackHtml = renderToStaticMarkup(
+      createElement(AppViewport, {
+        inTauri: false,
+        activeWorkspaceId: "ws_north",
+        localStatus: null,
+        localStartBusy: false,
+        oauthFlow: null,
+        activeAppRoute: {
+          module: "approvals",
+          recordType: "approval",
+          recordId: approvalId,
+        },
+        workspaceName: "Northstar Studio",
+        workspaceBaseUrl: "https://workspace.example.com",
+        onBoundsChange: () => {},
+        onLaunchOAuth: () => {},
+        onCancelOAuth: () => {},
+        onPasteTokenManually: () => {},
+        onStartLocal: () => {},
+        onOpenExternalUrl: () => {},
+        onBackToApprovals: () => {},
+      }),
+    );
+    assert.match(viewportFallbackHtml, /Resolve Approval in Workspace App/);
+    assert.match(viewportFallbackHtml, new RegExp(`/approvals\\?id=${approvalId}`));
+    assert.match(viewportFallbackHtml, />Open in browser</);
+    assert.match(viewportFallbackHtml, />Back to Approvals</);
   });
 });

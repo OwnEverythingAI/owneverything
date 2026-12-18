@@ -273,6 +273,7 @@ export function installMessages(
     mutation: true,
     riskTier: "internal_write",
     agentInvocable: true,
+    editableApprovalFields: ["to", "body"],
     input: SaveTicketReply,
     output: TicketReplyResult,
     touches: replyTouches,

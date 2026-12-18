@@ -537,6 +537,8 @@ export function registerConnectionActions(
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: CreateWorkspaceConnection,
     output: WorkspaceConnectionView,
     touches: (_, created) => [
@@ -632,6 +634,8 @@ export function registerConnectionActions(
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: UpdateWorkspaceConnection,
     output: WorkspaceConnectionView,
     touches: (_, updated) => [

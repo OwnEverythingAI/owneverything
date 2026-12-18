@@ -1,10 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import {
-  ApprovalPolicyConfiguration,
   BulkEmailMessage,
   BulkRecipientOutcome,
-  DEFAULT_APPROVAL_POLICY,
   EmailBulkPort,
   EmailOutboundPort,
   EmailSendReceipt,
@@ -17,11 +15,11 @@ import {
   type RequesterKind,
   type SuppressionScope,
 } from "@owneverything/contracts";
-import { currentConfiguration } from "../configuration/store.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
 import type { EventBus } from "../events/bus.ts";
 import { PostgresOutboxEventBus } from "../events/postgres-outbox.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
+import { loadApprovalPolicyStrict } from "../workspace/approval-policy.ts";
 import { workspaceApprovals } from "../workspace/approval-schema.ts";
 import {
   emailDispatches,
@@ -110,22 +108,6 @@ function sanitizedCode(error: unknown, fallback: string): string {
     }
   }
   return fallback;
-}
-
-async function readApprovalPolicySafe(
-  tx: DbExecutor,
-  organizationId: string,
-): Promise<ApprovalPolicyConfiguration> {
-  try {
-    const current = await currentConfiguration(
-      tx,
-      organizationId,
-      APPROVAL_POLICY_CONFIGURATION_KEY,
-    );
-    return ApprovalPolicyConfiguration.parse(current?.content ?? {});
-  } catch {
-    return ApprovalPolicyConfiguration.parse(DEFAULT_APPROVAL_POLICY);
-  }
 }
 
 function suppressionScopesForLane(
@@ -421,7 +403,10 @@ async function checkApprovalGateInTx(
     approvalFingerprint?: string | null;
   },
 ): Promise<string | null> {
-  const policy = await readApprovalPolicySafe(tx, options.organizationId);
+  const { content: policy } = await loadApprovalPolicyStrict(
+    tx,
+    options.organizationId,
+  );
   if (
     options.requesterKind &&
     ["agent", "personal_ai", "automation"].includes(options.requesterKind) &&

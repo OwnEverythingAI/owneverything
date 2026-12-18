@@ -9,6 +9,7 @@ import type {
   InlineWebviewBounds,
   LocalModeStatus,
   OAuthFlowState,
+  WorkspaceRouteTarget,
 } from "../types.ts";
 
 export interface AppViewportProps {
@@ -17,6 +18,10 @@ export interface AppViewportProps {
   readonly localStatus: LocalModeStatus | null;
   readonly localStartBusy: boolean;
   readonly oauthFlow: OAuthFlowState | null;
+  readonly activeAppRoute?: WorkspaceRouteTarget | null;
+  readonly workspaceName?: string;
+  readonly workspaceBaseUrl?: string | null;
+  readonly inlineViewError?: string | null;
   readonly onBoundsChange: (bounds: InlineWebviewBounds | null) => void;
   readonly onLaunchOAuth: (bounds?: InlineWebviewBounds) => void;
   readonly onOpenOAuthInBrowser?: (url: string) => void;
@@ -24,6 +29,49 @@ export interface AppViewportProps {
   readonly onCancelOAuth: () => void;
   readonly onPasteTokenManually: (baseUrl: string, name?: string) => void;
   readonly onStartLocal: () => void;
+  readonly onOpenExternalUrl?: (url: string) => void;
+  readonly onRetryInlineView?: () => void;
+  readonly onBackToApprovals?: () => void;
+}
+
+export function buildWorkspaceWebPath(
+  route?: WorkspaceRouteTarget | null,
+): string {
+  if (!route) return "/";
+  const normalizedModule =
+    route.module === "docs" ? "documents" : route.module.trim() || "home";
+  if (route.recordType && route.recordId) {
+    if (normalizedModule === "documents" && route.recordType === "document") {
+      return `/documents?documentId=${encodeURIComponent(route.recordId)}`;
+    }
+    if (normalizedModule === "approvals" && route.recordType === "approval") {
+      return `/approvals?id=${encodeURIComponent(route.recordId)}`;
+    }
+    if (normalizedModule === "approvals" && route.recordType === "view") {
+      return `/approvals?view=${encodeURIComponent(route.recordId)}`;
+    }
+    const params = new URLSearchParams({
+      recordModule: normalizedModule,
+      recordType: route.recordType,
+      recordId: route.recordId,
+    });
+    return `/${normalizedModule}?${params.toString()}`;
+  }
+  return normalizedModule === "home" ? "/" : `/${normalizedModule}`;
+}
+
+export function buildWorkspaceExternalUrl(
+  baseUrl: string | null | undefined,
+  route?: WorkspaceRouteTarget | null,
+): string | null {
+  if (!baseUrl) return null;
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "https:") return null;
+    return `${parsed.origin}${buildWorkspaceWebPath(route)}`;
+  } catch {
+    return null;
+  }
 }
 
 export function formatOAuthHost(baseUrl: string): string {
@@ -60,6 +108,10 @@ export function AppViewport({
   localStatus,
   localStartBusy,
   oauthFlow,
+  activeAppRoute = null,
+  workspaceName,
+  workspaceBaseUrl = null,
+  inlineViewError = null,
   onBoundsChange,
   onLaunchOAuth,
   onOpenOAuthInBrowser,
@@ -67,6 +119,9 @@ export function AppViewport({
   onCancelOAuth,
   onPasteTokenManually,
   onStartLocal,
+  onOpenExternalUrl,
+  onRetryInlineView,
+  onBackToApprovals,
 }: AppViewportProps) {
   const webviewHostRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<InlineWebviewBounds | null>(null);
@@ -150,6 +205,16 @@ export function AppViewport({
 
   const oauthHost = oauthFlow ? formatOAuthHost(oauthFlow.baseUrl) : "";
   const authorizeUrl = oauthFlow?.authorizeUrl ?? null;
+  const targetWebPath = buildWorkspaceWebPath(activeAppRoute);
+  const externalAppUrl = buildWorkspaceExternalUrl(
+    workspaceBaseUrl,
+    activeAppRoute,
+  );
+  const isApprovalsTarget = activeAppRoute?.module === "approvals";
+  const showHandoffFallback =
+    !oauthFlow &&
+    !showLocalLaunchCta &&
+    (Boolean(inlineViewError) || (!inTauri && isApprovalsTarget));
 
   async function handleCopySignInLink() {
     if (!authorizeUrl) return;
@@ -285,6 +350,63 @@ export function AppViewport({
                     ? "Starting Local Workspace..."
                     : "Launch Local Workspace"}
                 </button>
+              </div>
+            </div>
+          </div>
+        ) : showHandoffFallback ? (
+          <div className="app-local-cta">
+            <div
+              className={`card app-local-card ${inlineViewError ? "recovery-card" : ""}`}
+            >
+              <div className="ct">
+                {isApprovalsTarget &&
+                activeAppRoute?.recordType === "view" &&
+                activeAppRoute.recordId === "policy"
+                  ? "Workspace Approval Policy"
+                  : isApprovalsTarget &&
+                      activeAppRoute?.recordType === "approval"
+                    ? "Resolve Approval in Workspace App"
+                    : workspaceName
+                      ? `Workspace App · ${workspaceName}`
+                      : "Workspace App"}
+              </div>
+              <p
+                className="muted"
+                style={inlineViewError ? { color: "var(--danger)" } : undefined}
+              >
+                {inlineViewError
+                  ? inlineViewError
+                  : `Open ${targetWebPath} in your workspace web session to confirm with direct human authentication.`}
+              </p>
+              <div className="cmd">{targetWebPath}</div>
+              <div className="acts" style={{ flexWrap: "wrap", gap: 8 }}>
+                {externalAppUrl && onOpenExternalUrl && (
+                  <button
+                    type="button"
+                    className="btn p"
+                    onClick={() => onOpenExternalUrl(externalAppUrl)}
+                  >
+                    Open in browser
+                  </button>
+                )}
+                {inlineViewError && onRetryInlineView && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={onRetryInlineView}
+                  >
+                    Retry
+                  </button>
+                )}
+                {isApprovalsTarget && onBackToApprovals && (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={onBackToApprovals}
+                  >
+                    Back to Approvals
+                  </button>
+                )}
               </div>
             </div>
           </div>

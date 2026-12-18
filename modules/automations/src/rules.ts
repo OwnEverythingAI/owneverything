@@ -20,6 +20,8 @@ type DescribedAction = {
   permission: string;
   mutation: boolean;
   inputSchema: unknown;
+  automationCallable?: boolean;
+  governanceExcluded?: boolean;
 };
 
 export interface DynamicAutomationCatalogInput {
@@ -87,8 +89,9 @@ function fields(schema: unknown): AutomationFieldInfo[] | null {
  * Events must be declared in a composed manifest's `publishes` list and have a
  * typed payload supplied by the composition, or come from an installed
  * integration pack's dynamic inbound webhook schemas (`ext.<app>.<event>`).
- * Actions must take an object input. The automations module's own events and
- * actions are never selectable.
+ * Actions must take an object input and be automation-callable. The
+ * automations module's own events and actions, non-`automationCallable`
+ * actions, and `governanceExcluded` actions are never selectable.
  */
 export function buildCatalog(
   described: readonly DescribedAction[],
@@ -134,7 +137,12 @@ export function buildCatalog(
 
   const actions = new Map<string, AutomationCatalog["actions"][number]>();
   for (const action of described) {
-    if (action.name.startsWith("automations.") || actions.has(action.name))
+    if (
+      action.name.startsWith("automations.") ||
+      action.automationCallable === false ||
+      action.governanceExcluded === true ||
+      actions.has(action.name)
+    )
       continue;
     const properties = fields(action.inputSchema);
     if (!properties) continue;

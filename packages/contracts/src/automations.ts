@@ -297,6 +297,7 @@ export type AutomationApprovalStanding =
       readonly ok: true;
       readonly responsibleMemberId: string;
       readonly permissions: readonly string[];
+      readonly definitionHash?: string;
     }
   | { readonly ok: false; readonly reason: string };
 export interface AutomationApprovalService {
@@ -570,5 +571,70 @@ export interface ScriptRunnerService {
 
 export const ScriptRunnerPort = definePort<ScriptRunnerService>(
   "automations.script-runner",
+  "experimental",
+);
+
+export interface ScheduleLineageLookupInput {
+  readonly organizationId: string;
+  readonly runId?: string | null;
+  readonly scheduleId?: string | null;
+}
+
+export interface ScheduleLineageInfo {
+  readonly scheduleId: string;
+  readonly scheduleRunId?: string | null;
+  readonly scheduleDefinitionHash: string;
+  readonly triggerKind: "cron" | "manual" | "resumed";
+  readonly responsibleMemberId: string;
+  readonly agentId?: string | null;
+}
+
+export interface ScheduleLineageService {
+  lookupRunLineage(
+    db: unknown,
+    input: ScheduleLineageLookupInput,
+  ): Promise<ScheduleLineageInfo | null>;
+}
+
+/**
+ * Resolves authoritative server-side schedule lineage for an agent run or
+ * schedule invocation without crossing module boundaries (ADR 0002).
+ */
+export const ScheduleLineagePort = definePort<ScheduleLineageService>(
+  "automations.schedule-lineage",
+  "experimental",
+);
+
+export interface ScheduleStandingRequest {
+  readonly organizationId: string;
+  readonly scheduleId: string;
+  readonly expectedDefinitionHash?: string | null;
+  readonly allowOneShotDisabled?: boolean;
+}
+
+export type ScheduleStandingResult =
+  | {
+      readonly ok: true;
+      readonly scheduleId: string;
+      readonly scheduleDefinitionHash: string;
+      readonly responsibleMemberId: string;
+      readonly permissions: readonly string[];
+      readonly agentId?: string | null;
+    }
+  | { readonly ok: false; readonly reason: string };
+
+export interface ScheduleStandingService {
+  standing(
+    db: unknown,
+    request: ScheduleStandingRequest,
+  ): Promise<ScheduleStandingResult>;
+}
+
+/**
+ * Verifies live standing and pinned definition hash for a scheduled job before
+ * delegated trust or delayed approval execution proceeds (ADR 0002, ADR 0095).
+ */
+export const ScheduleStandingPort = definePort<ScheduleStandingService>(
+  "automations.schedule-standing",
   "experimental",
 );

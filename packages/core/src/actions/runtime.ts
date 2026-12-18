@@ -5,28 +5,39 @@ import {
   Actor,
   AgentActionRateLimitPort,
   AgentAutonomyPolicy,
-  ApprovalPolicyConfiguration,
+  AgentRunTriggererPort,
+  AutomationApprovalPort,
   DEFAULT_AGENT_AUTONOMY_POLICY,
-  DEFAULT_APPROVAL_POLICY,
   ExternalToolPort,
   Id,
   RecordReference,
+  ScheduleLineagePort,
   appIdForPlugin,
   type ActionRiskTier,
+  type ApprovalOriginKind,
+  type ApprovalPolicyDecisionTrace,
   type AutonomyDecision,
   type ExternalToolDescriptor,
   type InvokeExternalToolInput,
   type PendingApprovalOutcome,
   type RequesterKind,
 } from "@owneverything/contracts";
-import { currentConfiguration } from "../configuration/store.ts";
 import type { Db, DbExecutor } from "../db/index.ts";
 import { actionFailures, actionReceipts } from "../db/records.ts";
 import { outbox } from "../db/schema.ts";
 import type { EventBus } from "../events/bus.ts";
 import type { PortRegistry } from "../plugins/ports.ts";
 import { managedAgents } from "../workspace/agent-schema.ts";
-import { workspaceApprovals } from "../workspace/approval-schema.ts";
+import {
+  APPROVAL_POLICY_KEY,
+  evaluateApprovalPolicy,
+  loadApprovalPolicyStrict,
+} from "../workspace/approval-policy.ts";
+import {
+  workspaceApprovalRuntimeState,
+  workspaceApprovals,
+  workspaceGrantState,
+} from "../workspace/approval-schema.ts";
 import { isAppEnabled } from "../workspace/apps.ts";
 import {
   ActionError,
@@ -70,23 +81,7 @@ export function retryKeyHash(key: string): string {
 }
 
 export const EXTERNAL_TOOL_INVOKE_ACTION = "workspace.externalTool.invoke";
-export const APPROVAL_POLICY_KEY = "workspace.approval.policy";
-
-async function loadApprovalPolicySafe(
-  db: DbExecutor,
-  organizationId: string,
-): Promise<ApprovalPolicyConfiguration> {
-  try {
-    const current = await currentConfiguration(
-      db,
-      organizationId,
-      APPROVAL_POLICY_KEY,
-    );
-    return ApprovalPolicyConfiguration.parse(current?.content ?? {});
-  } catch {
-    return ApprovalPolicyConfiguration.parse(DEFAULT_APPROVAL_POLICY);
-  }
-}
+export { APPROVAL_POLICY_KEY };
 
 /**
  * Resolves the autonomy decision for an Autonomous Agent invoking an external
@@ -122,6 +117,60 @@ export interface ActionRuntimeOptions {
   onMutationCommitted?: (
     event: CommittedMutationEvent,
   ) => void | Promise<void>;
+}
+
+async function resolveAgentOriginInTx(
+  tx: DbExecutor,
+  ports: PortRegistry | undefined,
+  organizationId: string,
+  agentActor: Extract<Actor, { kind: "agent" }>,
+  agentOwnerUserId: string | null,
+): Promise<{
+  requestedByMemberId: string | null;
+  originKind: ApprovalOriginKind;
+  originRefId: string;
+  scheduleId: string | null;
+  scheduleDefinitionHash: string | null;
+  scheduleTriggerKind: "cron" | "manual" | "resumed" | null;
+}> {
+  if (agentActor.runId) {
+    const lineage = await ports?.get(ScheduleLineagePort)?.lookupRunLineage(tx, {
+      organizationId,
+      runId: agentActor.runId,
+    });
+    if (lineage) {
+      return {
+        requestedByMemberId: lineage.responsibleMemberId,
+        originKind: "schedule",
+        originRefId: lineage.scheduleRunId ?? lineage.scheduleId,
+        scheduleId: lineage.scheduleId,
+        scheduleDefinitionHash: lineage.scheduleDefinitionHash,
+        scheduleTriggerKind: lineage.triggerKind,
+      };
+    }
+    const triggererUserId = await ports
+      ?.get(AgentRunTriggererPort)
+      ?.lookupTriggererUserId(tx, {
+        organizationId,
+        runId: agentActor.runId,
+      });
+    return {
+      requestedByMemberId: triggererUserId ?? agentOwnerUserId,
+      originKind: "agent_run",
+      originRefId: agentActor.runId,
+      scheduleId: null,
+      scheduleDefinitionHash: null,
+      scheduleTriggerKind: null,
+    };
+  }
+  return {
+    requestedByMemberId: agentOwnerUserId,
+    originKind: "agent_run",
+    originRefId: agentActor.id,
+    scheduleId: null,
+    scheduleDefinitionHash: null,
+    scheduleTriggerKind: null,
+  };
 }
 
 /** Transactions, authorization, retry receipts, and audit identity surround every override. */
@@ -239,6 +288,16 @@ export class ActionRuntime {
         `Action "${name}" requires a browser session or operator CLI and cannot be called through a Personal AI Connection`,
       );
     }
+    if (
+      principal.actor.kind === "user" &&
+      principal.actor.automation &&
+      !action.automationCallable
+    ) {
+      throw new ActionError(
+        "FORBIDDEN",
+        `Action "${name}" cannot be invoked by an automation`,
+      );
+    }
     const parsed = action.input.parse(input);
     if (action.mutation && (!idempotencyKey || idempotencyKey.length > 200))
       throw new ActionError(
@@ -283,7 +342,7 @@ export class ActionRuntime {
       ? `ext.${externalToolInput.appSlug}.${externalToolInput.toolName}`
       : null;
     let preExternalTool: ExternalToolDescriptor | null = null;
-    if (externalToolInput && (agentActor || personalAiActor)) {
+    if (externalToolInput) {
       const externalToolService = this.ports?.get(ExternalToolPort);
       if (externalToolService) {
         preExternalTool = await externalToolService.findTool(
@@ -297,31 +356,12 @@ export class ActionRuntime {
     const hasApprovedBy = Boolean(
       (principal as { approvedBy?: string }).approvedBy,
     );
-    const preApprovalPolicy =
-      action.externalSend || principal.forceApproval === true
-        ? await loadApprovalPolicySafe(this.db, principal.organizationId)
-        : {
-            fourEyesApproval: false,
-            humanConfirmationForAiSends: false,
-            requireBatchReviewAbove: 20,
-          };
     const isAiRequester =
       isAgent || personalAiActor !== null || automationActor !== null;
     const preHumanUser =
       !isAiRequester && principal.actor.kind === "user"
         ? principal.actor
         : null;
-    const preAiExternalSendApproval =
-      isAiRequester &&
-      action.externalSend &&
-      !hasApprovedBy &&
-      preApprovalPolicy.humanConfirmationForAiSends;
-    const preHumanExternalSendApproval = Boolean(
-      preHumanUser &&
-        !hasApprovedBy &&
-        (principal.forceApproval === true ||
-          (action.externalSend && preApprovalPolicy.fourEyesApproval)),
-    );
     let preDecision: AutonomyDecision | null = null;
     let isIdempotentReplay = false;
     if (agentActor) {
@@ -360,7 +400,7 @@ export class ActionRuntime {
       preDecision =
         isCheckpointRequest && rawPreDecision === "approve"
           ? "auto"
-          : (action.alwaysRequireAgentApproval || preAiExternalSendApproval) &&
+          : action.alwaysRequireAgentApproval &&
               rawPreDecision === "auto" &&
               !hasApprovedBy
             ? "approve"
@@ -441,11 +481,12 @@ export class ActionRuntime {
           pendingApprovalId = undefined;
           committedTouched = [];
           let decision: AutonomyDecision | null = null;
+          let rawAutonomyDecision: AutonomyDecision | null = null;
+          let agentActionOverride: AutonomyDecision | null = null;
+          let agentOwnerUserId: string | null = null;
+          let agentIdentityEnabled = true;
           let txExternalTool = preExternalTool;
-          if (
-            externalToolInput &&
-            (isAgent || personalAiActor || automationActor)
-          ) {
+          if (externalToolInput) {
             const externalToolService = this.ports?.get(ExternalToolPort);
             if (externalToolService) {
               txExternalTool = await externalToolService.findTool(
@@ -456,30 +497,12 @@ export class ActionRuntime {
               );
             }
           }
-          const txApprovalPolicy =
-            action.externalSend || principal.forceApproval === true
-              ? await loadApprovalPolicySafe(tx, principal.organizationId)
-              : {
-                  fourEyesApproval: false,
-                  humanConfirmationForAiSends: false,
-                  requireBatchReviewAbove: 20,
-                };
-          const aiExternalSendNeedsApproval =
-            isAiRequester &&
-            action.externalSend &&
-            !hasApprovedBy &&
-            txApprovalPolicy.humanConfirmationForAiSends;
-          const humanExternalSendNeedsApproval = Boolean(
-            preHumanUser &&
-              !hasApprovedBy &&
-              (principal.forceApproval === true ||
-                (action.externalSend && txApprovalPolicy.fourEyesApproval)),
-          );
           if (isAgent) {
             const [agentRow] = await tx
               .select({
                 autonomyPolicy: managedAgents.autonomyPolicy,
                 enabled: managedAgents.enabled,
+                ownerUserId: managedAgents.ownerUserId,
               })
               .from(managedAgents)
               .where(
@@ -488,6 +511,10 @@ export class ActionRuntime {
                   eq(managedAgents.agentId, principal.actor.id),
                 ),
               );
+            if (agentRow) {
+              agentOwnerUserId = agentRow.ownerUserId;
+              agentIdentityEnabled = agentRow.enabled;
+            }
             if (agentRow && !agentRow.enabled)
               throw new ActionError(
                 "FORBIDDEN",
@@ -498,6 +525,7 @@ export class ActionRuntime {
                 principal.autonomyPolicy ??
                 DEFAULT_AGENT_AUTONOMY_POLICY,
             );
+            agentActionOverride = policy.actionOverrides[name] ?? null;
             const rawDecision = isRunCompletion
               ? "auto"
               : isExternalToolInvoke && canonicalExternalTool
@@ -508,11 +536,11 @@ export class ActionRuntime {
                     txExternalTool,
                   )
                 : resolveAutonomyDecision(policy, action);
+            rawAutonomyDecision = rawDecision;
             decision =
               isCheckpointRequest && rawDecision === "approve"
                 ? "auto"
-                : (action.alwaysRequireAgentApproval ||
-                      aiExternalSendNeedsApproval) &&
+                : action.alwaysRequireAgentApproval &&
                     rawDecision === "auto" &&
                     !hasApprovedBy
                   ? "approve"
@@ -523,21 +551,12 @@ export class ActionRuntime {
                 `Action "${name}" is denied by agent autonomy policy`,
               );
           }
-          const personalAiNeedsApproval = Boolean(
-            (personalAiActor || automationActor) &&
-              isExternalToolInvoke &&
-              txExternalTool?.defaultApproval === "always_approve",
-          );
-          const shouldInterceptApproval =
-            (isAgent && decision === "approve") ||
-            personalAiNeedsApproval ||
-            aiExternalSendNeedsApproval ||
-            humanExternalSendNeedsApproval;
+
         action.validate(parsed);
         await action.authorize(parsed, { ...principal, tx });
         if (
           idempotencyKey &&
-          (action.mutation || shouldInterceptApproval)
+          (action.mutation || (isAgent && decision === "approve"))
         ) {
           // Serializes retries across all Node processes. A hash collision only serializes unrelated requests.
           await tx.execute(
@@ -567,6 +586,8 @@ export class ActionRuntime {
             .select({
               id: workspaceApprovals.id,
               fingerprint: workspaceApprovals.fingerprint,
+              status: workspaceApprovals.status,
+              executionReceiptKey: workspaceApprovals.executionReceiptKey,
             })
             .from(workspaceApprovals)
             .where(
@@ -581,11 +602,41 @@ export class ActionRuntime {
                 "CONFLICT",
                 "Idempotency key already used for a different request",
               );
-            replayed = true;
-            return {
-              status: "pending_approval",
-              approvalId: existingApproval.id,
-            } satisfies PendingApprovalOutcome;
+            if (existingApproval.status === "pending") {
+              replayed = true;
+              return {
+                status: "pending_approval",
+                approvalId: existingApproval.id,
+              } satisfies PendingApprovalOutcome;
+            }
+            if (existingApproval.status === "approved") {
+              if (existingApproval.executionReceiptKey) {
+                const [execReceipt] = await tx
+                  .select()
+                  .from(actionReceipts)
+                  .where(
+                    and(
+                      eq(actionReceipts.organizationId, principal.organizationId),
+                      eq(
+                        actionReceipts.key,
+                        existingApproval.executionReceiptKey,
+                      ),
+                    ),
+                  );
+                if (execReceipt) {
+                  replayed = true;
+                  return action.output.parse(execReceipt.result);
+                }
+              }
+              throw new ActionError(
+                "CONFLICT",
+                "Approval already approved and awaiting execution",
+              );
+            }
+            throw new ActionError(
+              "CONFLICT",
+              `Approval request already ${existingApproval.status}`,
+            );
           }
         }
         if (
@@ -607,7 +658,250 @@ export class ActionRuntime {
             }
           }
         }
+
+        const now = new Date();
+        const isServiceActor = principal.actor.kind === "service";
+        const requesterKind: RequesterKind | null = personalAiActor
+          ? "personal_ai"
+          : automationActor
+            ? "automation"
+            : agentActor
+              ? "agent"
+              : isServiceActor
+                ? null
+                : "user";
+        const requesterId = personalAiActor
+          ? personalAiActor.id
+          : automationActor
+            ? automationActor.automation!.id
+            : agentActor
+              ? agentActor.id
+              : principal.actor.id;
+
+        let requestedByMemberId: string | null = null;
+        let originKind: ApprovalOriginKind | null = null;
+        let originRefId: string | null = null;
+        let scheduleId: string | null = null;
+        let scheduleDefinitionHash: string | null = null;
+        let scheduleTriggerKind: "cron" | "manual" | "resumed" | null = null;
+
+        let policyTrace: ApprovalPolicyDecisionTrace | null = null;
+        let shouldInterceptApproval = false;
+
+        if (
+          action.mutation &&
+          !action.governanceExcluded &&
+          !isServiceActor &&
+          requesterKind !== null
+        ) {
+          if (agentActor) {
+            const resolvedOrigin = await resolveAgentOriginInTx(
+              tx,
+              this.ports,
+              principal.organizationId,
+              agentActor,
+              agentOwnerUserId,
+            );
+            requestedByMemberId = resolvedOrigin.requestedByMemberId;
+            scheduleId = resolvedOrigin.scheduleId;
+            scheduleDefinitionHash = resolvedOrigin.scheduleDefinitionHash;
+            scheduleTriggerKind = resolvedOrigin.scheduleTriggerKind;
+            originKind = resolvedOrigin.originKind;
+            originRefId = resolvedOrigin.originRefId;
+          } else if (automationActor) {
+            const standing = await this.ports
+              ?.get(AutomationApprovalPort)
+              ?.standing(tx, {
+                organizationId: principal.organizationId,
+                automationId: automationActor.automation!.id,
+                retryKey: idempotencyKey ?? null,
+              });
+            requestedByMemberId = standing?.ok
+              ? standing.responsibleMemberId
+              : automationActor.id;
+            originKind = "automation_rule";
+            originRefId = automationActor.automation!.id;
+          } else if (personalAiActor) {
+            requestedByMemberId = personalAiActor.id;
+            originKind = "personal_token";
+            originRefId = personalAiActor.personalAi?.tokenId ?? null;
+          } else if (preHumanUser) {
+            requestedByMemberId = preHumanUser.id;
+            originKind = "interactive";
+            originRefId = null;
+          }
+
+          const { content: txApprovalPolicy } = await loadApprovalPolicyStrict(
+            tx,
+            principal.organizationId,
+          );
+          const [runtimeStateRow] = await tx
+            .select({
+              emergencyPausedAt: workspaceApprovalRuntimeState.emergencyPausedAt,
+              emergencyPausedBy: workspaceApprovalRuntimeState.emergencyPausedBy,
+            })
+            .from(workspaceApprovalRuntimeState)
+            .where(
+              eq(
+                workspaceApprovalRuntimeState.organizationId,
+                principal.organizationId,
+              ),
+            );
+          const grantStatesMap = new Map<
+            string,
+            {
+              pausedAt: Date | null;
+              pauseReason: string | null;
+              autoPausedByBreaker: boolean;
+              revocationGeneration: number;
+            }
+          >();
+          if (txApprovalPolicy.trustGrants.length > 0) {
+            const grantRows = await tx
+              .select()
+              .from(workspaceGrantState)
+              .where(
+                eq(workspaceGrantState.organizationId, principal.organizationId),
+              );
+            for (const g of grantRows) {
+              grantStatesMap.set(g.grantId, {
+                pausedAt: g.pausedAt,
+                pauseReason: g.pauseReason,
+                autoPausedByBreaker: g.autoPausedByBreaker,
+                revocationGeneration: g.revocationGeneration,
+              });
+            }
+          }
+          const facts = action.approvalPolicyFacts
+            ? await action.approvalPolicyFacts(parsed, {
+                ...principal,
+                tx,
+                ...(prepared !== undefined ? { prepared } : {}),
+              })
+            : {};
+
+          policyTrace = evaluateApprovalPolicy({
+            policy: txApprovalPolicy,
+            now,
+            action: {
+              name,
+              plugin: action.plugin,
+              mutation: action.mutation,
+              riskTier: action.riskTier,
+              externalSend: action.externalSend,
+              alwaysRequireAgentApproval: action.alwaysRequireAgentApproval,
+              governanceExcluded: action.governanceExcluded,
+              governanceCategories: action.governanceCategories,
+              allowPolicyGrant: action.allowPolicyGrant,
+            },
+            actor: {
+              requesterKind,
+              requesterId,
+              userId: requestedByMemberId,
+              agentId: agentActor?.id ?? null,
+              personalTokenId: personalAiActor?.personalAi?.tokenId ?? null,
+              automationRuleId: automationActor?.automation?.id ?? null,
+              scheduleId,
+              scheduleDefinitionHash,
+              triggerKind: scheduleTriggerKind,
+              identityEnabled: agentIdentityEnabled,
+              hasApprovedBy,
+              forceApproval: principal.forceApproval === true,
+            },
+            agentAutonomyDecision: rawAutonomyDecision,
+            agentActionOverride,
+            externalTool: txExternalTool
+              ? {
+                  installationId: txExternalTool.appId,
+                  toolName: txExternalTool.toolName,
+                  schemaHash: txExternalTool.pinnedHash ?? null,
+                  defaultApproval: txExternalTool.defaultApproval,
+                  ...(txExternalTool.requiresReconfirmation !== undefined
+                    ? {
+                        requiresReconfirmation:
+                          txExternalTool.requiresReconfirmation,
+                      }
+                    : {}),
+                }
+              : null,
+            runtimeState: runtimeStateRow ?? null,
+            grantStates: grantStatesMap,
+            reservationLedgerReady: false,
+            facts,
+          });
+
+          const originalResponsibleUserIds = [
+            ...new Set(
+              [requestedByMemberId, agentOwnerUserId].filter(
+                (id): id is string => typeof id === "string" && id.length > 0,
+              ),
+            ),
+          ];
+          if (originalResponsibleUserIds.length > 0) {
+            policyTrace = {
+              ...policyTrace,
+              originalResponsibleUserIds,
+            };
+          }
+
+          if (policyTrace.outcome === "block") {
+            throw new ActionError(
+              policyTrace.decidingLayer === "schema_drift"
+                ? "CONFLICT"
+                : "FORBIDDEN",
+              policyTrace.blockedReason ??
+                `Action "${name}" is blocked by workspace approval policy`,
+            );
+          }
+
+          shouldInterceptApproval =
+            policyTrace.outcome === "require_approval" ||
+            policyTrace.outcome === "veto_window";
+        } else if (!action.mutation && !action.governanceExcluded) {
+          shouldInterceptApproval = Boolean(isAgent && decision === "approve");
+          if (shouldInterceptApproval && agentActor) {
+            const resolvedOrigin = await resolveAgentOriginInTx(
+              tx,
+              this.ports,
+              principal.organizationId,
+              agentActor,
+              agentOwnerUserId,
+            );
+            requestedByMemberId = resolvedOrigin.requestedByMemberId;
+            scheduleId = resolvedOrigin.scheduleId;
+            scheduleDefinitionHash = resolvedOrigin.scheduleDefinitionHash;
+            scheduleTriggerKind = resolvedOrigin.scheduleTriggerKind;
+            originKind = resolvedOrigin.originKind;
+            originRefId = resolvedOrigin.originRefId;
+            const originalResponsibleUserIds = [
+              ...new Set(
+                [requestedByMemberId, agentOwnerUserId].filter(
+                  (id): id is string => typeof id === "string" && id.length > 0,
+                ),
+              ),
+            ];
+            policyTrace = {
+              outcome: "require_approval",
+              decidingLayer: "agent_ceiling",
+              matchedExtraCheckIds: [],
+              matchedGrantId: null,
+              requiredApproverRole: "any_approver",
+              requireFourEyes: false,
+              factsSnapshot: {},
+              ...(originalResponsibleUserIds.length > 0
+                ? { originalResponsibleUserIds }
+                : {}),
+            };
+          }
+        }
+
         if (shouldInterceptApproval) {
+          if (!requesterKind) {
+            throw new ActionError(
+              "FORBIDDEN",
+              "Service actors cannot enter approval workflows",
+            );
+          }
           if (isExternalToolInvoke && txExternalTool?.requiresReconfirmation) {
             throw new ActionError(
               "CONFLICT",
@@ -615,21 +909,6 @@ export class ActionRuntime {
             );
           }
           const approvalId = randomUUID();
-          const now = new Date();
-          const requesterKind: RequesterKind = personalAiActor
-            ? "personal_ai"
-            : automationActor
-              ? "automation"
-              : agentActor
-                ? "agent"
-                : "user";
-          const requesterId = personalAiActor
-            ? personalAiActor.id
-            : automationActor
-              ? automationActor.automation!.id
-              : agentActor
-                ? agentActor.id
-                : principal.actor.id;
           const approvalAgentId = personalAiActor
             ? personalAiActor.personalAi?.tokenId
               ? `personal-ai:${personalAiActor.personalAi.tokenId}`
@@ -660,6 +939,11 @@ export class ActionRuntime {
           const approvalInput = action.bindApprovalInput
             ? await action.bindApprovalInput(parsed, { ...principal, tx })
             : parsed;
+          const expiresAt = policyTrace?.expiresAfterHours
+            ? new Date(
+                now.getTime() + policyTrace.expiresAfterHours * 3_600_000,
+              )
+            : null;
           await tx.insert(workspaceApprovals).values({
             organizationId: principal.organizationId,
             id: approvalId,
@@ -683,6 +967,13 @@ export class ActionRuntime {
             batchId,
             batchLabel,
             contentVersion: 1,
+            policyDecision: policyTrace,
+            requiredApproverRole: policyTrace?.requiredApproverRole ?? null,
+            requireFourEyes: policyTrace?.requireFourEyes ?? false,
+            expiresAt,
+            requestedByMemberId,
+            originKind,
+            originRefId,
           });
           const event = {
             id: randomUUID(),
@@ -755,8 +1046,6 @@ export class ActionRuntime {
           accessMode:
             action.mutation ||
             preDecision === "approve" ||
-            preAiExternalSendApproval ||
-            preHumanExternalSendApproval ||
             consumesAgentQuota
               ? "read write"
               : "read only",
