@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -101,7 +101,12 @@ export const HARDENED_GIT_FLAGS = [
   "filter.lfs.required=false",
 ] as const;
 
-const MAX_INCLUDE_DEPTH = 4;
+const MAX_INCLUDE_DEPTH = 10;
+
+export interface DotGitContainmentStatus {
+  readonly hasGitRepo: boolean;
+  readonly outsideGrantParent: boolean;
+}
 
 function normalizeAllowedRoots(
   cwd: string,
@@ -141,7 +146,10 @@ function resolveContainedPath(
   }
 }
 
-function extractConfigIncludePaths(rawConfig: string): string[] {
+function extractConfigIncludePaths(
+  rawConfig: string,
+  options?: { readonly includeSpecial?: boolean },
+): string[] {
   const includes: string[] = [];
   let inIncludeSection = false;
   for (const rawLine of rawConfig.replace(/\r\n/g, "\n").split("\n")) {
@@ -171,10 +179,254 @@ function extractConfigIncludePaths(rawConfig: string): string[] {
         val = val.slice(0, commentIdx).trim();
       }
     }
-    if (!val || val.startsWith("~/") || val.includes("\0")) continue;
+    if (!val) continue;
+    if (!options?.includeSpecial && (val.startsWith("~") || val.includes("\0"))) {
+      continue;
+    }
     includes.push(val);
   }
   return includes;
+}
+
+function resolveIncludeTargetContained(
+  incVal: string,
+  baseDir: string,
+  realRoots: readonly string[],
+): string | null {
+  if (realRoots.length === 0 || !incVal || incVal.includes("\0")) {
+    return null;
+  }
+  let candidate: string;
+  if (incVal === "~" || incVal.startsWith("~/")) {
+    const home = process.env["HOME"];
+    if (!home) return null;
+    candidate = incVal === "~" ? home : path.join(home, incVal.slice(2));
+  } else if (incVal.startsWith("~")) {
+    return null;
+  } else {
+    candidate = path.isAbsolute(incVal)
+      ? incVal
+      : path.resolve(baseDir, incVal);
+  }
+
+  const suffixSegments: string[] = [];
+  let cur = path.resolve(candidate);
+  while (true) {
+    try {
+      const realCur = fs.realpathSync(cur);
+      const full =
+        suffixSegments.length === 0
+          ? realCur
+          : path.join(realCur, ...[...suffixSegments].reverse());
+      return realRoots.some((root) => isPathContainedWithin(full, root))
+        ? full
+        : null;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return null;
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) return null;
+      suffixSegments.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function validateConfigIncludesContained(
+  cfgPath: string,
+  realRoots: readonly string[],
+  depth = 0,
+  seen = new Set<string>(),
+): void {
+  if (depth > MAX_INCLUDE_DEPTH) {
+    throw new PolicyError(
+      "WORKING_DIR_NOT_GRANTED",
+      "Git config include nesting exceeds safe limit",
+    );
+  }
+  let exists = true;
+  try {
+    fs.lstatSync(cfgPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      exists = false;
+    } else {
+      throw new PolicyError(
+        "WORKING_DIR_NOT_GRANTED",
+        "Unable to inspect git config file inside granted folders",
+      );
+    }
+  }
+  if (!exists) return;
+
+  const real = resolveContainedPath(cfgPath, realRoots);
+  if (!real) {
+    throw new PolicyError(
+      "WORKING_DIR_NOT_GRANTED",
+      "Git config file escapes granted folders",
+    );
+  }
+  if (seen.has(real)) return;
+  seen.add(real);
+
+  const st = fs.statSync(real);
+  if (!st.isFile()) return;
+  const raw = fs.readFileSync(real, "utf8");
+  for (const incVal of extractConfigIncludePaths(raw, { includeSpecial: true })) {
+    const containedTarget = resolveIncludeTargetContained(
+      incVal,
+      path.dirname(real),
+      realRoots,
+    );
+    if (!containedTarget) {
+      throw new PolicyError(
+        "WORKING_DIR_NOT_GRANTED",
+        "Git config include path escapes granted folders",
+      );
+    }
+    validateConfigIncludesContained(containedTarget, realRoots, depth + 1, seen);
+  }
+}
+
+export function assertDotGitContainedBeforeGitSpawn(
+  cwd: string,
+  allowedRoots?: readonly string[],
+  options?: { readonly allowOutsideRepoAsNonGit?: boolean | undefined },
+): DotGitContainmentStatus {
+  const realRoots = normalizeAllowedRoots(cwd, allowedRoots);
+  const realCwd = resolveContainedPath(cwd, realRoots);
+  if (!realCwd) {
+    throw new PolicyError(
+      "WORKING_DIR_NOT_GRANTED",
+      "Working directory is outside all user-granted folders",
+    );
+  }
+
+  let cur = realCwd;
+  for (let depth = 0; depth < 128; depth++) {
+    const curInRoots = realRoots.some((root) => isPathContainedWithin(cur, root));
+    const dotGit = path.join(cur, ".git");
+    let dotGitExists = false;
+    try {
+      fs.lstatSync(dotGit);
+      dotGitExists = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new PolicyError(
+          "WORKING_DIR_NOT_GRANTED",
+          "Unable to inspect .git entry inside granted folders",
+        );
+      }
+    }
+
+    if (dotGitExists) {
+      if (!curInRoots) {
+        if (options?.allowOutsideRepoAsNonGit) {
+          return { hasGitRepo: false, outsideGrantParent: true };
+        }
+        throw new PolicyError(
+          "WORKING_DIR_NOT_GRANTED",
+          "Git repository root is outside all user-granted folders",
+        );
+      }
+
+      const realDotGit = resolveContainedPath(dotGit, realRoots);
+      if (!realDotGit) {
+        throw new PolicyError(
+          "WORKING_DIR_NOT_GRANTED",
+          ".git target escapes granted folders",
+        );
+      }
+      const dotGitStat = fs.statSync(realDotGit);
+      let realGitDir: string;
+      if (dotGitStat.isDirectory()) {
+        realGitDir = realDotGit;
+      } else if (dotGitStat.isFile()) {
+        const text = fs.readFileSync(realDotGit, "utf8");
+        const match = /^gitdir:\s*(.+)$/im.exec(text);
+        if (!match?.[1]) {
+          throw new PolicyError(
+            "WORKING_DIR_NOT_GRANTED",
+            "Invalid .git gitdir pointer",
+          );
+        }
+        const candidate = path.resolve(cur, match[1].trim());
+        const realCandidate = resolveContainedPath(candidate, realRoots);
+        if (!realCandidate) {
+          throw new PolicyError(
+            "WORKING_DIR_NOT_GRANTED",
+            "gitdir target escapes granted folders",
+          );
+        }
+        realGitDir = realCandidate;
+      } else {
+        throw new PolicyError(
+          "WORKING_DIR_NOT_GRANTED",
+          "Unsupported .git entry type",
+        );
+      }
+
+      const commonFile = path.join(realGitDir, "commondir");
+      let realCommonDir: string | null = null;
+      let commonFileExists = false;
+      try {
+        fs.lstatSync(commonFile);
+        commonFileExists = true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT" && code !== "ENOTDIR") {
+          throw new PolicyError(
+            "WORKING_DIR_NOT_GRANTED",
+            "Unable to inspect git commondir pointer",
+          );
+        }
+      }
+      if (commonFileExists) {
+        const realCommonFile = resolveContainedPath(commonFile, realRoots);
+        if (!realCommonFile) {
+          throw new PolicyError(
+            "WORKING_DIR_NOT_GRANTED",
+            "commondir file escapes granted folders",
+          );
+        }
+        const commonRel = fs.readFileSync(realCommonFile, "utf8").trim();
+        if (commonRel) {
+          const commonCandidate = path.resolve(realGitDir, commonRel);
+          const resolvedCommon = resolveContainedPath(commonCandidate, realRoots);
+          if (!resolvedCommon) {
+            throw new PolicyError(
+              "WORKING_DIR_NOT_GRANTED",
+              "git common-dir escapes granted folders",
+            );
+          }
+          realCommonDir = resolvedCommon;
+        }
+      }
+
+      validateConfigIncludesContained(path.join(realGitDir, "config"), realRoots);
+      validateConfigIncludesContained(
+        path.join(realGitDir, "config.worktree"),
+        realRoots,
+      );
+      if (realCommonDir && realCommonDir !== realGitDir) {
+        validateConfigIncludesContained(
+          path.join(realCommonDir, "config"),
+          realRoots,
+        );
+      }
+
+      return { hasGitRepo: true, outsideGrantParent: false };
+    }
+
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  return { hasGitRepo: false, outsideGrantParent: false };
 }
 
 function resolveRepoConfigFiles(
@@ -367,7 +619,13 @@ export function runGitCommand(
       : timeoutOrOptions.allowedRoots;
   const maxStdoutBytes = 262_144;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
+    try {
+      assertDotGitContainedBeforeGitSpawn(cwd, allowedRoots);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const child = childProcess.spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
@@ -591,6 +849,20 @@ export async function inspectGitRepository(
   },
 ): Promise<GitRepoInspection> {
   const realDir = assertGrantedWorkingDir(repoDir, grantedFolders);
+  const preflight = assertDotGitContainedBeforeGitSpawn(realDir, grantedFolders, {
+    allowOutsideRepoAsNonGit: options?.allowOutsideRepoAsNonGit,
+  });
+  if (!preflight.hasGitRepo) {
+    return {
+      isGitRepo: false,
+      repoRoot: null,
+      currentBranch: null,
+      headSha: null,
+      isDetached: false,
+      dirtyFileCount: 0,
+      branches: [],
+    };
+  }
   const [topOut, gitDirOut, commonDirOut] = await Promise.all([
     runGitCommand(realDir, ["rev-parse", "--show-toplevel"], {
       allowedRoots: grantedFolders,

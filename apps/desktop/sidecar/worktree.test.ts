@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -177,10 +177,13 @@ describe("worktree & repository containment", () => {
     fs.writeFileSync(path.join(created.worktreePath, "README.md"), "# modified\n");
     const wtStatus = await getThreadGitStatus(created.worktreePath, {
       isWorktree: true,
+      grantedFolders: [root, created.worktreePath],
     });
     assert.equal(wtStatus.isWorktree, true);
     assert.equal(wtStatus.files[0]?.path, "README.md");
-    const wtDiff = await getThreadGitDiff(created.worktreePath);
+    const wtDiff = await getThreadGitDiff(created.worktreePath, {
+      grantedFolders: [root, created.worktreePath],
+    });
     assert.equal(wtDiff.files[0]?.path, "README.md");
     git(created.worktreePath, "checkout", "--", "README.md");
 
@@ -400,15 +403,26 @@ describe("worktree & repository containment", () => {
     assert.equal(fs.existsSync(canary), false);
   });
 
-  it("never reads out-of-grant gitdir or commondir config files during resolveRepoConfigFiles or inspectGitRepository", async (t) => {
+  it("never reads out-of-grant gitdir or commondir config files or spawns git on uncontained repos", async (t) => {
     const root = fs.realpathSync(makeTempDir("wt-no-outside-read-"));
     const outside = fs.realpathSync(makeTempDir("wt-outside-secret-"));
     const outsideRepo = initRepo(path.join(outside, "secret-repo"));
     const outsideConfigReal = fs.realpathSync(path.join(outsideRepo, ".git", "config"));
 
     const readSpy = t.mock.method(fs, "readFileSync");
+    const spawnSpy = t.mock.method(childProcess, "spawn");
 
-    // 1. .git file pointing to outside gitdir
+    // 1. Symlinked .git -> /outside/secret-repo/.git
+    const sneakySymlink = path.join(root, "sneaky-symlink");
+    fs.mkdirSync(sneakySymlink, { recursive: true });
+    fs.symlinkSync(path.join(outsideRepo, ".git"), path.join(sneakySymlink, ".git"));
+    await assert.rejects(
+      () => inspectGitRepository(sneakySymlink, [root]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+
+    // 2. .git file pointing to outside gitdir
     const sneakyDir = path.join(root, "sneaky-gitdir");
     fs.mkdirSync(sneakyDir, { recursive: true });
     fs.writeFileSync(
@@ -421,7 +435,7 @@ describe("worktree & repository containment", () => {
         err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
     );
 
-    // 2. .git file pointing inside grant whose commondir points outside grant
+    // 3. .git file pointing inside grant whose commondir points outside grant
     const localGitAdmin = path.join(root, "local-admin");
     fs.mkdirSync(localGitAdmin, { recursive: true });
     fs.writeFileSync(path.join(localGitAdmin, "HEAD"), "ref: refs/heads/main\n");
@@ -439,12 +453,43 @@ describe("worktree & repository containment", () => {
         err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
     );
 
+    // 4. Ungranted parent git repo with granted subfolder
+    const grantedSub = path.join(outsideRepo, "granted-sub");
+    fs.mkdirSync(grantedSub, { recursive: true });
+    const nonGitProbe = await inspectGitRepository(grantedSub, [grantedSub], {
+      allowOutsideRepoAsNonGit: true,
+    });
+    assert.equal(nonGitProbe.isGitRepo, false);
+    await assert.rejects(
+      () => inspectGitRepository(grantedSub, [grantedSub]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+
+    // 5. Granted repo whose .git/config includes an out-of-grant ~/ or absolute path
+    const evilIncludeRepo = initRepo(path.join(root, "evil-include-repo"));
+    fs.appendFileSync(
+      path.join(evilIncludeRepo, ".git", "config"),
+      '\n[include]\n\tpath = ~/should-never-be-read.conf\n',
+    );
+    await assert.rejects(
+      () => inspectGitRepository(evilIncludeRepo, [root]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+
+    assert.equal(
+      spawnSpy.mock.callCount(),
+      0,
+      `Must never spawn git for uncontained .git / ungranted parent repos / external includes (spawned ${spawnSpy.mock.callCount()} time(s))`,
+    );
+
     const readPaths = readSpy.mock.calls.map((c) => {
       const arg = c.arguments[0];
       return typeof arg === "string" ? path.resolve(arg) : "";
     });
     assert.equal(
-      readPaths.some((p) => p === outsideConfigReal || p.startsWith(fs.realpathSync(outside))),
+      readPaths.some((p) => p === outsideConfigReal || p.startsWith(outside)),
       false,
       `Must never read files outside grantedFolders, saw: ${readPaths.join(", ")}`,
     );

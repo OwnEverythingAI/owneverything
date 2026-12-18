@@ -1,8 +1,9 @@
-import { spawn } from "node:child_process";
+import childProcess from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { PolicyError, isPathContainedWithin } from "./policy.ts";
 import {
+  assertDotGitContainedBeforeGitSpawn,
   buildHardenedGitArgs,
   buildHardenedGitEnv,
   runGitCommand,
@@ -163,7 +164,13 @@ function runCappedGitStdout(
       ? undefined
       : timeoutOrOptions.allowedRoots;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
+    try {
+      assertDotGitContainedBeforeGitSpawn(cwd, allowedRoots);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const child = childProcess.spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],

@@ -1289,4 +1289,196 @@ describe("ByokApiDriver", () => {
       upstreamServer.close();
     }
   });
+
+  it("continues redacting the turn's captured API key if credentials are rotated or deleted mid-turn", async () => {
+    const base = makeTempDir("oe-byok-rotate-");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const oldSecret = "sk-old-secret-midflight-key";
+    const newSecret = "sk-new-rotated-key-456";
+    const mcpCalls: unknown[] = [];
+
+    let releaseFirstChunk!: () => void;
+    const firstChunkGate = new Promise<void>((r) => {
+      releaseFirstChunk = r;
+    });
+    let enterStreamGate!: () => void;
+    const streamEntered = new Promise<void>((r) => {
+      enterStreamGate = r;
+    });
+
+    let llmRound = 0;
+    const driver = new ByokApiDriver({
+      initialCredentials: { anthropic: oldSecret },
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url === "http://127.0.0.1:9222/mcp") {
+          const rpc = JSON.parse(String(init?.body ?? "{}")) as {
+            id: string | number;
+            method: string;
+            params?: Record<string, unknown>;
+          };
+          if (rpc.method === "initialize") {
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (rpc.method === "tools/list") {
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: {
+                  tools: [
+                    {
+                      name: "ping_tool",
+                      description: "Ping",
+                      inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (rpc.method === "tools/call") {
+            mcpCalls.push(rpc.params);
+            return new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { isError: false, content: [{ type: "text", text: "ok" }] },
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+        }
+
+        llmRound += 1;
+        if (llmRound === 1) {
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+                ),
+              );
+              enterStreamGate();
+              await firstChunkGate;
+              controller.enqueue(
+                encoder.encode(
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: { type: "text_delta", text: `Delta leaked ${oldSecret}` },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tc-rot-1","name":"ping_tool"}}\n\n',
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: "content_block_delta",
+                    index: 1,
+                    delta: {
+                      type: "input_json_delta",
+                      partial_json: JSON.stringify({ msg: `Arg ${oldSecret}` }),
+                    },
+                  })}\n\n`,
+                ),
+              );
+              controller.enqueue(
+                encoder.encode(
+                  'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+                ),
+              );
+              controller.enqueue(
+                encoder.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
+        }
+
+        return makeSseResponse([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+          `event: content_block_delta\ndata: ${JSON.stringify({
+            type: "content_block_delta",
+            index: 0,
+            delta: { type: "text_delta", text: `Final leaked ${oldSecret}` },
+          })}\n\n`,
+          'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      },
+    });
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "s-rotate",
+        threadId: "th-rotate",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        gatewayUrl: "http://127.0.0.1:9222/mcp",
+        gatewayToken: "gw-rot-tok",
+        appDataDir: base,
+      },
+      (e) => events.push(e),
+    );
+
+    await handle.sendTurn({
+      turnId: "t-rotate",
+      prompt: "Stream then rotate",
+      model: "anthropic:claude-sonnet-4-5",
+      executionPolicy: BUSINESS_POLICY,
+    });
+
+    await streamEntered;
+    // Rotate to newSecret and then delete anthropic key entirely while turn is mid-flight
+    driver.setCredentials({ anthropic: newSecret });
+    driver.setCredentials({ anthropic: null });
+    releaseFirstChunk();
+
+    await waitUntil(() => events.some((e) => e.type === "turn_completed" && e.turnId === "t-rotate"));
+
+    assert.equal(mcpCalls.length, 1);
+    const serializedMcp = JSON.stringify(mcpCalls[0]);
+    assert.ok(!serializedMcp.includes(oldSecret));
+    assert.ok(serializedMcp.includes("[REDACTED]"));
+
+    const deltas = events
+      .filter((e): e is Extract<DriverSessionEvent, { type: "assistant_delta" }> => e.type === "assistant_delta")
+      .map((e) => e.delta)
+      .join("");
+    assert.ok(!deltas.includes(oldSecret));
+    assert.ok(deltas.includes("Delta leaked [REDACTED]"));
+
+    const completed = events.find(
+      (e): e is Extract<DriverSessionEvent, { type: "turn_completed" }> => e.type === "turn_completed",
+    );
+    assert.ok(completed?.finalText);
+    assert.ok(!completed.finalText.includes(oldSecret));
+    assert.ok(completed.finalText.includes("Final leaked [REDACTED]"));
+
+    assert.ok(!JSON.stringify(events).includes(oldSecret));
+    await handle.close();
+  });
 });

@@ -544,65 +544,105 @@ export class ByokApiDriver implements ProviderDriver {
     return Array.from(this.#credentials.values());
   }
 
-  #sanitizeError(raw: string): string {
-    return sanitizeByokSecrets(raw, this.#knownSecretValues());
+  #mergeKnownSecrets(extraSecrets?: readonly string[]): string[] {
+    if (!extraSecrets || extraSecrets.length === 0) {
+      return this.#knownSecretValues();
+    }
+    return Array.from(new Set([...extraSecrets, ...this.#knownSecretValues()]));
   }
 
-  #sanitizeKnownSecretsOnly(raw: string): string {
-    return redactExactKnownSecrets(raw, this.#knownSecretValues());
+  #sanitizeError(raw: string, extraSecrets?: readonly string[]): string {
+    return sanitizeByokSecrets(raw, this.#mergeKnownSecrets(extraSecrets));
   }
 
-  #sanitizeUnknownKnownSecretsOnly(value: unknown): unknown {
+  #sanitizeKnownSecretsOnly(
+    raw: string,
+    extraSecrets?: readonly string[],
+  ): string {
+    return redactExactKnownSecrets(raw, this.#mergeKnownSecrets(extraSecrets));
+  }
+
+  #sanitizeUnknownKnownSecretsOnly(
+    value: unknown,
+    extraSecrets?: readonly string[],
+  ): unknown {
     if (typeof value === "string") {
-      return this.#sanitizeKnownSecretsOnly(value);
+      return this.#sanitizeKnownSecretsOnly(value, extraSecrets);
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.#sanitizeUnknownKnownSecretsOnly(item));
+      return value.map((item) =>
+        this.#sanitizeUnknownKnownSecretsOnly(item, extraSecrets),
+      );
     }
     if (value && typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[this.#sanitizeKnownSecretsOnly(k)] =
-          this.#sanitizeUnknownKnownSecretsOnly(v);
+        out[this.#sanitizeKnownSecretsOnly(k, extraSecrets)] =
+          this.#sanitizeUnknownKnownSecretsOnly(v, extraSecrets);
       }
       return out;
     }
     return value;
   }
 
-  #sanitizeEvent(event: DriverSessionEvent): DriverSessionEvent {
+  #sanitizeEvent(
+    event: DriverSessionEvent,
+    extraSecrets?: readonly string[],
+  ): DriverSessionEvent {
     switch (event.type) {
       case "assistant_delta":
         return {
           ...event,
-          delta: this.#sanitizeKnownSecretsOnly(event.delta),
+          delta: this.#sanitizeKnownSecretsOnly(event.delta, extraSecrets),
         };
       case "tool_call":
         return {
           ...event,
-          toolCallId: this.#sanitizeKnownSecretsOnly(event.toolCallId),
-          toolName: this.#sanitizeKnownSecretsOnly(event.toolName),
+          toolCallId: this.#sanitizeKnownSecretsOnly(
+            event.toolCallId,
+            extraSecrets,
+          ),
+          toolName: this.#sanitizeKnownSecretsOnly(
+            event.toolName,
+            extraSecrets,
+          ),
           inputSummary: this.#sanitizeUnknownKnownSecretsOnly(
             event.inputSummary,
+            extraSecrets,
           ) as Record<string, unknown>,
           ...(event.output !== undefined
-            ? { output: this.#sanitizeKnownSecretsOnly(event.output) }
+            ? {
+                output: this.#sanitizeKnownSecretsOnly(
+                  event.output,
+                  extraSecrets,
+                ),
+              }
             : {}),
           ...(event.error !== undefined
-            ? { error: this.#sanitizeKnownSecretsOnly(event.error) }
+            ? {
+                error: this.#sanitizeKnownSecretsOnly(
+                  event.error,
+                  extraSecrets,
+                ),
+              }
             : {}),
         };
       case "turn_completed":
         return {
           ...event,
           ...(event.finalText !== undefined
-            ? { finalText: this.#sanitizeKnownSecretsOnly(event.finalText) }
+            ? {
+                finalText: this.#sanitizeKnownSecretsOnly(
+                  event.finalText,
+                  extraSecrets,
+                ),
+              }
             : {}),
         };
       case "turn_failed":
         return {
           ...event,
-          errorMessage: this.#sanitizeError(event.errorMessage),
+          errorMessage: this.#sanitizeError(event.errorMessage, extraSecrets),
         };
       default:
         return event;
@@ -612,6 +652,7 @@ export class ByokApiDriver implements ProviderDriver {
   #createBufferedTextEmitter(
     turnId: string,
     emit: (event: DriverSessionEvent) => void,
+    extraSecrets?: readonly string[],
   ): {
     readonly push: (chunk: string, reasoning?: boolean) => void;
     readonly flush: () => void;
@@ -631,7 +672,7 @@ export class ByokApiDriver implements ProviderDriver {
           }
         }
       };
-      for (const secret of this.#knownSecretValues()) {
+      for (const secret of this.#mergeKnownSecrets(extraSecrets)) {
         if (secret.length >= 4) checkPrefixes(secret);
       }
       return earliest;
@@ -639,7 +680,7 @@ export class ByokApiDriver implements ProviderDriver {
 
     const flushAll = () => {
       if (!pendingText) return;
-      const clean = this.#sanitizeKnownSecretsOnly(pendingText);
+      const clean = this.#sanitizeKnownSecretsOnly(pendingText, extraSecrets);
       const isReasoning = pendingReasoning;
       pendingText = "";
       if (clean) {
@@ -660,7 +701,10 @@ export class ByokApiDriver implements ProviderDriver {
         }
         pendingReasoning = reasoning;
         pendingText += chunk;
-        const sanitized = this.#sanitizeKnownSecretsOnly(pendingText);
+        const sanitized = this.#sanitizeKnownSecretsOnly(
+          pendingText,
+          extraSecrets,
+        );
         const holdStart = findHoldbackStart(sanitized);
         if (holdStart > 0) {
           const toEmit = sanitized.slice(0, holdStart);
@@ -831,6 +875,10 @@ export class ByokApiDriver implements ProviderDriver {
             `No API key configured for provider '${provider}'. Add one in Settings.`,
           );
         }
+        const turnCapturedSecrets = this.#mergeKnownSecrets([apiKey]);
+        const safeTurnEmit = (event: DriverSessionEvent): void => {
+          emit(this.#sanitizeEvent(event, turnCapturedSecrets));
+        };
 
         const turnAbort = new AbortController();
         activeTurnAbort = turnAbort;
@@ -838,7 +886,7 @@ export class ByokApiDriver implements ProviderDriver {
         const runTurn = async () => {
           const historyCheckpoint = sessionState.history.length;
           const prevFallbackSummary = sessionState.pendingFallbackSummary;
-          safeEmit({ type: "turn_started", turnId: input.turnId });
+          safeTurnEmit({ type: "turn_started", turnId: input.turnId });
 
           try {
             const mcpTools =
@@ -874,11 +922,12 @@ export class ByokApiDriver implements ProviderDriver {
                 provider,
                 modelId,
                 apiKey,
+                capturedSecrets: turnCapturedSecrets,
                 history: sessionState.history,
                 tools: mcpTools,
                 turnId: input.turnId,
                 signal: turnAbort.signal,
-                emit: safeEmit,
+                emit: safeTurnEmit,
               });
 
               if (vendorResult.usage) {
@@ -894,9 +943,12 @@ export class ByokApiDriver implements ProviderDriver {
               if (vendorResult.toolCalls.length === 0) {
                 sessionState.history.push({
                   role: "assistant",
-                  text: this.#sanitizeKnownSecretsOnly(vendorResult.text),
+                  text: this.#sanitizeKnownSecretsOnly(
+                    vendorResult.text,
+                    turnCapturedSecrets,
+                  ),
                 });
-                safeEmit({
+                safeTurnEmit({
                   type: "turn_completed",
                   turnId: input.turnId,
                   ...(lastText ? { finalText: lastText } : {}),
@@ -918,16 +970,23 @@ export class ByokApiDriver implements ProviderDriver {
               const sanitizedToolCalls: CanonicalToolCall[] =
                 vendorResult.toolCalls.map((tc) => ({
                   ...tc,
-                  id: this.#sanitizeKnownSecretsOnly(tc.id),
-                  name: this.#sanitizeKnownSecretsOnly(tc.name),
+                  id: this.#sanitizeKnownSecretsOnly(tc.id, turnCapturedSecrets),
+                  name: this.#sanitizeKnownSecretsOnly(
+                    tc.name,
+                    turnCapturedSecrets,
+                  ),
                   arguments: this.#sanitizeUnknownKnownSecretsOnly(
                     tc.arguments,
+                    turnCapturedSecrets,
                   ) as Record<string, unknown>,
                 }));
 
               sessionState.history.push({
                 role: "assistant",
-                text: this.#sanitizeKnownSecretsOnly(vendorResult.text),
+                text: this.#sanitizeKnownSecretsOnly(
+                  vendorResult.text,
+                  turnCapturedSecrets,
+                ),
                 toolCalls: sanitizedToolCalls,
               });
 
@@ -936,7 +995,7 @@ export class ByokApiDriver implements ProviderDriver {
                 if (turnAbort.signal.aborted || sessionState.closed) {
                   throw makeByokError("PROCESS_EXITED", "Turn aborted");
                 }
-                safeEmit({
+                safeTurnEmit({
                   type: "tool_call",
                   turnId: input.turnId,
                   toolCallId: tc.id,
@@ -947,7 +1006,7 @@ export class ByokApiDriver implements ProviderDriver {
 
                 if (!effectiveGatewayUrl || !effectiveGatewayToken) {
                   const errMsg = "Workspace MCP gateway is not available";
-                  safeEmit({
+                  safeTurnEmit({
                     type: "tool_call",
                     turnId: input.turnId,
                     toolCallId: tc.id,
@@ -970,11 +1029,13 @@ export class ByokApiDriver implements ProviderDriver {
                   effectiveGatewayToken,
                   tc,
                   turnAbort.signal,
+                  turnCapturedSecrets,
                 );
                 const sanitizedOutput = this.#sanitizeKnownSecretsOnly(
                   callRes.text,
+                  turnCapturedSecrets,
                 );
-                safeEmit({
+                safeTurnEmit({
                   type: "tool_call",
                   turnId: input.turnId,
                   toolCallId: tc.id,
@@ -1009,7 +1070,7 @@ export class ByokApiDriver implements ProviderDriver {
             sessionState.pendingFallbackSummary = prevFallbackSummary;
 
             if (turnAbort.signal.aborted || sessionState.closed) {
-              safeEmit({
+              safeTurnEmit({
                 type: "turn_interrupted",
                 turnId: input.turnId,
                 reason: sessionState.closed ? "session_closed" : "interrupted",
@@ -1032,8 +1093,9 @@ export class ByokApiDriver implements ProviderDriver {
                 : null;
             const safeMessage = this.#sanitizeError(
               err instanceof Error ? err.message : String(err),
+              turnCapturedSecrets,
             );
-            safeEmit({
+            safeTurnEmit({
               type: "turn_failed",
               turnId: input.turnId,
               errorCode: errCode,
@@ -1205,15 +1267,23 @@ export class ByokApiDriver implements ProviderDriver {
     gatewayToken: string,
     tc: CanonicalToolCall,
     signal: AbortSignal,
+    capturedSecrets?: readonly string[],
   ): Promise<{
     readonly status: "succeeded" | "failed" | "denied";
     readonly text: string;
   }> {
     try {
-      const sanitizedName = this.#sanitizeKnownSecretsOnly(tc.name);
-      const sanitizedId = this.#sanitizeKnownSecretsOnly(tc.id);
+      const sanitizedName = this.#sanitizeKnownSecretsOnly(
+        tc.name,
+        capturedSecrets,
+      );
+      const sanitizedId = this.#sanitizeKnownSecretsOnly(
+        tc.id,
+        capturedSecrets,
+      );
       const sanitizedArguments = this.#sanitizeUnknownKnownSecretsOnly(
         tc.arguments,
+        capturedSecrets,
       ) as Record<string, unknown>;
       const rpcResp = await this.#callGatewayJsonRpc(
         gatewayUrl,
@@ -1234,7 +1304,7 @@ export class ByokApiDriver implements ProviderDriver {
         );
         return {
           status: /^(DENIED|BLOCKED)\b/i.test(errMsg) ? "denied" : "failed",
-          text: this.#sanitizeError(errMsg),
+          text: this.#sanitizeError(errMsg, capturedSecrets),
         };
       }
 
@@ -1262,6 +1332,7 @@ export class ByokApiDriver implements ProviderDriver {
         status: "failed",
         text: this.#sanitizeError(
           err instanceof Error ? err.message : String(err),
+          capturedSecrets,
         ),
       };
     }
@@ -1351,8 +1422,12 @@ export class ByokApiDriver implements ProviderDriver {
     rawBody: string,
     turnId: string,
     emit: (event: DriverSessionEvent) => void,
+    capturedSecrets?: readonly string[],
   ): never {
-    const cleanBody = this.#sanitizeError(extractVendorErrorMessage(rawBody));
+    const cleanBody = this.#sanitizeError(
+      extractVendorErrorMessage(rawBody),
+      capturedSecrets,
+    );
     if (status === 401 || status === 403) {
       throw makeByokError(
         "UNAUTHENTICATED",
@@ -1389,6 +1464,7 @@ export class ByokApiDriver implements ProviderDriver {
     readonly provider: ByokProviderId;
     readonly modelId: string;
     readonly apiKey: string;
+    readonly capturedSecrets: readonly string[];
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1408,6 +1484,7 @@ export class ByokApiDriver implements ProviderDriver {
   async #invokeAnthropic(params: {
     readonly modelId: string;
     readonly apiKey: string;
+    readonly capturedSecrets: readonly string[];
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1511,6 +1588,7 @@ export class ByokApiDriver implements ProviderDriver {
         body,
         params.turnId,
         params.emit,
+        params.capturedSecrets,
       );
     }
 
@@ -1530,6 +1608,7 @@ export class ByokApiDriver implements ProviderDriver {
     const textEmitter = this.#createBufferedTextEmitter(
       params.turnId,
       params.emit,
+      params.capturedSecrets,
     );
 
     const blocksByIndex = new Map<
@@ -1549,7 +1628,10 @@ export class ByokApiDriver implements ProviderDriver {
         const errObj = (ev["error"] ?? {}) as Record<string, unknown>;
         throw makeByokError(
           "PROTOCOL_ERROR",
-          this.#sanitizeError(String(errObj["message"] ?? "Anthropic stream error")),
+          this.#sanitizeError(
+            String(errObj["message"] ?? "Anthropic stream error"),
+            params.capturedSecrets,
+          ),
         );
       }
 
@@ -1666,6 +1748,7 @@ export class ByokApiDriver implements ProviderDriver {
   async #invokeOpenAi(params: {
     readonly modelId: string;
     readonly apiKey: string;
+    readonly capturedSecrets: readonly string[];
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -1770,6 +1853,7 @@ export class ByokApiDriver implements ProviderDriver {
         body,
         params.turnId,
         params.emit,
+        params.capturedSecrets,
       );
     }
 
@@ -1789,6 +1873,7 @@ export class ByokApiDriver implements ProviderDriver {
     const textEmitter = this.#createBufferedTextEmitter(
       params.turnId,
       params.emit,
+      params.capturedSecrets,
     );
 
     const toolCallsByIndex = new Map<
@@ -1808,7 +1893,10 @@ export class ByokApiDriver implements ProviderDriver {
           (chunk["error"] as Record<string, unknown>)["message"] ??
             "OpenAI stream error",
         );
-        throw makeByokError("PROTOCOL_ERROR", this.#sanitizeError(msg));
+        throw makeByokError(
+          "PROTOCOL_ERROR",
+          this.#sanitizeError(msg, params.capturedSecrets),
+        );
       }
 
       const usage = chunk["usage"] as Record<string, unknown> | undefined;
@@ -1930,6 +2018,7 @@ export class ByokApiDriver implements ProviderDriver {
   async #invokeGoogle(params: {
     readonly modelId: string;
     readonly apiKey: string;
+    readonly capturedSecrets: readonly string[];
     readonly history: readonly CanonicalHistoryItem[];
     readonly tools: readonly McpToolDef[];
     readonly turnId: string;
@@ -2026,6 +2115,7 @@ export class ByokApiDriver implements ProviderDriver {
         body,
         params.turnId,
         params.emit,
+        params.capturedSecrets,
       );
     }
 
@@ -2045,6 +2135,7 @@ export class ByokApiDriver implements ProviderDriver {
     const textEmitter = this.#createBufferedTextEmitter(
       params.turnId,
       params.emit,
+      params.capturedSecrets,
     );
     const toolCalls: CanonicalToolCall[] = [];
 
@@ -2056,7 +2147,10 @@ export class ByokApiDriver implements ProviderDriver {
           (chunk["error"] as Record<string, unknown>)["message"] ??
             "Google Gemini stream error",
         );
-        throw makeByokError("PROTOCOL_ERROR", this.#sanitizeError(msg));
+        throw makeByokError(
+          "PROTOCOL_ERROR",
+          this.#sanitizeError(msg, params.capturedSecrets),
+        );
       }
 
       const um = chunk["usageMetadata"] as Record<string, unknown> | undefined;
