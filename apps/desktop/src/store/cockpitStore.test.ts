@@ -14,6 +14,7 @@ import {
 } from "../types.ts";
 import {
   createCockpitStore,
+  getTotalAttentionCount,
   isAttentionThread,
   type CockpitTransport,
 } from "./cockpitStore.ts";
@@ -53,6 +54,10 @@ function makeThread(overrides: Partial<ThreadSummary> = {}): ThreadSummary {
     environmentConfig: {},
     originKind: "user",
     originRef: null,
+    scheduleId: null,
+    scheduleRunId: null,
+    agentRunId: null,
+    threadKey: null,
     createdAt: "2026-12-18T00:00:00.000Z",
     updatedAt: "2026-12-18T00:00:00.000Z",
     status: "idle",
@@ -154,6 +159,20 @@ function makeMockTransport(
     startLocalMode: async () => localStatus,
     stopLocalMode: async () => localStatus,
     pickDirectory: async () => null,
+    getNotificationPrefs: async () => ({
+      prefs: {
+        enabled: true,
+        notifyOnCompletion: true,
+        notifyOnFailure: true,
+        notifyWhenFocused: false,
+      },
+      keepRunningInTray: true,
+    }),
+    setNotificationPrefs: async (prefs, keepRunningInTray = true) => ({
+      prefs,
+      keepRunningInTray,
+    }),
+    setAttentionBadge: async () => {},
     ...overrides,
   };
 }
@@ -1793,6 +1812,7 @@ describe("cockpitStore", () => {
   it("refuses workspace_approval_link without displayed expectedVersion and preserves newer draft edits made while sendTurn or enqueueFollowUp is awaiting", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
     let listApprovalsCalls = 0;
+    const listApprovalsWorkspaces: Array<string | undefined> = [];
     let resolveCalls = 0;
     let resolveSend!: (value: unknown) => void;
     let resolveEnqueue!: (value: unknown) => void;
@@ -1823,8 +1843,9 @@ describe("cockpitStore", () => {
           return {};
         },
         {
-          listApprovals: async () => {
+          listApprovals: async (wsId) => {
             listApprovalsCalls += 1;
+            listApprovalsWorkspaces.push(wsId);
             return [];
           },
           resolveApproval: async () => {
@@ -1910,6 +1931,47 @@ describe("cockpitStore", () => {
         ),
       );
 
+      // 2b. Conflict refresh on a "local" card refreshes "local" even when activeWorkspaceId is another workspace.
+      await store.selectWorkspace("ws_other");
+      const listCallsBeforeLocal = listApprovalsWorkspaces.length;
+      store._applySnapshotForTest({
+        ...makeSnapshot(
+          makeThread({ id: "th_local_conflict", workspaceConnectionId: "local" }),
+          1,
+        ),
+        interactions: [
+          {
+            id: "ix_local_stale",
+            threadId: "th_local_conflict",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Stale local approval",
+            payload: {
+              workspaceId: "local",
+              approvalId: "apr_local_1",
+              expectedVersion: 1,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_local_conflict",
+            interactionId: "ix_local_stale",
+            decision: "approve",
+          }),
+        /409 Conflict/,
+      );
+      assert.equal(
+        listApprovalsWorkspaces[listCallsBeforeLocal],
+        "local",
+      );
+
       // 3. Typing a newer draft while sendTurn is awaiting must NOT be wiped when sendTurn resolves.
       store.setDraft("th_draft_race", "First message");
       const sendPromise = store.sendTurn({
@@ -1992,6 +2054,248 @@ describe("cockpitStore", () => {
             c.params["threadId"] === "th_draft_race" &&
             c.params["draftText"] === "",
         ),
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("preserves local filter in refreshOperationalLists, supports automation controls + jumpToAutomationThread, aggregates cross-workspace attention badges, and handles notification-clicked & tray-action", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const listFilters: Array<{ op: string; wsId: string | undefined }> = [];
+    const badgeCounts: number[] = [];
+
+    const autoThread = makeThread({
+      id: "paired-schedule:abc123",
+      workspaceConnectionId: "ws_other",
+      originKind: "automation",
+      originRef: "Daily CRM digest",
+      scheduleId: "sched_1",
+      threadKey: "schedule:sched_1",
+      unreadCount: 1,
+    });
+    const localThread = makeThread({
+      id: "th_local_wait",
+      workspaceConnectionId: "local",
+      status: "waiting_interaction",
+      pendingInteractionCount: 1,
+    });
+
+    const baseSchedule = {
+      id: "sched_1",
+      name: "Daily CRM digest",
+      enabled: true,
+      pausedAt: null,
+      pausedReason: null,
+      scheduleKind: "cron" as const,
+      cronExpression: "0 9 * * 1-5",
+      timeZone: "UTC",
+      runAt: null,
+      mode: "agent" as const,
+      executionTarget: "paired_desktop" as const,
+      ownerUserId: null,
+      agentId: "agent_1",
+      threadMode: "persistent" as const,
+      threadKey: null,
+      prompt: "Summarize CRM activity",
+      scriptConfig: null,
+      nextRunAt: null,
+      lastRunAt: null,
+      lastOutcome: null,
+      responsibleMemberId: "mem_1",
+      version: 2,
+      createdAt: "2026-12-18T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    };
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          rpcCalls.push({ method, params });
+          if (method === "automation.trigger") {
+            return {
+              run: {
+                id: "run_trig_1",
+                scheduleId: String(params["scheduleId"]),
+                idempotencyKey: "k1",
+                triggerKind: "manual",
+                scheduledFor: "2026-12-18T09:00:00.000Z",
+                mode: "agent",
+                executionTarget: "paired_desktop",
+                status: "queued",
+                agentRunId: null,
+                approvalId: null,
+                exitCode: null,
+                stdoutSummary: null,
+                error: null,
+                leaseToken: null,
+                leaseExpiresAt: null,
+                startedAt: null,
+                finishedAt: null,
+                createdAt: "2026-12-18T09:00:00.000Z",
+                updatedAt: "2026-12-18T09:00:00.000Z",
+              },
+              threadId: "paired-schedule:abc123",
+            };
+          }
+          if (method === "automation.pause") {
+            return {
+              schedule: {
+                ...baseSchedule,
+                enabled: false,
+                pausedAt: "2026-12-18T09:05:00.000Z",
+                version: 3,
+              },
+            };
+          }
+          if (method === "automation.resume") {
+            return {
+              schedule: {
+                ...baseSchedule,
+                enabled: true,
+                pausedAt: null,
+                version: 4,
+              },
+            };
+          }
+          if (method === "thread.subscribe") {
+            const tid = String(params["threadId"]);
+            const base =
+              tid === "paired-schedule:abc123"
+                ? autoThread
+                : makeThread({ id: tid, workspaceConnectionId: "local" });
+            return {
+              subscriptionId: `sub_${tid}`,
+              snapshot: makeSnapshot(base, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          if (method === "thread.create") {
+            const created = makeThread({
+              id: "th_tray_new",
+              workspaceConnectionId: String(params["workspaceConnectionId"]),
+            });
+            return { thread: created, snapshot: makeSnapshot(created, 0) };
+          }
+          return {};
+        },
+        {
+          listApprovals: async (wsId) => {
+            listFilters.push({ op: "approvals", wsId });
+            return [
+              {
+                workspaceId: "ws_other",
+                workspaceName: "Other",
+                approval: {
+                  id: "apr_cross_1",
+                  version: 1,
+                  status: "pending",
+                  action: "crm.update",
+                  riskTier: "external_effect",
+                  stepTitle: "Update",
+                  createdAt: "2026-12-18T00:00:00.000Z",
+                  updatedAt: "2026-12-18T00:00:00.000Z",
+                } as never,
+              },
+            ];
+          },
+          listAutomations: async (wsId) => {
+            listFilters.push({ op: "automations", wsId });
+            return [
+              {
+                workspaceId: "ws_other",
+                workspaceName: "Other",
+                schedule: baseSchedule,
+                threadId: "paired-schedule:abc123",
+              },
+            ];
+          },
+          listRuns: async (wsId) => {
+            listFilters.push({ op: "runs", wsId });
+            return [];
+          },
+          setAttentionBadge: async (count) => {
+            badgeCounts.push(count);
+          },
+        },
+      ),
+    );
+
+    try {
+      // 1. "local" workspaceId must NOT be stripped to undefined!
+      await store.refreshOperationalLists("local");
+      assert.deepEqual(listFilters.slice(0, 3), [
+        { op: "approvals", wsId: "local" },
+        { op: "automations", wsId: "local" },
+        { op: "runs", wsId: "local" },
+      ]);
+
+      // 2. Cross-workspace attention badge aggregation across ALL loaded threads + pending approvals.
+      store._applySnapshotForTest(makeSnapshot(localThread, 1));
+      store._applySnapshotForTest(makeSnapshot(autoThread, 1));
+      const totalAttention = getTotalAttentionCount(store.getSnapshot());
+      assert.equal(totalAttention, 3); // 1 pending approval + 2 attention threads across local & ws_other
+      await store.syncAttentionBadge(totalAttention);
+      assert.deepEqual(badgeCounts, [3]);
+
+      // 3. Automation trigger / pause / resume RPCs & optimistic schedule state update.
+      const trig = await store.triggerAutomation("ws_other", "sched_1");
+      assert.equal(trig.threadId, "paired-schedule:abc123");
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "automation.trigger" &&
+            c.params["workspaceId"] === "ws_other" &&
+            c.params["scheduleId"] === "sched_1",
+        ),
+      );
+
+      const paused = await store.pauseAutomation("ws_other", "sched_1", 2);
+      assert.equal(paused.enabled, false);
+      assert.equal(paused.version, 3);
+
+      const resumed = await store.resumeAutomation("ws_other", "sched_1", 3);
+      assert.equal(resumed.enabled, true);
+      assert.equal(resumed.version, 4);
+
+      // 4. Notification-clicked jumps across workspaces & selects target thread.
+      store.setInlineView("automations");
+      await store.handleNotificationClicked({
+        workspaceId: "ws_other",
+        threadId: "paired-schedule:abc123",
+        view: "threads",
+      });
+      assert.equal(store.getSnapshot().activeInlineView, "threads");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_other");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "paired-schedule:abc123",
+      );
+
+      // 5. Tray actions switch views / create new threads & prefs save updates state.
+      await store.handleTrayAction({ action: "approvals" });
+      assert.equal(store.getSnapshot().activeInlineView, "approvals");
+      await store.handleTrayAction({ action: "new_thread" });
+      assert.equal(store.getSnapshot().activeInlineView, "threads");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "th_tray_new",
+      );
+
+      await store.saveNotificationPrefs(
+        {
+          enabled: true,
+          notifyOnCompletion: false,
+          notifyOnFailure: true,
+          notifyWhenFocused: true,
+        },
+        false,
+      );
+      assert.equal(store.getSnapshot().keepRunningInTray, false);
+      assert.equal(
+        store.getSnapshot().notificationPrefs?.notifyOnCompletion,
         false,
       );
     } finally {

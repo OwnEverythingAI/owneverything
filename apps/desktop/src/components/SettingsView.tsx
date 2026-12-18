@@ -6,6 +6,7 @@ import type {
   DriverCapabilities,
   DriverHealth,
   LocalModeStatus,
+  NotificationPrefs,
   OperationState,
   ProviderOverridesMap,
   ProviderUsageResult,
@@ -13,6 +14,13 @@ import type {
   WorkspaceConnection,
   WorkspaceSummary,
 } from "../types.ts";
+
+const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
+  enabled: true,
+  notifyOnCompletion: true,
+  notifyOnFailure: true,
+  notifyWhenFocused: false,
+};
 
 const OVERRIDE_PROVIDER_IDS = [
   { id: "codex", label: "Codex CLI (codex)" },
@@ -41,6 +49,8 @@ export interface SettingsViewProps {
   readonly cliProbes: readonly CliProbeResult[];
   readonly providerOverrides: ProviderOverridesMap;
   readonly deviceGrants: readonly DeviceExecutionGrant[];
+  readonly notificationPrefs: NotificationPrefs | null;
+  readonly keepRunningInTray: boolean;
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly onStartLocal: () => Promise<void>;
   readonly onStopLocal: () => Promise<void>;
@@ -70,6 +80,10 @@ export interface SettingsViewProps {
     readonly configVersion: string;
   }) => Promise<unknown>;
   readonly onRevokeDeviceExecution: (grantId: string) => Promise<void>;
+  readonly onSaveNotificationPrefs: (
+    prefs: NotificationPrefs,
+    keepRunningInTray: boolean,
+  ) => Promise<unknown>;
 }
 
 function connectionBadgeClass(status: WorkspaceConnection["status"]): string {
@@ -98,6 +112,8 @@ export function SettingsView({
   cliProbes,
   providerOverrides,
   deviceGrants,
+  notificationPrefs,
+  keepRunningInTray,
   operationsByKey,
   onStartLocal,
   onStopLocal,
@@ -116,6 +132,7 @@ export function SettingsView({
   onRefreshDeviceGrants,
   onGrantDeviceExecution,
   onRevokeDeviceExecution,
+  onSaveNotificationPrefs,
 }: SettingsViewProps) {
   const [draftOverrides, setDraftOverrides] = useState<ProviderOverridesMap>(
     () => ({ ...providerOverrides }),
@@ -155,7 +172,9 @@ export function SettingsView({
   const retryOp = operationsByKey["sidecar:retry"];
   const grantsListOp = operationsByKey["deviceGrants:list"];
   const grantsCreateOp = operationsByKey["deviceGrants:grant"];
+  const notifPrefsOp = operationsByKey["prefs:notifications"];
 
+  const prefs = notificationPrefs ?? DEFAULT_NOTIFICATION_PREFS;
   const activeConnection = connections.find((c) => c.id === activeWorkspaceId);
 
   async function handleSaveOverrides(e: React.FormEvent) {
@@ -788,6 +807,89 @@ export function SettingsView({
             })}
           </div>
         </div>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="ct" style={{ marginBottom: 6 }}>
+          Notifications &amp; Background
+        </div>
+        <p className="muted" style={{ marginBottom: 10 }}>
+          OS notification delivery rules and menu bar background lifecycle when closing the main window.
+        </p>
+        <div className="toggle-list">
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.enabled}
+              disabled={!inTauri || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, enabled: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notifications enabled</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyOnCompletion}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyOnCompletion: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify on automation completion</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyOnFailure}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyOnFailure: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify on failure</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={prefs.notifyWhenFocused}
+              disabled={!inTauri || !prefs.enabled || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(
+                  { ...prefs, notifyWhenFocused: e.target.checked },
+                  keepRunningInTray,
+                )
+              }
+            />
+            <span>Notify when app window is focused</span>
+          </label>
+          <label className="toggle-row">
+            <input
+              type="checkbox"
+              checked={keepRunningInTray}
+              disabled={!inTauri || (notifPrefsOp?.busy ?? false)}
+              onChange={(e) =>
+                void onSaveNotificationPrefs(prefs, e.target.checked)
+              }
+            />
+            <span>Keep running in menu bar when window closes</span>
+          </label>
+        </div>
+        {notifPrefsOp?.error && (
+          <div className="muted" style={{ color: "var(--danger)", marginTop: 8 }}>
+            {notifPrefsOp.error}
+          </div>
+        )}
       </div>
     </div>
   );

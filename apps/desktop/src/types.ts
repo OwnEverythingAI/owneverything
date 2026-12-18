@@ -31,6 +31,7 @@ export interface ScheduledJobWithWorkspace {
   readonly workspaceId: string;
   readonly workspaceName: string;
   readonly schedule: ScheduledJob;
+  readonly threadId?: string | null;
 }
 
 export interface PairedRunSummary {
@@ -44,8 +45,32 @@ export interface PairedRunSummary {
   readonly updatedAt: string;
   readonly summary: string | null;
   readonly error: string | null;
+  readonly threadId?: string | null;
+  readonly scheduleId?: string | null;
   readonly scheduledRun?: ScheduledJobRun;
   readonly agentRun?: AgentRun;
+}
+
+export interface NotificationPrefs {
+  readonly enabled: boolean;
+  readonly notifyOnCompletion: boolean;
+  readonly notifyOnFailure: boolean;
+  readonly notifyWhenFocused: boolean;
+}
+
+export interface DesktopPrefsResponse {
+  readonly prefs: NotificationPrefs;
+  readonly keepRunningInTray: boolean;
+}
+
+export interface NotificationClickedPayload {
+  readonly workspaceId?: string | null;
+  readonly threadId?: string | null;
+  readonly view?: InlineView | string | null;
+}
+
+export interface TrayActionPayload {
+  readonly action: "new_thread" | "approvals";
 }
 
 export interface CliProbeResult {
@@ -345,6 +370,10 @@ export interface ThreadSummary {
   readonly environmentConfig: Record<string, unknown>;
   readonly originKind: string;
   readonly originRef: string | null;
+  readonly scheduleId: string | null;
+  readonly scheduleRunId: string | null;
+  readonly agentRunId: string | null;
+  readonly threadKey: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly status: TurnStatus | "idle";

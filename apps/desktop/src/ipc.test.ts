@@ -101,6 +101,37 @@ describe("Cockpit IPC isolation boundary", () => {
         attachmentId: "att_1",
       });
       await desktopIpc.getProviderUsage("claude");
+      await desktopIpc.triggerAutomation({
+        workspaceId: "ws_123",
+        scheduleId: "sched_1",
+      });
+      await desktopIpc.pauseAutomation({
+        workspaceId: "ws_123",
+        scheduleId: "sched_1",
+        expectedVersion: 2,
+        reason: "Paused by user",
+      });
+      await desktopIpc.resumeAutomation({
+        workspaceId: "ws_123",
+        scheduleId: "sched_1",
+        expectedVersion: 3,
+      });
+      await desktopIpc.listAutomationRuns({
+        workspaceId: "ws_123",
+        scheduleId: "sched_1",
+        limit: 20,
+      });
+      await desktopIpc.getNotificationPrefs();
+      await desktopIpc.setNotificationPrefs(
+        {
+          enabled: true,
+          notifyOnCompletion: true,
+          notifyOnFailure: true,
+          notifyWhenFocused: false,
+        },
+        true,
+      );
+      await desktopIpc.setAttentionBadge(3);
 
       let activeTurnsSeen = 0;
       const unlisten = await desktopIpc.listen<{ activeTurnsCount: number; keepAwakeActive: boolean }>(
@@ -114,6 +145,33 @@ describe("Cockpit IPC isolation boundary", () => {
       });
       assert.equal(activeTurnsSeen, 1);
       unlisten();
+
+      let notifClickedSeen = 0;
+      const unlistenNotif = await desktopIpc.listen<{
+        workspaceId?: string;
+        threadId?: string;
+        view?: string;
+      }>("desktop://notification-clicked", (p) => {
+        if (p.workspaceId === "ws_123" && p.threadId === "th_1") {
+          notifClickedSeen += 1;
+        }
+      });
+      callbacks.get(2)?.({
+        payload: { workspaceId: "ws_123", threadId: "th_1", view: "threads" },
+      });
+      assert.equal(notifClickedSeen, 1);
+      unlistenNotif();
+
+      let traySeen = 0;
+      const unlistenTray = await desktopIpc.listen<{ action: string }>(
+        "desktop://tray-action",
+        (p) => {
+          if (p.action === "approvals") traySeen += 1;
+        },
+      );
+      callbacks.get(3)?.({ payload: { action: "approvals" } });
+      assert.equal(traySeen, 1);
+      unlistenTray();
 
       assert.deepEqual(
         recorded.map((r) => r.cmd),
@@ -130,6 +188,17 @@ describe("Cockpit IPC isolation boundary", () => {
           "desktop_thread_rpc",
           "desktop_thread_rpc",
           "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_get_notification_prefs",
+          "desktop_set_notification_prefs",
+          "desktop_set_attention_badge",
+          "plugin:event|listen",
+          "plugin:event|unlisten",
+          "plugin:event|listen",
+          "plugin:event|unlisten",
           "plugin:event|listen",
           "plugin:event|unlisten",
         ],

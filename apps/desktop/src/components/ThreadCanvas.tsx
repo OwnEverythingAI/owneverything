@@ -90,6 +90,7 @@ export interface ThreadCanvasProps {
   readonly onRemoveStagedAttachment: (attachmentId: string) => Promise<void>;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenRecord: (record: ThreadRecord) => void;
+  readonly onViewAutomations?: () => void;
 }
 
 function formatByteSize(bytes: number | undefined): string | null {
@@ -730,6 +731,7 @@ export function ThreadCanvas({
   onRemoveStagedAttachment,
   onOpenExternalUrl,
   onOpenRecord,
+  onViewAutomations,
 }: ThreadCanvasProps) {
   const [composerValue, setComposerValue] = useState(draftText);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
@@ -1040,9 +1042,25 @@ export function ThreadCanvas({
         </div>
       ) : (
         <div className="chat" ref={chatRef} onScroll={handleChatScroll}>
-          {thread.originKind !== "user" && thread.originRef && (
+          {(thread.originKind === "automation" ||
+            thread.originKind === "schedule" ||
+            thread.originKind === "agent_run" ||
+            (thread.originKind !== "user" && thread.originRef)) && (
             <div className="origin">
-              Started by the automation {thread.originRef}
+              <span>
+                {thread.originKind === "agent_run"
+                  ? `Started by agent run${thread.originRef ? ` · ${thread.originRef}` : ""}`
+                  : `Started by automation · ${thread.originRef ?? "Scheduled run"}`}
+              </span>
+              {onViewAutomations && (
+                <button
+                  type="button"
+                  className="ref"
+                  onClick={onViewAutomations}
+                >
+                  View in Automations
+                </button>
+              )}
             </div>
           )}
 

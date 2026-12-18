@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
+import { AutomationsView } from "./components/AutomationsView.tsx";
 import { ContextRail } from "./components/ContextRail.tsx";
 import { CockpitIcon, Rail, type WorkspaceModuleId } from "./components/Rail.tsx";
 import { SearchPalette } from "./components/SearchPalette.tsx";
@@ -7,15 +8,20 @@ import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
 import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
-import { cockpitStore } from "./store/cockpitStore.ts";
+import {
+  cockpitStore,
+  getTotalAttentionCount,
+} from "./store/cockpitStore.ts";
 import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   MigrateLocalToCloudResponse,
+  NotificationClickedPayload,
   RunUpdateEvent,
   SidecarStatusEvent,
   ThreadSummary,
+  TrayActionPayload,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
@@ -86,6 +92,20 @@ export function App() {
         (payload) => {
           if (!active) return;
           cockpitStore.setActiveTurns(payload);
+        },
+      ),
+      desktopIpc.listen<NotificationClickedPayload>(
+        "desktop://notification-clicked",
+        (payload) => {
+          if (!active) return;
+          void cockpitStore.handleNotificationClicked(payload);
+        },
+      ),
+      desktopIpc.listen<TrayActionPayload>(
+        "desktop://tray-action",
+        (payload) => {
+          if (!active) return;
+          void cockpitStore.handleTrayAction(payload);
         },
       ),
     ]).then((fns) => {
@@ -178,6 +198,20 @@ export function App() {
     () => Object.values(state.workspacesById),
     [state.workspacesById],
   );
+
+  const totalAttentionCount = useMemo(
+    () =>
+      getTotalAttentionCount({
+        threadsById: state.threadsById,
+        approvals: state.approvals,
+      }),
+    [state.threadsById, state.approvals],
+  );
+
+  useEffect(() => {
+    if (!inTauri) return;
+    void cockpitStore.syncAttentionBadge(totalAttentionCount);
+  }, [inTauri, totalAttentionCount]);
 
   const pendingApprovalsCount = useMemo(() => {
     const threadPending = activeThreads.reduce(
@@ -490,6 +524,10 @@ export function App() {
                 recordId: rec.recordId,
               });
             }}
+            onViewAutomations={() => {
+              setSubNavIndex(0);
+              cockpitStore.setInlineView("automations");
+            }}
           />
 
           <ContextRail
@@ -533,13 +571,26 @@ export function App() {
           }
         />
       ) : state.activeInlineView === "automations" ? (
-        <AutomationsInlineView
+        <AutomationsView
           workspaceName={activeWorkspaceOption.name}
           automations={state.automations}
           runs={state.runs}
           subNavIndex={subNavIndex}
+          operationsByKey={state.operationsByKey}
           onRefresh={() =>
             void cockpitStore.refreshOperationalLists(activeWorkspaceId)
+          }
+          onTrigger={(wsId, schedId) =>
+            cockpitStore.triggerAutomation(wsId, schedId)
+          }
+          onPause={(wsId, schedId, expectedVersion) =>
+            cockpitStore.pauseAutomation(wsId, schedId, expectedVersion)
+          }
+          onResume={(wsId, schedId, expectedVersion) =>
+            cockpitStore.resumeAutomation(wsId, schedId, expectedVersion)
+          }
+          onOpenThread={(threadId, wsId) =>
+            void cockpitStore.jumpToAutomationThread(threadId, wsId)
           }
         />
       ) : (
@@ -561,6 +612,8 @@ export function App() {
             cliProbes={state.cliProbes}
             providerOverrides={state.providerOverrides}
             deviceGrants={state.deviceGrants}
+            notificationPrefs={state.notificationPrefs}
+            keepRunningInTray={state.keepRunningInTray}
             operationsByKey={state.operationsByKey}
             onStartLocal={() => cockpitStore.startLocalMode()}
             onStopLocal={() => cockpitStore.stopLocalMode()}
@@ -601,6 +654,9 @@ export function App() {
             }
             onRevokeDeviceExecution={(grantId) =>
               cockpitStore.revokeDeviceExecution(grantId)
+            }
+            onSaveNotificationPrefs={(prefs, keepRunningInTray) =>
+              cockpitStore.saveNotificationPrefs(prefs, keepRunningInTray)
             }
           />
         </section>
@@ -864,141 +920,6 @@ function ApprovalsInlineView({
               </div>
             );
           })
-        )}
-      </div>
-    </section>
-  );
-}
-
-function AutomationsInlineView({
-  workspaceName,
-  automations,
-  runs,
-  subNavIndex,
-  onRefresh,
-}: {
-  readonly workspaceName: string;
-  readonly automations: readonly {
-    workspaceId: string;
-    workspaceName: string;
-    schedule: {
-      id: string;
-      name: string;
-      scheduleKind: string;
-      cronExpression: string | null;
-      timeZone: string;
-      runAt: string | null;
-      executionTarget: string;
-      mode: string;
-      enabled: boolean;
-      lastOutcome: string | null;
-    };
-  }[];
-  readonly runs: readonly {
-    id: string;
-    title: string;
-    workspaceName: string;
-    status: string;
-    target: string;
-    summary: string | null;
-    error: string | null;
-  }[];
-  readonly subNavIndex: number;
-  readonly onRefresh: () => void;
-}) {
-  return (
-    <section className="main" aria-label="Automations">
-      <header className="topbar">
-        <h2>
-          Automations{" "}
-          <span className="crumb">
-            / {subNavIndex === 1 ? "Recent runs" : "Schedules"}
-          </span>
-        </h2>
-        <span className="sp" />
-        <button type="button" className="btn" onClick={onRefresh}>
-          Refresh
-        </button>
-      </header>
-      <div className="page">
-        <div className="sub">
-          Scheduled work and recent runs across {workspaceName}.
-        </div>
-        {subNavIndex === 0 ? (
-          automations.length === 0 ? (
-            <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
-              No scheduled automations found.
-            </div>
-          ) : (
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th>Schedule</th>
-                  <th>Target</th>
-                  <th className="r">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {automations.map((entry) => (
-                  <tr key={entry.schedule.id}>
-                    <td>{entry.schedule.name}</td>
-                    <td style={{ color: "var(--muted)" }}>
-                      {entry.schedule.scheduleKind === "cron"
-                        ? `${entry.schedule.cronExpression ?? ""} (${entry.schedule.timeZone})`
-                        : `Once at ${entry.schedule.runAt ?? "scheduled"}`}
-                    </td>
-                    <td style={{ color: "var(--muted)" }}>
-                      {entry.schedule.executionTarget}
-                    </td>
-                    <td className="r">
-                      <span className="st">
-                        {entry.schedule.lastOutcome ??
-                          (entry.schedule.enabled ? "enabled" : "disabled")}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )
-        ) : runs.length === 0 ? (
-          <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
-            No recent runs recorded.
-          </div>
-        ) : (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>Run</th>
-                <th>Workspace</th>
-                <th>Target</th>
-                <th className="r">Status</th>
-              </tr>
-            </thead>
-            <tbody>
-              {runs.map((run) => (
-                <tr key={run.id}>
-                  <td>
-                    <div>{run.title}</div>
-                    {run.summary && (
-                      <div className="muted">{run.summary}</div>
-                    )}
-                    {run.error && (
-                      <div className="muted" style={{ color: "var(--danger)" }}>
-                        {run.error}
-                      </div>
-                    )}
-                  </td>
-                  <td style={{ color: "var(--muted)" }}>{run.workspaceName}</td>
-                  <td style={{ color: "var(--muted)" }}>{run.target}</td>
-                  <td className="r">
-                    <span className="st">{run.status}</span>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         )}
       </div>
     </section>

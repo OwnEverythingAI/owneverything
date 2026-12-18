@@ -1,3 +1,4 @@
+import type { ScheduledJob, ScheduledJobRun } from "@owneverything/contracts";
 import { desktopIpc, isTauriRuntime } from "../ipc.ts";
 import {
   hasCodePanelCapability,
@@ -5,12 +6,15 @@ import {
   type ApprovalWithWorkspace,
   type CapabilityProfile,
   type CliProbeResult,
+  type DesktopPrefsResponse,
   type DeviceExecutionGrant,
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
   type InlineView,
   type LocalModeStatus,
+  type NotificationClickedPayload,
+  type NotificationPrefs,
   type OperationState,
   type PairWorkspaceInput,
   type PairedRunSummary,
@@ -37,6 +41,7 @@ import {
   type ThreadTurn,
   type ThreadViewState,
   type ToolExecution,
+  type TrayActionPayload,
   type WorkspaceConnection,
   type WorkspaceRouteTarget,
   type WorkspaceSummary,
@@ -98,6 +103,18 @@ export function isAttentionThread(thread: ThreadSummary): boolean {
     thread.status === "unknown_outcome" ||
     thread.unreadCount > 0
   );
+}
+
+export function getTotalAttentionCount(
+  state: Pick<CockpitState, "threadsById" | "approvals">,
+): number {
+  const pendingApprovals = state.approvals.filter(
+    (item) => item.approval.status === "pending",
+  ).length;
+  const attentionThreads = Object.values(state.threadsById).filter(
+    isAttentionThread,
+  ).length;
+  return pendingApprovals + attentionThreads;
 }
 
 export interface StreamingDeltaState {
@@ -177,6 +194,8 @@ export interface CockpitState {
   readonly deviceGrants: readonly DeviceExecutionGrant[];
   readonly localStatus: LocalModeStatus | null;
   readonly sidecarStatus: SidecarStatusEvent | null;
+  readonly notificationPrefs: NotificationPrefs | null;
+  readonly keepRunningInTray: boolean;
   readonly toast: string | null;
 }
 
@@ -217,6 +236,12 @@ export interface CockpitTransport {
   startLocalMode(preferredPort?: number): Promise<LocalModeStatus>;
   stopLocalMode(): Promise<LocalModeStatus>;
   pickDirectory(): Promise<string | null>;
+  getNotificationPrefs(): Promise<DesktopPrefsResponse>;
+  setNotificationPrefs(
+    prefs: NotificationPrefs,
+    keepRunningInTray?: boolean,
+  ): Promise<DesktopPrefsResponse>;
+  setAttentionBadge(count: number): Promise<void>;
 }
 
 const defaultTransport: CockpitTransport = {
@@ -246,6 +271,10 @@ const defaultTransport: CockpitTransport = {
   startLocalMode: (preferredPort) => desktopIpc.startLocalMode(preferredPort),
   stopLocalMode: () => desktopIpc.stopLocalMode(),
   pickDirectory: () => desktopIpc.pickDirectory(),
+  getNotificationPrefs: () => desktopIpc.getNotificationPrefs(),
+  setNotificationPrefs: (prefs, keepRunningInTray) =>
+    desktopIpc.setNotificationPrefs(prefs, keepRunningInTray),
+  setAttentionBadge: (count) => desktopIpc.setAttentionBadge(count),
 };
 
 export interface CreateCockpitStoreOptions {
@@ -299,6 +328,8 @@ function createInitialState(): CockpitState {
     deviceGrants: [],
     localStatus: null,
     sidecarStatus: null,
+    notificationPrefs: null,
+    keepRunningInTray: true,
     toast: null,
   };
 }
@@ -1219,6 +1250,7 @@ export function createCockpitStore(
           actions.refreshProviderUsage("agy").catch(() => null),
           actions.refreshWorkspaceMetadata(),
           actions.refreshDeviceGrants().catch(() => {}),
+          actions.refreshNotificationPrefs().catch(() => null),
         ]);
 
         const wsId = state.activeWorkspaceId;
@@ -1526,10 +1558,45 @@ export function createCockpitStore(
       });
     },
 
+    async refreshNotificationPrefs(): Promise<DesktopPrefsResponse | null> {
+      if (!transport.isTauri()) return null;
+      return runOperation("prefs:notifications", async () => {
+        const res = await transport.getNotificationPrefs();
+        setState((prev) => ({
+          ...prev,
+          notificationPrefs: res.prefs,
+          keepRunningInTray: res.keepRunningInTray,
+        }));
+        return res;
+      });
+    },
+
+    async saveNotificationPrefs(
+      prefs: NotificationPrefs,
+      keepRunningInTray?: boolean,
+    ): Promise<DesktopPrefsResponse> {
+      return runOperation("prefs:notifications", async () => {
+        const res = await transport.setNotificationPrefs(
+          prefs,
+          keepRunningInTray,
+        );
+        setState((prev) => ({
+          ...prev,
+          notificationPrefs: res.prefs,
+          keepRunningInTray: res.keepRunningInTray,
+        }));
+        return res;
+      });
+    },
+
+    async syncAttentionBadge(count: number): Promise<void> {
+      if (!transport.isTauri()) return;
+      await transport.setAttentionBadge(count).catch(() => {});
+    },
+
     async refreshOperationalLists(workspaceId?: string): Promise<void> {
       if (!transport.isTauri()) return;
-      const filterId =
-        workspaceId && workspaceId !== "local" ? workspaceId : undefined;
+      const filterId = workspaceId ?? undefined;
       await runOperation("refresh:ops", async () => {
         const [approvals, automations, runs] = await Promise.all([
           transport.listApprovals(filterId).catch(() => []),
@@ -1543,6 +1610,161 @@ export function createCockpitStore(
           runs,
         }));
       });
+    },
+
+    async triggerAutomation(
+      workspaceId: string,
+      scheduleId: string,
+    ): Promise<{ readonly run: ScheduledJobRun; readonly threadId: string | null }> {
+      return runOperation(`automation:trigger:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{
+          run: ScheduledJobRun;
+          threadId: string | null;
+        }>("automation.trigger", { workspaceId, scheduleId });
+        actions.showToast("Automation triggered");
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        if (res.threadId) {
+          void actions.refreshThreads(workspaceId).catch(() => {});
+        }
+        return res;
+      });
+    },
+
+    async pauseAutomation(
+      workspaceId: string,
+      scheduleId: string,
+      expectedVersion: number,
+      reason?: string,
+    ): Promise<ScheduledJob> {
+      return runOperation(`automation:pause:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{ schedule: ScheduledJob }>(
+          "automation.pause",
+          {
+            workspaceId,
+            scheduleId,
+            expectedVersion,
+            ...(reason ? { reason } : {}),
+          },
+        );
+        setState((prev) => ({
+          ...prev,
+          automations: prev.automations.map((item) =>
+            item.workspaceId === workspaceId &&
+            item.schedule.id === scheduleId
+              ? { ...item, schedule: res.schedule }
+              : item,
+          ),
+        }));
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        return res.schedule;
+      });
+    },
+
+    async resumeAutomation(
+      workspaceId: string,
+      scheduleId: string,
+      expectedVersion: number,
+    ): Promise<ScheduledJob> {
+      return runOperation(`automation:resume:${scheduleId}`, async () => {
+        const res = await transport.threadRpc<{ schedule: ScheduledJob }>(
+          "automation.resume",
+          { workspaceId, scheduleId, expectedVersion },
+        );
+        setState((prev) => ({
+          ...prev,
+          automations: prev.automations.map((item) =>
+            item.workspaceId === workspaceId &&
+            item.schedule.id === scheduleId
+              ? { ...item, schedule: res.schedule }
+              : item,
+          ),
+        }));
+        await actions
+          .refreshOperationalLists(state.activeWorkspaceId ?? workspaceId)
+          .catch(() => {});
+        return res.schedule;
+      });
+    },
+
+    async jumpToAutomationThread(
+      threadId: string,
+      workspaceId?: string,
+    ): Promise<void> {
+      const prevWs = state.activeWorkspaceId;
+      const targetWs =
+        workspaceId ??
+        state.threadsById[threadId]?.workspaceConnectionId ??
+        prevWs ??
+        "local";
+      const prevThreadId = prevWs ? state.activeThreadIdByWorkspace[prevWs] : null;
+      if (prevThreadId && prevThreadId !== threadId) {
+        void actions.flushDraft(prevThreadId);
+        void actions.flushScrollOffset(prevThreadId);
+      }
+      if (prevWs !== targetWs) {
+        actions.clearSearch();
+      }
+      setState((prev) => ({
+        ...prev,
+        activeWorkspaceId: targetWs,
+        activeInlineView: "threads",
+        activeThreadIdByWorkspace: {
+          ...prev.activeThreadIdByWorkspace,
+          [targetWs]: threadId,
+        },
+      }));
+      if (transport.isTauri() && prevWs !== targetWs) {
+        await Promise.allSettled([
+          actions.refreshThreads(targetWs),
+          actions.refreshOperationalLists(targetWs),
+        ]);
+      }
+      await actions.selectThread(threadId);
+    },
+
+    async handleNotificationClicked(
+      payload: NotificationClickedPayload,
+    ): Promise<void> {
+      const targetWs = payload.workspaceId ?? undefined;
+      if (payload.threadId) {
+        await actions.jumpToAutomationThread(payload.threadId, targetWs);
+        return;
+      }
+      if (targetWs && targetWs !== state.activeWorkspaceId) {
+        await actions.selectWorkspace(targetWs);
+      }
+      if (
+        payload.view === "approvals" ||
+        payload.view === "automations" ||
+        payload.view === "settings" ||
+        payload.view === "threads"
+      ) {
+        actions.setInlineView(payload.view);
+      }
+    },
+
+    async handleTrayAction(payload: TrayActionPayload): Promise<void> {
+      if (payload.action === "approvals") {
+        actions.setInlineView("approvals");
+        return;
+      }
+      if (payload.action === "new_thread") {
+        actions.setInlineView("threads");
+        const wsId =
+          state.activeWorkspaceId ?? state.workspaceOrder[0] ?? "local";
+        const firstHealthy = state.providerOrder.find(
+          (id) => state.providerHealthById[id]?.available !== false,
+        );
+        const providerId = firstHealthy ?? state.providerOrder[0];
+        await actions.createThread({
+          workspaceConnectionId: wsId,
+          ...(providerId ? { providerId } : {}),
+        });
+      }
     },
 
     async refreshThreads(workspaceConnectionId?: string): Promise<void> {
@@ -2363,11 +2585,7 @@ export function createCockpitStore(
               });
             } catch (err) {
               await Promise.allSettled([
-                actions.refreshOperationalLists(
-                  workspaceId !== "local"
-                    ? workspaceId
-                    : (state.activeWorkspaceId ?? undefined),
-                ),
+                actions.refreshOperationalLists(workspaceId),
                 actions.loadThread(params.threadId),
               ]);
               throw err;
