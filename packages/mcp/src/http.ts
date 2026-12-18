@@ -1,6 +1,8 @@
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import {
+  ExternalToolPort,
   filterPermissionsByEnabledApps,
+  type ExternalToolDescriptor,
   type ExternalToolService,
 } from "@owneverything/contracts";
 import {
@@ -17,7 +19,13 @@ import {
   HYBRID_META_TOOL_NAMES,
   type ToolDisclosureMode,
 } from "./hybrid.ts";
-import { createAgentMcpServer, type ReadOnlyPlatform } from "./server.ts";
+import {
+  createAgentMcpServer,
+  resolveMcpCatalogVersion,
+  type ReadOnlyPlatform,
+} from "./server.ts";
+
+export const MCP_CATALOG_VERSION_HEADER = "X-OwnEverything-Catalog-Version";
 
 /** The same bound as `/api/actions` (ADR 0039). */
 export const MCP_HTTP_MAX_BODY_BYTES = 64 * 1024;
@@ -107,12 +115,26 @@ export interface HttpServerOptions {
   audit?: (line: string) => void;
   /** Default tool disclosure mode (ADR 0077); can be overridden per request via `?tools=all|hybrid`. */
   toolDisclosure?: ToolDisclosureMode;
+  /** Default action metadata inclusion on tool definitions; can be overridden per request via `?meta=1` or `?includeMeta=1`. */
+  includeActionMeta?: boolean;
 }
 
 function parseToolDisclosureParam(url: string): ToolDisclosureMode | undefined {
   try {
     const raw = new URL(url).searchParams.get("tools");
     if (raw === "auto" || raw === "hybrid" || raw === "all") return raw;
+  } catch {
+    // Ignore malformed URLs; default mode applies.
+  }
+  return undefined;
+}
+
+function parseIncludeActionMetaParam(url: string): boolean | undefined {
+  try {
+    const params = new URL(url).searchParams;
+    const raw = params.get("meta") ?? params.get("includeMeta");
+    if (raw === "1" || raw === "true") return true;
+    if (raw === "0" || raw === "false") return false;
   } catch {
     // Ignore malformed URLs; default mode applies.
   }
@@ -303,6 +325,32 @@ export async function handleMcpHttpRequest(
   }
   const toolDisclosure =
     parseToolDisclosureParam(request.url) ?? options.toolDisclosure;
+  const includeActionMeta =
+    parseIncludeActionMetaParam(request.url) ?? options.includeActionMeta;
+  const baseExternalTools =
+    workspace.externalTools ?? workspace.platform.ports?.get(ExternalToolPort);
+  let cachedEnabledTools: Promise<ExternalToolDescriptor[]> | null = null;
+  const requestExternalTools: ExternalToolService | undefined = baseExternalTools
+    ? {
+        ...baseExternalTools,
+        listEnabledTools(db, orgId) {
+          if (!cachedEnabledTools) {
+            cachedEnabledTools = baseExternalTools.listEnabledTools(db, orgId);
+          }
+          return cachedEnabledTools;
+        },
+      }
+    : undefined;
+  const catalogVersion =
+    request.method === "POST"
+      ? await resolveMcpCatalogVersion(workspace.platform, principal, {
+          enabledApps,
+          db: workspace.platform.db,
+          ...(requestExternalTools
+            ? { externalTools: requestExternalTools }
+            : {}),
+        })
+      : null;
   const handler = createMcpHandler(
     () =>
       createAgentMcpServer(workspace.platform, principal, {
@@ -313,8 +361,9 @@ export async function handleMcpHttpRequest(
         enabledApps,
         db: workspace.platform.db,
         ...(toolDisclosure ? { toolDisclosure } : {}),
-        ...(workspace.externalTools
-          ? { externalTools: workspace.externalTools }
+        ...(includeActionMeta !== undefined ? { includeActionMeta } : {}),
+        ...(requestExternalTools
+          ? { externalTools: requestExternalTools }
           : {}),
       }),
     {
@@ -338,6 +387,9 @@ export async function handleMcpHttpRequest(
   try {
     const response = await handler.fetch(effectiveRequest);
     response.headers.set("Cache-Control", "no-store");
+    if (catalogVersion) {
+      response.headers.set(MCP_CATALOG_VERSION_HEADER, catalogVersion);
+    }
     return response;
   } finally {
     await handler.close();

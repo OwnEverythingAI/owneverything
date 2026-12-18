@@ -95,6 +95,26 @@ export interface ServerOptions {
    * Hybrid mode (ADR 0077). Actions marked `agent.alwaysLoad` are always kept.
    */
   directActions?: readonly string[];
+  /**
+   * When true, attaches `_meta["owneverything/action"]` on every tool and
+   * `_meta["owneverything/catalogVersion"]` on `tools/list`. Defaults to `false`.
+   */
+  includeActionMeta?: boolean;
+}
+
+export type DesktopActionRiskTier =
+  | "read"
+  | "internal_write"
+  | "external_effect"
+  | "destructive"
+  | "admin";
+
+export interface McpActionMeta {
+  canonicalName: string;
+  riskTier: DesktopActionRiskTier;
+  mutation: boolean;
+  destructive: boolean;
+  external: boolean;
 }
 
 const readAnnotations = {
@@ -120,6 +140,95 @@ const externalWriteAnnotations = {
 
 const DESTRUCTIVE_ACTION_PATTERN =
   /\.(delete|remove|archive|revoke|disconnect|cancel|reject|approve|batchApprove|bulkUpdate|restore)$/;
+
+const EXTERNAL_DESTRUCTIVE_VERBS = new Set([
+  "delete",
+  "remove",
+  "archive",
+  "revoke",
+  "disconnect",
+  "cancel",
+  "destroy",
+  "purge",
+]);
+
+function isDestructiveExternalTool(tool: ExternalToolDescriptor): boolean {
+  if (tool.riskTier === "read") return false;
+  if (DESTRUCTIVE_ACTION_PATTERN.test(tool.canonicalName)) return true;
+  const tokens = tool.toolName
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  return tokens.some((token) => EXTERNAL_DESTRUCTIVE_VERBS.has(token));
+}
+
+function actionMetaForNative(
+  action: ReturnType<ActionRegistry["describe"]>[number],
+): McpActionMeta {
+  if (!action.mutation) {
+    return {
+      canonicalName: action.name,
+      riskTier: "read",
+      mutation: false,
+      destructive: false,
+      external: false,
+    };
+  }
+  const destructive = DESTRUCTIVE_ACTION_PATTERN.test(action.name);
+  let riskTier: DesktopActionRiskTier;
+  if (action.riskTier === "admin") {
+    riskTier = "admin";
+  } else if (action.riskTier === "external_effect") {
+    riskTier = "external_effect";
+  } else {
+    riskTier = destructive ? "destructive" : "internal_write";
+  }
+  return {
+    canonicalName: action.name,
+    riskTier,
+    mutation: true,
+    destructive,
+    external: false,
+  };
+}
+
+function actionMetaForExternal(tool: ExternalToolDescriptor): McpActionMeta {
+  if (tool.riskTier === "read") {
+    return {
+      canonicalName: tool.canonicalName,
+      riskTier: "read",
+      mutation: false,
+      destructive: false,
+      external: true,
+    };
+  }
+  const destructive = isDestructiveExternalTool(tool);
+  return {
+    canonicalName: tool.canonicalName,
+    riskTier: destructive ? "destructive" : "external_effect",
+    mutation: true,
+    destructive,
+    external: true,
+  };
+}
+
+function computeCatalogVersion(
+  actions: readonly ReturnType<ActionRegistry["describe"]>[number][],
+  externalDescriptors: readonly ExternalToolDescriptor[],
+): string {
+  const entries = [
+    ...actions.map((action) => ({
+      toolName: toMcpToolName(action.name),
+      ...actionMetaForNative(action),
+    })),
+    ...externalDescriptors.map((tool) => ({
+      toolName: tool.mcpName,
+      ...actionMetaForExternal(tool),
+    })),
+  ].sort((a, b) => a.canonicalName.localeCompare(b.canonicalName));
+  return shortHash(JSON.stringify(entries));
+}
 
 function annotationsForAction(
   action: ReturnType<ActionRegistry["describe"]>[number],
@@ -276,11 +385,19 @@ const ALWAYS_LOAD_META = { "anthropic/alwaysLoad": true } as const;
 
 function toMcpTool(
   action: ReturnType<ActionRegistry["describe"]>[number],
+  includeActionMeta = false,
 ): Tool {
   const toolName = toMcpToolName(action.name);
   const schema = leanSchema(objectSchema(action.name, action.inputSchema));
   const annotations = annotationsForAction(action);
-  const meta = action.agent.alwaysLoad ? { _meta: ALWAYS_LOAD_META } : {};
+  const baseMeta = action.agent.alwaysLoad ? ALWAYS_LOAD_META : undefined;
+  const metaRecord = includeActionMeta
+    ? {
+        ...(baseMeta ?? {}),
+        "owneverything/action": actionMetaForNative(action),
+      }
+    : baseMeta;
+  const meta = metaRecord ? { _meta: metaRecord } : {};
   if (!action.mutation)
     return {
       name: toolName,
@@ -315,14 +432,21 @@ function toMcpTool(
   };
 }
 
-function toExternalMcpTool(tool: ExternalToolDescriptor): Tool {
+function toExternalMcpTool(
+  tool: ExternalToolDescriptor,
+  includeActionMeta = false,
+): Tool {
   const schema = objectSchema(tool.canonicalName, tool.inputSchema);
+  const meta = includeActionMeta
+    ? { _meta: { "owneverything/action": actionMetaForExternal(tool) } }
+    : {};
   if (tool.riskTier === "read") {
     return {
       name: tool.mcpName,
       description: tool.description,
       inputSchema: schema,
       annotations: externalReadAnnotations,
+      ...meta,
     };
   }
   const { $schema, ...input } = schema as Record<string, unknown>;
@@ -346,14 +470,16 @@ function toExternalMcpTool(tool: ExternalToolDescriptor): Tool {
       additionalProperties: false,
     }),
     annotations: externalWriteAnnotations,
+    ...meta,
   };
 }
 
 function mapToMcpTools(
   actions: readonly ReturnType<ActionRegistry["describe"]>[number][],
+  includeActionMeta = false,
 ): Tool[] {
   buildToolNameMap(actions);
-  return actions.map(toMcpTool);
+  return actions.map((action) => toMcpTool(action, includeActionMeta));
 }
 
 /**
@@ -520,6 +646,119 @@ export function serverInstructions(
   ].join("\n\n");
 }
 
+function resolveScopedActionsForPrincipal(
+  platform: ReadOnlyPlatform,
+  principal: Principal,
+  enabledApps?: readonly string[],
+): {
+  isPersonalAi: boolean;
+  toolToAction: Map<string, string>;
+  callableAll: ReturnType<ActionRegistry["describe"]>;
+  scopedActions: ReturnType<ActionRegistry["describe"]>;
+} {
+  const personalAi =
+    principal.actor.kind === "user" ? principal.actor.personalAi : undefined;
+  const isPersonalAi = principal.actor.kind === "user" && Boolean(personalAi);
+  const isAgent = principal.actor.kind === "agent";
+  if (!isAgent && !isPersonalAi)
+    throw new Error(
+      "The MCP server serves an agent principal or Personal AI Connection only",
+    );
+  const callableAll = isPersonalAi
+    ? personalAiCallableActions(platform.actions)
+    : agentActions(platform.actions).filter(
+        (action) => !principal.managedAgent || action.managedAgentCallable,
+      );
+  const toolToAction = buildToolNameMap(callableAll);
+  const scopedActions = isPersonalAi
+    ? personalAiCallableActionsForPrincipal(
+        platform.actions,
+        principal,
+        enabledApps,
+      )
+    : agentCallableActionsForPrincipal(
+        platform.actions,
+        principal,
+        enabledApps,
+      );
+  return { isPersonalAi, toolToAction, callableAll, scopedActions };
+}
+
+async function discoverPermittedExternalDescriptors(params: {
+  externalTools: ExternalToolService | undefined;
+  externalDb: unknown;
+  principal: Principal;
+  isPersonalAi: boolean;
+  toolToAction: ReadonlyMap<string, string>;
+}): Promise<ExternalToolDescriptor[]> {
+  if (!params.externalTools) return [];
+  const discovered = await params.externalTools.listEnabledTools(
+    params.externalDb,
+    params.principal.organizationId,
+  );
+  const descriptors: ExternalToolDescriptor[] = [];
+  const usedNames = new Set<string>(HYBRID_META_TOOL_SET);
+  const canReadExternal = params.principal.permissions.includes(CONNECTION_READ);
+  const canWriteExternal =
+    params.principal.permissions.includes(CONNECTION_MANAGE) &&
+    (!params.principal.allowedActions ||
+      params.principal.allowedActions.includes(EXTERNAL_TOOL_INVOKE_ACTION));
+  const autonomyPolicy =
+    params.principal.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY;
+  for (const tool of discovered) {
+    if (tool.requiresReconfirmation === true) continue;
+    const isRead = tool.riskTier === "read";
+    if (isRead) {
+      if (!canReadExternal) continue;
+    } else {
+      if (!canWriteExternal) continue;
+      if (!params.isPersonalAi) {
+        const decision = resolveExternalToolAutonomyDecision(
+          autonomyPolicy,
+          { name: EXTERNAL_TOOL_INVOKE_ACTION, riskTier: tool.riskTier },
+          tool.canonicalName,
+          tool,
+        );
+        if (decision === "deny") continue;
+      }
+    }
+    if (
+      usedNames.has(tool.mcpName) ||
+      params.toolToAction.has(tool.mcpName) ||
+      params.toolToAction.has(tool.canonicalName)
+    ) {
+      continue;
+    }
+    usedNames.add(tool.mcpName);
+    descriptors.push(tool);
+  }
+  return descriptors;
+}
+
+/**
+ * Computes the deterministic catalog version hash for a principal's permitted
+ * native and external MCP tools. Matches `_meta["owneverything/catalogVersion"]`.
+ */
+export async function resolveMcpCatalogVersion(
+  platform: ReadOnlyPlatform,
+  principal: Principal,
+  options: Pick<ServerOptions, "enabledApps" | "externalTools" | "db"> = {},
+): Promise<string> {
+  const { isPersonalAi, toolToAction, scopedActions } =
+    resolveScopedActionsForPrincipal(platform, principal, options.enabledApps);
+  const externalTools =
+    options.externalTools ?? platform.ports?.get(ExternalToolPort);
+  const externalDb = options.db ?? platform.db;
+  const descriptors = await discoverPermittedExternalDescriptors({
+    externalTools,
+    externalDb,
+    principal,
+    isPersonalAi,
+    toolToAction,
+  });
+  return computeCatalogVersion(scopedActions, descriptors);
+}
+
 /**
  * Builds an MCP server for one fixed agent principal (ADRs 0016 and 0039).
  * Read actions and mutations marked `agentInvocable` become tools; each call
@@ -533,14 +772,10 @@ export function createAgentMcpServer(
   principal: Principal,
   options: ServerOptions = {},
 ): McpServer {
+  const { isPersonalAi, toolToAction, callableAll, scopedActions } =
+    resolveScopedActionsForPrincipal(platform, principal, options.enabledApps);
   const personalAi =
     principal.actor.kind === "user" ? principal.actor.personalAi : undefined;
-  const isPersonalAi = principal.actor.kind === "user" && Boolean(personalAi);
-  const isAgent = principal.actor.kind === "agent";
-  if (!isAgent && !isPersonalAi)
-    throw new Error(
-      "The MCP server serves an agent principal or Personal AI Connection only",
-    );
   const actorAgentId = principal.actor.kind === "agent" ? principal.actor.id : null;
   const runId =
     principal.actor.kind === "agent" ? (principal.actor.runId ?? null) : null;
@@ -568,27 +803,11 @@ export function createAgentMcpServer(
       }),
     );
 
-  const callableAll = isPersonalAi
-    ? personalAiCallableActions(platform.actions)
-    : agentActions(platform.actions).filter(
-        (action) => !principal.managedAgent || action.managedAgentCallable,
-      );
-  const toolToAction = buildToolNameMap(callableAll);
   const actionByCanonicalName = new Map(
     callableAll.map((action) => [action.name, action]),
   );
-  const scopedActions = isPersonalAi
-    ? personalAiCallableActionsForPrincipal(
-        platform.actions,
-        principal,
-        options.enabledApps,
-      )
-    : agentCallableActionsForPrincipal(
-        platform.actions,
-        principal,
-        options.enabledApps,
-      );
-  const tools = mapToMcpTools(scopedActions);
+  const includeActionMeta = options.includeActionMeta === true;
+  const tools = mapToMcpTools(scopedActions, includeActionMeta);
   const toolsByCanonicalName = new Map<string, Tool>(
     scopedActions.map((action, index) => [action.name, tools[index]!]),
   );
@@ -653,51 +872,17 @@ export function createAgentMcpServer(
     tools: Tool[];
     byMcpName: Map<string, Tool>;
   }> {
-    if (!externalTools) {
-      return { descriptors: [], tools: [], byMcpName: new Map() };
-    }
-    const discovered = await externalTools.listEnabledTools(
+    const descriptors = await discoverPermittedExternalDescriptors({
+      externalTools,
       externalDb,
-      principal.organizationId,
-    );
-    const descriptors: ExternalToolDescriptor[] = [];
+      principal,
+      isPersonalAi,
+      toolToAction,
+    });
     const extTools: Tool[] = [];
     const byMcpName = new Map<string, Tool>();
-    const usedNames = new Set<string>(HYBRID_META_TOOL_SET);
-    const canReadExternal = principal.permissions.includes(CONNECTION_READ);
-    const canWriteExternal =
-      principal.permissions.includes(CONNECTION_MANAGE) &&
-      (!principal.allowedActions ||
-        principal.allowedActions.includes(EXTERNAL_TOOL_INVOKE_ACTION));
-    const autonomyPolicy =
-      principal.autonomyPolicy ?? DEFAULT_AGENT_AUTONOMY_POLICY;
-    for (const tool of discovered) {
-      if (tool.requiresReconfirmation === true) continue;
-      const isRead = tool.riskTier === "read";
-      if (isRead) {
-        if (!canReadExternal) continue;
-      } else {
-        if (!canWriteExternal) continue;
-        if (!isPersonalAi) {
-          const decision = resolveExternalToolAutonomyDecision(
-            autonomyPolicy,
-            { name: EXTERNAL_TOOL_INVOKE_ACTION, riskTier: tool.riskTier },
-            tool.canonicalName,
-            tool,
-          );
-          if (decision === "deny") continue;
-        }
-      }
-      if (
-        usedNames.has(tool.mcpName) ||
-        toolToAction.has(tool.mcpName) ||
-        toolToAction.has(tool.canonicalName)
-      ) {
-        continue;
-      }
-      usedNames.add(tool.mcpName);
-      const mcpTool = toExternalMcpTool(tool);
-      descriptors.push(tool);
+    for (const tool of descriptors) {
+      const mcpTool = toExternalMcpTool(tool, includeActionMeta);
       extTools.push(mcpTool);
       byMcpName.set(tool.mcpName, mcpTool);
     }
@@ -874,7 +1059,12 @@ export function createAgentMcpServer(
   server.server.registerCapabilities({ tools: {} });
   server.server.setRequestHandler("tools/list", async () => {
     if (isHybrid) {
-      const catalog = await buildFullHybridCatalog();
+      const ext = await listPermittedExternalTools();
+      const extEntries = buildExternalCatalogEntries(
+        ext.descriptors,
+        ext.byMcpName,
+      );
+      const catalog = [...nativeCatalogEntries, ...extEntries];
       const hasSafeWrites = catalog.some(
         (entry) => entry.callVia === HYBRID_META_TOOL_NAMES.run,
       );
@@ -887,11 +1077,49 @@ export function createAgentMcpServer(
         hasDestructiveWrites,
         availableApps,
       });
-      return { tools: [...metaTools, ...directNativeTools] };
+      return {
+        tools: [...metaTools, ...directNativeTools],
+        ...(includeActionMeta
+          ? {
+              _meta: {
+                "owneverything/catalogVersion": computeCatalogVersion(
+                  scopedActions,
+                  ext.descriptors,
+                ),
+              },
+            }
+          : {}),
+      };
     }
-    if (!externalTools) return { tools };
+    if (!externalTools) {
+      return {
+        tools,
+        ...(includeActionMeta
+          ? {
+              _meta: {
+                "owneverything/catalogVersion": computeCatalogVersion(
+                  scopedActions,
+                  [],
+                ),
+              },
+            }
+          : {}),
+      };
+    }
     const ext = await listPermittedExternalTools();
-    return { tools: [...tools, ...ext.tools] };
+    return {
+      tools: [...tools, ...ext.tools],
+      ...(includeActionMeta
+        ? {
+            _meta: {
+              "owneverything/catalogVersion": computeCatalogVersion(
+                scopedActions,
+                ext.descriptors,
+              ),
+            },
+          }
+        : {}),
+    };
   });
   server.server.setRequestHandler(
     "tools/call",
