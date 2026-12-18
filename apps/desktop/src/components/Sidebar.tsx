@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { isAttentionThread } from "../store/cockpitStore.ts";
-import type {
-  InlineView,
-  LocalModeStatus,
-  ThreadSummary,
-  WorkspaceConnection,
-  WorkspaceSummary,
+import {
+  hasCodePanelCapability,
+  hasFolderGrant,
+  type InlineView,
+  type LocalModeStatus,
+  type ThreadSummary,
+  type WorkspaceConnection,
+  type WorkspaceSummary,
 } from "../types.ts";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
 
@@ -360,6 +362,23 @@ export function Sidebar({
                         />
                       </span>
                       <span className="tt">{thread.title}</span>
+                      {hasCodePanelCapability(thread) ? (
+                        <span
+                          className="gl"
+                          title="Code execution & Git"
+                          aria-label="Code execution"
+                        >
+                          <CockpitIcon name="branch" size={12} />
+                        </span>
+                      ) : hasFolderGrant(thread) ? (
+                        <span
+                          className="gl"
+                          title="Granted folder"
+                          aria-label="Granted folder"
+                        >
+                          <CockpitIcon name="folder" size={12} />
+                        </span>
+                      ) : null}
                       {isRunning ? (
                         <span className="spin" aria-label="Running" />
                       ) : isUncertain ? (

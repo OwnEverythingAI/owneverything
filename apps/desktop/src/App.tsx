@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
 import { AutomationsView } from "./components/AutomationsView.tsx";
 import { ContextRail } from "./components/ContextRail.tsx";
@@ -231,6 +237,12 @@ export function App() {
     void cockpitStore.syncAttentionBadge(totalAttentionCount);
   }, [inTauri, totalAttentionCount]);
 
+  const handleRefreshGit = useCallback(() => {
+    if (activeThreadId) {
+      void cockpitStore.refreshThreadGit(activeThreadId);
+    }
+  }, [activeThreadId]);
+
   const pendingApprovalsCount = useMemo(() => {
     const threadPending = activeThreads.reduce(
       (sum, t) => sum + (t.pendingInteractionCount ?? 0),
@@ -434,6 +446,7 @@ export function App() {
               const created = await cockpitStore.createThread({
                 workspaceConnectionId: activeWorkspaceId,
                 ...(providerId ? { providerId } : {}),
+                ...(opts?.model ? { model: opts.model } : {}),
                 ...(opts?.capabilityProfile
                   ? { capabilityProfile: opts.capabilityProfile }
                   : {}),
@@ -449,24 +462,27 @@ export function App() {
                   threadId: created.id,
                   text: opts.initialText,
                   ...(opts.providerId ? { providerId: opts.providerId } : {}),
+                  ...(opts.model ? { model: opts.model } : {}),
                   ...(opts.attachments ? { attachments: opts.attachments } : {}),
                 });
               }
             }}
-            onSendTurn={async (text, providerId, attachments) => {
+            onSendTurn={async (text, providerId, attachments, model) => {
               if (!activeThread) return;
               await cockpitStore.sendTurn({
                 threadId: activeThread.id,
                 text,
                 ...(providerId ? { providerId } : {}),
+                ...(model ? { model } : {}),
                 ...(attachments ? { attachments } : {}),
               });
             }}
-            onEnqueueFollowUp={async (text, attachments) => {
+            onEnqueueFollowUp={async (text, attachments, modelOverride) => {
               if (!activeThread) return;
               await cockpitStore.enqueueFollowUp({
                 threadId: activeThread.id,
                 text,
+                ...(modelOverride ? { modelOverride } : {}),
                 ...(attachments ? { attachments } : {}),
               });
             }}
@@ -542,6 +558,19 @@ export function App() {
                 recordId: rec.recordId,
               });
             }}
+            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onInspectGitRepo={(folderPath) =>
+              cockpitStore.inspectGitRepo(folderPath)
+            }
+            onUpdateThreadEnvironment={(params) => {
+              if (!activeThread) return Promise.resolve();
+              return cockpitStore
+                .updateThreadEnvironment({
+                  threadId: activeThread.id,
+                  ...params,
+                })
+                .then(() => {});
+            }}
             onViewAutomations={() => {
               setSubNavIndex(0);
               cockpitStore.setInlineView("automations");
@@ -566,6 +595,61 @@ export function App() {
                 ? (state.interactionsByThread[activeThread.id] ?? [])
                 : []
             }
+            gitStatus={
+              activeThread
+                ? (state.gitStatusByThread[activeThread.id] ?? null)
+                : null
+            }
+            gitDiff={
+              activeThread
+                ? (state.gitDiffByThread[activeThread.id] ?? null)
+                : null
+            }
+            gitBusy={
+              activeThread
+                ? (state.operationsByKey[`git:thread:${activeThread.id}`]?.busy ??
+                    false)
+                : false
+            }
+            gitError={
+              activeThread
+                ? (state.operationsByKey[`git:thread:${activeThread.id}`]
+                    ?.error ?? null)
+                : null
+            }
+            onRefreshGit={handleRefreshGit}
+            onStageFile={async (filePath) => {
+              if (activeThread) {
+                await cockpitStore.stageThreadFiles(activeThread.id, [filePath]);
+              }
+            }}
+            onUnstageFile={async (filePath) => {
+              if (activeThread) {
+                await cockpitStore.unstageThreadFiles(activeThread.id, [
+                  filePath,
+                ]);
+              }
+            }}
+            onRevertFile={async (filePath, includeUntracked) => {
+              if (activeThread) {
+                await cockpitStore.revertThreadFile(
+                  activeThread.id,
+                  filePath,
+                  includeUntracked,
+                );
+              }
+            }}
+            onInspectWorktree={() => {
+              if (!activeThread) {
+                throw new Error("No active thread");
+              }
+              return cockpitStore.inspectThreadWorktree(activeThread.id);
+            }}
+            onRemoveWorktree={async (force) => {
+              if (activeThread) {
+                await cockpitStore.removeThreadWorktree(activeThread.id, force);
+              }
+            }}
             onOpenRecord={(rec) => {
               void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
                 module: rec.module,
@@ -648,7 +732,9 @@ export function App() {
               cockpitStore.forceRefreshConnections()
             }
             onRetrySidecar={() => cockpitStore.retrySidecar()}
-            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onAddGrantedFolder={async () => {
+              await cockpitStore.addGrantedFolder();
+            }}
             onRemoveGrantedFolder={(p) =>
               cockpitStore.removeGrantedFolder(p)
             }
@@ -675,6 +761,13 @@ export function App() {
             }
             onSaveNotificationPrefs={(prefs, keepRunningInTray) =>
               cockpitStore.saveNotificationPrefs(prefs, keepRunningInTray)
+            }
+            byokCredentials={state.byokCredentials}
+            onSaveByokCredential={(providerId, apiKey) =>
+              cockpitStore.saveByokCredential(providerId, apiKey)
+            }
+            onDeleteByokCredential={(providerId) =>
+              cockpitStore.removeByokCredential(providerId)
             }
           />
         </section>

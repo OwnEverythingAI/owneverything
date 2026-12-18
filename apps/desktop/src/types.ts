@@ -309,6 +309,21 @@ export interface ActiveTurnsPayload {
   readonly keepAwakeActive: boolean;
 }
 
+export type ByokProviderId = "anthropic" | "openai" | "google";
+
+export interface ByokCredentialStatus {
+  readonly providerId: ByokProviderId | string;
+  readonly configured: boolean;
+  readonly keyHint: string | null;
+}
+
+export interface DriverModelOption {
+  readonly id: string;
+  readonly provider: string;
+  readonly label: string;
+  readonly ready: boolean;
+}
+
 export interface DriverCapabilities {
   readonly id: string;
   readonly displayName: string;
@@ -319,6 +334,7 @@ export interface DriverCapabilities {
   readonly steerWhileRunning: boolean;
   readonly compaction: boolean;
   readonly supportsMcpHttp: boolean;
+  readonly models?: readonly DriverModelOption[];
 }
 
 export type TurnStatus =
@@ -595,11 +611,82 @@ export interface OperationState {
 
 export type InlineView = "threads" | "approvals" | "automations" | "settings";
 
+export interface DiffLineEntry {
+  readonly kind: "context" | "add" | "del";
+  readonly content: string;
+  readonly oldLine?: number | null;
+  readonly newLine?: number | null;
+}
+
+export interface DiffHunkEntry {
+  readonly header: string;
+  readonly oldStart?: number;
+  readonly oldLines?: number;
+  readonly newStart?: number;
+  readonly newLines?: number;
+  readonly lines: readonly DiffLineEntry[];
+}
+
 export interface DiffFileEntry {
   readonly path: string;
   readonly additions: number;
   readonly deletions: number;
-  readonly hunks: readonly string[];
+  readonly binary?: boolean;
+  readonly hunks: readonly (DiffHunkEntry | string)[];
+}
+
+export interface GitRepoInspection {
+  readonly isGitRepo: boolean;
+  readonly repoRoot: string | null;
+  readonly currentBranch: string | null;
+  readonly headSha: string | null;
+  readonly isDetached: boolean;
+  readonly dirtyFileCount: number;
+  readonly branches: readonly string[];
+}
+
+export interface GitStatusFile {
+  readonly path: string;
+  readonly indexStatus: string;
+  readonly worktreeStatus: string;
+  readonly staged: boolean;
+  readonly unstaged: boolean;
+  readonly untracked: boolean;
+  readonly additions: number;
+  readonly deletions: number;
+}
+
+export interface GitStatusResult {
+  readonly isGitRepo: boolean;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string | null;
+  readonly branch: string | null;
+  readonly headSha: string | null;
+  readonly isDetached: boolean;
+  readonly isWorktree: boolean;
+  readonly files: readonly GitStatusFile[];
+  readonly truncated: boolean;
+}
+
+export interface GitDiffResult {
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+  readonly files: readonly DiffFileEntry[];
+  readonly truncated: boolean;
+  readonly totalBytes: number;
+}
+
+export interface WorktreeInspection {
+  readonly owned: boolean;
+  readonly exists: boolean;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string | null;
+  readonly branchName: string | null;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly unmergedCommitCount: number;
+  readonly safeToRemove: boolean;
+  readonly warnings: readonly string[];
 }
 
 export function hasFolderGrant(
@@ -617,9 +704,13 @@ export function hasCodePanelCapability(
   thread: ThreadSummary | null | undefined,
 ): boolean {
   if (!thread) return false;
+  if (thread.executionPolicy.capabilityProfile !== "code-execution") {
+    return false;
+  }
   return (
-    thread.executionPolicy.capabilityProfile === "code-execution" &&
-    thread.environmentKind === "git-worktree"
+    thread.environmentKind === "git-worktree" ||
+    (thread.environmentKind === "granted-folder" &&
+      Boolean(thread.environmentConfig["isGitRepo"]))
   );
 }
 

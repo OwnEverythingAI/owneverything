@@ -7,8 +7,15 @@ import type {
   ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
+  ByokCredentialStatus,
+  ByokProviderId,
+  CapabilityProfile,
   CliProbeResult,
   DesktopPrefsResponse,
+  EnvironmentKind,
+  GitDiffResult,
+  GitRepoInspection,
+  GitStatusResult,
   LocalModeStatus,
   MigrateLocalToCloudInput,
   MigrateLocalToCloudResponse,
@@ -24,9 +31,12 @@ import type {
   SidecarStatusEvent,
   ThreadAttachment,
   ThreadSearchHit,
+  ThreadSnapshot,
   ThreadStreamEvent,
+  ThreadSummary,
   ThreadViewState,
   TrayActionPayload,
+  WorktreeInspection,
   WorkspaceRouteTarget,
   WorkspaceSummary,
   WorkspaceSyncStateEvent,
@@ -73,7 +83,10 @@ export type DesktopCommandName =
   | "desktop_thread_rpc"
   | "desktop_get_notification_prefs"
   | "desktop_set_notification_prefs"
-  | "desktop_set_attention_badge";
+  | "desktop_set_attention_badge"
+  | "desktop_list_byok_credentials"
+  | "desktop_set_byok_credential"
+  | "desktop_delete_byok_credential";
 
 export interface TauriChannelHandle {
   readonly id: number;
@@ -409,6 +422,106 @@ export const desktopIpc = {
 
   setAttentionBadge(count: number): Promise<void> {
     return invokeDesktop<void>("desktop_set_attention_badge", { count });
+  },
+
+  listByokCredentials(): Promise<ByokCredentialStatus[]> {
+    return invokeDesktop<ByokCredentialStatus[]>("desktop_list_byok_credentials");
+  },
+
+  setByokCredential(
+    providerId: ByokProviderId,
+    apiKey: string,
+  ): Promise<ByokCredentialStatus> {
+    return invokeDesktop<ByokCredentialStatus>("desktop_set_byok_credential", {
+      providerId,
+      apiKey,
+    });
+  },
+
+  deleteByokCredential(providerId: ByokProviderId): Promise<void> {
+    return invokeDesktop<void>("desktop_delete_byok_credential", {
+      providerId,
+    });
+  },
+
+  inspectGitRepo(folderPath: string): Promise<GitRepoInspection> {
+    return desktopThreadRpc<GitRepoInspection>("git.inspectRepo", {
+      folderPath,
+    });
+  },
+
+  threadGitStatus(threadId: string): Promise<GitStatusResult> {
+    return desktopThreadRpc<GitStatusResult>("thread.gitStatus", { threadId });
+  },
+
+  threadGitDiff(params: {
+    readonly threadId: string;
+    readonly scope?: "all" | "staged" | "unstaged";
+    readonly filePath?: string;
+  }): Promise<GitDiffResult> {
+    return desktopThreadRpc<GitDiffResult>("thread.gitDiff", params);
+  },
+
+  threadGitStage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly ok: boolean }> {
+    return desktopThreadRpc<{ readonly ok: boolean }>("thread.gitStage", params);
+  },
+
+  threadGitUnstage(params: {
+    readonly threadId: string;
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+  }): Promise<{ readonly ok: boolean }> {
+    return desktopThreadRpc<{ readonly ok: boolean }>(
+      "thread.gitUnstage",
+      params,
+    );
+  },
+
+  threadGitRevertFile(params: {
+    readonly threadId: string;
+    readonly filePath: string;
+    readonly includeUntracked?: boolean;
+  }): Promise<{ readonly ok: boolean }> {
+    return desktopThreadRpc<{ readonly ok: boolean }>(
+      "thread.gitRevertFile",
+      params,
+    );
+  },
+
+  inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+    return desktopThreadRpc<WorktreeInspection>("thread.worktree.inspect", {
+      threadId,
+    });
+  },
+
+  removeThreadWorktree(params: {
+    readonly threadId: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly ok: boolean; readonly thread?: ThreadSummary }> {
+    return desktopThreadRpc<{
+      readonly ok: boolean;
+      readonly thread?: ThreadSummary;
+    }>("thread.worktree.remove", params);
+  },
+
+  updateThreadEnvironment(params: {
+    readonly threadId: string;
+    readonly capabilityProfile: CapabilityProfile;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation?: boolean;
+  }): Promise<{
+    readonly thread: ThreadSummary;
+    readonly snapshot?: ThreadSnapshot;
+  }> {
+    return desktopThreadRpc<{
+      readonly thread: ThreadSummary;
+      readonly snapshot?: ThreadSnapshot;
+    }>("thread.updateEnvironment", params);
   },
 
   listApprovals(workspaceId?: string): Promise<ApprovalWithWorkspace[]> {

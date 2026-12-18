@@ -173,6 +173,17 @@ function makeMockTransport(
       keepRunningInTray,
     }),
     setAttentionBadge: async () => {},
+    listByokCredentials: async () => [
+      { providerId: "anthropic", configured: false, keyHint: null },
+      { providerId: "openai", configured: false, keyHint: null },
+      { providerId: "google", configured: false, keyHint: null },
+    ],
+    setByokCredential: async (providerId, apiKey) => ({
+      providerId,
+      configured: true,
+      keyHint: `...${apiKey.slice(-4)}`,
+    }),
+    deleteByokCredential: async () => {},
     ...overrides,
   };
 }
@@ -2640,6 +2651,354 @@ describe("cockpitStore", () => {
       assert.equal(store.getSnapshot().approvals.length, 0);
       assert.equal(store.getSnapshot().automations.length, 0);
       assert.equal(store.getSnapshot().runs.length, 0);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Phase 5: hasCodePanelCapability is strictly gated to code-execution git-worktree or git granted-folder", () => {
+    const base = makeThread();
+    assert.equal(hasCodePanelCapability(base), false);
+
+    const folderRead = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "folder-read" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderRead), false);
+
+    const folderWrite = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "folder-write" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(folderWrite), false);
+
+    const nonGitCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/notes", isGitRepo: false },
+    });
+    assert.equal(hasCodePanelCapability(nonGitCode), false);
+
+    const gitFolderCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "granted-folder",
+      environmentConfig: { folderPath: "/repo", isGitRepo: true },
+    });
+    assert.equal(hasCodePanelCapability(gitFolderCode), true);
+
+    const worktreeCode = makeThread({
+      executionPolicy: { ...base.executionPolicy, capabilityProfile: "code-execution" },
+      environmentKind: "git-worktree",
+      environmentConfig: { repoPath: "/repo", worktreePath: "/repo/.wt" },
+    });
+    assert.equal(hasCodePanelCapability(worktreeCode), true);
+  });
+
+  it("Phase 5: BYOK Keychain save/remove updates credentials + probes without retaining raw secrets", async () => {
+    let anthropicConfigured = false;
+    let probeCount = 0;
+    let listCount = 0;
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const transport = makeMockTransport(
+      async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "provider.probe") {
+          probeCount += 1;
+          return [
+            {
+              providerId: "byok",
+              available: anthropicConfigured,
+              version: "byok-1",
+              reason: anthropicConfigured ? undefined : "No BYOK API key configured",
+              checkedAt: "2026-12-18T12:00:00Z",
+            },
+          ];
+        }
+        if (method === "provider.list") {
+          listCount += 1;
+          return [
+            {
+              id: "byok",
+              displayName: "BYOK API",
+              supportedProfiles: ["business"],
+              streaming: true,
+              durableResume: false,
+              cooperativeInterrupt: true,
+              steerWhileRunning: false,
+              compaction: false,
+              supportsMcpHttp: false,
+              models: [
+                {
+                  id: "anthropic:claude-sonnet-4-5",
+                  label: "Claude Sonnet 4.5",
+                  provider: "anthropic",
+                  ready: anthropicConfigured,
+                },
+              ],
+            },
+          ];
+        }
+        if (method === "connection.list") return { connections: [] };
+        if (method === "workspace.list") return [];
+        if (method === "thread.list") return [];
+        if (method === "folder.list") return [];
+        return {};
+      },
+      {
+        listByokCredentials: async () => [
+          {
+            providerId: "anthropic",
+            configured: anthropicConfigured,
+            keyHint: anthropicConfigured ? "...9999" : null,
+          },
+          { providerId: "openai", configured: false, keyHint: null },
+          { providerId: "google", configured: false, keyHint: null },
+        ],
+        setByokCredential: async (providerId, apiKey) => {
+          anthropicConfigured = true;
+          return {
+            providerId,
+            configured: true,
+            keyHint: `...${apiKey.slice(-4)}`,
+          };
+        },
+        deleteByokCredential: async () => {
+          anthropicConfigured = false;
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.initialize();
+      const probesBefore = probeCount;
+      const listsBefore = listCount;
+
+      const secret = "sk-ant-secret-token-9999";
+      await store.saveByokCredential("anthropic", secret);
+      const afterSave = store.getSnapshot();
+      assert.equal(
+        afterSave.byokCredentials.find((c) => c.providerId === "anthropic")?.configured,
+        true,
+      );
+      assert.equal(
+        afterSave.byokCredentials.find((c) => c.providerId === "anthropic")?.keyHint,
+        "...9999",
+      );
+      assert.equal(JSON.stringify(afterSave).includes(secret), false);
+      assert.equal(probeCount > probesBefore, true);
+      assert.equal(listCount > listsBefore, true);
+
+      await store.removeByokCredential("anthropic");
+      const afterDelete = store.getSnapshot();
+      assert.equal(
+        afterDelete.byokCredentials.find((c) => c.providerId === "anthropic")?.configured,
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("Phase 5: updateThreadEnvironment, git actions, worktree inspection/removal, and BYOK model propagation", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const baseThread = makeThread({
+      id: "th_env",
+      providerId: "byok",
+      model: "anthropic:claude-sonnet-4-5",
+    });
+    const escalatedThread = makeThread({
+      id: "th_env",
+      providerId: "codex",
+      executionPolicy: {
+        ...baseThread.executionPolicy,
+        capabilityProfile: "code-execution",
+      },
+      environmentKind: "git-worktree",
+      environmentConfig: {
+        repoPath: "/Users/jack/repo",
+        worktreePath: "/Users/jack/repo/.wt",
+        branchName: "feat/phase5",
+        baseRef: "main",
+      },
+    });
+    let currentThread = baseThread;
+
+    const transport = makeMockTransport(async (method, params) => {
+      rpcCalls.push({ method, params });
+      if (method === "connection.list") return { connections: [] };
+      if (method === "workspace.list") {
+        return [{ id: "ws_north", label: "Northstar", workspaceId: "w_1", pairedAt: "2026-12-18" }];
+      }
+      if (method === "thread.list") return [currentThread];
+      if (method === "thread.subscribe") {
+        return {
+          subscriptionId: "sub_1",
+          snapshot: makeSnapshot(currentThread),
+          events: [],
+          gapDetected: false,
+        };
+      }
+      if (method === "thread.updateEnvironment") {
+        currentThread = escalatedThread;
+        return { thread: currentThread };
+      }
+      if (method === "thread.get") return { snapshot: makeSnapshot(currentThread) };
+      if (method === "thread.gitStatus") {
+        return {
+          isGitRepo: true,
+          repoRoot: "/Users/jack/repo",
+          worktreePath: "/Users/jack/repo/.wt",
+          branch: "feat/phase5",
+          headSha: "abc1234",
+          isDetached: false,
+          isWorktree: true,
+          truncated: false,
+          files: [
+            {
+              path: "src/app.ts",
+              indexStatus: " ",
+              worktreeStatus: "M",
+              staged: false,
+              unstaged: true,
+              untracked: false,
+              additions: 2,
+              deletions: 1,
+            },
+          ],
+        };
+      }
+      if (method === "thread.gitDiff") {
+        return {
+          branch: "feat/phase5",
+          worktreePath: "/Users/jack/repo/.wt",
+          truncated: false,
+          totalBytes: 128,
+          files: [
+            {
+              path: "src/app.ts",
+              added: 2,
+              removed: 1,
+              hunks: [
+                {
+                  header: "@@ -1,2 +1,3 @@",
+                  oldStart: 1,
+                  oldLines: 2,
+                  newStart: 1,
+                  newLines: 3,
+                  lines: [
+                    { kind: "context", content: "const x = 1;", oldLine: 1, newLine: 1 },
+                    { kind: "del", content: "old();", oldLine: 2, newLine: null },
+                    { kind: "add", content: "new1();", oldLine: null, newLine: 2 },
+                    { kind: "add", content: "new2();", oldLine: null, newLine: 3 },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      }
+      if (
+        method === "thread.gitStage" ||
+        method === "thread.gitUnstage" ||
+        method === "thread.gitRevertFile"
+      ) {
+        return { ok: true };
+      }
+      if (method === "thread.worktree.inspect") {
+        return {
+          owned: true,
+          exists: true,
+          repoRoot: "/Users/jack/repo",
+          worktreePath: "/Users/jack/repo/.wt",
+          branchName: "feat/phase5",
+          dirtyCount: 1,
+          untrackedCount: 0,
+          unmergedCommitCount: 1,
+          safeToRemove: false,
+          warnings: ["Worktree has uncommitted changes"],
+        };
+      }
+      if (method === "thread.worktree.remove") {
+        currentThread = baseThread;
+        return { removed: true, thread: baseThread };
+      }
+      if (method === "thread.create") {
+        const created = makeThread({
+          id: "th_byok_new",
+          providerId: String(params["providerId"] ?? "byok"),
+          model: typeof params["model"] === "string" ? params["model"] : null,
+        });
+        return {
+          thread: created,
+          snapshot: makeSnapshot(created),
+        };
+      }
+      if (method === "thread.sendTurn") {
+        return { turnId: "turn_1", userEvent: { seq: 1 } };
+      }
+      if (method === "provider.list") return [];
+      if (method === "provider.probe") return [];
+      if (method === "folder.list") return ["/Users/jack/repo"];
+      return {};
+    });
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.initialize();
+
+      const updated = await store.updateThreadEnvironment({
+        threadId: "th_env",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: {
+          folderPath: "/Users/jack/repo",
+          branchName: "feat/phase5",
+          baseRef: "main",
+        },
+        confirmEscalation: true,
+      });
+      assert.equal(hasCodePanelCapability(updated), true);
+      assert.equal(store.getSnapshot().contextRailOpenByThread["th_env"], true);
+
+      await store.refreshThreadGit("th_env");
+      assert.equal(store.getSnapshot().gitStatusByThread["th_env"]?.branch, "feat/phase5");
+      assert.equal(store.getSnapshot().gitDiffByThread["th_env"]?.files[0]?.path, "src/app.ts");
+
+      await store.stageThreadFiles("th_env", ["src/app.ts"]);
+      await store.unstageThreadFiles("th_env", ["src/app.ts"]);
+      await store.revertThreadFile("th_env", "src/app.ts", true);
+      const revertCall = rpcCalls.find((c) => c.method === "thread.gitRevertFile");
+      assert.deepEqual(revertCall?.params, {
+        threadId: "th_env",
+        filePath: "src/app.ts",
+        includeUntracked: true,
+      });
+
+      const wt = await store.inspectThreadWorktree("th_env");
+      assert.equal(wt.dirtyCount, 1);
+      assert.equal(wt.safeToRemove, false);
+      await store.removeThreadWorktree("th_env", true);
+      assert.equal(store.getSnapshot().gitStatusByThread["th_env"], null);
+
+      const created = await store.createThread({
+        workspaceConnectionId: "ws_north",
+        providerId: "byok",
+        model: "anthropic:claude-sonnet-4-5",
+      });
+      assert.equal(created.model, "anthropic:claude-sonnet-4-5");
+      await store.sendTurn({
+        threadId: created.id,
+        text: "Draft an account brief",
+        providerId: "byok",
+        model: "anthropic:claude-sonnet-4-5",
+      });
+      const createCall = rpcCalls.find((c) => c.method === "thread.create");
+      const sendCall = rpcCalls.find((c) => c.method === "thread.sendTurn");
+      assert.equal(createCall?.params["model"], "anthropic:claude-sonnet-4-5");
+      assert.equal(sendCall?.params["model"], "anthropic:claude-sonnet-4-5");
     } finally {
       store._disposeTimers();
     }

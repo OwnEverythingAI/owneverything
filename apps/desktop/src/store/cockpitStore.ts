@@ -4,6 +4,8 @@ import {
   hasCodePanelCapability,
   type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
+  type ByokCredentialStatus,
+  type ByokProviderId,
   type CapabilityProfile,
   type CliProbeResult,
   type DesktopPrefsResponse,
@@ -11,6 +13,9 @@ import {
   type DriverCapabilities,
   type DriverHealth,
   type EnvironmentKind,
+  type GitDiffResult,
+  type GitRepoInspection,
+  type GitStatusResult,
   type InlineView,
   type LocalModeStatus,
   type NotificationClickedPayload,
@@ -42,6 +47,7 @@ import {
   type ThreadViewState,
   type ToolExecution,
   type TrayActionPayload,
+  type WorktreeInspection,
   type WorkspaceConnection,
   type WorkspaceRouteTarget,
   type WorkspaceSummary,
@@ -246,6 +252,9 @@ export interface CockpitState {
   readonly grantedFolders: readonly string[];
   readonly cliProbes: readonly CliProbeResult[];
   readonly providerOverrides: ProviderOverridesMap;
+  readonly byokCredentials: readonly ByokCredentialStatus[];
+  readonly gitStatusByThread: Readonly<Record<string, GitStatusResult | null>>;
+  readonly gitDiffByThread: Readonly<Record<string, GitDiffResult | null>>;
   readonly deviceGrants: readonly DeviceExecutionGrant[];
   readonly localStatus: LocalModeStatus | null;
   readonly sidecarStatus: SidecarStatusEvent | null;
@@ -297,6 +306,12 @@ export interface CockpitTransport {
     keepRunningInTray?: boolean,
   ): Promise<DesktopPrefsResponse>;
   setAttentionBadge(count: number): Promise<void>;
+  listByokCredentials(): Promise<ByokCredentialStatus[]>;
+  setByokCredential(
+    providerId: ByokProviderId,
+    apiKey: string,
+  ): Promise<ByokCredentialStatus>;
+  deleteByokCredential(providerId: ByokProviderId): Promise<void>;
 }
 
 const defaultTransport: CockpitTransport = {
@@ -330,6 +345,11 @@ const defaultTransport: CockpitTransport = {
   setNotificationPrefs: (prefs, keepRunningInTray) =>
     desktopIpc.setNotificationPrefs(prefs, keepRunningInTray),
   setAttentionBadge: (count) => desktopIpc.setAttentionBadge(count),
+  listByokCredentials: () => desktopIpc.listByokCredentials(),
+  setByokCredential: (providerId, apiKey) =>
+    desktopIpc.setByokCredential(providerId, apiKey),
+  deleteByokCredential: (providerId) =>
+    desktopIpc.deleteByokCredential(providerId),
 };
 
 export interface CreateCockpitStoreOptions {
@@ -381,6 +401,9 @@ function createInitialState(): CockpitState {
     grantedFolders: [],
     cliProbes: [],
     providerOverrides: {},
+    byokCredentials: [],
+    gitStatusByThread: {},
+    gitDiffByThread: {},
     deviceGrants: [],
     localStatus: null,
     sidecarStatus: null,
@@ -1331,6 +1354,7 @@ export function createCockpitStore(
           actions.refreshWorkspaceMetadata(),
           actions.refreshDeviceGrants().catch(() => {}),
           actions.refreshNotificationPrefs().catch(() => null),
+          actions.refreshByokCredentials().catch(() => []),
         ]);
 
         const wsId = state.activeWorkspaceId;
@@ -3134,12 +3158,13 @@ export function createCockpitStore(
       });
     },
 
-    async addGrantedFolder(): Promise<void> {
-      await runOperation("folders", async () => {
+    async addGrantedFolder(): Promise<string | null> {
+      return runOperation("folders", async () => {
         const picked = await transport.pickDirectory();
-        if (!picked) return;
+        if (!picked) return null;
         const updated = await transport.addGrantedFolder(picked);
         setState((prev) => ({ ...prev, grantedFolders: updated }));
+        return picked;
       });
     },
 
@@ -3148,6 +3173,247 @@ export function createCockpitStore(
         const updated = await transport.removeGrantedFolder(folderPath);
         setState((prev) => ({ ...prev, grantedFolders: updated }));
       });
+    },
+
+    async refreshByokCredentials(): Promise<ByokCredentialStatus[]> {
+      if (!transport.isTauri()) return [];
+      return runOperation("byok:list", async () => {
+        const list = await transport.listByokCredentials();
+        setState((prev) => ({ ...prev, byokCredentials: list }));
+        return list;
+      });
+    },
+
+    async saveByokCredential(
+      providerId: ByokProviderId,
+      apiKey: string,
+    ): Promise<ByokCredentialStatus> {
+      return runOperation(`byok:${providerId}`, async () => {
+        const saved = await transport.setByokCredential(providerId, apiKey);
+        await Promise.allSettled([
+          actions.refreshByokCredentials(),
+          actions.probeProviders(),
+          actions.refreshProviders(),
+        ]);
+        return saved;
+      });
+    },
+
+    async removeByokCredential(providerId: ByokProviderId): Promise<void> {
+      await runOperation(`byok:${providerId}`, async () => {
+        await transport.deleteByokCredential(providerId);
+        await Promise.allSettled([
+          actions.refreshByokCredentials(),
+          actions.probeProviders(),
+          actions.refreshProviders(),
+        ]);
+      });
+    },
+
+    async inspectGitRepo(folderPath: string): Promise<GitRepoInspection> {
+      return runOperation("git:inspectRepo", async () =>
+        transport.threadRpc<GitRepoInspection>("git.inspectRepo", {
+          folderPath,
+        }),
+      );
+    },
+
+    async updateThreadEnvironment(params: {
+      readonly threadId: string;
+      readonly capabilityProfile: CapabilityProfile;
+      readonly environmentKind: EnvironmentKind;
+      readonly environmentConfig?: Record<string, unknown>;
+      readonly confirmEscalation?: boolean;
+    }): Promise<ThreadSummary> {
+      return runOperation(
+        `thread:env:${params.threadId}`,
+        async () => {
+          const res = await transport.threadRpc<{
+            thread: ThreadSummary;
+            snapshot?: ThreadSnapshot;
+          }>("thread.updateEnvironment", {
+            threadId: params.threadId,
+            capabilityProfile: params.capabilityProfile,
+            environmentKind: params.environmentKind,
+            ...(params.environmentConfig
+              ? { environmentConfig: params.environmentConfig }
+              : {}),
+            ...(params.confirmEscalation !== undefined
+              ? { confirmEscalation: params.confirmEscalation }
+              : {}),
+          });
+          setState((prev) => {
+            let next = res.snapshot
+              ? applySnapshotToState(prev, res.snapshot)
+              : {
+                  ...prev,
+                  threadsById: {
+                    ...prev.threadsById,
+                    [params.threadId]: res.thread,
+                  },
+                };
+            const codeEligible = hasCodePanelCapability(res.thread);
+            next = {
+              ...next,
+              contextRailOpenByThread: {
+                ...next.contextRailOpenByThread,
+                [params.threadId]: codeEligible
+                  ? true
+                  : Boolean(next.contextRailOpenByThread[params.threadId]),
+              },
+              ...(!codeEligible
+                ? {
+                    gitStatusByThread: {
+                      ...next.gitStatusByThread,
+                      [params.threadId]: null,
+                    },
+                    gitDiffByThread: {
+                      ...next.gitDiffByThread,
+                      [params.threadId]: null,
+                    },
+                  }
+                : {}),
+            };
+            return next;
+          });
+          return res.thread;
+        },
+        { threadId: params.threadId },
+      );
+    },
+
+    async refreshThreadGit(
+      threadId: string,
+      scope: "all" | "staged" | "unstaged" = "all",
+    ): Promise<{ readonly status: GitStatusResult; readonly diff: GitDiffResult } | null> {
+      if (!transport.isTauri()) return null;
+      const thread = state.threadsById[threadId];
+      if (!hasCodePanelCapability(thread)) {
+        return null;
+      }
+      return runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          const [status, diff] = await Promise.all([
+            transport.threadRpc<GitStatusResult>("thread.gitStatus", {
+              threadId,
+            }),
+            transport.threadRpc<GitDiffResult>("thread.gitDiff", {
+              threadId,
+              scope,
+            }),
+          ]);
+          setState((prev) => ({
+            ...prev,
+            gitStatusByThread: {
+              ...prev.gitStatusByThread,
+              [threadId]: status,
+            },
+            gitDiffByThread: {
+              ...prev.gitDiffByThread,
+              [threadId]: diff,
+            },
+          }));
+          return { status, diff };
+        },
+        { threadId },
+      );
+    },
+
+    async stageThreadFiles(
+      threadId: string,
+      filePaths?: readonly string[],
+      all?: boolean,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitStage", {
+            threadId,
+            ...(filePaths ? { filePaths } : {}),
+            ...(all !== undefined ? { all } : {}),
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async unstageThreadFiles(
+      threadId: string,
+      filePaths?: readonly string[],
+      all?: boolean,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitUnstage", {
+            threadId,
+            ...(filePaths ? { filePaths } : {}),
+            ...(all !== undefined ? { all } : {}),
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async revertThreadFile(
+      threadId: string,
+      filePath: string,
+      includeUntracked = false,
+    ): Promise<void> {
+      await runOperation(
+        `git:thread:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.gitRevertFile", {
+            threadId,
+            filePath,
+            includeUntracked,
+          });
+          await actions.refreshThreadGit(threadId);
+        },
+        { threadId },
+      );
+    },
+
+    async inspectThreadWorktree(threadId: string): Promise<WorktreeInspection> {
+      return runOperation(
+        `git:worktree:${threadId}`,
+        async () =>
+          transport.threadRpc<WorktreeInspection>("thread.worktree.inspect", {
+            threadId,
+          }),
+        { threadId },
+      );
+    },
+
+    async removeThreadWorktree(
+      threadId: string,
+      force = false,
+    ): Promise<void> {
+      await runOperation(
+        `git:worktree:${threadId}`,
+        async () => {
+          await transport.threadRpc("thread.worktree.remove", {
+            threadId,
+            force,
+          });
+          await actions.loadThread(threadId);
+          setState((prev) => ({
+            ...prev,
+            gitStatusByThread: {
+              ...prev.gitStatusByThread,
+              [threadId]: null,
+            },
+            gitDiffByThread: {
+              ...prev.gitDiffByThread,
+              [threadId]: null,
+            },
+          }));
+        },
+        { threadId },
+      );
     },
 
     async saveProviderOverrides(

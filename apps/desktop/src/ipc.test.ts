@@ -132,6 +132,28 @@ describe("Cockpit IPC isolation boundary", () => {
         true,
       );
       await desktopIpc.setAttentionBadge(3);
+      await desktopIpc.listByokCredentials();
+      await desktopIpc.setByokCredential("anthropic", "sk-ant-test-123456");
+      await desktopIpc.deleteByokCredential("anthropic");
+      await desktopIpc.inspectGitRepo("/Users/example/repo");
+      await desktopIpc.threadGitStatus("th_1");
+      await desktopIpc.threadGitDiff({ threadId: "th_1", scope: "all" });
+      await desktopIpc.threadGitStage({ threadId: "th_1", filePaths: ["a.ts"] });
+      await desktopIpc.threadGitUnstage({ threadId: "th_1", filePaths: ["a.ts"] });
+      await desktopIpc.threadGitRevertFile({
+        threadId: "th_1",
+        filePath: "a.ts",
+        includeUntracked: false,
+      });
+      await desktopIpc.inspectThreadWorktree("th_1");
+      await desktopIpc.removeThreadWorktree({ threadId: "th_1", force: false });
+      await desktopIpc.updateThreadEnvironment({
+        threadId: "th_1",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: "/Users/example/repo" },
+        confirmEscalation: true,
+      });
 
       let activeTurnsSeen = 0;
       const unlisten = await desktopIpc.listen<{ activeTurnsCount: number; keepAwakeActive: boolean }>(
@@ -195,6 +217,18 @@ describe("Cockpit IPC isolation boundary", () => {
           "desktop_get_notification_prefs",
           "desktop_set_notification_prefs",
           "desktop_set_attention_badge",
+          "desktop_list_byok_credentials",
+          "desktop_set_byok_credential",
+          "desktop_delete_byok_credential",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
           "plugin:event|listen",
           "plugin:event|unlisten",
           "plugin:event|listen",

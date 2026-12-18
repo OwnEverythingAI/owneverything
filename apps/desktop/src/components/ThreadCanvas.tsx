@@ -13,7 +13,9 @@ import {
   type CapabilityProfile,
   type DriverCapabilities,
   type DriverHealth,
+  type DriverModelOption,
   type EnvironmentKind,
+  type GitRepoInspection,
   type OperationState,
   type QueuedInput,
   type ThreadAttachment,
@@ -56,6 +58,7 @@ export interface ThreadCanvasProps {
     environmentKind?: EnvironmentKind;
     environmentConfig?: Record<string, unknown>;
     providerId?: string;
+    model?: string;
     initialText?: string;
     attachments?: readonly ThreadAttachment[];
   }) => Promise<void>;
@@ -63,11 +66,21 @@ export interface ThreadCanvasProps {
     text: string,
     providerId?: string,
     attachments?: readonly ThreadAttachment[],
+    model?: string,
   ) => Promise<void>;
   readonly onEnqueueFollowUp: (
     text: string,
     attachments?: readonly ThreadAttachment[],
+    modelOverride?: string,
   ) => Promise<void>;
+  readonly onAddGrantedFolder: () => Promise<string | null>;
+  readonly onInspectGitRepo: (folderPath: string) => Promise<GitRepoInspection>;
+  readonly onUpdateThreadEnvironment: (params: {
+    readonly capabilityProfile: CapabilityProfile;
+    readonly environmentKind: EnvironmentKind;
+    readonly environmentConfig?: Record<string, unknown>;
+    readonly confirmEscalation: boolean;
+  }) => Promise<void>;
   readonly onEditQueuedInput: (inputId: string, text: string) => Promise<void>;
   readonly onReorderQueuedInput: (orderedIds: readonly string[]) => Promise<void>;
   readonly onCancelQueuedInput: (inputId: string) => Promise<void>;
@@ -720,6 +733,9 @@ export function ThreadCanvas({
   onCreateThread,
   onSendTurn,
   onEnqueueFollowUp,
+  onAddGrantedFolder,
+  onInspectGitRepo,
+  onUpdateThreadEnvironment,
   onEditQueuedInput,
   onReorderQueuedInput,
   onCancelQueuedInput,
@@ -737,7 +753,24 @@ export function ThreadCanvas({
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
     thread?.providerId ?? providers[0]?.id ?? "codex",
   );
+  const [selectedModel, setSelectedModel] = useState<string | null>(
+    thread?.model ?? null,
+  );
   const [popMenu, setPopMenu] = useState<"model" | "attach" | null>(null);
+  const [envModalOpen, setEnvModalOpen] = useState(false);
+  const [envProfile, setEnvProfile] = useState<CapabilityProfile>("business");
+  const [envFolder, setEnvFolder] = useState<string>("");
+  const [envUseWorktree, setEnvUseWorktree] = useState<boolean>(true);
+  const [envBranchName, setEnvBranchName] = useState<string>("");
+  const [envBaseRef, setEnvBaseRef] = useState<string>("HEAD");
+  const [repoInspection, setRepoInspection] =
+    useState<GitRepoInspection | null>(null);
+  const [repoInspecting, setRepoInspecting] = useState(false);
+  const [repoInspectError, setRepoInspectError] = useState<string | null>(null);
+  const [pendingEscalationConfirm, setPendingEscalationConfirm] =
+    useState(false);
+  const [envBusy, setEnvBusy] = useState(false);
+  const [envError, setEnvError] = useState<string | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState<string>("");
   const [attachError, setAttachError] = useState<string | null>(null);
@@ -766,13 +799,19 @@ export function ThreadCanvas({
   }, [thread?.id]);
 
   useEffect(() => {
+    if (thread?.providerId) {
+      setSelectedProviderId(thread.providerId);
+    }
+    setSelectedModel(thread?.model ?? null);
+  }, [thread?.id, thread?.providerId, thread?.model]);
+
+  useEffect(() => {
+    if (thread?.providerId) return;
     const firstAvailable = providers.find(
       (p) => providerHealthById[p.id]?.available !== false,
     );
     const preferredId = firstAvailable?.id ?? providers[0]?.id;
-    if (thread?.providerId) {
-      setSelectedProviderId(thread.providerId);
-    } else if (preferredId) {
+    if (preferredId) {
       setSelectedProviderId((prev) => prev || preferredId);
     }
   }, [thread?.id, thread?.providerId, providers, providerHealthById]);
@@ -968,13 +1007,23 @@ export function ThreadCanvas({
       if (!thread) {
         await onCreateThread({
           providerId: activeProvider.id,
+          ...(selectedModel ? { model: selectedModel } : {}),
           initialText: text,
           ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
         });
       } else if (isRunning || thread.status === "waiting_interaction") {
-        await onEnqueueFollowUp(text, attachmentsToSend);
+        await onEnqueueFollowUp(
+          text,
+          attachmentsToSend,
+          selectedModel ?? undefined,
+        );
       } else {
-        await onSendTurn(text, activeProvider.id, attachmentsToSend);
+        await onSendTurn(
+          text,
+          activeProvider.id,
+          attachmentsToSend,
+          selectedModel ?? undefined,
+        );
       }
       setComposerValue((cur) => (cur === rawValue ? "" : cur));
     } catch {
@@ -982,15 +1031,21 @@ export function ThreadCanvas({
     }
   }
 
+  const effectiveProfile: CapabilityProfile =
+    thread?.executionPolicy.capabilityProfile ?? "business";
   const hasGrantedFolder = hasFolderGrant(thread);
+  const showCodeMetadata = hasCodePanelCapability(thread);
   const rawFolderPath =
-    hasGrantedFolder &&
-    typeof thread?.environmentConfig["folderPath"] === "string"
-      ? thread.environmentConfig["folderPath"]
-      : hasGrantedFolder &&
-          typeof thread?.environmentConfig["cwd"] === "string"
-        ? thread.environmentConfig["cwd"]
-        : null;
+    (hasGrantedFolder || showCodeMetadata) &&
+    typeof thread?.environmentConfig["repoDir"] === "string"
+      ? thread.environmentConfig["repoDir"]
+      : (hasGrantedFolder || showCodeMetadata) &&
+          typeof thread?.environmentConfig["folderPath"] === "string"
+        ? thread.environmentConfig["folderPath"]
+        : (hasGrantedFolder || showCodeMetadata) &&
+            typeof thread?.environmentConfig["cwd"] === "string"
+          ? thread.environmentConfig["cwd"]
+          : null;
   const folderName = rawFolderPath
     ? rawFolderPath.split("/").filter(Boolean).pop() ?? rawFolderPath
     : null;
@@ -998,11 +1053,229 @@ export function ThreadCanvas({
     ? getCapabilityBadgeLabel(thread.executionPolicy.capabilityProfile)
     : null;
 
-  const showCodeMetadata = hasCodePanelCapability(thread);
-  const branchName =
-    showCodeMetadata && typeof thread?.environmentConfig["branch"] === "string"
-      ? thread.environmentConfig["branch"]
-      : null;
+  const branchName = showCodeMetadata
+    ? typeof thread?.environmentConfig["branchName"] === "string"
+      ? thread.environmentConfig["branchName"]
+      : typeof thread?.environmentConfig["branch"] === "string"
+        ? thread.environmentConfig["branch"]
+        : null
+    : null;
+
+  function resolveProviderForProfile(profile: CapabilityProfile): string {
+    if (activeProvider.supportedProfiles.includes(profile)) {
+      return activeProvider.id;
+    }
+    const compatible =
+      providers.find(
+        (p) =>
+          p.supportedProfiles.includes(profile) &&
+          providerHealthById[p.id]?.available !== false,
+      ) ?? providers.find((p) => p.supportedProfiles.includes(profile));
+    return compatible?.id ?? activeProvider.id;
+  }
+
+  const activeModelOption: DriverModelOption | null =
+    (selectedModel
+      ? activeProvider.models?.find((m) => m.id === selectedModel)
+      : null) ?? null;
+
+  const PROFILE_RANK: Record<CapabilityProfile, number> = {
+    business: 0,
+    "folder-read": 1,
+    "folder-write": 2,
+    "code-execution": 3,
+  };
+
+  async function probeFolderForModal(folderPath: string) {
+    if (!folderPath) {
+      setRepoInspection(null);
+      setRepoInspectError(null);
+      return;
+    }
+    setRepoInspecting(true);
+    setRepoInspectError(null);
+    try {
+      const info = await onInspectGitRepo(folderPath);
+      setRepoInspection(info);
+      setEnvBaseRef(info.currentBranch ?? "HEAD");
+      if (!info.isGitRepo) {
+        setEnvUseWorktree(false);
+      }
+    } catch (err) {
+      setRepoInspection(null);
+      setRepoInspectError(
+        err instanceof Error ? err.message : "Failed to inspect folder",
+      );
+    } finally {
+      setRepoInspecting(false);
+    }
+  }
+
+  function openEnvironmentModal(presetProfile?: CapabilityProfile) {
+    const initialProfile =
+      presetProfile ?? thread?.executionPolicy.capabilityProfile ?? "business";
+    const initialFolder =
+      (typeof thread?.environmentConfig["repoDir"] === "string"
+        ? thread.environmentConfig["repoDir"]
+        : typeof thread?.environmentConfig["folderPath"] === "string"
+          ? thread.environmentConfig["folderPath"]
+          : typeof thread?.environmentConfig["cwd"] === "string"
+            ? thread.environmentConfig["cwd"]
+            : grantedFolders[0]) ?? "";
+    setEnvProfile(initialProfile);
+    setEnvFolder(initialFolder);
+    setEnvUseWorktree(
+      thread?.environmentKind === "git-worktree" ||
+        initialProfile === "code-execution",
+    );
+    setEnvBranchName("");
+    setEnvBaseRef("HEAD");
+    setPendingEscalationConfirm(false);
+    setEnvError(null);
+    setEnvModalOpen(true);
+    if (initialFolder && initialProfile !== "business") {
+      void probeFolderForModal(initialFolder);
+    } else {
+      setRepoInspection(null);
+      setRepoInspectError(null);
+    }
+  }
+
+  async function handleGrantFolderInline() {
+    setEnvError(null);
+    try {
+      const picked = await onAddGrantedFolder();
+      if (picked) {
+        setEnvFolder(picked);
+        if (envProfile === "business") {
+          setEnvProfile("folder-read");
+        }
+        void probeFolderForModal(picked);
+      }
+    } catch (err) {
+      setEnvError(
+        err instanceof Error ? err.message : "Failed to grant folder",
+      );
+    }
+  }
+
+  function computeEnvironmentSelection(): {
+    capabilityProfile: CapabilityProfile;
+    environmentKind: EnvironmentKind;
+    environmentConfig: Record<string, unknown>;
+  } {
+    if (envProfile === "business") {
+      return {
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+      };
+    }
+    if (
+      envProfile === "code-execution" &&
+      envUseWorktree &&
+      repoInspection?.isGitRepo
+    ) {
+      return {
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: {
+          cwd: envFolder,
+          repoDir: envFolder,
+          ...(envBranchName.trim()
+            ? { branchName: envBranchName.trim() }
+            : {}),
+          ...(envBaseRef.trim() ? { baseRef: envBaseRef.trim() } : {}),
+        },
+      };
+    }
+    return {
+      capabilityProfile: envProfile,
+      environmentKind: "granted-folder",
+      environmentConfig: {
+        cwd: envFolder,
+        folderPath: envFolder,
+      },
+    };
+  }
+
+  function requiresEscalationConfirmation(): boolean {
+    if (!thread) return false;
+    const curRank = PROFILE_RANK[thread.executionPolicy.capabilityProfile];
+    const nextRank = PROFILE_RANK[envProfile];
+    if (nextRank > curRank) return true;
+    if (envProfile !== "business") {
+      const curFolder =
+        typeof thread.environmentConfig["repoDir"] === "string"
+          ? thread.environmentConfig["repoDir"]
+          : typeof thread.environmentConfig["cwd"] === "string"
+            ? thread.environmentConfig["cwd"]
+            : "";
+      if (envFolder && envFolder !== curFolder) return true;
+      const nextKind = computeEnvironmentSelection().environmentKind;
+      if (nextKind !== thread.environmentKind) return true;
+    }
+    return false;
+  }
+
+  async function submitEnvironmentModal(confirmed = false) {
+    setEnvError(null);
+    if (envProfile !== "business" && !envFolder) {
+      setEnvError("Select or grant a local folder first.");
+      return;
+    }
+    const selection = computeEnvironmentSelection();
+
+    if (!thread) {
+      setEnvBusy(true);
+      try {
+        const chosenProviderId = resolveProviderForProfile(
+          selection.capabilityProfile,
+        );
+        const includeModel =
+          chosenProviderId === activeProvider.id ? selectedModel : null;
+        await onCreateThread({
+          capabilityProfile: selection.capabilityProfile,
+          environmentKind: selection.environmentKind,
+          environmentConfig: selection.environmentConfig,
+          providerId: chosenProviderId,
+          ...(includeModel ? { model: includeModel } : {}),
+        });
+        setEnvModalOpen(false);
+      } catch (err) {
+        setEnvError(
+          err instanceof Error ? err.message : "Failed to create thread",
+        );
+      } finally {
+        setEnvBusy(false);
+      }
+      return;
+    }
+
+    const needsConfirm = requiresEscalationConfirmation();
+    if (needsConfirm && !confirmed) {
+      setPendingEscalationConfirm(true);
+      return;
+    }
+
+    setEnvBusy(true);
+    try {
+      await onUpdateThreadEnvironment({
+        capabilityProfile: selection.capabilityProfile,
+        environmentKind: selection.environmentKind,
+        environmentConfig: selection.environmentConfig,
+        confirmEscalation: confirmed || needsConfirm,
+      });
+      setEnvModalOpen(false);
+      setPendingEscalationConfirm(false);
+    } catch (err) {
+      setEnvError(
+        err instanceof Error ? err.message : "Failed to update environment",
+      );
+    } finally {
+      setEnvBusy(false);
+    }
+  }
 
   return (
     <section className="main" aria-label="Conversation">
@@ -1546,7 +1819,11 @@ export function ThreadCanvas({
                 name={providerIconName(activeProvider.id)}
                 size={14}
               />
-              <span>{activeProvider.displayName}</span>
+              <span>
+                {activeModelOption
+                  ? `${activeProvider.displayName} · ${activeModelOption.label}`
+                  : activeProvider.displayName}
+              </span>
               {activeProviderHealth && !activeProviderHealth.available && (
                 <span className="prov-warn">Unavailable</span>
               )}
@@ -1604,19 +1881,109 @@ export function ThreadCanvas({
                 (prov) => {
                   const health = providerHealthById[prov.id];
                   const unavailable = health && !health.available;
+                  const profileSupported =
+                    prov.supportedProfiles.includes(effectiveProfile);
+                  const hasModels = Boolean(prov.models && prov.models.length > 0);
+                  if (hasModels && prov.models) {
+                    const grouped = new Map<string, DriverModelOption[]>();
+                    for (const m of prov.models) {
+                      const list = grouped.get(m.provider) ?? [];
+                      list.push(m);
+                      grouped.set(m.provider, list);
+                    }
+                    return (
+                      <div key={prov.id}>
+                        <div className="pdiv" />
+                        <div className="shead" style={{ padding: "4px 10px" }}>
+                          {prov.displayName}
+                          {!profileSupported
+                            ? " · workspace-only threads"
+                            : unavailable
+                              ? " · add key in Settings"
+                              : ""}
+                        </div>
+                        {Array.from(grouped.entries()).map(([groupName, models]) => (
+                          <div key={`${prov.id}:${groupName}`}>
+                            <div
+                              className="muted"
+                              style={{
+                                fontSize: 10.5,
+                                padding: "2px 10px",
+                                textTransform: "uppercase",
+                              }}
+                            >
+                              {groupName}
+                            </div>
+                            {models.map((m) => {
+                              const disabled = !profileSupported || !m.ready;
+                              const isSelected =
+                                activeProvider.id === prov.id &&
+                                selectedModel === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  className="pi"
+                                  role="menuitem"
+                                  disabled={disabled}
+                                  title={
+                                    !profileSupported
+                                      ? `${prov.displayName} only supports workspace-only threads`
+                                      : !m.ready
+                                        ? "Add API key in Settings"
+                                        : m.id
+                                  }
+                                  onClick={() => {
+                                    setSelectedProviderId(prov.id);
+                                    setSelectedModel(m.id);
+                                    setPopMenu(null);
+                                  }}
+                                >
+                                  <span style={{ color: "var(--muted)" }}>
+                                    <CockpitIcon
+                                      name={providerIconName(prov.id)}
+                                      size={14}
+                                    />
+                                  </span>
+                                  <span className="nm">
+                                    {m.label}
+                                    {!m.ready && (
+                                      <>
+                                        {" "}
+                                        <span className="sub">· no key</span>
+                                      </>
+                                    )}
+                                  </span>
+                                  {isSelected && (
+                                    <span className="ck">
+                                      <CockpitIcon name="check" size={13} />
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  }
                   return (
                     <button
                       key={prov.id}
                       type="button"
                       className="pi"
                       role="menuitem"
+                      disabled={!profileSupported}
                       title={
-                        health?.error ??
-                        health?.version ??
-                        `Capabilities: ${prov.supportedProfiles.join(", ")}`
+                        !profileSupported
+                          ? `${prov.displayName} does not support ${effectiveProfile}`
+                          : health?.error ??
+                            health?.version ??
+                            `Capabilities: ${prov.supportedProfiles.join(", ")}`
                       }
                       onClick={() => {
                         setSelectedProviderId(prov.id);
+                        setSelectedModel(null);
                         setPopMenu(null);
                       }}
                     >
@@ -1628,7 +1995,12 @@ export function ThreadCanvas({
                       </span>
                       <span className="nm">
                         {prov.displayName}
-                        {unavailable ? (
+                        {!profileSupported ? (
+                          <>
+                            {" "}
+                            <span className="sub">· unsupported</span>
+                          </>
+                        ) : unavailable ? (
                           <>
                             {" "}
                             <span className="sub">· unavailable</span>
@@ -1640,7 +2012,7 @@ export function ThreadCanvas({
                           </>
                         ) : null}
                       </span>
-                      {prov.id === activeProvider.id && (
+                      {prov.id === activeProvider.id && !selectedModel && (
                         <span className="ck">
                           <CockpitIcon name="check" size={13} />
                         </span>
@@ -1673,86 +2045,100 @@ export function ThreadCanvas({
                 </span>
                 <span className="nm">Attach file...</span>
               </button>
+              <button
+                type="button"
+                className="pi"
+                role="menuitem"
+                onClick={() => {
+                  setPopMenu(null);
+                  openEnvironmentModal();
+                }}
+              >
+                <span style={{ color: "var(--muted)" }}>
+                  <CockpitIcon name="folder" size={14} />
+                </span>
+                <span className="nm">
+                  {thread
+                    ? "Change thread environment…"
+                    : "Choose environment & folder…"}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="pi"
+                role="menuitem"
+                onClick={() => {
+                  setPopMenu(null);
+                  void onAddGrantedFolder().then((picked) => {
+                    if (picked) {
+                      openEnvironmentModal("folder-read");
+                      setEnvFolder(picked);
+                    }
+                  });
+                }}
+              >
+                <span style={{ color: "var(--muted)" }}>
+                  <CockpitIcon name="plus" size={14} />
+                </span>
+                <span className="nm">Grant folder…</span>
+              </button>
               <div className="pdiv" />
               {grantedFolders.length === 0 ? (
                 <div
                   className="pi"
                   style={{ color: "var(--faint)", cursor: "default" }}
                 >
-                  <span className="nm">Grant folders in Settings first</span>
+                  <span className="nm">No granted folders yet</span>
                 </div>
-              ) : (
-                grantedFolders.map((folder) => (
-                  <button
-                    key={folder}
-                    type="button"
-                    className="pi"
-                    role="menuitem"
-                    onClick={() => {
-                      setPopMenu(null);
-                      void onCreateThread({
-                        capabilityProfile: "folder-read",
-                        environmentKind: "granted-folder",
-                        environmentConfig: { cwd: folder, folderPath: folder },
-                        providerId: activeProvider.id,
-                      });
-                    }}
-                  >
-                    <span style={{ color: "var(--muted)" }}>
-                      <CockpitIcon name="folder" size={14} />
-                    </span>
-                    <span className="nm">
-                      New thread with{" "}
-                      {folder.split("/").filter(Boolean).pop() ?? folder}{" "}
-                      (read-only)
-                    </span>
-                  </button>
-                ))
-              )}
-              <div className="pdiv" />
-              {grantedFolders.length === 0 ? (
-                <button
-                  type="button"
-                  className="pi"
-                  role="menuitem"
-                  disabled
-                  title="Grant a folder in Settings to enable opt-in code threads"
-                >
-                  <span style={{ color: "var(--muted)" }}>
-                    <CockpitIcon name="branch" size={14} />
-                  </span>
-                  <span className="nm">
-                    Opt-in code thread (grant folder first)
-                  </span>
-                </button>
               ) : (
                 grantedFolders.map((folder) => {
                   const shortName =
                     folder.split("/").filter(Boolean).pop() ?? folder;
                   return (
-                    <button
-                      key={`code:${folder}`}
-                      type="button"
-                      className="pi"
-                      role="menuitem"
-                      title={`Start an opt-in code execution thread in ${folder}`}
-                      onClick={() => {
-                        setPopMenu(null);
-                        void onCreateThread({
-                          capabilityProfile: "code-execution",
-                          environmentKind: "git-worktree",
-                          environmentConfig: { cwd: folder },
-                          providerId: activeProvider.id,
-                        }).catch(() => {});
-                      }}
-                    >
-                      <span style={{ color: "var(--muted)" }}>
-                        <CockpitIcon name="branch" size={14} />
-                      </span>
-                      <span className="nm">
-                        Code thread · {shortName}
-                      </span>
-                    </button>
+                    <div key={folder}>
+                      <button
+                        type="button"
+                        className="pi"
+                        role="menuitem"
+                        onClick={() => {
+                          setPopMenu(null);
+                          void onCreateThread({
+                            capabilityProfile: "folder-read",
+                            environmentKind: "granted-folder",
+                            environmentConfig: {
+                              cwd: folder,
+                              folderPath: folder,
+                            },
+                            providerId: resolveProviderForProfile("folder-read"),
+                          });
+                        }}
+                      >
+                        <span style={{ color: "var(--muted)" }}>
+                          <CockpitIcon name="folder" size={14} />
+                        </span>
+                        <span className="nm">
+                          {shortName} (read-only)
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="pi"
+                        role="menuitem"
+                        onClick={() => {
+                          setPopMenu(null);
+                          openEnvironmentModal("code-execution");
+                          setEnvFolder(folder);
+                          void probeFolderForModal(folder);
+                        }}
+                      >
+                        <span style={{ color: "var(--muted)" }}>
+                          <CockpitIcon name="branch" size={14} />
+                        </span>
+                        <span className="nm">
+                          Code &amp; Worktree · {shortName}…
+                        </span>
+                      </button>
+                    </div>
                   );
                 })
               )}
@@ -1762,13 +2148,24 @@ export function ThreadCanvas({
 
         <div className="meta">
           <span>{workspaceName}</span>
-          {folderName && (
-            <span>
-              <CockpitIcon name="folder" size={12} />
-              {folderName}
-              {capabilityLabel ? ` (${capabilityLabel})` : ""}
-            </span>
-          )}
+          <button
+            type="button"
+            className="meta-env-btn"
+            title="Configure thread environment & local folder access"
+            onClick={() => openEnvironmentModal()}
+          >
+            {folderName ? (
+              <>
+                <CockpitIcon name="folder" size={12} />
+                <span>
+                  {folderName}
+                  {capabilityLabel ? ` (${capabilityLabel})` : ""}
+                </span>
+              </>
+            ) : (
+              <span>Workspace only</span>
+            )}
+          </button>
           {branchName && (
             <span>
               <CockpitIcon name="branch" size={12} />
@@ -1778,6 +2175,276 @@ export function ThreadCanvas({
             </span>
           )}
         </div>
+
+        {envModalOpen && (
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Thread environment"
+          >
+            <div className="modal-card">
+              <div
+                className="actions-inline"
+                style={{ justifyContent: "space-between", marginBottom: 12 }}
+              >
+                <h2 style={{ margin: 0 }}>
+                  {pendingEscalationConfirm
+                    ? "Confirm capability escalation"
+                    : thread
+                      ? "Thread Environment"
+                      : "New Thread Environment"}
+                </h2>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={envBusy}
+                  onClick={() => {
+                    setPendingEscalationConfirm(false);
+                    setEnvModalOpen(false);
+                  }}
+                >
+                  Close
+                </button>
+              </div>
+
+              {pendingEscalationConfirm ? (
+                <div className="row-list">
+                  <div className="card recovery-card" style={{ margin: 0 }}>
+                    <div className="lab">
+                      <span>Privilege or folder change</span>
+                    </div>
+                    <div className="ct">
+                      Grant{" "}
+                      <code>{computeEnvironmentSelection().capabilityProfile}</code>{" "}
+                      ({computeEnvironmentSelection().environmentKind})
+                    </div>
+                    <p className="muted" style={{ marginBottom: 0 }}>
+                      Changing capabilities or folders closes the current model
+                      session and starts a fresh session with your conversation
+                      summary so lower-privilege sessions never carry over.
+                    </p>
+                  </div>
+                  {envError && (
+                    <div className="muted" style={{ color: "var(--danger)" }}>
+                      {envError}
+                    </div>
+                  )}
+                  <div className="acts">
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={envBusy}
+                      onClick={() => setPendingEscalationConfirm(false)}
+                    >
+                      Back
+                    </button>
+                    <button
+                      type="button"
+                      className="btn p"
+                      disabled={envBusy}
+                      onClick={() => void submitEnvironmentModal(true)}
+                    >
+                      {envBusy ? "Applying..." : "Confirm escalation"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="row-list">
+                  <div className="env-modes" role="radiogroup" aria-label="Capability mode">
+                    {(
+                      [
+                        {
+                          id: "business",
+                          title: "Workspace only",
+                          desc: "Business data only, isolated scratch folder",
+                        },
+                        {
+                          id: "folder-read",
+                          title: "Folder read",
+                          desc: "Read-only access to one granted local folder",
+                        },
+                        {
+                          id: "folder-write",
+                          title: "Folder write",
+                          desc: "Read & edit files inside one granted folder",
+                        },
+                        {
+                          id: "code-execution",
+                          title: "Code & Worktree",
+                          desc: "Git diff inspector, isolated worktree & scoped commands",
+                        },
+                      ] as const
+                    ).map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={envProfile === mode.id}
+                        className={`env-mode-card ${envProfile === mode.id ? "on" : ""}`}
+                        onClick={() => {
+                          setEnvProfile(mode.id);
+                          setEnvError(null);
+                          if (mode.id !== "business" && envFolder) {
+                            void probeFolderForModal(envFolder);
+                          }
+                        }}
+                      >
+                        <strong>{mode.title}</strong>
+                        <span className="muted">{mode.desc}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {envProfile !== "business" && (
+                    <>
+                      <div
+                        className="actions-inline"
+                        style={{ justifyContent: "space-between", marginTop: 6 }}
+                      >
+                        <label className="field-label" style={{ flex: 1 }}>
+                          Granted local folder
+                          <select
+                            value={envFolder}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              setEnvFolder(next);
+                              void probeFolderForModal(next);
+                            }}
+                          >
+                            <option value="">Select a folder…</option>
+                            {grantedFolders.map((f) => (
+                              <option key={f} value={f}>
+                                {f}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ marginTop: 18 }}
+                          onClick={() => void handleGrantFolderInline()}
+                        >
+                          Grant folder…
+                        </button>
+                      </div>
+
+                      {repoInspecting && (
+                        <div className="muted">Inspecting folder…</div>
+                      )}
+                      {repoInspectError && (
+                        <div className="muted" style={{ color: "var(--danger)" }}>
+                          {repoInspectError}
+                        </div>
+                      )}
+
+                      {envProfile === "code-execution" && repoInspection && (
+                        <div className="card" style={{ margin: "4px 0", padding: "10px 12px" }}>
+                          {!repoInspection.isGitRepo ? (
+                            <div className="muted" style={{ color: "var(--warn)" }}>
+                              Selected folder is not inside a Git repository. You
+                              can still run directly in the granted folder without
+                              a worktree.
+                            </div>
+                          ) : (
+                            <div className="row-list">
+                              <div className="actions-inline" style={{ justifyContent: "space-between" }}>
+                                <span className="mono" style={{ fontSize: 12 }}>
+                                  {repoInspection.currentBranch ?? "detached"} ·{" "}
+                                  {repoInspection.headSha?.slice(0, 7) ?? ""}
+                                </span>
+                                <span className="badge">
+                                  {repoInspection.dirtyFileCount} uncommitted
+                                </span>
+                              </div>
+                              <label className="toggle-row">
+                                <input
+                                  type="checkbox"
+                                  checked={envUseWorktree}
+                                  onChange={(e) =>
+                                    setEnvUseWorktree(e.target.checked)
+                                  }
+                                />
+                                <span>
+                                  Create isolated git worktree (recommended)
+                                </span>
+                              </label>
+                              {envUseWorktree && (
+                                <div className="onboarding-grid">
+                                  <label className="field-label">
+                                    Branch name (optional)
+                                    <input
+                                      type="text"
+                                      placeholder="oe/<threadId>"
+                                      value={envBranchName}
+                                      onChange={(e) =>
+                                        setEnvBranchName(e.target.value)
+                                      }
+                                    />
+                                  </label>
+                                  <label className="field-label">
+                                    Base ref
+                                    <select
+                                      value={envBaseRef}
+                                      onChange={(e) =>
+                                        setEnvBaseRef(e.target.value)
+                                      }
+                                    >
+                                      <option value="HEAD">HEAD</option>
+                                      {repoInspection.branches.map((b) => (
+                                        <option key={b} value={b}>
+                                          {b}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {envError && (
+                    <div className="muted" style={{ color: "var(--danger)" }}>
+                      {envError}
+                    </div>
+                  )}
+
+                  <div className="acts" style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={envBusy}
+                      onClick={() => setEnvModalOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn p"
+                      disabled={
+                        envBusy ||
+                        (envProfile !== "business" && !envFolder) ||
+                        (envProfile === "code-execution" && repoInspecting)
+                      }
+                      onClick={() => void submitEnvironmentModal(false)}
+                    >
+                      {envBusy
+                        ? "Saving..."
+                        : thread
+                          ? "Apply environment"
+                          : "Create thread"}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

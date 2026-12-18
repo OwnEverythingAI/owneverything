@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { LocalOnboarding } from "../LocalOnboarding.tsx";
 import type {
+  ByokCredentialStatus,
+  ByokProviderId,
   CliProbeResult,
   DeviceExecutionGrant,
   DriverCapabilities,
@@ -14,6 +16,16 @@ import type {
   WorkspaceConnection,
   WorkspaceSummary,
 } from "../types.ts";
+
+const BYOK_PROVIDERS: ReadonlyArray<{
+  readonly id: ByokProviderId;
+  readonly label: string;
+  readonly placeholder: string;
+}> = [
+  { id: "anthropic", label: "Anthropic", placeholder: "sk-ant-..." },
+  { id: "openai", label: "OpenAI", placeholder: "sk-..." },
+  { id: "google", label: "Google Gemini", placeholder: "AIza..." },
+];
 
 const DEFAULT_NOTIFICATION_PREFS: NotificationPrefs = {
   enabled: true,
@@ -48,6 +60,7 @@ export interface SettingsViewProps {
   readonly grantedFolders: readonly string[];
   readonly cliProbes: readonly CliProbeResult[];
   readonly providerOverrides: ProviderOverridesMap;
+  readonly byokCredentials: readonly ByokCredentialStatus[];
   readonly deviceGrants: readonly DeviceExecutionGrant[];
   readonly notificationPrefs: NotificationPrefs | null;
   readonly keepRunningInTray: boolean;
@@ -84,6 +97,11 @@ export interface SettingsViewProps {
     prefs: NotificationPrefs,
     keepRunningInTray: boolean,
   ) => Promise<unknown>;
+  readonly onSaveByokCredential: (
+    providerId: ByokProviderId,
+    apiKey: string,
+  ) => Promise<unknown>;
+  readonly onDeleteByokCredential: (providerId: ByokProviderId) => Promise<unknown>;
 }
 
 function connectionBadgeClass(status: WorkspaceConnection["status"]): string {
@@ -111,6 +129,7 @@ export function SettingsView({
   grantedFolders,
   cliProbes,
   providerOverrides,
+  byokCredentials,
   deviceGrants,
   notificationPrefs,
   keepRunningInTray,
@@ -133,6 +152,8 @@ export function SettingsView({
   onGrantDeviceExecution,
   onRevokeDeviceExecution,
   onSaveNotificationPrefs,
+  onSaveByokCredential,
+  onDeleteByokCredential,
 }: SettingsViewProps) {
   const [draftOverrides, setDraftOverrides] = useState<ProviderOverridesMap>(
     () => ({ ...providerOverrides }),
@@ -146,6 +167,9 @@ export function SettingsView({
     () => grantedFolders[0] ?? "",
   );
   const [grantConfigVersion, setGrantConfigVersion] = useState("1");
+  const [byokDraftKeys, setByokDraftKeys] = useState<
+    Partial<Record<ByokProviderId, string>>
+  >({});
 
   useEffect(() => {
     if (!dirtyOverrides) {
@@ -890,6 +914,94 @@ export function SettingsView({
             {notifPrefsOp.error}
           </div>
         )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div className="ct" style={{ marginBottom: 6 }}>
+          Bring Your Own Key (API)
+        </div>
+        <p className="muted" style={{ marginBottom: 12 }}>
+          Store Anthropic, OpenAI, or Google API keys in the OS Keychain for Workspace-only threads. Keys never touch SQLite, config files, or WebView storage.
+        </p>
+        <div className="row-list">
+          {BYOK_PROVIDERS.map((entry) => {
+            const status = byokCredentials.find(
+              (c) => c.providerId === entry.id,
+            );
+            const op = operationsByKey[`byok:${entry.id}`];
+            const draftKey = byokDraftKeys[entry.id] ?? "";
+            const busy = op?.busy ?? false;
+            return (
+              <form
+                key={entry.id}
+                className="item-row"
+                style={{ flexDirection: "column", alignItems: "stretch" }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = draftKey.trim();
+                  if (!trimmed) return;
+                  void onSaveByokCredential(entry.id, trimmed).then(() => {
+                    setByokDraftKeys((prev) => ({ ...prev, [entry.id]: "" }));
+                  });
+                }}
+              >
+                <div
+                  className="actions-inline"
+                  style={{ justifyContent: "space-between" }}
+                >
+                  <strong>{entry.label}</strong>
+                  <span
+                    className={`badge ${status?.configured ? "ok" : ""}`}
+                  >
+                    {status?.configured
+                      ? `Configured${status.keyHint ? ` · ${status.keyHint}` : ""}`
+                      : "Not configured"}
+                  </span>
+                </div>
+                <div className="actions-inline" style={{ gap: 8 }}>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={entry.placeholder}
+                    aria-label={`${entry.label} API key`}
+                    value={draftKey}
+                    disabled={!inTauri || busy}
+                    style={{ flex: 1 }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setByokDraftKeys((prev) => ({
+                        ...prev,
+                        [entry.id]: val,
+                      }));
+                    }}
+                  />
+                  <button
+                    type="submit"
+                    className="btn p"
+                    disabled={!inTauri || busy || !draftKey.trim()}
+                  >
+                    {busy ? "Saving..." : "Save to Keychain"}
+                  </button>
+                  {status?.configured && (
+                    <button
+                      type="button"
+                      className="btn danger"
+                      disabled={!inTauri || busy}
+                      onClick={() => void onDeleteByokCredential(entry.id)}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+                {op?.error && (
+                  <div className="muted" style={{ color: "var(--danger)" }}>
+                    {op.error}
+                  </div>
+                )}
+              </form>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
