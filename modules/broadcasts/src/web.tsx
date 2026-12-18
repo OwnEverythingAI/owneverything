@@ -1,6 +1,8 @@
 import "./broadcasts.css";
 import { ArrowLeft } from "@phosphor-icons/react/ArrowLeft";
+import { CheckCircle } from "@phosphor-icons/react/CheckCircle";
 import { Clock } from "@phosphor-icons/react/Clock";
+import { EnvelopeSimple } from "@phosphor-icons/react/EnvelopeSimple";
 import { Megaphone } from "@phosphor-icons/react/Megaphone";
 import { PaperPlaneTilt } from "@phosphor-icons/react/PaperPlaneTilt";
 import { Pause } from "@phosphor-icons/react/Pause";
@@ -18,6 +20,10 @@ import {
   BroadcastCampaignView,
   BroadcastDeliveryPage,
   BroadcastDeliveryView,
+  BroadcastProviderKind,
+  BroadcastSenderPage,
+  BroadcastSenderStatus,
+  BroadcastSenderView,
   BroadcastSuppressionPage,
   BroadcastSuppressionReason,
   BroadcastSuppressionView,
@@ -35,6 +41,9 @@ import { manifest } from "./index.ts";
 type CampaignView = z.infer<typeof BroadcastCampaignView>;
 type CampaignStatus = z.infer<typeof BroadcastCampaignStatus>;
 type DeliveryView = z.infer<typeof BroadcastDeliveryView>;
+type ProviderKind = z.infer<typeof BroadcastProviderKind>;
+type SenderView = z.infer<typeof BroadcastSenderView>;
+type SenderStatus = z.infer<typeof BroadcastSenderStatus>;
 type SuppressionView = z.infer<typeof BroadcastSuppressionView>;
 type SuppressionReason = z.infer<typeof BroadcastSuppressionReason>;
 type AudiencePreview = z.infer<typeof BroadcastAudiencePreviewView>;
@@ -43,10 +52,35 @@ const LIVE_INVALIDATION_EVENT = "owneverything:invalidation";
 const PAGE_SIZE = 50;
 
 const BroadcastsViewState = z.object({
-  tab: z.enum(["campaigns", "suppressions"]).catch("campaigns"),
+  tab: z.enum(["campaigns", "senders", "suppressions"]).catch("campaigns"),
   status: BroadcastCampaignStatus.optional().catch(undefined),
   campaignId: z.uuid().optional().catch(undefined),
 });
+
+const SENDER_STATUS_LABELS: Record<SenderStatus, string> = {
+  pending_dns: "Pending DNS",
+  active: "Active",
+  paused_circuit_breaker: "Paused (Circuit Breaker)",
+  disabled: "Disabled",
+};
+
+const SENDER_STATUS_BADGE_CLASS: Record<SenderStatus, string> = {
+  pending_dns: "badge warning",
+  active: "badge success",
+  paused_circuit_breaker: "badge danger",
+  disabled: "badge",
+};
+
+function deriveSenderKey(fromAddress: string): string {
+  const cleaned = fromAddress
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "")
+    .slice(0, 64)
+    .replace(/[^a-z0-9]+$/g, "");
+  return cleaned.length >= 2 ? cleaned : "broadcast-sender";
+}
 
 const STATUS_LABELS: Record<CampaignStatus, string> = {
   draft: "Draft",
@@ -120,6 +154,14 @@ function LiveBroadcasts({
   const [detailBusy, setDetailBusy] = useState(false);
   const [detailError, setDetailError] = useState("");
 
+  const [senders, setSenders] = useState<SenderView[]>([]);
+  const [nextSenderCursor, setNextSenderCursor] = useState<string | null>(null);
+  const [sendersBusy, setSendersBusy] = useState(false);
+  const [sendersError, setSendersError] = useState("");
+  const [verifyingSenderId, setVerifyingSenderId] = useState<string | null>(
+    null,
+  );
+
   const [suppressions, setSuppressions] = useState<SuppressionView[]>([]);
   const [nextSuppressionCursor, setNextSuppressionCursor] = useState<
     string | null
@@ -151,7 +193,7 @@ function LiveBroadcasts({
   const activeCampaignId = link.campaignId;
 
   function updateView(next: {
-    tab?: "campaigns" | "suppressions";
+    tab?: "campaigns" | "senders" | "suppressions";
     status?: CampaignStatus | undefined;
     campaignId?: string | undefined;
   }) {
@@ -270,6 +312,30 @@ function LiveBroadcasts({
       cancelled = true;
     };
   }, [actions, activeTab, activeCampaignId, revision]);
+
+  useEffect(() => {
+    if (activeTab !== "senders") return;
+    let cancelled = false;
+    setSendersBusy(true);
+    setSendersError("");
+    void actions
+      .execute("broadcasts.sender.list", { limit: PAGE_SIZE })
+      .then((value) => {
+        if (cancelled) return;
+        const page = BroadcastSenderPage.parse(value);
+        setSenders(page.rows);
+        setNextSenderCursor(page.nextCursor);
+      })
+      .catch((cause) => {
+        if (!cancelled) setSendersError(errorText(cause));
+      })
+      .finally(() => {
+        if (!cancelled) setSendersBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [actions, activeTab, revision]);
 
   useEffect(() => {
     if (activeTab !== "suppressions") return;
@@ -451,6 +517,56 @@ function LiveBroadcasts({
     }
   }
 
+  async function handleVerifySenderDns(sender: SenderView) {
+    if (verifyingSenderId || saving) return;
+    setVerifyingSenderId(sender.id);
+    setSendersError("");
+    try {
+      const updated = BroadcastSenderView.parse(
+        await actions.execute(
+          "broadcasts.sender.verifyDns",
+          { id: sender.id, expectedVersion: sender.version },
+          crypto.randomUUID(),
+        ),
+      );
+      setSenders((prev) =>
+        prev.map((row) => (row.id === updated.id ? updated : row)),
+      );
+      if (updated.dnsStatus && !updated.dnsStatus.ok) {
+        setSendersError(
+          `DNS verification failed for ${updated.fromAddress}: ${updated.dnsStatus.errors.join("; ")}`,
+        );
+      }
+      refresh();
+    } catch (cause) {
+      setSendersError(errorText(cause));
+    } finally {
+      setVerifyingSenderId(null);
+    }
+  }
+
+  async function loadMoreSenders() {
+    if (!nextSenderCursor || sendersBusy) return;
+    setSendersBusy(true);
+    try {
+      const page = BroadcastSenderPage.parse(
+        await actions.execute("broadcasts.sender.list", {
+          limit: PAGE_SIZE,
+          cursor: nextSenderCursor,
+        }),
+      );
+      setSenders((prev) => [
+        ...prev,
+        ...page.rows.filter((r) => !prev.some((p) => p.id === r.id)),
+      ]);
+      setNextSenderCursor(page.nextCursor);
+    } catch (cause) {
+      setSendersError(errorText(cause));
+    } finally {
+      setSendersBusy(false);
+    }
+  }
+
   async function loadMoreSuppressions() {
     if (!nextSuppressionCursor || suppressionBusy) return;
     setSuppressionBusy(true);
@@ -512,6 +628,25 @@ function LiveBroadcasts({
         ))}
       </div>
       <div className="side-nav-group">
+        <p className="side-nav-label">Delivery</p>
+        <button
+          type="button"
+          className="side-nav-item"
+          aria-current={activeTab === "senders" ? "page" : undefined}
+          onClick={() => {
+            updateView({
+              tab: "senders",
+              status: undefined,
+              campaignId: undefined,
+            });
+            navigation?.close();
+          }}
+        >
+          <EnvelopeSimple size={16} aria-hidden="true" />
+          <span>Senders</span>
+        </button>
+      </div>
+      <div className="side-nav-group">
         <p className="side-nav-label">Compliance</p>
         <button
           type="button"
@@ -542,23 +677,27 @@ function LiveBroadcasts({
       <header className="view-header">
         <div className="view-header-title">
           <h1 id="broadcasts-title">
-            {activeTab === "suppressions"
-              ? "Suppressions"
-              : activeStatus
-                ? `${STATUS_LABELS[activeStatus]} campaigns`
-                : "Broadcasts"}
+            {activeTab === "senders"
+              ? "Senders"
+              : activeTab === "suppressions"
+                ? "Suppressions"
+                : activeStatus
+                  ? `${STATUS_LABELS[activeStatus]} campaigns`
+                  : "Broadcasts"}
           </h1>
           <span className="count">
-            {activeTab === "suppressions"
-              ? `${suppressions.length}${nextSuppressionCursor ? "+" : ""}`
-              : `${campaigns.length}${nextCampaignCursor ? "+" : ""}`}
+            {activeTab === "senders"
+              ? `${senders.length}${nextSenderCursor ? "+" : ""}`
+              : activeTab === "suppressions"
+                ? `${suppressions.length}${nextSuppressionCursor ? "+" : ""}`
+                : `${campaigns.length}${nextCampaignCursor ? "+" : ""}`}
           </span>
         </div>
         <div className="toolbar-actions">
           <button
             type="button"
             className="quiet"
-            aria-busy={busy || suppressionBusy}
+            aria-busy={busy || sendersBusy || suppressionBusy}
             onClick={() => refresh()}
           >
             Refresh
@@ -580,7 +719,136 @@ function LiveBroadcasts({
         delivery, suppression management, and one-click unsubscribe.
       </p>
 
-      {activeTab === "suppressions" ? (
+      {activeTab === "senders" ? (
+        <div className="broadcasts-detail-panel">
+          {sendersError && (
+            <p className="notice danger" role="alert">
+              {sendersError}
+            </p>
+          )}
+          {canManage && (
+            <RegisterSenderForm
+              actions={actions}
+              busy={saving}
+              setBusy={setSaving}
+              onRegistered={refresh}
+              onError={setSendersError}
+            />
+          )}
+          <div className="view-body" aria-busy={sendersBusy}>
+            {senders.length > 0 && (
+              <table className="list-table">
+                <thead>
+                  <tr>
+                    <th>Sender</th>
+                    <th className="col-secondary">Provider</th>
+                    <th>Status</th>
+                    <th>DNS verification</th>
+                    {canManage && <th />}
+                  </tr>
+                </thead>
+                <tbody>
+                  {senders.map((sender) => {
+                    const dns = sender.dnsStatus;
+                    const verifying = verifyingSenderId === sender.id;
+                    return (
+                      <tr key={sender.id}>
+                        <td>
+                          <div>
+                            <strong>{sender.fromAddress}</strong>
+                          </div>
+                          <div className="muted">
+                            {sender.label}
+                            {sender.replyTo
+                              ? ` · Reply-to ${sender.replyTo}`
+                              : ""}
+                          </div>
+                        </td>
+                        <td className="col-secondary">{sender.providerKind}</td>
+                        <td>
+                          <span
+                            className={SENDER_STATUS_BADGE_CLASS[sender.status]}
+                          >
+                            {SENDER_STATUS_LABELS[sender.status]}
+                          </span>
+                        </td>
+                        <td>
+                          {dns ? (
+                            <div className="broadcasts-dns-checks">
+                              {(
+                                [
+                                  ["SPF", dns.spf],
+                                  ["DKIM", dns.dkim],
+                                  ["DMARC", dns.dmarc],
+                                  ["MX", dns.mx],
+                                ] as const
+                              ).map(([name, check]) => (
+                                <span
+                                  key={name}
+                                  className={
+                                    check.ok ? "badge success" : "badge danger"
+                                  }
+                                  title={check.detail ?? undefined}
+                                >
+                                  {name}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <span className="muted">Not verified yet</span>
+                          )}
+                          {dns && !dns.ok && dns.errors.length > 0 && (
+                            <div className="muted broadcasts-dns-errors">
+                              {dns.errors.join(" · ")}
+                            </div>
+                          )}
+                        </td>
+                        {canManage && (
+                          <td className="broadcasts-num">
+                            <button
+                              type="button"
+                              className={
+                                sender.status === "active" ? "quiet" : "primary"
+                              }
+                              disabled={verifying || saving}
+                              onClick={() => void handleVerifySenderDns(sender)}
+                            >
+                              <CheckCircle size={14} aria-hidden="true" />
+                              {verifying ? "Verifying…" : "Verify DNS"}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+            {!sendersBusy && senders.length === 0 && (
+              <div className="empty-state">
+                <EnvelopeSimple size={20} aria-hidden="true" />
+                <h2>No registered senders</h2>
+                <p>
+                  Register a dedicated sending subdomain address and run DNS
+                  verification before sending campaigns.
+                </p>
+              </div>
+            )}
+          </div>
+          {nextSenderCursor && (
+            <div className="view-footer">
+              <button
+                type="button"
+                className="quiet"
+                disabled={sendersBusy}
+                onClick={() => void loadMoreSenders()}
+              >
+                Load more
+              </button>
+            </div>
+          )}
+        </div>
+      ) : activeTab === "suppressions" ? (
         <div className="broadcasts-detail-panel">
           {suppressionError && (
             <p className="notice danger" role="alert">
@@ -1268,6 +1536,106 @@ function ScheduleCampaignForm({
           {busy ? "Scheduling…" : "Schedule"}
         </button>
       </div>
+    </form>
+  );
+}
+
+function RegisterSenderForm({
+  actions,
+  busy,
+  setBusy,
+  onRegistered,
+  onError,
+}: {
+  actions: ActionClient;
+  busy: boolean;
+  setBusy(busy: boolean): void;
+  onRegistered(): void;
+  onError(message: string): void;
+}) {
+  const [fromAddress, setFromAddress] = useState("");
+  const [label, setLabel] = useState("");
+  const [providerKind, setProviderKind] = useState<ProviderKind>("resend");
+  const [replyTo, setReplyTo] = useState("");
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy || !fromAddress.trim() || !label.trim()) return;
+    setBusy(true);
+    onError("");
+    try {
+      await actions.execute(
+        "broadcasts.sender.register",
+        {
+          senderKey: deriveSenderKey(fromAddress),
+          label: label.trim(),
+          providerKind,
+          fromAddress: fromAddress.trim(),
+          ...(replyTo.trim() ? { replyTo: replyTo.trim() } : {}),
+        },
+        crypto.randomUUID(),
+      );
+      setFromAddress("");
+      setLabel("");
+      setReplyTo("");
+      onRegistered();
+    } catch (cause) {
+      onError(errorText(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form className="broadcasts-inline-form" onSubmit={(e) => void submit(e)}>
+      <label>
+        From address (subdomain)
+        <input
+          type="email"
+          value={fromAddress}
+          onChange={(e) => setFromAddress(e.target.value)}
+          placeholder="news@updates.example.com"
+          disabled={busy}
+          required
+        />
+      </label>
+      <label>
+        Label
+        <input
+          type="text"
+          value={label}
+          onChange={(e) => setLabel(e.target.value)}
+          placeholder="Daily Briefs"
+          disabled={busy}
+          required
+        />
+      </label>
+      <label>
+        Provider
+        <select
+          value={providerKind}
+          onChange={(e) => setProviderKind(e.target.value as ProviderKind)}
+          disabled={busy}
+        >
+          <option value="resend">Resend</option>
+          <option value="postmark">Postmark</option>
+          <option value="ses">Amazon SES</option>
+          <option value="custom">Custom</option>
+        </select>
+      </label>
+      <label>
+        Reply-to (optional)
+        <input
+          type="email"
+          value={replyTo}
+          onChange={(e) => setReplyTo(e.target.value)}
+          placeholder="hello@example.com"
+          disabled={busy}
+        />
+      </label>
+      <button type="submit" className="primary" disabled={busy}>
+        Register sender
+      </button>
     </form>
   );
 }

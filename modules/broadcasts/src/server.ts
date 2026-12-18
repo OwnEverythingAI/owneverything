@@ -526,6 +526,53 @@ async function assertBroadcastSendPrerequisites(
       "Configure a sender email address on the campaign or Broadcasts settings before sending",
     );
   }
+  const normalizedFrom = normalizeEmail(fromEmail);
+  const [matchedCore] = await ctx.tx
+    .select({
+      id: coreSchema.emailSenders.id,
+      status: coreSchema.emailSenders.status,
+      dnsStatusJson: coreSchema.emailSenders.dnsStatusJson,
+      circuitBreakerPaused: coreSchema.emailSenders.circuitBreakerPaused,
+    })
+    .from(coreSchema.emailSenders)
+    .where(
+      and(
+        eq(coreSchema.emailSenders.organizationId, ctx.organizationId),
+        eq(coreSchema.emailSenders.mailLane, "broadcast_bulk"),
+        sql`lower(${coreSchema.emailSenders.fromAddress}) = ${normalizedFrom}`,
+      ),
+    )
+    .orderBy(
+      sql`case when ${coreSchema.emailSenders.module} = 'broadcasts' and ${coreSchema.emailSenders.status} = 'active' then 0 when ${coreSchema.emailSenders.module} = 'broadcasts' then 1 when ${coreSchema.emailSenders.status} = 'active' then 2 else 3 end`,
+    )
+    .limit(1);
+  if (!matchedCore) {
+    throw new ActionError(
+      "CONFLICT",
+      `Register and DNS-verify sender "${normalizedFrom}" under Broadcasts -> Senders before sending`,
+    );
+  }
+  if (
+    matchedCore.circuitBreakerPaused ||
+    matchedCore.status === "paused_circuit_breaker"
+  ) {
+    throw new ActionError(
+      "CONFLICT",
+      "Sender is paused by the bounce/complaint circuit breaker",
+    );
+  }
+  if (matchedCore.status === "disabled") {
+    throw new ActionError("CONFLICT", "Registered sender is disabled");
+  }
+  if (
+    matchedCore.status !== "active" ||
+    matchedCore.dnsStatusJson?.ok !== true
+  ) {
+    throw new ActionError(
+      "CONFLICT",
+      `Sender "${normalizedFrom}" must pass DNS verification under Broadcasts -> Senders before sending`,
+    );
+  }
   if (!settings.hasEmailApiKey) {
     throw new ActionError(
       "INVALID_INPUT",

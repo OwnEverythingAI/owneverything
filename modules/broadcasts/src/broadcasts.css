@@ -98,3 +98,14 @@
   font-size: var(--text-sm);
   margin: 0;
 }
+
+.broadcasts-dns-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.broadcasts-dns-errors {
+  margin-top: 4px;
+  font-size: var(--text-xs);
+}

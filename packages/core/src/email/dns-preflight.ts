@@ -67,10 +67,11 @@ function normalizeTxt(chunks: string[][]): string[] {
   return chunks.map((entry) => entry.join(""));
 }
 
-const CUSTOM_MAIL_FROM_PROVIDERS = new Set<EmailProviderKind>([
-  "agentmail",
-  "ses",
-]);
+const CUSTOM_MAIL_FROM_SUBDOMAIN: Partial<Record<EmailProviderKind, string>> = {
+  agentmail: "mail",
+  ses: "mail",
+  resend: "send",
+};
 
 export async function verifySenderDnsPreflight(
   rawDomain: string,
@@ -88,20 +89,25 @@ export async function verifySenderDnsPreflight(
     ? options.dkimSelectors
     : options.providerKind === "agentmail"
       ? ["agentmail"]
-      : DEFAULT_DKIM_SELECTORS;
+      : options.providerKind === "resend"
+        ? ["resend"]
+        : DEFAULT_DKIM_SELECTORS;
   const errors: string[] = [];
 
-  // 1. SPF (and custom MAIL FROM validation at mail.<domain> for AgentMail / SES)
+  // 1. SPF (and custom MAIL FROM validation at mail.<domain> for AgentMail/SES
+  //    or send.<domain> for Resend)
   const isSpfRecord = (record: string): boolean =>
     /^v=spf1\b/i.test(record.trim());
   const isPermissiveSpf = (record: string): boolean =>
     /(?:^|\s)\+?all(?:\s|$)/i.test(record);
-  const supportsCustomMailFrom =
-    options.providerKind !== undefined &&
-    CUSTOM_MAIL_FROM_PROVIDERS.has(options.providerKind);
+  const mailFromPrefix =
+    options.providerKind !== undefined
+      ? CUSTOM_MAIL_FROM_SUBDOMAIN[options.providerKind]
+      : undefined;
+  const supportsCustomMailFrom = mailFromPrefix !== undefined;
   const mailFromHost =
-    supportsCustomMailFrom && !domain.startsWith("mail.")
-      ? `mail.${domain}`
+    mailFromPrefix && !domain.startsWith(`${mailFromPrefix}.`)
+      ? `${mailFromPrefix}.${domain}`
       : null;
 
   type MailFromCheckResult =
@@ -109,7 +115,12 @@ export async function verifySenderDnsPreflight(
     | { status: "transient_error"; detail: string }
     | { status: "permissive"; records: string[]; detail: string }
     | { status: "missing_mx"; records: string[]; detail: string }
-    | { status: "ok"; records: string[]; detail: string };
+    | {
+        status: "ok";
+        records: string[];
+        mxRecords: string[];
+        detail: string;
+      };
 
   async function inspectCustomMailFrom(): Promise<MailFromCheckResult> {
     if (!mailFromHost) return { status: "missing" };
@@ -133,9 +144,10 @@ export async function verifySenderDnsPreflight(
       };
     }
 
+    let validMailMx: string[];
     try {
       const mailMx = await resolver.resolveMx(mailFromHost);
-      const validMailMx = mailMx
+      validMailMx = mailMx
         .map((m) => m.exchange.trim())
         .filter((exchange) => exchange.length > 0 && exchange !== ".");
       if (validMailMx.length === 0) {
@@ -156,11 +168,13 @@ export async function verifySenderDnsPreflight(
     return {
       status: "ok",
       records: mailSpf,
+      mxRecords: validMailMx,
       detail: `Matched custom MAIL FROM SPF and MX at ${mailFromHost}`,
     };
   }
 
   let spf: DnsRecordCheck;
+  let verifiedMailFromMx: string[] | null = null;
   let apexTxtRecords: string[] = [];
   let apexSpfRecords: string[] = [];
   let apexTransientError: string | null = null;
@@ -186,7 +200,7 @@ export async function verifySenderDnsPreflight(
     };
     errors.push("SPF record allows +all/all");
   } else if (supportsCustomMailFrom) {
-    // For AgentMail / SES, always inspect mail.<domain> if present so a
+    // Always inspect the provider's custom MAIL FROM host if present so a
     // permissive or MX-less custom MAIL FROM cannot hide behind a strict apex SPF.
     const mailFrom = await inspectCustomMailFrom();
     if (mailFrom.status === "permissive") {
@@ -197,6 +211,7 @@ export async function verifySenderDnsPreflight(
       errors.push("Custom MAIL FROM MX record missing");
     } else if (mailFrom.status === "ok") {
       spf = { ok: true, records: mailFrom.records, detail: mailFrom.detail };
+      verifiedMailFromMx = mailFrom.mxRecords;
     } else if (mailFrom.status === "transient_error") {
       spf = { ok: false, records: [], detail: mailFrom.detail };
       errors.push(`SPF lookup failed (${mailFrom.detail})`);
@@ -314,6 +329,15 @@ export async function verifySenderDnsPreflight(
   }
 
   // 4. MX
+  // Resend sending-only subdomains publish bounce/return-path MX at send.<domain>
+  // rather than the subdomain apex unless receiving is explicitly enabled.
+  const fallbackMailFromMx =
+    options.providerKind === "resend" &&
+    mailFromHost !== null &&
+    verifiedMailFromMx !== null &&
+    verifiedMailFromMx.length > 0
+      ? verifiedMailFromMx
+      : null;
   let mx: DnsRecordCheck;
   try {
     const mxEntries = await resolver.resolveMx(domain);
@@ -321,15 +345,31 @@ export async function verifySenderDnsPreflight(
       .map((m) => m.exchange.trim())
       .filter((exchange) => exchange.length > 0 && exchange !== ".");
     if (valid.length === 0) {
-      mx = { ok: false, records: [], detail: "No valid MX records found" };
-      errors.push("MX record missing");
+      if (fallbackMailFromMx) {
+        mx = {
+          ok: true,
+          records: fallbackMailFromMx,
+          detail: `Matched custom MAIL FROM MX at ${mailFromHost}`,
+        };
+      } else {
+        mx = { ok: false, records: [], detail: "No valid MX records found" };
+        errors.push("MX record missing");
+      }
     } else {
       mx = { ok: true, records: valid, detail: null };
     }
   } catch (error) {
-    const detail = errorDetail(error);
-    mx = { ok: false, records: [], detail };
-    errors.push(`MX lookup failed (${detail})`);
+    if (fallbackMailFromMx && isMissingDnsRecordError(error)) {
+      mx = {
+        ok: true,
+        records: fallbackMailFromMx,
+        detail: `Matched custom MAIL FROM MX at ${mailFromHost}`,
+      };
+    } else {
+      const detail = errorDetail(error);
+      mx = { ok: false, records: [], detail };
+      errors.push(`MX lookup failed (${detail})`);
+    }
   }
 
   return DnsPreflightResult.parse({
