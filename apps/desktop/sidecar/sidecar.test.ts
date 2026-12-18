@@ -2948,8 +2948,13 @@ import fs from "node:fs";
 import http from "node:http";
 
 const statePath = ${JSON.stringify(statePath)};
+let writeSeq = 0;
 const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
-const writeState = (s) => fs.writeFileSync(statePath, JSON.stringify(s));
+const writeState = (s) => {
+  const tmp = statePath + ".srv." + process.pid + "." + (++writeSeq) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(s));
+  fs.renameSync(tmp, statePath);
+};
 
 const server = http.createServer(async (req, res) => {
   if (req.url === "/api/health") {
@@ -3481,7 +3486,14 @@ rl.on("line", async (line) => {
     const workDir = fs.realpathSync(makeTempDir("oe-sidecar-p4-wd-"));
     const scriptPath = path.join(workDir, "job.mjs");
     const slowScriptPath = path.join(workDir, "slow.mjs");
+    const slowStartedPath = path.join(appDataDir, "slow-started.flag");
     const statePath = path.join(appDataDir, "p4-server-state.json");
+    let stateWriteSeq = 0;
+    const writeTestState = (value: unknown) => {
+      const tmp = `${statePath}.test.${process.pid}.${++stateWriteSeq}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(value));
+      fs.renameSync(tmp, statePath);
+    };
     const localMigratePath = path.join(appDataDir, "mock-local-migrate.mjs");
     const localServerPath = path.join(appDataDir, "mock-local-server.mjs");
 
@@ -3491,7 +3503,7 @@ rl.on("line", async (line) => {
     );
     fs.writeFileSync(
       slowScriptPath,
-      `setTimeout(() => { console.log("finished too late"); }, 10000);\n`,
+      `import fs from "node:fs";\nfs.writeFileSync(${JSON.stringify(slowStartedPath)}, "started");\nsetTimeout(() => { console.log("finished too late"); }, 10000);\n`,
     );
 
     const schedules = [
@@ -3663,8 +3675,13 @@ import fs from "node:fs";
 import http from "node:http";
 
 const statePath = ${JSON.stringify(statePath)};
+let writeSeq = 0;
 const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
-const writeState = (s) => fs.writeFileSync(statePath, JSON.stringify(s));
+const writeState = (s) => {
+  const tmp = statePath + ".srv." + process.pid + "." + (++writeSeq) + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(s));
+  fs.renameSync(tmp, statePath);
+};
 const sockets = new Set();
 
 const server = http.createServer(async (req, res) => {
@@ -4142,10 +4159,15 @@ process.on("SIGTERM", () => {
         approvals: Array<{ id: string; version: number }>;
       };
       stForBump.approvals.find((a) => a.id === "appr-p4-cp-1")!.version = 2;
-      fs.writeFileSync(statePath, JSON.stringify(stForBump));
+      writeTestState(stForBump);
 
-      await sendRpc("wake-refresh", "wake_workspace", { workspaceId: "local" });
       await waitUntilMsg(async () => {
+        const wakeResp = await sendRpc(
+          `wake-refresh-${Date.now()}`,
+          "wake_workspace",
+          { workspaceId: "local" },
+        );
+        assert.equal(wakeResp["ok"], true);
         const snap = await sendRpc(`chk-pipe-${Date.now()}`, "thread.get", {
           threadId: pipeThreadId,
         });
@@ -4224,12 +4246,13 @@ process.on("SIGTERM", () => {
             (m["payload"] as { status?: string })?.status === "running",
         ),
       );
+      await waitUntilMsg(() => fs.existsSync(slowStartedPath));
 
       const stFlip = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
         forceLeaseConflict: boolean;
       };
       stFlip.forceLeaseConflict = true;
-      fs.writeFileSync(statePath, JSON.stringify(stFlip));
+      writeTestState(stFlip);
 
       const wakeAllResp = await sendRpc("wake-all", "system_wake", {});
       assert.equal(wakeAllResp["ok"], true);
