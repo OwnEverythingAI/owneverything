@@ -25,6 +25,8 @@ import {
 import {
   actionReceipts,
   coreSchema,
+  personalMcpTokens,
+  personalTokenHash,
   signStandardWebhook,
   type Principal,
   type ServerPlugin,
@@ -1232,6 +1234,14 @@ test(
     assert.equal(opened.body.outcome, "created");
     const [ticket] = await d.tickets();
     const audit: string[] = [];
+    await d.platform.db.insert(personalMcpTokens).values({
+      organizationId: d.organizationId,
+      id: "t-1",
+      userId: d.owner.userId,
+      name: "Test client",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
     // The owner through a Personal AI Connection, with the hybrid tool list (ADR 0077).
     const server = createMcpServer(
       d.platform,

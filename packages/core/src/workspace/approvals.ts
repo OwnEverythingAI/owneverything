@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, lt, or } from "drizzle-orm";
+import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   AgentAutonomyPolicy,
-  ApprovalPolicyConfiguration,
+  AgentRunTriggererPort,
+  ApprovalPolicyConfigurationV2,
   ApprovalPolicyState,
   ApprovalRenderedPreview,
   ApprovalSummary,
@@ -17,7 +18,6 @@ import {
   ClaimApprovalCheckpointResumeResult,
   ConfigurationRevision,
   CountWorkspaceApprovals,
-  DEFAULT_APPROVAL_POLICY,
   EditWorkspaceApproval,
   GetWorkspaceApproval,
   ListWorkspaceApprovals,
@@ -26,11 +26,14 @@ import {
   RejectWorkspaceApproval,
   RequestApprovalCheckpoint,
   RequestApprovalCheckpointResult,
+  ScheduleLineagePort,
+  ScheduleStandingPort,
   WorkspaceApproval,
   WorkspaceApprovalPage,
   WorkspaceApprovalPendingCount,
   filterPermissionsByEnabledApps,
   type Actor,
+  type ApprovalOriginKind,
   type BatchApproveResultItem,
   type RequesterKind,
   type RunnerStepCheckpoint,
@@ -44,7 +47,6 @@ import {
   type RegisteredAction,
 } from "../actions/registry.ts";
 import {
-  APPROVAL_POLICY_KEY,
   EXTERNAL_TOOL_INVOKE_ACTION,
   MAX_TOUCHED,
   canonical,
@@ -52,10 +54,7 @@ import {
   withoutSecretFields,
 } from "../actions/runtime.ts";
 import type { ConfigurationRegistry } from "../configuration/registry.ts";
-import {
-  currentConfiguration,
-  publishConfiguration,
-} from "../configuration/store.ts";
+import { publishConfiguration } from "../configuration/store.ts";
 import type { DbExecutor } from "../db/index.ts";
 import { actionReceipts } from "../db/records.ts";
 import type { EventBus } from "../events/bus.ts";
@@ -63,6 +62,11 @@ import type { PortRegistry } from "../plugins/ports.ts";
 import { managedAgents } from "./agent-schema.ts";
 import { requireManagedAgent, responsibleRole } from "./agents.ts";
 import { isAppEnabled, listEnabledAppIds } from "./app-enablement.ts";
+import {
+  APPROVAL_POLICY_KEY,
+  loadApprovalPolicyStrict,
+  migrateApprovalPolicyV1ToV2,
+} from "./approval-policy.ts";
 import { workspaceApprovals } from "./approval-schema.ts";
 import { workspaceRole } from "./members.ts";
 import { personalMcpTokens } from "./personal-token-schema.ts";
@@ -84,6 +88,12 @@ type ApprovalView = z.infer<typeof WorkspaceApproval>;
  * never do, whatever a role map says.
  */
 export async function liveApprover(_input: unknown, ctx: ActionContext) {
+  if (ctx.actor.kind === "user" && ctx.actor.automation) {
+    throw new ActionError(
+      "FORBIDDEN",
+      "Automations cannot review or resolve approvals",
+    );
+  }
   const role =
     ctx.actor.kind === "user"
       ? await workspaceRole(ctx.tx, ctx.organizationId, ctx.actor.id)
@@ -229,7 +239,6 @@ async function normalizeEditedApprovalInput(
   let nextInput = action.input.parse(editedInput);
   assertNoTargetIdSwap(existingInput, nextInput);
   if (
-    action.bindApprovalInput &&
     isPlainObject(existingInput) &&
     isPlainObject(nextInput) &&
     existingInput["expectedVersion"] !== undefined
@@ -255,6 +264,41 @@ async function normalizeEditedApprovalInput(
     (!isPlainObject(nextInput) || nextInput["expectedVersion"] === undefined)
   ) {
     nextInput = await action.bindApprovalInput(nextInput, ctx);
+  }
+  const editableSet = new Set(action.editableApprovalFields);
+  if (isPlainObject(existingInput) && isPlainObject(nextInput)) {
+    const allKeys = new Set([
+      ...Object.keys(existingInput),
+      ...Object.keys(nextInput),
+    ]);
+    const changedKeys: string[] = [];
+    for (const key of allKeys) {
+      if (key === "expectedVersion" && action.bindApprovalInput) continue;
+      const prevVal = existingInput[key];
+      const nextVal = nextInput[key];
+      if (canonical(nextVal ?? null) !== canonical(prevVal ?? null)) {
+        changedKeys.push(key);
+      }
+    }
+    if (editableSet.size === 0) {
+      throw new ActionError(
+        "INVALID_INPUT",
+        `Action "${action.name}" does not allow editing approval inputs`,
+      );
+    }
+    for (const key of changedKeys) {
+      if (!editableSet.has(key)) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          `Field "${key}" cannot be edited during approval for action "${action.name}"`,
+        );
+      }
+    }
+  } else if (editableSet.size === 0) {
+    throw new ActionError(
+      "INVALID_INPUT",
+      `Action "${action.name}" does not allow editing approval inputs`,
+    );
   }
   action.validate(nextInput);
   return nextInput;
@@ -292,6 +336,27 @@ function view(
     ...(row.editedBy !== null ? { editedBy: row.editedBy } : {}),
     ...(row.checkpointJson !== null ? { checkpoint: row.checkpointJson } : {}),
     ...(row.checkpointState !== null ? { checkpointState: row.checkpointState } : {}),
+    ...(row.policyDecision !== null && row.policyDecision !== undefined
+      ? { policyDecision: row.policyDecision }
+      : {}),
+    ...(row.requiredApproverRole !== null &&
+    row.requiredApproverRole !== undefined
+      ? { requiredApproverRole: row.requiredApproverRole }
+      : {}),
+    ...(row.requireFourEyes ? { requireFourEyes: row.requireFourEyes } : {}),
+    ...(row.expiresAt !== null && row.expiresAt !== undefined
+      ? { expiresAt: row.expiresAt.toISOString() }
+      : {}),
+    ...(row.requestedByMemberId !== null &&
+    row.requestedByMemberId !== undefined
+      ? { requestedByMemberId: row.requestedByMemberId }
+      : {}),
+    ...(row.originKind !== null && row.originKind !== undefined
+      ? { originKind: row.originKind }
+      : {}),
+    ...(row.originRefId !== null && row.originRefId !== undefined
+      ? { originRefId: row.originRefId }
+      : {}),
   };
 }
 
@@ -325,31 +390,6 @@ function parseCursor(cursor: string): { at: Date; id: string } {
   return { at: new Date(ms), id: idRaw };
 }
 
-async function loadApprovalPolicy(
-  tx: DbExecutor,
-  organizationId: string,
-): Promise<{
-  revision: number | null;
-  content: ApprovalPolicyConfiguration;
-}> {
-  try {
-    const current = await currentConfiguration(
-      tx,
-      organizationId,
-      APPROVAL_POLICY_KEY,
-    );
-    return {
-      revision: current?.revision ?? null,
-      content: ApprovalPolicyConfiguration.parse(current?.content ?? {}),
-    };
-  } catch {
-    return {
-      revision: null,
-      content: ApprovalPolicyConfiguration.parse(DEFAULT_APPROVAL_POLICY),
-    };
-  }
-}
-
 export function registerApprovalActions(
   actions: ActionRegistry,
   bus: EventBus,
@@ -358,8 +398,9 @@ export function registerApprovalActions(
 ): void {
   configurations?.register("workspace", {
     key: APPROVAL_POLICY_KEY,
-    schemaVersion: 1,
-    schema: ApprovalPolicyConfiguration,
+    schemaVersion: 2,
+    schema: ApprovalPolicyConfigurationV2,
+    migrate: migrateApprovalPolicyV1ToV2,
   });
 
   /** Whether the requested action describes itself to a reviewer (ADR 0080). */
@@ -498,19 +539,158 @@ export function registerApprovalActions(
       return { summaryUnavailable: true };
     }
   }
+  async function resolveDbNow(tx: DbExecutor): Promise<Date> {
+    const nowRows = (await tx.execute(
+      sql`select clock_timestamp() as "now"`,
+    )) as unknown as Array<{ now: Date | string }>;
+    const rawNow = nowRows[0]?.now;
+    if (!rawNow) {
+      throw new Error("Failed to read database current timestamp");
+    }
+    return rawNow instanceof Date ? rawNow : new Date(rawNow);
+  }
+
+  async function assertRequesterStandingInTx(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    row: ApprovalRow,
+    action: RegisteredAction | null | undefined,
+    dbNow: Date,
+  ): Promise<{
+    kind: RequesterKind;
+    reqId: string;
+    identity: typeof managedAgents.$inferSelect | null;
+  }> {
+    const { kind, requesterId: reqId } = await resolveEffectiveRequester(
+      tx,
+      row,
+    );
+    const effectiveKind: RequesterKind =
+      row.requesterKind === "personal_ai" || row.requesterKind === "user"
+        ? row.requesterKind
+        : kind;
+
+    const hasPersonalAiOrigin =
+      effectiveKind === "personal_ai" ||
+      row.originKind === "personal_token" ||
+      row.agentId.startsWith("personal-ai:");
+    if (hasPersonalAiOrigin) {
+      const tokenId =
+        row.originRefId ??
+        (row.agentId.startsWith("personal-ai:")
+          ? row.agentId.slice("personal-ai:".length)
+          : null);
+      if (!tokenId) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Originating Personal AI Connection token has been revoked or expired",
+        );
+      }
+      const [tokenRow] = await tx
+        .select({
+          userId: personalMcpTokens.userId,
+          revokedAt: personalMcpTokens.revokedAt,
+          expiresAt: personalMcpTokens.expiresAt,
+        })
+        .from(personalMcpTokens)
+        .where(
+          and(
+            eq(personalMcpTokens.organizationId, ctx.organizationId),
+            eq(personalMcpTokens.id, tokenId),
+          ),
+        )
+        .limit(1);
+      if (
+        !tokenRow ||
+        tokenRow.revokedAt !== null ||
+        (tokenRow.expiresAt !== null &&
+          tokenRow.expiresAt.getTime() <= dbNow.getTime()) ||
+        (reqId && tokenRow.userId !== reqId)
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Originating Personal AI Connection token has been revoked or expired",
+        );
+      }
+    }
+
+    if (effectiveKind === "user" || effectiveKind === "personal_ai") {
+      if (!reqId) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Originating workspace member identity is missing",
+        );
+      }
+      const liveRole = await workspaceRole(tx, ctx.organizationId, reqId);
+      if (!liveRole) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Originating workspace member is no longer in this workspace",
+        );
+      }
+      const isMutation =
+        action?.mutation === true ||
+        row.action === RUNNER_STEP_CHECKPOINT_ACTION;
+      if (isMutation && liveRole === "viewer") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Originating workspace member has been demoted to viewer",
+        );
+      }
+      return { kind: effectiveKind, reqId, identity: null };
+    }
+
+    if (effectiveKind === "automation") {
+      if (row.action === RUNNER_STEP_CHECKPOINT_ACTION) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Automations cannot execute runner checkpoints",
+        );
+      }
+      return { kind: effectiveKind, reqId, identity: null };
+    }
+
+    const [identity] = await tx
+      .select()
+      .from(managedAgents)
+      .where(
+        and(
+          eq(managedAgents.organizationId, ctx.organizationId),
+          eq(managedAgents.agentId, row.agentId),
+        ),
+      );
+    if (identity) {
+      if (
+        !identity.enabled ||
+        !(await responsibleRole(tx, ctx.organizationId, identity))
+      ) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Agent is disabled or lacks an active responsible member",
+        );
+      }
+    }
+    return { kind: effectiveKind, reqId, identity: identity ?? null };
+  }
+
   async function resolveExecutionActor(
     tx: DbExecutor,
     ctx: ActionContext,
     row: ApprovalRow,
     action: RegisteredAction,
     targetInput: unknown,
+    dbNow?: Date,
   ): Promise<{
     executionActor: Actor;
     requesterPermissions: readonly string[];
   }> {
-    const { kind, requesterId: reqId } = await resolveEffectiveRequester(
+    const effectiveNow = dbNow ?? (await resolveDbNow(tx));
+    const { kind, reqId, identity } = await assertRequesterStandingInTx(
       tx,
+      ctx,
       row,
+      action,
+      effectiveNow,
     );
     let requesterPermissions: readonly string[] = row.permissions;
 
@@ -561,41 +741,13 @@ export function registerApprovalActions(
     }
 
     if (kind === "user" || kind === "personal_ai") {
-      if (reqId) {
-        return {
-          executionActor: { kind: "user", id: reqId },
-          requesterPermissions,
-        };
-      }
       return {
-        executionActor: {
-          kind: "agent",
-          id: row.agentId,
-          ...(row.runId ? { runId: row.runId } : {}),
-        },
+        executionActor: { kind: "user", id: reqId },
         requesterPermissions,
       };
     }
 
-    const [identity] = await tx
-      .select()
-      .from(managedAgents)
-      .where(
-        and(
-          eq(managedAgents.organizationId, ctx.organizationId),
-          eq(managedAgents.agentId, row.agentId),
-        ),
-      );
     if (identity) {
-      if (
-        !identity.enabled ||
-        !(await responsibleRole(tx, ctx.organizationId, identity))
-      ) {
-        throw new ActionError(
-          "FORBIDDEN",
-          "Agent is disabled or lacks an active responsible member",
-        );
-      }
       const policy = AgentAutonomyPolicy.parse(identity.autonomyPolicy);
       const policyDecision =
         row.action === EXTERNAL_TOOL_INVOKE_ACTION &&
@@ -628,20 +780,56 @@ export function registerApprovalActions(
     };
   }
 
+  async function assertRequiredApproverRole(
+    tx: DbExecutor,
+    ctx: ActionContext,
+    row: ApprovalRow,
+  ): Promise<void> {
+    const required =
+      row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
+    if (required === "owner_only") {
+      const role = await workspaceRole(tx, ctx.organizationId, ctx.actor.id);
+      if (role !== "owner") {
+        throw new ActionError(
+          "FORBIDDEN",
+          "Only workspace owners can resolve this owner-only approval",
+        );
+      }
+    }
+  }
+
   function assertPersonalAiCanResolve(
     ctx: ActionContext,
-    action: RegisteredAction,
-    policy: ApprovalPolicyConfiguration,
+    action: RegisteredAction | null,
+    policy: ApprovalPolicyConfigurationV2,
+    row: ApprovalRow,
   ): void {
+    if (ctx.actor.kind !== "user" || !ctx.actor.personalAi) return;
+    const requiredApproverRole =
+      row.requiredApproverRole ?? row.policyDecision?.requiredApproverRole;
+    const requireFourEyes =
+      policy.fourEyesApproval ||
+      row.requireFourEyes ||
+      row.policyDecision?.requireFourEyes === true;
+    const decidingLayer = row.policyDecision?.decidingLayer;
+
     if (
-      ctx.actor.kind === "user" &&
-      ctx.actor.personalAi &&
-      action.externalSend &&
-      policy.humanConfirmationForAiSends
+      (action?.externalSend && policy.humanConfirmationForAiSends) ||
+      action?.alwaysRequireAgentApproval ||
+      row.riskTier === "admin" ||
+      action?.riskTier === "admin" ||
+      (action && !action.personalAiCallable) ||
+      (row.action === EXTERNAL_TOOL_INVOKE_ACTION && !row.policyDecision) ||
+      row.action === RUNNER_STEP_CHECKPOINT_ACTION ||
+      requiredApproverRole === "owner_only" ||
+      requireFourEyes ||
+      decidingLayer === "extra_check_approval" ||
+      decidingLayer === "locked_floor" ||
+      decidingLayer === "external_tool_ceiling"
     ) {
       throw new ActionError(
         "FORBIDDEN",
-        "External sends require direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
+        "This approval requires direct human confirmation in the browser or CLI and cannot be resolved through a Personal AI Connection",
       );
     }
   }
@@ -651,7 +839,7 @@ export function registerApprovalActions(
     ctx: ActionContext,
     row: ApprovalRow,
     action: RegisteredAction,
-    policy: ApprovalPolicyConfiguration,
+    policy: ApprovalPolicyConfigurationV2,
     editedInput: unknown,
   ): Promise<void> {
     if (
@@ -680,18 +868,101 @@ export function registerApprovalActions(
     tx: DbExecutor,
     ctx: ActionContext,
     row: ApprovalRow,
-    policy: ApprovalPolicyConfiguration,
+    policy: ApprovalPolicyConfigurationV2,
   ): Promise<void> {
-    if (!policy.fourEyesApproval) return;
+    const fourEyesRequired =
+      policy.fourEyesApproval ||
+      row.requireFourEyes ||
+      row.policyDecision?.requireFourEyes === true;
+    if (!fourEyesRequired) return;
+
+    if (ctx.actor.kind === "user" && ctx.actor.personalAi) {
+      throw new ActionError(
+        "FORBIDDEN",
+        "Four-Eyes Approval is enabled: Personal AI Connections cannot satisfy Four-Eyes approval",
+      );
+    }
+
+    const blockedMemberIds = new Set<string>();
+    if (row.requestedByMemberId) {
+      blockedMemberIds.add(row.requestedByMemberId);
+    }
+    for (const originalUserId of row.policyDecision?.originalResponsibleUserIds ??
+      []) {
+      if (originalUserId) {
+        blockedMemberIds.add(originalUserId);
+      }
+    }
+    if (row.checkpointJson?.ownerUserId) {
+      blockedMemberIds.add(row.checkpointJson.ownerUserId);
+    }
     const { kind, requesterId: reqId } = await resolveEffectiveRequester(
       tx,
       row,
     );
-    if (
-      (kind === "user" || kind === "personal_ai") &&
-      reqId &&
-      reqId === ctx.actor.id
-    ) {
+    if ((kind === "user" || kind === "personal_ai") && reqId) {
+      blockedMemberIds.add(reqId);
+    } else if (kind === "agent") {
+      const [identity] = await tx
+        .select({ ownerUserId: managedAgents.ownerUserId })
+        .from(managedAgents)
+        .where(
+          and(
+            eq(managedAgents.organizationId, row.organizationId),
+            eq(managedAgents.agentId, row.agentId),
+          ),
+        );
+      if (identity?.ownerUserId) {
+        blockedMemberIds.add(identity.ownerUserId);
+      }
+      if (row.runId) {
+        const lineage = await ports
+          ?.get(ScheduleLineagePort)
+          ?.lookupRunLineage(tx, {
+            organizationId: row.organizationId,
+            runId: row.runId,
+          });
+        if (lineage?.responsibleMemberId) {
+          blockedMemberIds.add(lineage.responsibleMemberId);
+        } else {
+          const triggererUserId = await ports
+            ?.get(AgentRunTriggererPort)
+            ?.lookupTriggererUserId(tx, {
+              organizationId: row.organizationId,
+              runId: row.runId,
+            });
+          if (triggererUserId) {
+            blockedMemberIds.add(triggererUserId);
+          }
+        }
+      }
+    } else if (kind === "automation") {
+      const automationId = row.agentId.startsWith("automation:")
+        ? row.agentId.slice("automation:".length)
+        : reqId;
+      const standing = await ports?.get(AutomationApprovalPort)?.standing(tx, {
+        organizationId: row.organizationId,
+        automationId,
+        retryKey: row.idempotencyKey,
+      });
+      if (standing?.ok && standing.responsibleMemberId) {
+        blockedMemberIds.add(standing.responsibleMemberId);
+      }
+      if (row.originKind === "schedule" && row.originRefId) {
+        const schedStanding = await ports
+          ?.get(ScheduleStandingPort)
+          ?.standing(tx, {
+            organizationId: row.organizationId,
+            scheduleId: row.originRefId,
+            allowOneShotDisabled: true,
+          });
+        if (schedStanding?.ok && schedStanding.responsibleMemberId) {
+          blockedMemberIds.add(schedStanding.responsibleMemberId);
+        }
+      }
+    }
+
+    if (blockedMemberIds.has(ctx.actor.id)) {
       throw new ActionError(
         "FORBIDDEN",
         "Four-Eyes Approval is enabled: requester cannot approve their own request",
@@ -735,14 +1006,33 @@ export function registerApprovalActions(
       );
     if (row.status !== "pending")
       throw new ActionError("CONFLICT", `Approval is already ${row.status}`);
+    const dbNow = await resolveDbNow(tx);
+    if (row.expiresAt && new Date(row.expiresAt).getTime() <= dbNow.getTime()) {
+      throw new ActionError("CONFLICT", "Approval request has expired");
+    }
 
-    if (row.action === RUNNER_STEP_CHECKPOINT_ACTION) {
-      if (!ctx.permissions.includes(APPROVAL_CHECKPOINT)) {
-        throw new ActionError(
-          "FORBIDDEN",
-          `Missing permission to approve action: ${APPROVAL_CHECKPOINT}`,
-        );
-      }
+    const isCheckpoint = row.action === RUNNER_STEP_CHECKPOINT_ACTION;
+    const action = isCheckpoint ? null : actions.get(row.action);
+    const requiredPermission = isCheckpoint
+      ? APPROVAL_CHECKPOINT
+      : action!.permission;
+    if (!ctx.permissions.includes(requiredPermission)) {
+      throw new ActionError(
+        "FORBIDDEN",
+        `Missing permission to approve action: ${requiredPermission}`,
+      );
+    }
+
+    const { content: approvalPolicy } = await loadApprovalPolicyStrict(
+      tx,
+      ctx.organizationId,
+    );
+    await assertRequiredApproverRole(tx, ctx, row);
+    assertPersonalAiCanResolve(ctx, action, approvalPolicy, row);
+    await assertFourEyes(tx, ctx, row, approvalPolicy);
+    await assertRequesterStandingInTx(tx, ctx, row, action, dbNow);
+
+    if (isCheckpoint) {
       if (editedInput !== undefined) {
         throw new ActionError(
           "INVALID_INPUT",
@@ -813,24 +1103,9 @@ export function registerApprovalActions(
       return view(updated!);
     }
 
-    const action = actions.get(row.action);
-    if (!ctx.permissions.includes(action.permission)) {
-      throw new ActionError(
-        "FORBIDDEN",
-        `Missing permission to approve action: ${action.permission}`,
-      );
-    }
-
-    const { content: approvalPolicy } = await loadApprovalPolicy(
-      tx,
-      ctx.organizationId,
-    );
-    assertPersonalAiCanResolve(ctx, action, approvalPolicy);
-    await assertFourEyes(tx, ctx, row, approvalPolicy);
-
     const wasEdited = editedInput !== undefined;
     const targetInput = wasEdited
-      ? await normalizeEditedApprovalInput(action, row.input, editedInput, {
+      ? await normalizeEditedApprovalInput(action!, row.input, editedInput, {
           ...ctx,
           tx,
         })
@@ -840,8 +1115,9 @@ export function registerApprovalActions(
       tx,
       ctx,
       row,
-      action,
+      action!,
       targetInput,
+      dbNow,
     );
 
     if (row.allowedActions && !row.allowedActions.includes(row.action)) {
@@ -906,7 +1182,7 @@ export function registerApprovalActions(
       key: executionReceiptKey,
       action: row.action,
       fingerprint: executionFingerprint,
-      result: withoutSecretFields(execResult, action.secretResultFields),
+      result: withoutSecretFields(execResult, action!.secretResultFields),
       actor: executionActor,
       touched: [...touched.values()],
     });
@@ -977,6 +1253,8 @@ export function registerApprovalActions(
     riskTier: "read",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: ListWorkspaceApprovals,
     output: WorkspaceApprovalPage,
     authorize: liveApprover,
@@ -1049,6 +1327,8 @@ export function registerApprovalActions(
     riskTier: "read",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: GetWorkspaceApproval,
     output: WorkspaceApproval,
     authorize: liveApprover,
@@ -1081,6 +1361,8 @@ export function registerApprovalActions(
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: CountWorkspaceApprovals,
     output: WorkspaceApprovalPendingCount,
     authorize: liveApprover,
@@ -1111,6 +1393,8 @@ export function registerApprovalActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: ApproveWorkspaceApproval,
     output: WorkspaceApproval,
     authorize: liveApprover,
@@ -1145,6 +1429,8 @@ export function registerApprovalActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: RejectWorkspaceApproval,
     output: WorkspaceApproval,
     authorize: liveApprover,
@@ -1171,6 +1457,7 @@ export function registerApprovalActions(
         .for("update");
       if (!row)
         throw new ActionError("NOT_FOUND", "Approval request not found");
+      await assertRequiredApproverRole(ctx.tx, ctx, row);
       if (
         input.expectedVersion !== undefined &&
         row.version !== input.expectedVersion
@@ -1237,6 +1524,8 @@ export function registerApprovalActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: EditWorkspaceApproval,
     output: WorkspaceApproval,
     touches: (_input, out) => [
@@ -1257,6 +1546,7 @@ export function registerApprovalActions(
       if (!row) {
         throw new ActionError("NOT_FOUND", "Approval request not found");
       }
+      await assertRequiredApproverRole(ctx.tx, ctx, row);
       if (row.version !== input.expectedVersion) {
         throw new ActionError(
           "CONFLICT",
@@ -1280,24 +1570,25 @@ export function registerApprovalActions(
           `Missing permission to edit action: ${action.permission}`,
         );
       }
-      const { content: approvalPolicy } = await loadApprovalPolicy(
+      const { content: approvalPolicy } = await loadApprovalPolicyStrict(
         ctx.tx,
         ctx.organizationId,
       );
 
-      const parsed = await normalizeEditedApprovalInput(
-        action,
-        row.input,
-        input.input,
-        ctx,
-      );
+      const parsedInput = action.input.parse(input.input);
       await assertPersonalAiCanEdit(
         ctx.tx,
         ctx,
         row,
         action,
         approvalPolicy,
-        parsed,
+        parsedInput,
+      );
+      const parsed = await normalizeEditedApprovalInput(
+        action,
+        row.input,
+        parsedInput,
+        ctx,
       );
 
       const { executionActor } = await resolveExecutionActor(
@@ -1385,6 +1676,8 @@ export function registerApprovalActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: BatchApproveWorkspaceApprovals,
     output: BatchApproveWorkspaceApprovalsResult,
     authorize: liveApprover,
@@ -1473,6 +1766,8 @@ export function registerApprovalActions(
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: BatchRejectWorkspaceApprovals,
     output: BatchRejectWorkspaceApprovalsResult,
     authorize: liveApprover,
@@ -1496,6 +1791,7 @@ export function registerApprovalActions(
             if (!row) {
               throw new ActionError("NOT_FOUND", "Approval request not found");
             }
+            await assertRequiredApproverRole(sp, ctx, row);
             const expectedVersion = input.expectedVersions?.[id];
             if (
               expectedVersion !== undefined &&
@@ -1586,32 +1882,36 @@ export function registerApprovalActions(
   actions.register("workspace", {
     name: "workspace.approval.policy.get",
     description:
-      "Owners and editors granted approval access: read workspace approval policy (human confirmation and four-eyes settings).",
+      "Owners and editors granted approval access: read workspace approval policy (human confirmation, four-eyes, extra checks, and trust grants).",
     permission: APPROVAL_READ,
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: z.strictObject({}),
     output: ApprovalPolicyState,
     authorize: liveApprover,
     handler: async (_input, ctx) =>
-      loadApprovalPolicy(ctx.tx, ctx.organizationId),
+      loadApprovalPolicyStrict(ctx.tx, ctx.organizationId),
   });
 
   actions.register("workspace", {
     name: "workspace.approval.policy.publish",
     description:
-      "Owners only: publish workspace approval policy settings (human confirmation for AI sends and four-eyes approval).",
+      "Owners only: publish workspace approval policy settings (human confirmation, four-eyes approval, extra checks, and trust grants).",
     permission: "configuration:publish",
     mutation: true,
     riskTier: "admin",
     agentInvocable: false,
     personalAiCallable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: PublishApprovalPolicy,
     output: ConfigurationRevision,
     authorize: async (_input, ctx) => {
-      if (ctx.actor.kind !== "user") {
+      if (ctx.actor.kind !== "user" || ctx.actor.automation) {
         throw new ActionError(
           "FORBIDDEN",
           "Only workspace owners can publish approval policy",
@@ -1629,15 +1929,23 @@ export function registerApprovalActions(
         );
       }
     },
-    handler: async ({ content, expectedRevision }, ctx) =>
-      publishConfiguration(
+    handler: async ({ content, expectedRevision }, ctx) => {
+      const parsed = ApprovalPolicyConfigurationV2.parse(content);
+      if (parsed.trustGrants.length > 0) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "Trust grants require Phase 2A execution authorization and budget reservations",
+        );
+      }
+      return publishConfiguration(
         ctx,
         bus,
         APPROVAL_POLICY_KEY,
-        1,
-        ApprovalPolicyConfiguration.parse(content),
+        2,
+        parsed,
         expectedRevision,
-      ),
+      );
+    },
   });
 
   actions.register("workspace", {
@@ -1649,6 +1957,8 @@ export function registerApprovalActions(
     riskTier: "internal_write",
     agentInvocable: true,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: RequestApprovalCheckpoint,
     output: RequestApprovalCheckpointResult,
     touches: (_, out) => [
@@ -1693,11 +2003,33 @@ export function registerApprovalActions(
     },
     handler: async (input, ctx) => {
       let ownerUserId = input.checkpoint.ownerUserId;
+      let requestedByMemberId: string | null = ownerUserId ?? null;
       if (ctx.actor.kind === "user") {
         ownerUserId = ctx.actor.id;
+        requestedByMemberId = ctx.actor.id;
       } else if (ctx.actor.kind === "agent") {
         const identity = await requireManagedAgent(ctx);
         ownerUserId = identity.ownerUserId;
+        requestedByMemberId = identity.ownerUserId;
+        if (ctx.actor.runId) {
+          const lineage = await ports
+            ?.get(ScheduleLineagePort)
+            ?.lookupRunLineage(ctx.tx, {
+              organizationId: ctx.organizationId,
+              runId: ctx.actor.runId,
+            });
+          if (lineage) {
+            requestedByMemberId = lineage.responsibleMemberId;
+          } else {
+            const triggererUserId = await ports
+              ?.get(AgentRunTriggererPort)
+              ?.lookupTriggererUserId(ctx.tx, {
+                organizationId: ctx.organizationId,
+                runId: ctx.actor.runId,
+              });
+            requestedByMemberId = triggererUserId ?? identity.ownerUserId;
+          }
+        }
       }
       const checkpoint: RunnerStepCheckpoint = {
         ...input.checkpoint,
@@ -1728,6 +2060,30 @@ export function registerApprovalActions(
         )
         .digest("hex");
 
+      const checkpointRequesterKind: RequesterKind =
+        ctx.actor.kind === "agent"
+          ? "agent"
+          : ctx.actor.kind === "user" && ctx.actor.personalAi
+            ? "personal_ai"
+            : "user";
+      const checkpointOriginKind: ApprovalOriginKind =
+        ctx.actor.kind === "agent"
+          ? checkpoint.scheduleId
+            ? "schedule"
+            : "agent_run"
+          : ctx.actor.kind === "user" && ctx.actor.personalAi
+            ? "personal_token"
+            : "interactive";
+      const checkpointOriginRefId =
+        ctx.actor.kind === "agent"
+          ? (checkpoint.scheduleRunId ??
+            checkpoint.scheduleId ??
+            ctx.actor.runId ??
+            ctx.actor.id)
+          : ctx.actor.kind === "user" && ctx.actor.personalAi
+            ? ctx.actor.personalAi.tokenId
+            : null;
+
       await ctx.tx.insert(workspaceApprovals).values({
         organizationId: ctx.organizationId,
         id: approvalId,
@@ -1744,6 +2100,11 @@ export function registerApprovalActions(
         status: "pending",
         version: 1,
         requestedAt: now,
+        requesterKind: checkpointRequesterKind,
+        requesterId: ctx.actor.id,
+        requestedByMemberId,
+        originKind: checkpointOriginKind,
+        originRefId: checkpointOriginRefId,
         checkpointJson: checkpoint,
         checkpointState: "awaiting_approval",
       });
@@ -1784,6 +2145,8 @@ export function registerApprovalActions(
     riskTier: "internal_write",
     agentInvocable: false,
     personalAiCallable: true,
+    automationCallable: false,
+    governanceExcluded: true,
     input: ClaimApprovalCheckpointResume,
     output: ClaimApprovalCheckpointResumeResult,
     touches: (_, out) => [

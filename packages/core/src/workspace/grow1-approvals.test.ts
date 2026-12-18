@@ -38,6 +38,8 @@ import { setMembership } from "../auth/admin.ts";
 import { user } from "../auth/schema.ts";
 import { outbox } from "../db/schema.ts";
 import { APPROVAL_MANAGE, APPROVAL_READ } from "./approvals.ts";
+import { personalMcpTokens } from "./personal-token-schema.ts";
+import { personalTokenHash } from "./personal-tokens.ts";
 import { workspacePlugin } from "./plugin.ts";
 
 const url = process.env["DATABASE_URL"];
@@ -127,6 +129,7 @@ function buildApprovalTestPlatform(options: {
         externalSend: true,
         agentInvocable: true,
         personalAiCallable: true,
+        editableApprovalFields: ["subject", "body"],
         input: SendInput,
         output: z.strictObject({ sent: z.literal(true), to: z.string() }),
         approvalPreview: async (input) => ({
@@ -160,6 +163,7 @@ function buildApprovalTestPlatform(options: {
         riskTier: "external_effect",
         externalSend: true,
         agentInvocable: true,
+        editableApprovalFields: ["to", "subject", "body"],
         input: SendInput,
         output: z.strictObject({ sent: z.literal(true) }),
         approvalSummary: async (input, ctx) => {
@@ -359,6 +363,14 @@ test(
 
     // 2. Personal AI externalSend is intercepted with agentId="personal-ai:<tokenId>" & requesterKind="personal_ai",
     // AND Personal AI cannot approve/edit/batchApprove externalSend approvals!
+    await db.insert(personalMcpTokens).values({
+      organizationId: orgId,
+      id: "tok-pai-1",
+      userId: owner1.actor.id,
+      name: "Personal AI CLI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
     const personalAiPrincipal: Principal = {
       organizationId: orgId,
       actor: {

@@ -79,6 +79,7 @@ const plugin: ServerPlugin = {
         mutation: true,
         riskTier: "external_effect",
         agentInvocable: true,
+        ...(scope === "shared" ? { editableApprovalFields: ["to"] } : {}),
         input: z.strictObject({ to: z.string().min(1).max(100) }),
         output: z.object({ to: z.string() }),
         handler: async (input, ctx) => {

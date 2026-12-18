@@ -148,6 +148,7 @@ function composeTestPlatform() {
         mutation: true,
         riskTier: "external_effect",
         agentInvocable: true,
+        editableApprovalFields: ["company", "channel"],
         input: z.strictObject({ company: z.string().min(1), channel: z.string().min(1) }),
         output: z.object({ delivered: z.literal(true), company: z.string(), actor: z.unknown() }),
         handler: async (input, ctx) => ({
@@ -834,6 +835,7 @@ test(
         ).approvalId;
       });
 
+      // Personal AI cannot approve alwaysRequireAgentApproval gates; owner confirms directly in browser/CLI.
       await withClient(ownerTok.secret, async (client) => {
         for (const approvalId of [pendingAgentEnableId, pendingAgentDefaultsId]) {
           const approveRes = await client.callTool({
@@ -843,9 +845,21 @@ test(
               input: { id: approvalId, expectedVersion: 1 },
             },
           });
-          assert.equal(approveRes.isError, undefined);
+          assert.equal(approveRes.isError, true);
+          assert.match(textOf(approveRes), /FORBIDDEN/);
         }
       });
+      for (const approvalId of [pendingAgentEnableId, pendingAgentDefaultsId]) {
+        const directApproved = WorkspaceApproval.parse(
+          await runtime.execute(
+            "workspace.approval.approve",
+            { id: approvalId, expectedVersion: 1 },
+            owner.principal,
+            randomUUID(),
+          ),
+        );
+        assert.equal(directApproved.status, "approved");
+      }
       await withClient(viewerTok.secret, async (client) => {
         const { tools } = await client.listTools();
         assert.ok(tools.every((t) => t.annotations?.readOnlyHint === true));

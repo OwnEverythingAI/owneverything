@@ -5,7 +5,11 @@ import {
   workspaceCustomModules,
   workspaceCustomRecords,
 } from "../workspace/custom-module-schema.ts";
-import { workspaceApprovals } from "../workspace/approval-schema.ts";
+import {
+  workspaceApprovalRuntimeState,
+  workspaceApprovals,
+  workspaceGrantState,
+} from "../workspace/approval-schema.ts";
 import { workspaceConnections } from "../workspace/connection-schema.ts";
 import {
   emailBarrierClears,
@@ -75,6 +79,8 @@ export const coreSchema = {
   workspaceCustomModules,
   workspaceCustomRecords,
   workspaceApprovals,
+  workspaceApprovalRuntimeState,
+  workspaceGrantState,
   workspaceConnections,
   workspaceExternalLinks,
   contactSuppressions,

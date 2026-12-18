@@ -8,6 +8,7 @@ import {
   type Actor,
   type ApprovalRenderedPreview,
   type ApprovalSummary,
+  type GovernanceCategory,
   type RecordReference,
 } from "@owneverything/contracts";
 import { PluginRegistry } from "../plugins/registry.ts";
@@ -188,6 +189,37 @@ export interface ActionDefinition<I, O> {
    */
   externalSend?: boolean;
   /**
+   * Whether typed automations (`actor.automation`) may execute this action (ADR 0095).
+   * Defaults to `riskTier !== "admin" && !governanceExcluded`, and is explicitly
+   * `false` for `workspace.approval.*`, `workspace.approval.policy.*`, and governance actions.
+   */
+  automationCallable?: boolean;
+  /**
+   * Strict allowlist of top-level input keys editable via `workspace.approval.edit`
+   * or `workspace.approval.approve({ input })`. Defaults to `[]` if omitted.
+   */
+  editableApprovalFields?: readonly string[];
+  /**
+   * When true, this action bypasses general workspace approval policy interception
+   * (e.g. `workspace.approval.*`, policy admin, internal workers, runner checkpoints).
+   */
+  governanceExcluded?: boolean;
+  /** Governance categories evaluated by workspace Extra Checks (ADR 0095). */
+  governanceCategories?: readonly GovernanceCategory[];
+  /**
+   * Optional facts collector evaluated inside the mutation transaction (after
+   * `authorize()`, with `prepared` available) for `evaluateApprovalPolicy`.
+   */
+  approvalPolicyFacts?(
+    input: NoInfer<I>,
+    context: ActionContext & { prepared?: unknown },
+  ): Promise<Record<string, unknown>> | Record<string, unknown>;
+  /**
+   * Explicit opt-in required for Trust Grants to relax approval on this action.
+   * Defaults to `false`.
+   */
+  allowPolicyGrant?: boolean;
+  /**
    * Top-level output fields returned to this caller only, such as a one-time
    * secret (ADR 0039). They are omitted from the stored retry receipt, so a
    * replay returns the result without them. Each must be optional in `output`.
@@ -263,6 +295,11 @@ export interface RegisteredAction {
   personalAiCallable: boolean;
   alwaysRequireAgentApproval: boolean;
   externalSend: boolean;
+  automationCallable: boolean;
+  editableApprovalFields: readonly string[];
+  governanceExcluded: boolean;
+  governanceCategories: readonly GovernanceCategory[];
+  allowPolicyGrant: boolean;
   secretResultFields: readonly string[];
   agent?: AgentPresentation<unknown, unknown>;
   input: z.ZodType;
@@ -288,6 +325,10 @@ export interface RegisteredAction {
     input: unknown,
     context: ActionContext,
   ): Promise<unknown>;
+  approvalPolicyFacts?(
+    input: unknown,
+    context: ActionContext & { prepared?: unknown },
+  ): Promise<Record<string, unknown>> | Record<string, unknown>;
 }
 export interface ActionOverride {
   plugin: string;
@@ -370,6 +411,13 @@ export class ActionRegistry {
     const alwaysRequireAgentApproval =
       definition.alwaysRequireAgentApproval === true;
     const externalSend = definition.externalSend === true;
+    const governanceExcluded = definition.governanceExcluded === true;
+    const automationCallable =
+      definition.automationCallable ??
+      (riskTier !== "admin" && !governanceExcluded);
+    const editableApprovalFields = [...(definition.editableApprovalFields ?? [])];
+    const governanceCategories = [...(definition.governanceCategories ?? [])];
+    const allowPolicyGrant = definition.allowPolicyGrant === true;
     const {
       preValidate,
       prepareOutsideTx,
@@ -378,6 +426,7 @@ export class ActionRegistry {
       approvalSummary,
       approvalPreview,
       bindApprovalInput,
+      approvalPolicyFacts,
       ...rest
     } = definition;
     this.#actions.set(definition.name, {
@@ -390,6 +439,11 @@ export class ActionRegistry {
       personalAiCallable,
       alwaysRequireAgentApproval,
       externalSend,
+      automationCallable,
+      editableApprovalFields,
+      governanceExcluded,
+      governanceCategories,
+      allowPolicyGrant,
       secretResultFields,
       authorize: async (input, context) =>
         definition.authorize?.(definition.input.parse(input), context),
@@ -435,6 +489,14 @@ export class ActionRegistry {
               bindApprovalInput(definition.input.parse(input), context),
           }
         : {}),
+      ...(approvalPolicyFacts
+        ? {
+            approvalPolicyFacts: (
+              input: unknown,
+              context: ActionContext & { prepared?: unknown },
+            ) => approvalPolicyFacts(definition.input.parse(input), context),
+          }
+        : {}),
     });
   }
   /** One explicit override per action. Composition order never chooses a winner. */
@@ -466,6 +528,11 @@ export class ActionRegistry {
       agentInvocable: a.agentInvocable,
       managedAgentCallable: a.managedAgentCallable,
       personalAiCallable: a.personalAiCallable,
+      automationCallable: a.automationCallable,
+      governanceExcluded: a.governanceExcluded,
+      governanceCategories: a.governanceCategories,
+      allowPolicyGrant: a.allowPolicyGrant,
+      editableApprovalFields: a.editableApprovalFields,
       // Describe what callers send and receive; transforms (such as email
       // normalization) are implementation details of the parsed value.
       inputSchema: z.toJSONSchema(a.input, { io: "input" }),

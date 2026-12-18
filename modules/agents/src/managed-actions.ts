@@ -89,6 +89,8 @@ export function installManagedActions(
     mutation: false,
     riskTier: "read",
     agentInvocable: false,
+    automationCallable: false,
+    governanceExcluded: true,
     input: z.strictObject({}),
     output: z.object({
       validation: z.boolean(),
@@ -132,6 +134,8 @@ export function installManagedActions(
     permission: "agents:run",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: z.strictObject({ workerId: z.string().min(1).max(120) }),
     output: z.boolean(),
     authorize: managementWorker,
@@ -157,6 +161,8 @@ export function installManagedActions(
     permission: "agents:run",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: z.strictObject({}),
     output: ValidationClaim.or(z.literal(false)),
     authorize: managementWorker,
@@ -223,6 +229,8 @@ export function installManagedActions(
     permission: "agents:run",
     mutation: true,
     riskTier: "admin",
+    automationCallable: false,
+    governanceExcluded: true,
     input: ValidationClaim.pick({ id: true, version: true, leaseToken: true })
       .extend({ valid: z.boolean() })
       .strict(),

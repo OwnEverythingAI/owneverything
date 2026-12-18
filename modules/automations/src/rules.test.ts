@@ -1,16 +1,26 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
+  ActionError,
   ActionRegistry,
+  ActionRuntime,
   AttributeRegistry,
   ConfigurationRegistry,
   InMemoryEventBus,
   PluginRegistry,
   PortRegistry,
+  coreSchema,
+  createDb,
+  migrateCore,
+  setWorkspaceAppEnabled,
   type ActionContext,
   type Principal,
+  type ServerPlugin,
 } from "@owneverything/core";
+import { workspacePlugin } from "@owneverything/core/workspace";
 import {
   BUNDLED_INTEGRATION_PACKS,
   ExternalToolPort,
@@ -20,6 +30,7 @@ import {
   type ExternalToolService,
   type IntegrationStarterRecipe,
 } from "@owneverything/contracts";
+import { serviceId } from "./index.ts";
 import {
   EXTERNAL_TOOL_APPROVAL_NOTE,
   EXTERNAL_TOOL_INVOKE_ACTION,
@@ -814,3 +825,403 @@ test("every bundled pack's automation recipes parse with the runtime's schema an
   }
   assert.ok(recipes >= 4, "expected the bundled automation recipes to be checked");
 });
+
+test("buildCatalog and checkAutomation exclude non-automationCallable and governanceExcluded actions", () => {
+  const filteredCatalog = buildCatalog(
+    [
+      {
+        name: "demo.note.create",
+        description: "Create a note",
+        permission: "demo:write",
+        mutation: true,
+        automationCallable: true,
+        governanceExcluded: false,
+        inputSchema: {
+          type: "object",
+          properties: { title: { type: "string" } },
+          required: ["title"],
+        },
+      },
+      {
+        name: "workspace.approval.approve",
+        description: "Approve a pending approval",
+        permission: "approval:manage",
+        mutation: true,
+        automationCallable: false,
+        governanceExcluded: true,
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+      {
+        name: "workspace.approval.policy.publish",
+        description: "Publish workspace approval policy",
+        permission: "configuration:publish",
+        mutation: true,
+        automationCallable: false,
+        governanceExcluded: true,
+        inputSchema: {
+          type: "object",
+          properties: { content: { type: "object" } },
+          required: ["content"],
+        },
+      },
+      {
+        name: "demo.admin.reset",
+        description: "Admin-only reset",
+        permission: "demo:admin",
+        mutation: true,
+        automationCallable: false,
+        inputSchema: {
+          type: "object",
+          properties: { confirm: { type: "boolean" } },
+          required: ["confirm"],
+        },
+      },
+      {
+        name: "demo.internal.governance",
+        description: "Governance excluded internal step",
+        permission: "demo:write",
+        mutation: true,
+        governanceExcluded: true,
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+    ],
+    [
+      {
+        name: "demo",
+        version: "1.0.0",
+        apiVersion: "*",
+        entities: [],
+        permissions: [],
+        publishes: [happened.type],
+        subscribes: [],
+        actions: [],
+      },
+    ],
+    [happened],
+  );
+
+  assert.deepEqual(
+    filteredCatalog.actions.map((a) => a.name),
+    ["demo.note.create"],
+  );
+
+  for (const blockedAction of [
+    "workspace.approval.approve",
+    "workspace.approval.policy.publish",
+    "demo.admin.reset",
+    "demo.internal.governance",
+  ]) {
+    const check = checkAutomation(
+      {
+        id: crypto.randomUUID(),
+        name: `Rule targeting ${blockedAction}`,
+        enabled: true,
+        event: happened.type,
+        conditions: [],
+        action: blockedAction,
+        input: [],
+      },
+      filteredCatalog,
+    );
+    assert.equal(check.action.resolved, false, blockedAction);
+    assert.match(check.issues.join("\n"), /not available/, blockedAction);
+  }
+});
+
+test(
+  "workspace.approval.* and workspace.approval.policy.publish are excluded from automation catalog, creation, dispatch, and execution",
+  { skip: !process.env["DATABASE_URL"] },
+  async () => {
+    const connection = createDb(process.env["DATABASE_URL"]!);
+    try {
+      await migrateCore(connection.db);
+      const plugins = new PluginRegistry();
+      const actions = new ActionRegistry(plugins);
+      const configurationsRegistry = new ConfigurationRegistry();
+      const attributes = new AttributeRegistry(plugins);
+      const bus = new InMemoryEventBus();
+      const ports = new PortRegistry(plugins);
+
+      const automations = createAutomationsPlugin({
+        rolePermissions: {
+          owner: [
+            "automations:read",
+            "configuration:publish",
+            "approval:read",
+            "approval:manage",
+          ],
+          editor: ["automations:read", "approval:read"],
+          viewer: [],
+        },
+        events: [happened],
+      });
+      const demoPlugin: ServerPlugin = {
+        manifest: {
+          name: "demo",
+          version: "1.0.0",
+          apiVersion: "*",
+          entities: [],
+          permissions: ["demo:write"],
+          publishes: [happened.type],
+          subscribes: [],
+          actions: ["demo.note.create"],
+        },
+        install(ctx: Parameters<typeof automations.install>[0]) {
+          ctx.actions.register("demo", {
+            name: "demo.note.create",
+            description: "Create a note",
+            permission: "demo:write",
+            mutation: true,
+            input: z.strictObject({ title: z.string() }),
+            output: z.strictObject({ ok: z.literal(true) }),
+            handler: async () => ({ ok: true as const }),
+          });
+        },
+      };
+
+      const runtime = new ActionRuntime(
+        connection.db,
+        actions,
+        bus,
+        ports,
+      );
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugins.register(plugin.manifest);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        await plugin.migrate?.(connection.db);
+      }
+      for (const plugin of [workspacePlugin, automations, demoPlugin]) {
+        plugin.install({
+          actions,
+          configurations: configurationsRegistry,
+          attributes,
+          bus,
+          ports,
+          execute: (action, input, principal, idempotencyKey) =>
+            runtime.execute(action, input, principal, idempotencyKey),
+        });
+      }
+
+      const orgId = `auto-gov-${randomUUID()}`;
+      const ownerId = `usr-owner-${randomUUID()}`;
+      try {
+        const now = new Date();
+      await connection.db.insert(coreSchema.user).values({
+        id: ownerId,
+        name: "Owner",
+        email: `${ownerId}@example.test`,
+        emailVerified: true,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await connection.db.insert(coreSchema.memberships).values({
+        organizationId: orgId,
+        userId: ownerId,
+        role: "owner",
+      });
+      await setWorkspaceAppEnabled(connection.db, orgId, "automations", true);
+
+      const ownerPrincipal: Principal = {
+        organizationId: orgId,
+        actor: { kind: "user", id: ownerId },
+        permissions: [
+          "automations:read",
+          "configuration:publish",
+          "approval:read",
+          "approval:manage",
+        ],
+      };
+
+      // 1. Catalog and search exclude workspace.approval.* and workspace.approval.policy.publish
+      const cat = (await runtime.execute(
+        "automations.catalog",
+        {},
+        ownerPrincipal,
+      )) as { actions: Array<{ name: string }> };
+      assert.ok(
+        cat.actions.some((a) => a.name === "demo.note.create"),
+        "expected automation-callable demo action in catalog",
+      );
+      for (const forbidden of [
+        "workspace.approval.list",
+        "workspace.approval.get",
+        "workspace.approval.count",
+        "workspace.approval.approve",
+        "workspace.approval.reject",
+        "workspace.approval.edit",
+        "workspace.approval.batchApprove",
+        "workspace.approval.batchReject",
+        "workspace.approval.policy.get",
+        "workspace.approval.policy.publish",
+      ]) {
+        assert.equal(
+          cat.actions.some((a) => a.name === forbidden),
+          false,
+          `expected ${forbidden} to be excluded from automations.catalog`,
+        );
+      }
+      const search = (await runtime.execute(
+        "automations.action.search",
+        { query: "approval", limit: 50 },
+        ownerPrincipal,
+      )) as { actions: Array<{ name: string }> };
+      assert.equal(
+        search.actions.some((a) => a.name.startsWith("workspace.approval.")),
+        false,
+      );
+
+      // 2. Creating an automation targeting workspace.approval.approve or workspace.approval.policy.publish fails
+      for (const targetAction of [
+        "workspace.approval.approve",
+        "workspace.approval.policy.publish",
+      ]) {
+        await assert.rejects(
+          () =>
+            runtime.execute(
+              "automations.automation.create",
+              {
+                name: `Blocked ${targetAction}`,
+                enabled: true,
+                event: happened.type,
+                conditions: [],
+                action: targetAction,
+                input: [],
+              },
+              ownerPrincipal,
+              randomUUID(),
+            ),
+          (err: unknown) =>
+            err instanceof ActionError &&
+            err.code === "INVALID_INPUT" &&
+            /not available/.test(err.message),
+        );
+      }
+
+      // 3. Even if a rule exists in configuration_revisions, automations.dispatch.match blocks it
+      const ruleId = randomUUID();
+      const revisionId = randomUUID();
+      await connection.db.insert(coreSchema.configurationRevisions).values({
+        organizationId: orgId,
+        id: revisionId,
+        key: "automations.rules",
+        schemaVersion: 1,
+        revision: 1,
+        content: {
+          automations: [
+            {
+              id: ruleId,
+              name: "Legacy approval rule",
+              enabled: true,
+              event: happened.type,
+              conditions: [],
+              action: "workspace.approval.approve",
+              input: [{ property: "id", value: randomUUID() }],
+              responsibleMemberId: ownerId,
+            },
+            {
+              id: randomUUID(),
+              name: "Legacy policy publish rule",
+              enabled: true,
+              event: happened.type,
+              conditions: [],
+              action: "workspace.approval.policy.publish",
+              input: [],
+              responsibleMemberId: ownerId,
+            },
+          ],
+        },
+        actor: { kind: "user", id: ownerId },
+        receiptKey: `test:${revisionId}`,
+      });
+
+      const planned = (await runtime.execute(
+        "automations.dispatch.match",
+        {
+          id: randomUUID(),
+          type: happened.type,
+          payload: {
+            status: "ok",
+            amount: 1,
+            flag: true,
+            tags: [],
+          },
+        },
+        {
+          organizationId: orgId,
+          actor: { kind: "service", id: serviceId },
+          permissions: ["automations:run"],
+        },
+      )) as Array<{ action: string; blocked: string | null }>;
+      assert.equal(planned.length, 2);
+      for (const item of planned) {
+        assert.match(item.blocked ?? "", /not available/);
+      }
+
+      // 4. Direct ActionRuntime execution as an automation actor fails closed
+      const automationPrincipal: Principal = {
+        organizationId: orgId,
+        actor: {
+          kind: "user",
+          id: ownerId,
+          automation: { id: ruleId, revisionId },
+        },
+        permissions: [
+          "approval:read",
+          "approval:manage",
+          "configuration:publish",
+        ],
+      };
+      await assert.rejects(
+        () =>
+          runtime.execute(
+            "workspace.approval.approve",
+            { id: randomUUID() },
+            automationPrincipal,
+            randomUUID(),
+          ),
+        (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+      );
+        await assert.rejects(
+          () =>
+            runtime.execute(
+              "workspace.approval.policy.publish",
+              {
+                content: {
+                  humanConfirmationForAiSends: false,
+                  fourEyesApproval: false,
+                },
+                expectedRevision: null,
+              },
+              automationPrincipal,
+              randomUUID(),
+            ),
+          (err: unknown) => err instanceof ActionError && err.code === "FORBIDDEN",
+        );
+      } finally {
+        await connection.db
+          .delete(coreSchema.configurationRevisions)
+          .where(eq(coreSchema.configurationRevisions.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.workspaceApps)
+          .where(eq(coreSchema.workspaceApps.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.memberships)
+          .where(eq(coreSchema.memberships.organizationId, orgId));
+        await connection.db
+          .delete(coreSchema.user)
+          .where(eq(coreSchema.user.id, ownerId));
+      }
+    } finally {
+      await connection.close();
+    }
+  },
+);

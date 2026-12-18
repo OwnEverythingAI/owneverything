@@ -207,6 +207,7 @@ function buildPlatform() {
         mutation: true,
         riskTier: "external_effect",
         agentInvocable: true,
+        editableApprovalFields: ["name"],
         input: z.strictObject({
           name: z.string().min(1).max(80),
           failOnExec: z.boolean().default(false),
@@ -606,16 +607,15 @@ test(
     });
     assert.equal((agentReceipt.touched as unknown[]).length, 1);
 
-    // Replaying original agent call AFTER approval still returns the original pending_approval without double execution!
-    const replayedAfterApprove = PendingApprovalOutcome.parse(
-      await runtime.execute(
-        "testmod.company.external",
-        { name: "Approved External Co" },
-        agent,
-        retryKey,
-      ),
-    );
-    assert.equal(replayedAfterApprove.approvalId, pendingOutcome.approvalId);
+    // Replaying original agent call AFTER approval returns the stored execution receipt output without double execution!
+    const replayedAfterApprove = (await runtime.execute(
+      "testmod.company.external",
+      { name: "Approved External Co" },
+      agent,
+      retryKey,
+    )) as { id: string; name: string };
+    assert.deepEqual(replayedAfterApprove, agentReceipt.result);
+    assert.equal(replayedAfterApprove.name, "Approved External Co");
     assert.equal(
       (
         await db
@@ -624,6 +624,32 @@ test(
           .where(eq(companies.organizationId, organizationId))
       ).length,
       2,
+    );
+
+    // Replaying an idempotent request whose approval was rejected throws CONFLICT.
+    const rejectedIdemKey = "agent-ext-rejected-1";
+    const rejectedPending = PendingApprovalOutcome.parse(
+      await runtime.execute(
+        "testmod.company.external",
+        { name: "Rejected External Co" },
+        agent,
+        rejectedIdemKey,
+      ),
+    );
+    await runtime.execute(
+      "workspace.approval.reject",
+      { id: rejectedPending.approvalId, note: "Rejected for replay test" },
+      owner,
+      randomUUID(),
+    );
+    await assert.rejects(
+      runtime.execute(
+        "testmod.company.external",
+        { name: "Rejected External Co" },
+        agent,
+        rejectedIdemKey,
+      ),
+      (err) => err instanceof ActionError && err.code === "CONFLICT",
     );
 
     // Approving again throws CONFLICT.
@@ -803,18 +829,13 @@ test(
       readApproved.executionReceiptKey,
       `approval:${readPendingIdem.approvalId}`,
     );
-    const readReplayedAfterApprove = PendingApprovalOutcome.parse(
-      await runtime.execute(
-        "testmod.company.read",
-        { filter: "alpha" },
-        agent,
-        readIdemKey,
-      ),
-    );
-    assert.equal(
-      readReplayedAfterApprove.approvalId,
-      readPendingIdem.approvalId,
-    );
+    const readReplayedAfterApprove = (await runtime.execute(
+      "testmod.company.read",
+      { filter: "alpha" },
+      agent,
+      readIdemKey,
+    )) as { count: number };
+    assert.equal(typeof readReplayedAfterApprove.count, "number");
 
     // 10. Disabled managed agent is rejected with FORBIDDEN on direct ActionRuntime.execute;
     // unregistered agent principals without a managedAgents row continue working.
@@ -945,6 +966,21 @@ test(
       ),
     );
     assert.equal(stillUnedited.status, "pending");
+
+    // Un-allowlisted fields (e.g. failOnExec) cannot be changed during approval edit/approve.
+    await assert.rejects(
+      runtime.execute(
+        "workspace.approval.approve",
+        {
+          id: editPending.approvalId,
+          expectedVersion: 1,
+          input: { name: "Original Draft Name", failOnExec: true },
+        },
+        personalOwner,
+        randomUUID(),
+      ),
+      (err) => err instanceof ActionError && err.code === "INVALID_INPUT",
+    );
 
     // Valid edited input executes, updates stored input + originalInput + editedBy, and sets edited: true.
     const editApproved = WorkspaceApproval.parse(

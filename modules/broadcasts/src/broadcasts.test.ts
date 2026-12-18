@@ -37,6 +37,8 @@ import {
   emailDispatches,
   emailSenders,
   migrateCore,
+  personalMcpTokens,
+  personalTokenHash,
   resetSendBarrierCacheForTests,
   resolveAppEncryptionKey,
   sealAppSecrets,
@@ -3208,13 +3210,22 @@ test(
       actor: { kind: "user", id: secondOwnerId },
       permissions: [...rolePermissions.owner],
     };
+    const personalAiTokenId = randomUUID();
+    await connection.db.insert(personalMcpTokens).values({
+      organizationId: org,
+      id: personalAiTokenId,
+      userId: ownerId,
+      name: "Broadcast AI",
+      authMethod: "token",
+      secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+    });
     const personalAiP: Principal = {
       organizationId: org,
       actor: {
         kind: "user",
         id: ownerId,
         personalAi: {
-          tokenId: randomUUID(),
+          tokenId: personalAiTokenId,
           name: "Broadcast AI",
           authMethod: "token",
         },
@@ -3373,6 +3384,19 @@ test(
         ),
       (err: unknown) =>
         err instanceof ActionError &&
+        err.code === "INVALID_INPUT" &&
+        /does not allow editing approval inputs/.test(err.message),
+    );
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "workspace.approval.approve",
+          { id: pendingAi.approvalId },
+          secondOwnerP,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
         err.code === "CONFLICT" &&
         /Campaign changed/.test(err.message),
     );
@@ -3473,7 +3497,7 @@ test(
     );
 
     // Four-Eyes human schedule attribution + unapproved automation refusal
-    const policyRev = (await platform.runtime.execute(
+    let policyRev = (await platform.runtime.execute(
       "workspace.approval.policy.publish",
       {
         content: { fourEyesApproval: true, humanConfirmationForAiSends: false },
@@ -3517,9 +3541,24 @@ test(
     };
     assert.equal(schedPreview.input.expectedVersion, campSched.version);
     assert.equal(schedPreview.renderedPreview?.mailLane, "broadcast_bulk");
+    const editedScheduledAt = new Date(Date.now() + 120_000).toISOString();
+    const editedSched = (await platform.runtime.execute(
+      "workspace.approval.edit",
+      {
+        id: pendingSched.approvalId,
+        expectedVersion: 1,
+        input: {
+          id: campSched.id,
+          scheduledAt: editedScheduledAt,
+        },
+      },
+      secondOwnerP,
+      randomUUID(),
+    )) as { version: number; input: { scheduledAt: string } };
+    assert.equal(editedSched.input.scheduledAt, editedScheduledAt);
     await platform.runtime.execute(
       "workspace.approval.approve",
-      { id: pendingSched.approvalId },
+      { id: pendingSched.approvalId, expectedVersion: editedSched.version },
       secondOwnerP,
       randomUUID(),
     );
@@ -3550,11 +3589,53 @@ test(
         randomUUID(),
       ),
     );
+    // With fourEyesApproval=true and humanConfirmationForAiSends=false active,
+    // an automation send is intercepted by policy into pending_approval.
+    const autoFourEyesPending = PendingApprovalOutcome.parse(
+      await platform.runtime.execute(
+        "broadcasts.campaign.send",
+        { id: campAutoBlocked.id },
+        automationP,
+        randomUUID(),
+      ),
+    );
+    assert.equal(autoFourEyesPending.status, "pending_approval");
+
+    // Once fourEyesApproval=false and humanConfirmationForAiSends=false,
+    // unapproved automation sends are rejected by the action handler.
+    policyRev = (await platform.runtime.execute(
+      "workspace.approval.policy.publish",
+      {
+        content: { fourEyesApproval: false, humanConfirmationForAiSends: false },
+        expectedRevision: policyRev.revision,
+      },
+      ownerP,
+      randomUUID(),
+    )) as { revision: number };
+
     await assert.rejects(
       () =>
         platform.runtime.execute(
           "broadcasts.campaign.send",
           { id: campAutoBlocked.id },
+          automationP,
+          randomUUID(),
+        ),
+      (err: unknown) =>
+        err instanceof ActionError &&
+        err.code === "FORBIDDEN" &&
+        /Automation broadcast sends require human confirmation/.test(err.message),
+    );
+
+    // Unapproved automation cannot bypass schedule authorization regardless of humanConfirmationForAiSends
+    await assert.rejects(
+      () =>
+        platform.runtime.execute(
+          "broadcasts.campaign.schedule",
+          {
+            id: campAutoBlocked.id,
+            scheduledAt: new Date(Date.now() + 60_000).toISOString(),
+          },
           automationP,
           randomUUID(),
         ),

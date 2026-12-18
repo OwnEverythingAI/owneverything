@@ -193,7 +193,11 @@ export {
 } from "./workspace/audit.ts";
 export { retryKeyHash } from "./actions/runtime.ts";
 export { workspaceApps } from "./workspace/app-schema.ts";
-export { workspaceApprovals } from "./workspace/approval-schema.ts";
+export {
+  workspaceApprovalRuntimeState,
+  workspaceApprovals,
+  workspaceGrantState,
+} from "./workspace/approval-schema.ts";
 export { workspaceConnections } from "./workspace/connection-schema.ts";
 export { workspaceExternalLinks } from "./workspace/external-links-schema.ts";
 export {
@@ -206,6 +210,13 @@ export {
   APPROVAL_CHECKPOINT,
   RUNNER_STEP_CHECKPOINT_ACTION,
 } from "./workspace/approvals.ts";
+export {
+  clearApprovalPolicyCacheForTests,
+  evaluateApprovalPolicy,
+  loadApprovalPolicyStrict,
+  migrateApprovalPolicyV1ToV2,
+  type PolicyEvalInput,
+} from "./workspace/approval-policy.ts";
 export {
   linkedExternalAccounts,
   resolveLinkedMember,

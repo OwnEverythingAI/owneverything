@@ -811,22 +811,47 @@ test(
         /Four-Eyes Approval/,
       );
 
-      const preEdit = (await owner2Call("workspace.approval.get", {
-        id: fePending.approvalId,
-      })) as { version: number; contentVersion: number; fingerprint: string };
       const d2 = (await owner1Call("support.reply.save", {
         id: d1.id,
         expectedVersion: d1.version,
         ticketId: ticket.id,
         body: "Draft 2 edited",
       })) as { id: string; version: number };
-      const edited = (await owner2Call("workspace.approval.edit", {
+      await expectActionError(
+        owner2Call("workspace.approval.edit", {
+          id: fePending.approvalId,
+          expectedVersion: 1,
+          input: { id: d1.id, expectedVersion: d2.version },
+        }),
+        "CONFLICT",
+      );
+      await owner2Call("workspace.approval.reject", {
         id: fePending.approvalId,
         expectedVersion: 1,
-        input: { id: d1.id, expectedVersion: d2.version },
+      });
+
+      const forceApprovalOwner1Call = call(t.platform, {
+        ...owner1.principal,
+        forceApproval: true,
+      });
+      const savePending = (await forceApprovalOwner1Call("support.reply.save", {
+        ticketId: ticket.id,
+        body: "Draft before approval edit",
+      })) as { status: string; approvalId: string };
+      assert.equal(savePending.status, "pending_approval");
+
+      const preEdit = (await owner2Call("workspace.approval.get", {
+        id: savePending.approvalId,
       })) as { version: number; contentVersion: number; fingerprint: string };
+      const edited = (await owner2Call("workspace.approval.edit", {
+        id: savePending.approvalId,
+        expectedVersion: preEdit.version,
+        input: { ticketId: ticket.id, body: "Draft 2 edited" },
+      })) as { version: number; contentVersion: number; fingerprint: string };
+      assert.equal(edited.contentVersion, preEdit.contentVersion + 1);
+      assert.notEqual(edited.fingerprint, preEdit.fingerprint);
       await owner2Call("workspace.approval.approve", {
-        id: fePending.approvalId,
+        id: savePending.approvalId,
         expectedVersion: edited.version,
       });
 
@@ -837,7 +862,7 @@ test(
         organizationId: orgId,
         sourceModule: "outbound",
         senderId: sender1to1.id,
-        approvalId: fePending.approvalId,
+        approvalId: savePending.approvalId,
         approvalContentVersion: preEdit.contentVersion,
         approvalFingerprint: preEdit.fingerprint,
         credentials: { apiKey: "k" },

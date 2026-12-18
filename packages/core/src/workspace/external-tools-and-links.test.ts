@@ -41,6 +41,8 @@ import { APPROVAL_MANAGE, APPROVAL_READ } from "./approvals.ts";
 import { CONNECTION_MANAGE, CONNECTION_READ } from "./connections.ts";
 import { upsertWorkspaceExternalLinkInTx } from "./external-links.ts";
 import { workspaceManifest } from "./manifest.ts";
+import { personalMcpTokens } from "./personal-token-schema.ts";
+import { personalTokenHash } from "./personal-tokens.ts";
 import { workspacePlugin } from "./plugin.ts";
 
 function makeTool(
@@ -260,9 +262,10 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
     },
   };
 
-  // In-memory fake Drizzle DB supporting memberships, managedAgents, workspaceApprovals, actionReceipts, and workspaceApps.
+  // In-memory fake Drizzle DB supporting memberships, managedAgents, workspaceApprovals, actionReceipts, personalMcpTokens, and workspaceApps.
   const approvalStore = new Map<string, Record<string, unknown>>();
   const receiptStore = new Map<string, Record<string, unknown>>();
+  const personalTokenStore = new Map<string, Record<string, unknown>>();
 
   function matchRows(table: unknown): Array<Record<string, unknown>> {
     if (table === memberships) {
@@ -272,7 +275,28 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
     if (table === managedAgents) return [];
     if (table === workspaceApprovals) return [...approvalStore.values()];
     if (table === actionReceipts) return [...receiptStore.values()];
+    if (table === personalMcpTokens) return [...personalTokenStore.values()];
     return [];
+  }
+
+  function collectSqlText(node: unknown, out: string[] = []): string {
+    if (!node || typeof node !== "object") return out.join("");
+    if (Array.isArray(node)) {
+      for (const item of node) collectSqlText(item, out);
+      return out.join("");
+    }
+    const rec = node as Record<string, unknown>;
+    if (Array.isArray(rec["value"])) {
+      for (const item of rec["value"]) {
+        if (typeof item === "string") out.push(item);
+      }
+    }
+    if (Array.isArray(rec["queryChunks"])) {
+      for (const chunk of rec["queryChunks"]) {
+        collectSqlText(chunk, out);
+      }
+    }
+    return out.join("");
   }
 
   // Extract bound string values from Drizzle SQL condition trees without cycling through PgTable.
@@ -303,7 +327,13 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
   // Track which user role is requested via a lightweight query inspector.
   function createFakeExecutor() {
     const executor = {
-      execute: async () => [],
+      execute: async (query: unknown) => {
+        const text = collectSqlText(query);
+        if (text.includes("clock_timestamp()") || text.includes("now()")) {
+          return [{ now: new Date().toISOString() }];
+        }
+        return [];
+      },
       select: () => ({
         from: (table: unknown) => ({
           where: (condition: unknown) => {
@@ -333,6 +363,14 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
                   return key && bound.has(key);
                 });
               }
+              if (table === personalMcpTokens) {
+                const all = [...personalTokenStore.values()];
+                return all.filter((row) => {
+                  const id = String(row["id"] ?? "");
+                  const orgId = String(row["organizationId"] ?? "");
+                  return id && bound.has(id) && (!orgId || bound.has(orgId));
+                });
+              }
               return matchRows(table);
             };
             const promise = Promise.resolve(resolveRows());
@@ -360,6 +398,12 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
             });
           } else if (table === actionReceipts) {
             receiptStore.set(String(row["key"]), row);
+          } else if (table === personalMcpTokens) {
+            personalTokenStore.set(String(row["id"]), {
+              ...row,
+              revokedAt: row["revokedAt"] ?? null,
+              expiresAt: row["expiresAt"] ?? null,
+            });
           }
           return Promise.resolve([row]);
         },
@@ -630,6 +674,22 @@ test("workspace external tool actions enforce RBAC, reconfirmation conflict, alw
   );
 
   // 7. Personal AI Connection calling defaultApproval="auto" executes directly
+  await fakeDb.insert(personalMcpTokens).values({
+    organizationId,
+    id: "pat-conn-42",
+    userId: editorId,
+    name: "Claude Desktop",
+    authMethod: "oauth",
+    secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+  });
+  await fakeDb.insert(personalMcpTokens).values({
+    organizationId,
+    id: "pat-viewer-1",
+    userId: viewerId,
+    name: "Viewer Client",
+    authMethod: "token",
+    secretHash: personalTokenHash(`oe_user_${randomUUID()}`),
+  });
   const personalAiEditor: Principal = {
     organizationId,
     actor: {

@@ -23,6 +23,7 @@ import { desktopIpc, isTauriRuntime } from "./ipc.ts";
 import {
   cockpitStore,
   getTotalAttentionCount,
+  requiresDirectHumanConfirmation,
 } from "./store/cockpitStore.ts";
 import type {
   ActiveTurnsPayload,
@@ -34,6 +35,7 @@ import type {
   NotificationClickedPayload,
   OAuthFlowState,
   OAuthPairingStateEvent,
+  OperationState,
   PendingAppRoute,
   RunUpdateEvent,
   SetInlineWorkspaceViewInput,
@@ -41,6 +43,7 @@ import type {
   ThreadSummary,
   TrayActionPayload,
   WorkspaceEnabledAppsEvent,
+  WorkspaceRouteTarget,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
@@ -149,6 +152,8 @@ export function App() {
   const [showMoveToCloud, setShowMoveToCloud] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [appBounds, setAppBounds] = useState<InlineWebviewBounds | null>(null);
+  const [inlineViewError, setInlineViewError] = useState<string | null>(null);
+  const [inlineRetryNonce, setInlineRetryNonce] = useState(0);
   const lastInlineSyncRef = useRef<LastInlineSyncState | null>(null);
   const reloadShortcutAllowedRef = useRef(false);
 
@@ -401,6 +406,25 @@ export function App() {
     state.activeInlineView === "app" &&
     !overlayActive &&
     state.oauthFlow === null;
+  const activeAppRoute: WorkspaceRouteTarget | null =
+    state.pendingAppRoute?.workspaceId === activeWorkspaceId
+      ? (state.pendingAppRoute.route ?? null)
+      : (state.activeAppRouteByWorkspace[activeWorkspaceId] ?? null);
+  const activeWorkspaceBaseUrl =
+    state.workspacesById[activeWorkspaceId]?.baseUrl ??
+    state.connectionsById[activeWorkspaceId]?.baseUrl ??
+    null;
+
+  useEffect(() => {
+    if (!inTauri || state.activeInlineView !== "approvals") return;
+    void cockpitStore.refreshOperationalLists(activeWorkspaceId);
+  }, [inTauri, state.activeInlineView, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (state.activeInlineView !== "app") {
+      setInlineViewError(null);
+    }
+  }, [state.activeInlineView, activeWorkspaceId]);
 
   useEffect(() => {
     if (!inTauri) return;
@@ -420,6 +444,7 @@ export function App() {
     if (shouldSkipRedundantInlineSync(lastInlineSyncRef.current, input)) {
       return;
     }
+    setInlineViewError(null);
     lastInlineSyncRef.current = {
       visible: input.visible,
       ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
@@ -428,9 +453,10 @@ export function App() {
     void cockpitStore.setInlineWorkspaceView(input).catch((err) => {
       lastInlineSyncRef.current = null;
       if (input.visible) {
-        cockpitStore.showToast(
-          err instanceof Error ? err.message : "Failed to display workspace app",
-        );
+        const msg =
+          err instanceof Error ? err.message : "Failed to display workspace app";
+        setInlineViewError(msg);
+        cockpitStore.showToast(msg);
       }
     });
   }, [
@@ -442,6 +468,7 @@ export function App() {
     localRunning,
     state.pendingAppRoute,
     appBounds,
+    inlineRetryNonce,
   ]);
 
   const openPairModal = useCallback(
@@ -890,6 +917,10 @@ export function App() {
           localStatus={state.localStatus}
           localStartBusy={state.operationsByKey["local:start"]?.busy ?? false}
           oauthFlow={state.oauthFlow}
+          activeAppRoute={activeAppRoute}
+          workspaceName={activeWorkspaceOption.name}
+          workspaceBaseUrl={activeWorkspaceBaseUrl}
+          inlineViewError={inlineViewError}
           onBoundsChange={setAppBounds}
           onLaunchOAuth={handleLaunchOAuth}
           onOpenOAuthInBrowser={handleOpenOAuthInBrowser}
@@ -897,6 +928,16 @@ export function App() {
           onCancelOAuth={handleCancelOAuth}
           onPasteTokenManually={handlePasteTokenManually}
           onStartLocal={() => void cockpitStore.startLocalMode()}
+          onOpenExternalUrl={handleOpenOAuthInBrowser}
+          onRetryInlineView={() => {
+            lastInlineSyncRef.current = null;
+            setInlineViewError(null);
+            setInlineRetryNonce((n) => n + 1);
+          }}
+          onBackToApprovals={() => {
+            setInlineViewError(null);
+            cockpitStore.setInlineView("approvals");
+          }}
         />
       ) : state.activeInlineView === "approvals" ? (
         <ApprovalsInlineView
@@ -905,7 +946,18 @@ export function App() {
           subNavIndex={subNavIndex}
           operationsByKey={state.operationsByKey}
           onResolve={(item, decision) =>
-            void cockpitStore.resolveWorkspaceApproval(item, decision)
+            void cockpitStore
+              .resolveWorkspaceApproval(item, decision)
+              .catch(() => {})
+          }
+          onOpenInApp={(item) =>
+            void cockpitStore.openApprovalInApp(
+              item.workspaceId,
+              item.approval.id,
+            )
+          }
+          onOpenPolicy={() =>
+            void cockpitStore.openApprovalPolicyInApp(activeWorkspaceId)
           }
           onRefresh={() =>
             void cockpitStore.refreshOperationalLists(activeWorkspaceId)
@@ -1092,22 +1144,26 @@ export function App() {
   );
 }
 
-function ApprovalsInlineView({
+export function ApprovalsInlineView({
   workspaceName,
   approvals,
   subNavIndex,
   operationsByKey,
   onResolve,
+  onOpenInApp,
+  onOpenPolicy,
   onRefresh,
 }: {
   readonly workspaceName: string;
   readonly approvals: readonly ApprovalWithWorkspace[];
   readonly subNavIndex: number;
-  readonly operationsByKey: Readonly<Record<string, { busy: boolean; error: string | null }>>;
+  readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly onResolve: (
     item: ApprovalWithWorkspace,
     decision: "approve" | "reject",
   ) => void;
+  readonly onOpenInApp: (item: ApprovalWithWorkspace) => void;
+  readonly onOpenPolicy: () => void;
   readonly onRefresh: () => void;
 }) {
   const pending = approvals.filter((a) => a.approval.status === "pending");
@@ -1124,6 +1180,9 @@ function ApprovalsInlineView({
           </span>
         </h2>
         <span className="sp" />
+        <button type="button" className="btn" onClick={onOpenPolicy}>
+          Approval policy
+        </button>
         <button type="button" className="btn" onClick={onRefresh}>
           Refresh
         </button>
@@ -1154,10 +1213,16 @@ function ApprovalsInlineView({
                 </div>
               );
             }
+            const humanOnly = requiresDirectHumanConfirmation(item.approval);
+            const isForbiddenError = op?.errorCode === "FORBIDDEN";
             return (
               <div key={item.approval.id} className="card">
                 <div className="lab">
-                  <span>Needs your approval</span>
+                  <span>
+                    {humanOnly
+                      ? "Direct human confirmation required"
+                      : "Needs your approval"}
+                  </span>
                 </div>
                 <div className="ct">{item.approval.action}</div>
                 <dl className="kv">
@@ -1187,23 +1252,57 @@ function ApprovalsInlineView({
                   </div>
                 )}
                 <div className="acts">
-                  <button
-                    type="button"
-                    className="btn p"
-                    disabled={op?.busy}
-                    onClick={() => onResolve(item, "approve")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={op?.busy}
-                    onClick={() => onResolve(item, "reject")}
-                  >
-                    Reject
-                  </button>
-                  <span className="hint">Only you can approve this.</span>
+                  {humanOnly ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn p"
+                        disabled={op?.busy}
+                        onClick={() => onOpenInApp(item)}
+                      >
+                        Open in App
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={op?.busy}
+                        onClick={() => onResolve(item, "reject")}
+                      >
+                        Reject
+                      </button>
+                      <span className="hint">
+                        Direct human confirmation is required in the workspace app.
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn p"
+                        disabled={op?.busy}
+                        onClick={() => onResolve(item, "approve")}
+                      >
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={op?.busy}
+                        onClick={() => onResolve(item, "reject")}
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        className={isForbiddenError ? "btn p" : "btn"}
+                        disabled={op?.busy}
+                        onClick={() => onOpenInApp(item)}
+                      >
+                        Open in App
+                      </button>
+                      <span className="hint">Only you can approve this.</span>
+                    </>
+                  )}
                 </div>
               </div>
             );

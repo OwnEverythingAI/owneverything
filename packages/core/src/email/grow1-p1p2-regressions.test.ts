@@ -369,6 +369,7 @@ test("GROW-1 P1/P2 core regressions (sender binding, setStatus bypass, concurren
             riskTier: "external_effect",
             externalSend: true,
             agentInvocable: true,
+            editableApprovalFields: ["body"],
             input: z.object({ id: z.uuid(), body: z.string() }),
             output: z.object({ ok: z.boolean() }),
             handler: async () => ({ ok: true }),

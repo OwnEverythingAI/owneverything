@@ -190,6 +190,13 @@ pub fn build_workspace_target_url(
                 target
                     .query_pairs_mut()
                     .append_pair("documentId", record_id);
+            } else if normalized_module == "approvals" && record_type == "approval" {
+                target.query_pairs_mut().append_pair("id", record_id);
+            } else if normalized_module == "approvals" && record_type == "view" {
+                if !is_valid_route_segment(record_id) {
+                    return Err(format!("Invalid approvals route view '{record_id}'"));
+                }
+                target.query_pairs_mut().append_pair("view", record_id);
             } else {
                 target
                     .query_pairs_mut()
@@ -1072,6 +1079,109 @@ mod tests {
         // Verify remote origin pinning rejects cross-origin target
         let other_origin = normalize_paired_origin("https://other.example.com").unwrap();
         assert!(!is_allowed_remote_navigation(&other_origin, &built));
+    }
+
+    #[test]
+    fn builds_approvals_deep_links_and_policy_view_urls() {
+        let origin = normalize_paired_origin("https://workspace.example.com").unwrap();
+        let approval_uuid = "550e8400-e29b-41d4-a716-446655440000";
+
+        let approval_target = WorkspaceRouteTarget {
+            module: "approvals".to_string(),
+            record_type: Some("approval".to_string()),
+            record_id: Some(approval_uuid.to_string()),
+        };
+        let approval_built = build_workspace_target_url(&origin, Some(&approval_target)).unwrap();
+        assert_eq!(
+            approval_built.as_str(),
+            format!("https://workspace.example.com/approvals?id={approval_uuid}")
+        );
+        assert!(is_allowed_remote_navigation(&origin, &approval_built));
+
+        let encoded_approval_target = WorkspaceRouteTarget {
+            module: "approvals".to_string(),
+            record_type: Some("approval".to_string()),
+            record_id: Some("apr_1&view=policy#frag".to_string()),
+        };
+        let encoded_approval_built =
+            build_workspace_target_url(&origin, Some(&encoded_approval_target)).unwrap();
+        assert_eq!(
+            encoded_approval_built.as_str(),
+            "https://workspace.example.com/approvals?id=apr_1%26view%3Dpolicy%23frag"
+        );
+        assert!(is_allowed_remote_navigation(&origin, &encoded_approval_built));
+
+        let policy_target = WorkspaceRouteTarget {
+            module: "approvals".to_string(),
+            record_type: Some("view".to_string()),
+            record_id: Some("policy".to_string()),
+        };
+        let policy_built = build_workspace_target_url(&origin, Some(&policy_target)).unwrap();
+        assert_eq!(
+            policy_built.as_str(),
+            "https://workspace.example.com/approvals?view=policy"
+        );
+        assert!(is_allowed_remote_navigation(&origin, &policy_built));
+
+        for valid_view in ["queue", "history"] {
+            let view_target = WorkspaceRouteTarget {
+                module: "approvals".to_string(),
+                record_type: Some("view".to_string()),
+                record_id: Some(valid_view.to_string()),
+            };
+            let view_built = build_workspace_target_url(&origin, Some(&view_target)).unwrap();
+            assert_eq!(
+                view_built.as_str(),
+                format!("https://workspace.example.com/approvals?view={valid_view}")
+            );
+            assert!(is_allowed_remote_navigation(&origin, &view_built));
+        }
+
+        // Reject unsafe approvals view names
+        for bad_view in ["POLICY", "../admin", "policy&x=1", "policy?id=1"] {
+            let bad_target = WorkspaceRouteTarget {
+                module: "approvals".to_string(),
+                record_type: Some("view".to_string()),
+                record_id: Some(bad_view.to_string()),
+            };
+            assert!(
+                build_workspace_target_url(&origin, Some(&bad_target)).is_err(),
+                "expected error for approvals view '{bad_view}'"
+            );
+        }
+
+        // Verify ADR 0094 Desktop handoff encodes /approvals?id=... and /approvals?view=policy cleanly
+        let approval_handoff = super::build_desktop_handoff_url(
+            &origin,
+            "https://workspace.example.com/api/auth/desktop/handoff",
+            "tok_abc.sig123",
+            &approval_built,
+        )
+        .unwrap();
+        let approval_frag: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(approval_handoff.fragment().unwrap().as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(
+            approval_frag.get("next").map(String::as_str),
+            Some(format!("/approvals?id={approval_uuid}").as_str())
+        );
+
+        let policy_handoff = super::build_desktop_handoff_url(
+            &origin,
+            "https://workspace.example.com/api/auth/desktop/handoff",
+            "tok_abc.sig123",
+            &policy_built,
+        )
+        .unwrap();
+        let policy_frag: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(policy_handoff.fragment().unwrap().as_bytes())
+                .into_owned()
+                .collect();
+        assert_eq!(
+            policy_frag.get("next").map(String::as_str),
+            Some("/approvals?view=policy")
+        );
     }
 
     #[test]
