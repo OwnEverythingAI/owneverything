@@ -18,7 +18,8 @@ import { ProviderRegistry } from "./providers/registry.ts";
 import { SessionPool } from "./providers/session-pool.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
-import { ThreadHost } from "./thread-host.ts";
+import { ThreadHost, SidecarRpcError } from "./thread-host.ts";
+import { WorkspaceActionError } from "./workspace-client.ts";
 import {
   type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
@@ -360,32 +361,45 @@ async function main(): Promise<void> {
                 const client = connectionRegistry?.getClient(
                   ev.workspaceConnectionId,
                 );
-                const approval = client
-                  ? await client
-                      .callAction<WorkspaceApproval>("workspace.approval.get", {
-                        id: ev.approvalId,
-                      })
-                      .catch(() => null)
-                  : null;
+                if (!client) {
+                  logDiagnostic(
+                    `Skipping workspace_approval_link for ${ev.approvalId}: workspace '${ev.workspaceConnectionId}' is not connected`,
+                  );
+                  return;
+                }
+                const approval = await client
+                  .callAction<WorkspaceApproval>("workspace.approval.get", {
+                    id: ev.approvalId,
+                  })
+                  .catch(() => null);
+                if (
+                  !approval ||
+                  approval.status !== "pending" ||
+                  typeof approval.version !== "number" ||
+                  !Number.isInteger(approval.version)
+                ) {
+                  logDiagnostic(
+                    `Skipping workspace_approval_link for ${ev.approvalId}: authoritative pending approval with numeric version unavailable`,
+                  );
+                  return;
+                }
                 const approvalInputSummary =
-                  approval?.input &&
+                  approval.input &&
                   typeof approval.input === "object" &&
                   !Array.isArray(approval.input)
                     ? (approval.input as Record<string, unknown>)
-                    : ev.inputSummary;
+                    : {};
                 await threadHost.attachWorkspaceApprovalLink({
                   threadId: ev.threadId,
                   sourceTurnId: ev.turnId,
                   workspaceConnectionId: ev.workspaceConnectionId,
                   workspaceName: ev.workspaceName,
-                  approvalId: ev.approvalId,
-                  canonicalAction: approval?.action ?? ev.canonicalAction,
+                  approvalId: approval.id || ev.approvalId,
+                  canonicalAction: approval.action,
                   viaTool: ev.viaTool,
-                  riskTier: approval?.riskTier ?? ev.riskTier,
+                  riskTier: approval.riskTier,
                   inputSummary: approvalInputSummary,
-                  ...(typeof approval?.version === "number"
-                    ? { expectedVersion: approval.version }
-                    : {}),
+                  expectedVersion: approval.version,
                 });
               },
               onDiagnostic(message) {
@@ -1171,59 +1185,95 @@ async function main(): Promise<void> {
         }
         case "resolve_approval": {
           const c = cmd as Extract<SidecarCommand, { method: "resolve_approval" }>;
-          let result: unknown;
           if (
-            c.params.workspaceId === "local" ||
-            !knownWorkspaceIds.has(c.params.workspaceId)
+            typeof c.params.expectedVersion !== "number" ||
+            !Number.isInteger(c.params.expectedVersion) ||
+            c.params.expectedVersion < 1
           ) {
-            const client = connectionRegistry?.getClient(c.params.workspaceId);
-            if (!client) {
-              throw new Error(
-                `Workspace connection '${c.params.workspaceId}' is not connected`,
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "Approval resolution requires the displayed expectedVersion",
+            );
+          }
+          const expectedVersion = c.params.expectedVersion;
+          let result: unknown;
+          try {
+            if (
+              c.params.workspaceId === "local" ||
+              !knownWorkspaceIds.has(c.params.workspaceId)
+            ) {
+              const client = connectionRegistry?.getClient(
+                c.params.workspaceId,
               );
-            }
-            let expectedVersion = c.params.expectedVersion;
-            if (expectedVersion === undefined) {
-              const current = await client
-                .callAction<WorkspaceApproval>("workspace.approval.get", {
+              if (!client) {
+                throw new Error(
+                  `Workspace connection '${c.params.workspaceId}' is not connected`,
+                );
+              }
+              const action =
+                c.params.decision === "approve"
+                  ? "workspace.approval.approve"
+                  : "workspace.approval.reject";
+              result = await client.callAction(
+                action,
+                {
                   id: c.params.approvalId,
-                })
-                .catch(() => null);
-              if (typeof current?.version === "number") {
-                expectedVersion = current.version;
+                  expectedVersion,
+                  ...(c.params.note ? { note: c.params.note } : {}),
+                },
+                `desktop-approval:${c.params.approvalId}:${c.params.decision}`,
+              );
+              emit({
+                type: "event",
+                event: "invalidation",
+                payload: {
+                  workspaceId: c.params.workspaceId,
+                  hint: {
+                    organizationId: c.params.workspaceId,
+                    module: "workspace",
+                    entity: "approval",
+                    id: c.params.approvalId,
+                    kind: "updated",
+                  },
+                },
+              });
+            } else {
+              result = await runner.resolveApproval({
+                ...c.params,
+                expectedVersion,
+              });
+            }
+          } catch (err) {
+            const isVersionConflict =
+              (err instanceof WorkspaceActionError &&
+                (err.status === 409 ||
+                  err.code === "CONFLICT" ||
+                  err.code === "VERSION_CONFLICT")) ||
+              (err instanceof Error &&
+                /version conflict|approval changed|already resolved|conflict/i.test(
+                  err.message,
+                ));
+            if (isVersionConflict && threadHost) {
+              const client = connectionRegistry?.getClient(
+                c.params.workspaceId,
+              );
+              const latest = client
+                ? await client
+                    .callAction<WorkspaceApproval>("workspace.approval.get", {
+                      id: c.params.approvalId,
+                    })
+                    .catch(() => null)
+                : null;
+              if (latest) {
+                await threadHost
+                  .refreshWorkspaceApprovalLink({
+                    workspaceId: c.params.workspaceId,
+                    approval: latest,
+                  })
+                  .catch(() => {});
               }
             }
-            const action =
-              c.params.decision === "approve"
-                ? "workspace.approval.approve"
-                : "workspace.approval.reject";
-            result = await client.callAction(
-              action,
-              {
-                id: c.params.approvalId,
-                ...(expectedVersion !== undefined
-                  ? { expectedVersion }
-                  : {}),
-                ...(c.params.note ? { note: c.params.note } : {}),
-              },
-              `desktop-approval:${c.params.approvalId}:${c.params.decision}`,
-            );
-            emit({
-              type: "event",
-              event: "invalidation",
-              payload: {
-                workspaceId: c.params.workspaceId,
-                hint: {
-                  organizationId: c.params.workspaceId,
-                  module: "workspace",
-                  entity: "approval",
-                  id: c.params.approvalId,
-                  kind: "updated",
-                },
-              },
-            });
-          } else {
-            result = await runner.resolveApproval(c.params);
+            throw err;
           }
           await threadHost?.syncResolvedWorkspaceApproval({
             workspaceId: c.params.workspaceId,

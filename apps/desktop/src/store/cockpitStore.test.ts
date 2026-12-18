@@ -1778,4 +1778,213 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("refuses workspace_approval_link without displayed expectedVersion and preserves newer draft edits made while sendTurn or enqueueFollowUp is awaiting", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let listApprovalsCalls = 0;
+    let resolveCalls = 0;
+    let resolveSend!: (value: unknown) => void;
+    let resolveEnqueue!: (value: unknown) => void;
+
+    const thDraft = makeThread({
+      id: "th_draft_race",
+      workspaceConnectionId: "ws_north",
+      title: "Draft race thread",
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          rpcCalls.push({ method, params });
+          if (method === "thread.get") {
+            return { snapshot: makeSnapshot(thDraft, 1) };
+          }
+          if (method === "thread.sendTurn") {
+            return new Promise((resolve) => {
+              resolveSend = resolve;
+            });
+          }
+          if (method === "thread.enqueueFollowUp") {
+            return new Promise((resolve) => {
+              resolveEnqueue = resolve;
+            });
+          }
+          return {};
+        },
+        {
+          listApprovals: async () => {
+            listApprovalsCalls += 1;
+            return [];
+          },
+          resolveApproval: async () => {
+            resolveCalls += 1;
+            throw new Error("409 Conflict");
+          },
+        },
+      ),
+      { draftDebounceMs: 40 },
+    );
+
+    try {
+      // 1. Missing displayed expectedVersion must reject without calling listApprovals or resolveApproval.
+      store._applySnapshotForTest({
+        ...makeSnapshot(thDraft, 1),
+        interactions: [
+          {
+            id: "ix_no_ver",
+            threadId: "th_draft_race",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Missing version approval",
+            payload: {
+              workspaceId: "ws_north",
+              approvalId: "apr_missing_ver",
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_draft_race",
+            interactionId: "ix_no_ver",
+            decision: "approve",
+          }),
+        /missing approval version/,
+      );
+      assert.equal(listApprovalsCalls, 0);
+      assert.equal(resolveCalls, 0);
+
+      // 2. When resolveApproval fails (conflict) with a displayed expectedVersion, refresh approvals + thread.
+      store._applySnapshotForTest({
+        ...makeSnapshot(thDraft, 1),
+        interactions: [
+          {
+            id: "ix_stale_ver",
+            threadId: "th_draft_race",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Stale approval",
+            payload: {
+              workspaceId: "ws_north",
+              approvalId: "apr_stale_ver",
+              expectedVersion: 1,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_draft_race",
+            interactionId: "ix_stale_ver",
+            decision: "approve",
+          }),
+        /409 Conflict/,
+      );
+      assert.equal(resolveCalls, 1);
+      assert.equal(listApprovalsCalls, 1);
+      assert.ok(
+        rpcCalls.some(
+          (c) => c.method === "thread.get" && c.params["threadId"] === "th_draft_race",
+        ),
+      );
+
+      // 3. Typing a newer draft while sendTurn is awaiting must NOT be wiped when sendTurn resolves.
+      store.setDraft("th_draft_race", "First message");
+      const sendPromise = store.sendTurn({
+        threadId: "th_draft_race",
+        text: "First message",
+      });
+      store.setDraft("th_draft_race", "Typing second message mid-flight");
+      resolveSend({
+        turn: {
+          id: "turn_r1",
+          threadId: "th_draft_race",
+          providerSessionId: null,
+          turnSeq: 2,
+          status: "running",
+          principalKind: "owner",
+          triggerKind: "user",
+          errorCode: null,
+          errorMessage: null,
+          rateLimitResetAt: null,
+          startedAt: "2026-12-18T00:00:00.000Z",
+          finishedAt: null,
+        },
+        userMessage: {
+          id: "msg_r1",
+          threadId: "th_draft_race",
+          turnId: "turn_r1",
+          role: "user",
+          content: { text: "First message" },
+          attachments: [],
+          blobPath: null,
+          seq: 2,
+          finalized: true,
+          createdAt: "2026-12-18T00:00:00.000Z",
+          updatedAt: "2026-12-18T00:00:00.000Z",
+        },
+      });
+      await sendPromise;
+      assert.equal(
+        store.getSnapshot().viewStateByThread["th_draft_race"]?.draftText,
+        "Typing second message mid-flight",
+      );
+      assert.equal(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setDraft" &&
+            c.params["threadId"] === "th_draft_race" &&
+            c.params["draftText"] === "",
+        ),
+        false,
+      );
+
+      // 4. Typing a newer draft while enqueueFollowUp is awaiting must also stay intact.
+      const enqPromise = store.enqueueFollowUp({
+        threadId: "th_draft_race",
+        text: "Follow up one",
+      });
+      store.setDraft("th_draft_race", "Drafting third note mid-enqueue");
+      resolveEnqueue({
+        queuedInput: {
+          id: "qi_r1",
+          threadId: "th_draft_race",
+          position: 0,
+          text: "Follow up one",
+          attachments: [],
+          modelOverride: null,
+          status: "queued",
+          createdAt: "2026-12-18T00:00:00.000Z",
+          updatedAt: "2026-12-18T00:00:00.000Z",
+        },
+      });
+      await enqPromise;
+      assert.equal(
+        store.getSnapshot().viewStateByThread["th_draft_race"]?.draftText,
+        "Drafting third note mid-enqueue",
+      );
+      assert.equal(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setDraft" &&
+            c.params["threadId"] === "th_draft_race" &&
+            c.params["draftText"] === "",
+        ),
+        false,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

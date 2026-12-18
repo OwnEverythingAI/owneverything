@@ -216,16 +216,64 @@ export function isPathContainedWithin(targetPath: string, rootDir: string): bool
   try {
     const resolvedRoot = fs.realpathSync(rootDir);
     const candidate = path.isAbsolute(targetPath)
-      ? targetPath
+      ? path.resolve(targetPath)
       : path.resolve(resolvedRoot, targetPath);
-    const resolvedTarget = fs.existsSync(candidate)
-      ? fs.realpathSync(candidate)
-      : path.resolve(candidate);
-    if (resolvedTarget === resolvedRoot) return true;
+
+    const tailSegments: string[] = [];
+    let cursor = candidate;
+    while (true) {
+      let exists = false;
+      try {
+        fs.lstatSync(cursor);
+        exists = true;
+      } catch {
+        exists = false;
+      }
+      if (exists) break;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) {
+        return false;
+      }
+      tailSegments.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+
+    const ancestorReal = fs.realpathSync(cursor);
     const rootWithSep = resolvedRoot.endsWith(path.sep)
       ? resolvedRoot
       : `${resolvedRoot}${path.sep}`;
-    return resolvedTarget.startsWith(rootWithSep);
+    if (
+      ancestorReal !== resolvedRoot &&
+      !ancestorReal.startsWith(rootWithSep)
+    ) {
+      return false;
+    }
+
+    const relBelowRoot = path.relative(resolvedRoot, ancestorReal);
+    if (relBelowRoot.startsWith("..") || path.isAbsolute(relBelowRoot)) {
+      return false;
+    }
+    if (relBelowRoot) {
+      let segCursor = resolvedRoot;
+      for (const seg of relBelowRoot.split(path.sep)) {
+        if (!seg || seg === "." || seg === "..") {
+          return false;
+        }
+        segCursor = path.join(segCursor, seg);
+        if (fs.lstatSync(segCursor).isSymbolicLink()) {
+          return false;
+        }
+      }
+    }
+
+    const resolvedTarget =
+      tailSegments.length > 0
+        ? path.resolve(ancestorReal, ...tailSegments)
+        : ancestorReal;
+    return (
+      resolvedTarget === resolvedRoot ||
+      resolvedTarget.startsWith(rootWithSep)
+    );
   } catch {
     return false;
   }

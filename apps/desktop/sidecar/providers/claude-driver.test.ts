@@ -427,6 +427,41 @@ describe("ClaudeCodeDriver", () => {
     assert.equal(folderWriteOutsideDeny.behavior, "deny");
     assert.equal(promptedInFolderWriteDenied, false);
 
+    // Nonexistent file under a symlinked subdir escaping cwd MUST be denied without prompting
+    const escapeSymlink = path.join(cwd, "escape-link");
+    fs.symlinkSync(outsideDir, escapeSymlink);
+    const folderWriteSymlinkNewFileDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Write",
+      input: { file_path: path.join(escapeSymlink, "new.txt") },
+      options: baseOpts,
+      requestInteraction: async () => {
+        promptedInFolderWriteDenied = true;
+        return { decision: "approve" };
+      },
+    });
+    assert.equal(folderWriteSymlinkNewFileDeny.behavior, "deny");
+    assert.equal(promptedInFolderWriteDenied, false);
+
+    // Nonexistent file inside a real subdirectory of cwd (via macOS /var alias) prompts cleanly
+    const realSubdir = path.join(cwd, "sub");
+    fs.mkdirSync(realSubdir, { recursive: true });
+    let promptedRealNewFile = false;
+    const folderWriteRealNewFileAllow = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Write",
+      input: { file_path: path.join(realSubdir, "nested", "new.txt") },
+      options: baseOpts,
+      requestInteraction: async () => {
+        promptedRealNewFile = true;
+        return { decision: "approve", input: { scope: "once" } };
+      },
+    });
+    assert.equal(promptedRealNewFile, true);
+    assert.equal(folderWriteRealNewFileAllow.behavior, "allow");
+
     const suggestions = [
       {
         type: "setMode" as const,

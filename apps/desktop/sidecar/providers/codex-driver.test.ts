@@ -9,6 +9,7 @@ import {
   assertSafeCodexThreadResponse,
   CodexDriver,
   isCodexVersionSupported,
+  isPathContainedWithin,
 } from "./codex-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
 import { SessionPool, type PooledSessionEviction } from "./session-pool.ts";
@@ -1137,5 +1138,27 @@ rl.on("line", (line) => {
     } finally {
       await handle.close();
     }
+  });
+
+  it("isPathContainedWithin walks nearest existing ancestor to block writes under symlink escapes while allowing real subdir writes", () => {
+    const base = makeTempDir("oe-contain-");
+    const cwd = path.join(base, "cwd");
+    const realSubdir = path.join(cwd, "real-sub");
+    const outsideDir = path.join(base, "outside");
+    const escapeLink = path.join(cwd, "escape-link");
+    const danglingLink = path.join(cwd, "dangling-link");
+    fs.mkdirSync(realSubdir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.symlinkSync(outsideDir, escapeLink);
+    fs.symlinkSync(path.join(base, "nonexistent-outside"), danglingLink);
+
+    // Nonexistent file under symlink escaping cwd MUST be denied
+    assert.equal(isPathContainedWithin(path.join(escapeLink, "new.txt"), cwd), false);
+    assert.equal(isPathContainedWithin("escape-link/nested/new.txt", cwd), false);
+    assert.equal(isPathContainedWithin(path.join(danglingLink, "new.txt"), cwd), false);
+
+    // Nonexistent file under real subdirectory (including via OS /var symlink alias) MUST be allowed
+    assert.equal(isPathContainedWithin(path.join(realSubdir, "brand-new/file.txt"), cwd), true);
+    assert.equal(isPathContainedWithin("real-sub/brand-new/file.txt", cwd), true);
   });
 });

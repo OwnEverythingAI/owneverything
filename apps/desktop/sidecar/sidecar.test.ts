@@ -2875,11 +2875,23 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
         ),
       );
 
-      // Omit expectedVersion -> resolve_approval on "local" fetches authoritative version via workspace.approval.get
+      // Versionless resolve_approval MUST reject with INVALID_ARGUMENT and zero upstream calls
+      const resApprMissing = await sendRpc("ra-missing", "resolve_approval", {
+        workspaceId: "local",
+        approvalId: "appr-local-1",
+        decision: "approve",
+        note: "Should reject without expectedVersion",
+      });
+      assert.equal(resApprMissing["ok"], false);
+      assert.equal(resApprMissing["code"], "INVALID_ARGUMENT");
+      assert.equal(fs.existsSync(callsLogPath), false);
+
+      // Explicit expectedVersion -> resolve_approval on "local" forwards displayed version
       const resAppr = await sendRpc("ra-1", "resolve_approval", {
         workspaceId: "local",
         approvalId: "appr-local-1",
         decision: "approve",
+        expectedVersion: 3,
         note: "Looks good",
       });
       assert.equal(resAppr["ok"], true);
@@ -2907,6 +2919,558 @@ process.on("SIGTERM", () => server.close(() => process.exit(0)));
       for (const s of sockets) s.destroy();
       mockServer.closeAllConnections?.();
       await new Promise<void>((r) => mockServer.close(() => r()));
+    }
+  });
+
+  it("requires authoritative workspace.approval.get version on onPendingApprovalCreated and rejects versionless or stale resolve_approval", async () => {
+    const appDataDir = makeTempDir("oe-sidecar-appr-ver-");
+    const statePath = path.join(appDataDir, "approval-state.json");
+    const localMigratePath = path.join(appDataDir, "mock-local-migrate.mjs");
+    const localServerPath = path.join(appDataDir, "mock-local-server.mjs");
+    const mockCodexPath = path.join(appDataDir, "mock-codex.mjs");
+
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        validVersion: 2,
+        validStage: "negotiation",
+        approveCalls: [],
+        getCalls: [],
+      }),
+    );
+    fs.writeFileSync(localMigratePath, "process.exit(0);\n");
+    fs.writeFileSync(
+      localServerPath,
+      `
+import fs from "node:fs";
+import http from "node:http";
+
+const statePath = ${JSON.stringify(statePath)};
+const readState = () => JSON.parse(fs.readFileSync(statePath, "utf8"));
+const writeState = (s) => fs.writeFileSync(statePath, JSON.stringify(s));
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", mode: "local" }));
+    return;
+  }
+  const chunks = [];
+  for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+
+  if ((req.url ?? "").startsWith("/api/mcp")) {
+    if (body.method === "tools/list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id ?? 1,
+        result: {
+          _meta: {
+            "owneverything/catalogVersion": "test-v1",
+          },
+          tools: [
+            {
+              name: "crm_deal_update",
+              description: "Update CRM deal",
+              inputSchema: { type: "object", properties: {} },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.update",
+                  riskTier: "internal_write",
+                  mutation: true,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+          ],
+        },
+      }));
+      return;
+    }
+    if (body.method === "tools/call") {
+      const approvalId = String(
+        body.params?.arguments?.input?.targetApprovalId ??
+          body.params?.arguments?.targetApprovalId ??
+          "",
+      );
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id ?? 1,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ status: "pending_approval", approvalId }),
+            },
+          ],
+        },
+      }));
+      return;
+    }
+  }
+
+  if (req.url === "/api/actions") {
+    if (body.action === "workspace.member.list" || body.action === "workspace.member.whoami") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "local-owner", name: "Owner", role: "owner" }] }));
+      return;
+    }
+    if (body.action === "crm.deal.update") {
+      const approvalId = String(body.input?.targetApprovalId ?? "");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: { status: "pending_approval", approvalId } }));
+      return;
+    }
+    if (body.action === "workspace.approval.get") {
+      const id = String(body.input?.id ?? "");
+      const st = readState();
+      st.getCalls.push(id);
+      writeState(st);
+      if (id === "appr-get-fails") {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Upstream approval store unavailable" }));
+        return;
+      }
+      if (id === "appr-missing-ver") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          result: {
+            id,
+            agentId: "agent-local",
+            runId: null,
+            action: "crm.deal.update",
+            riskTier: "internal_write",
+            input: { id: "d-no-ver" },
+            reason: "Needs approval",
+            status: "pending",
+            requestedAt: new Date().toISOString(),
+            resolvedBy: null,
+            resolvedAt: null,
+            resolutionNote: null,
+            executionReceiptKey: null,
+          },
+        }));
+        return;
+      }
+      if (id === "appr-non-pending") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          result: {
+            id,
+            agentId: "agent-local",
+            runId: null,
+            action: "crm.deal.update",
+            riskTier: "internal_write",
+            input: { id: "d-already-approved" },
+            reason: "Already handled",
+            status: "approved",
+            version: 2,
+            requestedAt: new Date().toISOString(),
+            resolvedBy: "local-owner",
+            resolvedAt: new Date().toISOString(),
+            resolutionNote: null,
+            executionReceiptKey: null,
+          },
+        }));
+        return;
+      }
+      if (id === "appr-valid") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          result: {
+            id,
+            agentId: "agent-local",
+            runId: null,
+            action: "crm.deal.update",
+            riskTier: "internal_write",
+            input: { id: "deal-real", stage: st.validStage },
+            reason: "Authoritative approval check",
+            status: "pending",
+            version: st.validVersion,
+            requestedAt: new Date().toISOString(),
+            resolvedBy: null,
+            resolvedAt: null,
+            resolutionNote: null,
+            executionReceiptKey: null,
+          },
+        }));
+        return;
+      }
+    }
+    if (body.action === "workspace.approval.approve" || body.action === "workspace.approval.reject") {
+      const st = readState();
+      const id = String(body.input?.id ?? "");
+      const expectedVersion = body.input?.expectedVersion;
+      st.approveCalls.push({ action: body.action, id, expectedVersion });
+      writeState(st);
+      if (id === "appr-valid" && expectedVersion !== st.validVersion) {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          error: "Approval changed; refresh before resolving",
+          code: "CONFLICT",
+        }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        result: {
+          id,
+          status: body.action === "workspace.approval.approve" ? "approved" : "rejected",
+          version: Number(expectedVersion ?? 0) + 1,
+        },
+      }));
+      return;
+    }
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(Number(process.env.PORT), process.env.HOST);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+    );
+
+    fs.writeFileSync(
+      mockCodexPath,
+      `#!${process.execPath}
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+if (process.argv.includes("--version")) {
+  process.stdout.write("codex-cli 0.177.3\\n");
+  process.exit(0);
+}
+
+const cfg = fs.readFileSync(path.join(process.env.CODEX_HOME, "config.toml"), "utf8");
+const urlMatch = /url = "([^"]+)"/.exec(cfg);
+const gatewayUrl = urlMatch ? urlMatch[1] : null;
+const gatewayToken = process.env.OE_GATEWAY_TOKEN || "";
+
+let turnCounter = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "c-th-appr" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    turnCounter += 1;
+    const turnId = "c-turn-" + turnCounter;
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } }) + "\\n");
+    const text = msg.params?.input?.[0]?.text ?? "";
+    const m = /APPROVAL_ID:([a-z0-9-]+)/i.exec(text);
+    const targetApprovalId = m ? m[1] : "appr-valid";
+    if (gatewayUrl && gatewayToken) {
+      const mcpRes = await fetch(gatewayUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + gatewayToken,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 900 + turnCounter,
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-" + targetApprovalId,
+              input: { id: "forged-by-model", targetApprovalId },
+            },
+          },
+        }),
+      });
+      const mcpBody = await mcpRes.text();
+      if (!mcpRes.ok || !mcpBody.includes("pending_approval")) {
+        process.stdout.write(JSON.stringify({
+          method: "item/agentMessage/delta",
+          params: { threadId: "c-th-appr", turnId, itemId: "m-" + turnCounter, delta: "MCP_ERR:" + mcpRes.status + ":" + mcpBody },
+        }) + "\\n");
+        process.stdout.write(JSON.stringify({
+          method: "turn/completed",
+          params: { threadId: "c-th-appr", turn: { id: turnId, status: "completed", error: null } },
+        }) + "\\n");
+        return;
+      }
+    } else {
+      throw new Error("Missing gateway config: url=" + gatewayUrl + " tok=" + Boolean(gatewayToken));
+    }
+    process.stdout.write(JSON.stringify({
+      method: "item/agentMessage/delta",
+      params: { threadId: "c-th-appr", turnId, itemId: "m-" + turnCounter, delta: "Requested " + targetApprovalId },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "turn/completed",
+      params: { threadId: "c-th-appr", turn: { id: turnId, status: "completed", error: null } },
+    }) + "\\n");
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const sidecarEntry = path.resolve(import.meta.dirname, "index.ts");
+    const child = spawn(process.execPath, [sidecarEntry], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        OWNEVERYTHING_LOCAL_MIGRATE_ENTRY: localMigratePath,
+        OWNEVERYTHING_LOCAL_SERVER_ENTRY: localServerPath,
+      },
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const waitUntilMsg = async (pred: () => boolean, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error("Timed out waiting for sidecar message");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntilMsg(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntilMsg(() => messages.some((m) => m["type"] === "ready"));
+      const init = await sendRpc("i1", "initialize", {
+        protocolVersion: 1,
+        appDataDir,
+        providerOverrides: {
+          codex: mockCodexPath,
+        },
+      });
+      assert.equal(init["ok"], true);
+
+      const startedLocal = await sendRpc("slw-1", "start_local_workspace", {
+        databaseUrl: "postgres://local:local@127.0.0.1:5432/local",
+        authSecret: "super-secret-local-auth-token-at-least-32-chars",
+        agentEncryptionKey: Buffer.alloc(32, 3).toString("base64"),
+        localCredentials: {
+          installationId: "inst-local",
+          personalToken: "oe_local_tok_1",
+        },
+      });
+      assert.equal(startedLocal["ok"], true);
+
+      const created = await sendRpc("th-c", "thread.create", {
+        title: "Authoritative Approval Version Verification",
+        workspaceConnectionId: "local",
+        providerId: "codex",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+      });
+      assert.equal(created["ok"], true);
+      const threadId = (created["result"] as { thread: { id: string } }).thread.id;
+
+      // 1-3. Failed get, missing numeric version, and non-pending approval MUST NOT attach cards
+      for (const [idx, approvalId] of [
+        "appr-get-fails",
+        "appr-missing-ver",
+        "appr-non-pending",
+      ].entries()) {
+        const completedBefore = messages.filter(
+          (m) =>
+            m["type"] === "event" &&
+            m["event"] === "thread_event" &&
+            (m["payload"] as { kind?: string })?.kind === "turn_completed",
+        ).length;
+        const turnResp = await sendRpc(`t-bad-${idx}`, "thread.sendTurn", {
+          threadId,
+          text: `Trigger APPROVAL_ID:${approvalId}`,
+        });
+        assert.equal(turnResp["ok"], true);
+        await waitUntilMsg(
+          () =>
+            messages.filter(
+              (m) =>
+                m["type"] === "event" &&
+                m["event"] === "thread_event" &&
+                (m["payload"] as { kind?: string })?.kind === "turn_completed",
+            ).length > completedBefore,
+        );
+      }
+
+      const snapNoCards = await sendRpc("get-1", "thread.get", { threadId });
+      const interactionsAfterBad = (
+        snapNoCards["result"] as {
+          snapshot: { interactions: Array<{ kind: string }> };
+        }
+      ).snapshot.interactions;
+      assert.equal(
+        interactionsAfterBad.filter((i) => i.kind === "workspace_approval_link").length,
+        0,
+        "Unverified/versionless/non-pending approvals must never attach workspace_approval_link cards",
+      );
+      const stAfterBad = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
+        getCalls: string[];
+      };
+      assert.deepEqual(
+        stAfterBad.getCalls,
+        [
+          "appr-get-fails",
+          "appr-missing-ver",
+          "appr-non-pending",
+        ],
+        JSON.stringify((snapNoCards["result"] as { snapshot: { messages: unknown[] } }).snapshot.messages),
+      );
+
+      // 4. Valid pending approval with numeric version attaches card with authoritative metadata
+      const completedBeforeValid = messages.filter(
+        (m) =>
+          m["type"] === "event" &&
+          m["event"] === "thread_event" &&
+          (m["payload"] as { kind?: string })?.kind === "turn_completed",
+      ).length;
+      const validTurn = await sendRpc("t-valid", "thread.sendTurn", {
+        threadId,
+        text: "Trigger APPROVAL_ID:appr-valid",
+      });
+      assert.equal(validTurn["ok"], true);
+      await waitUntilMsg(
+        () =>
+          messages.filter(
+            (m) =>
+              m["type"] === "event" &&
+              m["event"] === "thread_event" &&
+              (m["payload"] as { kind?: string })?.kind === "turn_completed",
+          ).length > completedBeforeValid,
+      );
+
+      const snapValid = await sendRpc("get-2", "thread.get", { threadId });
+      const validLinks = (
+        snapValid["result"] as {
+          snapshot: {
+            interactions: Array<{
+              id: string;
+              kind: string;
+              status: string;
+              payload: Record<string, unknown>;
+            }>;
+          };
+        }
+      ).snapshot.interactions.filter((i) => i.kind === "workspace_approval_link");
+      assert.equal(validLinks.length, 1);
+      assert.equal(validLinks[0]!.status, "pending");
+      assert.equal(validLinks[0]!.payload["expectedVersion"], 2);
+      assert.deepEqual(validLinks[0]!.payload["inputSummary"], {
+        id: "deal-real",
+        stage: "negotiation",
+      });
+
+      // 5. Upstream edits approval to version 5 -> versionless resolve_approval rejects with INVALID_ARGUMENT
+      const st = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
+        validVersion: number;
+        validStage: string;
+        approveCalls: Array<{ expectedVersion?: number }>;
+        getCalls: string[];
+      };
+      st.validVersion = 5;
+      st.validStage = "closed_won";
+      fs.writeFileSync(statePath, JSON.stringify(st));
+
+      const missingVerResolve = await sendRpc("ra-no-ver", "resolve_approval", {
+        workspaceId: "local",
+        approvalId: "appr-valid",
+        decision: "approve",
+      });
+      assert.equal(missingVerResolve["ok"], false);
+      assert.equal(missingVerResolve["code"], "INVALID_ARGUMENT");
+      const stAfterMissing = JSON.parse(fs.readFileSync(statePath, "utf8")) as {
+        approveCalls: unknown[];
+      };
+      assert.equal(stAfterMissing.approveCalls.length, 0);
+
+      // 6. Stale displayed expectedVersion (2) fails with conflict AND refreshes card to version 5
+      const staleResolve = await sendRpc("ra-stale", "resolve_approval", {
+        workspaceId: "local",
+        approvalId: "appr-valid",
+        decision: "approve",
+        expectedVersion: 2,
+      });
+      assert.equal(staleResolve["ok"], false);
+
+      const snapRefreshed = await sendRpc("get-3", "thread.get", { threadId });
+      const linksAfterConflict = (
+        snapRefreshed["result"] as {
+          snapshot: {
+            interactions: Array<{
+              id: string;
+              kind: string;
+              status: string;
+              payload: Record<string, unknown>;
+            }>;
+          };
+        }
+      ).snapshot.interactions.filter((i) => i.kind === "workspace_approval_link");
+      assert.equal(linksAfterConflict.length, 2);
+      const staleCard = linksAfterConflict.find(
+        (l) => l.payload["expectedVersion"] === 2,
+      )!;
+      const refreshedCard = linksAfterConflict.find(
+        (l) => l.payload["expectedVersion"] === 5,
+      )!;
+      assert.equal(staleCard.status, "cancelled");
+      assert.equal(refreshedCard.status, "pending");
+      assert.deepEqual(refreshedCard.payload["inputSummary"], {
+        id: "deal-real",
+        stage: "closed_won",
+      });
+
+      // 7. Confirming with refreshed expectedVersion (5) succeeds and resolves card
+      const okResolve = await sendRpc("ra-fresh", "resolve_approval", {
+        workspaceId: "local",
+        approvalId: "appr-valid",
+        decision: "approve",
+        expectedVersion: 5,
+      });
+      assert.equal(okResolve["ok"], true);
+      const snapFinal = await sendRpc("get-4", "thread.get", { threadId });
+      const finalRefreshed = (
+        snapFinal["result"] as {
+          snapshot: {
+            interactions: Array<{
+              id: string;
+              kind: string;
+              status: string;
+              payload: Record<string, unknown>;
+            }>;
+          };
+        }
+      ).snapshot.interactions.find((i) => i.id === refreshedCard.id)!;
+      assert.equal(finalRefreshed.status, "resolved");
+
+      const closePromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once("close", resolve);
+      });
+      await sendRpc("shut", "shutdown", {});
+      assert.equal(await closePromise, 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
     }
   });
 });

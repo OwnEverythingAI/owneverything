@@ -1,3 +1,4 @@
+import type { WorkspaceApproval } from "@owneverything/contracts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1694,6 +1695,126 @@ export class ThreadHost {
       this.#emitThreadEvent(created.event);
       return { interaction: created.interaction };
     });
+  }
+
+  async refreshWorkspaceApprovalLink(params: {
+    readonly workspaceId: string;
+    readonly workspaceName?: string;
+    readonly approval: WorkspaceApproval;
+  }): Promise<void> {
+    const pending = await this.#store.listPendingApprovalInteractions(
+      params.workspaceId,
+      params.approval.id,
+    );
+    if (pending.length === 0) return;
+
+    if (params.approval.status !== "pending") {
+      for (const inter of pending) {
+        await this.#enqueueThread(inter.threadId, async () => {
+          try {
+            if (
+              params.approval.status === "approved" ||
+              params.approval.status === "rejected"
+            ) {
+              const res = await this.#store.resolveInteraction({
+                id: inter.id,
+                threadId: inter.threadId,
+                status: "resolved",
+                resolution: {
+                  decision:
+                    params.approval.status === "approved" ? "approve" : "reject",
+                  source: "workspace_approval_refreshed",
+                },
+              });
+              this.#emitThreadEvent(res.event);
+            } else {
+              const res = await this.#store.resolveInteraction({
+                id: inter.id,
+                threadId: inter.threadId,
+                status: "expired",
+                resolution: {
+                  reason: `workspace_approval_${String(params.approval.status)}`,
+                  source: "workspace_approval_refreshed",
+                },
+              });
+              this.#emitThreadEvent(res.event);
+            }
+          } catch {
+            // Interaction may already be resolved concurrently
+          }
+        });
+      }
+      return;
+    }
+
+    if (
+      typeof params.approval.version !== "number" ||
+      !Number.isInteger(params.approval.version)
+    ) {
+      return;
+    }
+
+    const approvalInputSummary =
+      params.approval.input &&
+      typeof params.approval.input === "object" &&
+      !Array.isArray(params.approval.input)
+        ? (params.approval.input as Record<string, unknown>)
+        : {};
+
+    for (const inter of pending) {
+      if (inter.payload["expectedVersion"] === params.approval.version) {
+        continue;
+      }
+      await this.#enqueueThread(inter.threadId, async () => {
+        const workspaceName =
+          typeof inter.payload["workspaceName"] === "string"
+            ? inter.payload["workspaceName"]
+            : params.workspaceName ?? params.workspaceId;
+        const viaTool =
+          typeof inter.payload["viaTool"] === "string"
+            ? inter.payload["viaTool"]
+            : "workspace.approval";
+        const sourceTurnId =
+          typeof inter.payload["sourceTurnId"] === "string"
+            ? inter.payload["sourceTurnId"]
+            : null;
+        try {
+          const cancelled = await this.#store.resolveInteraction({
+            id: inter.id,
+            threadId: inter.threadId,
+            status: "cancelled",
+            resolution: {
+              reason: "version_conflict_refreshed",
+              previousVersion: inter.payload["expectedVersion"] ?? null,
+              newVersion: params.approval.version,
+            },
+          });
+          this.#emitThreadEvent(cancelled.event);
+        } catch {
+          return;
+        }
+        const created = await this.#store.createInteraction({
+          id: `int-${randomUUID()}`,
+          threadId: inter.threadId,
+          turnId: null,
+          kind: "workspace_approval_link",
+          title: `Approval required: ${params.approval.action}`,
+          payload: {
+            workspaceId: params.workspaceId,
+            workspaceName,
+            approvalId: params.approval.id,
+            canonicalAction: params.approval.action,
+            viaTool,
+            riskTier: params.approval.riskTier,
+            inputSummary: approvalInputSummary,
+            sourceTurnId,
+            expectedVersion: params.approval.version,
+          },
+          transitionTurnToWaiting: false,
+        });
+        this.#emitThreadEvent(created.event);
+      });
+    }
   }
 
   async syncResolvedWorkspaceApproval(params: {

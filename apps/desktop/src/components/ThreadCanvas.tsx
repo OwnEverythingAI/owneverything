@@ -974,7 +974,7 @@ export function ThreadCanvas({
       } else {
         await onSendTurn(text, activeProvider.id, attachmentsToSend);
       }
-      setComposerValue("");
+      setComposerValue((cur) => (cur === rawValue ? "" : cur));
     } catch {
       setComposerValue((prev) => (prev ? prev : rawValue));
     }

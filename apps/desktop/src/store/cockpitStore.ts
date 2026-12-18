@@ -150,6 +150,7 @@ export interface CockpitState {
     Record<string, readonly ProviderSession[]>
   >;
   readonly viewStateByThread: Readonly<Record<string, ThreadViewState>>;
+  readonly draftRevisionByThread: Readonly<Record<string, number>>;
   readonly snapshotLoadedByThread: Readonly<Record<string, boolean>>;
   readonly lastSeqByThread: Readonly<Record<string, number>>;
   readonly unreadCutoffSeqByThread: Readonly<Record<string, number | null>>;
@@ -276,6 +277,7 @@ function createInitialState(): CockpitState {
     toolExecutionsByThread: {},
     providerSessionsByThread: {},
     viewStateByThread: {},
+    draftRevisionByThread: {},
     snapshotLoadedByThread: {},
     lastSeqByThread: {},
     unreadCutoffSeqByThread: {},
@@ -1959,7 +1961,8 @@ export function createCockpitStore(
       if (!trimmed) {
         throw new Error("Message text cannot be empty");
       }
-      // Cancel any pending debounced draft write before clearing draft on send.
+      const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
+      // Cancel any pending debounced draft write before sending.
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
         clearTimeout(pendingTimer);
@@ -1982,18 +1985,27 @@ export function createCockpitStore(
               ...(params.model ? { model: params.model } : {}),
             },
           );
-          // Clear draft, unread divider, and staged attachments once accepted.
-          const postTimer = pendingDraftTimers.get(params.threadId);
-          if (postTimer !== undefined) {
-            clearTimeout(postTimer);
-            pendingDraftTimers.delete(params.threadId);
+          // Clear unread divider and staged attachments; only clear draft if no newer edit occurred while awaiting.
+          const noNewDraftEdits =
+            (state.draftRevisionByThread[params.threadId] ?? 0) ===
+            submittedDraftRev;
+          if (noNewDraftEdits) {
+            const postTimer = pendingDraftTimers.get(params.threadId);
+            if (postTimer !== undefined) {
+              clearTimeout(postTimer);
+              pendingDraftTimers.delete(params.threadId);
+            }
+            pendingDraftValues.delete(params.threadId);
           }
-          pendingDraftValues.delete(params.threadId);
           setState((prev) => {
             const vs = prev.viewStateByThread[params.threadId];
-            const nextVs = vs
-              ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
-              : prev.viewStateByThread[params.threadId];
+            const shouldClearDraft =
+              (prev.draftRevisionByThread[params.threadId] ?? 0) ===
+              submittedDraftRev;
+            const nextVs =
+              vs && shouldClearDraft
+                ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
+                : vs;
             return {
               ...prev,
               unreadCutoffSeqByThread: {
@@ -2014,7 +2026,10 @@ export function createCockpitStore(
                 : {}),
             };
           });
-          if (transport.isTauri()) {
+          if (
+            noNewDraftEdits &&
+            transport.isTauri()
+          ) {
             await transport
               .threadRpc("thread.setDraft", {
                 threadId: params.threadId,
@@ -2044,6 +2059,7 @@ export function createCockpitStore(
       readonly attachments?: readonly ThreadAttachment[];
       readonly modelOverride?: string;
     }): Promise<QueuedInput> {
+      const submittedDraftRev = state.draftRevisionByThread[params.threadId] ?? 0;
       const pendingTimer = pendingDraftTimers.get(params.threadId);
       if (pendingTimer !== undefined) {
         clearTimeout(pendingTimer);
@@ -2067,17 +2083,26 @@ export function createCockpitStore(
                 : {}),
             },
           );
-          const postTimer = pendingDraftTimers.get(params.threadId);
-          if (postTimer !== undefined) {
-            clearTimeout(postTimer);
-            pendingDraftTimers.delete(params.threadId);
+          const noNewDraftEdits =
+            (state.draftRevisionByThread[params.threadId] ?? 0) ===
+            submittedDraftRev;
+          if (noNewDraftEdits) {
+            const postTimer = pendingDraftTimers.get(params.threadId);
+            if (postTimer !== undefined) {
+              clearTimeout(postTimer);
+              pendingDraftTimers.delete(params.threadId);
+            }
+            pendingDraftValues.delete(params.threadId);
           }
-          pendingDraftValues.delete(params.threadId);
           setState((prev) => {
             const vs = prev.viewStateByThread[params.threadId];
-            const nextVs = vs
-              ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
-              : prev.viewStateByThread[params.threadId];
+            const shouldClearDraft =
+              (prev.draftRevisionByThread[params.threadId] ?? 0) ===
+              submittedDraftRev;
+            const nextVs =
+              vs && shouldClearDraft
+                ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
+                : vs;
             return {
               ...prev,
               stagedAttachmentsByThread: {
@@ -2101,7 +2126,7 @@ export function createCockpitStore(
                 : {}),
             };
           });
-          if (transport.isTauri()) {
+          if (noNewDraftEdits && transport.isTauri()) {
             await transport
               .threadRpc("thread.setDraft", {
                 threadId: params.threadId,
@@ -2322,30 +2347,36 @@ export function createCockpitStore(
                 item.workspaceId === workspaceId &&
                 item.approval.id === approvalId,
             );
-            let expectedVersion =
+            const expectedVersion =
               typeof payload["expectedVersion"] === "number" &&
               Number.isFinite(payload["expectedVersion"])
                 ? payload["expectedVersion"]
                 : matchingApproval?.approval.version;
-            if (expectedVersion === undefined && transport.isTauri()) {
-              const fetched = await transport
-                .listApprovals(workspaceId !== "local" ? workspaceId : undefined)
-                .catch(() => [] as ApprovalWithWorkspace[]);
-              const fetchedMatch = fetched.find(
-                (item) =>
-                  item.workspaceId === workspaceId &&
-                  item.approval.id === approvalId,
+            if (expectedVersion === undefined) {
+              throw new Error(
+                "Refresh approvals before resolving — missing approval version",
               );
-              expectedVersion = fetchedMatch?.approval.version;
             }
 
-            await transport.resolveApproval({
-              workspaceId,
-              approvalId,
-              decision: params.decision,
-              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-              ...(params.note ? { note: params.note } : {}),
-            });
+            try {
+              await transport.resolveApproval({
+                workspaceId,
+                approvalId,
+                decision: params.decision,
+                expectedVersion,
+                ...(params.note ? { note: params.note } : {}),
+              });
+            } catch (err) {
+              await Promise.allSettled([
+                actions.refreshOperationalLists(
+                  workspaceId !== "local"
+                    ? workspaceId
+                    : (state.activeWorkspaceId ?? undefined),
+                ),
+                actions.loadThread(params.threadId),
+              ]);
+              throw err;
+            }
 
             setState((prev) => {
               const list = (
@@ -2462,6 +2493,10 @@ export function createCockpitStore(
         const existing = prev.viewStateByThread[threadId];
         return {
           ...prev,
+          draftRevisionByThread: {
+            ...prev.draftRevisionByThread,
+            [threadId]: (prev.draftRevisionByThread[threadId] ?? 0) + 1,
+          },
           viewStateByThread: {
             ...prev.viewStateByThread,
             [threadId]: existing
