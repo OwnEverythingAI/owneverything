@@ -6,6 +6,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   computeInlineWebviewSyncInput,
+  isWorkspaceAppsInvalidationHint,
   shouldSkipRedundantInlineSync,
 } from "../App.tsx";
 import type { LocalModeStatus } from "../types.ts";
@@ -515,6 +516,26 @@ describe("True Single-Rail Desktop Shell", () => {
         { visible: false },
       ),
       false,
+    );
+
+    // 9. Invalidation hint filter matches only workspace/catalog/app/custom_module changes
+    assert.equal(isWorkspaceAppsInvalidationHint(undefined), false);
+    assert.equal(isWorkspaceAppsInvalidationHint({}), false);
+    assert.equal(
+      isWorkspaceAppsInvalidationHint({ module: "projects", entity: "task" }),
+      false,
+    );
+    assert.equal(
+      isWorkspaceAppsInvalidationHint({ module: "workspace" }),
+      true,
+    );
+    assert.equal(
+      isWorkspaceAppsInvalidationHint({ module: "catalog", entity: "app" }),
+      true,
+    );
+    assert.equal(
+      isWorkspaceAppsInvalidationHint({ entity: "custom_module" }),
+      true,
     );
   });
 

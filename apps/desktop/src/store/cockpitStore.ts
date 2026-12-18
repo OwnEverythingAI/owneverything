@@ -574,6 +574,10 @@ export function createCockpitStore(
   const pendingDraftValues = new Map<string, string>();
   const pendingScrollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingScrollValues = new Map<string, number>();
+  const pendingEnabledAppsTimers = new Map<
+    string,
+    ReturnType<typeof setTimeout>
+  >();
   let searchRequestSeq = 0;
   let operationalListRequestSeq = 0;
   let workspaceSwitchSeq = 0;
@@ -1327,6 +1331,19 @@ export function createCockpitStore(
             }
           : {}),
       }));
+    },
+
+    scheduleRefreshWorkspaceEnabledApps(workspaceId: string, delayMs = 1500): void {
+      if (!transport.isTauri() || !workspaceId) return;
+      const existing = pendingEnabledAppsTimers.get(workspaceId);
+      if (existing) {
+        clearTimeout(existing);
+      }
+      const timer = setTimeout(() => {
+        pendingEnabledAppsTimers.delete(workspaceId);
+        void actions.refreshWorkspaceEnabledApps(workspaceId);
+      }, delayMs);
+      pendingEnabledAppsTimers.set(workspaceId, timer);
     },
 
     async refreshWorkspaceEnabledApps(workspaceId: string): Promise<void> {
@@ -3199,7 +3216,12 @@ export function createCockpitStore(
     async unpairWorkspace(workspaceId: string): Promise<void> {
       actions.clearSearch();
       await runOperation(`unpair:${workspaceId}`, async () => {
-        // Bump sequence to discard any in-flight enabledApps refresh for this workspace.
+        // Cancel any coalesced apps refresh and bump sequence to discard in-flight responses.
+        const pendingAppsTimer = pendingEnabledAppsTimers.get(workspaceId);
+        if (pendingAppsTimer) {
+          clearTimeout(pendingAppsTimer);
+          pendingEnabledAppsTimers.delete(workspaceId);
+        }
         enabledAppsSeqByWorkspace.set(
           workspaceId,
           (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1,
@@ -3848,6 +3870,10 @@ export function createCockpitStore(
       }
       pendingScrollTimers.clear();
       pendingScrollValues.clear();
+      for (const timer of pendingEnabledAppsTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingEnabledAppsTimers.clear();
     },
   };
 

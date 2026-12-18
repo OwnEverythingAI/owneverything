@@ -9,6 +9,7 @@ import {
 } from "@owneverything/core/auth";
 import {
   isApprovedRedirectUri,
+  mcpOAuthAuthorizationServerHandlers,
   mcpOAuthAuthorizeHandlers,
   mcpOAuthTokenHandlers,
 } from "./oauth.ts";
@@ -158,7 +159,15 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
     }),
   };
 
+  const metadataHandler = mcpOAuthAuthorizationServerHandlers(() => ws as never);
+  const metadataRes = await metadataHandler.GET();
+  assert.equal(metadataRes.status, 200);
+  const metadataJson = (await metadataRes.json()) as Record<string, unknown>;
+  assert.deepEqual(metadataJson["scopes_supported"], ["mcp", "desktop_session"]);
+
   const authorize = mcpOAuthAuthorizeHandlers(() => ws as never, { store: store as never });
+  // Simulate a completely separate server worker process handling token exchange
+  // (sharing only the persisted authorization code store + workspace secret).
   const tokenHandler = mcpOAuthTokenHandlers(() => ws as never, { store: store as never });
 
   // 1. Non-loopback redirect_uri MUST NOT request desktop_session
@@ -192,6 +201,11 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
     ),
   });
   assert.equal(consentRes.status, 200);
+  assert.equal(consentRes.headers.get("x-frame-options"), "DENY");
+  assert.match(
+    consentRes.headers.get("content-security-policy") ?? "",
+    /frame-ancestors 'none'/,
+  );
   const consentHtml = await consentRes.text();
   assert.match(consentHtml, /Authorize Desktop Sign-In/);
   assert.match(consentHtml, /Desktop WebView session/);
@@ -222,9 +236,14 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
   });
   assert.equal(approveRes.status, 302);
   const code = new URL(approveRes.headers.get("location")!).searchParams.get("code")!;
-  assert.ok(code);
+  assert.ok(code.startsWith("oeac1."));
 
-  const tokenRes = await tokenHandler.POST({
+  // Exchange on an independent token handler instance (simulating split worker / restart)
+  const separateWorkerTokenHandler = mcpOAuthTokenHandlers(
+    () => ({ config: { organizationId, baseURL, secret }, platform: { db: {} as never } }) as never,
+    { store: store as never },
+  );
+  const tokenRes = await separateWorkerTokenHandler.POST({
     request: new Request(`${baseURL}/api/mcp/oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -241,6 +260,7 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
   assert.equal(tokenRes.status, 200);
   const tokenJson = (await tokenRes.json()) as Record<string, unknown>;
   assert.equal(tokenJson["access_token"], "oe_user_issued_secret_123");
+  assert.equal(tokenJson["scope"], "mcp desktop_session");
   assert.equal(typeof tokenJson["desktop_handoff_token"], "string");
   assert.equal(
     tokenJson["desktop_handoff_exchange_url"],

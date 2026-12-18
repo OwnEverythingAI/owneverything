@@ -190,6 +190,7 @@ describe("prepareOAuthPairing", () => {
         consoleOrigin: "https://console.example.com",
         oidcOrigin: "https://idp.example.com",
         suggestedName: "Acme Ops",
+        supportsDesktopSession: false,
       });
     } finally {
       await srv.close();
@@ -668,6 +669,56 @@ describe("Sidecar NDJSON RPC oauth_prepare_pairing & oauth_exchange_code", () =>
 });
 
 describe("exchangeOAuthCode desktop handoff challenge & fetchDesktopEnabledApps", () => {
+  it("negotiates supportsDesktopSession from OAuth authorization server metadata (false on legacy servers)", async () => {
+    let includeDesktopSessionScope = true;
+    const srv = await startTestServer(async (req, res) => {
+      if (req.url === "/api/mcp/oauth/register" && req.method === "POST") {
+        await readRequestBody(req);
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            client_id: "client_cap",
+            client_name: "OwnEverything Desktop",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/.well-known/oauth-authorization-server" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: srv.baseUrl,
+            scopes_supported: includeDesktopSessionScope
+              ? ["mcp", "desktop_session"]
+              : ["mcp"],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const modern = await prepareOAuthPairing({
+        baseUrl: srv.baseUrl,
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+      });
+      assert.equal(modern.supportsDesktopSession, true);
+
+      includeDesktopSessionScope = false;
+      const legacy = await prepareOAuthPairing({
+        baseUrl: srv.baseUrl,
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+      });
+      assert.equal(legacy.supportsDesktopSession, false);
+    } finally {
+      await srv.close();
+    }
+  });
+
   it("sends hashed desktop_handoff_challenge (never raw verifier), validates exchangeUrl origin/path, and fetches enabledApps + customModules", async () => {
     let mode: "ok" | "cross-origin" | "404" = "ok";
     const capturedForms: URLSearchParams[] = [];

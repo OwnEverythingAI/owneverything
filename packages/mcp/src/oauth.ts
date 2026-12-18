@@ -1,4 +1,10 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import { z } from "zod";
 import {
   consumeMcpOAuthCode,
@@ -103,6 +109,79 @@ function consumeOidcCodeContext(codeHash: string): OidcAuthCodeContext | null {
     return null;
   }
   return entry;
+}
+
+const AUTH_CODE_PREFIX = "oeac1";
+const AUTH_CODE_KEY_CONTEXT = "owneverything:mcp-oauth-code:v1";
+
+function deriveAuthCodeKey(secret: string): Buffer {
+  return createHmac("sha256", secret).update(AUTH_CODE_KEY_CONTEXT).digest();
+}
+
+function createSignedAuthCode(
+  secret: string,
+  organizationId: string,
+  context: { scopes: string[]; nonce?: string; authTime: number },
+): string {
+  const randomPart = randomBytes(32).toString("base64url");
+  const payloadObj: Record<string, unknown> = {
+    scopes: context.scopes,
+    authTime: context.authTime,
+    ...(context.nonce ? { nonce: context.nonce } : {}),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString(
+    "base64url",
+  );
+  const sig = createHmac("sha256", deriveAuthCodeKey(secret))
+    .update(`${organizationId}\0${randomPart}\0${payloadB64}`)
+    .digest("base64url");
+  return `${AUTH_CODE_PREFIX}.${randomPart}.${payloadB64}.${sig}`;
+}
+
+function verifySignedAuthCodeContext(
+  secret: string,
+  organizationId: string,
+  code: string,
+): { scopes: string[]; nonce?: string; authTime: number } | null {
+  const parts = code.split(".");
+  if (parts.length !== 4 || parts[0] !== AUTH_CODE_PREFIX) return null;
+  const [, randomPart, payloadB64, providedSig] = parts;
+  if (!randomPart || !payloadB64 || !providedSig) return null;
+  const expectedSig = createHmac("sha256", deriveAuthCodeKey(secret))
+    .update(`${organizationId}\0${randomPart}\0${payloadB64}`)
+    .digest("base64url");
+  if (!safeEqual(expectedSig, providedSig)) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const rawScopes = parsed["scopes"];
+    if (
+      !Array.isArray(rawScopes) ||
+      rawScopes.length === 0 ||
+      !rawScopes.every(
+        (s): s is string => typeof s === "string" && SUPPORTED_OAUTH_SCOPES.has(s),
+      )
+    ) {
+      return null;
+    }
+    const authTime =
+      typeof parsed["authTime"] === "number" && Number.isFinite(parsed["authTime"])
+        ? Math.floor(parsed["authTime"])
+        : Math.floor(Date.now() / 1000);
+    const nonce =
+      typeof parsed["nonce"] === "string" && parsed["nonce"].length > 0
+        ? parsed["nonce"]
+        : undefined;
+    return {
+      scopes: rawScopes,
+      authTime,
+      ...(nonce ? { nonce } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function parseRequestedScopes(raw: string | undefined): string[] | null {
@@ -544,7 +623,7 @@ export function mcpOAuthAuthorizationServerHandlers(
           grant_types_supported: ["authorization_code"],
           code_challenge_methods_supported: ["S256"],
           token_endpoint_auth_methods_supported: ["none"],
-          scopes_supported: ["mcp"],
+          scopes_supported: ["mcp", "desktop_session"],
           client_id_metadata_document_supported: true,
         },
         { headers: noStore },
@@ -717,6 +796,10 @@ export function mcpOAuthAuthorizeHandlers(
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy":
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+          "Referrer-Policy": "no-referrer",
           "Set-Cookie": `${CSRF_COOKIE_NAME}=${csrf}; HttpOnly; SameSite=Lax; Path=/api/mcp/oauth/authorize; Max-Age=600${secureFlag}`,
           ...noStore,
         },
@@ -792,10 +875,17 @@ export function mcpOAuthAuthorizeHandlers(
         );
       }
 
-      const code = randomBytes(32).toString("base64url");
+      const nowMs = Date.now();
+      const authTime = Math.floor(nowMs / 1000);
+      const code = ws.config.secret
+        ? createSignedAuthCode(ws.config.secret, ws.config.organizationId, {
+            scopes,
+            ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
+            authTime,
+          })
+        : randomBytes(32).toString("base64url");
       const codeHash = sha256Hex(code);
       const createCode = options.store?.createCode ?? createMcpOAuthCode;
-      const nowMs = Date.now();
       await createCode(ws.platform.db, {
         organizationId: ws.config.organizationId,
         codeHash,
@@ -807,12 +897,14 @@ export function mcpOAuthAuthorizeHandlers(
         resource: parsed.data.resource ?? null,
         expiresAt: new Date(nowMs + AUTH_CODE_TTL_MS),
       });
-      storeOidcCodeContext(codeHash, {
-        scopes,
-        ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
-        authTime: Math.floor(nowMs / 1000),
-        expiresAtMs: nowMs + AUTH_CODE_TTL_MS,
-      });
+      if (!ws.config.secret) {
+        storeOidcCodeContext(codeHash, {
+          scopes,
+          ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
+          authTime,
+          expiresAtMs: nowMs + AUTH_CODE_TTL_MS,
+        });
+      }
       return redirectWithParams(
         parsed.data.redirect_uri,
         { code, state: parsed.data.state },
@@ -893,8 +985,16 @@ export function mcpOAuthTokenHandlers(
         ws.config.organizationId,
         codeHash,
       );
-      const oidcContext = consumeOidcCodeContext(codeHash);
-      if (!consumed) {
+      const signedContext =
+        code.startsWith(`${AUTH_CODE_PREFIX}.`) && ws.config.secret
+          ? verifySignedAuthCodeContext(
+              ws.config.secret,
+              ws.config.organizationId,
+              code,
+            )
+          : null;
+      const oidcContext = signedContext ?? consumeOidcCodeContext(codeHash);
+      if (!consumed || (code.startsWith(`${AUTH_CODE_PREFIX}.`) && !signedContext)) {
         return oauthJsonError(
           400,
           "invalid_grant",

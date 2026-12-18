@@ -73,7 +73,7 @@ pub struct OAuthExchangeRequest {
     pub code: SecretString,
     pub redirect_uri: String,
     pub code_verifier: SecretString,
-    pub webview_verifier: SecretString,
+    pub webview_verifier: Option<SecretString>,
 }
 
 impl fmt::Debug for OAuthExchangeRequest {
@@ -84,21 +84,32 @@ impl fmt::Debug for OAuthExchangeRequest {
             .field("code", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
             .field("code_verifier", &"[REDACTED]")
-            .field("webview_verifier", &"[REDACTED]")
+            .field(
+                "webview_verifier",
+                &self.webview_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
 
 impl OAuthExchangeRequest {
     pub fn to_sidecar_params(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "baseUrl": self.base_url,
             "clientId": self.client_id,
             "code": self.code.expose(),
             "redirectUri": self.redirect_uri,
             "codeVerifier": self.code_verifier.expose(),
-            "webviewVerifier": self.webview_verifier.expose(),
-        })
+        });
+        if let Some(ref verifier) = self.webview_verifier
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "webviewVerifier".to_string(),
+                serde_json::Value::String(verifier.expose().to_string()),
+            );
+        }
+        obj
     }
 }
 
@@ -170,9 +181,15 @@ pub fn build_oauth_authorize_url(
     redirect_uri: &str,
     code_challenge: &str,
     state: &SecretString,
+    request_desktop_session: bool,
 ) -> Result<Url, String> {
     let base = origin.as_str().trim_end_matches('/');
     let resource = format!("{base}/api/mcp");
+    let scope = if request_desktop_session {
+        "mcp desktop_session"
+    } else {
+        "mcp"
+    };
     let mut url = origin.clone();
     url.set_path("/api/mcp/oauth/authorize");
     url.set_query(None);
@@ -185,7 +202,7 @@ pub fn build_oauth_authorize_url(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state.expose())
         .append_pair("resource", &resource)
-        .append_pair("scope", "mcp desktop_session");
+        .append_pair("scope", scope);
     Ok(url)
 }
 
@@ -556,7 +573,7 @@ mod tests {
             code: SecretString::new("secret_auth_code_xyz".to_string()),
             redirect_uri: "http://127.0.0.1:40000/oauth/callback".to_string(),
             code_verifier: SecretString::new("secret_verifier_123".to_string()),
-            webview_verifier: SecretString::new("secret_webview_verifier_456".to_string()),
+            webview_verifier: Some(SecretString::new("secret_webview_verifier_456".to_string())),
         };
         let req_dbg = format!("{req:?}");
         assert!(!req_dbg.contains("secret_auth_code_xyz"));
@@ -571,6 +588,7 @@ mod tests {
             "http://127.0.0.1:40000/oauth/callback",
             "challenge_abc",
             &pkce.state,
+            true,
         )
         .unwrap();
         assert_eq!(auth_url.path(), "/api/mcp/oauth/authorize");
@@ -590,6 +608,19 @@ mod tests {
             query.get("scope").map(String::as_str),
             Some("mcp desktop_session")
         );
+
+        let legacy_auth_url = build_oauth_authorize_url(
+            &origin,
+            "client_1",
+            "http://127.0.0.1:40000/oauth/callback",
+            "challenge_abc",
+            &pkce.state,
+            false,
+        )
+        .unwrap();
+        let legacy_query: std::collections::HashMap<String, String> =
+            legacy_auth_url.query_pairs().into_owned().collect();
+        assert_eq!(legacy_query.get("scope").map(String::as_str), Some("mcp"));
     }
 
     async fn send_http_and_read(port: u16, req: &str) -> String {

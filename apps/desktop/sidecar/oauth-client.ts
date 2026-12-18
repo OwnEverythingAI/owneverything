@@ -23,6 +23,7 @@ export interface PrepareOAuthPairingResult {
   readonly consoleOrigin: string | null;
   readonly oidcOrigin: string | null;
   readonly suggestedName: string | null;
+  readonly supportsDesktopSession: boolean;
 }
 
 export interface ExchangeOAuthCodeParams {
@@ -431,6 +432,36 @@ async function discoverLoginMetadata(params: {
   return { consoleOrigin, oidcOrigin, suggestedName };
 }
 
+async function discoverOAuthServerCapabilities(params: {
+  readonly origin: string;
+  readonly fetchFn: typeof fetch;
+  readonly callerSignal?: AbortSignal | undefined;
+}): Promise<{ readonly supportsDesktopSession: boolean }> {
+  try {
+    const res = await params.fetchFn(
+      `${params.origin}/.well-known/oauth-authorization-server`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        redirect: "manual",
+        signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.callerSignal),
+      },
+    );
+    if (isRedirectResponse(res) || !res.ok) {
+      return { supportsDesktopSession: false };
+    }
+    const text = await readBoundedText(res, MAX_JSON_BYTES);
+    const json = parseJsonObject(text);
+    const scopes = json?.["scopes_supported"];
+    const supportsDesktopSession =
+      Array.isArray(scopes) &&
+      scopes.some((scope) => scope === "desktop_session");
+    return { supportsDesktopSession };
+  } catch {
+    return { supportsDesktopSession: false };
+  }
+}
+
 export async function prepareOAuthPairing(
   params: PrepareOAuthPairingParams,
 ): Promise<PrepareOAuthPairingResult> {
@@ -486,11 +517,18 @@ export async function prepareOAuthPairing(
       ? registerJson["client_name"].trim()
       : DEFAULT_CLIENT_NAME;
 
-  const discovery = await discoverLoginMetadata({
-    origin,
-    fetchFn,
-    callerSignal: params.signal,
-  });
+  const [discovery, capabilities] = await Promise.all([
+    discoverLoginMetadata({
+      origin,
+      fetchFn,
+      callerSignal: params.signal,
+    }),
+    discoverOAuthServerCapabilities({
+      origin,
+      fetchFn,
+      callerSignal: params.signal,
+    }),
+  ]);
 
   return {
     clientId,
@@ -499,6 +537,7 @@ export async function prepareOAuthPairing(
     consoleOrigin: discovery.consoleOrigin,
     oidcOrigin: discovery.oidcOrigin,
     suggestedName: discovery.suggestedName,
+    supportsDesktopSession: capabilities.supportsDesktopSession,
   };
 }
 

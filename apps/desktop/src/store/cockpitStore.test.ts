@@ -3229,6 +3229,19 @@ describe("cockpitStore", () => {
       assert.equal(store.getSnapshot().oauthFlow?.authorizeUrl, null);
       assert.equal(store.getSnapshot().oauthFlow?.error, "OAuth consent denied");
 
+      // Coalesced enabledApps refreshes collapse bursts into a single RPC call
+      const beforeAppsRpcCount = rpcMethods.filter(
+        (m) => m === "workspace.enabledApps",
+      ).length;
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      await new Promise((r) => setTimeout(r, 40));
+      const afterAppsRpcCount = rpcMethods.filter(
+        (m) => m === "workspace.enabledApps",
+      ).length;
+      assert.equal(afterAppsRpcCount - beforeAppsRpcCount, 1);
+
       // Unpairing clears cached enabledApps, customModules, and activeAppModule for that workspace
       await store.unpairWorkspace("ws_new");
       assert.equal(store.getSnapshot().enabledAppsByWorkspace["ws_new"], undefined);

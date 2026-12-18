@@ -95,6 +95,24 @@ export interface LastInlineSyncState {
   readonly bounds?: InlineWebviewBounds;
 }
 
+export interface WorkspaceInvalidationHint {
+  readonly module?: string;
+  readonly entity?: string;
+}
+
+export function isWorkspaceAppsInvalidationHint(
+  hint: WorkspaceInvalidationHint | null | undefined,
+): boolean {
+  if (!hint) return false;
+  return (
+    hint.module === "workspace" ||
+    hint.module === "catalog" ||
+    hint.entity === "app" ||
+    hint.entity === "custom_module" ||
+    hint.entity === "workspace"
+  );
+}
+
 export function shouldSkipRedundantInlineSync(
   prev: LastInlineSyncState | null,
   next: SetInlineWorkspaceViewInput,
@@ -172,22 +190,15 @@ export function App() {
       desktopIpc.listen<
         | {
             readonly workspaceId?: string;
-            readonly module?: string;
-            readonly entity?: string;
+            readonly hint?: WorkspaceInvalidationHint;
           }
         | undefined
       >("desktop://invalidation", (payload) => {
         if (!active) return;
         const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
         const targetWs = payload?.workspaceId ?? activeWs;
-        const shouldRefreshApps =
-          !payload?.module ||
-          payload.module === "workspace" ||
-          payload.entity === "app" ||
-          payload.entity === "custom_module" ||
-          payload.entity === "workspace";
-        if (shouldRefreshApps && targetWs) {
-          void cockpitStore.refreshWorkspaceEnabledApps(targetWs);
+        if (targetWs && isWorkspaceAppsInvalidationHint(payload?.hint)) {
+          cockpitStore.scheduleRefreshWorkspaceEnabledApps(targetWs);
         }
         if (payload?.workspaceId && payload.workspaceId !== activeWs) {
           void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
