@@ -80,10 +80,16 @@ pub struct SidecarInitContext {
     pub workspaces: Vec<SidecarWorkspacePayload>,
     pub granted_folders: Vec<String>,
     pub local_credentials: Option<LocalCredentialsPayload>,
+    pub byok_credentials: HashMap<String, String>,
 }
 
 impl fmt::Debug for SidecarInitContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_byok: std::collections::BTreeMap<&str, &str> = self
+            .byok_credentials
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
         f.debug_struct("SidecarInitContext")
             .field("app_data_dir", &self.app_data_dir)
             .field("data_dir", &self.data_dir)
@@ -91,6 +97,7 @@ impl fmt::Debug for SidecarInitContext {
             .field("workspaces", &self.workspaces)
             .field("granted_folders", &self.granted_folders)
             .field("local_credentials", &self.local_credentials)
+            .field("byok_credentials", &redacted_byok)
             .finish()
     }
 }
@@ -942,6 +949,7 @@ impl SidecarInner {
             "workspaces": init_ctx.workspaces,
             "grantedFolders": init_ctx.granted_folders,
             "localCredentials": init_ctx.local_credentials,
+            "byokCredentials": init_ctx.byok_credentials,
         });
         if let Err(err) = self
             .write_command_for_generation(
@@ -1412,6 +1420,26 @@ impl SidecarSupervisor {
     pub fn set_provider_overrides(&self, overrides: HashMap<String, String>) {
         if let Ok(mut guard) = self.inner.provider_overrides.lock() {
             *guard = overrides;
+        }
+    }
+
+    pub async fn push_byok_credentials(
+        &self,
+        credentials: HashMap<String, Option<String>>,
+    ) -> Result<(), String> {
+        if !self.is_running().await {
+            return Ok(());
+        }
+        match self
+            .send_command(
+                "set_byok_credentials",
+                serde_json::json!({ "credentials": credentials }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if err.contains("Unknown sidecar method") => Ok(()),
+            Err(err) => Err(err),
         }
     }
 
@@ -2028,6 +2056,7 @@ rl.on("line", (line) => {{
             }],
             granted_folders: vec!["/tmp".to_string()],
             local_credentials: None,
+            byok_credentials: HashMap::new(),
         }));
 
         let first = sup
@@ -2670,6 +2699,108 @@ rl.on("line", (line) => {
                 && payload["threadId"] == "thread-99"
                 && payload["workspaceId"] == "ws-1"
         }));
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sidecar_init_context_debug_redacts_byok_credentials_and_delivers_over_initialize_and_push()
+    {
+        let mut init_ctx = SidecarInitContext {
+            app_data_dir: PathBuf::from("/tmp/app"),
+            data_dir: PathBuf::from("/tmp/data"),
+            ..Default::default()
+        };
+        init_ctx
+            .byok_credentials
+            .insert("anthropic".to_string(), "sk-ant-secret-xyz-9999".to_string());
+        init_ctx
+            .byok_credentials
+            .insert("openai".to_string(), "sk-proj-secret-abc-8888".to_string());
+        let dbg = format!("{init_ctx:?}");
+        assert!(!dbg.contains("sk-ant-secret-xyz-9999"));
+        assert!(!dbg.contains("sk-proj-secret-abc-8888"));
+        assert!(dbg.contains("anthropic"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("byok-delivery");
+        let script = base.join("byok-sidecar.mjs");
+        let log_file = base.join("seen-byok.json");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import fs from "node:fs";
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({{ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }}) + "\n");
+const seen = {{ init: null, updates: [] }};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    seen.init = msg.params.byokCredentials ?? null;
+    fs.writeFileSync({log_path}, JSON.stringify(seen));
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "set_byok_credentials") {{
+    seen.updates.push(msg.params.credentials ?? null);
+    fs.writeFileSync({log_path}, JSON.stringify(seen));
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    return;
+  }}
+  if (msg.method === "shutdown") {{
+    process.stdout.write(JSON.stringify({{ type: "response", id: msg.id, ok: true, result: {{ ok: true }} }}) + "\n");
+    process.exit(0);
+  }}
+}});
+"#,
+                log_path = serde_json::to_string(&log_file.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let sup = SidecarSupervisor::new(script, Arc::new(|_, _| {}));
+        let base_for_ctx = base.clone();
+        sup.set_init_context_provider(Arc::new(move || {
+            let mut creds = HashMap::new();
+            creds.insert("anthropic".to_string(), "sk-ant-secret-xyz-9999".to_string());
+            creds.insert("openai".to_string(), "sk-proj-secret-abc-8888".to_string());
+            SidecarInitContext {
+                app_data_dir: base_for_ctx.clone(),
+                data_dir: base_for_ctx.clone(),
+                byok_credentials: creds,
+                ..Default::default()
+            }
+        }));
+
+        sup.send_command("set_byok_credentials", serde_json::json!({ "credentials": { "anthropic": "sk-ant-secret-xyz-9999" } }))
+            .await
+            .unwrap();
+
+        let mut push_map = HashMap::new();
+        push_map.insert("anthropic".to_string(), Some("sk-ant-updated-1111".to_string()));
+        push_map.insert("openai".to_string(), None);
+        sup.push_byok_credentials(push_map).await.unwrap();
+
+        let recorded: Value = serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(recorded["init"]["anthropic"], "sk-ant-secret-xyz-9999");
+        assert_eq!(recorded["init"]["openai"], "sk-proj-secret-abc-8888");
+        assert_eq!(
+            recorded["updates"][1]["anthropic"],
+            "sk-ant-updated-1111"
+        );
+        assert!(recorded["updates"][1]["openai"].is_null());
 
         sup.shutdown().await;
         let _ = fs::remove_dir_all(&base);

@@ -15,11 +15,12 @@ use crate::ipc_policy::{
     validate_external_https_url, validate_thread_rpc_method,
 };
 use crate::keychain::{
-    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token,
-    ensure_local_installation_id, get_local_owner_email, get_local_owner_password,
-    get_local_personal_token, get_local_secrets, get_paired_workspace_token, has_local_secrets,
-    has_paired_workspace_token, set_local_owner_email, set_local_owner_password,
-    set_local_personal_token, set_paired_workspace_token, validate_paired_workspace_id,
+    ALLOWED_BYOK_PROVIDERS, KeyringTokenStore, SecretString, TokenStore, delete_byok_credential,
+    delete_paired_workspace_token, ensure_local_installation_id, get_byok_credential,
+    get_local_owner_email, get_local_owner_password, get_local_personal_token, get_local_secrets,
+    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token, set_byok_credential,
+    set_local_owner_email, set_local_owner_password, set_local_personal_token,
+    set_paired_workspace_token, validate_allowed_byok_provider_id, validate_paired_workspace_id,
 };
 use crate::pg_supervisor::{
     DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
@@ -989,6 +990,67 @@ fn collect_local_credentials_payload(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ByokCredentialStatus {
+    pub provider_id: String,
+    pub configured: bool,
+    pub key_hint: Option<String>,
+}
+
+fn format_byok_key_hint(secret: &str) -> String {
+    let trimmed = secret.trim();
+    let count = trimmed.chars().count();
+    if count < 12 {
+        return "configured".to_string();
+    }
+    let prefix_len = if count >= 16 { 7 } else { 3 };
+    let prefix: String = trimmed.chars().take(prefix_len).collect();
+    let suffix: String = trimmed.chars().skip(count.saturating_sub(4)).collect();
+    format!("{prefix}…{suffix}")
+}
+
+fn collect_byok_init_credentials(token_store: &dyn TokenStore) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        if let Ok(Some(secret)) = get_byok_credential(token_store, provider_id) {
+            map.insert((*provider_id).to_string(), secret.expose().to_string());
+        }
+    }
+    map
+}
+
+fn collect_byok_credentials_map(token_store: &dyn TokenStore) -> HashMap<String, Option<String>> {
+    let mut map = HashMap::new();
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        let val = get_byok_credential(token_store, provider_id)
+            .ok()
+            .flatten()
+            .map(|secret| secret.expose().to_string());
+        map.insert((*provider_id).to_string(), val);
+    }
+    map
+}
+
+fn list_byok_credential_statuses(
+    token_store: &dyn TokenStore,
+) -> Result<Vec<ByokCredentialStatus>, String> {
+    let mut statuses = Vec::with_capacity(ALLOWED_BYOK_PROVIDERS.len());
+    for provider_id in ALLOWED_BYOK_PROVIDERS {
+        let secret = get_byok_credential(token_store, provider_id)?;
+        let (configured, key_hint) = match secret {
+            Some(sec) => (true, Some(format_byok_key_hint(sec.expose()))),
+            None => (false, None),
+        };
+        statuses.push(ByokCredentialStatus {
+            provider_id: (*provider_id).to_string(),
+            configured,
+            key_hint,
+        });
+    }
+    Ok(statuses)
+}
+
 fn build_sidecar_init_context(
     app_data_dir: PathBuf,
     data_dir: PathBuf,
@@ -997,6 +1059,7 @@ fn build_sidecar_init_context(
 ) -> SidecarInitContext {
     let (workspaces, granted_folders) = collect_sidecar_payloads(config, token_store);
     let local_credentials = collect_local_credentials_payload(token_store).ok();
+    let byok_credentials = collect_byok_init_credentials(token_store);
     SidecarInitContext {
         app_data_dir,
         data_dir,
@@ -1004,6 +1067,7 @@ fn build_sidecar_init_context(
         workspaces,
         granted_folders,
         local_credentials,
+        byok_credentials,
     }
 }
 
@@ -2011,6 +2075,60 @@ fn desktop_set_attention_badge<R: tauri::Runtime>(
     Ok(())
 }
 
+#[tauri::command]
+fn desktop_list_byok_credentials<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<ByokCredentialStatus>, String> {
+    assert_main_cockpit_caller(&webview)?;
+    list_byok_credential_statuses(state.token_store.as_ref())
+}
+
+#[tauri::command]
+async fn desktop_set_byok_credential<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    api_key: String,
+) -> Result<ByokCredentialStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let valid_provider = validate_allowed_byok_provider_id(&provider_id)?;
+    let trimmed_key = api_key.trim();
+    if trimmed_key.is_empty() {
+        return Err("API key must not be empty".to_string());
+    }
+    if trimmed_key.chars().any(char::is_control) {
+        return Err("API key must not contain control characters".to_string());
+    }
+
+    set_byok_credential(state.token_store.as_ref(), valid_provider, trimmed_key)?;
+    let key_hint = format_byok_key_hint(trimmed_key);
+
+    let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
+    state.sidecar.push_byok_credentials(creds_map).await?;
+
+    Ok(ByokCredentialStatus {
+        provider_id: valid_provider.to_string(),
+        configured: true,
+        key_hint: Some(key_hint),
+    })
+}
+
+#[tauri::command]
+async fn desktop_delete_byok_credential<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
+    let valid_provider = validate_allowed_byok_provider_id(&provider_id)?;
+    delete_byok_credential(state.token_store.as_ref(), valid_provider)?;
+
+    let creds_map = collect_byok_credentials_map(state.token_store.as_ref());
+    state.sidecar.push_byok_credentials(creds_map).await?;
+    Ok(())
+}
+
 fn open_url_in_os_browser(url: &str) -> Result<(), String> {
     use std::process::{Command, Stdio};
 
@@ -2914,6 +3032,9 @@ pub fn run() {
             desktop_get_notification_prefs,
             desktop_set_notification_prefs,
             desktop_set_attention_badge,
+            desktop_list_byok_credentials,
+            desktop_set_byok_credential,
+            desktop_delete_byok_credential,
         ])
         .build(desktop_context())
         .expect("error while building OwnEverything Desktop");
@@ -2977,7 +3098,8 @@ mod tests {
         PairWorkspaceInput, PairedWorkspaceRecord, acquire_instance_lock, build_local_mode_status,
         build_sidecar_init_context, build_workspace_summaries, collect_local_credentials_payload,
         collect_sidecar_payloads, detect_wall_clock_wake_jump, evaluate_desktop_run_event_policy,
-        format_tray_status_label, format_approval_notification, persist_bootstrapped_local_credentials,
+        format_tray_status_label, format_approval_notification, format_byok_key_hint,
+        persist_bootstrapped_local_credentials,
         reset_local_runtime_on_sidecar_stop, resolve_instance_lock_path, sanitize_notification_body,
         should_dispatch_os_notification, validate_granted_folder_path,
     };
@@ -3144,6 +3266,9 @@ mod tests {
                 super::desktop_get_notification_prefs,
                 super::desktop_set_notification_prefs,
                 super::desktop_set_attention_badge,
+                super::desktop_list_byok_credentials,
+                super::desktop_set_byok_credential,
+                super::desktop_delete_byok_credential,
             ])
             .build(super::desktop_context())
             .expect("mock tauri app builds cleanly")
@@ -3391,6 +3516,82 @@ mod tests {
             4
         );
 
+        // 3d. "main" WebView can manage BYOK credentials and only masked hints are returned
+        let set_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic",
+                    "apiKey": "sk-ant-api03-1234567890abcdef4f9a"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("main webview should store BYOK credential");
+        let set_byok_val = set_byok_res.deserialize::<serde_json::Value>().unwrap();
+        let set_byok_str = serde_json::to_string(&set_byok_val).unwrap();
+        assert!(!set_byok_str.contains("1234567890abcdef"));
+        assert!(set_byok_str.contains("sk-ant-…4f9a"));
+
+        let list_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_byok_credentials".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .expect("main webview should list BYOK credentials");
+        let list_byok_val = list_byok_res.deserialize::<serde_json::Value>().unwrap();
+        let list_byok_str = serde_json::to_string(&list_byok_val).unwrap();
+        assert!(!list_byok_str.contains("1234567890abcdef"));
+        assert!(list_byok_str.contains("sk-ant-…4f9a"));
+
+        let bad_byok_provider = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_set_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic-2",
+                    "apiKey": "sk-ant-api03-1234567890abcdef4f9a"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(bad_byok_provider.is_err());
+
+        let del_byok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_delete_byok_credential".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "anthropic"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            del_byok_res.is_ok(),
+            "main webview should delete BYOK credential: {del_byok_res:?}"
+        );
+
         // 4. ALL REGISTERED_COMMANDS are REJECTED from both "workspace-test" and "workspace-local"
         let sample_bodies: HashMap<&str, tauri::ipc::InvokeBody> = HashMap::from([
             ("desktop_list_workspaces", tauri::ipc::InvokeBody::default()),
@@ -3476,6 +3677,21 @@ mod tests {
             (
                 "desktop_set_attention_badge",
                 tauri::ipc::InvokeBody::Json(serde_json::json!({ "count": 1 })),
+            ),
+            (
+                "desktop_list_byok_credentials",
+                tauri::ipc::InvokeBody::default(),
+            ),
+            (
+                "desktop_set_byok_credential",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "providerId": "openai",
+                    "apiKey": "sk-proj-evil-12345678"
+                })),
+            ),
+            (
+                "desktop_delete_byok_credential",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "providerId": "openai" })),
             ),
         ]);
         assert_eq!(
@@ -4134,5 +4350,42 @@ mod tests {
                 assert!(!mgr.sync_active_turns(0));
             }
         }
+    }
+
+    #[test]
+    fn byok_init_context_and_hints_never_expose_raw_secrets() {
+        use crate::keychain::set_byok_credential;
+
+        assert_eq!(format_byok_key_hint("short"), "configured");
+        assert_eq!(
+            format_byok_key_hint("sk-ant-api03-1234567890abcdef4f9a"),
+            "sk-ant-…4f9a"
+        );
+        assert_eq!(format_byok_key_hint("AIzaSy12345678"), "AIz…5678");
+
+        let store = InMemoryTokenStore::default();
+        set_byok_credential(&store, "anthropic", "sk-ant-secret-value-9988").unwrap();
+        set_byok_credential(&store, "google", "AIzaSySecretGoogleKey7766").unwrap();
+
+        let ctx = build_sidecar_init_context(
+            PathBuf::from("/tmp/app-data"),
+            PathBuf::from("/tmp/data"),
+            &DesktopConfig::default(),
+            &store,
+        );
+        assert_eq!(
+            ctx.byok_credentials.get("anthropic").map(String::as_str),
+            Some("sk-ant-secret-value-9988")
+        );
+        assert_eq!(
+            ctx.byok_credentials.get("google").map(String::as_str),
+            Some("AIzaSySecretGoogleKey7766")
+        );
+        assert!(!ctx.byok_credentials.contains_key("openai"));
+
+        let dbg = format!("{ctx:?}");
+        assert!(!dbg.contains("sk-ant-secret-value-9988"));
+        assert!(!dbg.contains("AIzaSySecretGoogleKey7766"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }
