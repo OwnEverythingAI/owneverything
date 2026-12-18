@@ -3887,4 +3887,97 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("unpairing the active workspace switches away from its revoked tombstone to a connected workspace", async () => {
+    let unpairedB = false;
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_a",
+                kind: "paired",
+                name: "Workspace A",
+                baseUrl: "https://a.example.com",
+                installationId: "i_a",
+                memberId: "m_a",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              },
+              {
+                id: "ws_b",
+                kind: "paired",
+                name: "Workspace B",
+                baseUrl: "https://b.example.com",
+                installationId: "i_b",
+                memberId: "m_b",
+                memberRole: "owner",
+                generation: unpairedB ? 2 : 1,
+                status: unpairedB ? "revoked" : "connected",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          return { enabledApps: ["projects"], customModules: [] };
+        }
+        if (method === "thread.list") {
+          return { threads: [] };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () =>
+          unpairedB
+            ? [
+                {
+                  id: "ws_a",
+                  name: "Workspace A",
+                  baseUrl: "https://a.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+              ]
+            : [
+                {
+                  id: "ws_a",
+                  name: "Workspace A",
+                  baseUrl: "https://a.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+                {
+                  id: "ws_b",
+                  name: "Workspace B",
+                  baseUrl: "https://b.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+              ],
+        unpairWorkspace: async (wsId) => {
+          if (wsId === "ws_b") unpairedB = true;
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      await store.selectWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_b");
+
+      await store.unpairWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

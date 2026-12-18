@@ -576,15 +576,20 @@ export function selectInitialActiveWorkspaceId(params: {
     workspacesById,
     localStatus,
   } = params;
-  if (prevActiveWorkspaceId && orderedIds.includes(prevActiveWorkspaceId)) {
-    return prevActiveWorkspaceId;
-  }
   const isRevoked = (id: string) => connectionsById[id]?.status === "revoked";
   const hasPairedRecords = Object.keys(workspacesById).length > 0;
   const hasActivePairing = (id: string) =>
     id === "local" ||
     Boolean(workspacesById[id]) ||
     (!hasPairedRecords && connectionsById[id]?.status === "connected");
+  if (
+    prevActiveWorkspaceId &&
+    orderedIds.includes(prevActiveWorkspaceId) &&
+    !isRevoked(prevActiveWorkspaceId) &&
+    hasActivePairing(prevActiveWorkspaceId)
+  ) {
+    return prevActiveWorkspaceId;
+  }
   const localRunning = Boolean(
     localStatus?.nodeRunning && localStatus?.localOrigin,
   );

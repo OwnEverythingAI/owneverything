@@ -310,6 +310,7 @@ async function main(): Promise<void> {
   const syncConnections = async (
     workspaces: readonly PairedWorkspaceConfig[],
   ): Promise<void> => {
+    pendingOfflineRefreshes.clear();
     const keepLocal =
       knownWorkspaceIds.has("local") &&
       connectionRegistry?.getConnection("local")?.status === "connected" &&
@@ -1808,14 +1809,15 @@ async function main(): Promise<void> {
               "workspace.enabledApps requires workspaceId",
             );
           }
-          let conn = connectionRegistry?.getConnection(wsId) ?? null;
-          if (conn && conn.status === "offline") {
-            conn = await refreshOfflineConnection(wsId);
+          const initialConn = connectionRegistry?.getConnection(wsId) ?? null;
+          if (initialConn && initialConn.status === "offline") {
+            await refreshOfflineConnection(wsId);
           }
+          const conn = connectionRegistry?.getConnection(wsId) ?? null;
           const token = connectionRegistry?.getToken(wsId) ?? null;
           let enabledApps: readonly string[] | null = null;
           let customModules: readonly { readonly slug: string; readonly title: string }[] = [];
-          if (conn && token) {
+          if (conn && conn.status === "connected" && token) {
             try {
               const res = await fetchDesktopEnabledApps({
                 baseUrl: conn.baseUrl,

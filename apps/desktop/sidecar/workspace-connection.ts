@@ -178,6 +178,7 @@ export class WorkspaceConnectionRegistry {
   readonly #store?: ThreadStore | undefined;
   readonly #fetchFn?: typeof fetch | undefined;
   readonly #entries = new Map<string, InternalConnectionEntry>();
+  readonly #mutationSeq = new Map<string, number>();
   readonly #revocationListeners = new Set<
     (event: WorkspaceRevocationEvent) => void
   >();
@@ -212,6 +213,38 @@ export class WorkspaceConnectionRegistry {
     return () => {
       this.#changeListeners.delete(listener);
     };
+  }
+
+  #currentSeq(connectionId: string): number {
+    return this.#mutationSeq.get(connectionId) ?? 0;
+  }
+
+  #bumpSeq(connectionId: string): number {
+    const next = this.#currentSeq(connectionId) + 1;
+    this.#mutationSeq.set(connectionId, next);
+    return next;
+  }
+
+  #isStaleSeq(connectionId: string, expectedSeq: number): boolean {
+    return this.#currentSeq(connectionId) !== expectedSeq;
+  }
+
+  #staleReturnRecord(
+    connectionId: string,
+    existing: InternalConnectionEntry | undefined,
+    persisted: WorkspaceConnection | WorkspaceConnectionRecord | null,
+    fallback: WorkspaceConnectionRecord,
+  ): WorkspaceConnectionRecord {
+    const live = this.#entries.get(connectionId)?.record;
+    if (live) return live;
+    if (existing?.record) return existing.record;
+    if (persisted) {
+      return {
+        ...persisted,
+        tokenId: "tokenId" in persisted ? persisted.tokenId : null,
+      };
+    }
+    return fallback;
   }
 
   #emitRevocation(event: WorkspaceRevocationEvent): void {
@@ -430,11 +463,34 @@ export class WorkspaceConnectionRegistry {
 
   async connectLocal(
     input: LocalBootstrapInput,
+    options?: { readonly expectedSeq?: number | undefined },
   ): Promise<WorkspaceConnectionRecord> {
+    const mySeq = options?.expectedSeq ?? this.#bumpSeq("local");
     const origin = normalizeWorkspaceOrigin(input.baseUrl);
     const name = input.name?.trim() || "Local Mode";
     const existing = this.#entries.get("local");
     const persisted = existing?.record ?? (await this.#store?.getConnection("local")) ?? null;
+    const localFallback = (): WorkspaceConnectionRecord => ({
+      id: "local",
+      kind: "local",
+      name,
+      baseUrl: origin,
+      installationId: input.installationId?.trim() || "local",
+      memberId: "",
+      memberRole: "owner",
+      tokenId: null,
+      generation: 1,
+      status: "offline",
+      updatedAt: new Date().toISOString(),
+    });
+    if (this.#isStaleSeq("local", mySeq)) {
+      return this.#staleReturnRecord(
+        "local",
+        existing,
+        persisted,
+        localFallback(),
+      );
+    }
     const installationId =
       input.installationId?.trim() ||
       persisted?.installationId ||
@@ -475,6 +531,14 @@ export class WorkspaceConnectionRegistry {
           lastErrorStatus = err.status;
           token = null;
         } else {
+          if (this.#isStaleSeq("local", mySeq)) {
+            return this.#staleReturnRecord(
+              "local",
+              existing,
+              persisted,
+              localFallback(),
+            );
+          }
           const tokenHash = sha256Hex(token);
           const nextGen =
             existing &&
@@ -614,6 +678,14 @@ export class WorkspaceConnectionRegistry {
       }
 
       if (!token) {
+        if (this.#isStaleSeq("local", mySeq)) {
+          return this.#staleReturnRecord(
+            "local",
+            existing,
+            persisted,
+            localFallback(),
+          );
+        }
         const nextGen = existing
           ? existing.record.generation + (existing.tokenHash ? 1 : 0)
           : (persisted?.generation ?? 1);
@@ -650,6 +722,15 @@ export class WorkspaceConnectionRegistry {
         await this.#persistRecord(authRequiredRecord);
         return authRequiredRecord;
       }
+    }
+
+    if (this.#isStaleSeq("local", mySeq)) {
+      return this.#staleReturnRecord(
+        "local",
+        existing,
+        persisted,
+        localFallback(),
+      );
     }
 
     const tokenHash = sha256Hex(token);
@@ -716,6 +797,7 @@ export class WorkspaceConnectionRegistry {
 
   async connectPaired(
     input: PairedConnectionInput,
+    options?: { readonly expectedSeq?: number | undefined },
   ): Promise<WorkspaceConnectionRecord> {
     const id = input.id.trim();
     if (!id || id === "local") {
@@ -727,9 +809,26 @@ export class WorkspaceConnectionRegistry {
       throw new Error(`Paired workspace "${id}" requires a bearer token`);
     }
 
+    const mySeq = options?.expectedSeq ?? this.#bumpSeq(id);
     const tokenHash = sha256Hex(token);
     const existing = this.#entries.get(id);
     const persisted = existing?.record ?? (await this.#store?.getConnection(id)) ?? null;
+    const pairedFallback = (): WorkspaceConnectionRecord => ({
+      id,
+      kind: "paired",
+      name: input.name.trim() || id,
+      baseUrl: origin,
+      installationId: input.installationId?.trim() || id,
+      memberId: "",
+      memberRole: input.memberRole ?? "viewer",
+      tokenId: null,
+      generation: 1,
+      status: "revoked",
+      updatedAt: new Date().toISOString(),
+    });
+    if (this.#isStaleSeq(id, mySeq)) {
+      return this.#staleReturnRecord(id, existing, persisted, pairedFallback());
+    }
     const installationId =
       input.installationId?.trim() ||
       persisted?.installationId ||
@@ -761,6 +860,14 @@ export class WorkspaceConnectionRegistry {
         err instanceof WorkspaceActionError &&
         isAuthRejectionStatus(err.status)
       ) {
+        if (this.#isStaleSeq(id, mySeq)) {
+          return this.#staleReturnRecord(
+            id,
+            existing,
+            persisted,
+            pairedFallback(),
+          );
+        }
         status = "revoked";
         const prevRecord = existing?.record ?? persisted;
         const generation = prevRecord ? prevRecord.generation + 1 : 1;
@@ -811,6 +918,25 @@ export class WorkspaceConnectionRegistry {
           "viewer",
         tokenId: input.tokenId ?? existing?.record.tokenId ?? null,
       };
+    }
+
+    if (this.#isStaleSeq(id, mySeq)) {
+      return this.#staleReturnRecord(id, existing, persisted, pairedFallback());
+    }
+    if (options?.expectedSeq !== undefined) {
+      const current = this.#entries.get(id);
+      if (
+        !current ||
+        current.record.status === "revoked" ||
+        current.tokenHash !== tokenHash
+      ) {
+        return this.#staleReturnRecord(
+          id,
+          existing,
+          persisted,
+          pairedFallback(),
+        );
+      }
     }
 
     const prevRecord = existing?.record ?? persisted;
@@ -879,8 +1005,10 @@ export class WorkspaceConnectionRegistry {
   }
 
   async unpairWorkspace(connectionId: string): Promise<void> {
+    const mySeq = this.#bumpSeq(connectionId);
     const existing = this.#entries.get(connectionId);
     const persisted = existing?.record ?? (await this.#store?.getConnection(connectionId)) ?? null;
+    if (this.#isStaleSeq(connectionId, mySeq)) return;
     if (!existing && !persisted) return;
 
     const prevRecord = existing?.record ?? persisted!;
@@ -913,9 +1041,13 @@ export class WorkspaceConnectionRegistry {
   async markOffline(
     connectionId: string,
   ): Promise<WorkspaceConnectionRecord | null> {
+    const mySeq = this.#bumpSeq(connectionId);
     const existing = this.#entries.get(connectionId);
     const persisted =
       existing?.record ?? (await this.#store?.getConnection(connectionId)) ?? null;
+    if (this.#isStaleSeq(connectionId, mySeq)) {
+      return this.#entries.get(connectionId)?.record ?? null;
+    }
     if (!existing && !persisted) return null;
 
     const base: WorkspaceConnectionRecord = existing?.record ?? {
@@ -943,31 +1075,40 @@ export class WorkspaceConnectionRegistry {
   async refreshConnection(
     connectionId: string,
   ): Promise<WorkspaceConnectionRecord | null> {
+    const expectedSeq = this.#currentSeq(connectionId);
     const entry = this.#entries.get(connectionId);
     if (!entry) return null;
-    if (!entry.token) {
+    if (!entry.token || entry.record.status === "revoked") {
       return entry.record;
     }
     if (entry.record.kind === "local") {
-      return this.connectLocal({
-        baseUrl: entry.record.baseUrl,
-        name: entry.record.name,
-        installationId: entry.record.installationId,
-        personalToken: entry.token,
-        tokenId: entry.record.tokenId,
-        memberId: entry.record.memberId,
-      });
+      await this.connectLocal(
+        {
+          baseUrl: entry.record.baseUrl,
+          name: entry.record.name,
+          installationId: entry.record.installationId,
+          personalToken: entry.token,
+          tokenId: entry.record.tokenId,
+          memberId: entry.record.memberId,
+        },
+        { expectedSeq },
+      );
+      return this.#entries.get(connectionId)?.record ?? null;
     }
-    return this.connectPaired({
-      id: entry.record.id,
-      name: entry.record.name,
-      baseUrl: entry.record.baseUrl,
-      token: entry.token,
-      installationId: entry.record.installationId,
-      memberId: entry.record.memberId,
-      memberRole: entry.record.memberRole,
-      tokenId: entry.record.tokenId,
-    });
+    await this.connectPaired(
+      {
+        id: entry.record.id,
+        name: entry.record.name,
+        baseUrl: entry.record.baseUrl,
+        token: entry.token,
+        installationId: entry.record.installationId,
+        memberId: entry.record.memberId,
+        memberRole: entry.record.memberRole,
+        tokenId: entry.record.tokenId,
+      },
+      { expectedSeq },
+    );
+    return this.#entries.get(connectionId)?.record ?? null;
   }
 
   async reconcileToolReceipt(

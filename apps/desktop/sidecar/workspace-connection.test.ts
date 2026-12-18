@@ -831,4 +831,162 @@ describe("WorkspaceConnectionRegistry", () => {
       await store.close();
     }
   });
+
+  it("discards stale in-flight refreshConnection results across unpair, re-pair as B, and delayed 401 from A", async () => {
+    const dir = makeTempDir("oe-conn-stale-refresh-");
+    const store = await ThreadStore.open({ dbPath: path.join(dir, "threads.db") });
+
+    let mode: "offline" | "defer_ok" | "defer_401" = "offline";
+    const deferredRef: { release: (() => void) | null } = { release: null };
+    const waitDeferred = () =>
+      new Promise<void>((resolve) => {
+        deferredRef.release = resolve;
+      });
+    let deferredStartedResolve: (() => void) | null = null;
+    let deferredStarted = new Promise<void>((resolve) => {
+      deferredStartedResolve = resolve;
+    });
+
+    const server = await startTestServer(async (req, res) => {
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const auth = req.headers.authorization ?? "";
+        if (auth === "Bearer oe_user_b") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                memberId: "mem-b",
+                role: "owner",
+                organizationId: "org-1",
+                tokenId: "tok-b",
+              },
+            }),
+          );
+          return;
+        }
+        if (mode === "offline") {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "offline" }));
+          return;
+        }
+        if (mode === "defer_ok" || mode === "defer_401") {
+          const outcome = mode;
+          deferredStartedResolve?.();
+          await waitDeferred();
+          if (outcome === "defer_401") {
+            res.writeHead(401, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "revoked" }));
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                memberId: "mem-a",
+                role: "owner",
+                organizationId: "org-1",
+                tokenId: "tok-a",
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const registry = new WorkspaceConnectionRegistry({ store });
+
+      // Case 1: Delayed refresh of A finishes AFTER unpairWorkspace(A) -> stays revoked with null token
+      await registry.connectPaired({
+        id: "ws-race-1",
+        name: "Race 1",
+        baseUrl: server.baseUrl,
+        token: "oe_user_a",
+        installationId: "inst-1",
+      });
+      assert.equal(registry.getConnection("ws-race-1")?.status, "offline");
+
+      mode = "defer_ok";
+      const refreshUnpair = registry.refreshConnection("ws-race-1");
+      await deferredStarted;
+      await registry.unpairWorkspace("ws-race-1");
+      assert.equal(registry.getConnection("ws-race-1")?.status, "revoked");
+      assert.equal(registry.getToken("ws-race-1"), null);
+      const genAfterUnpair = registry.getConnection("ws-race-1")?.generation;
+
+      deferredRef.release?.();
+      await refreshUnpair;
+      assert.equal(registry.getConnection("ws-race-1")?.status, "revoked");
+      assert.equal(registry.getConnection("ws-race-1")?.generation, genAfterUnpair);
+      assert.equal(registry.getToken("ws-race-1"), null);
+
+      // Case 2: Delayed refresh of A (200 OK) finishes AFTER re-pair as B -> stays B
+      mode = "offline";
+      await registry.connectPaired({
+        id: "ws-race-2",
+        name: "Race 2",
+        baseUrl: server.baseUrl,
+        token: "oe_user_a",
+        installationId: "inst-2",
+      });
+      deferredStarted = new Promise<void>((resolve) => {
+        deferredStartedResolve = resolve;
+      });
+      mode = "defer_ok";
+      const refreshRepairOk = registry.refreshConnection("ws-race-2");
+      await deferredStarted;
+      await registry.connectPaired({
+        id: "ws-race-2",
+        name: "Race 2",
+        baseUrl: server.baseUrl,
+        token: "oe_user_b",
+        installationId: "inst-2",
+      });
+      assert.equal(registry.getConnection("ws-race-2")?.memberId, "mem-b");
+      assert.equal(registry.getToken("ws-race-2"), "oe_user_b");
+
+      deferredRef.release?.();
+      await refreshRepairOk;
+      assert.equal(registry.getConnection("ws-race-2")?.status, "connected");
+      assert.equal(registry.getConnection("ws-race-2")?.memberId, "mem-b");
+      assert.equal(registry.getToken("ws-race-2"), "oe_user_b");
+
+      // Case 3: Delayed refresh of A (401 Unauthorized) finishes AFTER re-pair as B -> does NOT revoke B
+      mode = "offline";
+      await registry.connectPaired({
+        id: "ws-race-3",
+        name: "Race 3",
+        baseUrl: server.baseUrl,
+        token: "oe_user_a",
+        installationId: "inst-3",
+      });
+      deferredStarted = new Promise<void>((resolve) => {
+        deferredStartedResolve = resolve;
+      });
+      mode = "defer_401";
+      const refreshRepair401 = registry.refreshConnection("ws-race-3");
+      await deferredStarted;
+      await registry.connectPaired({
+        id: "ws-race-3",
+        name: "Race 3",
+        baseUrl: server.baseUrl,
+        token: "oe_user_b",
+        installationId: "inst-3",
+      });
+      assert.equal(registry.getConnection("ws-race-3")?.status, "connected");
+      assert.equal(registry.getToken("ws-race-3"), "oe_user_b");
+
+      deferredRef.release?.();
+      await refreshRepair401;
+      assert.equal(registry.getConnection("ws-race-3")?.status, "connected");
+      assert.equal(registry.getConnection("ws-race-3")?.memberId, "mem-b");
+      assert.equal(registry.getToken("ws-race-3"), "oe_user_b");
+    } finally {
+      await server.close();
+      await store.close();
+    }
+  });
 });
