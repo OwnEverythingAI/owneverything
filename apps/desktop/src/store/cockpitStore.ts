@@ -543,6 +543,27 @@ export function createCockpitStore(
     }
   };
 
+  const applyWorkspaceSwitchSlice = (
+    prev: CockpitState,
+    targetWs: string,
+  ): Pick<
+    CockpitState,
+    "activeWorkspaceId" | "approvals" | "automations" | "runs"
+  > =>
+    prev.activeWorkspaceId === targetWs
+      ? {
+          activeWorkspaceId: targetWs,
+          approvals: prev.approvals,
+          automations: prev.automations,
+          runs: prev.runs,
+        }
+      : {
+          activeWorkspaceId: targetWs,
+          approvals: prev.approvalsByWorkspaceId[targetWs] ?? [],
+          automations: [],
+          runs: [],
+        };
+
   const setOperation = (key: string, op: OperationState) => {
     setState((prev) => ({
       ...prev,
@@ -1843,15 +1864,8 @@ export function createCockpitStore(
       }
       setState((prev) => ({
         ...prev,
-        activeWorkspaceId: targetWs,
+        ...applyWorkspaceSwitchSlice(prev, targetWs),
         activeInlineView: "threads",
-        ...(prevWs !== targetWs
-          ? {
-              approvals: prev.approvalsByWorkspaceId[targetWs] ?? [],
-              automations: [],
-              runs: [],
-            }
-          : {}),
         activeThreadIdByWorkspace: {
           ...prev.activeThreadIdByWorkspace,
           [targetWs]: threadId,
@@ -1979,10 +1993,7 @@ export function createCockpitStore(
       operationalListRequestSeq += 1;
       setState((prev) => ({
         ...prev,
-        activeWorkspaceId: workspaceId,
-        approvals: prev.approvalsByWorkspaceId[workspaceId] ?? [],
-        automations: prevWs === workspaceId ? prev.automations : [],
-        runs: prevWs === workspaceId ? prev.runs : [],
+        ...applyWorkspaceSwitchSlice(prev, workspaceId),
       }));
       if (transport.isTauri()) {
         await Promise.all([
@@ -2075,7 +2086,7 @@ export function createCockpitStore(
             .filter((t): t is ThreadSummary => Boolean(t));
           return {
             ...prev,
-            activeWorkspaceId: wsId,
+            ...applyWorkspaceSwitchSlice(prev, wsId),
             activeInlineView: "threads",
             threadsById: nextThreadsById,
             threadIdsByWorkspace: {
@@ -2092,6 +2103,7 @@ export function createCockpitStore(
 
       const switchSeq = prevWs !== wsId ? ++workspaceSwitchSeq : workspaceSwitchSeq;
       if (prevWs !== wsId) {
+        actions.clearSearch();
         operationalListRequestSeq += 1;
       }
       ensureHitInState();
@@ -2136,13 +2148,20 @@ export function createCockpitStore(
           : null;
 
       if (existingThread) {
+        const targetWs = existingThread.workspaceConnectionId;
+        const changingWorkspace =
+          state.activeWorkspaceId !== null && state.activeWorkspaceId !== targetWs;
+        if (changingWorkspace) {
+          actions.clearSearch();
+          operationalListRequestSeq += 1;
+        }
         setState((prev) => ({
           ...prev,
-          activeWorkspaceId: existingThread.workspaceConnectionId,
+          ...applyWorkspaceSwitchSlice(prev, targetWs),
           activeInlineView: "threads",
           activeThreadIdByWorkspace: {
             ...prev.activeThreadIdByWorkspace,
-            [existingThread.workspaceConnectionId]: threadId,
+            [targetWs]: threadId,
           },
           unreadCutoffSeqByThread: {
             ...prev.unreadCutoffSeqByThread,
@@ -3097,10 +3116,7 @@ export function createCockpitStore(
         setState((prev) => ({
           ...prev,
           localStatus: next,
-          activeWorkspaceId: "local",
-          approvals: prev.approvalsByWorkspaceId["local"] ?? [],
-          automations: [],
-          runs: [],
+          ...applyWorkspaceSwitchSlice(prev, "local"),
         }));
         await actions.refreshConnections();
         await Promise.all([

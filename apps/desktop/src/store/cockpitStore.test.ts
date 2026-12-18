@@ -2500,4 +2500,148 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("jumpToSearchHit immediately clears paired automations/runs/approvals when jumping from ws_cloud to local while local refresh is pending", async () => {
+    let resolveLocalApprovals!: (value: never) => void;
+    let resolveLocalAutomations!: (value: never) => void;
+    let resolveLocalRuns!: (value: never) => void;
+
+    const cloudApproval = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      approval: {
+        id: "apr_cloud_jump",
+        version: 1,
+        status: "pending",
+        action: "crm.update",
+        riskTier: "external_effect",
+        stepTitle: "Update",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      } as never,
+    };
+    const cloudSchedule = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      schedule: {
+        id: "sched_cloud_jump",
+        name: "Cloud sync",
+        enabled: true,
+        pausedAt: null,
+        pausedReason: null,
+        scheduleKind: "cron" as const,
+        cronExpression: "0 * * * *",
+        timeZone: "UTC",
+        runAt: null,
+        mode: "agent" as const,
+        executionTarget: "paired_desktop" as const,
+        ownerUserId: null,
+        agentId: "ag_1",
+        threadMode: "fresh" as const,
+        threadKey: null,
+        prompt: "Sync",
+        scriptConfig: null,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastOutcome: null,
+        responsibleMemberId: "mem_1",
+        version: 1,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    };
+    const cloudRun = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      kind: "scheduled" as const,
+      id: "run_cloud_jump",
+      title: "Cloud run",
+      status: "running",
+      target: "paired_desktop",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      summary: null,
+      error: null,
+    };
+    const localHitThread = makeThread({
+      id: "th_local_hit",
+      workspaceConnectionId: "local",
+      title: "Local note",
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          if (method === "thread.list") {
+            return { threads: params["workspaceConnectionId"] === "local" ? [localHitThread] : [] };
+          }
+          if (method === "thread.subscribe") {
+            return {
+              subscriptionId: "sub_local_hit",
+              snapshot: makeSnapshot(localHitThread, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          return {};
+        },
+        {
+          listApprovals: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalApprovals = resolve;
+              });
+            }
+            return [cloudApproval];
+          },
+          listAutomations: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalAutomations = resolve;
+              });
+            }
+            return [cloudSchedule];
+          },
+          listRuns: async (wsId) => {
+            if (wsId === "local") {
+              return new Promise((resolve) => {
+                resolveLocalRuns = resolve;
+              });
+            }
+            return [cloudRun];
+          },
+        },
+      ),
+    );
+
+    try {
+      await store.selectWorkspace("ws_cloud");
+      assert.equal(store.getSnapshot().approvals.length, 1);
+      assert.equal(store.getSnapshot().automations.length, 1);
+      assert.equal(store.getSnapshot().runs.length, 1);
+
+      const jumpPromise = store.jumpToSearchHit({
+        thread: localHitThread,
+        matchKind: "title",
+        snippet: "Local note",
+      });
+
+      // Immediately while local refreshOperationalLists is still pending, paired items must be cleared!
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      resolveLocalApprovals([] as never);
+      resolveLocalAutomations([] as never);
+      resolveLocalRuns([] as never);
+      await jumpPromise;
+
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });
