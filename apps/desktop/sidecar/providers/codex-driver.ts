@@ -204,6 +204,64 @@ export type StartCodexSessionParams = StartDriverSessionParams & {
 
 type CodexDriverErrorCode = DriverErrorCode | "RESUME_FAILED";
 
+function resolveTargetViaNearestAncestor(
+  targetPath: string,
+  rootDir: string,
+): {
+  readonly resolvedRoot: string;
+  readonly candidate: string;
+  readonly ancestorReal: string;
+  readonly resolvedTarget: string;
+  readonly relBelowRoot: string;
+} | null {
+  const resolvedRoot = fs.realpathSync(rootDir);
+  const candidate = path.isAbsolute(targetPath)
+    ? path.resolve(targetPath)
+    : path.resolve(resolvedRoot, targetPath);
+
+  const tailSegments: string[] = [];
+  let cursor = candidate;
+  while (true) {
+    let exists = false;
+    try {
+      fs.lstatSync(cursor);
+      exists = true;
+    } catch {
+      exists = false;
+    }
+    if (exists) break;
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      return null;
+    }
+    tailSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+
+  const ancestorReal = fs.realpathSync(cursor);
+  const relBelowRoot = path.relative(resolvedRoot, ancestorReal);
+  const resolvedTarget =
+    tailSegments.length > 0
+      ? path.resolve(ancestorReal, ...tailSegments)
+      : ancestorReal;
+  return {
+    resolvedRoot,
+    candidate,
+    ancestorReal,
+    resolvedTarget,
+    relBelowRoot,
+  };
+}
+
+function hasDotGitSegment(relPath: string): boolean {
+  if (!relPath || relPath.startsWith("..") || path.isAbsolute(relPath)) {
+    return false;
+  }
+  return relPath
+    .split(/[/\\]+/)
+    .some((seg) => seg.trim().toLowerCase() === ".git");
+}
+
 export function isPathContainedWithin(targetPath: string, rootDir: string): boolean {
   if (
     typeof targetPath !== "string" ||
@@ -214,31 +272,12 @@ export function isPathContainedWithin(targetPath: string, rootDir: string): bool
     return false;
   }
   try {
-    const resolvedRoot = fs.realpathSync(rootDir);
-    const candidate = path.isAbsolute(targetPath)
-      ? path.resolve(targetPath)
-      : path.resolve(resolvedRoot, targetPath);
-
-    const tailSegments: string[] = [];
-    let cursor = candidate;
-    while (true) {
-      let exists = false;
-      try {
-        fs.lstatSync(cursor);
-        exists = true;
-      } catch {
-        exists = false;
-      }
-      if (exists) break;
-      const parent = path.dirname(cursor);
-      if (parent === cursor) {
-        return false;
-      }
-      tailSegments.unshift(path.basename(cursor));
-      cursor = parent;
+    const resolved = resolveTargetViaNearestAncestor(targetPath, rootDir);
+    if (!resolved) {
+      return false;
     }
-
-    const ancestorReal = fs.realpathSync(cursor);
+    const { resolvedRoot, ancestorReal, resolvedTarget, relBelowRoot } =
+      resolved;
     const rootWithSep = resolvedRoot.endsWith(path.sep)
       ? resolvedRoot
       : `${resolvedRoot}${path.sep}`;
@@ -249,7 +288,6 @@ export function isPathContainedWithin(targetPath: string, rootDir: string): bool
       return false;
     }
 
-    const relBelowRoot = path.relative(resolvedRoot, ancestorReal);
     if (relBelowRoot.startsWith("..") || path.isAbsolute(relBelowRoot)) {
       return false;
     }
@@ -266,10 +304,6 @@ export function isPathContainedWithin(targetPath: string, rootDir: string): bool
       }
     }
 
-    const resolvedTarget =
-      tailSegments.length > 0
-        ? path.resolve(ancestorReal, ...tailSegments)
-        : ancestorReal;
     return (
       resolvedTarget === resolvedRoot ||
       resolvedTarget.startsWith(rootWithSep)
@@ -291,17 +325,19 @@ export function isPathInsideDotGit(targetPath: string, rootDir: string): boolean
     return true;
   }
   try {
-    const resolvedRoot = fs.realpathSync(rootDir);
-    const candidate = path.isAbsolute(targetPath)
-      ? path.resolve(targetPath)
-      : path.resolve(resolvedRoot, targetPath);
-    const rel = path.relative(resolvedRoot, candidate);
-    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    const resolved = resolveTargetViaNearestAncestor(targetPath, rootDir);
+    if (!resolved) {
       return false;
     }
-    return rel
-      .split(/[/\\]+/)
-      .some((seg) => seg.trim().toLowerCase() === ".git");
+    const relLexical = path.relative(resolved.resolvedRoot, resolved.candidate);
+    if (hasDotGitSegment(relLexical)) {
+      return true;
+    }
+    const relResolved = path.relative(
+      resolved.resolvedRoot,
+      resolved.resolvedTarget,
+    );
+    return hasDotGitSegment(relResolved);
   } catch {
     return false;
   }
@@ -441,6 +477,13 @@ function isCodexFileWriteAllowedInFolderWrite(
   itemPaths?: readonly string[],
 ): { readonly allowed: boolean; readonly reason?: string } {
   const targets = extractCodexFileApprovalPaths(reqParams, itemPaths);
+  if (targets.length === 0) {
+    return {
+      allowed: false,
+      reason:
+        "File modification approval missing recognizable target paths in folder-write profile",
+    };
+  }
   for (const target of targets) {
     if (isPathInsideDotGit(target, cwd)) {
       return {

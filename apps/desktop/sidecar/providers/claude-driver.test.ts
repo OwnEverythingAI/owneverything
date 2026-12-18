@@ -427,11 +427,18 @@ describe("ClaudeCodeDriver", () => {
     assert.equal(folderWriteOutsideDeny.behavior, "deny");
     assert.equal(promptedInFolderWriteDenied, false);
 
-    // Writes under .git/ (case-insensitive) MUST be denied immediately without prompting
+    // Writes under .git/ (case-insensitive) or via an in-folder symlink to .git/hooks MUST be denied immediately without prompting
+    fs.mkdirSync(path.join(cwd, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.symlinkSync(
+      path.join("..", ".git", "hooks"),
+      path.join(cwd, "src", "alias"),
+    );
     for (const dotGitTarget of [
       path.join(cwd, ".git", "config"),
       path.join(cwd, ".git", "hooks", "post-checkout"),
       path.join(cwd, ".GIT", "hooks", "pre-commit"),
+      path.join(cwd, "src", "alias", "post-checkout"),
     ]) {
       const denyGitWrite = await evaluateClaudeCanUseTool({
         capabilityProfile: "folder-write",

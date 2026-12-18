@@ -147,10 +147,23 @@ function runCappedGitStdout(
   cwd: string,
   args: readonly string[],
   maxBytes: number,
-  timeoutMs = 30_000,
+  timeoutOrOptions:
+    | number
+    | {
+        readonly timeoutMs?: number | undefined;
+        readonly allowedRoots?: readonly string[] | undefined;
+      } = 30_000,
 ): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean; totalBytes: number }> {
+  const timeoutMs =
+    typeof timeoutOrOptions === "number"
+      ? timeoutOrOptions
+      : (timeoutOrOptions.timeoutMs ?? 30_000);
+  const allowedRoots =
+    typeof timeoutOrOptions === "number"
+      ? undefined
+      : timeoutOrOptions.allowedRoots;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", buildHardenedGitArgs(cwd, args), {
+    const child = spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
@@ -235,10 +248,16 @@ function parseNumstat(stdout: string): Map<string, { additions: number; deletion
 
 export async function getThreadGitStatus(
   cwd: string,
-  options?: { readonly isWorktree?: boolean },
+  options?: {
+    readonly isWorktree?: boolean;
+    readonly grantedFolders?: readonly string[];
+  },
 ): Promise<ThreadGitStatusResult> {
   const realCwd = fs.realpathSync(cwd);
-  const topOut = await runGitCommand(realCwd, ["rev-parse", "--show-toplevel"]);
+  const allowedRoots = options?.grantedFolders;
+  const topOut = await runGitCommand(realCwd, ["rev-parse", "--show-toplevel"], {
+    allowedRoots,
+  });
   if (topOut.code !== 0 || !topOut.stdout.trim()) {
     return {
       isGitRepo: false,
@@ -256,11 +275,25 @@ export async function getThreadGitStatus(
 
   const [headOut, branchOut, statusOut, stagedNumOut, unstagedNumOut] =
     await Promise.all([
-      runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]),
-      runGitCommand(realCwd, ["symbolic-ref", "--short", "-q", "HEAD"]),
-      runGitCommand(realCwd, ["status", "--porcelain=v1", "-uall", "-z", "--", "."]),
-      runGitCommand(realCwd, ["diff", "--numstat", "--relative", "--cached", "--", "."]),
-      runGitCommand(realCwd, ["diff", "--numstat", "--relative", "--", "."]),
+      runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"], {
+        allowedRoots,
+      }),
+      runGitCommand(realCwd, ["symbolic-ref", "--short", "-q", "HEAD"], {
+        allowedRoots,
+      }),
+      runGitCommand(
+        realCwd,
+        ["status", "--porcelain=v1", "-uall", "-z", "--", "."],
+        { allowedRoots },
+      ),
+      runGitCommand(
+        realCwd,
+        ["diff", "--numstat", "--relative", "--cached", "--", "."],
+        { allowedRoots },
+      ),
+      runGitCommand(realCwd, ["diff", "--numstat", "--relative", "--", "."], {
+        allowedRoots,
+      }),
     ]);
 
   const relCwdFromRoot = path.relative(repoRoot, realCwd).replace(/\\/g, "/");
@@ -490,9 +523,11 @@ export async function getThreadGitDiff(
   options?: {
     readonly scope?: "all" | "staged" | "unstaged";
     readonly filePath?: string;
+    readonly grantedFolders?: readonly string[];
   },
 ): Promise<ThreadGitDiffResult> {
   const realCwd = fs.realpathSync(cwd);
+  const allowedRoots = options?.grantedFolders;
   const relPath =
     options?.filePath !== undefined && options.filePath.trim().length > 0
       ? assertSafeRelativeGitPath(realCwd, options.filePath)
@@ -500,8 +535,12 @@ export async function getThreadGitDiff(
   const scope = options?.scope ?? "all";
 
   const [headOut, branchOut] = await Promise.all([
-    runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]),
-    runGitCommand(realCwd, ["symbolic-ref", "--short", "-q", "HEAD"]),
+    runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"], {
+      allowedRoots,
+    }),
+    runGitCommand(realCwd, ["symbolic-ref", "--short", "-q", "HEAD"], {
+      allowedRoots,
+    }),
   ]);
   const hasHead = headOut.code === 0 && Boolean(headOut.stdout.trim());
   const branch =
@@ -527,6 +566,7 @@ export async function getThreadGitDiff(
       realCwd,
       [...baseArgs, "--cached", ...pathSuffix],
       MAX_GIT_DIFF_BYTES,
+      { allowedRoots },
     );
     if (res.code !== 0) {
       throw new PolicyError("GIT_DIFF_FAILED", res.stderr || "git diff failed");
@@ -539,6 +579,7 @@ export async function getThreadGitDiff(
       realCwd,
       [...baseArgs, ...pathSuffix],
       MAX_GIT_DIFF_BYTES,
+      { allowedRoots },
     );
     if (res.code !== 0) {
       throw new PolicyError("GIT_DIFF_FAILED", res.stderr || "git diff failed");
@@ -551,6 +592,7 @@ export async function getThreadGitDiff(
       realCwd,
       [...baseArgs, "HEAD", ...pathSuffix],
       MAX_GIT_DIFF_BYTES,
+      { allowedRoots },
     );
     if (res.code !== 0) {
       throw new PolicyError("GIT_DIFF_FAILED", res.stderr || "git diff failed");
@@ -564,6 +606,7 @@ export async function getThreadGitDiff(
       realCwd,
       [...baseArgs, "--cached", ...pathSuffix],
       MAX_GIT_DIFF_BYTES,
+      { allowedRoots },
     );
     if (stagedRes.code !== 0) {
       throw new PolicyError("GIT_DIFF_FAILED", stagedRes.stderr || "git diff failed");
@@ -576,6 +619,7 @@ export async function getThreadGitDiff(
         realCwd,
         [...baseArgs, ...pathSuffix],
         remaining,
+        { allowedRoots },
       );
       if (unstagedRes.code !== 0) {
         throw new PolicyError(
@@ -605,14 +649,21 @@ export async function getThreadGitDiff(
 
 export async function stageThreadGitFiles(
   cwd: string,
-  options: { readonly filePaths?: readonly string[]; readonly all?: boolean },
+  options: {
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+    readonly grantedFolders?: readonly string[];
+  },
 ): Promise<{ readonly staged: boolean }> {
   if (options.all !== undefined && typeof options.all !== "boolean") {
     throw new PolicyError("INVALID_ARGUMENT", "all must be a boolean");
   }
   const realCwd = fs.realpathSync(cwd);
+  const allowedRoots = options.grantedFolders;
   if (options.all === true) {
-    const res = await runGitCommand(realCwd, ["add", "-A", "--", "."]);
+    const res = await runGitCommand(realCwd, ["add", "-A", "--", "."], {
+      allowedRoots,
+    });
     if (res.code !== 0) {
       throw new PolicyError("GIT_STAGE_FAILED", res.stderr || "git add failed");
     }
@@ -624,7 +675,9 @@ export async function stageThreadGitFiles(
   if (relPaths.length === 0) {
     return { staged: false };
   }
-  const res = await runGitCommand(realCwd, ["add", "--", ...relPaths]);
+  const res = await runGitCommand(realCwd, ["add", "--", ...relPaths], {
+    allowedRoots,
+  });
   if (res.code !== 0) {
     throw new PolicyError("GIT_STAGE_FAILED", res.stderr || "git add failed");
   }
@@ -633,20 +686,27 @@ export async function stageThreadGitFiles(
 
 export async function unstageThreadGitFiles(
   cwd: string,
-  options: { readonly filePaths?: readonly string[]; readonly all?: boolean },
+  options: {
+    readonly filePaths?: readonly string[];
+    readonly all?: boolean;
+    readonly grantedFolders?: readonly string[];
+  },
 ): Promise<{ readonly unstaged: boolean }> {
   if (options.all !== undefined && typeof options.all !== "boolean") {
     throw new PolicyError("INVALID_ARGUMENT", "all must be a boolean");
   }
   const realCwd = fs.realpathSync(cwd);
-  const headOut = await runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]);
+  const allowedRoots = options.grantedFolders;
+  const headOut = await runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"], {
+    allowedRoots,
+  });
   const hasHead = headOut.code === 0 && Boolean(headOut.stdout.trim());
 
   if (options.all === true) {
     const args = hasHead
       ? ["reset", "HEAD", "--", "."]
       : ["rm", "-r", "--cached", "--", "."];
-    const res = await runGitCommand(realCwd, args);
+    const res = await runGitCommand(realCwd, args, { allowedRoots });
     if (res.code !== 0) {
       if (!hasHead && /did not match any files/i.test(res.stderr)) {
         return { unstaged: true };
@@ -668,7 +728,7 @@ export async function unstageThreadGitFiles(
   const args = hasHead
     ? ["reset", "HEAD", "--", ...relPaths]
     : ["rm", "--cached", "--", ...relPaths];
-  const res = await runGitCommand(realCwd, args);
+  const res = await runGitCommand(realCwd, args, { allowedRoots });
   if (res.code !== 0) {
     throw new PolicyError(
       "GIT_UNSTAGE_FAILED",
@@ -680,7 +740,11 @@ export async function unstageThreadGitFiles(
 
 export async function revertThreadGitFile(
   cwd: string,
-  options: { readonly filePath: string; readonly includeUntracked?: boolean },
+  options: {
+    readonly filePath: string;
+    readonly includeUntracked?: boolean;
+    readonly grantedFolders?: readonly string[];
+  },
 ): Promise<{ readonly reverted: boolean }> {
   if (
     options.includeUntracked !== undefined &&
@@ -693,15 +757,14 @@ export async function revertThreadGitFile(
   }
   const includeUntracked = options.includeUntracked === true;
   const realCwd = fs.realpathSync(cwd);
+  const allowedRoots = options.grantedFolders;
   const relPath = assertSafeRelativeGitPath(realCwd, options.filePath);
 
-  const statusOut = await runGitCommand(realCwd, [
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--",
-    relPath,
-  ]);
+  const statusOut = await runGitCommand(
+    realCwd,
+    ["status", "--porcelain=v1", "-z", "--", relPath],
+    { allowedRoots },
+  );
   if (statusOut.code !== 0) {
     throw new PolicyError(
       "GIT_REVERT_FAILED",
@@ -744,12 +807,11 @@ export async function revertThreadGitFile(
         `Reverting newly added file "${relPath}" deletes it from disk; confirm with includeUntracked: true`,
       );
     }
-    const rmRes = await runGitCommand(realCwd, [
-      "rm",
-      "--cached",
-      "--",
-      relPath,
-    ]);
+    const rmRes = await runGitCommand(
+      realCwd,
+      ["rm", "--cached", "--", relPath],
+      { allowedRoots },
+    );
     if (rmRes.code !== 0) {
       throw new PolicyError(
         "GIT_REVERT_FAILED",
@@ -769,7 +831,9 @@ export async function revertThreadGitFile(
     return { reverted: true };
   }
 
-  const res = await runGitCommand(realCwd, ["checkout", "--", relPath]);
+  const res = await runGitCommand(realCwd, ["checkout", "--", relPath], {
+    allowedRoots,
+  });
   if (res.code !== 0) {
     throw new PolicyError(
       "GIT_REVERT_FAILED",

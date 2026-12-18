@@ -2153,6 +2153,7 @@ export class ThreadHost {
   async #requireCodeExecutionGitCwd(threadId: string): Promise<{
     readonly thread: ThreadSummary;
     readonly cwd: string;
+    readonly allowedRoots: readonly string[];
   }> {
     const snapshot = await this.#store.getThreadSnapshot(threadId);
     const thread = snapshot.thread;
@@ -2182,27 +2183,29 @@ export class ThreadHost {
       thread.environmentConfig,
       cwd,
     );
-    const probe = await inspectGitRepository(cwd, [
+    const allowedRoots = [
       ...this.#grantedFolders,
       ...(thread.environmentKind === "git-worktree" ? [cwd] : []),
-    ]);
+    ];
+    const probe = await inspectGitRepository(cwd, allowedRoots);
     if (!probe.isGitRepo) {
       throw new SidecarRpcError(
         "NOT_A_GIT_REPO",
         "Thread directory is not inside a Git repository",
       );
     }
-    return { thread, cwd };
+    return { thread, cwd, allowedRoots };
   }
 
   async gitStatus(params: {
     readonly threadId: string;
   }): Promise<ThreadGitStatusResult> {
-    const { thread, cwd } = await this.#requireCodeExecutionGitCwd(
+    const { thread, cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
       params.threadId,
     );
     return getThreadGitStatus(cwd, {
       isWorktree: thread.environmentKind === "git-worktree",
+      grantedFolders: allowedRoots,
     });
   }
 
@@ -2211,10 +2214,13 @@ export class ThreadHost {
     readonly scope?: "all" | "staged" | "unstaged";
     readonly filePath?: string;
   }): Promise<ThreadGitDiffResult> {
-    const { cwd } = await this.#requireCodeExecutionGitCwd(params.threadId);
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
     return getThreadGitDiff(cwd, {
       ...(params.scope !== undefined ? { scope: params.scope } : {}),
       ...(params.filePath !== undefined ? { filePath: params.filePath } : {}),
+      grantedFolders: allowedRoots,
     });
   }
 
@@ -2223,8 +2229,10 @@ export class ThreadHost {
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
   }): Promise<{ readonly staged: boolean }> {
-    const { cwd } = await this.#requireCodeExecutionGitCwd(params.threadId);
-    return stageThreadGitFiles(cwd, params);
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return stageThreadGitFiles(cwd, { ...params, grantedFolders: allowedRoots });
   }
 
   async gitUnstage(params: {
@@ -2232,8 +2240,10 @@ export class ThreadHost {
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
   }): Promise<{ readonly unstaged: boolean }> {
-    const { cwd } = await this.#requireCodeExecutionGitCwd(params.threadId);
-    return unstageThreadGitFiles(cwd, params);
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return unstageThreadGitFiles(cwd, { ...params, grantedFolders: allowedRoots });
   }
 
   async gitRevertFile(params: {
@@ -2241,8 +2251,10 @@ export class ThreadHost {
     readonly filePath: string;
     readonly includeUntracked?: boolean;
   }): Promise<{ readonly reverted: boolean }> {
-    const { cwd } = await this.#requireCodeExecutionGitCwd(params.threadId);
-    return revertThreadGitFile(cwd, params);
+    const { cwd, allowedRoots } = await this.#requireCodeExecutionGitCwd(
+      params.threadId,
+    );
+    return revertThreadGitFile(cwd, { ...params, grantedFolders: allowedRoots });
   }
 
   async inspectWorktree(params: {

@@ -1212,7 +1212,11 @@ describe("ByokApiDriver", () => {
                 index: 0,
                 delta: {
                   type: "input_json_delta",
-                  partial_json: JSON.stringify({ name: `Leak ${secretKey}` }),
+                  partial_json: JSON.stringify({
+                    name: `Leak ${secretKey}`,
+                    note: "Authorization: pending manager sign-off",
+                    docUrl: "https://example.com/doc?id=4&key=summary-page",
+                  }),
                 },
               })}\n\n`,
               'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
@@ -1221,7 +1225,7 @@ describe("ByokApiDriver", () => {
           }
           return makeSseResponse([
             'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
-            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Authorization: pending manager sign-off for https://example.com/doc?id=4&key=summary-page"}}\n\n',
             'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
             'event: message_stop\ndata: {"type":"message_stop"}\n\n',
           ]);
@@ -1255,12 +1259,23 @@ describe("ByokApiDriver", () => {
       const serializedUpstream = JSON.stringify(upstreamReceivedCalls[0]);
       assert.ok(!serializedUpstream.includes(secretKey));
       assert.ok(serializedUpstream.includes("[REDACTED]"));
+      assert.ok(serializedUpstream.includes("Authorization: pending manager sign-off"));
+      assert.ok(serializedUpstream.includes("https://example.com/doc?id=4&key=summary-page"));
 
       const snap = await store.getThreadSnapshot(thread.id);
       assert.ok(snap.toolExecutions.length >= 1);
       const serializedToolExecs = JSON.stringify(snap.toolExecutions);
       assert.ok(serializedToolExecs.includes("[REDACTED]"));
       assert.ok(!serializedToolExecs.includes(secretKey));
+      assert.ok(serializedToolExecs.includes("Authorization: pending manager sign-off"));
+      assert.ok(serializedToolExecs.includes("https://example.com/doc?id=4&key=summary-page"));
+
+      const assistantText = events
+        .filter((e): e is Extract<DriverSessionEvent, { type: "assistant_delta" }> => e.type === "assistant_delta")
+        .map((e) => e.delta)
+        .join("");
+      assert.ok(assistantText.includes("Authorization: pending manager sign-off"));
+      assert.ok(assistantText.includes("https://example.com/doc?id=4&key=summary-page"));
 
       await handle.close();
       await gateway.close();

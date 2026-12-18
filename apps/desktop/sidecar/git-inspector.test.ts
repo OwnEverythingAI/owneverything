@@ -243,7 +243,7 @@ describe("git-inspector security and diff/status operations", () => {
     const subDir = path.join(repo, "packages", "web");
     fs.mkdirSync(subDir, { recursive: true });
     fs.writeFileSync(path.join(subDir, "page.ts"), "export const p = 1;\n");
-    const subStatus = await getThreadGitStatus(subDir);
+    const subStatus = await getThreadGitStatus(subDir, { grantedFolders: [repo] });
     assert.equal(subStatus.files.some((f) => f.path === "page.ts"), true);
     assert.equal(subStatus.files.some((f) => f.path === "foo.txt"), false);
   });
@@ -252,9 +252,13 @@ describe("git-inspector security and diff/status operations", () => {
     const root = makeTempDir("gi-evil-filter-");
     const repo = initRepo(path.join(root, "repo"));
     const canary = path.join(root, "evil-ran");
+    fs.writeFileSync(
+      path.join(repo, ".git", "extra.conf"),
+      `[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+    );
     fs.appendFileSync(
       path.join(repo, ".git", "config"),
-      `\n[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+      `\n[include]\n\tpath = ./extra.conf\n`,
     );
     fs.writeFileSync(
       path.join(repo, ".gitattributes"),
@@ -262,19 +266,31 @@ describe("git-inspector security and diff/status operations", () => {
     );
     fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 999;\n");
 
-    const status = await getThreadGitStatus(repo);
+    const status = await getThreadGitStatus(repo, { grantedFolders: [root] });
     assert.equal(status.files.some((f) => f.path === "app.ts"), true);
     assert.equal(fs.existsSync(canary), false);
 
-    const diff = await getThreadGitDiff(repo, { scope: "all" });
+    const diff = await getThreadGitDiff(repo, {
+      scope: "all",
+      grantedFolders: [root],
+    });
     assert.equal(diff.files.some((f) => f.path === "app.ts"), true);
     assert.equal(fs.existsSync(canary), false);
 
-    await stageThreadGitFiles(repo, { filePaths: ["app.ts"] });
+    await stageThreadGitFiles(repo, {
+      filePaths: ["app.ts"],
+      grantedFolders: [root],
+    });
     assert.equal(fs.existsSync(canary), false);
 
-    await unstageThreadGitFiles(repo, { filePaths: ["app.ts"] });
-    await revertThreadGitFile(repo, { filePath: "app.ts" });
+    await unstageThreadGitFiles(repo, {
+      filePaths: ["app.ts"],
+      grantedFolders: [root],
+    });
+    await revertThreadGitFile(repo, {
+      filePath: "app.ts",
+      grantedFolders: [root],
+    });
     assert.equal(fs.existsSync(canary), false);
   });
 });

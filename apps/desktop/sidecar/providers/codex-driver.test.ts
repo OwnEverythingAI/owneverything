@@ -10,6 +10,7 @@ import {
   CodexDriver,
   isCodexVersionSupported,
   isPathContainedWithin,
+  isPathInsideDotGit,
 } from "./codex-driver.ts";
 import { ProviderRegistry } from "./registry.ts";
 import { SessionPool, type PooledSessionEviction } from "./session-pool.ts";
@@ -1170,6 +1171,11 @@ rl.on("line", (line) => {
     fs.mkdirSync(binDir, { recursive: true });
     fs.mkdirSync(path.join(grantedCwd, ".git", "hooks"), { recursive: true });
     fs.mkdirSync(path.join(grantedCwd, "src"), { recursive: true });
+    fs.symlinkSync(
+      path.join("..", ".git", "hooks"),
+      path.join(grantedCwd, "src", "alias"),
+    );
+    assert.equal(isPathInsideDotGit("src/alias/post-checkout", grantedCwd), true);
 
     writeMockCodexBinary(
       binDir,
@@ -1182,7 +1188,7 @@ rl.on("line", (line) => {
   if (msg.id !== undefined && !msg.method) {
     responses.push(msg);
     fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(responses));
-    if (responses.length === 6) {
+    if (responses.length === 8) {
       process.stdout.write(JSON.stringify({
         method: "turn/completed",
         params: { threadId: "t-git", turn: { id: "turn-git-remote", status: "completed", error: null } }
@@ -1238,6 +1244,18 @@ rl.on("line", (line) => {
       id: 25,
       method: "applyPatchApproval",
       params: { turnId: "turn-git-remote", callId: "p-outside", fileChanges: { "../outside.txt": { type: "add" } } }
+    }) + "\\n");
+    // Symlink src/alias -> ../.git/hooks MUST be denied without prompting
+    process.stdout.write(JSON.stringify({
+      id: 27,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "t-git", turnId: "turn-git-remote", itemId: "fc-symlink-git", changes: [{ path: "src/alias/post-checkout" }] }
+    }) + "\\n");
+    // Unrecognized/empty fileChange payload (0 target paths) MUST fail closed without prompting
+    process.stdout.write(JSON.stringify({
+      id: 28,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "t-git", turnId: "turn-git-remote", itemId: "fc-empty" }
     }) + "\\n");
     // Valid fileChange inside cwd src/app.ts SHOULD prompt interaction_requested
     process.stdout.write(JSON.stringify({
@@ -1307,6 +1325,8 @@ rl.on("line", (line) => {
       assert.notEqual(saved.find((r) => r.id === 24)?.result["decision"], "approved");
       assert.notEqual(saved.find((r) => r.id === 25)?.result["decision"], "approved");
       assert.deepEqual(saved.find((r) => r.id === 26)?.result, { decision: "accept" });
+      assert.deepEqual(saved.find((r) => r.id === 27)?.result, { decision: "decline" });
+      assert.deepEqual(saved.find((r) => r.id === 28)?.result, { decision: "decline" });
     } finally {
       await handle.close();
     }

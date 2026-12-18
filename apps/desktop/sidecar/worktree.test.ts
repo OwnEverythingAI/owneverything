@@ -380,13 +380,17 @@ describe("worktree & repository containment", () => {
     });
   });
 
-  it("neutralizes repo-local custom filter clean/smudge and diff drivers during inspectGitRepository", async () => {
+  it("neutralizes repo-local custom filter clean/smudge and diff drivers during inspectGitRepository, including [include] paths", async () => {
     const root = makeTempDir("wt-evil-filter-");
     const repo = initRepo(path.join(root, "repo"));
     const canary = path.join(root, "filter-canary");
+    fs.writeFileSync(
+      path.join(repo, ".git", "extra.conf"),
+      `[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+    );
     fs.appendFileSync(
       path.join(repo, ".git", "config"),
-      `\n[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+      `\n[include]\n\tpath = ./extra.conf\n`,
     );
     fs.writeFileSync(path.join(repo, ".gitattributes"), "* filter=evil diff=evildiff\n");
     fs.writeFileSync(path.join(repo, "README.md"), "# modified\n");
@@ -394,5 +398,55 @@ describe("worktree & repository containment", () => {
     const info = await inspectGitRepository(repo, [root]);
     assert.equal(info.isGitRepo, true);
     assert.equal(fs.existsSync(canary), false);
+  });
+
+  it("never reads out-of-grant gitdir or commondir config files during resolveRepoConfigFiles or inspectGitRepository", async (t) => {
+    const root = fs.realpathSync(makeTempDir("wt-no-outside-read-"));
+    const outside = fs.realpathSync(makeTempDir("wt-outside-secret-"));
+    const outsideRepo = initRepo(path.join(outside, "secret-repo"));
+    const outsideConfigReal = fs.realpathSync(path.join(outsideRepo, ".git", "config"));
+
+    const readSpy = t.mock.method(fs, "readFileSync");
+
+    // 1. .git file pointing to outside gitdir
+    const sneakyDir = path.join(root, "sneaky-gitdir");
+    fs.mkdirSync(sneakyDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sneakyDir, ".git"),
+      `gitdir: ${path.join(outsideRepo, ".git")}\n`,
+    );
+    await assert.rejects(
+      () => inspectGitRepository(sneakyDir, [root]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+
+    // 2. .git file pointing inside grant whose commondir points outside grant
+    const localGitAdmin = path.join(root, "local-admin");
+    fs.mkdirSync(localGitAdmin, { recursive: true });
+    fs.writeFileSync(path.join(localGitAdmin, "HEAD"), "ref: refs/heads/main\n");
+    const relOutside = path.relative(localGitAdmin, path.join(outsideRepo, ".git"));
+    fs.writeFileSync(path.join(localGitAdmin, "commondir"), `${relOutside}\n`);
+    const sneakyCommon = path.join(root, "sneaky-commondir");
+    fs.mkdirSync(sneakyCommon, { recursive: true });
+    fs.writeFileSync(
+      path.join(sneakyCommon, ".git"),
+      `gitdir: ${localGitAdmin}\n`,
+    );
+    await assert.rejects(
+      () => inspectGitRepository(sneakyCommon, [root]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+
+    const readPaths = readSpy.mock.calls.map((c) => {
+      const arg = c.arguments[0];
+      return typeof arg === "string" ? path.resolve(arg) : "";
+    });
+    assert.equal(
+      readPaths.some((p) => p === outsideConfigReal || p.startsWith(fs.realpathSync(outside))),
+      false,
+      `Must never read files outside grantedFolders, saw: ${readPaths.join(", ")}`,
+    );
   });
 });

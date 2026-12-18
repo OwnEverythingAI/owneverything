@@ -163,7 +163,7 @@ function makeByokError(
   return err;
 }
 
-export function sanitizeByokSecrets(
+export function redactExactKnownSecrets(
   raw: string,
   knownSecrets: Iterable<string> = [],
 ): string {
@@ -174,6 +174,14 @@ export function sanitizeByokSecrets(
       out = out.split(trimmed).join("[REDACTED]");
     }
   }
+  return out;
+}
+
+export function sanitizeByokSecrets(
+  raw: string,
+  knownSecrets: Iterable<string> = [],
+): string {
+  let out = redactExactKnownSecrets(raw, knownSecrets);
   out = out.replace(
     /((?:x-api-key|x-goog-api-key|authorization)\s*[:=]\s*)(?:bearer\s+)?[^\s,;'"`]+/gi,
     "$1[REDACTED]",
@@ -540,17 +548,22 @@ export class ByokApiDriver implements ProviderDriver {
     return sanitizeByokSecrets(raw, this.#knownSecretValues());
   }
 
-  #sanitizeUnknown(value: unknown): unknown {
+  #sanitizeKnownSecretsOnly(raw: string): string {
+    return redactExactKnownSecrets(raw, this.#knownSecretValues());
+  }
+
+  #sanitizeUnknownKnownSecretsOnly(value: unknown): unknown {
     if (typeof value === "string") {
-      return this.#sanitizeError(value);
+      return this.#sanitizeKnownSecretsOnly(value);
     }
     if (Array.isArray(value)) {
-      return value.map((item) => this.#sanitizeUnknown(item));
+      return value.map((item) => this.#sanitizeUnknownKnownSecretsOnly(item));
     }
     if (value && typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[this.#sanitizeError(k)] = this.#sanitizeUnknown(v);
+        out[this.#sanitizeKnownSecretsOnly(k)] =
+          this.#sanitizeUnknownKnownSecretsOnly(v);
       }
       return out;
     }
@@ -562,29 +575,28 @@ export class ByokApiDriver implements ProviderDriver {
       case "assistant_delta":
         return {
           ...event,
-          delta: this.#sanitizeError(event.delta),
+          delta: this.#sanitizeKnownSecretsOnly(event.delta),
         };
       case "tool_call":
         return {
           ...event,
-          toolCallId: this.#sanitizeError(event.toolCallId),
-          toolName: this.#sanitizeError(event.toolName),
-          inputSummary: this.#sanitizeUnknown(event.inputSummary) as Record<
-            string,
-            unknown
-          >,
+          toolCallId: this.#sanitizeKnownSecretsOnly(event.toolCallId),
+          toolName: this.#sanitizeKnownSecretsOnly(event.toolName),
+          inputSummary: this.#sanitizeUnknownKnownSecretsOnly(
+            event.inputSummary,
+          ) as Record<string, unknown>,
           ...(event.output !== undefined
-            ? { output: this.#sanitizeError(event.output) }
+            ? { output: this.#sanitizeKnownSecretsOnly(event.output) }
             : {}),
           ...(event.error !== undefined
-            ? { error: this.#sanitizeError(event.error) }
+            ? { error: this.#sanitizeKnownSecretsOnly(event.error) }
             : {}),
         };
       case "turn_completed":
         return {
           ...event,
           ...(event.finalText !== undefined
-            ? { finalText: this.#sanitizeError(event.finalText) }
+            ? { finalText: this.#sanitizeKnownSecretsOnly(event.finalText) }
             : {}),
         };
       case "turn_failed":
@@ -622,22 +634,12 @@ export class ByokApiDriver implements ProviderDriver {
       for (const secret of this.#knownSecretValues()) {
         if (secret.length >= 4) checkPrefixes(secret);
       }
-      for (const pat of [
-        "Bearer ",
-        "x-api-key:",
-        "x-goog-api-key:",
-        "authorization:",
-        "sk-ant-",
-        "AIza",
-      ]) {
-        checkPrefixes(pat);
-      }
       return earliest;
     };
 
     const flushAll = () => {
       if (!pendingText) return;
-      const clean = this.#sanitizeError(pendingText);
+      const clean = this.#sanitizeKnownSecretsOnly(pendingText);
       const isReasoning = pendingReasoning;
       pendingText = "";
       if (clean) {
@@ -658,7 +660,7 @@ export class ByokApiDriver implements ProviderDriver {
         }
         pendingReasoning = reasoning;
         pendingText += chunk;
-        const sanitized = this.#sanitizeError(pendingText);
+        const sanitized = this.#sanitizeKnownSecretsOnly(pendingText);
         const holdStart = findHoldbackStart(sanitized);
         if (holdStart > 0) {
           const toEmit = sanitized.slice(0, holdStart);
@@ -892,7 +894,7 @@ export class ByokApiDriver implements ProviderDriver {
               if (vendorResult.toolCalls.length === 0) {
                 sessionState.history.push({
                   role: "assistant",
-                  text: vendorResult.text,
+                  text: this.#sanitizeKnownSecretsOnly(vendorResult.text),
                 });
                 safeEmit({
                   type: "turn_completed",
@@ -916,17 +918,16 @@ export class ByokApiDriver implements ProviderDriver {
               const sanitizedToolCalls: CanonicalToolCall[] =
                 vendorResult.toolCalls.map((tc) => ({
                   ...tc,
-                  id: this.#sanitizeError(tc.id),
-                  name: this.#sanitizeError(tc.name),
-                  arguments: this.#sanitizeUnknown(tc.arguments) as Record<
-                    string,
-                    unknown
-                  >,
+                  id: this.#sanitizeKnownSecretsOnly(tc.id),
+                  name: this.#sanitizeKnownSecretsOnly(tc.name),
+                  arguments: this.#sanitizeUnknownKnownSecretsOnly(
+                    tc.arguments,
+                  ) as Record<string, unknown>,
                 }));
 
               sessionState.history.push({
                 role: "assistant",
-                text: this.#sanitizeError(vendorResult.text),
+                text: this.#sanitizeKnownSecretsOnly(vendorResult.text),
                 toolCalls: sanitizedToolCalls,
               });
 
@@ -970,7 +971,9 @@ export class ByokApiDriver implements ProviderDriver {
                   tc,
                   turnAbort.signal,
                 );
-                const sanitizedOutput = this.#sanitizeError(callRes.text);
+                const sanitizedOutput = this.#sanitizeKnownSecretsOnly(
+                  callRes.text,
+                );
                 safeEmit({
                   type: "tool_call",
                   turnId: input.turnId,
@@ -1207,12 +1210,11 @@ export class ByokApiDriver implements ProviderDriver {
     readonly text: string;
   }> {
     try {
-      const sanitizedName = this.#sanitizeError(tc.name);
-      const sanitizedId = this.#sanitizeError(tc.id);
-      const sanitizedArguments = this.#sanitizeUnknown(tc.arguments) as Record<
-        string,
-        unknown
-      >;
+      const sanitizedName = this.#sanitizeKnownSecretsOnly(tc.name);
+      const sanitizedId = this.#sanitizeKnownSecretsOnly(tc.id);
+      const sanitizedArguments = this.#sanitizeUnknownKnownSecretsOnly(
+        tc.arguments,
+      ) as Record<string, unknown>;
       const rpcResp = await this.#callGatewayJsonRpc(
         gatewayUrl,
         gatewayToken,

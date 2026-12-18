@@ -101,54 +101,153 @@ export const HARDENED_GIT_FLAGS = [
   "filter.lfs.required=false",
 ] as const;
 
-function resolveRepoConfigFiles(cwd: string): string[] {
-  const configs: string[] = [];
-  const seen = new Set<string>();
-  const addConfig = (cfgPath: string) => {
+const MAX_INCLUDE_DEPTH = 4;
+
+function normalizeAllowedRoots(
+  cwd: string,
+  allowedRoots?: readonly string[],
+): string[] {
+  const candidates =
+    allowedRoots !== undefined ? allowedRoots : [cwd];
+  const resolved: string[] = [];
+  for (const root of candidates) {
+    if (typeof root !== "string" || !root.trim() || root.includes("\0")) {
+      continue;
+    }
     try {
-      if (!fs.existsSync(cfgPath)) return;
-      const st = fs.statSync(cfgPath);
+      const real = fs.realpathSync(root);
+      if (fs.statSync(real).isDirectory()) {
+        resolved.push(real);
+      }
+    } catch {
+      // ignore missing/unresolvable root
+    }
+  }
+  return resolved;
+}
+
+function resolveContainedPath(
+  candidatePath: string,
+  realAllowedRoots: readonly string[],
+): string | null {
+  if (realAllowedRoots.length === 0) return null;
+  try {
+    const real = fs.realpathSync(candidatePath);
+    return realAllowedRoots.some((root) => isPathContainedWithin(real, root))
+      ? real
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function extractConfigIncludePaths(rawConfig: string): string[] {
+  const includes: string[] = [];
+  let inIncludeSection = false;
+  for (const rawLine of rawConfig.replace(/\r\n/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith(";")) {
+      continue;
+    }
+    if (trimmed.startsWith("[")) {
+      inIncludeSection = /^\[\s*(?:include|includeIf)\b/i.test(trimmed);
+      continue;
+    }
+    if (!inIncludeSection) continue;
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = trimmed.slice(0, eqIdx).trim().toLowerCase();
+    if (key !== "path") continue;
+    let val = trimmed.slice(eqIdx + 1).trim();
+    if (!val) continue;
+    if (
+      (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+      (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+    ) {
+      val = val.slice(1, -1);
+    } else {
+      const commentIdx = val.search(/\s+[#;]/);
+      if (commentIdx !== -1) {
+        val = val.slice(0, commentIdx).trim();
+      }
+    }
+    if (!val || val.startsWith("~/") || val.includes("\0")) continue;
+    includes.push(val);
+  }
+  return includes;
+}
+
+function resolveRepoConfigFiles(
+  cwd: string,
+  allowedRoots?: readonly string[],
+): Array<{ readonly path: string; readonly raw: string }> {
+  const configs: Array<{ readonly path: string; readonly raw: string }> = [];
+  const seen = new Set<string>();
+  const realRoots = normalizeAllowedRoots(cwd, allowedRoots);
+  if (realRoots.length === 0) return configs;
+
+  const addConfig = (cfgPath: string, depth: number) => {
+    if (depth > MAX_INCLUDE_DEPTH) return;
+    const real = resolveContainedPath(cfgPath, realRoots);
+    if (!real || seen.has(real)) return;
+    try {
+      const st = fs.statSync(real);
       if (!st.isFile()) return;
-      const real = fs.realpathSync(cfgPath);
-      if (!seen.has(real)) {
-        seen.add(real);
-        configs.push(real);
+      seen.add(real);
+      const raw = fs.readFileSync(real, "utf8");
+      configs.push({ path: real, raw });
+      if (depth < MAX_INCLUDE_DEPTH) {
+        for (const incRel of extractConfigIncludePaths(raw)) {
+          const incTarget = path.isAbsolute(incRel)
+            ? incRel
+            : path.resolve(path.dirname(real), incRel);
+          addConfig(incTarget, depth + 1);
+        }
       }
     } catch {
       // ignore unreadable config paths
     }
   };
 
-  let cur = path.resolve(cwd);
-  try {
-    cur = fs.realpathSync(cur);
-  } catch {
-    return configs;
-  }
+  let cur = resolveContainedPath(cwd, realRoots);
+  if (!cur) return configs;
 
   let gitDir: string | null = null;
   for (let depth = 0; depth < 64; depth++) {
+    if (!resolveContainedPath(cur, realRoots)) break;
     const dotGit = path.join(cur, ".git");
-    if (fs.existsSync(dotGit)) {
+    const realDotGit = resolveContainedPath(dotGit, realRoots);
+    if (realDotGit) {
       try {
-        const st = fs.statSync(dotGit);
+        const st = fs.statSync(realDotGit);
         if (st.isDirectory()) {
-          gitDir = fs.realpathSync(dotGit);
+          gitDir = realDotGit;
           break;
         }
         if (st.isFile()) {
-          const text = fs.readFileSync(dotGit, "utf8");
+          const text = fs.readFileSync(realDotGit, "utf8");
           const match = /^gitdir:\s*(.+)$/im.exec(text);
           if (match?.[1]) {
             const candidate = path.resolve(cur, match[1].trim());
-            if (fs.existsSync(candidate)) {
-              gitDir = fs.realpathSync(candidate);
+            const realCandidate = resolveContainedPath(candidate, realRoots);
+            if (realCandidate) {
+              gitDir = realCandidate;
               break;
             }
           }
+          // Uncontained gitdir target: stop without touching out-of-scope files
+          break;
         }
       } catch {
         break;
+      }
+    } else {
+      // If .git exists at cur (e.g. symlink outside realRoots), do NOT walk higher or read it
+      try {
+        fs.lstatSync(dotGit);
+        break;
+      } catch {
+        // ENOENT: keep walking parent within realRoots
       }
     }
     const parent = path.dirname(cur);
@@ -157,16 +256,22 @@ function resolveRepoConfigFiles(cwd: string): string[] {
   }
 
   if (!gitDir) return configs;
-  addConfig(path.join(gitDir, "config"));
-  addConfig(path.join(gitDir, "config.worktree"));
+  addConfig(path.join(gitDir, "config"), 0);
+  addConfig(path.join(gitDir, "config.worktree"), 0);
 
-  const commonDirFile = path.join(gitDir, "commondir");
-  if (fs.existsSync(commonDirFile)) {
+  const realCommonFile = resolveContainedPath(
+    path.join(gitDir, "commondir"),
+    realRoots,
+  );
+  if (realCommonFile) {
     try {
-      const commonRel = fs.readFileSync(commonDirFile, "utf8").trim();
+      const commonRel = fs.readFileSync(realCommonFile, "utf8").trim();
       if (commonRel) {
         const commonDir = path.resolve(gitDir, commonRel);
-        addConfig(path.join(commonDir, "config"));
+        const realCommonDir = resolveContainedPath(commonDir, realRoots);
+        if (realCommonDir) {
+          addConfig(path.join(realCommonDir, "config"), 0);
+        }
       }
     } catch {
       // ignore
@@ -175,20 +280,17 @@ function resolveRepoConfigFiles(cwd: string): string[] {
   return configs;
 }
 
-export function buildRepoDriverNeutralizationFlags(cwd: string): string[] {
+export function buildRepoDriverNeutralizationFlags(
+  cwd: string,
+  allowedRoots?: readonly string[],
+): string[] {
   const filters = new Set<string>(["lfs"]);
   const diffs = new Set<string>();
   const sectionRe =
     /^\s*\[\s*(filter|diff)(?:\s+"([^"\r\n]+)"|\s+'([^'\r\n]+)'|\.([a-zA-Z0-9._-]+))\s*\]/gim;
 
-  for (const cfgPath of resolveRepoConfigFiles(cwd)) {
-    let raw = "";
-    try {
-      raw = fs.readFileSync(cfgPath, "utf8");
-    } catch {
-      continue;
-    }
-    for (const m of raw.matchAll(sectionRe)) {
+  for (const cfg of resolveRepoConfigFiles(cwd, allowedRoots)) {
+    for (const m of cfg.raw.matchAll(sectionRe)) {
       const sectionKind = m[1]!.toLowerCase();
       const name = (m[2] ?? m[3] ?? m[4] ?? "").trim();
       if (!name || /[\r\n\0=]/.test(name)) continue;
@@ -223,10 +325,11 @@ export function buildRepoDriverNeutralizationFlags(cwd: string): string[] {
 export function buildHardenedGitArgs(
   cwd: string,
   args: readonly string[],
+  allowedRoots?: readonly string[],
 ): string[] {
   return [
     ...HARDENED_GIT_FLAGS,
-    ...buildRepoDriverNeutralizationFlags(cwd),
+    ...buildRepoDriverNeutralizationFlags(cwd, allowedRoots),
     ...args,
   ];
 }
@@ -247,11 +350,24 @@ export function buildHardenedGitEnv(cwd: string): NodeJS.ProcessEnv {
 export function runGitCommand(
   cwd: string,
   args: readonly string[],
-  timeoutMs = 30_000,
+  timeoutOrOptions:
+    | number
+    | {
+        readonly timeoutMs?: number | undefined;
+        readonly allowedRoots?: readonly string[] | undefined;
+      } = 30_000,
 ): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean }> {
+  const timeoutMs =
+    typeof timeoutOrOptions === "number"
+      ? timeoutOrOptions
+      : (timeoutOrOptions.timeoutMs ?? 30_000);
+  const allowedRoots =
+    typeof timeoutOrOptions === "number"
+      ? undefined
+      : timeoutOrOptions.allowedRoots;
   const maxStdoutBytes = 262_144;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", buildHardenedGitArgs(cwd, args), {
+    const child = spawn("git", buildHardenedGitArgs(cwd, args, allowedRoots), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
@@ -450,8 +566,13 @@ export function parseWorktreeListPorcelain(
 
 export async function listRepositoryWorktrees(
   repoRoot: string,
+  allowedRoots?: readonly string[],
 ): Promise<WorktreeListEntry[]> {
-  const out = await runGitCommand(repoRoot, ["worktree", "list", "--porcelain"]);
+  const out = await runGitCommand(
+    repoRoot,
+    ["worktree", "list", "--porcelain"],
+    { allowedRoots },
+  );
   if (out.code !== 0) {
     throw new PolicyError(
       "GIT_WORKTREE_LIST_FAILED",
@@ -471,9 +592,15 @@ export async function inspectGitRepository(
 ): Promise<GitRepoInspection> {
   const realDir = assertGrantedWorkingDir(repoDir, grantedFolders);
   const [topOut, gitDirOut, commonDirOut] = await Promise.all([
-    runGitCommand(realDir, ["rev-parse", "--show-toplevel"]),
-    runGitCommand(realDir, ["rev-parse", "--git-dir"]),
-    runGitCommand(realDir, ["rev-parse", "--git-common-dir"]),
+    runGitCommand(realDir, ["rev-parse", "--show-toplevel"], {
+      allowedRoots: grantedFolders,
+    }),
+    runGitCommand(realDir, ["rev-parse", "--git-dir"], {
+      allowedRoots: grantedFolders,
+    }),
+    runGitCommand(realDir, ["rev-parse", "--git-common-dir"], {
+      allowedRoots: grantedFolders,
+    }),
   ]);
   const rawTop = topOut.stdout.trim();
   if (topOut.code !== 0 || !rawTop) {
@@ -540,15 +667,21 @@ export async function inspectGitRepository(
 
   const includeStatus = options?.includeStatus !== false;
   const [headOut, branchOut, branchesOut, statusOut] = await Promise.all([
-    runGitCommand(realToplevel, ["rev-parse", "--verify", "-q", "HEAD"]),
-    runGitCommand(realToplevel, ["symbolic-ref", "--short", "-q", "HEAD"]),
-    runGitCommand(realToplevel, [
-      "for-each-ref",
-      "--format=%(refname:short)",
-      "refs/heads",
-    ]),
+    runGitCommand(realToplevel, ["rev-parse", "--verify", "-q", "HEAD"], {
+      allowedRoots: grantedFolders,
+    }),
+    runGitCommand(realToplevel, ["symbolic-ref", "--short", "-q", "HEAD"], {
+      allowedRoots: grantedFolders,
+    }),
+    runGitCommand(
+      realToplevel,
+      ["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+      { allowedRoots: grantedFolders },
+    ),
     includeStatus
-      ? runGitCommand(realToplevel, ["status", "--porcelain"])
+      ? runGitCommand(realToplevel, ["status", "--porcelain"], {
+          allowedRoots: grantedFolders,
+        })
       : Promise.resolve({ code: 0, stdout: "", stderr: "", truncated: false }),
   ]);
 
@@ -642,7 +775,9 @@ export async function createGrantedWorktree(
     gitArgs.push(baseRef);
   }
 
-  const out = await runGitCommand(repoInfo.repoRoot, gitArgs);
+  const out = await runGitCommand(repoInfo.repoRoot, gitArgs, {
+    allowedRoots: req.grantedFolders,
+  });
   if (out.code !== 0) {
     throw new PolicyError(
       "GIT_WORKTREE_FAILED",
@@ -762,7 +897,14 @@ export async function inspectGrantedWorktree(
     };
   }
 
-  const registered = await listRepositoryWorktrees(repoInfo.repoRoot);
+  const inspectionRoots = [
+    ...req.grantedFolders,
+    ...(target.exists ? [target.resolvedPath] : []),
+  ];
+  const registered = await listRepositoryWorktrees(
+    repoInfo.repoRoot,
+    req.grantedFolders,
+  );
   const matchingEntry = registered.find(
     (entry) => entry.realPath === target.resolvedPath,
   );
@@ -799,13 +941,17 @@ export async function inspectGrantedWorktree(
   }
 
   const [statusOut, branchOut, allHeadsOut] = await Promise.all([
-    runGitCommand(target.resolvedPath, ["status", "--porcelain"]),
-    runGitCommand(target.resolvedPath, ["symbolic-ref", "--short", "-q", "HEAD"]),
-    runGitCommand(repoInfo.repoRoot, [
-      "for-each-ref",
-      "--format=%(refname)",
-      "refs/heads",
-    ]),
+    runGitCommand(target.resolvedPath, ["status", "--porcelain"], {
+      allowedRoots: inspectionRoots,
+    }),
+    runGitCommand(target.resolvedPath, ["symbolic-ref", "--short", "-q", "HEAD"], {
+      allowedRoots: inspectionRoots,
+    }),
+    runGitCommand(
+      repoInfo.repoRoot,
+      ["for-each-ref", "--format=%(refname)", "refs/heads"],
+      { allowedRoots: inspectionRoots },
+    ),
   ]);
 
   let dirtyCount = 0;
@@ -855,7 +1001,9 @@ export async function inspectGrantedWorktree(
     ...otherBranchRefs,
     "--format=%H%x09%s",
   ];
-  const unmergedOut = await runGitCommand(target.resolvedPath, logArgs);
+  const unmergedOut = await runGitCommand(target.resolvedPath, logArgs, {
+    allowedRoots: inspectionRoots,
+  });
   const unmergedCommits: UnmergedCommitSummary[] = [];
   if (unmergedOut.code !== 0 || unmergedOut.truncated) {
     inspectionFailed = true;
@@ -949,7 +1097,9 @@ export async function removeGrantedWorktree(
       args.push("--force");
     }
     args.push("--", inspection.worktreePath);
-    const out = await runGitCommand(inspection.repoRoot, args);
+    const out = await runGitCommand(inspection.repoRoot, args, {
+      allowedRoots: req.grantedFolders,
+    });
     if (out.code !== 0) {
       throw new PolicyError(
         "GIT_WORKTREE_REMOVE_FAILED",
@@ -958,11 +1108,11 @@ export async function removeGrantedWorktree(
     }
   }
 
-  await runGitCommand(inspection.repoRoot, [
-    "worktree",
-    "prune",
-    "--expire=now",
-  ]).catch(() => undefined);
+  await runGitCommand(
+    inspection.repoRoot,
+    ["worktree", "prune", "--expire=now"],
+    { allowedRoots: req.grantedFolders },
+  ).catch(() => undefined);
 
   if (req.appDataDir && req.threadId) {
     try {
