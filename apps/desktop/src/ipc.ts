@@ -71,6 +71,7 @@ export type DesktopCommandName =
   | "desktop_unpair_workspace"
   | "desktop_open_workspace_window"
   | "desktop_set_inline_workspace_view"
+  | "desktop_reload_inline_workspace_view"
   | "desktop_start_oauth_pairing"
   | "desktop_cancel_oauth_pairing"
   | "desktop_list_granted_folders"
@@ -275,6 +276,12 @@ export const desktopIpc = {
 
   setInlineWorkspaceView(input: SetInlineWorkspaceViewInput): Promise<void> {
     return invokeDesktop<void>("desktop_set_inline_workspace_view", { input });
+  },
+
+  reloadInlineWorkspaceView(workspaceId: string): Promise<void> {
+    return invokeDesktop<void>("desktop_reload_inline_workspace_view", {
+      workspaceId,
+    });
   },
 
   startOAuthPairing(
@@ -674,7 +681,8 @@ export const desktopIpc = {
       | "desktop://notification-clicked"
       | "desktop://tray-action"
       | "desktop://oauth-pairing-state"
-      | "desktop://workspace-apps",
+      | "desktop://workspace-apps"
+      | "desktop://reload-workspace",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};

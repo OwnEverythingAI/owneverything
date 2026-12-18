@@ -150,6 +150,7 @@ export function App() {
   const [showSearch, setShowSearch] = useState(false);
   const [appBounds, setAppBounds] = useState<InlineWebviewBounds | null>(null);
   const lastInlineSyncRef = useRef<LastInlineSyncState | null>(null);
+  const reloadShortcutAllowedRef = useRef(false);
 
   useEffect(() => {
     void cockpitStore.initialize();
@@ -251,6 +252,10 @@ export function App() {
           cockpitStore.applyWorkspaceAppsEvent(payload);
         },
       ),
+      desktopIpc.listen("desktop://reload-workspace", () => {
+        if (!active || !reloadShortcutAllowedRef.current) return;
+        void cockpitStore.reloadActiveWorkspaceView().catch(() => {});
+      }),
     ]).then((fns) => {
       if (!active) {
         for (const fn of fns) fn();
@@ -275,6 +280,17 @@ export function App() {
           }
           return !prev;
         });
+      } else if (
+        inTauri &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "r"
+      ) {
+        if (reloadShortcutAllowedRef.current) {
+          e.preventDefault();
+          void cockpitStore.reloadActiveWorkspaceView().catch(() => {});
+        }
       }
     };
     const onBeforeUnload = () => {
@@ -380,6 +396,11 @@ export function App() {
   const localRunning = isLocalWorkspaceRunning(state.localStatus);
   const overlayActive =
     showPairModal || showMoveToCloud || showSearch || workspaceMenuOpen;
+  reloadShortcutAllowedRef.current =
+    inTauri &&
+    state.activeInlineView === "app" &&
+    !overlayActive &&
+    state.oauthFlow === null;
 
   useEffect(() => {
     if (!inTauri) return;

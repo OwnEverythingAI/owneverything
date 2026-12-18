@@ -295,6 +295,7 @@ export interface CockpitTransport {
   ): Promise<void>;
   openLocalWorkspaceWindow(route?: WorkspaceRouteTarget): Promise<void>;
   setInlineWorkspaceView?: (input: SetInlineWorkspaceViewInput) => Promise<void>;
+  reloadInlineWorkspaceView?: (workspaceId: string) => Promise<void>;
   startOAuthPairing?: (
     input: StartOAuthPairingInput,
   ) => Promise<OAuthPairingStartResult>;
@@ -347,6 +348,8 @@ const defaultTransport: CockpitTransport = {
   openLocalWorkspaceWindow: (route) =>
     desktopIpc.openLocalWorkspaceWindow(route),
   setInlineWorkspaceView: (input) => desktopIpc.setInlineWorkspaceView(input),
+  reloadInlineWorkspaceView: (workspaceId) =>
+    desktopIpc.reloadInlineWorkspaceView(workspaceId),
   startOAuthPairing: (input) => desktopIpc.startOAuthPairing(input),
   cancelOAuthPairing: (flowId) => desktopIpc.cancelOAuthPairing(flowId),
   openExternalUrl: (url) => desktopIpc.openExternalUrl(url),
@@ -559,6 +562,59 @@ function extractErrorInfo(err: unknown): {
   return { message, errorCode };
 }
 
+export function selectInitialActiveWorkspaceId(params: {
+  readonly prevActiveWorkspaceId: string | null;
+  readonly orderedIds: readonly string[];
+  readonly connectionsById: Readonly<Record<string, WorkspaceConnection>>;
+  readonly workspacesById: Readonly<Record<string, WorkspaceSummary>>;
+  readonly localStatus: LocalModeStatus | null;
+}): string {
+  const {
+    prevActiveWorkspaceId,
+    orderedIds,
+    connectionsById,
+    workspacesById,
+    localStatus,
+  } = params;
+  const isRevoked = (id: string) => connectionsById[id]?.status === "revoked";
+  const hasPairedRecords = Object.keys(workspacesById).length > 0;
+  const hasActivePairing = (id: string) =>
+    id === "local" ||
+    Boolean(workspacesById[id]) ||
+    (!hasPairedRecords && connectionsById[id]?.status === "connected");
+  if (
+    prevActiveWorkspaceId &&
+    orderedIds.includes(prevActiveWorkspaceId) &&
+    !isRevoked(prevActiveWorkspaceId) &&
+    hasActivePairing(prevActiveWorkspaceId)
+  ) {
+    return prevActiveWorkspaceId;
+  }
+  const localRunning = Boolean(
+    localStatus?.nodeRunning && localStatus?.localOrigin,
+  );
+  const firstConnected = orderedIds.find((id) => {
+    if (isRevoked(id) || !hasActivePairing(id)) return false;
+    if (id === "local") {
+      return localRunning || connectionsById[id]?.status === "connected";
+    }
+    return (
+      connectionsById[id]?.status === "connected" ||
+      workspacesById[id]?.connected === true
+    );
+  });
+  if (firstConnected) return firstConnected;
+  const firstPaired = orderedIds.find(
+    (id) => id !== "local" && !isRevoked(id) && hasActivePairing(id),
+  );
+  if (firstPaired) return firstPaired;
+  if (orderedIds.includes("local") && !isRevoked("local")) {
+    return "local";
+  }
+  const firstNonRevoked = orderedIds.find((id) => !isRevoked(id));
+  return firstNonRevoked ?? "local";
+}
+
 export function createCockpitStore(
   transport: CockpitTransport = defaultTransport,
   options: CreateCockpitStoreOptions = {},
@@ -586,6 +642,8 @@ export function createCockpitStore(
   let oauthGeneration = 0;
   let oauthStartInFlight = false;
   const enabledAppsSeqByWorkspace = new Map<string, number>();
+  const attemptedEnabledAppsWhenConnected = new Set<string>();
+  const pendingRecoveryRetry = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1356,28 +1414,65 @@ export function createCockpitStore(
           workspaceId?: string;
           enabledApps?: readonly string[] | null;
           customModules?: readonly CustomModuleNavEntry[] | null;
+          attempted?: boolean;
+          connectionStatus?: WorkspaceConnection["status"] | null;
         }>("workspace.enabledApps", { workspaceId });
         if (enabledAppsSeqByWorkspace.get(workspaceId) !== reqSeq) {
           return;
         }
-        if (Array.isArray(res?.enabledApps)) {
-          const nextEnabled = res.enabledApps;
-          const nextCustom = Array.isArray(res.customModules)
+        if (res?.attempted === false) {
+          attemptedEnabledAppsWhenConnected.delete(workspaceId);
+          pendingRecoveryRetry.add(workspaceId);
+        } else {
+          pendingRecoveryRetry.delete(workspaceId);
+        }
+        const recoveredStatus = res?.connectionStatus ?? null;
+        const hasApps = Array.isArray(res?.enabledApps);
+        if (hasApps || recoveredStatus) {
+          const nextEnabled = hasApps ? res!.enabledApps! : null;
+          const nextCustom = Array.isArray(res?.customModules)
             ? res.customModules
             : [];
-          setState((prev) => ({
-            ...prev,
-            enabledAppsByWorkspace: {
-              ...prev.enabledAppsByWorkspace,
-              [workspaceId]: nextEnabled,
-            },
-            customModulesByWorkspace: {
-              ...prev.customModulesByWorkspace,
-              [workspaceId]: nextCustom,
-            },
-          }));
+          setState((prev) => {
+            const existingConn = prev.connectionsById[workspaceId];
+            const shouldUpdateConn =
+              Boolean(existingConn) &&
+              recoveredStatus !== null &&
+              existingConn!.status !== recoveredStatus;
+            if (!hasApps && !shouldUpdateConn) {
+              return prev;
+            }
+            return {
+              ...prev,
+              ...(shouldUpdateConn
+                ? {
+                    connectionsById: {
+                      ...prev.connectionsById,
+                      [workspaceId]: {
+                        ...existingConn!,
+                        status: recoveredStatus!,
+                      },
+                    },
+                  }
+                : {}),
+              ...(hasApps && nextEnabled
+                ? {
+                    enabledAppsByWorkspace: {
+                      ...prev.enabledAppsByWorkspace,
+                      [workspaceId]: nextEnabled,
+                    },
+                    customModulesByWorkspace: {
+                      ...prev.customModulesByWorkspace,
+                      [workspaceId]: nextCustom,
+                    },
+                  }
+                : {}),
+            };
+          });
         }
       } catch {
+        attemptedEnabledAppsWhenConnected.delete(workspaceId);
+        pendingRecoveryRetry.add(workspaceId);
         // Non-fatal: rail gracefully falls back to starter modules.
       }
     },
@@ -1437,8 +1532,27 @@ export function createCockpitStore(
 
     applySyncStateEvent(ev: WorkspaceSyncStateEvent) {
       let authRevoked = false;
+      let shouldRefreshEnabledApps = false;
+      if (!ev.connected) {
+        attemptedEnabledAppsWhenConnected.delete(ev.workspaceId);
+        pendingRecoveryRetry.delete(ev.workspaceId);
+      }
       setState((prev) => {
         const ws = prev.workspacesById[ev.workspaceId];
+        const wasConnected = ws?.connected === true;
+        const hasEnabledApps = Array.isArray(
+          prev.enabledAppsByWorkspace[ev.workspaceId],
+        );
+        if (
+          ev.connected &&
+          ((ws && !wasConnected) ||
+            pendingRecoveryRetry.has(ev.workspaceId) ||
+            (!hasEnabledApps &&
+              !attemptedEnabledAppsWhenConnected.has(ev.workspaceId) &&
+              (Boolean(ws) || ev.workspaceId === prev.activeWorkspaceId)))
+        ) {
+          shouldRefreshEnabledApps = true;
+        }
         if (!ws) return prev;
         if (
           !ev.connected &&
@@ -1462,6 +1576,11 @@ export function createCockpitStore(
       });
       if (authRevoked) {
         actions.clearSearch();
+      }
+      if (shouldRefreshEnabledApps) {
+        pendingRecoveryRetry.delete(ev.workspaceId);
+        attemptedEnabledAppsWhenConnected.add(ev.workspaceId);
+        void actions.refreshWorkspaceEnabledApps(ev.workspaceId);
       }
     },
 
@@ -1603,10 +1722,13 @@ export function createCockpitStore(
             ]),
           );
 
-          const activeWorkspaceId =
-            prev.activeWorkspaceId && orderedIds.includes(prev.activeWorkspaceId)
-              ? prev.activeWorkspaceId
-              : (orderedIds[0] ?? "local");
+          const activeWorkspaceId = selectInitialActiveWorkspaceId({
+            prevActiveWorkspaceId: prev.activeWorkspaceId,
+            orderedIds,
+            connectionsById,
+            workspacesById,
+            localStatus,
+          });
 
           return {
             ...prev,
@@ -1624,12 +1746,18 @@ export function createCockpitStore(
         ) {
           actions.clearSearch();
         }
+        if (state.activeWorkspaceId) {
+          void actions.refreshWorkspaceEnabledApps(state.activeWorkspaceId);
+        }
       });
     },
 
     async forceRefreshConnections(connectionId?: string): Promise<void> {
       if (!transport.isTauri()) return;
       const reqSeq = ++connectionsRequestSeq;
+      const initialActiveWs = state.activeWorkspaceId;
+      const initialSwitchSeq = workspaceSwitchSeq;
+      const reloadTargetWs = connectionId ?? initialActiveWs;
       await runOperation("refresh:connections", async () => {
         const [wsList, localStatus, connRes] = await Promise.all([
           transport.listWorkspaces().catch(() => [] as WorkspaceSummary[]),
@@ -1664,10 +1792,13 @@ export function createCockpitStore(
                 : []),
             ]),
           );
-          const activeWorkspaceId =
-            prev.activeWorkspaceId && orderedIds.includes(prev.activeWorkspaceId)
-              ? prev.activeWorkspaceId
-              : (orderedIds[0] ?? "local");
+          const activeWorkspaceId = selectInitialActiveWorkspaceId({
+            prevActiveWorkspaceId: prev.activeWorkspaceId,
+            orderedIds,
+            connectionsById,
+            workspacesById,
+            localStatus,
+          });
           return {
             ...prev,
             workspacesById,
@@ -1684,8 +1815,20 @@ export function createCockpitStore(
         ) {
           actions.clearSearch();
         }
-        if (state.activeWorkspaceId) {
-          void actions.refreshWorkspaceEnabledApps(state.activeWorkspaceId);
+        const appsTargetWs = connectionId ?? state.activeWorkspaceId;
+        if (appsTargetWs) {
+          pendingRecoveryRetry.delete(appsTargetWs);
+          attemptedEnabledAppsWhenConnected.delete(appsTargetWs);
+          void actions.refreshWorkspaceEnabledApps(appsTargetWs);
+        }
+        if (
+          reloadTargetWs &&
+          workspaceSwitchSeq === initialSwitchSeq &&
+          state.activeWorkspaceId === reloadTargetWs &&
+          state.activeInlineView === "app" &&
+          state.oauthFlow === null
+        ) {
+          void transport.reloadInlineWorkspaceView?.(reloadTargetWs).catch(() => {});
         }
       });
     },
@@ -3217,6 +3360,8 @@ export function createCockpitStore(
             [summary.id]: "home",
           },
         }));
+        pendingRecoveryRetry.delete(summary.id);
+        attemptedEnabledAppsWhenConnected.delete(summary.id);
         void actions.refreshWorkspaceEnabledApps(summary.id);
         await actions.refreshThreads(summary.id);
         await actions.refreshOperationalLists(summary.id);
@@ -3237,6 +3382,8 @@ export function createCockpitStore(
           workspaceId,
           (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1,
         );
+        pendingRecoveryRetry.delete(workspaceId);
+        attemptedEnabledAppsWhenConnected.delete(workspaceId);
         await transport.unpairWorkspace(workspaceId);
         setState((prev) => {
           const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
@@ -3320,6 +3467,18 @@ export function createCockpitStore(
     ): Promise<void> {
       if (!transport.setInlineWorkspaceView) return;
       await transport.setInlineWorkspaceView(input);
+    },
+
+    async reloadActiveWorkspaceView(): Promise<void> {
+      if (!transport.isTauri()) return;
+      if (state.activeInlineView !== "app" || state.oauthFlow !== null) return;
+      const wsId = state.activeWorkspaceId;
+      if (!wsId) return;
+      attemptedEnabledAppsWhenConnected.delete(wsId);
+      void actions.refreshWorkspaceEnabledApps(wsId);
+      if (transport.reloadInlineWorkspaceView) {
+        await transport.reloadInlineWorkspaceView(wsId);
+      }
     },
 
     clearPendingAppRoute(): void {
@@ -3460,6 +3619,8 @@ export function createCockpitStore(
           // A newer OAuth flow B is already active; reconcile the older committed
           // workspace into state without clobbering flow B or stealing focus.
           if (ws) {
+            pendingRecoveryRetry.delete(ws.id);
+            attemptedEnabledAppsWhenConnected.delete(ws.id);
             setState((prev) => ({
               ...prev,
               workspacesById: {
@@ -3477,6 +3638,10 @@ export function createCockpitStore(
         }
         oauthStartInFlight = false;
         const gen = oauthGeneration;
+        if (ws) {
+          pendingRecoveryRetry.delete(ws.id);
+          attemptedEnabledAppsWhenConnected.delete(ws.id);
+        }
         setState((prev) => ({
           ...prev,
           oauthFlow: null,

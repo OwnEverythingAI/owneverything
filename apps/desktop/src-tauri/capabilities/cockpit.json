@@ -12,6 +12,7 @@
     "allow-desktop-unpair-workspace",
     "allow-desktop-open-workspace-window",
     "allow-desktop-set-inline-workspace-view",
+    "allow-desktop-reload-inline-workspace-view",
     "allow-desktop-start-oauth-pairing",
     "allow-desktop-cancel-oauth-pairing",
     "allow-desktop-get-local-mode-status",

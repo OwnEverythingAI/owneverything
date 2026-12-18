@@ -16,6 +16,7 @@ import {
   createCockpitStore,
   getTotalAttentionCount,
   isAttentionThread,
+  selectInitialActiveWorkspaceId,
   type CockpitTransport,
 } from "./cockpitStore.ts";
 import type {
@@ -3450,6 +3451,694 @@ describe("cockpitStore", () => {
       } finally {
         storeWithSlowStart._disposeTimers();
       }
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("prefers a connected paired workspace over offline local mode on startup and refreshes enabledApps on sync reconnect", async () => {
+    const enabledAppsCalls: string[] = [];
+    const reloadCalls: string[] = [];
+    let appsResponse: readonly string[] | null = null;
+    const transport = makeMockTransport(
+      async (method, params) => {
+        if (method === "connection.list" || method === "connection.refresh") {
+          return {
+            connections: [
+              {
+                id: "local",
+                kind: "local",
+                name: "Local Mode",
+                baseUrl: "http://127.0.0.1:58000",
+                installationId: "inst_local",
+                memberId: "m_local",
+                memberRole: "owner",
+                generation: 1,
+                status: "offline",
+                updatedAt: "2026-12-18T00:00:00Z",
+              },
+              {
+                id: "ws_remote",
+                kind: "paired",
+                name: "Remote HQ",
+                baseUrl: "https://remote.example.com",
+                installationId: "inst_remote",
+                memberId: "m_remote",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+                updatedAt: "2026-12-18T00:00:00Z",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          const wsId = String((params as { workspaceId?: string })?.workspaceId ?? "");
+          enabledAppsCalls.push(wsId);
+          return {
+            workspaceId: wsId,
+            enabledApps: appsResponse,
+            customModules: [],
+          };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_remote",
+            name: "Remote HQ",
+            baseUrl: "https://remote.example.com",
+            hasToken: true,
+            connected: false,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+        getLocalModeStatus: async () => ({
+          mode: "paired",
+          initialized: true,
+          pgRunning: false,
+          pgPort: null,
+          localOrigin: null,
+          mcpUrl: null,
+          nodeRunning: false,
+          hasLocalKeys: true,
+          dataDir: "/tmp/oe-local",
+        }),
+        reloadInlineWorkspaceView: async (wsId) => {
+          reloadCalls.push(wsId);
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      // 1. Initial refreshConnections selects connected paired workspace over offline local
+      await store.refreshConnections();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_remote");
+      assert.deepEqual(enabledAppsCalls, ["ws_remote"]);
+      assert.equal(
+        store.getSnapshot().enabledAppsByWorkspace["ws_remote"],
+        undefined,
+      );
+
+      // 2. When sync_state transitions disconnected -> connected, enabledApps is refreshed
+      appsResponse = ["projects", "documents", "crm", "inbox", "studio"];
+      store.applySyncStateEvent({
+        workspaceId: "ws_remote",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:01:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(
+        store.getSnapshot().enabledAppsByWorkspace["ws_remote"],
+        ["projects", "documents", "crm", "inbox", "studio"],
+      );
+      assert.equal(enabledAppsCalls.length, 2);
+
+      // 3. Steady-state connected heartbeat does not spam workspace.enabledApps
+      store.applySyncStateEvent({
+        workspaceId: "ws_remote",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:02:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(enabledAppsCalls.length, 2);
+
+      // 4. Disconnect + reconnect (e.g. server upgrade) re-fetches enabledApps
+      appsResponse = ["projects", "documents", "crm", "inbox", "studio", "billing"];
+      store.applySyncStateEvent({
+        workspaceId: "ws_remote",
+        connected: false,
+        lastSyncAt: "2026-12-18T00:02:30Z",
+        lastError: "reconnecting",
+      });
+      store.applySyncStateEvent({
+        workspaceId: "ws_remote",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:03:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.deepEqual(
+        store.getSnapshot().enabledAppsByWorkspace["ws_remote"],
+        ["projects", "documents", "crm", "inbox", "studio", "billing"],
+      );
+      assert.equal(enabledAppsCalls.length, 3);
+
+      // 5. forceRefreshConnections & reloadActiveWorkspaceView reload the inline WebView only in app view
+      store.setInlineView("app");
+      await store.forceRefreshConnections();
+      assert.deepEqual(reloadCalls, ["ws_remote"]);
+      await store.reloadActiveWorkspaceView();
+      assert.deepEqual(reloadCalls, ["ws_remote", "ws_remote"]);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("does not spam workspace.enabledApps on legacy servers across connected sync heartbeats", async () => {
+    let calls = 0;
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_legacy",
+                kind: "paired",
+                name: "Legacy",
+                baseUrl: "https://legacy.example.com",
+                installationId: "inst_legacy",
+                memberId: "m_1",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+                updatedAt: "2026-12-18T00:00:00Z",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          calls += 1;
+          return { workspaceId: "ws_legacy", enabledApps: null, customModules: [] };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_legacy",
+            name: "Legacy",
+            baseUrl: "https://legacy.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+      },
+    );
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      assert.equal(calls, 1);
+      // First sync heartbeat attempts once if not yet tried, subsequent heartbeats do not spam
+      store.applySyncStateEvent({
+        workspaceId: "ws_legacy",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:01:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(calls, 2);
+      store.applySyncStateEvent({
+        workspaceId: "ws_legacy",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:02:00Z",
+        lastError: null,
+      });
+      store.applySyncStateEvent({
+        workspaceId: "ws_legacy",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:03:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(calls, 2);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("selectInitialActiveWorkspaceId preserves explicit choice and falls back cleanly", () => {
+    const connOfflineLocal: WorkspaceConnection = {
+      id: "local",
+      kind: "local",
+      name: "Local Mode",
+      baseUrl: "http://127.0.0.1:58000",
+      installationId: "i1",
+      memberId: "m1",
+      memberRole: "owner",
+      generation: 1,
+      status: "offline",
+    };
+    const connPaired: WorkspaceConnection = {
+      id: "ws_1",
+      kind: "paired",
+      name: "HQ",
+      baseUrl: "https://hq.example.com",
+      installationId: "i2",
+      memberId: "m2",
+      memberRole: "owner",
+      generation: 1,
+      status: "offline",
+    };
+    const wsPairedSummary: WorkspaceSummary = {
+      id: "ws_1",
+      name: "HQ",
+      baseUrl: "https://hq.example.com",
+      hasToken: true,
+      connected: false,
+      lastSyncAt: null,
+      lastError: null,
+    };
+    const connRevokedOld: WorkspaceConnection = {
+      id: "ws_old",
+      kind: "paired",
+      name: "Old Unpaired",
+      baseUrl: "https://old.example.com",
+      installationId: "i_old",
+      memberId: "m_old",
+      memberRole: "owner",
+      generation: 1,
+      status: "revoked",
+    };
+    // Preserves explicit previous selection
+    assert.equal(
+      selectInitialActiveWorkspaceId({
+        prevActiveWorkspaceId: "local",
+        orderedIds: ["local", "ws_1"],
+        connectionsById: { local: connOfflineLocal, ws_1: connPaired },
+        workspacesById: { ws_1: wsPairedSummary },
+        localStatus: null,
+      }),
+      "local",
+    );
+    // Skips revoked unpaired tombstone and picks current offline paired workspace over offline local
+    assert.equal(
+      selectInitialActiveWorkspaceId({
+        prevActiveWorkspaceId: null,
+        orderedIds: ["local", "ws_old", "ws_1"],
+        connectionsById: {
+          local: connOfflineLocal,
+          ws_old: connRevokedOld,
+          ws_1: connPaired,
+        },
+        workspacesById: { ws_1: wsPairedSummary },
+        localStatus: null,
+      }),
+      "ws_1",
+    );
+    // Falls back to local when only revoked unpaired tombstones remain
+    assert.equal(
+      selectInitialActiveWorkspaceId({
+        prevActiveWorkspaceId: null,
+        orderedIds: ["ws_old", "local"],
+        connectionsById: { local: connOfflineLocal, ws_old: connRevokedOld },
+        workspacesById: {},
+        localStatus: null,
+      }),
+      "local",
+    );
+    // Picks running local mode when local is actually running and first
+    assert.equal(
+      selectInitialActiveWorkspaceId({
+        prevActiveWorkspaceId: null,
+        orderedIds: ["local", "ws_1"],
+        connectionsById: { local: connOfflineLocal, ws_1: connPaired },
+        workspacesById: { ws_1: wsPairedSummary },
+        localStatus: {
+          mode: "local",
+          initialized: true,
+          pgRunning: true,
+          pgPort: 54321,
+          localOrigin: "http://127.0.0.1:58000",
+          mcpUrl: "http://127.0.0.1:58000/api/mcp",
+          nodeRunning: true,
+          hasLocalKeys: true,
+          dataDir: "/tmp/oe",
+        },
+      }),
+      "local",
+    );
+  });
+
+  it("does not reload a newly switched workspace or hidden view when forceRefreshConnections finishes late", async () => {
+    const reloadCalls: string[] = [];
+    let resolveDelayedRefresh!: (value: { connections: WorkspaceConnection[] }) => void;
+    const delayedRefreshPromise = new Promise<{
+      connections: WorkspaceConnection[];
+    }>((resolve) => {
+      resolveDelayedRefresh = resolve;
+    });
+    let refreshCount = 0;
+
+    const conns: WorkspaceConnection[] = [
+      {
+        id: "ws_a",
+        kind: "paired",
+        name: "Workspace A",
+        baseUrl: "https://a.example.com",
+        installationId: "i_a",
+        memberId: "m_a",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+      {
+        id: "ws_b",
+        kind: "paired",
+        name: "Workspace B",
+        baseUrl: "https://b.example.com",
+        installationId: "i_b",
+        memberId: "m_b",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+    ];
+
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return { connections: conns };
+        }
+        if (method === "connection.refresh") {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            return delayedRefreshPromise;
+          }
+          return { connections: conns };
+        }
+        if (method === "workspace.enabledApps") {
+          return { enabledApps: ["projects"], customModules: [] };
+        }
+        if (method === "thread.list") {
+          return { threads: [] };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_a",
+            name: "Workspace A",
+            baseUrl: "https://a.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+          {
+            id: "ws_b",
+            name: "Workspace B",
+            baseUrl: "https://b.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+        reloadInlineWorkspaceView: async (wsId) => {
+          reloadCalls.push(wsId);
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+
+      // Start forceRefreshConnections on A, then switch to B before A resolves.
+      const pendingRefresh = store.forceRefreshConnections();
+      await store.selectWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_b");
+
+      resolveDelayedRefresh({ connections: conns });
+      await pendingRefresh;
+      assert.deepEqual(reloadCalls, []);
+
+      // Settings/Threads view must not reload a hidden child WebView.
+      store.setInlineView("settings");
+      await store.forceRefreshConnections();
+      await store.reloadActiveWorkspaceView();
+      assert.deepEqual(reloadCalls, []);
+
+      // Returning to App view allows explicit reload on the current workspace B.
+      store.setInlineView("app");
+      await store.reloadActiveWorkspaceView();
+      assert.deepEqual(reloadCalls, ["ws_b"]);
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("unpairing the active workspace switches away from its revoked tombstone to a connected workspace", async () => {
+    let unpairedB = false;
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_a",
+                kind: "paired",
+                name: "Workspace A",
+                baseUrl: "https://a.example.com",
+                installationId: "i_a",
+                memberId: "m_a",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+              },
+              {
+                id: "ws_b",
+                kind: "paired",
+                name: "Workspace B",
+                baseUrl: "https://b.example.com",
+                installationId: "i_b",
+                memberId: "m_b",
+                memberRole: "owner",
+                generation: unpairedB ? 2 : 1,
+                status: unpairedB ? "revoked" : "connected",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          return { enabledApps: ["projects"], customModules: [] };
+        }
+        if (method === "thread.list") {
+          return { threads: [] };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () =>
+          unpairedB
+            ? [
+                {
+                  id: "ws_a",
+                  name: "Workspace A",
+                  baseUrl: "https://a.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+              ]
+            : [
+                {
+                  id: "ws_a",
+                  name: "Workspace A",
+                  baseUrl: "https://a.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+                {
+                  id: "ws_b",
+                  name: "Workspace B",
+                  baseUrl: "https://b.example.com",
+                  hasToken: true,
+                  connected: true,
+                  lastSyncAt: null,
+                  lastError: null,
+                },
+              ],
+        unpairWorkspace: async (wsId) => {
+          if (wsId === "ws_b") unpairedB = true;
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      await store.selectWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_b");
+
+      await store.unpairWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("retries enabledApps after a failed offline recovery and reconciles connectionsById status to connected", async () => {
+    let calls = 0;
+    let recovered = false;
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return {
+            connections: [
+              {
+                id: "ws_recover",
+                kind: "paired",
+                name: "Recover HQ",
+                baseUrl: "https://recover.example.com",
+                installationId: "i_rec",
+                memberId: "m_rec",
+                memberRole: "owner",
+                generation: 1,
+                status: "offline",
+              },
+            ],
+          };
+        }
+        if (method === "workspace.enabledApps") {
+          calls += 1;
+          if (!recovered) {
+            return {
+              workspaceId: "ws_recover",
+              enabledApps: null,
+              customModules: [],
+              attempted: false,
+              connectionStatus: "offline",
+            };
+          }
+          return {
+            workspaceId: "ws_recover",
+            enabledApps: ["projects", "documents", "crm", "inbox"],
+            customModules: [],
+            attempted: true,
+            connectionStatus: "connected",
+          };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_recover",
+            name: "Recover HQ",
+            baseUrl: "https://recover.example.com",
+            hasToken: true,
+            connected: false,
+            lastSyncAt: null,
+            lastError: "offline",
+          },
+        ],
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+      assert.equal(calls, 1);
+
+      // First connected event arrives while registry recovery still fails (attempted: false)
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:01:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 2);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+      assert.equal(
+        store.getSnapshot().enabledAppsByWorkspace["ws_recover"],
+        undefined,
+      );
+
+      // Registry recovers -> subsequent connected event retries, updates connectionsById AND enabledApps
+      recovered = true;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:02:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 3);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "connected",
+      );
+      assert.deepEqual(
+        store.getSnapshot().enabledAppsByWorkspace["ws_recover"],
+        ["projects", "documents", "crm", "inbox"],
+      );
+
+      // Subsequent steady-state heartbeats do not re-query
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:03:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 3);
+
+      // Even when enabledApps is ALREADY cached, a disconnect -> failed reconnect -> successful recovery
+      // retries once, reconciles connectionsById to connected, and updates cached apps.
+      recovered = false;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: false,
+        lastSyncAt: "2026-12-18T00:04:00Z",
+        lastError: "offline",
+      });
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:05:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 4);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+
+      recovered = true;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:06:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 5);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "connected",
+      );
+      // Steady-state heartbeat after recovery stays suppressed
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:07:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 5);
     } finally {
       store._disposeTimers();
     }

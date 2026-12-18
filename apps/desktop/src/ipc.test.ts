@@ -166,6 +166,7 @@ describe("Cockpit IPC isolation boundary", () => {
         route: { module: "projects", recordType: "task", recordId: "t_1" },
         bounds: { x: 48, y: 0, width: 960, height: 720 },
       });
+      await desktopIpc.reloadInlineWorkspaceView("ws_123");
       const oauthRes = await desktopIpc.startOAuthPairing({
         baseUrl: "https://workspace.example.com",
         name: "Northstar",
@@ -269,6 +270,7 @@ describe("Cockpit IPC isolation boundary", () => {
           "desktop_thread_rpc",
           "desktop_thread_rpc",
           "desktop_set_inline_workspace_view",
+          "desktop_reload_inline_workspace_view",
           "desktop_start_oauth_pairing",
           "desktop_cancel_oauth_pairing",
           "plugin:event|listen",
