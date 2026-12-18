@@ -989,4 +989,246 @@ describe("WorkspaceConnectionRegistry", () => {
       await store.close();
     }
   });
+
+  it("blocks refresh started DURING in-flight re-pairing (paired 401, local 200, local 401), guards setup failure, and clears local token on stop", async () => {
+    const dir = makeTempDir("oe-conn-during-repair-");
+    const store = await ThreadStore.open({ dbPath: path.join(dir, "threads.db") });
+
+    let aBehavior: "offline" | "defer_401" | "defer_200" = "offline";
+    let bDefer = false;
+    let setupDeferError = false;
+    let requestCount = 0;
+
+    const aGate: { release: (() => void) | null } = { release: null };
+    const bGate: { release: (() => void) | null } = { release: null };
+    const setupGate: { release: (() => void) | null } = { release: null };
+    let aStartedResolve: (() => void) | null = null;
+    let bStartedResolve: (() => void) | null = null;
+    let setupStartedResolve: (() => void) | null = null;
+
+    let aStarted = new Promise<void>((r) => {
+      aStartedResolve = r;
+    });
+    let bStarted = new Promise<void>((r) => {
+      bStartedResolve = r;
+    });
+    let setupStarted = new Promise<void>((r) => {
+      setupStartedResolve = r;
+    });
+
+    const server = await startTestServer(async (req, res) => {
+      requestCount += 1;
+      if (req.url === "/login" && req.method === "GET") {
+        if (setupDeferError) {
+          setupStartedResolve?.();
+          await new Promise<void>((r) => {
+            setupGate.release = r;
+          });
+          res.writeHead(503, { "Content-Type": "text/plain" });
+          res.end("unavailable");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end("<html><body>Sign in</body></html>");
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const auth = req.headers.authorization ?? "";
+        if (auth === "Bearer oe_user_b") {
+          if (bDefer) {
+            bStartedResolve?.();
+            await new Promise<void>((r) => {
+              bGate.release = r;
+            });
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                memberId: "mem-b",
+                role: "owner",
+                organizationId: "org-1",
+                tokenId: "tok-b",
+              },
+            }),
+          );
+          return;
+        }
+        if (aBehavior === "offline") {
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "offline" }));
+          return;
+        }
+        const behavior = aBehavior;
+        aStartedResolve?.();
+        await new Promise<void>((r) => {
+          aGate.release = r;
+        });
+        if (behavior === "defer_401") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "revoked" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-a",
+              role: "owner",
+              organizationId: "org-1",
+              tokenId: "tok-a",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const registry = new WorkspaceConnectionRegistry({ store });
+
+      // 1. Paired: re-pair B starts BEFORE refresh(A), B commits, delayed A returns 401 -> B stays connected!
+      await registry.connectPaired({
+        id: "ws-during",
+        name: "During",
+        baseUrl: server.baseUrl,
+        token: "oe_user_a",
+        installationId: "inst-d1",
+      });
+      assert.equal(registry.getConnection("ws-during")?.status, "offline");
+
+      bDefer = true;
+      aBehavior = "defer_401";
+      const pairB = registry.connectPaired({
+        id: "ws-during",
+        name: "During",
+        baseUrl: server.baseUrl,
+        token: "oe_user_b",
+        installationId: "inst-d1",
+      });
+      await bStarted;
+      const refreshA = registry.refreshConnection("ws-during");
+      await aStarted;
+
+      bGate.release?.();
+      await pairB;
+      assert.equal(registry.getConnection("ws-during")?.status, "connected");
+      assert.equal(registry.getToken("ws-during"), "oe_user_b");
+
+      aGate.release?.();
+      await refreshA;
+      assert.equal(registry.getConnection("ws-during")?.status, "connected");
+      assert.equal(registry.getConnection("ws-during")?.memberId, "mem-b");
+      assert.equal(registry.getToken("ws-during"), "oe_user_b");
+
+      // 2. Local: re-pair B starts BEFORE refresh(A), B commits, delayed A returns 200 -> B stays connected!
+      aBehavior = "offline";
+      bDefer = false;
+      await registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_a",
+        installationId: "inst-loc",
+      });
+      assert.equal(registry.getConnection("local")?.status, "offline");
+
+      aStarted = new Promise<void>((r) => {
+        aStartedResolve = r;
+      });
+      bStarted = new Promise<void>((r) => {
+        bStartedResolve = r;
+      });
+      bDefer = true;
+      aBehavior = "defer_200";
+      const localB = registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_b",
+        installationId: "inst-loc",
+      });
+      await bStarted;
+      const refreshLocal200 = registry.refreshConnection("local");
+      await aStarted;
+
+      bGate.release?.();
+      await localB;
+      assert.equal(registry.getConnection("local")?.memberId, "mem-b");
+      assert.equal(registry.getToken("local"), "oe_user_b");
+
+      aGate.release?.();
+      await refreshLocal200;
+      assert.equal(registry.getConnection("local")?.status, "connected");
+      assert.equal(registry.getConnection("local")?.memberId, "mem-b");
+      assert.equal(registry.getToken("local"), "oe_user_b");
+
+      // 3. Local: re-pair B starts BEFORE refresh(A), B commits, delayed A returns 401 -> B stays connected!
+      aBehavior = "offline";
+      bDefer = false;
+      await registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_a",
+        installationId: "inst-loc",
+      });
+      aStarted = new Promise<void>((r) => {
+        aStartedResolve = r;
+      });
+      bStarted = new Promise<void>((r) => {
+        bStartedResolve = r;
+      });
+      bDefer = true;
+      aBehavior = "defer_401";
+      const localB2 = registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_b",
+        installationId: "inst-loc",
+      });
+      await bStarted;
+      const refreshLocal401 = registry.refreshConnection("local");
+      await aStarted;
+
+      bGate.release?.();
+      await localB2;
+      aGate.release?.();
+      await refreshLocal401;
+      assert.equal(registry.getConnection("local")?.status, "connected");
+      assert.equal(registry.getConnection("local")?.memberId, "mem-b");
+      assert.equal(registry.getToken("local"), "oe_user_b");
+
+      // 4. Stale checkLocalSetupAvailable exception does not overwrite newer connected Local Mode B
+      setupDeferError = true;
+      bDefer = false;
+      setupStarted = new Promise<void>((r) => {
+        setupStartedResolve = r;
+      });
+      const oldSetupAttempt = registry.connectLocal({
+        baseUrl: server.baseUrl,
+        installationId: "inst-loc",
+      });
+      await setupStarted;
+      await registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_b",
+        installationId: "inst-loc",
+      });
+      assert.equal(registry.getConnection("local")?.status, "connected");
+      assert.equal(registry.getToken("local"), "oe_user_b");
+
+      setupGate.release?.();
+      await oldSetupAttempt;
+      assert.equal(registry.getConnection("local")?.status, "connected");
+      assert.equal(registry.getConnection("local")?.memberId, "mem-b");
+      assert.equal(registry.getToken("local"), "oe_user_b");
+
+      // 5. Explicit Local Mode stop clears in-memory token so refreshConnection makes zero HTTP requests
+      await registry.markOffline("local", { clearToken: true });
+      assert.equal(registry.getConnection("local")?.status, "offline");
+      assert.equal(registry.getToken("local"), null);
+      const beforeRefreshRequests = requestCount;
+      await registry.refreshConnection("local");
+      assert.equal(requestCount, beforeRefreshRequests);
+    } finally {
+      await server.close();
+      await store.close();
+    }
+  });
 });

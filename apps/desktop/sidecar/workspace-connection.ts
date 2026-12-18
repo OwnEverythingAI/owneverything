@@ -225,8 +225,19 @@ export class WorkspaceConnectionRegistry {
     return next;
   }
 
-  #isStaleSeq(connectionId: string, expectedSeq: number): boolean {
-    return this.#currentSeq(connectionId) !== expectedSeq;
+  #isStaleOp(
+    connectionId: string,
+    expectedSeq: number,
+    expectedEntry?: InternalConnectionEntry,
+  ): boolean {
+    if (this.#currentSeq(connectionId) !== expectedSeq) return true;
+    if (
+      expectedEntry !== undefined &&
+      this.#entries.get(connectionId) !== expectedEntry
+    ) {
+      return true;
+    }
+    return false;
   }
 
   #staleReturnRecord(
@@ -463,9 +474,13 @@ export class WorkspaceConnectionRegistry {
 
   async connectLocal(
     input: LocalBootstrapInput,
-    options?: { readonly expectedSeq?: number | undefined },
+    options?: {
+      readonly expectedSeq?: number | undefined;
+      readonly expectedEntry?: InternalConnectionEntry | undefined;
+    },
   ): Promise<WorkspaceConnectionRecord> {
     const mySeq = options?.expectedSeq ?? this.#bumpSeq("local");
+    const expectedEntry = options?.expectedEntry;
     const origin = normalizeWorkspaceOrigin(input.baseUrl);
     const name = input.name?.trim() || "Local Mode";
     const existing = this.#entries.get("local");
@@ -483,7 +498,7 @@ export class WorkspaceConnectionRegistry {
       status: "offline",
       updatedAt: new Date().toISOString(),
     });
-    if (this.#isStaleSeq("local", mySeq)) {
+    if (this.#isStaleOp("local", mySeq, expectedEntry)) {
       return this.#staleReturnRecord(
         "local",
         existing,
@@ -531,7 +546,7 @@ export class WorkspaceConnectionRegistry {
           lastErrorStatus = err.status;
           token = null;
         } else {
-          if (this.#isStaleSeq("local", mySeq)) {
+          if (this.#isStaleOp("local", mySeq, expectedEntry)) {
             return this.#staleReturnRecord(
               "local",
               existing,
@@ -586,12 +601,28 @@ export class WorkspaceConnectionRegistry {
     }
 
     if (!token) {
+      if (this.#isStaleOp("local", mySeq, expectedEntry)) {
+        return this.#staleReturnRecord(
+          "local",
+          existing,
+          persisted,
+          localFallback(),
+        );
+      }
       let setupAvailable = false;
       try {
         setupAvailable = await checkLocalSetupAvailable(origin, {
           fetchFn: this.#fetchFn,
         });
       } catch (err) {
+        if (this.#isStaleOp("local", mySeq, expectedEntry)) {
+          return this.#staleReturnRecord(
+            "local",
+            existing,
+            persisted,
+            localFallback(),
+          );
+        }
         const offlineRecord: WorkspaceConnectionRecord = {
           id: "local",
           kind: "local",
@@ -619,6 +650,15 @@ export class WorkspaceConnectionRegistry {
         return offlineRecord;
       }
 
+      if (this.#isStaleOp("local", mySeq, expectedEntry)) {
+        return this.#staleReturnRecord(
+          "local",
+          existing,
+          persisted,
+          localFallback(),
+        );
+      }
+
       if (setupAvailable && input.authSecret && input.authSecret.length >= 32) {
         const ownerEmail =
           input.ownerEmail?.trim().toLowerCase() || "local@owneverything.local";
@@ -638,6 +678,14 @@ export class WorkspaceConnectionRegistry {
             tokenName: "OwnEverything Desktop",
             fetchFn: this.#fetchFn,
           });
+          if (this.#isStaleOp("local", mySeq, expectedEntry)) {
+            return this.#staleReturnRecord(
+              "local",
+              existing,
+              persisted,
+              localFallback(),
+            );
+          }
           token = bootstrapped.personalToken;
           resolvedMemberId =
             bootstrapped.userId || resolvedMemberId || "local-owner";
@@ -649,6 +697,14 @@ export class WorkspaceConnectionRegistry {
             ownerEmail,
             ownerPassword,
           });
+          if (this.#isStaleOp("local", mySeq, expectedEntry)) {
+            return this.#staleReturnRecord(
+              "local",
+              existing,
+              persisted,
+              localFallback(),
+            );
+          }
 
           const client = new WorkspaceClient({
             workspaceId: "local",
@@ -678,7 +734,7 @@ export class WorkspaceConnectionRegistry {
       }
 
       if (!token) {
-        if (this.#isStaleSeq("local", mySeq)) {
+        if (this.#isStaleOp("local", mySeq, expectedEntry)) {
           return this.#staleReturnRecord(
             "local",
             existing,
@@ -724,7 +780,7 @@ export class WorkspaceConnectionRegistry {
       }
     }
 
-    if (this.#isStaleSeq("local", mySeq)) {
+    if (this.#isStaleOp("local", mySeq, expectedEntry)) {
       return this.#staleReturnRecord(
         "local",
         existing,
@@ -797,7 +853,10 @@ export class WorkspaceConnectionRegistry {
 
   async connectPaired(
     input: PairedConnectionInput,
-    options?: { readonly expectedSeq?: number | undefined },
+    options?: {
+      readonly expectedSeq?: number | undefined;
+      readonly expectedEntry?: InternalConnectionEntry | undefined;
+    },
   ): Promise<WorkspaceConnectionRecord> {
     const id = input.id.trim();
     if (!id || id === "local") {
@@ -810,6 +869,7 @@ export class WorkspaceConnectionRegistry {
     }
 
     const mySeq = options?.expectedSeq ?? this.#bumpSeq(id);
+    const expectedEntry = options?.expectedEntry;
     const tokenHash = sha256Hex(token);
     const existing = this.#entries.get(id);
     const persisted = existing?.record ?? (await this.#store?.getConnection(id)) ?? null;
@@ -826,7 +886,7 @@ export class WorkspaceConnectionRegistry {
       status: "revoked",
       updatedAt: new Date().toISOString(),
     });
-    if (this.#isStaleSeq(id, mySeq)) {
+    if (this.#isStaleOp(id, mySeq, expectedEntry)) {
       return this.#staleReturnRecord(id, existing, persisted, pairedFallback());
     }
     const installationId =
@@ -860,7 +920,7 @@ export class WorkspaceConnectionRegistry {
         err instanceof WorkspaceActionError &&
         isAuthRejectionStatus(err.status)
       ) {
-        if (this.#isStaleSeq(id, mySeq)) {
+        if (this.#isStaleOp(id, mySeq, expectedEntry)) {
           return this.#staleReturnRecord(
             id,
             existing,
@@ -920,7 +980,7 @@ export class WorkspaceConnectionRegistry {
       };
     }
 
-    if (this.#isStaleSeq(id, mySeq)) {
+    if (this.#isStaleOp(id, mySeq, expectedEntry)) {
       return this.#staleReturnRecord(id, existing, persisted, pairedFallback());
     }
     if (options?.expectedSeq !== undefined) {
@@ -1008,7 +1068,7 @@ export class WorkspaceConnectionRegistry {
     const mySeq = this.#bumpSeq(connectionId);
     const existing = this.#entries.get(connectionId);
     const persisted = existing?.record ?? (await this.#store?.getConnection(connectionId)) ?? null;
-    if (this.#isStaleSeq(connectionId, mySeq)) return;
+    if (this.#isStaleOp(connectionId, mySeq)) return;
     if (!existing && !persisted) return;
 
     const prevRecord = existing?.record ?? persisted!;
@@ -1040,12 +1100,13 @@ export class WorkspaceConnectionRegistry {
 
   async markOffline(
     connectionId: string,
+    options?: { readonly clearToken?: boolean | undefined },
   ): Promise<WorkspaceConnectionRecord | null> {
     const mySeq = this.#bumpSeq(connectionId);
     const existing = this.#entries.get(connectionId);
     const persisted =
       existing?.record ?? (await this.#store?.getConnection(connectionId)) ?? null;
-    if (this.#isStaleSeq(connectionId, mySeq)) {
+    if (this.#isStaleOp(connectionId, mySeq)) {
       return this.#entries.get(connectionId)?.record ?? null;
     }
     if (!existing && !persisted) return null;
@@ -1057,6 +1118,7 @@ export class WorkspaceConnectionRegistry {
     if (base.status === "revoked") {
       return base;
     }
+    const clearToken = options?.clearToken === true;
     const offlineRecord: WorkspaceConnectionRecord = {
       ...base,
       status: "offline",
@@ -1064,8 +1126,8 @@ export class WorkspaceConnectionRegistry {
     };
     this.#entries.set(connectionId, {
       record: offlineRecord,
-      token: existing?.token ?? null,
-      tokenHash: existing?.tokenHash ?? null,
+      token: clearToken ? null : (existing?.token ?? null),
+      tokenHash: clearToken ? null : (existing?.tokenHash ?? null),
       client: null,
     });
     await this.#persistRecord(offlineRecord);
@@ -1091,7 +1153,7 @@ export class WorkspaceConnectionRegistry {
           tokenId: entry.record.tokenId,
           memberId: entry.record.memberId,
         },
-        { expectedSeq },
+        { expectedSeq, expectedEntry: entry },
       );
       return this.#entries.get(connectionId)?.record ?? null;
     }
@@ -1106,7 +1168,7 @@ export class WorkspaceConnectionRegistry {
         memberRole: entry.record.memberRole,
         tokenId: entry.record.tokenId,
       },
-      { expectedSeq },
+      { expectedSeq, expectedEntry: entry },
     );
     return this.#entries.get(connectionId)?.record ?? null;
   }
