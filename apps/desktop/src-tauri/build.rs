@@ -21,6 +21,9 @@ fn main() {
             "desktop_set_provider_overrides",
             "desktop_open_external_url",
             "desktop_thread_rpc",
+            "desktop_get_notification_prefs",
+            "desktop_set_notification_prefs",
+            "desktop_set_attention_badge",
         ]),
     );
     tauri_build::try_build(attributes).expect("failed to run tauri-build");

@@ -26,6 +26,9 @@
     "allow-desktop-list-runs",
     "allow-desktop-set-provider-overrides",
     "allow-desktop-open-external-url",
-    "allow-desktop-thread-rpc"
+    "allow-desktop-thread-rpc",
+    "allow-desktop-get-notification-prefs",
+    "allow-desktop-set-notification-prefs",
+    "allow-desktop-set-attention-badge"
   ]
 }

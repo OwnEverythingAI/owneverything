@@ -24,6 +24,9 @@ pub const REGISTERED_COMMANDS: &[&str] = &[
     "desktop_set_provider_overrides",
     "desktop_open_external_url",
     "desktop_thread_rpc",
+    "desktop_get_notification_prefs",
+    "desktop_set_notification_prefs",
+    "desktop_set_attention_badge",
 ];
 
 pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
@@ -58,6 +61,10 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "deviceGrant.list",
     "deviceGrant.grant",
     "deviceGrant.revoke",
+    "automation.trigger",
+    "automation.pause",
+    "automation.resume",
+    "automation.runs",
     "sidecar.retry",
 ];
 
@@ -615,6 +622,10 @@ mod tests {
             "deviceGrant.list",
             "deviceGrant.grant",
             "deviceGrant.revoke",
+            "automation.trigger",
+            "automation.pause",
+            "automation.resume",
+            "automation.runs",
             "sidecar.retry",
         ] {
             assert_eq!(validate_thread_rpc_method(allowed).unwrap(), allowed);

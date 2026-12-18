@@ -2598,4 +2598,80 @@ rl.on("line", (line) => {
         sup.shutdown().await;
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwards_thread_notification_events_to_on_event_callback() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+
+        let base = temp_dir("thread-notif-event");
+        let script = base.join("notif-sidecar.mjs");
+        fs::write(
+            &script,
+            r#"
+import readline from "node:readline";
+process.stdout.write(JSON.stringify({ type: "ready", protocolVersion: 1, pid: process.pid, capabilities: [] }) + "\n");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    return;
+  }
+  if (msg.method === "thread.list") {
+    process.stdout.write(JSON.stringify({
+      type: "event",
+      event: "thread_notification",
+      payload: {
+        kind: "completed",
+        workspaceId: "ws-1",
+        workspaceName: "Alpha",
+        threadId: "thread-99",
+        title: "Daily Digest",
+        body: "Completed 3 items"
+      }
+    }) + "\n");
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { threads: [] } }) + "\n");
+    return;
+  }
+  if (msg.method === "shutdown") {
+    process.stdout.write(JSON.stringify({ type: "response", id: msg.id, ok: true, result: { ok: true } }) + "\n");
+    process.exit(0);
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let captured: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_cb = Arc::clone(&captured);
+        let sup = SidecarSupervisor::new(
+            script,
+            Arc::new(move |ev, payload| {
+                captured_cb.lock().unwrap().push((ev, payload));
+            }),
+        );
+
+        sup.send_thread_rpc("thread.list", serde_json::json!({}), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let events = captured.lock().unwrap().clone();
+        assert!(events.iter().any(|(ev, payload)| {
+            ev == "thread_notification"
+                && payload["kind"] == "completed"
+                && payload["threadId"] == "thread-99"
+                && payload["workspaceId"] == "ws-1"
+        }));
+
+        sup.shutdown().await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }
