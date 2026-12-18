@@ -1,189 +1,232 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { after, before, test } from "node:test";
+import { randomBytes, randomUUID } from "node:crypto";
+import { test } from "node:test";
 import { eq } from "drizzle-orm";
-import { setMembership } from "./admin.ts";
-import { createAuth, type AuthConfig } from "./index.ts";
+import { createDb, migrateCore } from "../db/index.ts";
+import { issuePersonalTokenForOAuth } from "../workspace/personal-tokens.ts";
+import { personalMcpTokens } from "../workspace/personal-token-schema.ts";
+import { createAuth, memberships, user } from "./index.ts";
 import {
   DESKTOP_HANDOFF_MAX_TTL_SECONDS,
+  computeDesktopHandoffChallenge,
+  redeemDesktopHandoff,
   sanitizeDesktopRedirectPath,
   signDesktopHandoffToken,
+  signOAuthReturnCookie,
   verifyDesktopHandoffToken,
+  verifyDesktopHandoffVerifier,
+  verifyOAuthReturnCookie,
 } from "./desktop-handoff.ts";
-import { user } from "./schema.ts";
-import { createDb, migrateCore, type Db } from "../db/index.ts";
-import {
-  newPersonalTokenSecret,
-  personalTokenHash,
-} from "../workspace/personal-tokens.ts";
-import { personalMcpTokens } from "../workspace/personal-token-schema.ts";
 
-const TEST_CONFIG: Pick<AuthConfig, "secret" | "organizationId" | "baseURL"> = {
-  secret: "test-secret-0123456789abcdef0123456789abcdef",
-  organizationId: "org-desktop-handoff-unit",
-  baseURL: "https://workspace.example.test",
+const TEST_CONFIG = {
+  mode: "local" as const,
+  baseURL: "https://workspace.example",
+  secret: "s".repeat(48),
+  organizationId: "org_desktop_handoff_test",
 };
 
-test("signDesktopHandoffToken and verifyDesktopHandoffToken enforce aud, org, ttl, and tamper resistance", () => {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const claims = {
+const SAMPLE_VERIFIER = "v".repeat(43);
+const SAMPLE_CHALLENGE = computeDesktopHandoffChallenge(SAMPLE_VERIFIER);
+
+function flipFirstSignatureBit(token: string): string {
+  const [payload, signature] = token.split(".");
+  assert.ok(payload && signature);
+  const sigBytes = Buffer.from(signature, "base64url");
+  assert.ok(sigBytes.length > 0);
+  sigBytes[0] = sigBytes[0]! ^ 0x01;
+  return `${payload}.${sigBytes.toString("base64url")}`;
+}
+
+test("signDesktopHandoffToken and verifyDesktopHandoffToken enforce aud, org, ttl, challenge, and deterministic tamper resistance", () => {
+  const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const iat = Math.floor(nowMs / 1000);
+  const token = signDesktopHandoffToken(TEST_CONFIG, {
     aud: TEST_CONFIG.baseURL,
-    sub: "user-1",
-    tid: "tok-1",
-    jti: randomUUID(),
-    iat: nowSec,
-    exp: nowSec + DESKTOP_HANDOFF_MAX_TTL_SECONDS,
-  };
-  const token = signDesktopHandoffToken(TEST_CONFIG, claims);
-
-  const verified = verifyDesktopHandoffToken(
-    TEST_CONFIG,
-    token,
-    (nowSec + 10) * 1000,
-  );
-  assert.ok(verified);
-  assert.equal(verified.sub, "user-1");
-  assert.equal(verified.tid, "tok-1");
-  assert.equal(verified.aud, TEST_CONFIG.baseURL);
-
-  // Tampered signature rejected
-  assert.equal(
-    verifyDesktopHandoffToken(
-      TEST_CONFIG,
-      `${token.slice(0, -2)}aa`,
-      (nowSec + 10) * 1000,
-    ),
-    null,
-  );
-
-  // Different organization rejected (key derivation binds organizationId)
-  assert.equal(
-    verifyDesktopHandoffToken(
-      { ...TEST_CONFIG, organizationId: "org-other" },
-      token,
-      (nowSec + 10) * 1000,
-    ),
-    null,
-  );
-
-  // Different audience / baseURL rejected
-  assert.equal(
-    verifyDesktopHandoffToken(
-      { ...TEST_CONFIG, baseURL: "https://other.example.test" },
-      token,
-      (nowSec + 10) * 1000,
-    ),
-    null,
-  );
-
-  // Expired rejected
-  assert.equal(
-    verifyDesktopHandoffToken(
-      TEST_CONFIG,
-      token,
-      (nowSec + DESKTOP_HANDOFF_MAX_TTL_SECONDS + 1) * 1000,
-    ),
-    null,
-  );
-
-  // Overlong TTL (> 60s) rejected even while not expired
-  const tooLong = signDesktopHandoffToken(TEST_CONFIG, {
-    ...claims,
-    exp: nowSec + DESKTOP_HANDOFF_MAX_TTL_SECONDS + 30,
+    sub: "user_1",
+    tid: "tok_1",
+    ch: SAMPLE_CHALLENGE,
+    jti: "jti_1234567890abcdef",
+    iat,
+    exp: iat + 60,
   });
+
+  const claims = verifyDesktopHandoffToken(TEST_CONFIG, token, nowMs + 10_000);
+  assert.ok(claims);
+  assert.equal(claims.sub, "user_1");
+  assert.equal(claims.tid, "tok_1");
+  assert.equal(claims.ch, SAMPLE_CHALLENGE);
+  assert.equal(verifyDesktopHandoffVerifier(claims.ch, SAMPLE_VERIFIER), true);
+  assert.equal(verifyDesktopHandoffVerifier(claims.ch, "w".repeat(43)), false);
+
+  // Deterministic bit-flip on decoded signature bytes is guaranteed to fail verification
   assert.equal(
-    verifyDesktopHandoffToken(TEST_CONFIG, tooLong, (nowSec + 1) * 1000),
+    verifyDesktopHandoffToken(TEST_CONFIG, flipFirstSignatureBit(token), nowMs),
     null,
   );
+
+  // Wrong organization fails
+  assert.equal(
+    verifyDesktopHandoffToken(
+      { ...TEST_CONFIG, organizationId: "org_other" },
+      token,
+      nowMs,
+    ),
+    null,
+  );
+
+  // Wrong baseURL / aud fails
+  assert.equal(
+    verifyDesktopHandoffToken(
+      { ...TEST_CONFIG, baseURL: "https://other.example" },
+      token,
+      nowMs,
+    ),
+    null,
+  );
+
+  // Expired token fails
+  assert.equal(
+    verifyDesktopHandoffToken(TEST_CONFIG, token, nowMs + 61_000),
+    null,
+  );
+
+  // Over-long TTL (> 60s) fails even before expiry
+  const longLived = signDesktopHandoffToken(TEST_CONFIG, {
+    aud: TEST_CONFIG.baseURL,
+    sub: "user_1",
+    tid: "tok_1",
+    ch: SAMPLE_CHALLENGE,
+    jti: "jti_long_lived_123456",
+    iat,
+    exp: iat + DESKTOP_HANDOFF_MAX_TTL_SECONDS + 1,
+  });
+  assert.equal(verifyDesktopHandoffToken(TEST_CONFIG, longLived, nowMs), null);
 });
 
-test("sanitizeDesktopRedirectPath allows only safe same-origin workspace paths", () => {
+test("sanitizeDesktopRedirectPath canonicalizes paths and allows only safe same-origin workspace paths", () => {
+  assert.equal(sanitizeDesktopRedirectPath(undefined), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/"), "/");
   assert.equal(sanitizeDesktopRedirectPath("/projects"), "/projects");
   assert.equal(
-    sanitizeDesktopRedirectPath("/projects?recordType=task&recordId=123"),
-    "/projects?recordType=task&recordId=123",
+    sanitizeDesktopRedirectPath("/documents?documentId=doc_1"),
+    "/documents?documentId=doc_1",
   );
-  assert.equal(sanitizeDesktopRedirectPath(undefined), "/");
-  assert.equal(sanitizeDesktopRedirectPath(""), "/");
-  assert.equal(sanitizeDesktopRedirectPath("https://evil.example"), "/");
-  assert.equal(sanitizeDesktopRedirectPath("//evil.example/phish"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/projects/../crm"), "/crm");
+  // Rejects external, protocol-relative, backslash, control chars, and auth loops (even via ..)
+  assert.equal(sanitizeDesktopRedirectPath("https://evil.example/"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("//evil.example/"), "/");
   assert.equal(sanitizeDesktopRedirectPath("/\\evil.example"), "/");
-  assert.equal(sanitizeDesktopRedirectPath("/api/auth/desktop/handoff"), "/");
   assert.equal(sanitizeDesktopRedirectPath("/login"), "/");
-  assert.equal(sanitizeDesktopRedirectPath("/projects\r\nX-Injected: 1"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/login?returnTo=/"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/projects/../login"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/api/auth/desktop/handoff"), "/");
+  assert.equal(sanitizeDesktopRedirectPath("/projects/../api/auth/sign-out"), "/");
 });
 
-const dbUrl = process.env["DATABASE_URL"];
-const skipDb = dbUrl ? false : "DATABASE_URL not set";
-let db: Db;
-let closeDb: (() => Promise<void>) | undefined;
-
-before(async () => {
-  if (!dbUrl) return;
-  ({ db, close: closeDb } = createDb(dbUrl));
-  await migrateCore(db);
+test("signOAuthReturnCookie and verifyOAuthReturnCookie strictly preserve /api/mcp/oauth/authorize return paths", () => {
+  const nowMs = Date.UTC(2026, 11, 18, 12, 0, 0);
+  const validPath =
+    "/api/mcp/oauth/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Foauth%2Fcallback";
+  const cookie = signOAuthReturnCookie(TEST_CONFIG, validPath, nowMs);
+  assert.ok(cookie);
+  assert.equal(
+    verifyOAuthReturnCookie(TEST_CONFIG, cookie, nowMs + 60_000),
+    validPath,
+  );
+  // Expired, tampered, or wrong org fails
+  assert.equal(
+    verifyOAuthReturnCookie(TEST_CONFIG, cookie, nowMs + 601_000),
+    null,
+  );
+  assert.equal(
+    verifyOAuthReturnCookie(TEST_CONFIG, flipFirstSignatureBit(cookie), nowMs),
+    null,
+  );
+  assert.equal(
+    verifyOAuthReturnCookie(
+      { ...TEST_CONFIG, organizationId: "org_other" },
+      cookie,
+      nowMs,
+    ),
+    null,
+  );
+  // Non-authorize paths are refused on sign
+  assert.equal(signOAuthReturnCookie(TEST_CONFIG, "/projects", nowMs), null);
+  assert.equal(signOAuthReturnCookie(TEST_CONFIG, "https://evil.example", nowMs), null);
 });
 
-after(async () => {
-  await closeDb?.();
-});
+const databaseUrl = process.env["DATABASE_URL"];
 
 test(
-  "desktop handoff plugin mints 60s single-use token from oe_user_, serves nonced HTML, exchanges once, and rejects replays/revoked tokens",
-  { skip: skipDb },
-  async () => {
-    const organizationId = `desktop-handoff-${randomUUID()}`;
-    const baseURL = "https://workspace.example.test";
-    const config: AuthConfig = {
-      mode: "local",
+  "desktop handoff plugin blocks oe_user_ session minting, enforces WebView verifier + post-lock expiry, and returns enabledApps + customModules",
+  { skip: !databaseUrl && "DATABASE_URL not set" },
+  async (t) => {
+    const { db, close } = createDb(databaseUrl!);
+    t.after(() => close());
+    await migrateCore(db);
+
+    const orgId = `org_dh_${randomUUID().slice(0, 8)}`;
+    const userId = `usr_dh_${randomUUID().slice(0, 8)}`;
+    const baseURL = "https://workspace.example";
+    const config = {
+      mode: "local" as const,
       baseURL,
-      secret: "db-test-secret-0123456789abcdef0123456789abcdef",
-      organizationId,
+      secret: randomBytes(32).toString("hex"),
+      organizationId: orgId,
     };
-    const auth = createAuth(db, config);
-    const userId = randomUUID();
+
     const now = new Date();
     await db.insert(user).values({
       id: userId,
-      name: "Desktop User",
-      email: `${userId}@example.test`,
+      name: "Desktop Member",
+      email: `${userId}@example.com`,
+      emailVerified: true,
       createdAt: now,
       updatedAt: now,
     });
-    await setMembership(db, organizationId, userId, "owner");
-
-    const secret = newPersonalTokenSecret();
-    const tokenId = randomUUID();
-    await db.insert(personalMcpTokens).values({
-      id: tokenId,
-      organizationId,
+    await db.insert(memberships).values({
+      organizationId: orgId,
       userId,
-      name: "Desktop OAuth",
-      authMethod: "oauth",
-      secretHash: personalTokenHash(secret),
-      createdAt: now,
+      role: "owner",
     });
 
-    // Rejects missing / non-oe_user_ bearer tokens
-    const unauth = await auth.handler(
-      new Request(`${baseURL}/api/auth/desktop/handoff`, { method: "POST" }),
+    const { token: personalTokenRow, secret } = await issuePersonalTokenForOAuth(
+      db,
+      {
+        organizationId: orgId,
+        userId,
+        name: "Desktop Test Token",
+        clientId: "desktop_test_client",
+      },
     );
-    assert.equal(unauth.status, 401);
+    const tokenId = personalTokenRow.id;
 
-    const agentAttempt = await auth.handler(
+    const auth = createAuth(db, config);
+
+    // POST /api/auth/desktop/handoff must NOT exist (oe_user_ tokens cannot mint browser sessions!)
+    const mintAttempt = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/handoff`, {
         method: "POST",
-        headers: { authorization: "Bearer oe_agent_notallowed" },
+        headers: { authorization: `Bearer ${secret}` },
       }),
     );
-    assert.equal(agentAttempt.status, 401);
+    assert.equal(mintAttempt.status, 404);
 
-    // GET /api/auth/desktop/apps returns enabledApps for live oe_user_ and rejects unauthenticated requests
+    // GET /api/auth/desktop/apps rejects unauthenticated and oe_agent_ tokens
     const appsUnauth = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/apps`, { method: "GET" }),
     );
     assert.equal(appsUnauth.status, 401);
 
+    const appsAgent = await auth.handler(
+      new Request(`${baseURL}/api/auth/desktop/apps`, {
+        method: "GET",
+        headers: { authorization: "Bearer oe_agent_notallowed" },
+      }),
+    );
+    assert.equal(appsAgent.status, 401);
+
+    // GET /api/auth/desktop/apps returns enabledApps + customModules for live oe_user_
     const appsRes = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/apps`, {
         method: "GET",
@@ -191,30 +234,15 @@ test(
       }),
     );
     assert.equal(appsRes.status, 200);
-    const appsPayload = (await appsRes.json()) as { enabledApps: string[] };
+    const appsPayload = (await appsRes.json()) as {
+      enabledApps: string[];
+      customModules: Array<{ slug: string; title: string }>;
+    };
     assert.ok(Array.isArray(appsPayload.enabledApps));
     assert.ok(appsPayload.enabledApps.includes("projects"));
+    assert.ok(Array.isArray(appsPayload.customModules));
 
-    // Mints handoff token + enabledApps for live oe_user_
-    const mintRes = await auth.handler(
-      new Request(`${baseURL}/api/auth/desktop/handoff`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${secret}` },
-      }),
-    );
-    assert.equal(mintRes.status, 200);
-    const minted = (await mintRes.json()) as {
-      token: string;
-      exchangeUrl: string;
-      expiresInSeconds: number;
-      enabledApps: string[];
-    };
-    assert.equal(minted.exchangeUrl, `${baseURL}/api/auth/desktop/handoff`);
-    assert.equal(minted.expiresInSeconds, 60);
-    assert.ok(Array.isArray(minted.enabledApps));
-    assert.ok(minted.enabledApps.includes("projects"));
-
-    // GET /api/auth/desktop/handoff serves nonced CSP HTML
+    // GET /api/auth/desktop/handoff serves nonced CSP HTML that waits for __oeCompleteDesktopHandoff (no auto-POST)
     const pageRes = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/handoff`, { method: "GET" }),
     );
@@ -226,7 +254,21 @@ test(
     );
     assert.equal(pageRes.headers.get("x-frame-options"), "DENY");
     const html = await pageRes.text();
-    assert.ok(html.includes("/api/auth/desktop/exchange"));
+    assert.ok(html.includes("__oeCompleteDesktopHandoff"));
+
+    // Mint a challenge-bound handoff token (as OAuth desktop_session exchange does)
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = computeDesktopHandoffChallenge(verifier);
+    const iat = Math.floor(Date.now() / 1000);
+    const handoffToken = signDesktopHandoffToken(config, {
+      aud: baseURL,
+      sub: userId,
+      tid: tokenId,
+      ch: challenge,
+      jti: randomUUID(),
+      iat,
+      exp: iat + 60,
+    });
 
     // Exchange refuses untrusted Origin
     const badOrigin = await auth.handler(
@@ -236,12 +278,33 @@ test(
           origin: "https://evil.example",
           "content-type": "application/json",
         },
-        body: JSON.stringify({ token: minted.token, next: "/projects" }),
+        body: JSON.stringify({
+          token: handoffToken,
+          verifier,
+          next: "/projects",
+        }),
       }),
     );
     assert.equal(badOrigin.status, 403);
 
-    // Exchange succeeds once and sets session cookie
+    // Exchange refuses wrong WebView verifier (blocks Login CSRF)
+    const wrongVerifier = await auth.handler(
+      new Request(`${baseURL}/api/auth/desktop/exchange`, {
+        method: "POST",
+        headers: {
+          origin: baseURL,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          token: handoffToken,
+          verifier: "z".repeat(43),
+          next: "/projects",
+        }),
+      }),
+    );
+    assert.equal(wrongVerifier.status, 401);
+
+    // Exchange succeeds once with valid verifier and sets session cookie
     const exchangeRes = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/exchange`, {
         method: "POST",
@@ -249,7 +312,11 @@ test(
           origin: baseURL,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ token: minted.token, next: "/projects" }),
+        body: JSON.stringify({
+          token: handoffToken,
+          verifier,
+          next: "/projects",
+        }),
       }),
     );
     assert.equal(exchangeRes.status, 200);
@@ -258,7 +325,7 @@ test(
     const cookie = exchangeRes.headers.get("set-cookie");
     assert.ok(cookie && cookie.includes("better-auth.session_token"));
 
-    // Replay of the same handoff token fails closed (401)
+    // Replay fails closed (401)
     const replay = await auth.handler(
       new Request(`${baseURL}/api/auth/desktop/exchange`, {
         method: "POST",
@@ -266,20 +333,46 @@ test(
           origin: baseURL,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ token: minted.token, next: "/projects" }),
+        body: JSON.stringify({
+          token: handoffToken,
+          verifier,
+          next: "/projects",
+        }),
       }),
     );
     assert.equal(replay.status, 401);
 
-    // Mint a second token, revoke the Personal AI token before exchange -> rejected
-    const mint2Res = await auth.handler(
-      new Request(`${baseURL}/api/auth/desktop/handoff`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${secret}` },
-      }),
+    // Post-lock expiry check rejects claims that expire while waiting for the advisory lock
+    await assert.rejects(
+      () =>
+        redeemDesktopHandoff(
+          db,
+          config,
+          {
+            v: 1,
+            aud: baseURL,
+            sub: userId,
+            tid: tokenId,
+            ch: challenge,
+            jti: randomUUID(),
+            iat,
+            exp: iat + 60,
+          },
+          () => new Date((iat + 61) * 1000),
+        ),
+      /expired/i,
     );
-    assert.equal(mint2Res.status, 200);
-    const minted2 = (await mint2Res.json()) as { token: string };
+
+    // Revoking backing Personal AI token before exchange rejects redemption
+    const handoffToken2 = signDesktopHandoffToken(config, {
+      aud: baseURL,
+      sub: userId,
+      tid: tokenId,
+      ch: challenge,
+      jti: randomUUID(),
+      iat,
+      exp: iat + 60,
+    });
     await db
       .update(personalMcpTokens)
       .set({ revokedAt: new Date() })
@@ -292,7 +385,7 @@ test(
           origin: baseURL,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ token: minted2.token }),
+        body: JSON.stringify({ token: handoffToken2, verifier }),
       }),
     );
     assert.equal(revokedExchange.status, 401);

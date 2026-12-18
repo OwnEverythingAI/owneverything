@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from "react";
@@ -88,6 +89,30 @@ export function computeInlineWebviewSyncInput(params: {
   };
 }
 
+export interface LastInlineSyncState {
+  readonly visible: boolean;
+  readonly workspaceId?: string;
+  readonly bounds?: InlineWebviewBounds;
+}
+
+export function shouldSkipRedundantInlineSync(
+  prev: LastInlineSyncState | null,
+  next: SetInlineWorkspaceViewInput,
+): boolean {
+  if (!prev) return false;
+  if (next.route) return false;
+  if (prev.visible !== next.visible) return false;
+  if (!next.visible) return true;
+  if (prev.workspaceId !== next.workspaceId) return false;
+  if (!prev.bounds || !next.bounds) return prev.bounds === next.bounds;
+  return (
+    prev.bounds.x === next.bounds.x &&
+    prev.bounds.y === next.bounds.y &&
+    prev.bounds.width === next.bounds.width &&
+    prev.bounds.height === next.bounds.height
+  );
+}
+
 export function App() {
   const inTauri = isTauriRuntime();
   const state = useSyncExternalStore(
@@ -106,6 +131,7 @@ export function App() {
   const [showMoveToCloud, setShowMoveToCloud] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [appBounds, setAppBounds] = useState<InlineWebviewBounds | null>(null);
+  const lastInlineSyncRef = useRef<LastInlineSyncState | null>(null);
 
   useEffect(() => {
     void cockpitStore.initialize();
@@ -143,18 +169,32 @@ export function App() {
           cockpitStore.applySyncStateEvent(payload);
         },
       ),
-      desktopIpc.listen<{ readonly workspaceId?: string } | undefined>(
-        "desktop://invalidation",
-        (payload) => {
-          if (!active) return;
-          const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
-          if (payload?.workspaceId && payload.workspaceId !== activeWs) {
-            void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
-            return;
+      desktopIpc.listen<
+        | {
+            readonly workspaceId?: string;
+            readonly module?: string;
+            readonly entity?: string;
           }
-          void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
-        },
-      ),
+        | undefined
+      >("desktop://invalidation", (payload) => {
+        if (!active) return;
+        const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
+        const targetWs = payload?.workspaceId ?? activeWs;
+        const shouldRefreshApps =
+          !payload?.module ||
+          payload.module === "workspace" ||
+          payload.entity === "app" ||
+          payload.entity === "custom_module" ||
+          payload.entity === "workspace";
+        if (shouldRefreshApps && targetWs) {
+          void cockpitStore.refreshWorkspaceEnabledApps(targetWs);
+        }
+        if (payload?.workspaceId && payload.workspaceId !== activeWs) {
+          void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
+          return;
+        }
+        void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
+      }),
       desktopIpc.listen<SidecarStatusEvent>(
         "desktop://sidecar-status",
         (payload) => {
@@ -345,7 +385,16 @@ export function App() {
     if (consumePendingRoute) {
       cockpitStore.clearPendingAppRoute();
     }
+    if (shouldSkipRedundantInlineSync(lastInlineSyncRef.current, input)) {
+      return;
+    }
+    lastInlineSyncRef.current = {
+      visible: input.visible,
+      ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
+      ...(input.bounds ? { bounds: input.bounds } : {}),
+    };
     void cockpitStore.setInlineWorkspaceView(input).catch((err) => {
+      lastInlineSyncRef.current = null;
       if (input.visible) {
         cockpitStore.showToast(
           err instanceof Error ? err.message : "Failed to display workspace app",
@@ -394,6 +443,10 @@ export function App() {
     void cockpitStore.cancelOAuthPairing();
   }, []);
 
+  const handleRetryOAuth = useCallback((baseUrl: string, name?: string) => {
+    cockpitStore.beginOAuthPairing(baseUrl, name);
+  }, []);
+
   const handlePasteTokenManually = useCallback(
     (baseUrl: string, name?: string) => {
       void cockpitStore.cancelOAuthPairing();
@@ -423,8 +476,13 @@ export function App() {
         <div className="lbody">
           <Rail
             activeInlineView={state.activeInlineView}
-            activeAppModule={state.activeAppModule}
+            activeAppModule={
+              state.activeAppModuleByWorkspace[activeWorkspaceId] ?? "home"
+            }
             enabledApps={state.enabledAppsByWorkspace[activeWorkspaceId] ?? null}
+            customModules={
+              state.customModulesByWorkspace[activeWorkspaceId] ?? []
+            }
             pendingApprovalsCount={pendingApprovalsCount}
             workspaces={workspaceOptions}
             activeWorkspaceId={activeWorkspaceId}
@@ -803,6 +861,7 @@ export function App() {
           onBoundsChange={setAppBounds}
           onLaunchOAuth={handleLaunchOAuth}
           onOpenOAuthInBrowser={handleOpenOAuthInBrowser}
+          onRetryOAuth={handleRetryOAuth}
           onCancelOAuth={handleCancelOAuth}
           onPasteTokenManually={handlePasteTokenManually}
           onStartLocal={() => void cockpitStore.startLocalMode()}

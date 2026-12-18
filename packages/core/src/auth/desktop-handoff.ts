@@ -12,36 +12,40 @@ import { and, eq, gt, isNull, like, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Db } from "../db/index.ts";
 import { listEnabledAppIds } from "../workspace/apps.ts";
+import { listEnabledCustomModules } from "../workspace/custom-modules.ts";
 import { authenticatePersonalToken } from "../workspace/personal-tokens.ts";
 import { personalMcpTokens } from "../workspace/personal-token-schema.ts";
 import type { AuthConfig } from "./config.ts";
 import { memberships, verification } from "./schema.ts";
 
 /**
- * Desktop WebView session handoff (ADR 0093).
- *
- * Allows OwnEverything Desktop — which already holds a live member-scoped
- * Personal AI token (`oe_user_...`) obtained via system-browser OAuth 2.1 + PKCE
- * — to exchange that token for a single-use, 60-second HMAC-signed handoff token
- * that establishes a real Better Auth browser session cookie inside Desktop's
- * zero-capability inline workspace WebView.
+ * Desktop WebView session handoff and enabled-apps discovery (ADR 0094).
  *
  * Security invariants:
- * - Only active, unrevoked, unexpired `oe_user_` Personal AI tokens belonging to
- *   a live workspace member can mint a handoff token (never `oe_agent_` or `oe_run_`).
- * - Handoff tokens expire in <= 60 seconds, are bound to `(organizationId, baseURL)`,
- *   and are spent atomically once via the `verification` table under an advisory lock.
- * - Exchange re-verifies BOTH live workspace membership AND that the backing
- *   Personal AI token is still active (unrevoked and unexpired).
- * - The handoff token is carried strictly in the URL fragment (`#token=...`),
- *   cleared before POSTing to `/api/auth/desktop/exchange`, and never logged.
+ * - Personal AI tokens (`oe_user_`) can NEVER mint browser sessions (ADR 0062).
+ *   Handoff tokens are minted exclusively during an explicit human-consented
+ *   loopback OAuth 2.1 + PKCE exchange with the `desktop_session` scope.
+ * - Handoff tokens expire in <= 60 seconds, are bound to `(organizationId,
+ *   baseURL, sub, tid, ch)` where `ch = SHA256_base64url(verifier)` proves the
+ *   initiating Desktop WebView (preventing browser Login CSRF), and are spent
+ *   atomically once via the `verification` table under an advisory lock.
+ * - Expiry is re-checked INSIDE the advisory-locked transaction before pruning
+ *   or inserting spent JTIs.
+ * - The HTML trampoline never auto-submits in a regular browser; it waits for
+ *   Desktop's native host to supply the one-shot `verifier` via
+ *   `window.__oeCompleteDesktopHandoff(verifier)` on exact origin + path.
  */
 export const DESKTOP_HANDOFF_CONTEXT = "owneverything:desktop-handoff:v1";
 export const DESKTOP_HANDOFF_TTL_SECONDS = 60;
 export const DESKTOP_HANDOFF_MAX_TTL_SECONDS = 60;
+export const OAUTH_RETURN_COOKIE_NAME = "oe_oauth_return_to";
+export const OAUTH_RETURN_CONTEXT = "owneverything:oauth-return-to:v1";
+export const OAUTH_RETURN_TTL_SECONDS = 600;
 
 const CLOCK_SKEW_SECONDS = 15;
 const USED_TOKEN_PREFIX = "desktop-handoff:";
+const CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
 
 const claimsSchema = z.strictObject({
   v: z.literal(1),
@@ -51,6 +55,8 @@ const claimsSchema = z.strictObject({
   sub: z.string().min(1).max(200),
   /** Backing Personal AI token ID (re-checked as active on exchange). */
   tid: z.string().min(1).max(200),
+  /** SHA-256 base64url challenge bound to the initiating Desktop WebView verifier. */
+  ch: z.string().regex(CHALLENGE_RE),
   /** Unique per token; spent once atomically. */
   jti: z.string().min(16).max(100),
   /** Unix seconds. */
@@ -62,14 +68,24 @@ export type DesktopHandoffClaims = z.infer<typeof claimsSchema>;
 
 type SigningConfig = Pick<AuthConfig, "secret" | "organizationId">;
 
-function signingKey(config: SigningConfig): Buffer {
+function signingKey(config: SigningConfig, context: string): Buffer {
   return createHmac("sha256", config.secret)
-    .update(JSON.stringify([DESKTOP_HANDOFF_CONTEXT, config.organizationId]))
+    .update(JSON.stringify([context, config.organizationId]))
     .digest();
 }
 
-function sign(config: SigningConfig, payload: string): Buffer {
-  return createHmac("sha256", signingKey(config)).update(payload).digest();
+function signPayload(
+  config: SigningConfig,
+  context: string,
+  payload: string,
+): Buffer {
+  return createHmac("sha256", signingKey(config, context))
+    .update(payload)
+    .digest();
+}
+
+export function computeDesktopHandoffChallenge(verifier: string): string {
+  return createHash("sha256").update(verifier, "utf8").digest("base64url");
 }
 
 export function signDesktopHandoffToken(
@@ -80,7 +96,7 @@ export function signDesktopHandoffToken(
     JSON.stringify({ v: 1, ...claims }),
     "utf8",
   ).toString("base64url");
-  return `${payload}.${sign(config, payload).toString("base64url")}`;
+  return `${payload}.${signPayload(config, DESKTOP_HANDOFF_CONTEXT, payload).toString("base64url")}`;
 }
 
 export function verifyDesktopHandoffToken(
@@ -91,7 +107,7 @@ export function verifyDesktopHandoffToken(
   if (token.length > 4096) return null;
   const [payload, signature, extra] = token.split(".");
   if (!payload || !signature || extra !== undefined) return null;
-  const expected = sign(config, payload);
+  const expected = signPayload(config, DESKTOP_HANDOFF_CONTEXT, payload);
   const provided = Buffer.from(signature, "base64url");
   if (
     provided.length !== expected.length ||
@@ -116,9 +132,99 @@ export function verifyDesktopHandoffToken(
   return claims;
 }
 
+export function verifyDesktopHandoffVerifier(
+  challenge: string,
+  verifier: string,
+): boolean {
+  if (!VERIFIER_RE.test(verifier) || !CHALLENGE_RE.test(challenge)) {
+    return false;
+  }
+  const computed = Buffer.from(computeDesktopHandoffChallenge(verifier), "utf8");
+  const expected = Buffer.from(challenge, "utf8");
+  return (
+    computed.length === expected.length && timingSafeEqual(computed, expected)
+  );
+}
+
+const oauthReturnSchema = z.strictObject({
+  v: z.literal(1),
+  aud: z.string().min(1).max(300),
+  path: z.string().min(1).max(2048),
+  iat: z.number().int(),
+  exp: z.number().int(),
+});
+
+function isSafeOAuthAuthorizeReturnPath(raw: string): boolean {
+  if (!raw.startsWith("/api/mcp/oauth/authorize?")) return false;
+  if (raw.includes("\\") || /[\u0000-\u001f\u007f]/.test(raw)) return false;
+  try {
+    const parsed = new URL(raw, "https://example.invalid");
+    return (
+      parsed.origin === "https://example.invalid" &&
+      parsed.pathname === "/api/mcp/oauth/authorize" &&
+      parsed.search.length > 1
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function signOAuthReturnCookie(
+  config: Pick<AuthConfig, "secret" | "organizationId" | "baseURL">,
+  returnPath: string,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!isSafeOAuthAuthorizeReturnPath(returnPath)) return null;
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + OAUTH_RETURN_TTL_SECONDS;
+  const payload = Buffer.from(
+    JSON.stringify({ v: 1, aud: config.baseURL, path: returnPath, iat, exp }),
+    "utf8",
+  ).toString("base64url");
+  const sig = signPayload(config, OAUTH_RETURN_CONTEXT, payload).toString(
+    "base64url",
+  );
+  return `${payload}.${sig}`;
+}
+
+export function verifyOAuthReturnCookie(
+  config: Pick<AuthConfig, "secret" | "organizationId" | "baseURL">,
+  rawCookie: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!rawCookie || rawCookie.length > 4096) return null;
+  const [payload, signature, extra] = rawCookie.split(".");
+  if (!payload || !signature || extra !== undefined) return null;
+  const expected = signPayload(config, OAUTH_RETURN_CONTEXT, payload);
+  const provided = Buffer.from(signature, "base64url");
+  if (
+    provided.length !== expected.length ||
+    !timingSafeEqual(provided, expected)
+  ) {
+    return null;
+  }
+  let parsed: z.infer<typeof oauthReturnSchema>;
+  try {
+    parsed = oauthReturnSchema.parse(
+      JSON.parse(Buffer.from(payload, "base64url").toString("utf8")),
+    );
+  } catch {
+    return null;
+  }
+  const now = Math.floor(nowMs / 1000);
+  if (parsed.aud !== config.baseURL) return null;
+  if (parsed.exp <= now || parsed.iat > now + CLOCK_SKEW_SECONDS) return null;
+  if (parsed.exp <= parsed.iat || parsed.exp - parsed.iat > OAUTH_RETURN_TTL_SECONDS) {
+    return null;
+  }
+  if (!isSafeOAuthAuthorizeReturnPath(parsed.path)) return null;
+  return parsed.path;
+}
+
 /**
- * Validates an optional post-exchange redirect path strictly as a same-origin
- * relative path (never protocol-relative, external URL, backslash, or auth loop).
+ * Validates and canonicalizes an optional post-exchange redirect path strictly
+ * as a same-origin relative path (never protocol-relative, external URL,
+ * backslash, or auth loop).
  */
 export function sanitizeDesktopRedirectPath(
   raw: string | null | undefined,
@@ -133,15 +239,23 @@ export function sanitizeDesktopRedirectPath(
   ) {
     return "/";
   }
+  let canonical: URL;
+  try {
+    canonical = new URL(trimmed, "https://example.invalid");
+  } catch {
+    return "/";
+  }
+  if (canonical.origin !== "https://example.invalid") return "/";
+  const pathname = canonical.pathname;
   if (
-    trimmed === "/api/auth" ||
-    trimmed.startsWith("/api/auth/") ||
-    trimmed === "/login" ||
-    trimmed.startsWith("/login?")
+    pathname === "/api/auth" ||
+    pathname.startsWith("/api/auth/") ||
+    pathname === "/login" ||
+    pathname.startsWith("/login/")
   ) {
     return "/";
   }
-  return trimmed;
+  return `${pathname}${canonical.search}`;
 }
 
 export type DesktopHandoffFailure =
@@ -174,12 +288,21 @@ export async function redeemDesktopHandoff(
   db: Db,
   config: AuthConfig,
   claims: DesktopHandoffClaims,
+  nowProvider: () => Date = () => new Date(),
 ): Promise<{ userId: string }> {
   return db.transaction(async (tx) => {
     await tx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${`desktop-handoff:${config.organizationId}`}, 0))`,
     );
-    const now = new Date();
+    const now = nowProvider();
+    const nowSec = Math.floor(now.getTime() / 1000);
+    if (claims.exp <= nowSec) {
+      throw new DesktopHandoffError(
+        "token_expired",
+        "This desktop sign-in handoff token has expired.",
+      );
+    }
+
     await tx
       .delete(verification)
       .where(
@@ -260,7 +383,7 @@ function buildDesktopHandoffHtml(nonce: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="referrer" content="no-referrer" />
-  <title>Signing in to OwnEverything…</title>
+  <title>OwnEverything Desktop Sign-In</title>
   <style nonce="${nonce}">
     body {
       margin: 0;
@@ -278,7 +401,7 @@ function buildDesktopHandoffHtml(nonce: string): string {
   </style>
 </head>
 <body>
-  <div id="status">Signing in to workspace…</div>
+  <div id="status">Waiting for OwnEverything Desktop verification…</div>
   <script nonce="${nonce}">
     (function () {
       var hash = window.location.hash ? window.location.hash.slice(1) : "";
@@ -288,29 +411,41 @@ function buildDesktopHandoffHtml(nonce: string): string {
       var params = new URLSearchParams(hash);
       var token = params.get("token") || "";
       var next = params.get("next") || "/";
+      var statusEl = document.getElementById("status");
       if (!token) {
-        window.location.replace("/login");
+        if (statusEl) statusEl.textContent = "Open this link from OwnEverything Desktop to sign in.";
         return;
       }
-      fetch("/api/auth/desktop/exchange", {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token: token, next: next })
-      })
-        .then(function (res) {
-          if (!res.ok) throw new Error("exchange_failed");
-          return res.json();
-        })
-        .then(function (data) {
-          var dest = (data && typeof data.redirect === "string" && data.redirect.startsWith("/") && !data.redirect.startsWith("//"))
-            ? data.redirect
-            : "/";
-          window.location.replace(dest);
-        })
-        .catch(function () {
+      var completed = false;
+      window.__oeCompleteDesktopHandoff = function (verifier) {
+        if (completed) return;
+        completed = true;
+        try { delete window.__oeCompleteDesktopHandoff; } catch (_) { window.__oeCompleteDesktopHandoff = undefined; }
+        if (typeof verifier !== "string" || !verifier) {
           window.location.replace("/login");
-        });
+          return;
+        }
+        if (statusEl) statusEl.textContent = "Signing in to workspace…";
+        fetch("/api/auth/desktop/exchange", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: token, verifier: verifier, next: next })
+        })
+          .then(function (res) {
+            if (!res.ok) throw new Error("exchange_failed");
+            return res.json();
+          })
+          .then(function (data) {
+            var dest = (data && typeof data.redirect === "string" && data.redirect.startsWith("/") && !data.redirect.startsWith("//"))
+              ? data.redirect
+              : "/";
+            window.location.replace(dest);
+          })
+          .catch(function () {
+            window.location.replace("/login");
+          });
+      };
     })();
   </script>
 </body>
@@ -324,20 +459,16 @@ const FAILURE_STATUS = {
 } as const;
 
 /**
- * Better Auth plugin serving `/api/auth/desktop/apps` (GET),
- * `/api/auth/desktop/handoff` (POST + GET), and `/api/auth/desktop/exchange` (POST).
+ * Better Auth plugin serving:
+ * - `GET /api/auth/desktop/apps`: enabled app & custom module discovery for live `oe_user_` members
+ * - `GET /api/auth/desktop/handoff`: non-auto-submitting WebView trampoline HTML
+ * - `POST /api/auth/desktop/exchange`: challenge-verified single-use session exchange
  */
 export function desktopHandoff(options: { db: Db; config: AuthConfig }) {
   const { db, config } = options;
   return {
     id: "desktop-handoff",
     endpoints: {
-      /**
-       * `GET /desktop/apps`: called by Desktop sidecar with
-       * `Authorization: Bearer oe_user_...` to read the workspace's enabled app
-       * list for any live member role (`owner`, `editor`, or `viewer`) without
-       * minting a session handoff token.
-       */
       desktopEnabledApps: createAuthEndpoint(
         "/desktop/apps",
         {
@@ -369,80 +500,21 @@ export function desktopHandoff(options: { db: Db; config: AuthConfig }) {
               message: "Personal AI token is invalid, expired, or revoked",
             });
           }
-          const enabledApps = await listEnabledAppIds(
-            db,
-            config.organizationId,
-          );
+          const [enabledApps, customModuleRows] = await Promise.all([
+            listEnabledAppIds(db, config.organizationId),
+            listEnabledCustomModules(db, config.organizationId),
+          ]);
+          const customModules = customModuleRows.map((row) => ({
+            slug: row.slug,
+            title: row.name,
+          }));
           ctx.setHeader("cache-control", "no-store");
           return ctx.json({
             enabledApps,
+            customModules,
           });
         },
       ),
-      /**
-       * `POST /desktop/handoff`: called server-to-server by Desktop sidecar with
-       * `Authorization: Bearer oe_user_...` to mint a 60s single-use WebView
-       * session handoff token plus the workspace's enabled app list.
-       */
-      desktopHandoffMint: createAuthEndpoint(
-        "/desktop/handoff",
-        {
-          method: "POST",
-        },
-        async (ctx) => {
-          const originHeader = ctx.request?.headers.get("origin");
-          if (originHeader && originHeader !== config.baseURL) {
-            throw new APIError("FORBIDDEN", {
-              code: "untrusted_origin",
-              message: "Untrusted request origin",
-            });
-          }
-          const bearer = extractBearerPersonalToken(ctx.request?.headers);
-          if (!bearer) {
-            throw new APIError("UNAUTHORIZED", {
-              code: "personal_token_required",
-              message: "A valid Personal AI token is required",
-            });
-          }
-          const personal = await authenticatePersonalToken(
-            db,
-            config.organizationId,
-            bearer,
-          );
-          if (!personal) {
-            throw new APIError("UNAUTHORIZED", {
-              code: "invalid_personal_token",
-              message: "Personal AI token is invalid, expired, or revoked",
-            });
-          }
-          const iat = Math.floor(Date.now() / 1000);
-          const exp = iat + DESKTOP_HANDOFF_TTL_SECONDS;
-          const token = signDesktopHandoffToken(config, {
-            aud: config.baseURL,
-            sub: personal.userId,
-            tid: personal.tokenId,
-            jti: randomUUID(),
-            iat,
-            exp,
-          });
-          const enabledApps = await listEnabledAppIds(
-            db,
-            config.organizationId,
-          );
-          ctx.setHeader("cache-control", "no-store");
-          return ctx.json({
-            token,
-            exchangeUrl: `${config.baseURL}/api/auth/desktop/handoff`,
-            expiresInSeconds: DESKTOP_HANDOFF_TTL_SECONDS,
-            enabledApps,
-          });
-        },
-      ),
-      /**
-       * `GET /desktop/handoff`: serves a minimal same-origin HTML trampoline
-       * that reads `#token=...&next=...` from the URL fragment, clears the hash,
-       * and exchanges it for a Better Auth session cookie via POST.
-       */
       desktopHandoffPage: createAuthEndpoint(
         "/desktop/handoff",
         {
@@ -463,16 +535,13 @@ export function desktopHandoff(options: { db: Db; config: AuthConfig }) {
           });
         },
       ),
-      /**
-       * `POST /desktop/exchange`: consumes a 60s single-use handoff token from
-       * the workspace's own origin and sets a real Better Auth session cookie.
-       */
       desktopHandoffExchange: createAuthEndpoint(
         "/desktop/exchange",
         {
           method: "POST",
           body: z.object({
             token: z.string().min(1).max(4096),
+            verifier: z.string().min(43).max(128),
             next: z.string().max(500).optional(),
           }),
         },
@@ -488,6 +557,12 @@ export function desktopHandoff(options: { db: Db; config: AuthConfig }) {
             throw new APIError("UNAUTHORIZED", {
               code: "token_expired",
               message: "This desktop sign-in handoff token is invalid or expired.",
+            });
+          }
+          if (!verifyDesktopHandoffVerifier(claims.ch, ctx.body.verifier)) {
+            throw new APIError("UNAUTHORIZED", {
+              code: "invalid_verifier",
+              message: "Desktop WebView verification failed.",
             });
           }
           let redeemed: { userId: string };

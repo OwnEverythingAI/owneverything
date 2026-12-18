@@ -101,7 +101,7 @@ function isLargeDocumentToolCall(bytes: Uint8Array): boolean {
 
 /** What the HTTP transport needs from the host's configured workspace. */
 export interface McpWorkspace {
-  config: { organizationId: string; baseURL: string };
+  config: { organizationId: string; baseURL: string; secret?: string };
   platform: ReadOnlyPlatform & { db: DbExecutor; ports?: PortRegistry };
   rolePermissions?: Readonly<
     Record<"owner" | "editor" | "viewer", readonly string[]>

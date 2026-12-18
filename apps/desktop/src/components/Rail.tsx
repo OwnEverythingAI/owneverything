@@ -1,5 +1,9 @@
 import { useEffect, useRef } from "react";
-import type { InlineView, WorkspaceConnection } from "../types.ts";
+import type {
+  CustomModuleNavEntry,
+  InlineView,
+  WorkspaceConnection,
+} from "../types.ts";
 import type { SidebarWorkspaceOption } from "./Sidebar.tsx";
 
 export type IconName =
@@ -209,6 +213,7 @@ export interface RailProps {
   readonly activeInlineView: InlineView;
   readonly activeAppModule?: string;
   readonly enabledApps?: readonly string[] | null;
+  readonly customModules?: readonly CustomModuleNavEntry[];
   readonly pendingApprovalsCount: number;
   readonly workspaces?: readonly SidebarWorkspaceOption[];
   readonly activeWorkspaceId?: string | null;
@@ -236,6 +241,7 @@ export function Rail({
   activeInlineView,
   activeAppModule = "home",
   enabledApps = null,
+  customModules = [],
   pendingApprovalsCount,
   workspaces = [],
   activeWorkspaceId = null,
@@ -456,6 +462,35 @@ export function Rail({
             </button>
           );
         })}
+
+        {customModules
+          .filter(
+            (cm) =>
+              !DESKTOP_APP_MODULE_ITEMS.some((item) => item.id === cm.slug) &&
+              !DESKTOP_HOST_MODULE_ITEMS.some((item) => item.id === cm.slug),
+          )
+          .map((cm) => {
+            const isCurrent =
+              activeInlineView === "app" && activeAppModule === cm.slug;
+            return (
+              <button
+                key={`custom:${cm.slug}`}
+                type="button"
+                className={`rb ${isCurrent ? "on" : ""}`}
+                data-tip={cm.title}
+                title={cm.title}
+                aria-label={cm.title}
+                aria-current={isCurrent ? "page" : undefined}
+                onClick={() =>
+                  onSelectAppModule
+                    ? onSelectAppModule(cm.slug)
+                    : onSelectInlineView("app")
+                }
+              >
+                <CockpitIcon name="app" size={18} />
+              </button>
+            );
+          })}
 
         <span className="rdiv" aria-hidden="true" />
 

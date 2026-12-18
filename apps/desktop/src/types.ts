@@ -196,9 +196,15 @@ export interface OAuthFlowState {
   readonly error?: string;
 }
 
+export interface CustomModuleNavEntry {
+  readonly slug: string;
+  readonly title: string;
+}
+
 export interface WorkspaceEnabledAppsEvent {
   readonly workspaceId: string;
   readonly enabledApps: readonly string[];
+  readonly customModules?: readonly CustomModuleNavEntry[];
 }
 
 export interface PendingAppRoute {

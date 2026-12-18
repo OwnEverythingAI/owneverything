@@ -3178,16 +3178,17 @@ describe("cockpitStore", () => {
 
       assert.equal(store.getSnapshot().oauthFlow, null);
       assert.equal(store.getSnapshot().activeInlineView, "app");
-      assert.equal(store.getSnapshot().activeAppModule, "home");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "home");
       assert.equal(store.getSnapshot().activeWorkspaceId, "ws_new");
       assert.equal(store.getSnapshot().workspacesById["ws_new"]?.name, "Northstar");
       assert.ok(rpcMethods.includes("connection.list"));
       assert.ok(rpcMethods.includes("thread.list"));
 
-      // Single-rail module selection & enabledApps updates
+      // Single-rail module selection, customModules, & per-workspace active module tracking
       store.applyWorkspaceAppsEvent({
         workspaceId: "ws_new",
         enabledApps: ["projects", "documents", "crm", "inbox"],
+        customModules: [{ slug: "ideas", title: "Ideas Triage" }],
       });
       assert.deepEqual(store.getSnapshot().enabledAppsByWorkspace["ws_new"], [
         "projects",
@@ -3195,25 +3196,44 @@ describe("cockpitStore", () => {
         "crm",
         "inbox",
       ]);
+      assert.deepEqual(store.getSnapshot().customModulesByWorkspace["ws_new"], [
+        { slug: "ideas", title: "Ideas Triage" },
+      ]);
       store.selectAppModule("crm");
       assert.equal(store.getSnapshot().activeInlineView, "app");
-      assert.equal(store.getSnapshot().activeAppModule, "crm");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
       assert.deepEqual(store.getSnapshot().pendingAppRoute, {
         workspaceId: "ws_new",
         route: { module: "crm" },
       });
 
-      // Error and cancellation transitions
+      // Switching away to another workspace and back preserves each workspace's selected app module
+      await store.selectWorkspace("ws_other");
+      store.selectAppModule("inbox");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_other"], "inbox");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
+      await store.selectWorkspace("ws_new");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
+
+      // Error state clears dead authorizeUrl
       store.beginOAuthPairing("https://workspace.example.com");
       await store.launchOAuthPairing(bounds);
       await store.applyOAuthPairingState({
         status: "error",
         flowId: "flow_1",
         baseUrl: "https://workspace.example.com",
+        authorizeUrl: "https://workspace.example.com/api/mcp/oauth/authorize?stale=1",
         error: "OAuth consent denied",
       });
       assert.equal(store.getSnapshot().oauthFlow?.status, "error");
+      assert.equal(store.getSnapshot().oauthFlow?.authorizeUrl, null);
       assert.equal(store.getSnapshot().oauthFlow?.error, "OAuth consent denied");
+
+      // Unpairing clears cached enabledApps, customModules, and activeAppModule for that workspace
+      await store.unpairWorkspace("ws_new");
+      assert.equal(store.getSnapshot().enabledAppsByWorkspace["ws_new"], undefined);
+      assert.equal(store.getSnapshot().customModulesByWorkspace["ws_new"], undefined);
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], undefined);
 
       await store.cancelOAuthPairing();
       assert.equal(store.getSnapshot().oauthFlow, null);

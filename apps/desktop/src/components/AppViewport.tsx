@@ -20,6 +20,7 @@ export interface AppViewportProps {
   readonly onBoundsChange: (bounds: InlineWebviewBounds | null) => void;
   readonly onLaunchOAuth: (bounds?: InlineWebviewBounds) => void;
   readonly onOpenOAuthInBrowser?: (url: string) => void;
+  readonly onRetryOAuth?: (baseUrl: string, name?: string) => void;
   readonly onCancelOAuth: () => void;
   readonly onPasteTokenManually: (baseUrl: string, name?: string) => void;
   readonly onStartLocal: () => void;
@@ -62,6 +63,7 @@ export function AppViewport({
   onBoundsChange,
   onLaunchOAuth,
   onOpenOAuthInBrowser,
+  onRetryOAuth,
   onCancelOAuth,
   onPasteTokenManually,
   onStartLocal,
@@ -69,13 +71,15 @@ export function AppViewport({
   const webviewHostRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<InlineWebviewBounds | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const localRunning = isLocalWorkspaceRunning(localStatus);
   const showLocalLaunchCta =
     !oauthFlow && activeWorkspaceId === "local" && !localRunning;
 
   useEffect(() => {
     setCopiedLink(false);
-  }, [oauthFlow?.flowId, oauthFlow?.authorizeUrl]);
+    setCopyError(null);
+  }, [oauthFlow?.flowId, oauthFlow?.authorizeUrl, oauthFlow?.status]);
 
   const measureAndReport = useCallback(() => {
     const el = webviewHostRef.current;
@@ -153,9 +157,18 @@ export function AppViewport({
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(authorizeUrl);
         setCopiedLink(true);
+        setCopyError(null);
+        return;
       }
+      setCopiedLink(false);
+      setCopyError(
+        "Clipboard access is unavailable here. Use Open in browser or Paste token manually.",
+      );
     } catch {
-      // Clipboard write may be unavailable in restricted contexts.
+      setCopiedLink(false);
+      setCopyError(
+        "Could not copy sign-in link to clipboard. Use Open in browser or Paste token manually.",
+      );
     }
   }
 
@@ -184,31 +197,53 @@ export function AppViewport({
               <p className="muted" style={{ marginTop: 8 }}>
                 {oauthFlow.status === "error"
                   ? (oauthFlow.error ??
-                    "Could not complete workspace sign-in. Try opening the link again or paste a Personal AI token.")
+                    "Could not complete workspace sign-in. Retry sign-in or paste a Personal AI token.")
                   : oauthFlow.status === "exchanging"
                     ? "Finishing OAuth token exchange and opening your workspace…"
                     : "Your browser should open to finish signing in. Once you approve access, OwnEverything Desktop will sign in automatically."}
               </p>
 
+              {copyError && (
+                <p
+                  className="muted"
+                  role="alert"
+                  style={{ color: "var(--danger)", marginTop: 6 }}
+                >
+                  {copyError}
+                </p>
+              )}
+
               <div className="acts" style={{ flexWrap: "wrap", gap: 8 }}>
-                {authorizeUrl && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn p"
-                      disabled={!inTauri}
-                      onClick={() => onOpenOAuthInBrowser?.(authorizeUrl)}
-                    >
-                      Open in browser
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void handleCopySignInLink()}
-                    >
-                      {copiedLink ? "Copied sign-in link" : "Copy sign-in link"}
-                    </button>
-                  </>
+                {oauthFlow.status === "error" ? (
+                  <button
+                    type="button"
+                    className="btn p"
+                    onClick={() =>
+                      onRetryOAuth?.(oauthFlow.baseUrl, oauthFlow.name)
+                    }
+                  >
+                    Retry sign-in
+                  </button>
+                ) : (
+                  authorizeUrl && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn p"
+                        disabled={!inTauri}
+                        onClick={() => onOpenOAuthInBrowser?.(authorizeUrl)}
+                      >
+                        Open in browser
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleCopySignInLink()}
+                      >
+                        {copiedLink ? "Copied sign-in link" : "Copy sign-in link"}
+                      </button>
+                    </>
+                  )
                 )}
                 <button
                   type="button"

@@ -53,6 +53,7 @@ pub struct OAuthPairingStateEvent<W = crate::WorkspaceSummary> {
 pub struct OAuthPkcePair {
     pub code_verifier: SecretString,
     pub state: SecretString,
+    pub webview_verifier: SecretString,
 }
 
 impl fmt::Debug for OAuthPkcePair {
@@ -60,6 +61,7 @@ impl fmt::Debug for OAuthPkcePair {
         f.debug_struct("OAuthPkcePair")
             .field("code_verifier", &"[REDACTED]")
             .field("state", &"[REDACTED]")
+            .field("webview_verifier", &"[REDACTED]")
             .finish()
     }
 }
@@ -71,6 +73,7 @@ pub struct OAuthExchangeRequest {
     pub code: SecretString,
     pub redirect_uri: String,
     pub code_verifier: SecretString,
+    pub webview_verifier: SecretString,
 }
 
 impl fmt::Debug for OAuthExchangeRequest {
@@ -81,6 +84,7 @@ impl fmt::Debug for OAuthExchangeRequest {
             .field("code", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
             .field("code_verifier", &"[REDACTED]")
+            .field("webview_verifier", &"[REDACTED]")
             .finish()
     }
 }
@@ -93,6 +97,7 @@ impl OAuthExchangeRequest {
             "code": self.code.expose(),
             "redirectUri": self.redirect_uri,
             "codeVerifier": self.code_verifier.expose(),
+            "webviewVerifier": self.webview_verifier.expose(),
         })
     }
 }
@@ -139,9 +144,12 @@ pub fn generate_pkce_pair() -> Result<OAuthPkcePair, String> {
     let code_verifier = generate_base64url_secret(32)?;
     // 24 random bytes -> 32 base64url chars (no pad) for CSRF state nonce.
     let state = generate_base64url_secret(24)?;
+    // 32 random bytes -> 43 base64url chars for Desktop WebView handoff proof.
+    let webview_verifier = generate_base64url_secret(32)?;
     Ok(OAuthPkcePair {
         code_verifier,
         state,
+        webview_verifier,
     })
 }
 
@@ -177,7 +185,7 @@ pub fn build_oauth_authorize_url(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state.expose())
         .append_pair("resource", &resource)
-        .append_pair("scope", "mcp");
+        .append_pair("scope", "mcp desktop_session");
     Ok(url)
 }
 
@@ -548,10 +556,12 @@ mod tests {
             code: SecretString::new("secret_auth_code_xyz".to_string()),
             redirect_uri: "http://127.0.0.1:40000/oauth/callback".to_string(),
             code_verifier: SecretString::new("secret_verifier_123".to_string()),
+            webview_verifier: SecretString::new("secret_webview_verifier_456".to_string()),
         };
         let req_dbg = format!("{req:?}");
         assert!(!req_dbg.contains("secret_auth_code_xyz"));
         assert!(!req_dbg.contains("secret_verifier_123"));
+        assert!(!req_dbg.contains("secret_webview_verifier_456"));
         assert!(req_dbg.contains("[REDACTED]"));
 
         let origin = normalize_paired_origin("https://workspace.example.com").unwrap();
@@ -576,7 +586,10 @@ mod tests {
             query.get("resource").map(String::as_str),
             Some("https://workspace.example.com/api/mcp")
         );
-        assert_eq!(query.get("scope").map(String::as_str), Some("mcp"));
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("mcp desktop_session")
+        );
     }
 
     async fn send_http_and_read(port: u16, req: &str) -> String {
@@ -595,6 +608,7 @@ mod tests {
         let pkce = OAuthPkcePair {
             code_verifier: SecretString::new("v".repeat(43)),
             state: SecretString::new("expected_state_nonce_12345678901".to_string()),
+            webview_verifier: SecretString::new("w".repeat(43)),
         };
         let (_tx, mut rx) = watch::channel(false);
         let expected_state = pkce.state.clone();

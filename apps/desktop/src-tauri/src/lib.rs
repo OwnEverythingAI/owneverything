@@ -41,7 +41,7 @@ use crate::sidecar::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
@@ -60,6 +60,7 @@ use tauri_plugin_notification::NotificationExt;
 use url::Url;
 
 const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
+const PENDING_HANDOFF_MAX_AGE: Duration = Duration::from_secs(55);
 const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
   function mark(){
     try {
@@ -68,19 +69,11 @@ const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
       }
     } catch (_) {}
   }
-  function hideLegacyRail(){
-    try {
-      var rail = document.querySelector(".app-rail");
-      if (rail && window.getComputedStyle(rail).display !== "none") {
-        rail.style.setProperty("display", "none", "important");
-      }
-    } catch (_) {}
-  }
   mark();
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", mark, { once: true });
   }
-  window.addEventListener("load", function(){ mark(); hideLegacyRail(); }, { once: true });
+  window.addEventListener("load", mark, { once: true });
 })();"#;
 const NOTIFICATION_THREAD_COOLDOWN: Duration = Duration::from_secs(10);
 const NOTIFICATION_APPROVAL_DEDUP_TTL: Duration = Duration::from_secs(300);
@@ -885,6 +878,24 @@ struct TrayMenuHandles {
     status_item: MenuItem<tauri::Wry>,
 }
 
+struct PendingDesktopHandoff {
+    exchange_url: String,
+    handoff_token: SecretString,
+    verifier: SecretString,
+    created_at: Instant,
+}
+
+impl fmt::Debug for PendingDesktopHandoff {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingDesktopHandoff")
+            .field("exchange_url", &self.exchange_url)
+            .field("handoff_token", &"[REDACTED]")
+            .field("verifier", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 pub struct AppState {
     config: Mutex<DesktopConfig>,
     sync_states: Mutex<HashMap<String, WorkspaceSyncState>>,
@@ -905,7 +916,8 @@ pub struct AppState {
     tray_available: AtomicBool,
     oauth_flow: Mutex<Option<ActiveOAuthFlow>>,
     workspace_policies: Mutex<HashMap<String, Arc<Mutex<WorkspaceNavigationPolicy>>>>,
-    handed_off_workspaces: Mutex<HashSet<String>>,
+    pending_handoffs: Mutex<HashMap<String, PendingDesktopHandoff>>,
+    active_handoff_verifiers: Arc<Mutex<HashMap<String, SecretString>>>,
 }
 
 #[cfg(any(debug_assertions, test))]
@@ -1236,8 +1248,8 @@ async fn stop_local_mode_inner<R: tauri::Runtime>(
         rt.external_database_url = None;
     }
 
-    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
-        handed.remove("local");
+    if let Ok(mut pending) = state.pending_handoffs.lock() {
+        pending.remove("local");
     }
 
     if let Some(app_handle) = app {
@@ -1297,12 +1309,8 @@ fn close_workspace_child_webview<R: tauri::Runtime>(
     if let Ok(mut policies) = state.workspace_policies.lock() {
         policies.remove(label);
     }
-    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
-        if label == LOCAL_WORKSPACE_WINDOW_LABEL {
-            handed.remove("local");
-        } else if let Some(ws_id) = label.strip_prefix("workspace-") {
-            handed.remove(ws_id);
-        }
+    if let Ok(mut verifiers) = state.active_handoff_verifiers.lock() {
+        verifiers.remove(label);
     }
     if let Some(wv) = app.get_webview(label) {
         let _ = wv.close();
@@ -1360,6 +1368,7 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
     console_origin: Option<Url>,
     oidc_origin: Option<Url>,
     policies: &Mutex<HashMap<String, Arc<Mutex<WorkspaceNavigationPolicy>>>>,
+    active_handoff_verifiers: &Arc<Mutex<HashMap<String, SecretString>>>,
 ) -> WebviewBuilder<R> {
     let policy = Arc::new(Mutex::new(WorkspaceNavigationPolicy::new(
         paired_origin.clone(),
@@ -1373,6 +1382,9 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
     }
     let nav_policy = Arc::clone(&policy);
     let load_policy = Arc::clone(&policy);
+    let load_origin = paired_origin.clone();
+    let load_label = label.to_string();
+    let load_verifiers = Arc::clone(active_handoff_verifiers);
     let builder = WebviewBuilder::new(label, WebviewUrl::External(target_url))
         .initialization_script(DESKTOP_EMBED_INIT_SCRIPT)
         .on_navigation(move |target| {
@@ -1381,11 +1393,35 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
                 .map(|mut p| p.evaluate_navigation(target))
                 .unwrap_or(false)
         })
-        .on_page_load(move |_wv, payload| {
-            if payload.event() == PageLoadEvent::Finished
-                && let Ok(mut p) = load_policy.lock()
-            {
-                p.on_top_level_page_load(payload.url());
+        .on_page_load(move |wv, payload| {
+            if payload.event() == PageLoadEvent::Finished {
+                if let Ok(mut p) = load_policy.lock() {
+                    p.on_top_level_page_load(payload.url());
+                }
+                if is_allowed_remote_navigation(&load_origin, payload.url()) {
+                    if payload.url().path() == "/api/auth/desktop/handoff" {
+                        let verifier = load_verifiers
+                            .lock()
+                            .ok()
+                            .and_then(|mut map| map.remove(&load_label));
+                        if let Some(secret) = verifier {
+                            let raw = secret.expose();
+                            if !raw.is_empty()
+                                && raw.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || matches!(b, b'-' | b'_' | b'.' | b'~')
+                                })
+                            {
+                                let script = format!(
+                                    "window.__oeCompleteDesktopHandoff && window.__oeCompleteDesktopHandoff(\"{raw}\");"
+                                );
+                                let _ = wv.eval(&script);
+                            }
+                        }
+                    } else if let Ok(mut map) = load_verifiers.lock() {
+                        map.remove(&load_label);
+                    }
+                }
             }
         });
     attach_new_window_handler(builder, app, label, paired_origin)
@@ -1458,8 +1494,8 @@ pub(crate) fn upsert_paired_workspace(
     }
     save_config(&state.config_path, &cfg)?;
 
-    if let Ok(mut handed) = state.handed_off_workspaces.lock() {
-        handed.remove(&id);
+    if let Ok(mut pending) = state.pending_handoffs.lock() {
+        pending.remove(&id);
     }
 
     let sync = state
@@ -1562,87 +1598,31 @@ fn cancel_active_oauth_flow<R: tauri::Runtime>(
     }
 }
 
-async fn maybe_mint_desktop_handoff<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn take_valid_pending_handoff(
     state: &AppState,
     workspace_id: &str,
     paired_origin: &Url,
     target_url: &Url,
-) -> Option<Url> {
-    let already_handed_off = state
-        .handed_off_workspaces
+) -> Option<(Url, SecretString)> {
+    let pending = state
+        .pending_handoffs
         .lock()
         .ok()
-        .is_some_and(|set| set.contains(workspace_id));
-    if already_handed_off {
+        .and_then(|mut map| map.remove(workspace_id))?;
+    if pending.created_at.elapsed() >= PENDING_HANDOFF_MAX_AGE {
         return None;
     }
-
-    let token_opt = if workspace_id == "local" {
-        get_local_personal_token(state.token_store.as_ref()).ok().flatten()
-    } else {
-        get_paired_workspace_token(state.token_store.as_ref(), workspace_id)
-            .ok()
-            .flatten()
-    };
-    let token = token_opt.filter(|t| !t.trim().is_empty())?;
-
-    if !state.sidecar.is_running().await {
-        return None;
-    }
-
-    let base_url = paired_origin.as_str().trim_end_matches('/');
-    let res = state
-        .sidecar
-        .send_command_with_timeout(
-            "workspace_mint_desktop_handoff",
-            serde_json::json!({
-                "workspaceId": workspace_id,
-                "baseUrl": base_url,
-                "token": token,
-            }),
-            Duration::from_secs(10),
-        )
-        .await
-        .ok()?;
-
-    if let Some(apps_val) = res.get("enabledApps").and_then(|v| v.as_array()) {
-        let apps: Vec<String> = apps_val
-            .iter()
-            .filter_map(|v| v.as_str().map(ToString::to_string))
-            .collect();
-        let _ = app.emit_to(
-            "main",
-            "desktop://workspace-apps",
-            serde_json::json!({
-                "workspaceId": workspace_id,
-                "enabledApps": apps,
-            }),
-        );
-    }
-
-    let supported = res
-        .get("supported")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    if !supported {
-        if let Ok(mut set) = state.handed_off_workspaces.lock() {
-            set.insert(workspace_id.to_string());
-        }
-        return None;
-    }
-
-    let handoff_token = res.get("token").and_then(|v| v.as_str())?;
-    let exchange_url = res.get("exchangeUrl").and_then(|v| v.as_str())?;
-    let handoff_url =
-        build_desktop_handoff_url(paired_origin, exchange_url, handoff_token, target_url).ok()?;
-    if let Ok(mut set) = state.handed_off_workspaces.lock() {
-        set.insert(workspace_id.to_string());
-    }
-    Some(handoff_url)
+    let handoff_url = build_desktop_handoff_url(
+        paired_origin,
+        &pending.exchange_url,
+        pending.handoff_token.expose(),
+        target_url,
+    )
+    .ok()?;
+    Some((handoff_url, pending.verifier))
 }
 
-async fn set_inline_workspace_view_inner<R: tauri::Runtime>(
+fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
     input: SetInlineWorkspaceViewInput,
@@ -1721,9 +1701,18 @@ async fn set_inline_workspace_view_inner<R: tauri::Runtime>(
     };
 
     let target_url = build_workspace_target_url(&paired_origin, input.route.as_ref())?;
-    let handoff_url =
-        maybe_mint_desktop_handoff(app, state, workspace_id, &paired_origin, &target_url).await;
-    let initial_or_nav_url = handoff_url.clone().unwrap_or_else(|| target_url.clone());
+    let pending_handoff =
+        take_valid_pending_handoff(state, workspace_id, &paired_origin, &target_url);
+    let has_handoff = pending_handoff.is_some();
+    let initial_or_nav_url = match pending_handoff {
+        Some((handoff_url, verifier)) => {
+            if let Ok(mut verifiers) = state.active_handoff_verifiers.lock() {
+                verifiers.insert(label.clone(), verifier);
+            }
+            handoff_url
+        }
+        None => target_url.clone(),
+    };
     let rect = logical_rect_from_bounds(bounds);
 
     hide_workspace_child_webviews(&main_window, Some(&label));
@@ -1739,7 +1728,7 @@ async fn set_inline_workspace_view_inner<R: tauri::Runtime>(
             policy.oidc_origin = oidc_origin;
         }
         let _ = existing.set_bounds(rect);
-        if handoff_url.is_some() || input.route.is_some() {
+        if has_handoff || input.route.is_some() {
             let _ = existing.navigate(initial_or_nav_url);
         }
         let _ = existing.show();
@@ -1754,14 +1743,18 @@ async fn set_inline_workspace_view_inner<R: tauri::Runtime>(
         console_origin,
         oidc_origin,
         &state.workspace_policies,
+        &state.active_handoff_verifiers,
     );
-    main_window
-        .add_child(
-            builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
-        )
-        .map_err(|e| format!("Failed to attach inline workspace WebView: {e}"))?;
+    if let Err(e) = main_window.add_child(
+        builder,
+        LogicalPosition::new(bounds.x, bounds.y),
+        LogicalSize::new(bounds.width, bounds.height),
+    ) {
+        if let Ok(mut verifiers) = state.active_handoff_verifiers.lock() {
+            verifiers.remove(&label);
+        }
+        return Err(format!("Failed to attach inline workspace WebView: {e}"));
+    }
 
     Ok(())
 }
@@ -1790,11 +1783,15 @@ fn desktop_list_workspaces<R: tauri::Runtime>(
 #[tauri::command]
 async fn desktop_pair_workspace<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
+    app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     input: PairWorkspaceInput,
 ) -> Result<WorkspaceSummary, String> {
     assert_main_cockpit_caller(&webview)?;
     let summary = upsert_paired_workspace(&state, &input.name, &input.base_url, &input.token, None, None)?;
+    // Re-pairing a workspace must tear down any existing child WebView so a stale
+    // cookie jar from a prior user session is never reused for the new account.
+    close_workspace_child_webview(&app, &state, &workspace_window_label(&summary.id));
     sync_sidecar(&state).await?;
     Ok(summary)
 }
@@ -1820,6 +1817,9 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
     if let Ok(mut sync) = state.sync_states.lock() {
         sync.remove(&workspace_id);
     }
+    if let Ok(mut pending) = state.pending_handoffs.lock() {
+        pending.remove(&workspace_id);
+    }
 
     let window_label = workspace_window_label(&workspace_id);
     close_workspace_child_webview(&app, &state, &window_label);
@@ -1829,7 +1829,7 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn desktop_open_workspace_window<R: tauri::Runtime>(
+fn desktop_open_workspace_window<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -1851,22 +1851,21 @@ async fn desktop_open_workspace_window<R: tauri::Runtime>(
             route,
             bounds: Some(bounds),
         },
-    )
-    .await?;
+    )?;
     let _ = main_window.unminimize();
     let _ = main_window.show();
     Ok(())
 }
 
 #[tauri::command]
-async fn desktop_set_inline_workspace_view<R: tauri::Runtime>(
+fn desktop_set_inline_workspace_view<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     input: SetInlineWorkspaceViewInput,
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
-    set_inline_workspace_view_inner(&app, &state, input).await
+    set_inline_workspace_view_inner(&app, &state, input)
 }
 
 #[tauri::command]
@@ -2042,7 +2041,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
-                        Some(bg_authorize_url),
+                        None,
                         None,
                         Some("Sign-in timed out after 5 minutes".to_string()),
                     );
@@ -2070,7 +2069,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                         "error",
                         &bg_flow_id,
                         &bg_base_url,
-                        Some(bg_authorize_url),
+                        None,
                         None,
                         Some(err),
                     );
@@ -2096,6 +2095,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                     code,
                     redirect_uri: redirect_uri.clone(),
                     code_verifier: pkce.code_verifier.clone(),
+                    webview_verifier: pkce.webview_verifier.clone(),
                 };
                 let exchange_fut = bg_state.sidecar.send_command_with_timeout(
                     "oauth_exchange_code",
@@ -2121,7 +2121,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                                 "error",
                                 &bg_flow_id,
                                 &bg_base_url,
-                                Some(bg_authorize_url),
+                                None,
                                 None,
                                 Some(err),
                             );
@@ -2143,7 +2143,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                             "error",
                             &bg_flow_id,
                             &bg_base_url,
-                            Some(bg_authorize_url),
+                            None,
                             None,
                             Some("OAuth token exchange did not return an oe_user_ token".to_string()),
                         );
@@ -2163,6 +2163,34 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                     Ok(summary) => {
                         if *cancel_rx.borrow() || !is_oauth_flow_active(&bg_state, &bg_flow_id) {
                             return;
+                        }
+                        close_workspace_child_webview(
+                            &bg_app,
+                            &bg_state,
+                            &workspace_window_label(&summary.id),
+                        );
+                        if let (Some(handoff_token), Some(exchange_url)) = (
+                            exchange_val
+                                .get("desktopHandoffToken")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            exchange_val
+                                .get("desktopHandoffExchangeUrl")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                        ) && let Ok(mut pending) = bg_state.pending_handoffs.lock()
+                        {
+                            pending.insert(
+                                summary.id.clone(),
+                                PendingDesktopHandoff {
+                                    exchange_url: exchange_url.to_string(),
+                                    handoff_token: SecretString::new(handoff_token.to_string()),
+                                    verifier: pkce.webview_verifier.clone(),
+                                    created_at: Instant::now(),
+                                },
+                            );
                         }
                         let _ = sync_sidecar(&bg_state).await;
                         if clear_oauth_flow_if_matches(&bg_state, &bg_flow_id).is_some() {
@@ -2187,7 +2215,7 @@ async fn desktop_start_oauth_pairing<R: tauri::Runtime>(
                                 "error",
                                 &bg_flow_id,
                                 &bg_base_url,
-                                Some(bg_authorize_url),
+                                None,
                                 None,
                                 Some(err),
                             );
@@ -2368,7 +2396,7 @@ async fn desktop_stop_local_mode<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
+fn desktop_open_local_workspace_window<R: tauri::Runtime>(
     webview: tauri::Webview<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
@@ -2388,8 +2416,7 @@ async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
             route,
             bounds: Some(bounds),
         },
-    )
-    .await?;
+    )?;
     let _ = main_window.unminimize();
     let _ = main_window.show();
     Ok(())
@@ -3184,6 +3211,10 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
         }
         "sidecar_exited" => {
             reset_local_runtime_on_sidecar_stop(&state.local_runtime);
+            if let Ok(mut pending) = state.pending_handoffs.lock() {
+                pending.remove("local");
+            }
+            close_workspace_child_webview(app, state, LOCAL_WORKSPACE_WINDOW_LABEL);
         }
         "sidecar_status" => {
             if payload
@@ -3192,6 +3223,10 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
                 .is_some_and(|s| matches!(s, "restarting" | "degraded" | "stopped"))
             {
                 reset_local_runtime_on_sidecar_stop(&state.local_runtime);
+                if let Ok(mut pending) = state.pending_handoffs.lock() {
+                    pending.remove("local");
+                }
+                close_workspace_child_webview(app, state, LOCAL_WORKSPACE_WINDOW_LABEL);
             }
             let _ = app.emit_to("main", "desktop://sidecar-status", payload);
         }
@@ -3584,7 +3619,8 @@ pub fn run() {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
-            handed_off_workspaces: Mutex::new(HashSet::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
         });
         {
             let init_state = Arc::downgrade(&state);
@@ -3696,7 +3732,8 @@ pub fn run() {
                 tray_handles: Mutex::new(None),
                 oauth_flow: Mutex::new(None),
                 workspace_policies: Mutex::new(HashMap::new()),
-                handed_off_workspaces: Mutex::new(HashSet::new()),
+                pending_handoffs: Mutex::new(HashMap::new()),
+                active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
             });
             {
                 let init_state = Arc::downgrade(&state);
@@ -3957,7 +3994,7 @@ mod tests {
     };
     use crate::pg_supervisor::{DesktopLifecycleAction, DesktopRunEventKind, PgSupervisor};
     use crate::sidecar::SidecarSupervisor;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::{Arc, Mutex};
@@ -4031,7 +4068,8 @@ mod tests {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
-            handed_off_workspaces: Mutex::new(HashSet::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let status = build_local_mode_status(&state);
@@ -4092,7 +4130,8 @@ mod tests {
             tray_handles: Mutex::new(None),
             oauth_flow: Mutex::new(None),
             workspace_policies: Mutex::new(HashMap::new()),
-            handed_off_workspaces: Mutex::new(HashSet::new()),
+            pending_handoffs: Mutex::new(HashMap::new()),
+            active_handoff_verifiers: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -5467,6 +5506,20 @@ mod tests {
             width: 1172.0,
             height: 820.0,
         };
+        // Stage a pending handoff token + verifier (as OAuth exchange does) and verify
+        // that set_inline_workspace_view_inner consumes it synchronously and registers
+        // the verifier for WebView delivery, and close_workspace_child_webview clears it.
+        state.pending_handoffs.lock().unwrap().insert(
+            ws.id.clone(),
+            super::PendingDesktopHandoff {
+                exchange_url: "https://workspace.example.com/api/auth/desktop/handoff".to_string(),
+                handoff_token: crate::keychain::SecretString::new("handoff_tok_123".to_string()),
+                verifier: crate::keychain::SecretString::new(
+                    "verifier_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+                ),
+                created_at: std::time::Instant::now(),
+            },
+        );
         super::set_inline_workspace_view_inner(
             app.handle(),
             &state,
@@ -5481,11 +5534,22 @@ mod tests {
                 bounds: Some(bounds),
             },
         )
-        .await
         .unwrap();
 
         let ws_label = super::workspace_window_label(&ws.id);
         assert!(app.get_webview(&ws_label).is_some());
+        assert!(
+            state.pending_handoffs.lock().unwrap().is_empty(),
+            "pending handoff must be consumed once on first inline attach"
+        );
+        assert!(
+            state
+                .active_handoff_verifiers
+                .lock()
+                .unwrap()
+                .contains_key(&ws_label),
+            "active verifier must be staged for the attached child WebView"
+        );
 
         // Active system-browser OAuth flow hides workspace child webviews until cancelled
         let oauth_label = crate::oauth::oauth_webview_label("flowabc123");
@@ -5510,7 +5574,6 @@ mod tests {
                 bounds: None,
             },
         )
-        .await
         .unwrap();
         super::set_inline_workspace_view_inner(
             app.handle(),
@@ -5527,9 +5590,18 @@ mod tests {
                 }),
             },
         )
-        .await
         .unwrap();
         assert!(app.get_webview(&oauth_label).is_none());
+
+        super::close_workspace_child_webview(app.handle(), &state, &ws_label);
+        assert!(
+            !state
+                .active_handoff_verifiers
+                .lock()
+                .unwrap()
+                .contains_key(&ws_label),
+            "closing child webview must clear any staged verifier"
+        );
 
         super::cancel_active_oauth_flow(app.handle(), &state, None, false);
         assert!(state.oauth_flow.lock().unwrap().is_none());
@@ -5596,7 +5668,6 @@ mod tests {
                 }),
             },
         )
-        .await
         .unwrap();
 
         // visible=false while preparing must also return Ok(()).
@@ -5610,7 +5681,6 @@ mod tests {
                 bounds: None,
             },
         )
-        .await
         .unwrap();
 
         // Invalid bounds must still be rejected.
@@ -5630,7 +5700,6 @@ mod tests {
                     }),
                 },
             )
-            .await
             .is_err()
         );
 

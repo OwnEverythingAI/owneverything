@@ -15,6 +15,14 @@ import { desktopHandoff } from "./desktop-handoff.ts";
 
 export { AuthConfig, readAuthConfig } from "./config.ts";
 export { memberships, user, session, account } from "./schema.ts";
+export {
+  DESKTOP_HANDOFF_TTL_SECONDS,
+  OAUTH_RETURN_COOKIE_NAME,
+  computeDesktopHandoffChallenge,
+  signDesktopHandoffToken,
+  signOAuthReturnCookie,
+  verifyOAuthReturnCookie,
+} from "./desktop-handoff.ts";
 
 export function createAuth(
   db: Db,

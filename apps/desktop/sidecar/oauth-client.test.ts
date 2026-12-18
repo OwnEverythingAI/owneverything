@@ -10,7 +10,6 @@ import {
   computePkceCodeChallenge,
   exchangeOAuthCode,
   fetchDesktopEnabledApps,
-  mintDesktopHandoff,
   normalizeOAuthBaseUrl,
   prepareOAuthPairing,
 } from "./oauth-client.ts";
@@ -668,32 +667,24 @@ describe("Sidecar NDJSON RPC oauth_prepare_pairing & oauth_exchange_code", () =>
   });
 });
 
-describe("mintDesktopHandoff & fetchDesktopEnabledApps", () => {
-  it("mints a 60s handoff token with enabledApps, rejects redirects and cross-origin exchangeUrl, and falls back on 404", async () => {
-    let mode: "ok" | "redirect" | "cross-origin" | "404" = "ok";
-    const srv = await startTestServer((req, res) => {
-      if (req.url === "/api/auth/desktop/handoff" && req.method === "POST") {
-        assert.equal(req.headers.authorization, "Bearer oe_user_test_token");
-        if (mode === "404") {
-          res.writeHead(404);
-          res.end();
-          return;
-        }
-        if (mode === "redirect") {
-          res.writeHead(302, { Location: "https://evil.example/handoff" });
-          res.end();
-          return;
-        }
+describe("exchangeOAuthCode desktop handoff challenge & fetchDesktopEnabledApps", () => {
+  it("sends hashed desktop_handoff_challenge (never raw verifier), validates exchangeUrl origin/path, and fetches enabledApps + customModules", async () => {
+    let mode: "ok" | "cross-origin" | "404" = "ok";
+    const capturedForms: URLSearchParams[] = [];
+    const srv = await startTestServer(async (req, res) => {
+      if (req.url === "/api/mcp/oauth/token" && req.method === "POST") {
+        capturedForms.push(new URLSearchParams(await readRequestBody(req)));
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
           JSON.stringify({
-            token: "handoff_payload.sig",
-            exchangeUrl:
+            access_token: "oe_user_test_token",
+            token_type: "Bearer",
+            scope: "mcp desktop_session",
+            desktop_handoff_token: "handoff_payload.sig",
+            desktop_handoff_exchange_url:
               mode === "cross-origin"
                 ? "https://evil.example/api/auth/desktop/handoff"
                 : `${srv.baseUrl}/api/auth/desktop/handoff`,
-            expiresInSeconds: 60,
-            enabledApps: ["projects", "documents", "crm", "INVALID!", "crm"],
           }),
         );
         return;
@@ -706,7 +697,15 @@ describe("mintDesktopHandoff & fetchDesktopEnabledApps", () => {
           return;
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ enabledApps: ["projects", "inbox", "studio"] }));
+        res.end(
+          JSON.stringify({
+            enabledApps: ["projects", "inbox", "studio", "INVALID!"],
+            customModules: [
+              { slug: "ideas", title: "Ideas" },
+              { slug: "BAD SLUG", title: "Ignored" },
+            ],
+          }),
+        );
         return;
       }
       res.writeHead(404);
@@ -714,18 +713,42 @@ describe("mintDesktopHandoff & fetchDesktopEnabledApps", () => {
     });
 
     try {
-      const okRes = await mintDesktopHandoff({
+      const webviewVerifier = "wv_secret_verifier_0123456789abcdefghijklmno";
+      const okRes = await exchangeOAuthCode({
         baseUrl: srv.baseUrl,
-        token: "oe_user_test_token",
+        clientId: "client_1",
+        code: "code_1",
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+        webviewVerifier,
       });
-      assert.deepEqual(okRes, {
-        supported: true,
-        token: "handoff_payload.sig",
-        exchangeUrl: `${srv.baseUrl}/api/auth/desktop/handoff`,
-        expiresInSeconds: 60,
-        enabledApps: ["projects", "documents", "crm"],
-      });
+      const firstForm = capturedForms[0];
+      assert.ok(firstForm);
+      assert.equal(
+        firstForm.get("desktop_handoff_challenge"),
+        computePkceCodeChallenge(webviewVerifier),
+      );
+      assert.notEqual(firstForm.get("desktop_handoff_challenge"), webviewVerifier);
+      assert.equal(okRes.desktopHandoffToken, "handoff_payload.sig");
+      assert.equal(
+        okRes.desktopHandoffExchangeUrl,
+        `${srv.baseUrl}/api/auth/desktop/handoff`,
+      );
 
+      // Cross-origin exchangeUrl is ignored safely without leaking token
+      mode = "cross-origin";
+      const crossOriginRes = await exchangeOAuthCode({
+        baseUrl: srv.baseUrl,
+        clientId: "client_1",
+        code: "code_2",
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+        webviewVerifier,
+      });
+      assert.equal(crossOriginRes.desktopHandoffToken, undefined);
+      assert.equal(crossOriginRes.desktopHandoffExchangeUrl, undefined);
+
+      mode = "ok";
       const appsRes = await fetchDesktopEnabledApps({
         baseUrl: srv.baseUrl,
         token: "oe_user_test_token",
@@ -733,41 +756,10 @@ describe("mintDesktopHandoff & fetchDesktopEnabledApps", () => {
       assert.deepEqual(appsRes, {
         supported: true,
         enabledApps: ["projects", "inbox", "studio"],
+        customModules: [{ slug: "ideas", title: "Ideas" }],
       });
-
-      mode = "redirect";
-      await assert.rejects(
-        () =>
-          mintDesktopHandoff({
-            baseUrl: srv.baseUrl,
-            token: "oe_user_test_token",
-          }),
-        /Refusing HTTP 302 redirect/,
-      );
-
-      mode = "cross-origin";
-      await assert.rejects(
-        () =>
-          mintDesktopHandoff({
-            baseUrl: srv.baseUrl,
-            token: "oe_user_test_token",
-          }),
-        /must match the workspace origin/,
-      );
 
       mode = "404";
-      const unsupported = await mintDesktopHandoff({
-        baseUrl: srv.baseUrl,
-        token: "oe_user_test_token",
-      });
-      assert.deepEqual(unsupported, {
-        supported: false,
-        token: null,
-        exchangeUrl: null,
-        expiresInSeconds: null,
-        enabledApps: null,
-      });
-
       const appsUnsupported = await fetchDesktopEnabledApps({
         baseUrl: srv.baseUrl,
         token: "oe_user_test_token",
@@ -775,6 +767,7 @@ describe("mintDesktopHandoff & fetchDesktopEnabledApps", () => {
       assert.deepEqual(appsUnsupported, {
         supported: false,
         enabledApps: null,
+        customModules: [],
       });
     } finally {
       await srv.close();

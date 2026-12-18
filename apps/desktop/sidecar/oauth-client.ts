@@ -31,6 +31,7 @@ export interface ExchangeOAuthCodeParams {
   readonly code: string;
   readonly redirectUri: string;
   readonly codeVerifier: string;
+  readonly webviewVerifier?: string | undefined;
   readonly fetchFn?: typeof fetch | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -39,21 +40,13 @@ export interface ExchangeOAuthCodeResult {
   readonly accessToken: string;
   readonly tokenType: string;
   readonly scope: string;
+  readonly desktopHandoffToken?: string | undefined;
+  readonly desktopHandoffExchangeUrl?: string | undefined;
 }
 
-export interface MintDesktopHandoffParams {
-  readonly baseUrl: string;
-  readonly token: string;
-  readonly fetchFn?: typeof fetch | undefined;
-  readonly signal?: AbortSignal | undefined;
-}
-
-export interface MintDesktopHandoffResult {
-  readonly supported: boolean;
-  readonly token: string | null;
-  readonly exchangeUrl: string | null;
-  readonly expiresInSeconds: number | null;
-  readonly enabledApps: readonly string[] | null;
+export interface CustomModuleNavEntry {
+  readonly slug: string;
+  readonly title: string;
 }
 
 export interface FetchDesktopEnabledAppsParams {
@@ -66,6 +59,7 @@ export interface FetchDesktopEnabledAppsParams {
 export interface FetchDesktopEnabledAppsResult {
   readonly supported: boolean;
   readonly enabledApps: readonly string[] | null;
+  readonly customModules: readonly CustomModuleNavEntry[];
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -521,13 +515,19 @@ export async function exchangeOAuthCode(
   );
   const fetchFn = params.fetchFn ?? globalThis.fetch;
 
-  const formBody = new URLSearchParams({
+  const formFields: Record<string, string> = {
     grant_type: "authorization_code",
     code,
     client_id: clientId,
     redirect_uri: redirectUri,
     code_verifier: codeVerifier,
-  }).toString();
+  };
+  if (typeof params.webviewVerifier === "string" && params.webviewVerifier.trim()) {
+    formFields["desktop_handoff_challenge"] = computePkceCodeChallenge(
+      params.webviewVerifier.trim(),
+    );
+  }
+  const formBody = new URLSearchParams(formFields).toString();
 
   const tokenRes = await fetchStrictNoRedirect(
     fetchFn,
@@ -582,10 +582,40 @@ export async function exchangeOAuthCode(
       ? tokenJson["scope"].trim()
       : "mcp";
 
+  let desktopHandoffToken: string | undefined;
+  let desktopHandoffExchangeUrl: string | undefined;
+  const rawHandoffToken =
+    tokenJson && typeof tokenJson["desktop_handoff_token"] === "string"
+      ? tokenJson["desktop_handoff_token"].trim()
+      : "";
+  const rawExchangeUrl =
+    tokenJson && typeof tokenJson["desktop_handoff_exchange_url"] === "string"
+      ? tokenJson["desktop_handoff_exchange_url"].trim()
+      : "";
+  if (rawHandoffToken && rawExchangeUrl) {
+    try {
+      const parsedExchange = new URL(rawExchangeUrl);
+      if (
+        parsedExchange.origin === origin &&
+        parsedExchange.pathname === "/api/auth/desktop/handoff" &&
+        parsedExchange.username === "" &&
+        parsedExchange.password === ""
+      ) {
+        desktopHandoffToken = rawHandoffToken;
+        desktopHandoffExchangeUrl = `${parsedExchange.origin}${parsedExchange.pathname}`;
+      }
+    } catch {
+      // Ignore malformed optional handoff metadata; OAuth token itself remains valid.
+    }
+  }
+
   return {
     accessToken,
     tokenType,
     scope,
+    ...(desktopHandoffToken && desktopHandoffExchangeUrl
+      ? { desktopHandoffToken, desktopHandoffExchangeUrl }
+      : {}),
   };
 }
 
@@ -605,88 +635,20 @@ function parseEnabledApps(raw: unknown): readonly string[] | null {
   return out;
 }
 
-export async function mintDesktopHandoff(
-  params: MintDesktopHandoffParams,
-): Promise<MintDesktopHandoffResult> {
-  const origin = normalizeOAuthBaseUrl(params.baseUrl);
-  const token = requireNonEmptyString(params.token, "token");
-  const fetchFn = params.fetchFn ?? globalThis.fetch;
-
-  const res = await fetchStrictNoRedirect(
-    fetchFn,
-    `${origin}/api/auth/desktop/handoff`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
-      },
-      signal: combinedSignal(TOKEN_TIMEOUT_MS, params.signal),
-    },
-  );
-
-  if (res.status === 404 || res.status === 405) {
-    return {
-      supported: false,
-      token: null,
-      exchangeUrl: null,
-      expiresInSeconds: null,
-      enabledApps: null,
-    };
+function parseCustomModules(raw: unknown): readonly CustomModuleNavEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomModuleNavEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const slug = typeof obj["slug"] === "string" ? obj["slug"].trim() : "";
+    const title = typeof obj["title"] === "string" ? obj["title"].trim() : "";
+    if (!VALID_APP_SLUG_RE.test(slug) || !title || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({ slug, title: title.slice(0, 80) });
   }
-
-  const text = await readBoundedText(res, MAX_JSON_BYTES);
-  const json = parseJsonObject(text);
-
-  if (!res.ok) {
-    throw new Error(
-      extractOAuthErrorMessage(
-        json,
-        `Desktop session handoff failed with HTTP ${res.status}`,
-      ),
-    );
-  }
-
-  const handoffToken =
-    json && typeof json["token"] === "string" ? json["token"].trim() : "";
-  if (!handoffToken) {
-    throw new Error("Desktop handoff endpoint did not return a token");
-  }
-
-  const rawExchangeUrl =
-    json && typeof json["exchangeUrl"] === "string"
-      ? json["exchangeUrl"].trim()
-      : `${origin}/api/auth/desktop/handoff`;
-  let parsedExchange: URL;
-  try {
-    parsedExchange = new URL(rawExchangeUrl);
-  } catch {
-    throw new Error("Desktop handoff endpoint returned an invalid exchangeUrl");
-  }
-  if (
-    parsedExchange.origin !== origin ||
-    parsedExchange.pathname !== "/api/auth/desktop/handoff" ||
-    parsedExchange.username !== "" ||
-    parsedExchange.password !== ""
-  ) {
-    throw new Error(
-      "Desktop handoff exchangeUrl must match the workspace origin and handoff path",
-    );
-  }
-
-  const rawExpires = json?.["expiresInSeconds"];
-  const expiresInSeconds =
-    typeof rawExpires === "number" && Number.isFinite(rawExpires) && rawExpires > 0
-      ? Math.min(Math.floor(rawExpires), 300)
-      : 60;
-
-  return {
-    supported: true,
-    token: handoffToken,
-    exchangeUrl: `${parsedExchange.origin}${parsedExchange.pathname}`,
-    expiresInSeconds,
-    enabledApps: parseEnabledApps(json?.["enabledApps"]),
-  };
+  return out;
 }
 
 export async function fetchDesktopEnabledApps(
@@ -710,7 +672,7 @@ export async function fetchDesktopEnabledApps(
   );
 
   if (res.status === 404 || res.status === 405) {
-    return { supported: false, enabledApps: null };
+    return { supported: false, enabledApps: null, customModules: [] };
   }
 
   const text = await readBoundedText(res, MAX_JSON_BYTES);
@@ -727,5 +689,6 @@ export async function fetchDesktopEnabledApps(
   return {
     supported: true,
     enabledApps: parseEnabledApps(json?.["enabledApps"]),
+    customModules: parseCustomModules(json?.["customModules"]),
   };
 }

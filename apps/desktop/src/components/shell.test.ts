@@ -4,7 +4,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { computeInlineWebviewSyncInput } from "../App.tsx";
+import {
+  computeInlineWebviewSyncInput,
+  shouldSkipRedundantInlineSync,
+} from "../App.tsx";
 import type { LocalModeStatus } from "../types.ts";
 import { AppViewport, formatOAuthHost } from "./AppViewport.tsx";
 import {
@@ -65,6 +68,7 @@ describe("True Single-Rail Desktop Shell", () => {
         activeInlineView: "app",
         activeAppModule: "projects",
         enabledApps: ["projects", "documents", "crm", "inbox"],
+        customModules: [{ slug: "ideas", title: "Ideas Triage" }],
         pendingApprovalsCount: 3,
         workspaces: SAMPLE_WORKSPACES,
         activeWorkspaceId: "ws_north",
@@ -84,6 +88,7 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(html, /data-tip="Documents"/);
     assert.match(html, /data-tip="CRM"/);
     assert.match(html, /data-tip="Inbox"/);
+    assert.match(html, /data-tip="Ideas Triage"/);
     // Disabled modules are filtered out
     assert.equal(html.includes('data-tip="Billing"'), false);
     assert.equal(html.includes('data-tip="Outbound"'), false);
@@ -213,6 +218,33 @@ describe("True Single-Rail Desktop Shell", () => {
     assert.match(oauthHtml, /Paste token manually/);
     assert.match(oauthHtml, /Cancel/);
     assert.equal(oauthHtml.includes("Launch Local Workspace"), false);
+
+    // Error state renders Retry sign-in instead of dead Open in browser / Copy links
+    const oauthErrorHtml = renderToStaticMarkup(
+      createElement(AppViewport, {
+        inTauri: true,
+        activeWorkspaceId: "ws_north",
+        localStatus: STOPPED_LOCAL,
+        localStartBusy: false,
+        oauthFlow: {
+          status: "error",
+          flowId: "flow_1",
+          baseUrl: "https://northstar.owneverything.cloud",
+          authorizeUrl: null,
+          error: "Sign-in timed out after 5 minutes",
+        },
+        onBoundsChange: () => {},
+        onLaunchOAuth: () => {},
+        onRetryOAuth: () => {},
+        onCancelOAuth: () => {},
+        onPasteTokenManually: () => {},
+        onStartLocal: () => {},
+      }),
+    );
+    assert.match(oauthErrorHtml, /Retry sign-in/);
+    assert.match(oauthErrorHtml, /Sign-in timed out after 5 minutes/);
+    assert.equal(oauthErrorHtml.includes("Open in browser"), false);
+    assert.equal(oauthErrorHtml.includes("Copy sign-in link"), false);
 
     const localStoppedHtml = renderToStaticMarkup(
       createElement(AppViewport, {
@@ -448,6 +480,41 @@ describe("True Single-Rail Desktop Shell", () => {
         appBounds: { x: 48, y: 44, width: 960, height: 676 },
       }),
       { input: { visible: false }, consumePendingRoute: false },
+    );
+
+    // 8. Redundant sync guard prevents double IPC when pendingAppRoute clears without changing bounds/workspace
+    assert.equal(
+      shouldSkipRedundantInlineSync(
+        { visible: true, workspaceId: "ws_north", bounds },
+        { visible: true, workspaceId: "ws_north", bounds },
+      ),
+      true,
+    );
+    assert.equal(
+      shouldSkipRedundantInlineSync(
+        { visible: true, workspaceId: "ws_north", bounds },
+        {
+          visible: true,
+          workspaceId: "ws_north",
+          route: { module: "projects" },
+          bounds,
+        },
+      ),
+      false,
+    );
+    assert.equal(
+      shouldSkipRedundantInlineSync(
+        { visible: true, workspaceId: "ws_north", bounds },
+        { visible: true, workspaceId: "ws_south", bounds },
+      ),
+      false,
+    );
+    assert.equal(
+      shouldSkipRedundantInlineSync(
+        { visible: true, workspaceId: "ws_north", bounds },
+        { visible: false },
+      ),
+      false,
     );
   });
 

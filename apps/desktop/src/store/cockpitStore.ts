@@ -8,6 +8,7 @@ import {
   type ByokProviderId,
   type CapabilityProfile,
   type CliProbeResult,
+  type CustomModuleNavEntry,
   type DesktopPrefsResponse,
   type DeviceExecutionGrant,
   type DriverCapabilities,
@@ -243,8 +244,11 @@ export interface CockpitState {
 
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly activeInlineView: InlineView;
-  readonly activeAppModule: string;
+  readonly activeAppModuleByWorkspace: Readonly<Record<string, string>>;
   readonly enabledAppsByWorkspace: Readonly<Record<string, readonly string[]>>;
+  readonly customModulesByWorkspace: Readonly<
+    Record<string, readonly CustomModuleNavEntry[]>
+  >;
   readonly oauthFlow: OAuthFlowState | null;
   readonly pendingAppRoute: PendingAppRoute | null;
   readonly contextRailOpenByThread: Readonly<Record<string, boolean>>;
@@ -408,8 +412,9 @@ function createInitialState(): CockpitState {
     stagedAttachmentsByThread: {},
     operationsByKey: {},
     activeInlineView: "threads",
-    activeAppModule: "home",
+    activeAppModuleByWorkspace: {},
     enabledAppsByWorkspace: {},
+    customModulesByWorkspace: {},
     oauthFlow: null,
     pendingAppRoute: null,
     contextRailOpenByThread: {},
@@ -575,6 +580,7 @@ export function createCockpitStore(
   let threadSelectSeq = 0;
   let oauthGeneration = 0;
   let oauthStartInFlight = false;
+  const enabledAppsSeqByWorkspace = new Map<string, number>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1293,7 +1299,10 @@ export function createCockpitStore(
       setState((prev) => ({
         ...prev,
         activeInlineView: "app",
-        activeAppModule: normalized,
+        activeAppModuleByWorkspace: {
+          ...prev.activeAppModuleByWorkspace,
+          [wsId]: normalized,
+        },
         pendingAppRoute: {
           workspaceId: wsId,
           route: { module: normalized },
@@ -1309,22 +1318,44 @@ export function createCockpitStore(
           ...prev.enabledAppsByWorkspace,
           [ev.workspaceId]: ev.enabledApps,
         },
+        ...(Array.isArray(ev.customModules)
+          ? {
+              customModulesByWorkspace: {
+                ...prev.customModulesByWorkspace,
+                [ev.workspaceId]: ev.customModules,
+              },
+            }
+          : {}),
       }));
     },
 
     async refreshWorkspaceEnabledApps(workspaceId: string): Promise<void> {
       if (!transport.isTauri() || !workspaceId) return;
+      const reqSeq = (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1;
+      enabledAppsSeqByWorkspace.set(workspaceId, reqSeq);
       try {
         const res = await transport.threadRpc<{
           workspaceId?: string;
           enabledApps?: readonly string[] | null;
+          customModules?: readonly CustomModuleNavEntry[] | null;
         }>("workspace.enabledApps", { workspaceId });
+        if (enabledAppsSeqByWorkspace.get(workspaceId) !== reqSeq) {
+          return;
+        }
         if (Array.isArray(res?.enabledApps)) {
+          const nextEnabled = res.enabledApps;
+          const nextCustom = Array.isArray(res.customModules)
+            ? res.customModules
+            : [];
           setState((prev) => ({
             ...prev,
             enabledAppsByWorkspace: {
               ...prev.enabledAppsByWorkspace,
-              [workspaceId]: res.enabledApps!,
+              [workspaceId]: nextEnabled,
+            },
+            customModulesByWorkspace: {
+              ...prev.customModulesByWorkspace,
+              [workspaceId]: nextCustom,
             },
           }));
         }
@@ -2096,9 +2127,6 @@ export function createCockpitStore(
       setState((prev) => ({
         ...prev,
         ...applyWorkspaceSwitchSlice(prev, workspaceId),
-        ...(prev.activeWorkspaceId !== workspaceId
-          ? { activeAppModule: "home" }
-          : {}),
       }));
       if (transport.isTauri()) {
         void actions.refreshWorkspaceEnabledApps(workspaceId);
@@ -3153,7 +3181,15 @@ export function createCockpitStore(
       return runOperation("pair", async () => {
         const summary = await transport.pairWorkspace(input);
         await actions.refreshConnections();
-        setState((prev) => ({ ...prev, activeWorkspaceId: summary.id }));
+        setState((prev) => ({
+          ...prev,
+          activeWorkspaceId: summary.id,
+          activeAppModuleByWorkspace: {
+            ...prev.activeAppModuleByWorkspace,
+            [summary.id]: "home",
+          },
+        }));
+        void actions.refreshWorkspaceEnabledApps(summary.id);
         await actions.refreshThreads(summary.id);
         await actions.refreshOperationalLists(summary.id);
         return summary;
@@ -3163,13 +3199,27 @@ export function createCockpitStore(
     async unpairWorkspace(workspaceId: string): Promise<void> {
       actions.clearSearch();
       await runOperation(`unpair:${workspaceId}`, async () => {
+        // Bump sequence to discard any in-flight enabledApps refresh for this workspace.
+        enabledAppsSeqByWorkspace.set(
+          workspaceId,
+          (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1,
+        );
         await transport.unpairWorkspace(workspaceId);
         setState((prev) => {
           const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
           delete nextApprovalsByWs[workspaceId];
+          const nextEnabledAppsByWs = { ...prev.enabledAppsByWorkspace };
+          delete nextEnabledAppsByWs[workspaceId];
+          const nextCustomModulesByWs = { ...prev.customModulesByWorkspace };
+          delete nextCustomModulesByWs[workspaceId];
+          const nextActiveAppModuleByWs = { ...prev.activeAppModuleByWorkspace };
+          delete nextActiveAppModuleByWs[workspaceId];
           return {
             ...prev,
             approvalsByWorkspaceId: nextApprovalsByWs,
+            enabledAppsByWorkspace: nextEnabledAppsByWs,
+            customModulesByWorkspace: nextCustomModulesByWs,
+            activeAppModuleByWorkspace: nextActiveAppModuleByWs,
             ...(prev.activeWorkspaceId === workspaceId
               ? { approvals: [], automations: [], runs: [] }
               : {}),
@@ -3204,7 +3254,10 @@ export function createCockpitStore(
           ...prev,
           ...applyWorkspaceSwitchSlice(prev, workspaceId),
           activeInlineView: "app",
-          activeAppModule: normalizedMod,
+          activeAppModuleByWorkspace: {
+            ...prev.activeAppModuleByWorkspace,
+            [workspaceId]: normalizedMod,
+          },
           pendingAppRoute: {
             workspaceId,
             ...(route ? { route } : {}),
@@ -3276,6 +3329,7 @@ export function createCockpitStore(
                 oauthFlow: {
                   ...prev.oauthFlow,
                   status: "error",
+                  authorizeUrl: null,
                   error: "OAuth pairing is unavailable in this runtime.",
                 },
               }
@@ -3324,6 +3378,7 @@ export function createCockpitStore(
                 oauthFlow: {
                   ...prev.oauthFlow,
                   status: "error",
+                  authorizeUrl: null,
                   error: message,
                 },
               }
@@ -3390,8 +3445,7 @@ export function createCockpitStore(
                   status: "error",
                   flowId: event.flowId,
                   baseUrl: event.baseUrl || prev.oauthFlow.baseUrl,
-                  authorizeUrl:
-                    event.authorizeUrl ?? prev.oauthFlow.authorizeUrl ?? null,
+                  authorizeUrl: null,
                   ...(prev.oauthFlow.name ? { name: prev.oauthFlow.name } : {}),
                   error: event.error ?? "Sign-in failed",
                 },
@@ -3409,10 +3463,13 @@ export function createCockpitStore(
           ...prev,
           oauthFlow: null,
           activeInlineView: "app",
-          activeAppModule: "home",
           pendingAppRoute: null,
           ...(ws
             ? {
+                activeAppModuleByWorkspace: {
+                  ...prev.activeAppModuleByWorkspace,
+                  [ws.id]: "home",
+                },
                 workspacesById: {
                   ...prev.workspacesById,
                   [ws.id]: ws,
