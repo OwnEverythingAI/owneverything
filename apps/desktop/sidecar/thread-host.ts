@@ -283,9 +283,9 @@ export function computeAgentReceiptLookupHashes(
 
 export function sanitizeNotificationText(raw: string, maxLen = 140): string {
   const redacted = raw
-    .replace(/\bBearer\s+[A-Za-z0-9._\-+=]+/gi, "Bearer [REDACTED]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]")
     .replace(/\b(?:oe_user_|oe_run_|sk-)[A-Za-z0-9._\-]{4,}/g, "[REDACTED]")
-    .replace(/\bat\s+[^\r\n]+(?:\([^)]*\)|:\d+:\d+)/g, "")
+    .replace(/(?:^|\r?\n)\s*at\s+[^\r\n]*(?:\([^)\r\n]*\)|:\d+:\d+)[^\r\n]*/g, "")
     .replace(
       /(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|etc|opt|usr|Volumes|private)\/)[^\s"'`<>]+/g,
       "[path]",

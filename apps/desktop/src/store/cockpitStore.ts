@@ -524,6 +524,8 @@ export function createCockpitStore(
   const pendingScrollValues = new Map<string, number>();
   let searchRequestSeq = 0;
   let operationalListRequestSeq = 0;
+  let workspaceSwitchSeq = 0;
+  let threadSelectSeq = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1833,6 +1835,8 @@ export function createCockpitStore(
         void actions.flushDraft(prevThreadId);
         void actions.flushScrollOffset(prevThreadId);
       }
+      const switchSeq =
+        prevWs !== targetWs ? ++workspaceSwitchSeq : workspaceSwitchSeq;
       if (prevWs !== targetWs) {
         actions.clearSearch();
         operationalListRequestSeq += 1;
@@ -1858,6 +1862,12 @@ export function createCockpitStore(
           actions.refreshThreads(targetWs),
           actions.refreshOperationalLists(targetWs),
         ]);
+      }
+      if (
+        switchSeq !== workspaceSwitchSeq ||
+        state.activeWorkspaceId !== targetWs
+      ) {
+        return;
       }
       await actions.selectThread(threadId);
     },
@@ -1965,6 +1975,7 @@ export function createCockpitStore(
         void actions.flushScrollOffset(prevThreadId);
       }
       actions.clearSearch();
+      const switchSeq = ++workspaceSwitchSeq;
       operationalListRequestSeq += 1;
       setState((prev) => ({
         ...prev,
@@ -1978,6 +1989,12 @@ export function createCockpitStore(
           actions.refreshThreads(workspaceId),
           actions.refreshOperationalLists(workspaceId),
         ]);
+        if (
+          switchSeq !== workspaceSwitchSeq ||
+          state.activeWorkspaceId !== workspaceId
+        ) {
+          return;
+        }
         const activeTid = state.activeThreadIdByWorkspace[workspaceId];
         if (activeTid) {
           await actions.selectThread(activeTid);
@@ -2073,18 +2090,30 @@ export function createCockpitStore(
         });
       };
 
+      const switchSeq = prevWs !== wsId ? ++workspaceSwitchSeq : workspaceSwitchSeq;
+      if (prevWs !== wsId) {
+        operationalListRequestSeq += 1;
+      }
       ensureHitInState();
       if (transport.isTauri() && prevWs !== wsId) {
         await Promise.allSettled([
           actions.refreshThreads(wsId),
           actions.refreshOperationalLists(wsId),
         ]);
+        if (switchSeq !== workspaceSwitchSeq || state.activeWorkspaceId !== wsId) {
+          return;
+        }
         ensureHitInState();
+      }
+      if (switchSeq !== workspaceSwitchSeq || state.activeWorkspaceId !== wsId) {
+        return;
       }
       await actions.selectThread(hit.thread.id);
     },
 
     async selectThread(threadId: string): Promise<void> {
+      const switchSeqAtStart = workspaceSwitchSeq;
+      const selectSeq = ++threadSelectSeq;
       const existingThread = state.threadsById[threadId];
       const existingVs = state.viewStateByThread[threadId];
       const prevWs =
@@ -2124,6 +2153,12 @@ export function createCockpitStore(
 
       if (!transport.isTauri()) return;
       await actions.subscribeThread(threadId);
+      if (
+        switchSeqAtStart !== workspaceSwitchSeq ||
+        selectSeq !== threadSelectSeq
+      ) {
+        return;
+      }
       const snapVs = state.viewStateByThread[threadId];
       const snapThread = state.threadsById[threadId];
       const baselineReadSeq =
@@ -3057,6 +3092,7 @@ export function createCockpitStore(
     async startLocalMode(): Promise<void> {
       await runOperation("local:start", async () => {
         const next = await transport.startLocalMode();
+        workspaceSwitchSeq += 1;
         operationalListRequestSeq += 1;
         setState((prev) => ({
           ...prev,

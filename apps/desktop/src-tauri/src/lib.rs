@@ -697,12 +697,10 @@ fn redact_token_prefixes(input: &str) -> String {
     out
 }
 
-pub fn sanitize_notification_body(raw: &str) -> String {
-    let without_frames_or_paths = redact_stack_frames_and_paths(raw);
-    let redacted = redact_token_prefixes(&without_frames_or_paths);
-    let mut collapsed = String::with_capacity(redacted.len());
+fn collapse_whitespace(raw: &str) -> String {
+    let mut collapsed = String::with_capacity(raw.len());
     let mut last_was_space = false;
-    for ch in redacted.chars() {
+    for ch in raw.chars() {
         let normalized = if ch.is_control() || ch.is_whitespace() {
             ' '
         } else {
@@ -718,7 +716,14 @@ pub fn sanitize_notification_body(raw: &str) -> String {
             last_was_space = false;
         }
     }
-    let trimmed = collapsed.trim();
+    collapsed.trim().to_string()
+}
+
+pub fn sanitize_notification_body(raw: &str) -> String {
+    let collapsed = collapse_whitespace(raw);
+    let without_frames_or_paths = redact_stack_frames_and_paths(&collapsed);
+    let redacted = redact_token_prefixes(&without_frames_or_paths);
+    let trimmed = redacted.trim();
     let char_count = trimmed.chars().count();
     if char_count <= 140 {
         trimmed.to_string()
@@ -2108,11 +2113,12 @@ fn dispatch_desktop_notification(
         return;
     }
 
+    let safe_title = sanitize_notification_body(title);
     let safe_body = sanitize_notification_body(raw_body);
     let mut builder = app
         .notification()
         .builder()
-        .title(title)
+        .title(safe_title)
         .body(safe_body)
         .extra("view", view);
     if let Some(ws) = workspace_id.filter(|s| !s.is_empty()) {
@@ -2122,6 +2128,27 @@ fn dispatch_desktop_notification(
         builder = builder.extra("threadId", tid);
     }
     let _ = builder.show();
+}
+
+fn format_approval_notification(payload: &Value) -> (String, String) {
+    let ws_name = payload
+        .get("workspaceName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Workspace");
+    let action = payload
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("approval");
+    let step_title = payload.get("stepTitle").and_then(|v| v.as_str());
+    let raw_body = if let Some(step) = step_title {
+        format!("{step} ({action})")
+    } else {
+        format!("Pending approval: {action}")
+    };
+    (
+        sanitize_notification_body(&format!("Approval needed — {ws_name}")),
+        sanitize_notification_body(&raw_body),
+    )
 }
 
 fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, payload: Value) {
@@ -2135,20 +2162,7 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
             let _ = app.emit_to("main", "desktop://sync-state", payload);
         }
         "approval_notification" => {
-            let ws_name = payload
-                .get("workspaceName")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Workspace");
-            let action = payload
-                .get("action")
-                .and_then(|v| v.as_str())
-                .unwrap_or("approval");
-            let step_title = payload.get("stepTitle").and_then(|v| v.as_str());
-            let raw_body = if let Some(step) = step_title {
-                format!("{step} ({action})")
-            } else {
-                format!("Pending approval: {action}")
-            };
+            let (title, body) = format_approval_notification(&payload);
             let workspace_id = payload.get("workspaceId").and_then(|v| v.as_str());
             let thread_id = payload.get("threadId").and_then(|v| v.as_str());
             let dedup_key = payload
@@ -2160,8 +2174,8 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
                 app,
                 state,
                 NotificationKind::Attention,
-                &format!("Approval needed — {ws_name}"),
-                &raw_body,
+                &title,
+                &body,
                 dedup_key.as_deref(),
                 workspace_id,
                 "approvals",
@@ -2963,7 +2977,7 @@ mod tests {
         PairWorkspaceInput, PairedWorkspaceRecord, acquire_instance_lock, build_local_mode_status,
         build_sidecar_init_context, build_workspace_summaries, collect_local_credentials_payload,
         collect_sidecar_payloads, detect_wall_clock_wake_jump, evaluate_desktop_run_event_policy,
-        format_tray_status_label, persist_bootstrapped_local_credentials,
+        format_tray_status_label, format_approval_notification, persist_bootstrapped_local_credentials,
         reset_local_runtime_on_sidecar_stop, resolve_instance_lock_path, sanitize_notification_body,
         should_dispatch_os_notification, validate_granted_folder_path,
     };
@@ -3759,6 +3773,28 @@ mod tests {
             sanitize_notification_body("Stopped at step 2 (user cancelled)"),
             "Stopped at step 2 (user cancelled)"
         );
+
+        // Multi-whitespace / tab / newline Bearer tokens must be redacted after whitespace collapse
+        for variant in ["Bearer  secret123", "Bearer\tsecret123", "Bearer\nsecret123"] {
+            let cleaned = sanitize_notification_body(variant);
+            assert!(
+                !cleaned.contains("secret123"),
+                "variant {variant:?} leaked token: {cleaned}"
+            );
+            assert_eq!(cleaned, "Bearer [REDACTED]");
+        }
+
+        let approval_payload = serde_json::json!({
+            "workspaceName": "Studio Bearer  ws_tok_888",
+            "action": "http.post",
+            "stepTitle": "Call API with Bearer\tsecret123 and Bearer\nsecret456"
+        });
+        let (approval_title, approval_body) = format_approval_notification(&approval_payload);
+        assert!(!approval_title.contains("ws_tok_888"));
+        assert!(approval_title.contains("Bearer [REDACTED]"));
+        assert!(!approval_body.contains("secret123"));
+        assert!(!approval_body.contains("secret456"));
+        assert!(approval_body.contains("Bearer [REDACTED]"));
     }
 
     #[test]

@@ -2309,6 +2309,13 @@ describe("cockpitStore", () => {
     let resolveSlowPairedApprovals!: (value: never) => void;
     let resolveSlowPairedAutomations!: (value: never) => void;
     let resolveSlowPairedRuns!: (value: never) => void;
+    let resolveSlowCloudThreads!: (value: { threads: ThreadSummary[] }) => void;
+
+    const slowCloudThread = makeThread({
+      id: "th_cloud_slow",
+      workspaceConnectionId: "ws_cloud",
+      title: "Slow Cloud Thread",
+    });
 
     const pairedApproval = {
       workspaceId: "ws_cloud",
@@ -2369,37 +2376,64 @@ describe("cockpitStore", () => {
       error: null,
     };
 
+    const subscribedThreads: string[] = [];
     const store = createCockpitStore(
-      makeMockTransport(async () => ({}), {
-        listApprovals: async (wsId) => {
-          if (wsId === "ws_cloud") {
+      makeMockTransport(
+        async (method, params) => {
+          if (
+            method === "thread.list" &&
+            params["workspaceConnectionId"] === "ws_cloud"
+          ) {
             return new Promise((resolve) => {
-              resolveSlowPairedApprovals = resolve;
+              resolveSlowCloudThreads = resolve;
             });
           }
-          return [];
-        },
-        listAutomations: async (wsId) => {
-          if (wsId === "ws_cloud") {
-            return new Promise((resolve) => {
-              resolveSlowPairedAutomations = resolve;
-            });
+          if (method === "thread.list") {
+            return { threads: [] };
           }
-          return [];
-        },
-        listRuns: async (wsId) => {
-          if (wsId === "ws_cloud") {
-            return new Promise((resolve) => {
-              resolveSlowPairedRuns = resolve;
-            });
+          if (method === "thread.subscribe") {
+            const tid = String(params["threadId"]);
+            subscribedThreads.push(tid);
+            return {
+              subscriptionId: `sub_${tid}`,
+              snapshot: makeSnapshot(slowCloudThread, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
           }
-          return [];
+          return {};
         },
-      }),
+        {
+          listApprovals: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedApprovals = resolve;
+              });
+            }
+            return [];
+          },
+          listAutomations: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedAutomations = resolve;
+              });
+            }
+            return [];
+          },
+          listRuns: async (wsId) => {
+            if (wsId === "ws_cloud") {
+              return new Promise((resolve) => {
+                resolveSlowPairedRuns = resolve;
+              });
+            }
+            return [];
+          },
+        },
+      ),
     );
 
     try {
-      // Seed active workspace as ws_cloud and kick off a slow operational list fetch.
+      // Seed active workspace as ws_cloud and kick off a slow operational list + thread list fetch.
       const slowCloudRefresh = store.selectWorkspace("ws_cloud");
       // Before ws_cloud responds, switch to "local".
       await store.selectWorkspace("local");
@@ -2408,13 +2442,19 @@ describe("cockpitStore", () => {
       assert.equal(store.getSnapshot().automations.length, 0);
       assert.equal(store.getSnapshot().runs.length, 0);
 
-      // Late stale responses from ws_cloud arrive — must NOT overwrite local lists!
+      // Late stale responses from ws_cloud arrive — must NOT overwrite local lists or pull active workspace back to ws_cloud!
+      resolveSlowCloudThreads({ threads: [slowCloudThread] });
       resolveSlowPairedApprovals([pairedApproval] as never);
       resolveSlowPairedAutomations([pairedSchedule] as never);
       resolveSlowPairedRuns([pairedRun] as never);
       await slowCloudRefresh;
 
       assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.notEqual(
+        store.getSnapshot().activeThreadIdByWorkspace["local"],
+        "th_cloud_slow",
+      );
+      assert.equal(subscribedThreads.includes("th_cloud_slow"), false);
       assert.equal(store.getSnapshot().approvals.length, 0);
       assert.equal(store.getSnapshot().automations.length, 0);
       assert.equal(store.getSnapshot().runs.length, 0);

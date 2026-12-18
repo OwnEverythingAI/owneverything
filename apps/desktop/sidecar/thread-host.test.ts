@@ -2824,6 +2824,17 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
       assert.ok(!sanitizedSample.includes("/Users/alice"));
       assert.ok(!sanitizedSample.includes("/tmp/secret.key"));
       assert.ok(!sanitizedSample.includes("index.ts:12:3"));
+      assert.equal(
+        sanitizeNotificationText("Backup at 9 (daily)"),
+        "Backup at 9 (daily)",
+      );
+      const anchoredStackAndBearer = sanitizeNotificationText(
+        "Bearer  secret123 failed\n  at runStep (/Users/me/app.ts:10:2)",
+      );
+      assert.ok(!anchoredStackAndBearer.includes("secret123"));
+      assert.ok(!anchoredStackAndBearer.includes("runStep"));
+      assert.ok(!anchoredStackAndBearer.includes("/Users/me"));
+      assert.match(anchoredStackAndBearer, /^Bearer \[REDACTED\] failed$/);
 
       await host.beginProjectedTurn({
         threadId: scriptThread.id,
