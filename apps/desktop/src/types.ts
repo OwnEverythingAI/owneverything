@@ -164,12 +164,13 @@ export interface SetInlineWorkspaceViewInput {
 export interface StartOAuthPairingInput {
   readonly baseUrl: string;
   readonly name?: string;
-  readonly bounds: InlineWebviewBounds;
+  readonly bounds?: InlineWebviewBounds;
 }
 
 export interface OAuthPairingStartResult {
   readonly flowId: string;
   readonly baseUrl: string;
+  readonly authorizeUrl?: string | null;
 }
 
 export interface OAuthPairingStateEvent {
@@ -181,6 +182,7 @@ export interface OAuthPairingStateEvent {
     | "error";
   readonly flowId: string;
   readonly baseUrl: string;
+  readonly authorizeUrl?: string | null;
   readonly workspace?: WorkspaceSummary;
   readonly error?: string;
 }
@@ -189,8 +191,20 @@ export interface OAuthFlowState {
   readonly status: "preparing" | "awaiting_user" | "exchanging" | "error";
   readonly flowId?: string;
   readonly baseUrl: string;
+  readonly authorizeUrl?: string | null;
   readonly name?: string;
   readonly error?: string;
+}
+
+export interface CustomModuleNavEntry {
+  readonly slug: string;
+  readonly title: string;
+}
+
+export interface WorkspaceEnabledAppsEvent {
+  readonly workspaceId: string;
+  readonly enabledApps: readonly string[];
+  readonly customModules?: readonly CustomModuleNavEntry[];
 }
 
 export interface PendingAppRoute {

@@ -22,7 +22,8 @@ pub struct StartOAuthPairingInput {
     pub base_url: String,
     #[serde(default)]
     pub name: Option<String>,
-    pub bounds: InlineWebviewBounds,
+    #[serde(default)]
+    pub bounds: Option<InlineWebviewBounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +31,8 @@ pub struct StartOAuthPairingInput {
 pub struct OAuthPairingStartResult {
     pub flow_id: String,
     pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +41,8 @@ pub struct OAuthPairingStateEvent<W = crate::WorkspaceSummary> {
     pub status: String,
     pub flow_id: String,
     pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorize_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<W>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +53,7 @@ pub struct OAuthPairingStateEvent<W = crate::WorkspaceSummary> {
 pub struct OAuthPkcePair {
     pub code_verifier: SecretString,
     pub state: SecretString,
+    pub webview_verifier: SecretString,
 }
 
 impl fmt::Debug for OAuthPkcePair {
@@ -55,6 +61,7 @@ impl fmt::Debug for OAuthPkcePair {
         f.debug_struct("OAuthPkcePair")
             .field("code_verifier", &"[REDACTED]")
             .field("state", &"[REDACTED]")
+            .field("webview_verifier", &"[REDACTED]")
             .finish()
     }
 }
@@ -66,6 +73,7 @@ pub struct OAuthExchangeRequest {
     pub code: SecretString,
     pub redirect_uri: String,
     pub code_verifier: SecretString,
+    pub webview_verifier: Option<SecretString>,
 }
 
 impl fmt::Debug for OAuthExchangeRequest {
@@ -76,19 +84,32 @@ impl fmt::Debug for OAuthExchangeRequest {
             .field("code", &"[REDACTED]")
             .field("redirect_uri", &self.redirect_uri)
             .field("code_verifier", &"[REDACTED]")
+            .field(
+                "webview_verifier",
+                &self.webview_verifier.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
 
 impl OAuthExchangeRequest {
     pub fn to_sidecar_params(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "baseUrl": self.base_url,
             "clientId": self.client_id,
             "code": self.code.expose(),
             "redirectUri": self.redirect_uri,
             "codeVerifier": self.code_verifier.expose(),
-        })
+        });
+        if let Some(ref verifier) = self.webview_verifier
+            && let Some(map) = obj.as_object_mut()
+        {
+            map.insert(
+                "webviewVerifier".to_string(),
+                serde_json::Value::String(verifier.expose().to_string()),
+            );
+        }
+        obj
     }
 }
 
@@ -96,6 +117,7 @@ pub struct ActiveOAuthFlow {
     pub flow_id: String,
     pub webview_label: String,
     pub base_url: String,
+    pub authorize_url: Option<String>,
     pub cancel_tx: watch::Sender<bool>,
 }
 
@@ -105,6 +127,10 @@ impl fmt::Debug for ActiveOAuthFlow {
             .field("flow_id", &self.flow_id)
             .field("webview_label", &self.webview_label)
             .field("base_url", &self.base_url)
+            .field(
+                "authorize_url",
+                &self.authorize_url.as_ref().map(|_| "[PRESENT]"),
+            )
             .finish()
     }
 }
@@ -129,9 +155,12 @@ pub fn generate_pkce_pair() -> Result<OAuthPkcePair, String> {
     let code_verifier = generate_base64url_secret(32)?;
     // 24 random bytes -> 32 base64url chars (no pad) for CSRF state nonce.
     let state = generate_base64url_secret(24)?;
+    // 32 random bytes -> 43 base64url chars for Desktop WebView handoff proof.
+    let webview_verifier = generate_base64url_secret(32)?;
     Ok(OAuthPkcePair {
         code_verifier,
         state,
+        webview_verifier,
     })
 }
 
@@ -152,9 +181,15 @@ pub fn build_oauth_authorize_url(
     redirect_uri: &str,
     code_challenge: &str,
     state: &SecretString,
+    request_desktop_session: bool,
 ) -> Result<Url, String> {
     let base = origin.as_str().trim_end_matches('/');
     let resource = format!("{base}/api/mcp");
+    let scope = if request_desktop_session {
+        "mcp desktop_session"
+    } else {
+        "mcp"
+    };
     let mut url = origin.clone();
     url.set_path("/api/mcp/oauth/authorize");
     url.set_query(None);
@@ -167,10 +202,11 @@ pub fn build_oauth_authorize_url(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", state.expose())
         .append_pair("resource", &resource)
-        .append_pair("scope", "mcp");
+        .append_pair("scope", scope);
     Ok(url)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct OAuthAutoResumeTracker {
     pub paired_origin: Url,
@@ -179,6 +215,7 @@ pub struct OAuthAutoResumeTracker {
     pub auto_resumed_oauth: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl OAuthAutoResumeTracker {
     pub fn new(paired_origin: Url, authorize_url: Url) -> Self {
         Self {
@@ -416,7 +453,7 @@ async fn handle_callback_connection(
             &format_html_response(
                 "200 OK",
                 "Sign-in complete",
-                "Sign-in complete — connecting workspace...",
+                "Sign-in complete — you can close this tab and return to OwnEverything Desktop.",
             ),
         )
         .await;
@@ -536,10 +573,12 @@ mod tests {
             code: SecretString::new("secret_auth_code_xyz".to_string()),
             redirect_uri: "http://127.0.0.1:40000/oauth/callback".to_string(),
             code_verifier: SecretString::new("secret_verifier_123".to_string()),
+            webview_verifier: Some(SecretString::new("secret_webview_verifier_456".to_string())),
         };
         let req_dbg = format!("{req:?}");
         assert!(!req_dbg.contains("secret_auth_code_xyz"));
         assert!(!req_dbg.contains("secret_verifier_123"));
+        assert!(!req_dbg.contains("secret_webview_verifier_456"));
         assert!(req_dbg.contains("[REDACTED]"));
 
         let origin = normalize_paired_origin("https://workspace.example.com").unwrap();
@@ -549,6 +588,7 @@ mod tests {
             "http://127.0.0.1:40000/oauth/callback",
             "challenge_abc",
             &pkce.state,
+            true,
         )
         .unwrap();
         assert_eq!(auth_url.path(), "/api/mcp/oauth/authorize");
@@ -564,7 +604,23 @@ mod tests {
             query.get("resource").map(String::as_str),
             Some("https://workspace.example.com/api/mcp")
         );
-        assert_eq!(query.get("scope").map(String::as_str), Some("mcp"));
+        assert_eq!(
+            query.get("scope").map(String::as_str),
+            Some("mcp desktop_session")
+        );
+
+        let legacy_auth_url = build_oauth_authorize_url(
+            &origin,
+            "client_1",
+            "http://127.0.0.1:40000/oauth/callback",
+            "challenge_abc",
+            &pkce.state,
+            false,
+        )
+        .unwrap();
+        let legacy_query: std::collections::HashMap<String, String> =
+            legacy_auth_url.query_pairs().into_owned().collect();
+        assert_eq!(legacy_query.get("scope").map(String::as_str), Some("mcp"));
     }
 
     async fn send_http_and_read(port: u16, req: &str) -> String {
@@ -583,6 +639,7 @@ mod tests {
         let pkce = OAuthPkcePair {
             code_verifier: SecretString::new("v".repeat(43)),
             state: SecretString::new("expected_state_nonce_12345678901".to_string()),
+            webview_verifier: SecretString::new("w".repeat(43)),
         };
         let (_tx, mut rx) = watch::channel(false);
         let expected_state = pkce.state.clone();

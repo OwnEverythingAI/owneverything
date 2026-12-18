@@ -18,6 +18,10 @@ import {
   workspaceSetup,
 } from "./schema.ts";
 import { workspaceSetupAvailable } from "./setup.ts";
+import {
+  OAUTH_RETURN_COOKIE_NAME,
+  verifyOAuthReturnCookie,
+} from "./desktop-handoff.ts";
 
 /**
  * Hosting-console sign-in (ADR 0088). A hosting console that already holds this
@@ -332,7 +336,28 @@ export function consoleSignIn(options: {
             member.id,
           );
           await setSessionCookie(ctx, { session, user: member });
-          return ctx.json({ redirect: "/", created: redeemed.created });
+          let redirectTarget = "/";
+          const cookieHeader = ctx.request?.headers.get("cookie") ?? "";
+          const rawOAuthReturn = cookieHeader
+            .split(";")
+            .map((part) => part.trim())
+            .find((part) => part.startsWith(`${OAUTH_RETURN_COOKIE_NAME}=`))
+            ?.slice(`${OAUTH_RETURN_COOKIE_NAME}=`.length);
+          const verifiedOAuthReturn = verifyOAuthReturnCookie(
+            config,
+            rawOAuthReturn ? decodeURIComponent(rawOAuthReturn) : null,
+          );
+          if (verifiedOAuthReturn) {
+            redirectTarget = verifiedOAuthReturn;
+            ctx.setCookie(OAUTH_RETURN_COOKIE_NAME, "", {
+              httpOnly: true,
+              sameSite: "lax",
+              path: "/api/auth/console/sign-in",
+              maxAge: 0,
+              secure: config.baseURL.startsWith("https://"),
+            });
+          }
+          return ctx.json({ redirect: redirectTarget, created: redeemed.created });
         },
       ),
       /**

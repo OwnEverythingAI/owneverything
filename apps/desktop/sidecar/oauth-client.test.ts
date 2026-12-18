@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import {
   computePkceCodeChallenge,
   exchangeOAuthCode,
+  fetchDesktopEnabledApps,
   normalizeOAuthBaseUrl,
   prepareOAuthPairing,
 } from "./oauth-client.ts";
@@ -189,6 +190,7 @@ describe("prepareOAuthPairing", () => {
         consoleOrigin: "https://console.example.com",
         oidcOrigin: "https://idp.example.com",
         suggestedName: "Acme Ops",
+        supportsDesktopSession: false,
       });
     } finally {
       await srv.close();
@@ -661,6 +663,164 @@ describe("Sidecar NDJSON RPC oauth_prepare_pairing & oauth_exchange_code", () =>
       if (child.exitCode === null) {
         child.kill("SIGKILL");
       }
+      await srv.close();
+    }
+  });
+});
+
+describe("exchangeOAuthCode desktop handoff challenge & fetchDesktopEnabledApps", () => {
+  it("negotiates supportsDesktopSession from OAuth authorization server metadata (false on legacy servers)", async () => {
+    let includeDesktopSessionScope = true;
+    const srv = await startTestServer(async (req, res) => {
+      if (req.url === "/api/mcp/oauth/register" && req.method === "POST") {
+        await readRequestBody(req);
+        res.writeHead(201, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            client_id: "client_cap",
+            client_name: "OwnEverything Desktop",
+          }),
+        );
+        return;
+      }
+      if (req.url === "/.well-known/oauth-authorization-server" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: srv.baseUrl,
+            scopes_supported: includeDesktopSessionScope
+              ? ["mcp", "desktop_session"]
+              : ["mcp"],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const modern = await prepareOAuthPairing({
+        baseUrl: srv.baseUrl,
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+      });
+      assert.equal(modern.supportsDesktopSession, true);
+
+      includeDesktopSessionScope = false;
+      const legacy = await prepareOAuthPairing({
+        baseUrl: srv.baseUrl,
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+      });
+      assert.equal(legacy.supportsDesktopSession, false);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("sends hashed desktop_handoff_challenge (never raw verifier), validates exchangeUrl origin/path, and fetches enabledApps + customModules", async () => {
+    let mode: "ok" | "cross-origin" | "404" = "ok";
+    const capturedForms: URLSearchParams[] = [];
+    const srv = await startTestServer(async (req, res) => {
+      if (req.url === "/api/mcp/oauth/token" && req.method === "POST") {
+        capturedForms.push(new URLSearchParams(await readRequestBody(req)));
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: "oe_user_test_token",
+            token_type: "Bearer",
+            scope: "mcp desktop_session",
+            desktop_handoff_token: "handoff_payload.sig",
+            desktop_handoff_exchange_url:
+              mode === "cross-origin"
+                ? "https://evil.example/api/auth/desktop/handoff"
+                : `${srv.baseUrl}/api/auth/desktop/handoff`,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/auth/desktop/apps" && req.method === "GET") {
+        assert.equal(req.headers.authorization, "Bearer oe_user_test_token");
+        if (mode === "404") {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            enabledApps: ["projects", "inbox", "studio", "INVALID!"],
+            customModules: [
+              { slug: "ideas", title: "Ideas" },
+              { slug: "BAD SLUG", title: "Ignored" },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const webviewVerifier = "wv_secret_verifier_0123456789abcdefghijklmno";
+      const okRes = await exchangeOAuthCode({
+        baseUrl: srv.baseUrl,
+        clientId: "client_1",
+        code: "code_1",
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+        webviewVerifier,
+      });
+      const firstForm = capturedForms[0];
+      assert.ok(firstForm);
+      assert.equal(
+        firstForm.get("desktop_handoff_challenge"),
+        computePkceCodeChallenge(webviewVerifier),
+      );
+      assert.notEqual(firstForm.get("desktop_handoff_challenge"), webviewVerifier);
+      assert.equal(okRes.desktopHandoffToken, "handoff_payload.sig");
+      assert.equal(
+        okRes.desktopHandoffExchangeUrl,
+        `${srv.baseUrl}/api/auth/desktop/handoff`,
+      );
+
+      // Cross-origin exchangeUrl is ignored safely without leaking token
+      mode = "cross-origin";
+      const crossOriginRes = await exchangeOAuthCode({
+        baseUrl: srv.baseUrl,
+        clientId: "client_1",
+        code: "code_2",
+        redirectUri: "http://127.0.0.1:45555/oauth/callback",
+        codeVerifier: "pkce_verifier_0123456789abcdefghijklmnopqrstuvwxyz",
+        webviewVerifier,
+      });
+      assert.equal(crossOriginRes.desktopHandoffToken, undefined);
+      assert.equal(crossOriginRes.desktopHandoffExchangeUrl, undefined);
+
+      mode = "ok";
+      const appsRes = await fetchDesktopEnabledApps({
+        baseUrl: srv.baseUrl,
+        token: "oe_user_test_token",
+      });
+      assert.deepEqual(appsRes, {
+        supported: true,
+        enabledApps: ["projects", "inbox", "studio"],
+        customModules: [{ slug: "ideas", title: "Ideas" }],
+      });
+
+      mode = "404";
+      const appsUnsupported = await fetchDesktopEnabledApps({
+        baseUrl: srv.baseUrl,
+        token: "oe_user_test_token",
+      });
+      assert.deepEqual(appsUnsupported, {
+        supported: false,
+        enabledApps: null,
+        customModules: [],
+      });
+    } finally {
       await srv.close();
     }
   });

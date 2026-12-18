@@ -13,6 +13,7 @@ import {
 } from "./local-runtime.ts";
 import {
   exchangeOAuthCode,
+  fetchDesktopEnabledApps,
   prepareOAuthPairing,
 } from "./oauth-client.ts";
 import { ProcessLedger } from "./process-ledger.ts";
@@ -1741,6 +1742,7 @@ async function main(): Promise<void> {
             readonly code?: unknown;
             readonly redirectUri?: unknown;
             readonly codeVerifier?: unknown;
+            readonly webviewVerifier?: unknown;
           };
           if (
             typeof p.baseUrl !== "string" ||
@@ -1760,8 +1762,55 @@ async function main(): Promise<void> {
             code: p.code,
             redirectUri: p.redirectUri,
             codeVerifier: p.codeVerifier,
+            ...(typeof p.webviewVerifier === "string" && p.webviewVerifier.trim()
+              ? { webviewVerifier: p.webviewVerifier.trim() }
+              : {}),
           });
           emit({ type: "response", id: cmdId, ok: true, result });
+          break;
+        }
+        case "workspace.enabledApps": {
+          const p = (cmd.params ?? {}) as {
+            readonly workspaceId?: unknown;
+          };
+          const wsId =
+            typeof p.workspaceId === "string" && p.workspaceId.trim()
+              ? p.workspaceId.trim()
+              : null;
+          if (!wsId) {
+            throw new SidecarRpcError(
+              "INVALID_ARGUMENT",
+              "workspace.enabledApps requires workspaceId",
+            );
+          }
+          const conn = connectionRegistry?.getConnection(wsId) ?? null;
+          const token = connectionRegistry?.getToken(wsId) ?? null;
+          let enabledApps: readonly string[] | null = null;
+          let customModules: readonly { readonly slug: string; readonly title: string }[] = [];
+          if (conn && token) {
+            try {
+              const res = await fetchDesktopEnabledApps({
+                baseUrl: conn.baseUrl,
+                token,
+              });
+              if (res.supported) {
+                enabledApps = res.enabledApps;
+                customModules = res.customModules;
+              }
+            } catch {
+              // Best-effort lookup; fall back below.
+            }
+          }
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: {
+              workspaceId: wsId,
+              enabledApps,
+              customModules,
+            },
+          });
           break;
         }
         case "shutdown": {

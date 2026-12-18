@@ -23,6 +23,7 @@ export interface PrepareOAuthPairingResult {
   readonly consoleOrigin: string | null;
   readonly oidcOrigin: string | null;
   readonly suggestedName: string | null;
+  readonly supportsDesktopSession: boolean;
 }
 
 export interface ExchangeOAuthCodeParams {
@@ -31,6 +32,7 @@ export interface ExchangeOAuthCodeParams {
   readonly code: string;
   readonly redirectUri: string;
   readonly codeVerifier: string;
+  readonly webviewVerifier?: string | undefined;
   readonly fetchFn?: typeof fetch | undefined;
   readonly signal?: AbortSignal | undefined;
 }
@@ -39,6 +41,26 @@ export interface ExchangeOAuthCodeResult {
   readonly accessToken: string;
   readonly tokenType: string;
   readonly scope: string;
+  readonly desktopHandoffToken?: string | undefined;
+  readonly desktopHandoffExchangeUrl?: string | undefined;
+}
+
+export interface CustomModuleNavEntry {
+  readonly slug: string;
+  readonly title: string;
+}
+
+export interface FetchDesktopEnabledAppsParams {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly fetchFn?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface FetchDesktopEnabledAppsResult {
+  readonly supported: boolean;
+  readonly enabledApps: readonly string[] | null;
+  readonly customModules: readonly CustomModuleNavEntry[];
 }
 
 function isLoopbackHostname(hostname: string): boolean {
@@ -410,6 +432,36 @@ async function discoverLoginMetadata(params: {
   return { consoleOrigin, oidcOrigin, suggestedName };
 }
 
+async function discoverOAuthServerCapabilities(params: {
+  readonly origin: string;
+  readonly fetchFn: typeof fetch;
+  readonly callerSignal?: AbortSignal | undefined;
+}): Promise<{ readonly supportsDesktopSession: boolean }> {
+  try {
+    const res = await params.fetchFn(
+      `${params.origin}/.well-known/oauth-authorization-server`,
+      {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        redirect: "manual",
+        signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.callerSignal),
+      },
+    );
+    if (isRedirectResponse(res) || !res.ok) {
+      return { supportsDesktopSession: false };
+    }
+    const text = await readBoundedText(res, MAX_JSON_BYTES);
+    const json = parseJsonObject(text);
+    const scopes = json?.["scopes_supported"];
+    const supportsDesktopSession =
+      Array.isArray(scopes) &&
+      scopes.some((scope) => scope === "desktop_session");
+    return { supportsDesktopSession };
+  } catch {
+    return { supportsDesktopSession: false };
+  }
+}
+
 export async function prepareOAuthPairing(
   params: PrepareOAuthPairingParams,
 ): Promise<PrepareOAuthPairingResult> {
@@ -465,11 +517,18 @@ export async function prepareOAuthPairing(
       ? registerJson["client_name"].trim()
       : DEFAULT_CLIENT_NAME;
 
-  const discovery = await discoverLoginMetadata({
-    origin,
-    fetchFn,
-    callerSignal: params.signal,
-  });
+  const [discovery, capabilities] = await Promise.all([
+    discoverLoginMetadata({
+      origin,
+      fetchFn,
+      callerSignal: params.signal,
+    }),
+    discoverOAuthServerCapabilities({
+      origin,
+      fetchFn,
+      callerSignal: params.signal,
+    }),
+  ]);
 
   return {
     clientId,
@@ -478,6 +537,7 @@ export async function prepareOAuthPairing(
     consoleOrigin: discovery.consoleOrigin,
     oidcOrigin: discovery.oidcOrigin,
     suggestedName: discovery.suggestedName,
+    supportsDesktopSession: capabilities.supportsDesktopSession,
   };
 }
 
@@ -494,13 +554,19 @@ export async function exchangeOAuthCode(
   );
   const fetchFn = params.fetchFn ?? globalThis.fetch;
 
-  const formBody = new URLSearchParams({
+  const formFields: Record<string, string> = {
     grant_type: "authorization_code",
     code,
     client_id: clientId,
     redirect_uri: redirectUri,
     code_verifier: codeVerifier,
-  }).toString();
+  };
+  if (typeof params.webviewVerifier === "string" && params.webviewVerifier.trim()) {
+    formFields["desktop_handoff_challenge"] = computePkceCodeChallenge(
+      params.webviewVerifier.trim(),
+    );
+  }
+  const formBody = new URLSearchParams(formFields).toString();
 
   const tokenRes = await fetchStrictNoRedirect(
     fetchFn,
@@ -555,9 +621,113 @@ export async function exchangeOAuthCode(
       ? tokenJson["scope"].trim()
       : "mcp";
 
+  let desktopHandoffToken: string | undefined;
+  let desktopHandoffExchangeUrl: string | undefined;
+  const rawHandoffToken =
+    tokenJson && typeof tokenJson["desktop_handoff_token"] === "string"
+      ? tokenJson["desktop_handoff_token"].trim()
+      : "";
+  const rawExchangeUrl =
+    tokenJson && typeof tokenJson["desktop_handoff_exchange_url"] === "string"
+      ? tokenJson["desktop_handoff_exchange_url"].trim()
+      : "";
+  if (rawHandoffToken && rawExchangeUrl) {
+    try {
+      const parsedExchange = new URL(rawExchangeUrl);
+      if (
+        parsedExchange.origin === origin &&
+        parsedExchange.pathname === "/api/auth/desktop/handoff" &&
+        parsedExchange.username === "" &&
+        parsedExchange.password === ""
+      ) {
+        desktopHandoffToken = rawHandoffToken;
+        desktopHandoffExchangeUrl = `${parsedExchange.origin}${parsedExchange.pathname}`;
+      }
+    } catch {
+      // Ignore malformed optional handoff metadata; OAuth token itself remains valid.
+    }
+  }
+
   return {
     accessToken,
     tokenType,
     scope,
+    ...(desktopHandoffToken && desktopHandoffExchangeUrl
+      ? { desktopHandoffToken, desktopHandoffExchangeUrl }
+      : {}),
+  };
+}
+
+const VALID_APP_SLUG_RE = /^[a-z][a-z0-9-]{0,79}$/;
+
+function parseEnabledApps(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!VALID_APP_SLUG_RE.test(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseCustomModules(raw: unknown): readonly CustomModuleNavEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CustomModuleNavEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const slug = typeof obj["slug"] === "string" ? obj["slug"].trim() : "";
+    const title = typeof obj["title"] === "string" ? obj["title"].trim() : "";
+    if (!VALID_APP_SLUG_RE.test(slug) || !title || seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({ slug, title: title.slice(0, 80) });
+  }
+  return out;
+}
+
+export async function fetchDesktopEnabledApps(
+  params: FetchDesktopEnabledAppsParams,
+): Promise<FetchDesktopEnabledAppsResult> {
+  const origin = normalizeOAuthBaseUrl(params.baseUrl);
+  const token = requireNonEmptyString(params.token, "token");
+  const fetchFn = params.fetchFn ?? globalThis.fetch;
+
+  const res = await fetchStrictNoRedirect(
+    fetchFn,
+    `${origin}/api/auth/desktop/apps`,
+    {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/json",
+      },
+      signal: combinedSignal(DISCOVERY_TIMEOUT_MS, params.signal),
+    },
+  );
+
+  if (res.status === 404 || res.status === 405) {
+    return { supported: false, enabledApps: null, customModules: [] };
+  }
+
+  const text = await readBoundedText(res, MAX_JSON_BYTES);
+  const json = parseJsonObject(text);
+  if (!res.ok) {
+    throw new Error(
+      extractOAuthErrorMessage(
+        json,
+        `Desktop apps lookup failed with HTTP ${res.status}`,
+      ),
+    );
+  }
+
+  return {
+    supported: true,
+    enabledApps: parseEnabledApps(json?.["enabledApps"]),
+    customModules: parseCustomModules(json?.["customModules"]),
   };
 }

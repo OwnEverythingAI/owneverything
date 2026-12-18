@@ -73,6 +73,7 @@ pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
     "provider.usage",
     "connection.list",
     "connection.refresh",
+    "workspace.enabledApps",
     "deviceGrant.list",
     "deviceGrant.grant",
     "deviceGrant.revoke",
@@ -160,11 +161,15 @@ pub fn build_workspace_target_url(
         target_route.record_id.as_deref(),
     ) {
         (None, None) => {
-            let mut segments = target
-                .path_segments_mut()
-                .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
-            segments.clear();
-            segments.push(normalized_module);
+            if normalized_module == "home" {
+                target.set_path("/");
+            } else {
+                let mut segments = target
+                    .path_segments_mut()
+                    .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
+                segments.clear();
+                segments.push(normalized_module);
+            }
         }
         (Some(record_type), Some(record_id)) => {
             if !is_valid_route_segment(record_type) {
@@ -205,6 +210,52 @@ pub fn build_workspace_target_url(
     }
 
     Ok(target)
+}
+
+/// Constructs a same-origin Desktop WebView session handoff URL carrying the
+/// single-use handoff token strictly in the URL fragment (`#token=...&next=...`),
+/// never in query parameters.
+pub fn build_desktop_handoff_url(
+    paired_origin: &Url,
+    exchange_url: &str,
+    handoff_token: &str,
+    target_url: &Url,
+) -> Result<Url, String> {
+    let trimmed_token = handoff_token.trim();
+    if trimmed_token.is_empty() || trimmed_token.len() > 4096 {
+        return Err("Invalid desktop handoff token".to_string());
+    }
+    let mut parsed_exchange = Url::parse(exchange_url.trim())
+        .map_err(|_| "Invalid desktop handoff exchangeUrl".to_string())?;
+    if !is_allowed_remote_navigation(paired_origin, &parsed_exchange)
+        || parsed_exchange.path() != "/api/auth/desktop/handoff"
+    {
+        return Err(
+            "Desktop handoff exchangeUrl must match the paired workspace origin and handoff path"
+                .to_string(),
+        );
+    }
+    if !is_allowed_remote_navigation(paired_origin, target_url) {
+        return Err("Desktop handoff target URL escaped paired origin".to_string());
+    }
+    let mut next_path = target_url.path().to_string();
+    if next_path.is_empty() || !next_path.starts_with('/') {
+        next_path = "/".to_string();
+    }
+    if let Some(query) = target_url.query()
+        && !query.is_empty()
+    {
+        next_path.push('?');
+        next_path.push_str(query);
+    }
+    let mut fragment_builder = url::form_urlencoded::Serializer::new(String::new());
+    fragment_builder.append_pair("token", trimmed_token);
+    fragment_builder.append_pair("next", &next_path);
+    let fragment = fragment_builder.finish();
+
+    parsed_exchange.set_query(None);
+    parsed_exchange.set_fragment(Some(&fragment));
+    Ok(parsed_exchange)
 }
 
 pub fn validate_main_cockpit_caller(
@@ -1208,5 +1259,70 @@ mod tests {
         assert!(local_policy.evaluate_navigation(&Url::parse("http://127.0.0.1:4321/login").unwrap()));
         assert!(!local_policy.evaluate_navigation(&Url::parse("https://cloud.owneverything.ai/open").unwrap()));
         assert!(!local_policy.evaluate_navigation(&Url::parse("https://accounts.google.com/").unwrap()));
+    }
+
+    #[test]
+    fn builds_home_route_and_fragment_only_desktop_handoff_url() {
+        let paired = normalize_paired_origin("https://workspace.example.com").unwrap();
+        let home_url = build_workspace_target_url(
+            &paired,
+            Some(&WorkspaceRouteTarget {
+                module: "home".to_string(),
+                record_type: None,
+                record_id: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(home_url.as_str(), "https://workspace.example.com/");
+
+        let projects_url = build_workspace_target_url(
+            &paired,
+            Some(&WorkspaceRouteTarget {
+                module: "projects".to_string(),
+                record_type: Some("task".to_string()),
+                record_id: Some("task_42".to_string()),
+            }),
+        )
+        .unwrap();
+        let handoff = super::build_desktop_handoff_url(
+            &paired,
+            "https://workspace.example.com/api/auth/desktop/handoff",
+            "tok_abc.sig123",
+            &projects_url,
+        )
+        .unwrap();
+        assert_eq!(handoff.path(), "/api/auth/desktop/handoff");
+        assert!(handoff.query().is_none(), "handoff token must never be in query");
+        let frag = handoff.fragment().unwrap();
+        let parsed_frag: std::collections::HashMap<String, String> =
+            url::form_urlencoded::parse(frag.as_bytes()).into_owned().collect();
+        assert_eq!(parsed_frag.get("token").map(String::as_str), Some("tok_abc.sig123"));
+        assert_eq!(
+            parsed_frag.get("next").map(String::as_str),
+            Some("/projects?recordModule=projects&recordType=task&recordId=task_42")
+        );
+
+        // Rejects cross-origin exchangeUrl, wrong path, or empty token
+        assert!(super::build_desktop_handoff_url(
+            &paired,
+            "https://evil.example.com/api/auth/desktop/handoff",
+            "tok_abc.sig123",
+            &home_url,
+        )
+        .is_err());
+        assert!(super::build_desktop_handoff_url(
+            &paired,
+            "https://workspace.example.com/login",
+            "tok_abc.sig123",
+            &home_url,
+        )
+        .is_err());
+        assert!(super::build_desktop_handoff_url(
+            &paired,
+            "https://workspace.example.com/api/auth/desktop/handoff",
+            "   ",
+            &home_url,
+        )
+        .is_err());
     }
 }

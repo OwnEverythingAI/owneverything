@@ -35,6 +35,11 @@
   background: var(--bg);
 }
 
+/* Desktop inline embed hides the web shell's duplicate left rail (ADR 0093). */
+:root[data-oe-desktop-embed="1"] .app-rail {
+  display: none;
+}
+
 /* App rail */
 .app-rail {
   position: relative;

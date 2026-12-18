@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type {
   InlineWebviewBounds,
   LocalModeStatus,
@@ -12,7 +18,9 @@ export interface AppViewportProps {
   readonly localStartBusy: boolean;
   readonly oauthFlow: OAuthFlowState | null;
   readonly onBoundsChange: (bounds: InlineWebviewBounds | null) => void;
-  readonly onLaunchOAuth: (bounds: InlineWebviewBounds) => void;
+  readonly onLaunchOAuth: (bounds?: InlineWebviewBounds) => void;
+  readonly onOpenOAuthInBrowser?: (url: string) => void;
+  readonly onRetryOAuth?: (baseUrl: string, name?: string) => void;
   readonly onCancelOAuth: () => void;
   readonly onPasteTokenManually: (baseUrl: string, name?: string) => void;
   readonly onStartLocal: () => void;
@@ -54,15 +62,24 @@ export function AppViewport({
   oauthFlow,
   onBoundsChange,
   onLaunchOAuth,
+  onOpenOAuthInBrowser,
+  onRetryOAuth,
   onCancelOAuth,
   onPasteTokenManually,
   onStartLocal,
 }: AppViewportProps) {
   const webviewHostRef = useRef<HTMLDivElement | null>(null);
   const lastBoundsRef = useRef<InlineWebviewBounds | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const localRunning = isLocalWorkspaceRunning(localStatus);
   const showLocalLaunchCta =
     !oauthFlow && activeWorkspaceId === "local" && !localRunning;
+
+  useEffect(() => {
+    setCopiedLink(false);
+    setCopyError(null);
+  }, [oauthFlow?.flowId, oauthFlow?.authorizeUrl, oauthFlow?.status]);
 
   const measureAndReport = useCallback(() => {
     const el = webviewHostRef.current;
@@ -94,12 +111,8 @@ export function AppViewport({
 
   useLayoutEffect(() => {
     const measured = measureAndReport();
-    if (
-      measured &&
-      oauthFlow?.status === "preparing" &&
-      !oauthFlow.flowId
-    ) {
-      onLaunchOAuth(measured);
+    if (oauthFlow?.status === "preparing" && !oauthFlow.flowId) {
+      onLaunchOAuth(measured ?? undefined);
     }
   }, [
     measureAndReport,
@@ -113,14 +126,7 @@ export function AppViewport({
   useEffect(() => {
     const el = webviewHostRef.current;
     const handleResize = () => {
-      const measured = measureAndReport();
-      if (
-        measured &&
-        oauthFlow?.status === "preparing" &&
-        !oauthFlow.flowId
-      ) {
-        onLaunchOAuth(measured);
-      }
+      measureAndReport();
     };
 
     let observer: ResizeObserver | null = null;
@@ -133,7 +139,7 @@ export function AppViewport({
       observer?.disconnect();
       window.removeEventListener("resize", handleResize);
     };
-  }, [measureAndReport, oauthFlow?.status, oauthFlow?.flowId, onLaunchOAuth]);
+  }, [measureAndReport]);
 
   useEffect(() => {
     return () => {
@@ -143,51 +149,124 @@ export function AppViewport({
   }, [onBoundsChange]);
 
   const oauthHost = oauthFlow ? formatOAuthHost(oauthFlow.baseUrl) : "";
-  const oauthStatusLabel = oauthFlow
-    ? oauthFlow.status === "exchanging"
-      ? `Completing sign-in to ${oauthHost}...`
-      : oauthFlow.status === "error"
-        ? (oauthFlow.error ?? `Sign-in failed for ${oauthHost}`)
-        : `Signing in to ${oauthHost}...`
-    : "";
+  const authorizeUrl = oauthFlow?.authorizeUrl ?? null;
+
+  async function handleCopySignInLink() {
+    if (!authorizeUrl) return;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(authorizeUrl);
+        setCopiedLink(true);
+        setCopyError(null);
+        return;
+      }
+      setCopiedLink(false);
+      setCopyError(
+        "Clipboard access is unavailable here. Use Open in browser or Paste token manually.",
+      );
+    } catch {
+      setCopiedLink(false);
+      setCopyError(
+        "Could not copy sign-in link to clipboard. Use Open in browser or Paste token manually.",
+      );
+    }
+  }
 
   return (
     <section className="app-viewport" aria-label="Workspace App">
-      {oauthFlow && (
-        <div
-          className={`app-oauth-bar ${oauthFlow.status === "error" ? "err" : ""}`}
-          role="status"
-          aria-live="polite"
-        >
-          <div className="app-oauth-status">
-            {oauthFlow.status !== "error" && (
-              <span className="spin" aria-hidden="true" />
-            )}
-            <span className="app-oauth-text">{oauthStatusLabel}</span>
-          </div>
-          <div className="app-oauth-actions">
-            <button
-              type="button"
-              className="btn small"
-              onClick={() =>
-                onPasteTokenManually(oauthFlow.baseUrl, oauthFlow.name)
-              }
-            >
-              Paste token manually
-            </button>
-            <button
-              type="button"
-              className="btn small"
-              onClick={onCancelOAuth}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-
       <div ref={webviewHostRef} className="app-webview-host">
-        {showLocalLaunchCta && (
+        {oauthFlow ? (
+          <div className="app-local-cta">
+            <div
+              className={`card app-oauth-card ${oauthFlow.status === "error" ? "recovery-card" : ""}`}
+              role="status"
+              aria-live="polite"
+            >
+              <div className="app-oauth-head">
+                {oauthFlow.status !== "error" && (
+                  <span className="spin" aria-hidden="true" />
+                )}
+                <div className="ct" style={{ margin: 0 }}>
+                  {oauthFlow.status === "exchanging"
+                    ? `Completing sign-in to ${oauthHost}…`
+                    : oauthFlow.status === "error"
+                      ? `Sign-in failed for ${oauthHost}`
+                      : `Sign in to ${oauthHost}`}
+                </div>
+              </div>
+              <p className="muted" style={{ marginTop: 8 }}>
+                {oauthFlow.status === "error"
+                  ? (oauthFlow.error ??
+                    "Could not complete workspace sign-in. Retry sign-in or paste a Personal AI token.")
+                  : oauthFlow.status === "exchanging"
+                    ? "Finishing OAuth token exchange and opening your workspace…"
+                    : "Your browser should open to finish signing in. Once you approve access, OwnEverything Desktop will sign in automatically."}
+              </p>
+
+              {copyError && (
+                <p
+                  className="muted"
+                  role="alert"
+                  style={{ color: "var(--danger)", marginTop: 6 }}
+                >
+                  {copyError}
+                </p>
+              )}
+
+              <div className="acts" style={{ flexWrap: "wrap", gap: 8 }}>
+                {oauthFlow.status === "error" ? (
+                  <button
+                    type="button"
+                    className="btn p"
+                    onClick={() =>
+                      onRetryOAuth?.(oauthFlow.baseUrl, oauthFlow.name)
+                    }
+                  >
+                    Retry sign-in
+                  </button>
+                ) : (
+                  authorizeUrl && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn p"
+                        disabled={!inTauri}
+                        onClick={() => onOpenOAuthInBrowser?.(authorizeUrl)}
+                      >
+                        Open in browser
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleCopySignInLink()}
+                      >
+                        {copiedLink ? "Copied sign-in link" : "Copy sign-in link"}
+                      </button>
+                    </>
+                  )
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={oauthFlow.status === "exchanging"}
+                  onClick={() =>
+                    onPasteTokenManually(oauthFlow.baseUrl, oauthFlow.name)
+                  }
+                >
+                  Paste token manually
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={oauthFlow.status === "exchanging"}
+                  onClick={onCancelOAuth}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : showLocalLaunchCta ? (
           <div className="app-local-cta">
             <div className="card app-local-card">
               <div className="ct">Local Workspace</div>
@@ -209,7 +288,7 @@ export function AppViewport({
               </div>
             </div>
           </div>
-        )}
+        ) : null}
       </div>
     </section>
   );

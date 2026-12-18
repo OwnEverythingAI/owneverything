@@ -1,4 +1,10 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import { z } from "zod";
 import {
   consumeMcpOAuthCode,
@@ -9,7 +15,13 @@ import {
   safeOutboundFetch,
   type OutboundUrlOptions,
 } from "@owneverything/core";
-import { AccessError } from "@owneverything/core/auth";
+import {
+  AccessError,
+  DESKTOP_HANDOFF_TTL_SECONDS,
+  OAUTH_RETURN_COOKIE_NAME,
+  signDesktopHandoffToken,
+  signOAuthReturnCookie,
+} from "@owneverything/core/auth";
 import type { McpWorkspace } from "./http.ts";
 import { lookupOidcUser, signOidcIdToken } from "./oidc.ts";
 
@@ -20,7 +32,27 @@ const OIDC_CODE_CONTEXT_MAX_ENTRIES = 10_000;
 const CSRF_COOKIE_NAME = "oe_mcp_oauth_csrf";
 const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
 const PKCE_VERIFIER_RE = /^[A-Za-z0-9._~-]{43,128}$/;
-const SUPPORTED_OAUTH_SCOPES = new Set(["mcp", "openid", "profile", "email"]);
+const DESKTOP_HANDOFF_CHALLENGE_RE = /^[A-Za-z0-9_-]{43}$/;
+const SUPPORTED_OAUTH_SCOPES = new Set([
+  "mcp",
+  "desktop_session",
+  "openid",
+  "profile",
+  "email",
+]);
+
+function isLoopbackRedirectUri(rawUri: string): boolean {
+  try {
+    const parsed = new URL(rawUri);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      parsed.protocol === "http:" &&
+      (host === "127.0.0.1" || host === "localhost" || host === "[::1]" || host === "::1")
+    );
+  } catch {
+    return false;
+  }
+}
 
 const noStore = { "Cache-Control": "no-store" };
 
@@ -77,6 +109,79 @@ function consumeOidcCodeContext(codeHash: string): OidcAuthCodeContext | null {
     return null;
   }
   return entry;
+}
+
+const AUTH_CODE_PREFIX = "oeac1";
+const AUTH_CODE_KEY_CONTEXT = "owneverything:mcp-oauth-code:v1";
+
+function deriveAuthCodeKey(secret: string): Buffer {
+  return createHmac("sha256", secret).update(AUTH_CODE_KEY_CONTEXT).digest();
+}
+
+function createSignedAuthCode(
+  secret: string,
+  organizationId: string,
+  context: { scopes: string[]; nonce?: string; authTime: number },
+): string {
+  const randomPart = randomBytes(32).toString("base64url");
+  const payloadObj: Record<string, unknown> = {
+    scopes: context.scopes,
+    authTime: context.authTime,
+    ...(context.nonce ? { nonce: context.nonce } : {}),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), "utf8").toString(
+    "base64url",
+  );
+  const sig = createHmac("sha256", deriveAuthCodeKey(secret))
+    .update(`${organizationId}\0${randomPart}\0${payloadB64}`)
+    .digest("base64url");
+  return `${AUTH_CODE_PREFIX}.${randomPart}.${payloadB64}.${sig}`;
+}
+
+function verifySignedAuthCodeContext(
+  secret: string,
+  organizationId: string,
+  code: string,
+): { scopes: string[]; nonce?: string; authTime: number } | null {
+  const parts = code.split(".");
+  if (parts.length !== 4 || parts[0] !== AUTH_CODE_PREFIX) return null;
+  const [, randomPart, payloadB64, providedSig] = parts;
+  if (!randomPart || !payloadB64 || !providedSig) return null;
+  const expectedSig = createHmac("sha256", deriveAuthCodeKey(secret))
+    .update(`${organizationId}\0${randomPart}\0${payloadB64}`)
+    .digest("base64url");
+  if (!safeEqual(expectedSig, providedSig)) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, "base64url").toString("utf8"),
+    ) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const rawScopes = parsed["scopes"];
+    if (
+      !Array.isArray(rawScopes) ||
+      rawScopes.length === 0 ||
+      !rawScopes.every(
+        (s): s is string => typeof s === "string" && SUPPORTED_OAUTH_SCOPES.has(s),
+      )
+    ) {
+      return null;
+    }
+    const authTime =
+      typeof parsed["authTime"] === "number" && Number.isFinite(parsed["authTime"])
+        ? Math.floor(parsed["authTime"])
+        : Math.floor(Date.now() / 1000);
+    const nonce =
+      typeof parsed["nonce"] === "string" && parsed["nonce"].length > 0
+        ? parsed["nonce"]
+        : undefined;
+    return {
+      scopes: rawScopes,
+      authTime,
+      ...(nonce ? { nonce } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function parseRequestedScopes(raw: string | undefined): string[] | null {
@@ -406,12 +511,14 @@ function renderConsentHtml(input: {
       ? ""
       : `<input type="hidden" name="${escapeHtml(name)}" value="${escapeHtml(value)}">`;
   const redirectOrigin = new URL(params.redirect_uri).origin;
+  const requestedScopes = parseRequestedScopes(params.scope) ?? ["mcp"];
+  const requestsDesktopSession = requestedScopes.includes("desktop_session");
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Authorize Personal AI Connection · OwnEverything</title>
+  <title>${requestsDesktopSession ? "Authorize Desktop Sign-In" : "Authorize Personal AI Connection"} · OwnEverything</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 2rem 1rem; background: #f6f7f9; color: #111827; }
     main { max-width: 34rem; margin: 0 auto; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 1.75rem; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
@@ -427,8 +534,8 @@ function renderConsentHtml(input: {
 </head>
 <body>
   <main>
-    <h1>Authorize Personal AI Connection</h1>
-    <p><strong>${escapeHtml(client.clientName)}</strong> is requesting MCP access to your OwnEverything workspace with your live member role.</p>
+    <h1>${requestsDesktopSession ? "Authorize Desktop Sign-In" : "Authorize Personal AI Connection"}</h1>
+    <p><strong>${escapeHtml(client.clientName)}</strong> is requesting ${requestsDesktopSession ? "MCP access and a one-time Desktop app browser session" : "MCP access"} for your OwnEverything workspace with your live member role.</p>
     <div class="meta">
       <div><strong>Client ID:</strong> <code>${escapeHtml(client.clientId)}</code></div>
       <div><strong>Redirect origin:</strong> <code>${escapeHtml(redirectOrigin)}</code></div>
@@ -437,8 +544,12 @@ function renderConsentHtml(input: {
     </div>
     <ul>
       <li>Grants operational reads, writes, external actions, agent triggers, and approval management allowed by your current role.</li>
-      <li>Workspace security administration (team roles, vault secrets, credentials, budgets, and app installs) remains browser- or CLI-only.</li>
-      <li>Every call is audited as your member account via this Personal AI Connection, which you can revoke any time in Agents → Connect your AI.</li>
+      ${
+        requestsDesktopSession
+          ? "<li><strong>Desktop WebView session:</strong> Also signs the embedded OwnEverything Desktop app in as your member account (with full browser workspace access, including workspace administration if you are an owner).</li>"
+          : "<li>Workspace security administration (team roles, vault secrets, credentials, budgets, and app installs) remains browser- or CLI-only.</li>"
+      }
+      <li>Every MCP call is audited as your member account via this Personal AI Connection, which you can revoke any time in Agents → Connect your AI.</li>
     </ul>
     <form method="post" action="/api/mcp/oauth/authorize">
       ${hidden("csrf", csrf)}
@@ -512,7 +623,7 @@ export function mcpOAuthAuthorizationServerHandlers(
           grant_types_supported: ["authorization_code"],
           code_challenge_methods_supported: ["S256"],
           token_endpoint_auth_methods_supported: ["none"],
-          scopes_supported: ["mcp"],
+          scopes_supported: ["mcp", "desktop_session"],
           client_id_metadata_document_supported: true,
         },
         { headers: noStore },
@@ -619,8 +730,18 @@ export function mcpOAuthAuthorizeHandlers(
       if (parsed.data.resource && !isAllowedResource(parsed.data.resource, baseURL)) {
         return plainError(400, "Unsupported OAuth resource target");
       }
-      if (!parseRequestedScopes(parsed.data.scope)) {
+      const requestedScopes = parseRequestedScopes(parsed.data.scope);
+      if (!requestedScopes) {
         return plainError(400, "Unsupported OAuth scope");
+      }
+      if (
+        requestedScopes.includes("desktop_session") &&
+        !isLoopbackRedirectUri(parsed.data.redirect_uri)
+      ) {
+        return plainError(
+          400,
+          "desktop_session scope requires a loopback redirect_uri",
+        );
       }
       const client = await resolveOAuthClient(ws, parsed.data.client_id, options);
       if (!client || !isApprovedRedirectUri(client.redirectUris, parsed.data.redirect_uri)) {
@@ -633,12 +754,28 @@ export function mcpOAuthAuthorizeHandlers(
       } catch (error) {
         if (error instanceof AccessError && error.status === 401) {
           const returnTo = `${url.pathname}${url.search}`;
+          const headers: Record<string, string> = {
+            Location: `${baseURL}/login?returnTo=${encodeURIComponent(returnTo)}`,
+            ...noStore,
+          };
+          if (ws.config.secret) {
+            const signedCookie = signOAuthReturnCookie(
+              {
+                secret: ws.config.secret,
+                organizationId: ws.config.organizationId,
+                baseURL,
+              },
+              returnTo,
+            );
+            if (signedCookie) {
+              const secureFlag = baseURL.startsWith("https://") ? "; Secure" : "";
+              headers["Set-Cookie"] =
+                `${OAUTH_RETURN_COOKIE_NAME}=${encodeURIComponent(signedCookie)}; HttpOnly; SameSite=Lax; Path=/api/auth/console/sign-in; Max-Age=600${secureFlag}`;
+            }
+          }
           return new Response(null, {
             status: 302,
-            headers: {
-              Location: `${baseURL}/login?returnTo=${encodeURIComponent(returnTo)}`,
-              ...noStore,
-            },
+            headers,
           });
         }
         return plainError(
@@ -659,6 +796,10 @@ export function mcpOAuthAuthorizeHandlers(
         status: 200,
         headers: {
           "Content-Type": "text/html; charset=utf-8",
+          "X-Frame-Options": "DENY",
+          "Content-Security-Policy":
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+          "Referrer-Policy": "same-origin",
           "Set-Cookie": `${CSRF_COOKIE_NAME}=${csrf}; HttpOnly; SameSite=Lax; Path=/api/mcp/oauth/authorize; Max-Age=600${secureFlag}`,
           ...noStore,
         },
@@ -708,6 +849,15 @@ export function mcpOAuthAuthorizeHandlers(
       if (!scopes) {
         return plainError(400, "Unsupported OAuth scope");
       }
+      if (
+        scopes.includes("desktop_session") &&
+        !isLoopbackRedirectUri(parsed.data.redirect_uri)
+      ) {
+        return plainError(
+          400,
+          "desktop_session scope requires a loopback redirect_uri",
+        );
+      }
       const client = await resolveOAuthClient(ws, parsed.data.client_id, options);
       if (!client || !isApprovedRedirectUri(client.redirectUris, parsed.data.redirect_uri)) {
         return plainError(400, "Unknown OAuth client or unapproved redirect_uri");
@@ -725,10 +875,17 @@ export function mcpOAuthAuthorizeHandlers(
         );
       }
 
-      const code = randomBytes(32).toString("base64url");
+      const nowMs = Date.now();
+      const authTime = Math.floor(nowMs / 1000);
+      const code = ws.config.secret
+        ? createSignedAuthCode(ws.config.secret, ws.config.organizationId, {
+            scopes,
+            ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
+            authTime,
+          })
+        : randomBytes(32).toString("base64url");
       const codeHash = sha256Hex(code);
       const createCode = options.store?.createCode ?? createMcpOAuthCode;
-      const nowMs = Date.now();
       await createCode(ws.platform.db, {
         organizationId: ws.config.organizationId,
         codeHash,
@@ -740,12 +897,14 @@ export function mcpOAuthAuthorizeHandlers(
         resource: parsed.data.resource ?? null,
         expiresAt: new Date(nowMs + AUTH_CODE_TTL_MS),
       });
-      storeOidcCodeContext(codeHash, {
-        scopes,
-        ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
-        authTime: Math.floor(nowMs / 1000),
-        expiresAtMs: nowMs + AUTH_CODE_TTL_MS,
-      });
+      if (!ws.config.secret) {
+        storeOidcCodeContext(codeHash, {
+          scopes,
+          ...(parsed.data.nonce ? { nonce: parsed.data.nonce } : {}),
+          authTime,
+          expiresAtMs: nowMs + AUTH_CODE_TTL_MS,
+        });
+      }
       return redirectWithParams(
         parsed.data.redirect_uri,
         { code, state: parsed.data.state },
@@ -826,8 +985,16 @@ export function mcpOAuthTokenHandlers(
         ws.config.organizationId,
         codeHash,
       );
-      const oidcContext = consumeOidcCodeContext(codeHash);
-      if (!consumed) {
+      const signedContext =
+        code.startsWith(`${AUTH_CODE_PREFIX}.`) && ws.config.secret
+          ? verifySignedAuthCodeContext(
+              ws.config.secret,
+              ws.config.organizationId,
+              code,
+            )
+          : null;
+      const oidcContext = signedContext ?? consumeOidcCodeContext(codeHash);
+      if (!consumed || (code.startsWith(`${AUTH_CODE_PREFIX}.`) && !signedContext)) {
         return oauthJsonError(
           400,
           "invalid_grant",
@@ -878,12 +1045,51 @@ export function mcpOAuthTokenHandlers(
         name: consumed.clientName,
         clientId: consumed.clientId,
       });
+
+      const rawDesktopChallenge =
+        typeof fields["desktop_handoff_challenge"] === "string"
+          ? fields["desktop_handoff_challenge"].trim()
+          : "";
+      let desktopHandoffToken: string | undefined;
+      let desktopHandoffExchangeUrl: string | undefined;
+      if (
+        scopes.includes("desktop_session") &&
+        isLoopbackRedirectUri(consumed.redirectUri) &&
+        DESKTOP_HANDOFF_CHALLENGE_RE.test(rawDesktopChallenge) &&
+        ws.config.secret
+      ) {
+        const baseURL = baseUrlOf(ws);
+        const iat = Math.floor(Date.now() / 1000);
+        desktopHandoffToken = signDesktopHandoffToken(
+          {
+            secret: ws.config.secret,
+            organizationId: ws.config.organizationId,
+          },
+          {
+            aud: baseURL,
+            sub: consumed.userId,
+            tid: issued.token.id,
+            ch: rawDesktopChallenge,
+            jti: randomUUID(),
+            iat,
+            exp: iat + DESKTOP_HANDOFF_TTL_SECONDS,
+          },
+        );
+        desktopHandoffExchangeUrl = `${baseURL}/api/auth/desktop/handoff`;
+      }
+
       return Response.json(
         {
           access_token: issued.secret,
           token_type: "Bearer",
           scope: scopes.join(" "),
           ...(idToken ? { id_token: idToken } : {}),
+          ...(desktopHandoffToken && desktopHandoffExchangeUrl
+            ? {
+                desktop_handoff_token: desktopHandoffToken,
+                desktop_handoff_exchange_url: desktopHandoffExchangeUrl,
+              }
+            : {}),
         },
         { status: 200, headers: noStore },
       );

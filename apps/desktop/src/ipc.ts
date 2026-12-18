@@ -286,8 +286,8 @@ export const desktopIpc = {
     );
   },
 
-  cancelOAuthPairing(flowId?: string): Promise<void> {
-    return invokeDesktop<void>("desktop_cancel_oauth_pairing", { flowId });
+  cancelOAuthPairing(flowId?: string): Promise<boolean> {
+    return invokeDesktop<boolean>("desktop_cancel_oauth_pairing", { flowId });
   },
 
   listGrantedFolders(): Promise<string[]> {
@@ -673,7 +673,8 @@ export const desktopIpc = {
       | "desktop://active-turns"
       | "desktop://notification-clicked"
       | "desktop://tray-action"
-      | "desktop://oauth-pairing-state",
+      | "desktop://oauth-pairing-state"
+      | "desktop://workspace-apps",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};

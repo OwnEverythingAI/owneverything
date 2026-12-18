@@ -3130,15 +3130,27 @@ describe("cockpitStore", () => {
         status: "awaiting_user",
         flowId: "flow_other",
         baseUrl: "https://evil.example.com",
+        authorizeUrl: "https://evil.example.com/authorize",
       });
-      assert.equal(store.getSnapshot().oauthFlow?.status, "preparing");
+      assert.equal(store.getSnapshot().oauthFlow?.flowId, "flow_1");
+      assert.equal(
+        store.getSnapshot().oauthFlow?.baseUrl,
+        "https://workspace.example.com",
+      );
+      assert.equal(store.getSnapshot().oauthFlow?.status, "awaiting_user");
 
       await store.applyOAuthPairingState({
         status: "awaiting_user",
         flowId: "flow_1",
         baseUrl: "https://workspace.example.com",
+        authorizeUrl:
+          "https://workspace.example.com/api/mcp/oauth/authorize?client_id=c1",
       });
       assert.equal(store.getSnapshot().oauthFlow?.status, "awaiting_user");
+      assert.equal(
+        store.getSnapshot().oauthFlow?.authorizeUrl,
+        "https://workspace.example.com/api/mcp/oauth/authorize?client_id=c1",
+      );
 
       await store.applyOAuthPairingState({
         status: "exchanging",
@@ -3166,26 +3178,234 @@ describe("cockpitStore", () => {
 
       assert.equal(store.getSnapshot().oauthFlow, null);
       assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "home");
       assert.equal(store.getSnapshot().activeWorkspaceId, "ws_new");
       assert.equal(store.getSnapshot().workspacesById["ws_new"]?.name, "Northstar");
       assert.ok(rpcMethods.includes("connection.list"));
       assert.ok(rpcMethods.includes("thread.list"));
 
-      // Error and cancellation transitions
+      // Single-rail module selection, customModules, & per-workspace active module tracking
+      store.applyWorkspaceAppsEvent({
+        workspaceId: "ws_new",
+        enabledApps: ["projects", "documents", "crm", "inbox"],
+        customModules: [{ slug: "ideas", title: "Ideas Triage" }],
+      });
+      assert.deepEqual(store.getSnapshot().enabledAppsByWorkspace["ws_new"], [
+        "projects",
+        "documents",
+        "crm",
+        "inbox",
+      ]);
+      assert.deepEqual(store.getSnapshot().customModulesByWorkspace["ws_new"], [
+        { slug: "ideas", title: "Ideas Triage" },
+      ]);
+      store.selectAppModule("crm");
+      assert.equal(store.getSnapshot().activeInlineView, "app");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
+      assert.deepEqual(store.getSnapshot().pendingAppRoute, {
+        workspaceId: "ws_new",
+        route: { module: "crm" },
+      });
+
+      // Switching away to another workspace and back preserves each workspace's selected app module
+      await store.selectWorkspace("ws_other");
+      store.selectAppModule("inbox");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_other"], "inbox");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
+      await store.selectWorkspace("ws_new");
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], "crm");
+
+      // Error state clears dead authorizeUrl
       store.beginOAuthPairing("https://workspace.example.com");
       await store.launchOAuthPairing(bounds);
       await store.applyOAuthPairingState({
         status: "error",
         flowId: "flow_1",
         baseUrl: "https://workspace.example.com",
+        authorizeUrl: "https://workspace.example.com/api/mcp/oauth/authorize?stale=1",
         error: "OAuth consent denied",
       });
       assert.equal(store.getSnapshot().oauthFlow?.status, "error");
+      assert.equal(store.getSnapshot().oauthFlow?.authorizeUrl, null);
       assert.equal(store.getSnapshot().oauthFlow?.error, "OAuth consent denied");
+
+      // Coalesced enabledApps refreshes collapse bursts into a single RPC call
+      const beforeAppsRpcCount = rpcMethods.filter(
+        (m) => m === "workspace.enabledApps",
+      ).length;
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      store.scheduleRefreshWorkspaceEnabledApps("ws_other", 15);
+      await new Promise((r) => setTimeout(r, 40));
+      const afterAppsRpcCount = rpcMethods.filter(
+        (m) => m === "workspace.enabledApps",
+      ).length;
+      assert.equal(afterAppsRpcCount - beforeAppsRpcCount, 1);
+
+      // Unpairing clears cached enabledApps, customModules, and activeAppModule for that workspace
+      await store.unpairWorkspace("ws_new");
+      assert.equal(store.getSnapshot().enabledAppsByWorkspace["ws_new"], undefined);
+      assert.equal(store.getSnapshot().customModulesByWorkspace["ws_new"], undefined);
+      assert.equal(store.getSnapshot().activeAppModuleByWorkspace["ws_new"], undefined);
 
       await store.cancelOAuthPairing();
       assert.equal(store.getSnapshot().oauthFlow, null);
       assert.deepEqual(cancelCalls, ["flow_1"]);
+
+      // Regression: if Cancel races with Rust's atomic commit point during exchanging
+      // and Rust returns false, frontend retains exchanging until `completed` arrives.
+      const committedWs: WorkspaceSummary = {
+        id: "ws_committed",
+        name: "Commit",
+        baseUrl: "https://commit.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const storeCommitRace = createCockpitStore(
+        makeMockTransport(
+          async (method) => {
+            if (method === "connection.list") return { connections: [] };
+            if (method === "thread.list") return { threads: [] };
+            return {};
+          },
+          {
+            listWorkspaces: async () => [committedWs],
+            setInlineWorkspaceView: async () => {},
+            startOAuthPairing: async (input) => ({
+              flowId: "flow_commit",
+              baseUrl: input.baseUrl,
+            }),
+            cancelOAuthPairing: async () => false,
+          },
+        ),
+      );
+      try {
+        storeCommitRace.beginOAuthPairing("https://commit.example.com", "Commit");
+        await storeCommitRace.launchOAuthPairing(bounds);
+        await storeCommitRace.applyOAuthPairingState({
+          status: "exchanging",
+          flowId: "flow_commit",
+          baseUrl: "https://commit.example.com",
+        });
+        await storeCommitRace.cancelOAuthPairing();
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "exchanging");
+        await storeCommitRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_commit",
+          baseUrl: "https://commit.example.com",
+          workspace: committedWs,
+        });
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow, null);
+        assert.equal(storeCommitRace.getSnapshot().activeWorkspaceId, "ws_committed");
+
+        // Regression: a delayed `completed` event from flow A must reconcile workspace A
+        // without clobbering a newer `preparing` flow B that does not have a flowId yet.
+        storeCommitRace.beginOAuthPairing("https://flow-b.example.com", "Flow B");
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "preparing");
+        await storeCommitRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_old_a",
+          baseUrl: "https://flow-a.example.com",
+          workspace: {
+            id: "ws_old_a",
+            name: "Flow A",
+            baseUrl: "https://flow-a.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        });
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "preparing");
+        assert.equal(
+          storeCommitRace.getSnapshot().oauthFlow?.baseUrl,
+          "https://flow-b.example.com",
+        );
+        assert.equal(
+          storeCommitRace.getSnapshot().workspacesById["ws_old_a"]?.name,
+          "Flow A",
+        );
+      } finally {
+        storeCommitRace._disposeTimers();
+      }
+
+      // Regression: a stale refreshConnections() launched by flow A must not overwrite
+      // workspace list / steal activeWorkspaceId after flow B completes and launches its own refresh.
+      const wsOldA: WorkspaceSummary = {
+        id: "ws_old_a",
+        name: "Flow A",
+        baseUrl: "https://flow-a.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const wsNewB: WorkspaceSummary = {
+        id: "ws_new_b",
+        name: "Flow B",
+        baseUrl: "https://flow-b.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const deferredListResolvers: Array<(list: WorkspaceSummary[]) => void> = [];
+      const storeRefreshRace = createCockpitStore(
+        makeMockTransport(
+          async (method) => {
+            if (method === "connection.list") return { connections: [] };
+            if (method === "thread.list") return { threads: [] };
+            return {};
+          },
+          {
+            listWorkspaces: () =>
+              new Promise<WorkspaceSummary[]>((resolve) => {
+                deferredListResolvers.push(resolve);
+              }),
+            setInlineWorkspaceView: async () => {},
+            startOAuthPairing: async (input) => ({
+              flowId: "flow_b",
+              baseUrl: input.baseUrl,
+            }),
+          },
+        ),
+      );
+      try {
+        storeRefreshRace.beginOAuthPairing("https://flow-b.example.com", "Flow B");
+        await storeRefreshRace.launchOAuthPairing(bounds);
+        // Delayed completion from flow A queues refresh #1
+        await storeRefreshRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_a",
+          baseUrl: "https://flow-a.example.com",
+          workspace: wsOldA,
+        });
+        assert.equal(deferredListResolvers.length, 1);
+        // Flow B completes and queues refresh #2
+        const flowBComplete = storeRefreshRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_b",
+          baseUrl: "https://flow-b.example.com",
+          workspace: wsNewB,
+        });
+        assert.equal(deferredListResolvers.length, 2);
+        assert.equal(storeRefreshRace.getSnapshot().activeWorkspaceId, "ws_new_b");
+        // Resolve older refresh #1 (without ws_new_b) first, then newer refresh #2
+        deferredListResolvers[0]!([wsOldA]);
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(
+          storeRefreshRace.getSnapshot().activeWorkspaceId,
+          "ws_new_b",
+          "stale refresh from flow A must be ignored and never steal focus from flow B",
+        );
+        deferredListResolvers[1]!([wsOldA, wsNewB]);
+        await flowBComplete;
+        assert.equal(storeRefreshRace.getSnapshot().activeWorkspaceId, "ws_new_b");
+      } finally {
+        storeRefreshRace._disposeTimers();
+      }
 
       // Starting a new OAuth flow while one is active cancels the prior flow cleanly.
       store.beginOAuthPairing("https://first.example.com", "First");
