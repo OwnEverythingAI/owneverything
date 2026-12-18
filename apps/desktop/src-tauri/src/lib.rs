@@ -2839,7 +2839,7 @@ pub fn run() {
                 sync_states: Mutex::new(HashMap::new()),
                 local_runtime: Mutex::new(LocalRuntimeState::default()),
                 local_mode_lock: tokio::sync::Mutex::new(()),
-                token_store: Arc::new(KeyringTokenStore),
+                token_store: Arc::new(KeyringTokenStore::new()),
                 sidecar,
                 pg_supervisor: PgSupervisor::new(data_dir.clone(), resource_dir.clone()),
                 keep_awake: KeepAwakeManager::default(),

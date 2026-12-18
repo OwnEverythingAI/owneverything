@@ -1,11 +1,16 @@
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use keyring::{Entry, Error as KeyringError};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::ptr;
+use std::sync::Mutex;
 use std::sync::atomic::{Ordering, compiler_fence};
 
 const SERVICE_NAME: &str = "com.owneverything.desktop";
+pub const VAULT_ENTRY_KEY: &str = "vault:v1";
+const VAULT_SCHEMA_VERSION: u32 = 1;
 
 pub const LOCAL_PG17_PASSWORD_KEY: &str = "local:pg17:password";
 pub const LOCAL_AUTH_SECRET_KEY: &str = "local:auth_secret";
@@ -26,6 +31,7 @@ pub fn validate_paired_workspace_id(workspace_id: &str) -> Result<(), String> {
     if workspace_id.starts_with("local:")
         || workspace_id.starts_with("paired:")
         || workspace_id.starts_with("byok:")
+        || workspace_id.starts_with("vault:")
     {
         return Err("Workspace ID uses a reserved Keychain namespace prefix".to_string());
     }
@@ -190,34 +196,252 @@ pub trait TokenStore: Send + Sync {
     }
 }
 
-pub struct KeyringTokenStore;
+trait RawKeyringBackend: Send + Sync {
+    fn set_raw(&self, account: &str, secret: &str) -> Result<(), String>;
+    fn get_raw(&self, account: &str) -> Result<Option<String>, String>;
+    fn delete_raw(&self, account: &str) -> Result<(), String>;
+}
 
-impl TokenStore for KeyringTokenStore {
-    fn set_token(&self, workspace_id: &str, token: &str) -> Result<(), String> {
-        let entry = Entry::new(SERVICE_NAME, workspace_id)
+struct OsKeyringBackend;
+
+impl RawKeyringBackend for OsKeyringBackend {
+    fn set_raw(&self, account: &str, secret: &str) -> Result<(), String> {
+        let entry = Entry::new(SERVICE_NAME, account)
             .map_err(|e| format!("Failed to open OS Keychain entry: {e}"))?;
         entry
-            .set_password(token)
-            .map_err(|e| format!("Failed to store token in OS Keychain: {e}"))
+            .set_password(secret)
+            .map_err(|e| format!("Failed to store secret in OS Keychain: {e}"))
     }
 
-    fn get_token(&self, workspace_id: &str) -> Result<Option<String>, String> {
-        let entry = Entry::new(SERVICE_NAME, workspace_id)
+    fn get_raw(&self, account: &str) -> Result<Option<String>, String> {
+        let entry = Entry::new(SERVICE_NAME, account)
             .map_err(|e| format!("Failed to open OS Keychain entry: {e}"))?;
         match entry.get_password() {
             Ok(password) => Ok(Some(password)),
             Err(KeyringError::NoEntry) => Ok(None),
-            Err(e) => Err(format!("Failed to read token from OS Keychain: {e}")),
+            Err(e) => Err(format!("Failed to read secret from OS Keychain: {e}")),
         }
     }
 
-    fn delete_token(&self, workspace_id: &str) -> Result<(), String> {
-        let entry = Entry::new(SERVICE_NAME, workspace_id)
+    fn delete_raw(&self, account: &str) -> Result<(), String> {
+        let entry = Entry::new(SERVICE_NAME, account)
             .map_err(|e| format!("Failed to open OS Keychain entry: {e}"))?;
         match entry.delete_credential() {
             Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-            Err(e) => Err(format!("Failed to delete token from OS Keychain: {e}")),
+            Err(e) => Err(format!("Failed to delete secret from OS Keychain: {e}")),
         }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct VaultPayload {
+    version: u32,
+    entries: BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+struct VaultCache {
+    loaded: bool,
+    vault_existed: bool,
+    migrating_legacy: bool,
+    entries: BTreeMap<String, String>,
+    checked_legacy_keys: HashSet<String>,
+}
+
+impl Drop for VaultCache {
+    fn drop(&mut self) {
+        for value in self.entries.values_mut() {
+            wipe_string(value);
+        }
+        self.entries.clear();
+    }
+}
+
+struct VaultTokenStore<B: RawKeyringBackend> {
+    backend: B,
+    cache: Mutex<VaultCache>,
+}
+
+impl<B: RawKeyringBackend> VaultTokenStore<B> {
+    fn new(backend: B) -> Self {
+        Self {
+            backend,
+            cache: Mutex::new(VaultCache::default()),
+        }
+    }
+
+    fn ensure_loaded(&self, cache: &mut VaultCache) -> Result<(), String> {
+        if cache.loaded {
+            return Ok(());
+        }
+        match self.backend.get_raw(VAULT_ENTRY_KEY)? {
+            Some(mut raw) => {
+                let parsed: Result<VaultPayload, _> = serde_json::from_str(&raw);
+                wipe_string(&mut raw);
+                let payload = parsed.map_err(|e| {
+                    format!("Corrupted OS Keychain vault '{VAULT_ENTRY_KEY}': {e}")
+                })?;
+                if payload.version != VAULT_SCHEMA_VERSION {
+                    return Err(format!(
+                        "Unsupported OS Keychain vault version: {}",
+                        payload.version
+                    ));
+                }
+                cache.entries = payload.entries;
+                cache.vault_existed = true;
+                cache.loaded = true;
+                Ok(())
+            }
+            None => {
+                cache.vault_existed = false;
+                cache.loaded = true;
+                Ok(())
+            }
+        }
+    }
+
+    fn persist_entries(&self, entries: &BTreeMap<String, String>) -> Result<(), String> {
+        let payload = VaultPayload {
+            version: VAULT_SCHEMA_VERSION,
+            entries: entries.clone(),
+        };
+        let mut serialized = serde_json::to_string(&payload)
+            .map_err(|e| format!("Failed to serialize OS Keychain vault: {e}"))?;
+        let res = self.backend.set_raw(VAULT_ENTRY_KEY, &serialized);
+        wipe_string(&mut serialized);
+        res
+    }
+}
+
+impl<B: RawKeyringBackend> TokenStore for VaultTokenStore<B> {
+    fn set_token(&self, key: &str, token: &str) -> Result<(), String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved OS Keychain vault key cannot be written directly".to_string());
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "OS Keychain vault lock poisoned".to_string())?;
+        self.ensure_loaded(&mut cache)?;
+
+        let mut next = cache.entries.clone();
+        next.insert(key.to_string(), token.to_string());
+        self.persist_entries(&next)?;
+
+        for value in cache.entries.values_mut() {
+            wipe_string(value);
+        }
+        cache.entries = next;
+        if !cache.migrating_legacy {
+            cache.vault_existed = true;
+        }
+        Ok(())
+    }
+
+    fn get_token(&self, key: &str) -> Result<Option<String>, String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved OS Keychain vault key cannot be read directly".to_string());
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "OS Keychain vault lock poisoned".to_string())?;
+        self.ensure_loaded(&mut cache)?;
+
+        if let Some(value) = cache.entries.get(key) {
+            return Ok(Some(value.clone()));
+        }
+
+        // Once the single-item vault exists (and we are not in the middle of a first-boot
+        // legacy migration), never probe per-key legacy entries again.
+        if cache.vault_existed && !cache.migrating_legacy {
+            return Ok(None);
+        }
+
+        if cache.checked_legacy_keys.contains(key) {
+            return Ok(None);
+        }
+        cache.checked_legacy_keys.insert(key.to_string());
+
+        match self.backend.get_raw(key)? {
+            Some(legacy_val) => {
+                let mut next = cache.entries.clone();
+                next.insert(key.to_string(), legacy_val.clone());
+                self.persist_entries(&next)?;
+                for value in cache.entries.values_mut() {
+                    wipe_string(value);
+                }
+                cache.entries = next;
+                cache.migrating_legacy = true;
+                cache.vault_existed = true;
+                let _ = self.backend.delete_raw(key);
+                Ok(Some(legacy_val))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn delete_token(&self, key: &str) -> Result<(), String> {
+        if key == VAULT_ENTRY_KEY || key.starts_with("vault:") {
+            return Err("Reserved OS Keychain vault key cannot be deleted directly".to_string());
+        }
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| "OS Keychain vault lock poisoned".to_string())?;
+        self.ensure_loaded(&mut cache)?;
+
+        let had_in_vault = cache.entries.contains_key(key);
+        if had_in_vault {
+            let mut next = cache.entries.clone();
+            if let Some(mut removed) = next.remove(key) {
+                wipe_string(&mut removed);
+            }
+            self.persist_entries(&next)?;
+            for value in cache.entries.values_mut() {
+                wipe_string(value);
+            }
+            cache.entries = next;
+        }
+        if !cache.vault_existed || cache.migrating_legacy {
+            let _ = self.backend.delete_raw(key);
+            cache.checked_legacy_keys.insert(key.to_string());
+        }
+        Ok(())
+    }
+}
+
+/// OS Keychain token store backed by a single consolidated vault item (`vault:v1`)
+/// with in-memory caching so macOS prompts at most once instead of once per secret.
+pub struct KeyringTokenStore {
+    inner: VaultTokenStore<OsKeyringBackend>,
+}
+
+impl KeyringTokenStore {
+    pub fn new() -> Self {
+        Self {
+            inner: VaultTokenStore::new(OsKeyringBackend),
+        }
+    }
+}
+
+impl Default for KeyringTokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokenStore for KeyringTokenStore {
+    fn set_token(&self, workspace_id: &str, token: &str) -> Result<(), String> {
+        self.inner.set_token(workspace_id, token)
+    }
+
+    fn get_token(&self, workspace_id: &str) -> Result<Option<String>, String> {
+        self.inner.get_token(workspace_id)
+    }
+
+    fn delete_token(&self, workspace_id: &str) -> Result<(), String> {
+        self.inner.delete_token(workspace_id)
     }
 }
 
@@ -776,5 +1000,194 @@ mod tests {
                 "expected unsupported BYOK provider: {rejected}"
             );
         }
+    }
+
+    #[test]
+    fn single_item_vault_caches_reads_and_never_creates_per_key_entries() {
+        use super::{RawKeyringBackend, VAULT_ENTRY_KEY, VaultTokenStore};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CountingBackend {
+            items: Mutex<HashMap<String, String>>,
+            get_calls: AtomicUsize,
+            set_calls: AtomicUsize,
+        }
+
+        impl RawKeyringBackend for Arc<CountingBackend> {
+            fn set_raw(&self, account: &str, secret: &str) -> Result<(), String> {
+                self.set_calls.fetch_add(1, Ordering::SeqCst);
+                self.items
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_string(), secret.to_string());
+                Ok(())
+            }
+
+            fn get_raw(&self, account: &str) -> Result<Option<String>, String> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.items.lock().unwrap().get(account).cloned())
+            }
+
+            fn delete_raw(&self, account: &str) -> Result<(), String> {
+                self.items.lock().unwrap().remove(account);
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(CountingBackend::default());
+        let store = VaultTokenStore::new(Arc::clone(&backend));
+
+        let secrets = ensure_local_secrets(&store).unwrap();
+        set_paired_workspace_token(&store, "ws_nmt", "oe_user_nmt").unwrap();
+        set_paired_workspace_token(&store, "ws_oehq", "oe_user_oehq").unwrap();
+        set_byok_credential(&store, "openai", "sk-test-vault").unwrap();
+
+        // Only the single `vault:v1` item exists in the OS Keychain backend.
+        {
+            let map = backend.items.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert!(map.contains_key(VAULT_ENTRY_KEY));
+        }
+
+        // Simulate fresh app restart reading all secrets: MUST issue exactly 1 OS Keychain read!
+        backend.get_calls.store(0, Ordering::SeqCst);
+        let restarted = VaultTokenStore::new(Arc::clone(&backend));
+        let loaded = get_local_secrets(&restarted).unwrap().unwrap();
+        assert_eq!(loaded.pg_password.expose(), secrets.pg_password.expose());
+        assert_eq!(loaded.auth_secret.expose(), secrets.auth_secret.expose());
+        assert_eq!(
+            get_paired_workspace_token(&restarted, "ws_nmt").unwrap().as_deref(),
+            Some("oe_user_nmt")
+        );
+        assert_eq!(
+            get_paired_workspace_token(&restarted, "ws_oehq").unwrap().as_deref(),
+            Some("oe_user_oehq")
+        );
+        assert_eq!(
+            get_paired_workspace_token(&restarted, "ws_missing").unwrap(),
+            None
+        );
+        assert_eq!(
+            get_byok_credential(&restarted, "openai").unwrap().unwrap().expose(),
+            "sk-test-vault"
+        );
+        assert_eq!(get_byok_credential(&restarted, "anthropic").unwrap(), None);
+        assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
+
+        // Deleting removes only from the single vault item.
+        delete_paired_workspace_token(&restarted, "ws_nmt").unwrap();
+        assert_eq!(get_paired_workspace_token(&restarted, "ws_nmt").unwrap(), None);
+        assert_eq!(
+            get_paired_workspace_token(&restarted, "ws_oehq").unwrap().as_deref(),
+            Some("oe_user_oehq")
+        );
+        assert!(restarted.get_token(VAULT_ENTRY_KEY).is_err());
+        assert!(restarted.set_token("vault:v2", "nope").is_err());
+    }
+
+    #[test]
+    fn single_item_vault_migrates_legacy_entries_and_cleans_them_up() {
+        use super::{RawKeyringBackend, VAULT_ENTRY_KEY, VaultTokenStore};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct MockBackend {
+            items: Mutex<HashMap<String, String>>,
+            get_calls: AtomicUsize,
+        }
+
+        impl RawKeyringBackend for Arc<MockBackend> {
+            fn set_raw(&self, account: &str, secret: &str) -> Result<(), String> {
+                self.items
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_string(), secret.to_string());
+                Ok(())
+            }
+
+            fn get_raw(&self, account: &str) -> Result<Option<String>, String> {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.items.lock().unwrap().get(account).cloned())
+            }
+
+            fn delete_raw(&self, account: &str) -> Result<(), String> {
+                self.items.lock().unwrap().remove(account);
+                Ok(())
+            }
+        }
+
+        let backend = Arc::new(MockBackend::default());
+        {
+            let mut map = backend.items.lock().unwrap();
+            map.insert("paired:ws_1:token".to_string(), "oe_user_legacy_1".to_string());
+            map.insert("byok:openai".to_string(), "sk-legacy-openai".to_string());
+        }
+
+        // First boot migrates both legacy keys into `vault:v1` and deletes the old items.
+        let migrating = VaultTokenStore::new(Arc::clone(&backend));
+        assert_eq!(
+            get_paired_workspace_token(&migrating, "ws_1").unwrap().as_deref(),
+            Some("oe_user_legacy_1")
+        );
+        assert_eq!(
+            get_byok_credential(&migrating, "openai").unwrap().unwrap().expose(),
+            "sk-legacy-openai"
+        );
+        {
+            let map = backend.items.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert!(map.contains_key(VAULT_ENTRY_KEY));
+        }
+
+        // Subsequent boot loads only `vault:v1` in a single OS Keychain read.
+        backend.get_calls.store(0, Ordering::SeqCst);
+        let next_boot = VaultTokenStore::new(Arc::clone(&backend));
+        assert_eq!(
+            get_paired_workspace_token(&next_boot, "ws_1").unwrap().as_deref(),
+            Some("oe_user_legacy_1")
+        );
+        assert_eq!(
+            get_byok_credential(&next_boot, "openai").unwrap().unwrap().expose(),
+            "sk-legacy-openai"
+        );
+        assert_eq!(get_byok_credential(&next_boot, "google").unwrap(), None);
+        assert_eq!(backend.get_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn single_item_vault_fails_closed_on_corrupted_payload() {
+        use super::{RawKeyringBackend, VAULT_ENTRY_KEY, VaultTokenStore};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        struct CorruptedBackend(Mutex<HashMap<String, String>>);
+
+        impl RawKeyringBackend for CorruptedBackend {
+            fn set_raw(&self, account: &str, secret: &str) -> Result<(), String> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .insert(account.to_string(), secret.to_string());
+                Ok(())
+            }
+            fn get_raw(&self, account: &str) -> Result<Option<String>, String> {
+                Ok(self.0.lock().unwrap().get(account).cloned())
+            }
+            fn delete_raw(&self, account: &str) -> Result<(), String> {
+                self.0.lock().unwrap().remove(account);
+                Ok(())
+            }
+        }
+
+        let mut map = HashMap::new();
+        map.insert(VAULT_ENTRY_KEY.to_string(), "not-json".to_string());
+        let store = VaultTokenStore::new(CorruptedBackend(Mutex::new(map)));
+        assert!(store.get_token("paired:ws_1:token").is_err());
+        assert!(store.set_token("paired:ws_1:token", "new").is_err());
     }
 }
