@@ -558,6 +558,18 @@ const SweepOutput = z.object({
   expiredCount: z.number().int().nonnegative(),
 });
 
+const RenewPairedScheduledLeaseInput = z.strictObject({
+  scheduleRunId: z.uuid().optional(),
+  runId: z.uuid().optional(),
+  leaseToken: z.uuid(),
+  leaseSeconds: z.number().int().min(10).max(3600).default(300),
+});
+
+const RenewPairedScheduledLeaseOutput = z.object({
+  scheduleRunId: z.uuid(),
+  leaseExpiresAt: z.string(),
+});
+
 /**
  * Indexed single-round-trip wake query for embedded-mode zero-idle-DB polling.
  * Returns `null` when no enabled unpaused job has a `nextRunAt` and no
@@ -1705,6 +1717,126 @@ export function installScheduledJobActions(options: {
         );
 
       return scheduledRunView(finished!);
+    },
+  });
+
+  actions.register("automations", {
+    name: "automations.schedule.renewPairedLease",
+    description:
+      "Paired desktop runner only: extend the active lease on a running paired_desktop scheduled run.",
+    permission: "automations:paired",
+    mutation: true,
+    riskTier: "internal_write",
+    agentInvocable: false,
+    personalAiCallable: true,
+    input: RenewPairedScheduledLeaseInput,
+    output: RenewPairedScheduledLeaseOutput,
+    touches: (input) => {
+      const id = input.scheduleRunId ?? input.runId;
+      return id
+        ? [{ module: "automations", type: "scheduled_run", id }]
+        : [];
+    },
+    validate: (input) => {
+      if (!input.scheduleRunId && !input.runId) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "scheduleRunId or runId is required",
+        );
+      }
+      if (
+        input.scheduleRunId &&
+        input.runId &&
+        input.scheduleRunId !== input.runId
+      ) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "scheduleRunId and runId must match when both are provided",
+        );
+      }
+    },
+    authorize: async (_, ctx) => void (await pairedCaller(ctx)),
+    handler: async (input, ctx) => {
+      const role = await pairedCaller(ctx);
+      const scheduleRunId = input.scheduleRunId ?? input.runId;
+      if (!scheduleRunId) {
+        throw new ActionError(
+          "INVALID_INPUT",
+          "scheduleRunId or runId is required",
+        );
+      }
+      const [run] = await ctx.tx
+        .select()
+        .from(scheduledRuns)
+        .where(
+          and(
+            eq(scheduledRuns.organizationId, ctx.organizationId),
+            eq(scheduledRuns.id, scheduleRunId),
+          ),
+        )
+        .for("update");
+      if (!run) {
+        throw new ActionError("NOT_FOUND", "Scheduled run not found");
+      }
+
+      const [job] = await ctx.tx
+        .select()
+        .from(scheduledJobs)
+        .where(
+          and(
+            eq(scheduledJobs.organizationId, ctx.organizationId),
+            eq(scheduledJobs.id, run.scheduleId),
+          ),
+        )
+        .for("update");
+      if (!job) {
+        throw new ActionError("NOT_FOUND", "Scheduled job not found");
+      }
+      if (!canAccessPairedJob(job, ctx.actor.id, role)) {
+        throw new ActionError(
+          "FORBIDDEN",
+          "You do not own this paired desktop schedule",
+        );
+      }
+
+      if (run.status !== "running") {
+        throw new ActionError(
+          "CONFLICT",
+          `Scheduled run is ${run.status}, not running`,
+        );
+      }
+      if (!run.leaseToken || run.leaseToken !== input.leaseToken) {
+        throw new ActionError("CONFLICT", "Invalid or expired lease token");
+      }
+
+      const now = new Date();
+      const existingExpiryMs = run.leaseExpiresAt
+        ? Date.parse(run.leaseExpiresAt)
+        : Number.NaN;
+      if (Number.isNaN(existingExpiryMs) || existingExpiryMs <= now.getTime()) {
+        throw new ActionError("CONFLICT", "Lease has already expired");
+      }
+      const nowIso = now.toISOString();
+      const leaseExpiresAt = new Date(
+        now.getTime() + input.leaseSeconds * 1000,
+      ).toISOString();
+      await ctx.tx
+        .update(scheduledRuns)
+        .set({
+          leaseExpiresAt,
+          updatedAt: nowIso,
+        })
+        .where(
+          and(
+            eq(scheduledRuns.organizationId, ctx.organizationId),
+            eq(scheduledRuns.id, run.id),
+          ),
+        );
+
+      return {
+        scheduleRunId: run.id,
+        leaseExpiresAt,
+      };
     },
   });
 

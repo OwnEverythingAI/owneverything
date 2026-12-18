@@ -54,6 +54,7 @@ export const manifest: PluginManifest = {
     "automations.schedule.delete",
     "automations.schedule.runs",
     "automations.schedule.claimPaired",
+    "automations.schedule.renewPairedLease",
     "automations.schedule.reportPaired",
     "automations.schedule.dispatch",
     "automations.schedule.sweep",
