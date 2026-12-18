@@ -62,10 +62,21 @@ use url::Url;
 const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
 const PENDING_HANDOFF_MAX_AGE: Duration = Duration::from_secs(55);
 const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
+  var observing = false;
   function mark(){
     try {
-      if (document.documentElement) {
-        document.documentElement.dataset.oeDesktopEmbed = "1";
+      var el = document.documentElement;
+      if (!el) return;
+      if (el.dataset.oeDesktopEmbed !== "1") {
+        el.dataset.oeDesktopEmbed = "1";
+      }
+      if (!observing && typeof MutationObserver === "function") {
+        observing = true;
+        new MutationObserver(function(){
+          if (document.documentElement && document.documentElement.dataset.oeDesktopEmbed !== "1") {
+            document.documentElement.dataset.oeDesktopEmbed = "1";
+          }
+        }).observe(el, { attributes: true, attributeFilter: ["data-oe-desktop-embed"] });
       }
     } catch (_) {}
   }
@@ -75,6 +86,8 @@ const DESKTOP_EMBED_INIT_SCRIPT: &str = r#"(function(){
   }
   window.addEventListener("load", mark, { once: true });
 })();"#;
+const DESKTOP_EMBED_REINFORCE_SCRIPT: &str =
+    r#"try{if(document.documentElement&&document.documentElement.dataset.oeDesktopEmbed!=="1"){document.documentElement.dataset.oeDesktopEmbed="1";}}catch(_){}"#;
 const NOTIFICATION_THREAD_COOLDOWN: Duration = Duration::from_secs(10);
 const NOTIFICATION_APPROVAL_DEDUP_TTL: Duration = Duration::from_secs(300);
 const MAX_NOTIFICATION_DEDUP_ENTRIES: usize = 256;
@@ -1489,8 +1502,11 @@ fn build_workspace_child_webview<R: tauri::Runtime>(
                                 let _ = wv.eval(&script);
                             }
                         }
-                    } else if let Ok(mut map) = load_verifiers.lock() {
-                        map.remove(&load_label);
+                    } else {
+                        if let Ok(mut map) = load_verifiers.lock() {
+                            map.remove(&load_label);
+                        }
+                        let _ = wv.eval(DESKTOP_EMBED_REINFORCE_SCRIPT);
                     }
                 }
             }
@@ -2031,6 +2047,105 @@ async fn desktop_set_inline_workspace_view<R: tauri::Runtime>(
 ) -> Result<(), String> {
     assert_main_cockpit_caller(&webview)?;
     set_inline_workspace_view_inner(&app, &state, input)
+}
+
+fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &AppState,
+    raw_workspace_id: &str,
+) -> Result<(), String> {
+    let workspace_id = raw_workspace_id.trim();
+    if workspace_id.is_empty() {
+        return Err("workspaceId is required".to_string());
+    }
+    let _inline_guard = state
+        .inline_view_lock
+        .lock()
+        .map_err(|_| "Inline view lock poisoned".to_string())?;
+    let has_active_oauth = state
+        .oauth_flow
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+    if has_active_oauth {
+        return Ok(());
+    }
+
+    let (label, paired_origin, expected_session_id) = if workspace_id == "local" {
+        let (origin_opt, local_session_id) = {
+            let rt = state
+                .local_runtime
+                .lock()
+                .map_err(|_| "Local runtime state lock poisoned".to_string())?;
+            (rt.local_origin.clone(), rt.session_id.clone())
+        };
+        let Some(origin_str) = origin_opt else {
+            return Ok(());
+        };
+        let origin = normalize_local_origin(&origin_str)?;
+        (
+            LOCAL_WORKSPACE_WINDOW_LABEL.to_string(),
+            origin,
+            local_session_id,
+        )
+    } else {
+        validate_paired_workspace_id(workspace_id)?;
+        let ws = {
+            let cfg = state
+                .config
+                .lock()
+                .map_err(|_| "Desktop config lock poisoned".to_string())?;
+            cfg.workspaces
+                .iter()
+                .find(|w| w.id == workspace_id)
+                .cloned()
+        };
+        let Some(ws) = ws else {
+            return Ok(());
+        };
+        let origin = normalize_paired_origin(&ws.base_url)?;
+        (workspace_window_label(&ws.id), origin, ws.session_id)
+    };
+
+    let Some(existing) = app.get_webview(&label) else {
+        return Ok(());
+    };
+    let existing_session_matches = state
+        .active_webview_sessions
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&label).cloned())
+        .as_deref()
+        == expected_session_id.as_deref();
+    if !existing_session_matches {
+        close_workspace_child_webview_locked(app, state, &label, true);
+        return Ok(());
+    }
+
+    let current_on_origin = existing
+        .url()
+        .ok()
+        .is_some_and(|u| {
+            is_allowed_remote_navigation(&paired_origin, &u)
+                && u.path() != "/api/auth/desktop/handoff"
+        });
+    if current_on_origin {
+        let _ = existing.reload();
+    } else {
+        let _ = existing.navigate(paired_origin);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn desktop_reload_inline_workspace_view<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+    state: State<'_, Arc<AppState>>,
+    workspace_id: String,
+) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
+    reload_inline_workspace_view_inner(&app, &state, &workspace_id)
 }
 
 #[tauri::command]
@@ -4114,6 +4229,7 @@ pub fn run() {
             desktop_unpair_workspace,
             desktop_open_workspace_window,
             desktop_set_inline_workspace_view,
+            desktop_reload_inline_workspace_view,
             desktop_start_oauth_pairing,
             desktop_cancel_oauth_pairing,
             desktop_get_local_mode_status,
@@ -4370,6 +4486,7 @@ mod tests {
                 super::desktop_unpair_workspace,
                 super::desktop_open_workspace_window,
                 super::desktop_set_inline_workspace_view,
+                super::desktop_reload_inline_workspace_view,
                 super::desktop_start_oauth_pairing,
                 super::desktop_cancel_oauth_pairing,
                 super::desktop_get_local_mode_status,
@@ -4791,6 +4908,25 @@ mod tests {
             "main webview should invoke desktop_set_inline_workspace_view: {hide_inline_res:?}"
         );
 
+        let reload_inline_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_reload_inline_workspace_view".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "workspaceId": "ws-1"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            reload_inline_res.is_ok(),
+            "main webview should invoke desktop_reload_inline_workspace_view: {reload_inline_res:?}"
+        );
+
         let cancel_oauth_res = tauri::test::get_ipc_response(
             &main_wv,
             tauri::webview::InvokeRequest {
@@ -4829,6 +4965,12 @@ mod tests {
                 "desktop_set_inline_workspace_view",
                 tauri::ipc::InvokeBody::Json(serde_json::json!({
                     "input": { "visible": false }
+                })),
+            ),
+            (
+                "desktop_reload_inline_workspace_view",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "workspaceId": "ws-1"
                 })),
             ),
             (
@@ -5957,6 +6099,99 @@ mod tests {
             )
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn reload_inline_workspace_view_validates_id_and_evicts_stale_session() {
+        use tauri::Manager;
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-reload-inline-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let state = create_test_app_state(&temp_root);
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.workspaces.push(super::PairedWorkspaceRecord {
+                id: "ws-reload".to_string(),
+                name: "Reload Test".to_string(),
+                base_url: "https://workspace.example.com".to_string(),
+                console_origin: None,
+                oidc_origin: None,
+                session_id: Some("session-current".to_string()),
+            });
+        }
+
+        let app = build_mock_cockpit_app(Arc::clone(&state));
+        let main_window = tauri::window::WindowBuilder::new(&app, "main")
+            .inner_size(1220.0, 820.0)
+            .build()
+            .expect("main mock window");
+        let _main_wv = main_window
+            .add_child(
+                tauri::webview::WebviewBuilder::new(
+                    "main",
+                    tauri::WebviewUrl::App("index.html".into()),
+                ),
+                tauri::LogicalPosition::new(0.0, 0.0),
+                tauri::LogicalSize::new(1220.0, 820.0),
+            )
+            .expect("main mock webview");
+
+        // Rejects empty and invalid workspace IDs.
+        assert!(super::reload_inline_workspace_view_inner(app.handle(), &state, "   ").is_err());
+        assert!(
+            super::reload_inline_workspace_view_inner(app.handle(), &state, "../evil").is_err()
+        );
+
+        // No-op when child WebView does not exist yet.
+        super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
+
+        // Attach child WebView via normal inline show, then verify reload succeeds.
+        super::set_inline_workspace_view_inner(
+            app.handle(),
+            &state,
+            super::SetInlineWorkspaceViewInput {
+                visible: true,
+                workspace_id: Some("ws-reload".to_string()),
+                route: None,
+                bounds: Some(crate::ipc_policy::InlineWebviewBounds {
+                    x: 48.0,
+                    y: 0.0,
+                    width: 1172.0,
+                    height: 820.0,
+                }),
+            },
+        )
+        .unwrap();
+        let label = super::workspace_window_label("ws-reload");
+        assert!(app.get_webview(&label).is_some());
+        super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
+        assert!(app.get_webview(&label).is_some());
+
+        // Rotate persisted session_id without re-attaching -> reload evicts stale child instead of reloading it.
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.workspaces[0].session_id = Some("session-rotated".to_string());
+        }
+        super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
+        assert!(
+            state
+                .active_webview_sessions
+                .lock()
+                .unwrap()
+                .get(&label)
+                .is_none()
+        );
+
+        assert!(super::DESKTOP_EMBED_INIT_SCRIPT.contains("MutationObserver"));
+        assert!(super::DESKTOP_EMBED_REINFORCE_SCRIPT.contains("oeDesktopEmbed"));
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }

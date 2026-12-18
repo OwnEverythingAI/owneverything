@@ -6,6 +6,7 @@ fn main() {
             "desktop_unpair_workspace",
             "desktop_open_workspace_window",
             "desktop_set_inline_workspace_view",
+            "desktop_reload_inline_workspace_view",
             "desktop_start_oauth_pairing",
             "desktop_cancel_oauth_pairing",
             "desktop_get_local_mode_status",

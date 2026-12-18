@@ -275,6 +275,18 @@ export function App() {
           }
           return !prev;
         });
+      } else if (
+        inTauri &&
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "r"
+      ) {
+        const snap = cockpitStore.getSnapshot();
+        if (snap.activeInlineView === "app" && !snap.oauthFlow) {
+          e.preventDefault();
+          void cockpitStore.reloadActiveWorkspaceView().catch(() => {});
+        }
       }
     };
     const onBeforeUnload = () => {

@@ -295,6 +295,7 @@ export interface CockpitTransport {
   ): Promise<void>;
   openLocalWorkspaceWindow(route?: WorkspaceRouteTarget): Promise<void>;
   setInlineWorkspaceView?: (input: SetInlineWorkspaceViewInput) => Promise<void>;
+  reloadInlineWorkspaceView?: (workspaceId: string) => Promise<void>;
   startOAuthPairing?: (
     input: StartOAuthPairingInput,
   ) => Promise<OAuthPairingStartResult>;
@@ -347,6 +348,8 @@ const defaultTransport: CockpitTransport = {
   openLocalWorkspaceWindow: (route) =>
     desktopIpc.openLocalWorkspaceWindow(route),
   setInlineWorkspaceView: (input) => desktopIpc.setInlineWorkspaceView(input),
+  reloadInlineWorkspaceView: (workspaceId) =>
+    desktopIpc.reloadInlineWorkspaceView(workspaceId),
   startOAuthPairing: (input) => desktopIpc.startOAuthPairing(input),
   cancelOAuthPairing: (flowId) => desktopIpc.cancelOAuthPairing(flowId),
   openExternalUrl: (url) => desktopIpc.openExternalUrl(url),
@@ -559,6 +562,41 @@ function extractErrorInfo(err: unknown): {
   return { message, errorCode };
 }
 
+export function selectInitialActiveWorkspaceId(params: {
+  readonly prevActiveWorkspaceId: string | null;
+  readonly orderedIds: readonly string[];
+  readonly connectionsById: Readonly<Record<string, WorkspaceConnection>>;
+  readonly workspacesById: Readonly<Record<string, WorkspaceSummary>>;
+  readonly localStatus: LocalModeStatus | null;
+}): string {
+  const {
+    prevActiveWorkspaceId,
+    orderedIds,
+    connectionsById,
+    workspacesById,
+    localStatus,
+  } = params;
+  if (prevActiveWorkspaceId && orderedIds.includes(prevActiveWorkspaceId)) {
+    return prevActiveWorkspaceId;
+  }
+  const localRunning = Boolean(
+    localStatus?.nodeRunning && localStatus?.localOrigin,
+  );
+  const firstConnected = orderedIds.find((id) => {
+    if (id === "local") {
+      return localRunning || connectionsById[id]?.status === "connected";
+    }
+    return (
+      connectionsById[id]?.status === "connected" ||
+      workspacesById[id]?.connected === true
+    );
+  });
+  if (firstConnected) return firstConnected;
+  const firstPaired = orderedIds.find((id) => id !== "local");
+  if (firstPaired) return firstPaired;
+  return orderedIds[0] ?? "local";
+}
+
 export function createCockpitStore(
   transport: CockpitTransport = defaultTransport,
   options: CreateCockpitStoreOptions = {},
@@ -586,6 +624,7 @@ export function createCockpitStore(
   let oauthGeneration = 0;
   let oauthStartInFlight = false;
   const enabledAppsSeqByWorkspace = new Map<string, number>();
+  const attemptedEnabledAppsWhenConnected = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1437,8 +1476,25 @@ export function createCockpitStore(
 
     applySyncStateEvent(ev: WorkspaceSyncStateEvent) {
       let authRevoked = false;
+      let shouldRefreshEnabledApps = false;
+      if (!ev.connected) {
+        attemptedEnabledAppsWhenConnected.delete(ev.workspaceId);
+      }
       setState((prev) => {
         const ws = prev.workspacesById[ev.workspaceId];
+        const wasConnected = ws?.connected === true;
+        const hasEnabledApps = Array.isArray(
+          prev.enabledAppsByWorkspace[ev.workspaceId],
+        );
+        if (
+          ev.connected &&
+          ((ws && !wasConnected) ||
+            (!hasEnabledApps &&
+              !attemptedEnabledAppsWhenConnected.has(ev.workspaceId) &&
+              (Boolean(ws) || ev.workspaceId === prev.activeWorkspaceId)))
+        ) {
+          shouldRefreshEnabledApps = true;
+        }
         if (!ws) return prev;
         if (
           !ev.connected &&
@@ -1462,6 +1518,10 @@ export function createCockpitStore(
       });
       if (authRevoked) {
         actions.clearSearch();
+      }
+      if (shouldRefreshEnabledApps) {
+        attemptedEnabledAppsWhenConnected.add(ev.workspaceId);
+        void actions.refreshWorkspaceEnabledApps(ev.workspaceId);
       }
     },
 
@@ -1603,10 +1663,13 @@ export function createCockpitStore(
             ]),
           );
 
-          const activeWorkspaceId =
-            prev.activeWorkspaceId && orderedIds.includes(prev.activeWorkspaceId)
-              ? prev.activeWorkspaceId
-              : (orderedIds[0] ?? "local");
+          const activeWorkspaceId = selectInitialActiveWorkspaceId({
+            prevActiveWorkspaceId: prev.activeWorkspaceId,
+            orderedIds,
+            connectionsById,
+            workspacesById,
+            localStatus,
+          });
 
           return {
             ...prev,
@@ -1623,6 +1686,9 @@ export function createCockpitStore(
           )
         ) {
           actions.clearSearch();
+        }
+        if (state.activeWorkspaceId) {
+          void actions.refreshWorkspaceEnabledApps(state.activeWorkspaceId);
         }
       });
     },
@@ -1664,10 +1730,13 @@ export function createCockpitStore(
                 : []),
             ]),
           );
-          const activeWorkspaceId =
-            prev.activeWorkspaceId && orderedIds.includes(prev.activeWorkspaceId)
-              ? prev.activeWorkspaceId
-              : (orderedIds[0] ?? "local");
+          const activeWorkspaceId = selectInitialActiveWorkspaceId({
+            prevActiveWorkspaceId: prev.activeWorkspaceId,
+            orderedIds,
+            connectionsById,
+            workspacesById,
+            localStatus,
+          });
           return {
             ...prev,
             workspacesById,
@@ -1684,8 +1753,11 @@ export function createCockpitStore(
         ) {
           actions.clearSearch();
         }
-        if (state.activeWorkspaceId) {
-          void actions.refreshWorkspaceEnabledApps(state.activeWorkspaceId);
+        const targetWsId = connectionId ?? state.activeWorkspaceId;
+        if (targetWsId) {
+          attemptedEnabledAppsWhenConnected.delete(targetWsId);
+          void actions.refreshWorkspaceEnabledApps(targetWsId);
+          void transport.reloadInlineWorkspaceView?.(targetWsId).catch(() => {});
         }
       });
     },
@@ -3217,6 +3289,7 @@ export function createCockpitStore(
             [summary.id]: "home",
           },
         }));
+        attemptedEnabledAppsWhenConnected.delete(summary.id);
         void actions.refreshWorkspaceEnabledApps(summary.id);
         await actions.refreshThreads(summary.id);
         await actions.refreshOperationalLists(summary.id);
@@ -3237,6 +3310,7 @@ export function createCockpitStore(
           workspaceId,
           (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1,
         );
+        attemptedEnabledAppsWhenConnected.delete(workspaceId);
         await transport.unpairWorkspace(workspaceId);
         setState((prev) => {
           const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
@@ -3320,6 +3394,17 @@ export function createCockpitStore(
     ): Promise<void> {
       if (!transport.setInlineWorkspaceView) return;
       await transport.setInlineWorkspaceView(input);
+    },
+
+    async reloadActiveWorkspaceView(): Promise<void> {
+      if (!transport.isTauri()) return;
+      const wsId = state.activeWorkspaceId;
+      if (!wsId) return;
+      attemptedEnabledAppsWhenConnected.delete(wsId);
+      void actions.refreshWorkspaceEnabledApps(wsId);
+      if (transport.reloadInlineWorkspaceView) {
+        await transport.reloadInlineWorkspaceView(wsId);
+      }
     },
 
     clearPendingAppRoute(): void {
@@ -3460,6 +3545,7 @@ export function createCockpitStore(
           // A newer OAuth flow B is already active; reconcile the older committed
           // workspace into state without clobbering flow B or stealing focus.
           if (ws) {
+            attemptedEnabledAppsWhenConnected.delete(ws.id);
             setState((prev) => ({
               ...prev,
               workspacesById: {
@@ -3477,6 +3563,9 @@ export function createCockpitStore(
         }
         oauthStartInFlight = false;
         const gen = oauthGeneration;
+        if (ws) {
+          attemptedEnabledAppsWhenConnected.delete(ws.id);
+        }
         setState((prev) => ({
           ...prev,
           oauthFlow: null,
