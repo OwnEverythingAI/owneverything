@@ -145,7 +145,8 @@ function passingDnsResolver(domain: string, onLookup?: () => Promise<void>): Dns
       if (hostname === `_dmarc.${domain}`) return [["v=DMARC1; p=quarantine"]];
       if (
         hostname === `default._domainkey.${domain}` ||
-        hostname === `agentmail._domainkey.${domain}`
+        hostname === `agentmail._domainkey.${domain}` ||
+        hostname === `resend._domainkey.${domain}`
       ) {
         return [["v=DKIM1; k=rsa; p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"]];
       }
