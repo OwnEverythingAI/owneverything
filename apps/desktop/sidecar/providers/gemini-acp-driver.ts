@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import {
   type Client,
   ClientSideConnection,
+  type ContentBlock,
   type McpServer,
   PROTOCOL_VERSION,
   RequestError,
@@ -25,7 +26,14 @@ import {
   OE_LEDGER_MARKER,
   type ProcessLedger,
 } from "../process-ledger.ts";
-import { isSemverAtLeast, parseSemver } from "./codex-driver.ts";
+import {
+  appendHostInlinedAttachmentsToPrompt,
+  isPathContainedWithin,
+  isSemverAtLeast,
+  parseSemver,
+  prepareHostReadAttachments,
+  resolveThreadAttachmentsRoot,
+} from "./codex-driver.ts";
 import type { SessionPool } from "./session-pool.ts";
 import type {
   CapabilityProfile,
@@ -37,6 +45,8 @@ import type {
   DriverTurnInput,
   ProviderDriver,
   ProviderSessionHandle,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
   StartDriverSessionParams,
 } from "./types.ts";
 
@@ -285,38 +295,56 @@ export function parseAgyUsageJson(rawStdout: string): AgyUsageReport {
   };
 }
 
+export function agyUsageReportToSnapshot(
+  report: AgyUsageReport,
+  providerId = "agy",
+): ProviderUsageSnapshot {
+  const windows: ProviderUsageWindow[] = [];
+  for (const group of report.groups) {
+    for (const bucket of group.buckets) {
+      const remainingFraction = Number.isFinite(bucket.remainingFraction)
+        ? Math.max(0, Math.min(1, bucket.remainingFraction))
+        : null;
+      const usedPercent =
+        remainingFraction !== null
+          ? Math.round((1 - remainingFraction) * 1000) / 10
+          : null;
+      windows.push({
+        id: bucket.id || `${group.name}:${bucket.name}`,
+        label: bucket.name || group.name,
+        window: bucket.window || "quota",
+        remainingFraction,
+        usedPercent,
+        resetAt: bucket.resetTime,
+      });
+    }
+  }
+  const maxUsed = windows.reduce<number | null>((acc, w) => {
+    if (w.usedPercent === null) return acc;
+    return acc === null ? w.usedPercent : Math.max(acc, w.usedPercent);
+  }, null);
+  const status: ProviderUsageSnapshot["status"] =
+    windows.length === 0
+      ? "unavailable"
+      : maxUsed !== null && maxUsed >= 100
+        ? "rate_limited"
+        : maxUsed !== null && maxUsed >= 90
+          ? "warning"
+          : "ok";
+  return {
+    providerId,
+    status,
+    windows,
+    note: report.description,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     return value as Record<string, unknown>;
   }
   return {};
-}
-
-function isContainedWithin(targetPath: string, rootDir: string): boolean {
-  if (
-    typeof targetPath !== "string" ||
-    !targetPath.trim() ||
-    targetPath.includes("\0") ||
-    targetPath.split(/[/\\]+/).some((seg) => seg === "..")
-  ) {
-    return false;
-  }
-  try {
-    const resolvedRoot = fs.realpathSync(rootDir);
-    const candidate = path.isAbsolute(targetPath)
-      ? targetPath
-      : path.resolve(resolvedRoot, targetPath);
-    const resolvedTarget = fs.existsSync(candidate)
-      ? fs.realpathSync(candidate)
-      : path.resolve(candidate);
-    if (resolvedTarget === resolvedRoot) return true;
-    const rootWithSep = resolvedRoot.endsWith(path.sep)
-      ? resolvedRoot
-      : `${resolvedRoot}${path.sep}`;
-    return resolvedTarget.startsWith(rootWithSep);
-  } catch {
-    return false;
-  }
 }
 
 function areToolLocationsContained(
@@ -328,14 +356,14 @@ function areToolLocationsContained(
     return false;
   }
   for (const loc of locations) {
-    if (typeof loc.path !== "string" || !isContainedWithin(loc.path, cwd)) {
+    if (typeof loc.path !== "string" || !isPathContainedWithin(loc.path, cwd)) {
       return false;
     }
   }
   const rawInput = asRecord(req.toolCall?.rawInput);
   for (const key of RAW_INPUT_PATH_KEYS) {
     const val = rawInput[key];
-    if (typeof val === "string" && !isContainedWithin(val, cwd)) {
+    if (typeof val === "string" && !isPathContainedWithin(val, cwd)) {
       return false;
     }
   }
@@ -535,6 +563,7 @@ export class GeminiAcpDriver implements ProviderDriver {
   readonly #interruptGraceMs: number;
   readonly #probeTimeoutMs: number;
   readonly #usageTimeoutMs: number;
+  #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
 
   constructor(options: GeminiAcpDriverOptions = {}) {
     const kind: GeminiAcpBackendKind = options.kind ?? "agy";
@@ -576,6 +605,10 @@ export class GeminiAcpDriver implements ProviderDriver {
       options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.#usageTimeoutMs = options.usageTimeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
+  }
+
+  getUsageSnapshot(): ProviderUsageSnapshot | null {
+    return this.#latestUsageSnapshot;
   }
 
   async probe(
@@ -669,7 +702,9 @@ export class GeminiAcpDriver implements ProviderDriver {
         },
       },
     );
-    return parseAgyUsageJson(stdout);
+    const report = parseAgyUsageJson(stdout);
+    this.#latestUsageSnapshot = agyUsageReportToSnapshot(report, this.#kind);
+    return report;
   }
 
   async startOrResumeSession(
@@ -1342,12 +1377,48 @@ export class GeminiAcpDriver implements ProviderDriver {
           ) {
             effectivePrompt = `[Resumed conversation context]\n${pendingFallbackHistorySummary}\n\n[Current message]\n${effectivePrompt}`;
           }
+
+          const attachmentsRoot = resolveThreadAttachmentsRoot({
+            appDataDir: params.appDataDir,
+            threadId: params.threadId,
+            cwd: params.cwd,
+            environmentKind: params.environmentKind,
+          });
+          const attachmentBundle = prepareHostReadAttachments(
+            input.attachments,
+            attachmentsRoot,
+          );
+          effectivePrompt = appendHostInlinedAttachmentsToPrompt(
+            effectivePrompt,
+            attachmentBundle,
+          );
+          const promptBlocks: ContentBlock[] = [
+            { type: "text", text: effectivePrompt },
+          ];
+          for (const bin of attachmentBundle.binaryAttachments) {
+            if (bin.kind === "image") {
+              promptBlocks.push({
+                type: "image",
+                data: bin.base64,
+                mimeType: bin.mimeType,
+              });
+            } else {
+              promptBlocks.push({
+                type: "resource",
+                resource: {
+                  uri: `attachment://${encodeURIComponent(bin.id)}/${encodeURIComponent(bin.name)}`,
+                  mimeType: bin.mimeType,
+                  blob: bin.base64,
+                },
+              });
+            }
+          }
           pendingFallbackHistorySummary = null;
 
           void connection
             .prompt({
               sessionId: remoteSessionId,
-              prompt: [{ type: "text", text: effectivePrompt }],
+              prompt: promptBlocks,
             })
             .then((promptRes) => {
               if (turnState.terminated) return;

@@ -7,6 +7,7 @@ import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
 import { ThreadStore } from "../store/thread-store.ts";
 import {
   GeminiAcpDriver,
+  agyUsageReportToSnapshot,
   isOwnEverythingMcpPermission,
   parseAgyUsageJson,
 } from "./gemini-acp-driver.ts";
@@ -1121,5 +1122,155 @@ rl.on("line", (line) => {
     );
     const seen = JSON.parse(fs.readFileSync(capturePath, "utf8")) as string[];
     assert.ok(!seen.includes("session/new"));
+  });
+
+  it("inlines host-read text attachments, passes ACP image/resource blocks, and caches getUsageSnapshot from probeUsage", async () => {
+    const base = makeTempDir("oe-gem-att-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const scratchCwd = path.join(appDataDir, "scratch", "th-gem-att");
+    const attachDir = path.join(scratchCwd, ".attachments");
+    const outsideFile = path.join(base, "outside.txt");
+    const capturePath = path.join(base, "cap.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(attachDir, { recursive: true });
+    fs.writeFileSync(outsideFile, "secret");
+
+    const jsonFile = path.join(attachDir, "data.json");
+    const imgFile = path.join(attachDir, "pic.png");
+    const pdfFile = path.join(attachDir, "doc.pdf");
+    fs.writeFileSync(jsonFile, '{"hello":"world"}');
+    fs.writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(pdfFile, Buffer.from("%PDF-1.4\n"));
+
+    writeMockAgyBinary(
+      binDir,
+      `
+if (process.argv[2] === "usage" && process.argv.includes("--json")) {
+  process.stdout.write(JSON.stringify({
+    command: {
+      data: {
+        description: "Quota",
+        groups: [{ name: "Flash", buckets: [{ id: "g1", name: "Daily", window: "24h", remaining_fraction: 0.05, reset_time: "2026-12-19T00:00:00Z" }] }]
+      }
+    }
+  }) + "\\n");
+  process.exit(0);
+}
+const capturePath = ${JSON.stringify(capturePath)};
+const prompts = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-att-1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    prompts.push(msg.params.prompt);
+    fs.writeFileSync(capturePath, JSON.stringify(prompts));
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+
+    await agyDriver.probeUsage(binDir);
+    const snap = agyDriver.getUsageSnapshot();
+    assert.equal(snap?.providerId, "agy");
+    assert.equal(snap?.status, "ok");
+    assert.equal(snap?.windows[0]?.usedPercent, 15);
+
+    const warnSnap = agyUsageReportToSnapshot({
+      description: "Quota",
+      groups: [
+        {
+          name: "Flash",
+          description: null,
+          buckets: [
+            {
+              id: "g1",
+              name: "Daily",
+              window: "24h",
+              remainingFraction: 0.05,
+              resetTime: "2026-12-19T00:00:00Z",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(warnSnap.status, "warning");
+    assert.equal(warnSnap.windows[0]?.usedPercent, 95);
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await agyDriver.startOrResumeSession(
+      {
+        sessionId: "ps-gem-att",
+        threadId: "th-gem-att",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      await assert.rejects(
+        () =>
+          handle.sendTurn({
+            turnId: "t-bad",
+            prompt: "Leak",
+            attachments: [{ id: "bad", name: "outside.txt", mimeType: "text/plain", path: outsideFile }],
+            executionPolicy: {
+              capabilityProfile: "business",
+              workspaceAuthority: { read: "allow", internal_write: "allow", external_effect: "confirm", destructive: "confirm", admin: "confirm" },
+            },
+          }),
+        (err: unknown) => err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+      );
+
+      await handle.sendTurn({
+        turnId: "t-ok",
+        prompt: "Check files",
+        attachments: [
+          { id: "a1", name: "data.json", mimeType: "application/json", path: jsonFile },
+          { id: "a2", name: "pic.png", mimeType: "image/png", path: imgFile },
+          { id: "a3", name: "doc.pdf", mimeType: "application/pdf", path: pdfFile },
+        ],
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: { read: "allow", internal_write: "allow", external_effect: "confirm", destructive: "confirm", admin: "confirm" },
+        },
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      const capturedPrompts = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<Array<{
+        type: string;
+        text?: string;
+        mimeType?: string;
+        resource?: { mimeType?: string; blob?: string };
+      }>>;
+      assert.ok(capturedPrompts[0]?.[0]?.text?.includes('<attached_file name="data.json"'));
+      assert.ok(capturedPrompts[0]?.[0]?.text?.includes('{"hello":"world"}'));
+      assert.equal(capturedPrompts[0]?.[1]?.type, "image");
+      assert.equal(capturedPrompts[0]?.[1]?.mimeType, "image/png");
+      assert.equal(capturedPrompts[0]?.[2]?.type, "resource");
+      assert.equal(capturedPrompts[0]?.[2]?.resource?.mimeType, "application/pdf");
+    } finally {
+      await handle.close();
+    }
   });
 });

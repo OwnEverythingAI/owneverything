@@ -1,0 +1,1196 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import type {
+  Options as ClaudeSdkOptions,
+  Query,
+  SDKMessage,
+  SDKUserMessage,
+} from "@anthropic-ai/claude-agent-sdk";
+import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
+import { ThreadStore } from "../store/thread-store.ts";
+import {
+  ClaudeCodeDriver,
+  MAX_CLAUDE_VERSION_EXCLUSIVE,
+  MIN_CLAUDE_VERSION,
+  buildClaudeProfileSdkOptions,
+  evaluateClaudeCanUseTool,
+  isClaudeVersionSupported,
+  resolveClaudeBinary,
+  scrubClaudeSpawnEnv,
+} from "./claude-driver.ts";
+import { ProviderRegistry } from "./registry.ts";
+import { SessionPool } from "./session-pool.ts";
+import type { DriverSessionEvent, ExecutionPolicy } from "./types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+function writeMockClaudeBinary(
+  dir: string,
+  scriptBody: string,
+  options: { readonly versionOutput?: string } = {},
+): string {
+  const versionOutput = options.versionOutput ?? "2.1.341 (Claude Code)";
+  const filePath = path.join(dir, "claude");
+  const fullScript = `#!${process.execPath}
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+
+if (process.argv.includes("--version")) {
+  process.stdout.write(${JSON.stringify(versionOutput + "\n")});
+  process.exit(0);
+}
+
+${scriptBody}
+`;
+  fs.writeFileSync(filePath, fullScript, { mode: 0o755 });
+  fs.chmodSync(filePath, 0o755);
+  return filePath;
+}
+
+const BUSINESS_POLICY: ExecutionPolicy = {
+  capabilityProfile: "business",
+  workspaceAuthority: {
+    read: "allow",
+    internal_write: "allow",
+    external_effect: "confirm",
+    destructive: "confirm",
+    admin: "confirm",
+  },
+};
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("ClaudeCodeDriver", () => {
+  it("resolves binary safely and enforces Claude Code version bounds (>= 2.1.326, < 3.0.0)", async () => {
+    const okDir = makeTempDir("oe-claude-ok-");
+    const oldDir = makeTempDir("oe-claude-old-");
+    const futureDir = makeTempDir("oe-claude-future-");
+    const badDir = makeTempDir("oe-claude-bad-");
+
+    const okBin = writeMockClaudeBinary(okDir, "process.exit(0);");
+    writeMockClaudeBinary(oldDir, "process.exit(0);", {
+      versionOutput: "2.1.325 (Claude Code)",
+    });
+    writeMockClaudeBinary(futureDir, "process.exit(0);", {
+      versionOutput: "3.0.0 (Claude Code)",
+    });
+    writeMockClaudeBinary(badDir, "process.exit(0);", {
+      versionOutput: "unknown",
+    });
+
+    assert.equal(MIN_CLAUDE_VERSION, "2.1.326");
+    assert.equal(MAX_CLAUDE_VERSION_EXCLUSIVE, "3.0.0");
+    assert.equal(isClaudeVersionSupported({ major: 2, minor: 1, patch: 341 }), true);
+    assert.equal(isClaudeVersionSupported({ major: 2, minor: 1, patch: 325 }), false);
+    assert.equal(isClaudeVersionSupported({ major: 3, minor: 0, patch: 0 }), false);
+    assert.equal(
+      isClaudeVersionSupported({ major: 3, minor: 0, patch: 0 }, true),
+      true,
+    );
+
+    const badOverride = resolveClaudeBinary(okDir, "../claude");
+    assert.ok("error" in badOverride);
+    const relOverride = resolveClaudeBinary(okDir, "claude");
+    assert.ok("error" in relOverride);
+
+    const driver = new ClaudeCodeDriver();
+    const okHealth = await driver.probe(okDir);
+    assert.equal(okHealth.available, true);
+    assert.equal(okHealth.binaryPath, okBin);
+    assert.equal(okHealth.version, "2.1.341 (Claude Code)");
+
+    const oldHealth = await driver.probe(oldDir);
+    assert.equal(oldHealth.available, false);
+    assert.equal(oldHealth.errorCode, "PROTOCOL_ERROR");
+
+    const futureHealth = await driver.probe(futureDir);
+    assert.equal(futureHealth.available, false);
+    assert.equal(futureHealth.errorCode, "PROTOCOL_ERROR");
+
+    const badHealth = await driver.probe(badDir);
+    assert.equal(badHealth.available, false);
+    assert.equal(badHealth.errorCode, "PROTOCOL_ERROR");
+
+    const unverified = new ClaudeCodeDriver({ allowUnverifiedVersion: true });
+    assert.equal((await unverified.probe(futureDir)).available, true);
+
+    const registry = new ProviderRegistry();
+    assert.ok(registry.getDriver("claude") instanceof ClaudeCodeDriver);
+  });
+
+  it("builds strict SDK profile options and scrubs sensitive env vars without --bare", () => {
+    const bizOpts = buildClaudeProfileSdkOptions("business", true);
+    assert.deepEqual(bizOpts.tools, []);
+    assert.deepEqual(bizOpts.settingSources, []);
+    assert.equal(bizOpts.strictMcpConfig, true);
+    assert.equal(bizOpts.permissionMode, "default");
+    assert.deepEqual(bizOpts.extraArgs, { restricted: null });
+    assert.deepEqual(bizOpts.allowedTools, ["mcp__owneverything__*"]);
+    assert.ok(bizOpts.disallowedTools?.includes("Bash"));
+    assert.ok(bizOpts.disallowedTools?.includes("Read"));
+    assert.ok(bizOpts.disallowedTools?.includes("Edit"));
+
+    const readOpts = buildClaudeProfileSdkOptions("folder-read", true);
+    assert.deepEqual(readOpts.tools, ["Read", "Glob", "Grep"]);
+    assert.deepEqual(readOpts.settingSources, []);
+    assert.equal(readOpts.strictMcpConfig, true);
+    assert.deepEqual(readOpts.allowedTools, ["mcp__owneverything__*"]);
+    assert.ok(readOpts.disallowedTools?.includes("Write"));
+    assert.ok(readOpts.disallowedTools?.includes("Bash"));
+
+    const writeOpts = buildClaudeProfileSdkOptions("folder-write", true);
+    assert.deepEqual(writeOpts.tools, { type: "preset", preset: "claude_code" });
+    assert.deepEqual(writeOpts.allowedTools, ["mcp__owneverything__*"]);
+
+    for (const profile of [
+      "business",
+      "folder-read",
+      "folder-write",
+      "code-execution",
+    ] as const) {
+      for (const hasMcp of [true, false]) {
+        const opts = buildClaudeProfileSdkOptions(profile, hasMcp);
+        assert.ok(!opts.allowedTools?.includes("Read"));
+        assert.ok(!opts.allowedTools?.includes("Glob"));
+        assert.ok(!opts.allowedTools?.includes("Grep"));
+        assert.deepEqual(
+          opts.allowedTools,
+          hasMcp ? ["mcp__owneverything__*"] : [],
+        );
+      }
+    }
+
+    const scrubbed = scrubClaudeSpawnEnv(
+      {
+        PATH: "/usr/bin:/bin",
+        HOME: "/Users/test",
+        ANTHROPIC_API_KEY: "sk-ant-ok",
+        CLAUDE_CODE_USE_BEDROCK: "0",
+        OWNEVERYTHING_LOCAL_MASTER_KEY: "leaked",
+        PGPASSWORD: "leaked",
+        STRIPE_SECRET_KEY: "leaked",
+        OPENAI_API_KEY: "leaked",
+        GEMINI_API_KEY: "leaked",
+        DATABASE_URL: "postgres://leaked",
+      },
+      {
+        resolvedPath: "/custom/bin",
+        ledgerMarker: "oe-proc-test-123",
+      },
+    );
+
+    assert.equal(scrubbed["PATH"], "/custom/bin");
+    assert.equal(scrubbed["ANTHROPIC_API_KEY"], "sk-ant-ok");
+    assert.equal(scrubbed["CLAUDE_CODE_USE_BEDROCK"], "0");
+    assert.equal(scrubbed[OE_LEDGER_MARKER], "oe-proc-test-123");
+    assert.equal(scrubbed["OWNEVERYTHING_LOCAL_MASTER_KEY"], undefined);
+    assert.equal(scrubbed["PGPASSWORD"], undefined);
+    assert.equal(scrubbed["STRIPE_SECRET_KEY"], undefined);
+    assert.equal(scrubbed["OPENAI_API_KEY"], undefined);
+    assert.equal(scrubbed["GEMINI_API_KEY"], undefined);
+    assert.equal(scrubbed["DATABASE_URL"], undefined);
+  });
+
+  it("enforces fail-closed canUseTool policy across business, folder-read, and folder-write profiles", async () => {
+    const cwd = makeTempDir("oe-claude-cwd-");
+    const outsideDir = makeTempDir("oe-claude-out-");
+    const insideFile = path.join(cwd, "notes.txt");
+    const outsideFile = path.join(outsideDir, "secret.txt");
+    fs.writeFileSync(insideFile, "ok");
+    fs.writeFileSync(outsideFile, "secret");
+
+    const baseOpts = {
+      signal: new AbortController().signal,
+      toolUseID: "tu-1",
+      requestId: "req-1",
+    };
+
+    // business allows ONLY mcp__owneverything__* when source is undefined or "sdk"
+    const bizAllowUndefinedSrc = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "mcp__owneverything__crm_deal_search",
+      input: { query: "Acme" },
+      options: baseOpts,
+    });
+    assert.equal(bizAllowUndefinedSrc.behavior, "allow");
+
+    const bizAllowSdkSrc = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "mcp__owneverything__crm_deal_search",
+      input: { query: "Acme" },
+      options: {
+        ...baseOpts,
+        mcpServer: { name: "owneverything", source: "sdk" },
+      },
+    });
+    assert.equal(bizAllowSdkSrc.behavior, "allow");
+
+    for (const untrustedSource of [
+      "plugin",
+      "project",
+      "user",
+      "local",
+      "dynamic",
+      "managed",
+    ]) {
+      const denied = await evaluateClaudeCanUseTool({
+        capabilityProfile: "business",
+        cwd,
+        toolName: "mcp__owneverything__crm_deal_search",
+        input: {},
+        options: {
+          ...baseOpts,
+          mcpServer: { name: "owneverything", source: untrustedSource },
+        },
+      });
+      assert.equal(denied.behavior, "deny");
+    }
+
+    const bizBashDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "Bash",
+      input: { command: "cat ~/.ssh/id_rsa" },
+      options: baseOpts,
+    });
+    assert.equal(bizBashDeny.behavior, "deny");
+
+    const bizReadDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "Read",
+      input: { file_path: insideFile },
+      options: baseOpts,
+    });
+    assert.equal(bizReadDeny.behavior, "deny");
+
+    // folder-read allows Read inside cwd, rejects outside, rejects bad Glob/Grep patterns, rejects Edit
+    const readIn = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Read",
+      input: { file_path: insideFile },
+      options: baseOpts,
+    });
+    assert.equal(readIn.behavior, "allow");
+
+    const readOut = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Read",
+      input: { file_path: outsideFile },
+      options: baseOpts,
+    });
+    assert.equal(readOut.behavior, "deny");
+
+    const globTraversalDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Glob",
+      input: { pattern: "../**/*.txt" },
+      options: baseOpts,
+    });
+    assert.equal(globTraversalDeny.behavior, "deny");
+
+    const grepAbsPatternDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Grep",
+      input: { pattern: "/etc/passwd" },
+      options: baseOpts,
+    });
+    assert.equal(grepAbsPatternDeny.behavior, "deny");
+
+    const globTildeDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Glob",
+      input: { pattern: "~/.ssh/*" },
+      options: baseOpts,
+    });
+    assert.equal(globTildeDeny.behavior, "deny");
+
+    const grepTildeDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Grep",
+      input: { pattern: "~" },
+      options: baseOpts,
+    });
+    assert.equal(grepTildeDeny.behavior, "deny");
+
+    const editDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-read",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: insideFile },
+      options: baseOpts,
+    });
+    assert.equal(editDeny.behavior, "deny");
+
+    // folder-write prompts for mutations and respects once vs session scope
+    const suggestions = [{ type: "setMode" as const, mode: "acceptEdits" as const, destination: "session" as const }];
+    const writeOnce = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: insideFile },
+      options: { ...baseOpts, suggestions },
+      requestInteraction: async () => ({
+        decision: "approve",
+        input: { scope: "once" },
+      }),
+    });
+    assert.equal(writeOnce.behavior, "allow");
+    if (writeOnce.behavior === "allow") {
+      assert.equal(writeOnce.updatedPermissions, undefined);
+    }
+
+    const writeSession = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: insideFile },
+      options: { ...baseOpts, suggestions },
+      requestInteraction: async () => ({
+        decision: "approve",
+        input: { scope: "session" },
+      }),
+    });
+    assert.equal(writeSession.behavior, "allow");
+    if (writeSession.behavior === "allow") {
+      assert.deepEqual(writeSession.updatedPermissions, suggestions);
+    }
+
+    const writeRejected = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Bash",
+      input: { command: "rm -rf ." },
+      options: baseOpts,
+      requestInteraction: async () => ({
+        decision: "reject",
+        note: "Too risky",
+      }),
+    });
+    assert.equal(writeRejected.behavior, "deny");
+  });
+
+  it("streams partials, tool calls, rate_limit_updated + getUsageSnapshot, host-read attachments, and tracks child in ProcessLedger + SessionPool", async () => {
+    const base = makeTempDir("oe-claude-stream-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch", "th-claude-1");
+    const attachDir = path.join(scratchCwd, ".attachments");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(attachDir, { recursive: true });
+
+    const textFile = path.join(attachDir, "notes.md");
+    const pngFile = path.join(attachDir, "chart.png");
+    const pdfFile = path.join(attachDir, "spec.pdf");
+    const outsideSecret = path.join(base, "outside.txt");
+    fs.writeFileSync(textFile, "# Quarterly Summary\nRevenue up 15%");
+    fs.writeFileSync(pngFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    fs.writeFileSync(pdfFile, Buffer.from("%PDF-1.4\n"));
+    fs.writeFileSync(outsideSecret, "do not read");
+
+    const markerCapturePath = path.join(base, "marker-capture.json");
+    const mockBin = writeMockClaudeBinary(
+      binDir,
+      `
+fs.writeFileSync(${JSON.stringify(markerCapturePath)}, JSON.stringify({
+  marker: process.env[${JSON.stringify(OE_LEDGER_MARKER)}] ?? null,
+  argv: process.argv.slice(2),
+}));
+setTimeout(() => process.exit(0), 2500);
+`,
+    );
+
+    const store = await ThreadStore.open({ dbPath: path.join(base, "threads.db") });
+    const ledger = new ProcessLedger(store);
+    const pool = new SessionPool({ processLedger: ledger });
+
+    const capturedOptions: ClaudeSdkOptions[] = [];
+    const capturedUserMessages: SDKUserMessage[] = [];
+    let interruptCalled = 0;
+
+    const fakeQueryFn = ({
+      prompt,
+      options,
+    }: {
+      prompt: string | AsyncIterable<SDKUserMessage>;
+      options?: ClaudeSdkOptions;
+    }): Query => {
+      capturedOptions.push(options ?? {});
+      // Trigger spawnClaudeCodeProcess against mock CLI so ProcessLedger & SessionPool record a real child
+      const spawned = options?.spawnClaudeCodeProcess?.({
+        command: options.pathToClaudeCodeExecutable ?? mockBin,
+        args: ["--output-format", "stream-json"],
+        cwd: options.cwd ?? scratchCwd,
+        env: { ...process.env },
+        signal: options.abortController?.signal ?? new AbortController().signal,
+      });
+
+      const outQueue: SDKMessage[] = [];
+      let outWaiter: ((res: IteratorResult<SDKMessage, void>) => void) | null = null;
+      let done = false;
+
+      const pushOut = (m: SDKMessage) => {
+        if (outWaiter) {
+          const w = outWaiter;
+          outWaiter = null;
+          w({ value: m, done: false });
+        } else {
+          outQueue.push(m);
+        }
+      };
+
+      const finish = () => {
+        done = true;
+        spawned?.kill("SIGTERM");
+        if (outWaiter) {
+          const w = outWaiter;
+          outWaiter = null;
+          w({ value: undefined, done: true });
+        }
+      };
+
+      void (async () => {
+        if (typeof prompt !== "string") {
+          for await (const userMsg of prompt) {
+            capturedUserMessages.push(userMsg);
+            if (capturedUserMessages.length === 1) {
+              pushOut({
+                type: "system",
+                subtype: "init",
+                apiKeySource: "none",
+                claude_code_version: "2.1.341",
+                cwd: options?.cwd ?? scratchCwd,
+                tools: [],
+                mcp_servers: [{ name: "owneverything", status: "connected" }],
+                model: "claude-sonnet-5",
+                permissionMode: "default",
+                slash_commands: [],
+                output_style: "default",
+                skills: [],
+                plugins: [],
+                uuid: "00000000-0000-0000-0000-000000000001",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+
+              pushOut({
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "allowed_warning",
+                  resetsAt: 1_800_000_000,
+                  rateLimitType: "five_hour",
+                  utilization: 0.92,
+                },
+                uuid: "00000000-0000-0000-0000-000000000002",
+                session_id: "claude-remote-1",
+              });
+
+              pushOut({
+                type: "stream_event",
+                event: {
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "thinking_delta", thinking: "Checking CRM..." },
+                },
+                parent_tool_use_id: null,
+                uuid: "00000000-0000-0000-0000-000000000003",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+
+              pushOut({
+                type: "assistant",
+                message: {
+                  id: "msg_1",
+                  type: "message",
+                  role: "assistant",
+                  model: "claude-sonnet-5",
+                  content: [
+                    {
+                      type: "tool_use",
+                      id: "tu_mcp_1",
+                      name: "mcp__owneverything__crm_deal_search",
+                      input: { query: "Acme" },
+                    },
+                  ],
+                  stop_reason: "tool_use",
+                  stop_sequence: null,
+                  usage: { input_tokens: 10, output_tokens: 5 },
+                },
+                parent_tool_use_id: null,
+                uuid: "00000000-0000-0000-0000-000000000004",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+
+              pushOut({
+                type: "user",
+                message: {
+                  role: "user",
+                  content: [
+                    {
+                      type: "tool_result",
+                      tool_use_id: "tu_mcp_1",
+                      content: "Acme Deal ($50k)",
+                    },
+                  ],
+                },
+                parent_tool_use_id: null,
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+
+              pushOut({
+                type: "stream_event",
+                event: {
+                  type: "content_block_delta",
+                  index: 1,
+                  delta: { type: "text_delta", text: "Found Acme Deal." },
+                },
+                parent_tool_use_id: null,
+                uuid: "00000000-0000-0000-0000-000000000005",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+
+              pushOut({
+                type: "result",
+                subtype: "success",
+                duration_ms: 120,
+                duration_api_ms: 100,
+                is_error: false,
+                num_turns: 1,
+                result: "Found Acme Deal.",
+                stop_reason: "end_turn",
+                total_cost_usd: 0.01,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                uuid: "00000000-0000-0000-0000-000000000006",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+            } else {
+              pushOut({
+                type: "result",
+                subtype: "success",
+                duration_ms: 50,
+                duration_api_ms: 40,
+                is_error: false,
+                num_turns: 2,
+                result: "Warm Turn 2 ok",
+                stop_reason: "end_turn",
+                total_cost_usd: 0.02,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                uuid: "00000000-0000-0000-0000-000000000007",
+                session_id: "claude-remote-1",
+              } as unknown as SDKMessage);
+            }
+          }
+        }
+        finish();
+      })();
+
+      const gen: AsyncGenerator<SDKMessage, void> = {
+        next: () => {
+          if (outQueue.length > 0) {
+            return Promise.resolve({ value: outQueue.shift()!, done: false });
+          }
+          if (done) {
+            return Promise.resolve({ value: undefined, done: true });
+          }
+          return new Promise((resolve) => {
+            outWaiter = resolve;
+          });
+        },
+        return: async () => {
+          finish();
+          return { value: undefined, done: true };
+        },
+        throw: async (e) => {
+          finish();
+          throw e;
+        },
+        [Symbol.asyncIterator]() {
+          return this;
+        },
+        [Symbol.asyncDispose]: async () => {
+          finish();
+        },
+      };
+
+      return Object.assign(gen, {
+        interrupt: async () => {
+          interruptCalled += 1;
+        },
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setMaxThinkingTokens: async () => {},
+        initializationResult: async () => ({} as never),
+        supportedCommands: async () => [],
+        supportedModels: async () => [],
+        supportedAgents: async () => [],
+        mcpServerStatus: async () => [],
+        accountInfo: async () => ({}),
+        rewindFiles: async () => ({ canRewind: false }),
+        reconnectMcpServer: async () => {},
+        toggleMcpServer: async () => {},
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {
+          finish();
+        },
+      }) as unknown as Query;
+    };
+
+    const driver = new ClaudeCodeDriver({
+      processLedger: ledger,
+      sessionPool: pool,
+      queryFn: fakeQueryFn,
+    });
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-claude-1",
+        threadId: "th-claude-1",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        gatewayUrl: "http://127.0.0.1:4555/mcp/ps-claude-1",
+        gatewayToken: "claude-gw-secret",
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      // Escaped attachment path MUST fail closed before calling SDK
+      await assert.rejects(
+        () =>
+          handle.sendTurn({
+            turnId: "t-bad-att",
+            prompt: "Read outside",
+            attachments: [
+              {
+                id: "att-bad",
+                name: "outside.txt",
+                mimeType: "text/plain",
+                path: outsideSecret,
+              },
+            ],
+            executionPolicy: BUSINESS_POLICY,
+          }),
+        (err: unknown) =>
+          err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+      );
+
+      // Valid host-read attachments (text + png + pdf)
+      await handle.sendTurn({
+        turnId: "t-1",
+        prompt: "Summarize these",
+        attachments: [
+          { id: "a1", name: "notes.md", mimeType: "text/markdown", path: textFile },
+          { id: "a2", name: "chart.png", mimeType: "image/png", path: pngFile },
+          { id: "a3", name: "spec.pdf", mimeType: "application/pdf", path: pdfFile },
+        ],
+        executionPolicy: BUSINESS_POLICY,
+      });
+
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+      assert.equal(handle.remoteSessionId, "claude-remote-1");
+
+      // Verify SDK options
+      const opt = capturedOptions[0]!;
+      assert.equal(opt.pathToClaudeCodeExecutable, mockBin);
+      assert.equal(opt.mcpServersDelivery, "initialize");
+      assert.deepEqual(opt.tools, []);
+      assert.deepEqual(opt.settingSources, []);
+      assert.equal(opt.strictMcpConfig, true);
+      assert.deepEqual(opt.extraArgs, { restricted: null });
+      assert.deepEqual(opt.mcpServers, {
+        owneverything: {
+          type: "http",
+          url: "http://127.0.0.1:4555/mcp/ps-claude-1",
+          headers: { Authorization: "Bearer claude-gw-secret" },
+        },
+      });
+
+      // Verify host-read attachments were inlined + attached as base64 image & document blocks
+      const firstContent = capturedUserMessages[0]!.message.content as Array<{
+        type: string;
+        text?: string;
+        source?: { media_type?: string; data?: string };
+      }>;
+      assert.ok(Array.isArray(firstContent));
+      assert.ok(firstContent[0]?.text?.includes('<attached_file name="notes.md"'));
+      assert.ok(firstContent[0]?.text?.includes("Revenue up 15%"));
+      assert.equal(firstContent[1]?.type, "image");
+      assert.equal(firstContent[1]?.source?.media_type, "image/png");
+      assert.equal(firstContent[2]?.type, "document");
+      assert.equal(firstContent[2]?.source?.media_type, "application/pdf");
+
+      // Verify ProcessLedger & SessionPool tracked the spawned child with matching marker
+      await waitUntil(async () => {
+        const rows = await store.listRunningChildProcesses();
+        return (
+          fs.existsSync(markerCapturePath) &&
+          rows.some((r) => r.threadId === "th-claude-1")
+        );
+      });
+      const markerCap = JSON.parse(fs.readFileSync(markerCapturePath, "utf8")) as {
+        marker: string | null;
+        argv: string[];
+      };
+      assert.ok(markerCap.marker && markerCap.marker.startsWith("oe-proc-"));
+      assert.ok(!markerCap.argv.join(" ").includes("claude-gw-secret"));
+      assert.ok(!markerCap.argv.includes("--bare"));
+
+      const running = await store.listRunningChildProcesses();
+      assert.ok(
+        running.some(
+          (r) =>
+            r.threadId === "th-claude-1" &&
+            r.commandName === "claude" &&
+            r.marker === markerCap.marker,
+        ),
+      );
+
+      // Verify rate_limit_updated + getUsageSnapshot()
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "rate_limit_updated" &&
+            e.providerId === "claude" &&
+            e.status === "allowed_warning" &&
+            e.limitLabel === "five_hour",
+        ),
+      );
+      const snapshot = driver.getUsageSnapshot();
+      assert.equal(snapshot?.providerId, "claude");
+      assert.equal(snapshot?.status, "warning");
+      assert.equal(snapshot?.windows[0]?.usedPercent, 92);
+
+      // Warm Turn 2 reuses the same query() without spawning another process
+      await handle.sendTurn({
+        turnId: "t-2",
+        prompt: "Follow up",
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() =>
+        events.some((e) => e.type === "turn_completed" && e.turnId === "t-2"),
+      );
+      assert.equal(capturedOptions.length, 1);
+
+      await handle.close();
+      await waitUntil(async () => {
+        const rows = await store.listRunningChildProcesses();
+        return !rows.some((r) => r.threadId === "th-claude-1");
+      });
+      assert.equal(interruptCalled, 0);
+    } finally {
+      await pool.close();
+      await store.close();
+    }
+  });
+
+  it("classifies RESUME_FAILED, UNAUTHENTICATED, and RATE_LIMITED errors cleanly and injects fallbackHistorySummary on fresh start", async () => {
+    const base = makeTempDir("oe-claude-errs-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    writeMockClaudeBinary(binDir, "process.exit(0);");
+
+    let scenario: "resume_fail" | "unauth" | "rate_limit" | "fresh_ok" = "resume_fail";
+    const seenPrompts: string[] = [];
+
+    const fakeQueryFn = ({
+      prompt,
+    }: {
+      prompt: string | AsyncIterable<SDKUserMessage>;
+      options?: ClaudeSdkOptions;
+    }): Query => {
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        if (typeof prompt !== "string") {
+          for await (const msg of prompt) {
+            if (typeof msg.message.content === "string") {
+              seenPrompts.push(msg.message.content);
+            }
+            if (scenario === "resume_fail") {
+              yield {
+                type: "result",
+                subtype: "error_during_execution",
+                duration_ms: 10,
+                duration_api_ms: 0,
+                is_error: true,
+                num_turns: 0,
+                stop_reason: null,
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                errors: ["No conversation found with session ID: stale-id"],
+                uuid: "00000000-0000-0000-0000-000000000010",
+                session_id: "stale-id",
+              } as unknown as SDKMessage;
+              return;
+            }
+            if (scenario === "unauth") {
+              yield {
+                type: "auth_status",
+                isAuthenticating: false,
+                output: [],
+                error: "Not logged in. Please run /login.",
+                uuid: "00000000-0000-0000-0000-000000000011",
+                session_id: "s-unauth",
+              };
+              yield {
+                type: "result",
+                subtype: "error_during_execution",
+                duration_ms: 10,
+                duration_api_ms: 0,
+                is_error: true,
+                num_turns: 0,
+                stop_reason: null,
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                errors: ["authentication_failed"],
+                uuid: "00000000-0000-0000-0000-000000000012",
+                session_id: "s-unauth",
+              } as unknown as SDKMessage;
+              return;
+            }
+            if (scenario === "rate_limit") {
+              yield {
+                type: "rate_limit_event",
+                rate_limit_info: {
+                  status: "rejected",
+                  resetsAt: 1_900_000_000,
+                  rateLimitType: "five_hour",
+                  utilization: 1.0,
+                },
+                uuid: "00000000-0000-0000-0000-000000000013",
+                session_id: "s-rl",
+              };
+              yield {
+                type: "result",
+                subtype: "error_during_execution",
+                duration_ms: 10,
+                duration_api_ms: 0,
+                is_error: true,
+                num_turns: 0,
+                stop_reason: null,
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                errors: ["API rate limit exceeded (429)"],
+                uuid: "00000000-0000-0000-0000-000000000014",
+                session_id: "s-rl",
+              } as unknown as SDKMessage;
+              return;
+            }
+            yield {
+              type: "result",
+              subtype: "success",
+              duration_ms: 10,
+              duration_api_ms: 10,
+              is_error: false,
+              num_turns: 1,
+              result: "Recovered cleanly",
+              stop_reason: "end_turn",
+              total_cost_usd: 0.01,
+              usage: {},
+              modelUsage: {},
+              permission_denials: [],
+              uuid: "00000000-0000-0000-0000-000000000015",
+              session_id: "fresh-claude-id",
+            } as unknown as SDKMessage;
+            return;
+          }
+        }
+      }
+
+      const gen = run();
+      return Object.assign(gen, {
+        interrupt: async () => undefined,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setMaxThinkingTokens: async () => {},
+        initializationResult: async () => ({} as never),
+        supportedCommands: async () => [],
+        supportedModels: async () => [],
+        supportedAgents: async () => [],
+        mcpServerStatus: async () => [],
+        accountInfo: async () => ({}),
+        rewindFiles: async () => ({ canRewind: false }),
+        reconnectMcpServer: async () => {},
+        toggleMcpServer: async () => {},
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {},
+      }) as unknown as Query;
+    };
+
+    const driver = new ClaudeCodeDriver({ queryFn: fakeQueryFn });
+
+    // 1. RESUME_FAILED
+    const ev1: DriverSessionEvent[] = [];
+    const h1 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-res",
+        threadId: "th-res",
+        remoteSessionId: "stale-id",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev1.push(e),
+    );
+    await h1.sendTurn({
+      turnId: "t-res",
+      prompt: "Continue",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev1.some((e) => e.type === "turn_failed"));
+    assert.ok(
+      ev1.some((e) => e.type === "turn_failed" && e.errorCode === "RESUME_FAILED"),
+    );
+    await h1.close();
+
+    // 2. Recovery with fallbackHistorySummary
+    scenario = "fresh_ok";
+    const ev2: DriverSessionEvent[] = [];
+    const h2 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-rec",
+        threadId: "th-res",
+        remoteSessionId: null,
+        fallbackHistorySummary: "User: Check status\nAssistant: All green.",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev2.push(e),
+    );
+    await h2.sendTurn({
+      turnId: "t-rec",
+      prompt: "Next action",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev2.some((e) => e.type === "turn_completed"));
+    assert.ok(seenPrompts.at(-1)?.includes("[Resumed conversation context]"));
+    assert.ok(seenPrompts.at(-1)?.includes("All green."));
+    assert.ok(seenPrompts.at(-1)?.includes("Next action"));
+    await h2.close();
+
+    // 3. UNAUTHENTICATED
+    scenario = "unauth";
+    const ev3: DriverSessionEvent[] = [];
+    const h3 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-ua",
+        threadId: "th-ua",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev3.push(e),
+    );
+    await h3.sendTurn({
+      turnId: "t-ua",
+      prompt: "Hi",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev3.some((e) => e.type === "turn_failed"));
+    assert.ok(
+      ev3.some((e) => e.type === "turn_failed" && e.errorCode === "UNAUTHENTICATED"),
+    );
+    await h3.close();
+
+    // 4. RATE_LIMITED
+    scenario = "rate_limit";
+    const ev4: DriverSessionEvent[] = [];
+    const h4 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-rl",
+        threadId: "th-rl",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev4.push(e),
+    );
+    await h4.sendTurn({
+      turnId: "t-rl",
+      prompt: "Hi",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev4.some((e) => e.type === "turn_failed"));
+    assert.ok(
+      ev4.some(
+        (e) =>
+          e.type === "turn_failed" &&
+          e.errorCode === "RATE_LIMITED" &&
+          typeof e.rateLimitResetAt === "string",
+      ),
+    );
+    assert.ok(
+      ev4.some(
+        (e) =>
+          e.type === "rate_limit_updated" &&
+          e.status === "rejected" &&
+          e.providerId === "claude",
+      ),
+    );
+    await h4.close();
+  });
+
+  it("emits turn_failed (PROCESS_EXITED) instead of turn_interrupted on unexpected child exit even if close() runs on process_exited", async () => {
+    const base = makeTempDir("oe-claude-crash-race-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const mockBin = writeMockClaudeBinary(
+      binDir,
+      "setTimeout(() => process.exit(1), 60);",
+    );
+
+    const fakeQueryFn = ({
+      options,
+    }: {
+      prompt: string | AsyncIterable<SDKUserMessage>;
+      options?: ClaudeSdkOptions;
+    }): Query => {
+      const spawned = options?.spawnClaudeCodeProcess?.({
+        command: options.pathToClaudeCodeExecutable ?? mockBin,
+        args: [],
+        cwd: options.cwd ?? scratchCwd,
+        env: { ...process.env },
+        signal: options.abortController?.signal ?? new AbortController().signal,
+      });
+
+      let doneResolve!: () => void;
+      const donePromise = new Promise<void>((r) => {
+        doneResolve = r;
+      });
+      spawned?.on("exit", () => {
+        setTimeout(() => doneResolve(), 25);
+      });
+
+      async function* run(): AsyncGenerator<SDKMessage, void> {
+        await donePromise;
+      }
+
+      const gen = run();
+      return Object.assign(gen, {
+        interrupt: async () => undefined,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setMaxThinkingTokens: async () => {},
+        initializationResult: async () => ({} as never),
+        supportedCommands: async () => [],
+        supportedModels: async () => [],
+        supportedAgents: async () => [],
+        mcpServerStatus: async () => [],
+        accountInfo: async () => ({}),
+        rewindFiles: async () => ({ canRewind: false }),
+        reconnectMcpServer: async () => {},
+        toggleMcpServer: async () => {},
+        setMcpServers: async () => ({ added: [], removed: [], errors: {} }),
+        streamInput: async () => {},
+        stopTask: async () => {},
+        close: () => {},
+      }) as unknown as Query;
+    };
+
+    const driver = new ClaudeCodeDriver({ queryFn: fakeQueryFn });
+    const events: DriverSessionEvent[] = [];
+    let handle!: Awaited<ReturnType<ClaudeCodeDriver["startOrResumeSession"]>>;
+    handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-crash-race",
+        threadId: "th-crash-race",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => {
+        events.push(e);
+        if (e.type === "process_exited") {
+          void handle.close();
+        }
+      },
+    );
+
+    await handle.sendTurn({
+      turnId: "t-crash",
+      prompt: "Will crash",
+      executionPolicy: BUSINESS_POLICY,
+    });
+
+    await waitUntil(() =>
+      events.some((e) => e.type === "turn_failed" || e.type === "turn_interrupted"),
+    );
+
+    assert.ok(
+      events.some(
+        (e) =>
+          e.type === "turn_failed" &&
+          e.turnId === "t-crash" &&
+          e.errorCode === "PROCESS_EXITED",
+      ),
+    );
+    assert.ok(!events.some((e) => e.type === "turn_interrupted"));
+    await handle.close();
+  });
+});

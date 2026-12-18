@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  appendHostInlinedAttachmentsToPrompt,
+  prepareHostReadAttachments,
+  resolveThreadAttachmentsRoot,
+} from "./codex-driver.ts";
 import type {
   CapabilityProfile,
   DriverCapabilities,
@@ -152,8 +157,27 @@ export class FakeDriver implements ProviderDriver {
       input: DriverTurnInput,
       abort: AbortController,
     ) => {
-      const prompt = input.prompt;
       const turnId = input.turnId;
+      let prompt = input.prompt;
+      let attachmentEcho = "";
+      if (input.attachments && input.attachments.length > 0) {
+        const hasPaths = input.attachments.some(
+          (a) => typeof a.path === "string" && a.path.trim().length > 0,
+        );
+        if (hasPaths) {
+          const root = resolveThreadAttachmentsRoot({
+            appDataDir: params.appDataDir,
+            threadId: params.threadId,
+            cwd: params.cwd,
+            environmentKind: params.environmentKind,
+          });
+          const bundle = prepareHostReadAttachments(input.attachments, root);
+          prompt = appendHostInlinedAttachmentsToPrompt(prompt, bundle, {
+            includeBinaryMetadataForDocuments: true,
+          });
+        }
+        attachmentEcho = ` [attachments:${input.attachments.length}:${input.attachments.map((a) => a.name).join(",")}]`;
+      }
 
       emit({ type: "turn_started", turnId });
 
@@ -397,7 +421,7 @@ export class FakeDriver implements ProviderDriver {
         : [
             `Echo: `,
             cleanPrompt || "(empty)",
-            ` [ok]`,
+            `${attachmentEcho} [ok]`,
           ];
 
       let accumulated = "";

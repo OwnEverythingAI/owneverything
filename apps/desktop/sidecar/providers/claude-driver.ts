@@ -1,0 +1,1614 @@
+import {
+  type ChildProcessWithoutNullStreams,
+  execFile,
+  spawn,
+} from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import {
+  type CanUseTool,
+  type Options as ClaudeSdkOptions,
+  type McpServerConfig,
+  type PermissionResult,
+  type Query,
+  type SDKMessage,
+  type SDKRateLimitInfo,
+  type SDKUserMessage,
+  type SpawnOptions,
+  type SpawnedProcess,
+  query as sdkQuery,
+} from "@anthropic-ai/claude-agent-sdk";
+import {
+  generateChildLedgerMarker,
+  OE_LEDGER_MARKER,
+  type ProcessLedger,
+} from "../process-ledger.ts";
+import {
+  type SemverTuple,
+  appendHostInlinedAttachmentsToPrompt,
+  isPathContainedWithin,
+  isSemverAtLeast,
+  parseSemver,
+  prepareHostReadAttachments,
+  resolveThreadAttachmentsRoot,
+} from "./codex-driver.ts";
+import type { SessionPool } from "./session-pool.ts";
+import type {
+  CapabilityProfile,
+  DriverCapabilities,
+  DriverErrorCode,
+  DriverHealth,
+  DriverInteractionResolution,
+  DriverSessionEvent,
+  DriverTurnInput,
+  ProviderDriver,
+  ProviderSessionHandle,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
+  StartDriverSessionParams,
+} from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
+const PROCESS_KILL_GRACE_MS = 1_500;
+
+export const MIN_CLAUDE_VERSION = "2.1.326";
+export const MAX_CLAUDE_VERSION_EXCLUSIVE = "3.0.0";
+
+const MIN_CLAUDE_SEMVER = parseSemver(MIN_CLAUDE_VERSION)!;
+const MAX_CLAUDE_SEMVER_EXCLUSIVE = parseSemver(MAX_CLAUDE_VERSION_EXCLUSIVE)!;
+
+export const CLAUDE_BUSINESS_DISALLOWED_TOOLS: readonly string[] = [
+  "Bash",
+  "PowerShell",
+  "Read",
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "Glob",
+  "Grep",
+  "WebFetch",
+  "WebSearch",
+  "Agent",
+  "Task",
+  "NotebookEdit",
+  "TodoWrite",
+];
+
+export const CLAUDE_FOLDER_READ_DISALLOWED_TOOLS: readonly string[] = [
+  "Bash",
+  "PowerShell",
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "NotebookEdit",
+  "WebFetch",
+  "WebSearch",
+  "Agent",
+  "Task",
+];
+
+export function isClaudeVersionSupported(
+  version: SemverTuple,
+  allowUnverifiedVersion = false,
+): boolean {
+  if (!isSemverAtLeast(version, MIN_CLAUDE_SEMVER)) {
+    return false;
+  }
+  const envAllow =
+    process.env["OWNEVERYTHING_ALLOW_UNVERIFIED_CLAUDE"] === "1";
+  if (
+    !allowUnverifiedVersion &&
+    !envAllow &&
+    isSemverAtLeast(version, MAX_CLAUDE_SEMVER_EXCLUSIVE)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export type ClaudeQueryFn = (params: {
+  prompt: string | AsyncIterable<SDKUserMessage>;
+  options?: ClaudeSdkOptions;
+}) => Query;
+
+export interface ClaudeDriverOptions {
+  readonly processLedger?: ProcessLedger;
+  readonly sessionPool?: SessionPool;
+  readonly workspaceConnectionId?: string;
+  readonly sourceHome?: string;
+  readonly interruptGraceMs?: number;
+  readonly probeTimeoutMs?: number;
+  readonly supportedProfiles?: readonly CapabilityProfile[];
+  readonly allowUnverifiedVersion?: boolean;
+  readonly queryFn?: ClaudeQueryFn;
+}
+
+function makeDriverError(
+  code: DriverErrorCode,
+  message: string,
+): Error & { code: DriverErrorCode } {
+  const err = new Error(message) as Error & { code: DriverErrorCode };
+  err.code = code;
+  return err;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function exeName(base: string): string {
+  return process.platform === "win32" ? `${base}.exe` : base;
+}
+
+export function resolveClaudeBinary(
+  resolvedPath: string,
+  overridePath?: string,
+): { readonly binaryPath: string } | { readonly error: string } {
+  if (overridePath !== undefined && overridePath.trim() !== "") {
+    const trimmed = overridePath.trim();
+    if (trimmed.includes("\0")) {
+      return { error: "Invalid claude binary override path: NUL byte" };
+    }
+    if (!path.isAbsolute(trimmed)) {
+      return {
+        error: `Claude binary override must be an absolute path: ${trimmed}`,
+      };
+    }
+    if (trimmed.split(/[/\\]+/).some((seg) => seg === "..")) {
+      return {
+        error: `Claude binary override must not contain '..': ${trimmed}`,
+      };
+    }
+    try {
+      const canonical = fs.realpathSync(trimmed);
+      if (!isExecutableFile(canonical)) {
+        return {
+          error: `Claude binary override is not executable: ${canonical}`,
+        };
+      }
+      return { binaryPath: canonical };
+    } catch (err) {
+      return {
+        error: `Claude binary override not found at '${trimmed}': ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+  }
+
+  const binaryName = exeName("claude");
+  for (const dir of resolvedPath.split(path.delimiter)) {
+    const trimmedDir = dir.trim();
+    if (!trimmedDir) continue;
+    const candidate = path.join(trimmedDir, binaryName);
+    if (isExecutableFile(candidate)) {
+      return { binaryPath: candidate };
+    }
+  }
+
+  return {
+    error: `Binary '${binaryName}' was not found on PATH`,
+  };
+}
+
+const CLAUDE_ENV_ALLOWED_PREFIXES = [
+  "LC_",
+  "XDG_",
+  "CLAUDE_",
+  "ANTHROPIC_",
+];
+
+const CLAUDE_ENV_ALLOWED_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "NO_COLOR",
+  "FORCE_COLOR",
+  "COLORTERM",
+  "SSH_AUTH_SOCK",
+]);
+
+const CLAUDE_ENV_FORBIDDEN_PREFIXES = [
+  "OWNEVERYTHING_",
+  "PG",
+  "STRIPE_",
+  "OPENAI_",
+  "GEMINI_",
+  "GOOGLE_",
+  "AWS_SECRET",
+  "AWS_SESSION",
+  "DATABASE_URL",
+];
+
+export function scrubClaudeSpawnEnv(
+  rawEnv: Readonly<Record<string, string | undefined>>,
+  options: {
+    readonly resolvedPath: string;
+    readonly ledgerMarker: string;
+    readonly sourceHome?: string | undefined;
+  },
+): NodeJS.ProcessEnv {
+  const scrubbed: NodeJS.ProcessEnv = {
+    PATH: options.resolvedPath || rawEnv["PATH"] || "/usr/local/bin:/usr/bin:/bin",
+    HOME: options.sourceHome ?? rawEnv["HOME"] ?? os.homedir(),
+    LANG: rawEnv["LANG"] ?? "en_US.UTF-8",
+    TERM: rawEnv["TERM"] ?? "xterm-256color",
+    [OE_LEDGER_MARKER]: options.ledgerMarker,
+  };
+
+  for (const [key, val] of Object.entries(rawEnv)) {
+    if (val === undefined) continue;
+    if (key === OE_LEDGER_MARKER) continue;
+    if (CLAUDE_ENV_FORBIDDEN_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      continue;
+    }
+    if (
+      CLAUDE_ENV_ALLOWED_EXACT.has(key) ||
+      CLAUDE_ENV_ALLOWED_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      if (key === "PATH" || key === "HOME") continue;
+      scrubbed[key] = val;
+    }
+  }
+
+  return scrubbed;
+}
+
+export function buildClaudeProfileSdkOptions(
+  capabilityProfile: CapabilityProfile,
+  hasMcpServer: boolean,
+): Pick<
+  ClaudeSdkOptions,
+  | "tools"
+  | "disallowedTools"
+  | "allowedTools"
+  | "settingSources"
+  | "strictMcpConfig"
+  | "permissionMode"
+  | "extraArgs"
+> {
+  switch (capabilityProfile) {
+    case "business":
+      return {
+        tools: [],
+        disallowedTools: [...CLAUDE_BUSINESS_DISALLOWED_TOOLS],
+        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        settingSources: [],
+        strictMcpConfig: true,
+        permissionMode: "default",
+        extraArgs: { restricted: null },
+      };
+    case "folder-read":
+      return {
+        tools: ["Read", "Glob", "Grep"],
+        disallowedTools: [...CLAUDE_FOLDER_READ_DISALLOWED_TOOLS],
+        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        settingSources: [],
+        strictMcpConfig: true,
+        permissionMode: "default",
+      };
+    case "folder-write":
+    case "code-execution":
+      return {
+        tools: { type: "preset", preset: "claude_code" },
+        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        settingSources: [],
+        strictMcpConfig: true,
+        permissionMode: "default",
+      };
+  }
+}
+
+function isOwnEverythingMcpToolCall(
+  toolName: string,
+  options: Parameters<CanUseTool>[2],
+): boolean {
+  if (!toolName.startsWith("mcp__owneverything__")) {
+    return false;
+  }
+  if (options.mcpServer) {
+    if (options.mcpServer.name !== "owneverything") {
+      return false;
+    }
+    const src = options.mcpServer.source;
+    if (src !== undefined && src !== "sdk") {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isPatternSafeForFolderScope(pattern: unknown): boolean {
+  if (pattern === undefined || pattern === null) return true;
+  if (typeof pattern !== "string") return false;
+  if (pattern.includes("\0")) return false;
+  if (pattern.startsWith("/") || pattern.startsWith("~")) return false;
+  if (pattern.split(/[/\\]+/).some((seg) => seg === "..")) return false;
+  return true;
+}
+
+function isReadOnlyFolderToolContained(
+  toolName: string,
+  input: Record<string, unknown>,
+  options: Parameters<CanUseTool>[2],
+  cwd: string,
+): boolean {
+  if (options.blockedPath) {
+    return false;
+  }
+  if (toolName === "Read") {
+    const target =
+      typeof input["file_path"] === "string"
+        ? input["file_path"]
+        : typeof input["path"] === "string"
+          ? input["path"]
+          : null;
+    if (!target) return false;
+    return isPathContainedWithin(target, cwd);
+  }
+  if (toolName === "Glob" || toolName === "Grep") {
+    if (!isPatternSafeForFolderScope(input["pattern"])) {
+      return false;
+    }
+    const targetPath = input["path"];
+    if (targetPath === undefined || targetPath === null || targetPath === "") {
+      return true;
+    }
+    if (typeof targetPath !== "string") return false;
+    return isPathContainedWithin(targetPath, cwd);
+  }
+  return false;
+}
+
+export async function evaluateClaudeCanUseTool(params: {
+  readonly capabilityProfile: CapabilityProfile;
+  readonly cwd: string;
+  readonly toolName: string;
+  readonly input: Record<string, unknown>;
+  readonly options: Parameters<CanUseTool>[2];
+  readonly requestInteraction?: (
+    req: {
+      readonly toolName: string;
+      readonly title: string;
+      readonly payload: Record<string, unknown>;
+      readonly signal: AbortSignal;
+    },
+  ) => Promise<DriverInteractionResolution>;
+}): Promise<PermissionResult> {
+  const { capabilityProfile, cwd, toolName, input, options } = params;
+
+  if (isOwnEverythingMcpToolCall(toolName, options)) {
+    return { behavior: "allow", toolUseID: options.toolUseID };
+  }
+
+  if (capabilityProfile === "business") {
+    return {
+      behavior: "deny",
+      message: "Built-in and external tools are disabled in business profile",
+      toolUseID: options.toolUseID,
+    };
+  }
+
+  if (capabilityProfile === "folder-read") {
+    if (isReadOnlyFolderToolContained(toolName, input, options, cwd)) {
+      return { behavior: "allow", toolUseID: options.toolUseID };
+    }
+    return {
+      behavior: "deny",
+      message: `Tool '${toolName}' or out-of-scope path is denied in folder-read profile`,
+      toolUseID: options.toolUseID,
+    };
+  }
+
+  // folder-write / code-execution
+  if (isReadOnlyFolderToolContained(toolName, input, options, cwd)) {
+    return { behavior: "allow", toolUseID: options.toolUseID };
+  }
+
+  if (!params.requestInteraction) {
+    return {
+      behavior: "deny",
+      message: `Interactive confirmation required for '${toolName}'`,
+      toolUseID: options.toolUseID,
+    };
+  }
+
+  const res = await params.requestInteraction({
+    toolName,
+    title: options.title ?? `Allow ${toolName}`,
+    payload: {
+      toolName,
+      input,
+      ...(options.blockedPath ? { blockedPath: options.blockedPath } : {}),
+      ...(options.decisionReason
+        ? { decisionReason: options.decisionReason }
+        : {}),
+      ...(options.displayName ? { displayName: options.displayName } : {}),
+    },
+    signal: options.signal,
+  });
+
+  if (res.decision === "approve") {
+    if (
+      res.input?.["scope"] === "session" &&
+      options.suggestions &&
+      !options.suppressAlwaysAllowRule
+    ) {
+      return {
+        behavior: "allow",
+        updatedPermissions: options.suggestions,
+        toolUseID: options.toolUseID,
+      };
+    }
+    return { behavior: "allow", toolUseID: options.toolUseID };
+  }
+
+  return {
+    behavior: "deny",
+    message: res.note ?? "Denied by user",
+    toolUseID: options.toolUseID,
+  };
+}
+
+function signalProcessGroup(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  if (process.platform !== "win32" && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall back to direct kill.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited.
+  }
+}
+
+function normalizeEpochTimestampIso(raw: number | undefined): string | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return null;
+  }
+  const ms = raw < 1_000_000_000_000 ? raw * 1000 : raw;
+  return new Date(ms).toISOString();
+}
+
+function formatRateLimitLabel(rateLimitType: string | undefined): string {
+  switch (rateLimitType) {
+    case "five_hour":
+      return "5-hour window";
+    case "seven_day":
+      return "7-day window";
+    case "seven_day_opus":
+      return "7-day Opus";
+    case "seven_day_sonnet":
+      return "7-day Sonnet";
+    case "seven_day_overage_included":
+      return "7-day included overage";
+    case "overage":
+      return "Overage";
+    default:
+      return rateLimitType ? rateLimitType : "Usage limit";
+  }
+}
+
+function classifyClaudeError(params: {
+  readonly messages: readonly string[];
+  readonly apiErrorStatus?: number | null;
+  readonly lastRateLimitStatus?: SDKRateLimitInfo["status"] | null;
+  readonly authError?: string | null;
+  readonly assistantError?: string | null;
+  readonly attemptingResume: boolean;
+  readonly hadOutput: boolean;
+  readonly unexpectedProcessExit?: boolean;
+}): { readonly errorCode: DriverErrorCode; readonly errorMessage: string } {
+  const combined = [
+    ...(params.authError ? [params.authError] : []),
+    ...(params.assistantError ? [params.assistantError] : []),
+    ...params.messages,
+  ]
+    .filter((s) => typeof s === "string" && s.trim().length > 0)
+    .join(" | ");
+  const lower = combined.toLowerCase();
+
+  if (
+    params.attemptingResume &&
+    !params.hadOutput &&
+    (lower.includes("no conversation found") ||
+      lower.includes("session not found") ||
+      lower.includes("session_not_found") ||
+      lower.includes("could not resume") ||
+      lower.includes("invalid session") ||
+      lower.includes("resume"))
+  ) {
+    return {
+      errorCode: "RESUME_FAILED",
+      errorMessage: combined || "Failed to resume Claude session",
+    };
+  }
+
+  if (
+    params.assistantError === "authentication_failed" ||
+    params.apiErrorStatus === 401 ||
+    lower.includes("authentication_failed") ||
+    lower.includes("not logged in") ||
+    lower.includes("unauthorized") ||
+    lower.includes("invalid api key") ||
+    lower.includes("please run /login") ||
+    Boolean(params.authError)
+  ) {
+    return {
+      errorCode: "UNAUTHENTICATED",
+      errorMessage:
+        combined ||
+        "Sign in to Claude Code (run 'claude auth login') or configure an API key.",
+    };
+  }
+
+  if (
+    params.apiErrorStatus === 429 ||
+    params.assistantError === "rate_limit" ||
+    params.lastRateLimitStatus === "rejected" ||
+    lower.includes("rate limit") ||
+    lower.includes("rate_limit") ||
+    lower.includes("429") ||
+    lower.includes("credits_required") ||
+    lower.includes("usage limit")
+  ) {
+    return {
+      errorCode: "RATE_LIMITED",
+      errorMessage: combined || "Claude rate limit exceeded",
+    };
+  }
+
+  if (
+    params.apiErrorStatus === 503 ||
+    params.apiErrorStatus === 529 ||
+    params.assistantError === "server_error" ||
+    lower.includes("overloaded") ||
+    lower.includes("529")
+  ) {
+    return {
+      errorCode: "OVERLOADED",
+      errorMessage: combined || "Claude service temporarily overloaded",
+    };
+  }
+
+  if (params.unexpectedProcessExit) {
+    return {
+      errorCode: "PROCESS_EXITED",
+      errorMessage: combined || "Claude Code process exited unexpectedly",
+    };
+  }
+
+  return {
+    errorCode: "PROTOCOL_ERROR",
+    errorMessage: combined || "Claude Code turn failed",
+  };
+}
+
+class AsyncUserMessageQueue implements AsyncIterable<SDKUserMessage> {
+  readonly #buffer: SDKUserMessage[] = [];
+  readonly #waiters: Array<(res: IteratorResult<SDKUserMessage>) => void> = [];
+  #ended = false;
+
+  push(msg: SDKUserMessage): void {
+    if (this.#ended) {
+      throw makeDriverError("PROCESS_EXITED", "Claude message stream ended");
+    }
+    const waiter = this.#waiters.shift();
+    if (waiter) {
+      waiter({ value: msg, done: false });
+    } else {
+      this.#buffer.push(msg);
+    }
+  }
+
+  end(): void {
+    if (this.#ended) return;
+    this.#ended = true;
+    while (this.#waiters.length > 0) {
+      const waiter = this.#waiters.shift()!;
+      waiter({ value: undefined, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
+    return {
+      next: () => {
+        if (this.#buffer.length > 0) {
+          return Promise.resolve({ value: this.#buffer.shift()!, done: false });
+        }
+        if (this.#ended) {
+          return Promise.resolve({ value: undefined, done: true });
+        }
+        return new Promise<IteratorResult<SDKUserMessage>>((resolve) => {
+          this.#waiters.push(resolve);
+        });
+      },
+    };
+  }
+}
+
+export class ClaudeCodeDriver implements ProviderDriver {
+  readonly capabilities: DriverCapabilities;
+  readonly #processLedger?: ProcessLedger | undefined;
+  readonly #sessionPool?: SessionPool | undefined;
+  readonly #workspaceConnectionId: string;
+  readonly #sourceHome?: string | undefined;
+  readonly #interruptGraceMs: number;
+  readonly #probeTimeoutMs: number;
+  readonly #allowUnverifiedVersion: boolean;
+  readonly #queryFn: ClaudeQueryFn;
+  #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
+  readonly #rateLimitWindows = new Map<string, ProviderUsageWindow>();
+
+  constructor(options: ClaudeDriverOptions = {}) {
+    this.capabilities = {
+      id: "claude",
+      displayName: "Claude Code",
+      supportedProfiles: options.supportedProfiles ?? [
+        "business",
+        "folder-read",
+        "folder-write",
+        "code-execution",
+      ],
+      streaming: true,
+      durableResume: true,
+      cooperativeInterrupt: true,
+      steerWhileRunning: false,
+      compaction: false,
+      supportsMcpHttp: true,
+    };
+    this.#processLedger = options.processLedger;
+    this.#sessionPool = options.sessionPool;
+    this.#workspaceConnectionId = options.workspaceConnectionId ?? "local";
+    this.#sourceHome = options.sourceHome;
+    this.#interruptGraceMs =
+      options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
+    this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.#allowUnverifiedVersion = options.allowUnverifiedVersion ?? false;
+    this.#queryFn = options.queryFn ?? sdkQuery;
+  }
+
+  getUsageSnapshot(): ProviderUsageSnapshot | null {
+    return this.#latestUsageSnapshot;
+  }
+
+  async probe(
+    resolvedPath: string,
+    overridePath?: string,
+  ): Promise<DriverHealth> {
+    const resolved = resolveClaudeBinary(resolvedPath, overridePath);
+    if ("error" in resolved) {
+      return {
+        available: false,
+        version: null,
+        binaryPath: overridePath ?? null,
+        errorCode: "BINARY_MISSING",
+        error: resolved.error,
+      };
+    }
+
+    try {
+      const { stdout } = await execFileAsync(resolved.binaryPath, ["--version"], {
+        timeout: this.#probeTimeoutMs,
+        env: {
+          PATH: resolvedPath || process.env["PATH"] || "/usr/bin:/bin",
+          LANG: process.env["LANG"] ?? "en_US.UTF-8",
+          HOME: this.#sourceHome ?? os.homedir(),
+        },
+      });
+      const versionLine =
+        stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) ?? null;
+
+      const parsed = parseSemver(versionLine);
+      if (!parsed || !isClaudeVersionSupported(parsed, this.#allowUnverifiedVersion)) {
+        return {
+          available: false,
+          version: versionLine,
+          binaryPath: resolved.binaryPath,
+          errorCode: "PROTOCOL_ERROR",
+          error: `Claude Code version '${versionLine ?? "unknown"}' is outside supported range (>= ${MIN_CLAUDE_VERSION}, < ${MAX_CLAUDE_VERSION_EXCLUSIVE})`,
+        };
+      }
+
+      return {
+        available: true,
+        version: versionLine,
+        binaryPath: resolved.binaryPath,
+        errorCode: null,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        available: false,
+        version: null,
+        binaryPath: resolved.binaryPath,
+        errorCode: "PROCESS_EXITED",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async startOrResumeSession(
+    params: StartDriverSessionParams,
+    emit: (event: DriverSessionEvent) => void,
+  ): Promise<ProviderSessionHandle> {
+    if (
+      !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
+    ) {
+      throw makeDriverError(
+        "UNSUPPORTED_PROFILE",
+        `Driver '${this.capabilities.id}' does not support capability profile '${params.capabilityProfile}'`,
+      );
+    }
+
+    const resolvedPath = params.resolvedPath ?? process.env["PATH"] ?? "";
+    const health = await this.probe(resolvedPath, params.overridePath);
+    if (!health.available || !health.binaryPath) {
+      throw makeDriverError(
+        health.errorCode ?? "BINARY_MISSING",
+        health.error ?? "Claude Code binary is unavailable",
+      );
+    }
+
+    const binaryPath = health.binaryPath;
+    const binaryCommandName = path.basename(binaryPath);
+
+    let closed = false;
+    let closingIntentionally = false;
+    let unexpectedExitInfo: {
+      readonly code: number | null;
+      readonly signal: string | null;
+    } | null = null;
+    let processExitedEmitted = false;
+    let remoteSessionId: string | null = params.remoteSessionId ?? null;
+    let providerVersion: string | null = health.version;
+    let pendingFallbackHistorySummary: string | null =
+      typeof params.fallbackHistorySummary === "string" &&
+      params.fallbackHistorySummary.trim().length > 0
+        ? params.fallbackHistorySummary.trim()
+        : null;
+
+    let activeQuery: Query | null = null;
+    let activeMessageQueue: AsyncUserMessageQueue | null = null;
+    let activeAbortController: AbortController | null = null;
+    let activeChild: {
+      readonly child: ChildProcessWithoutNullStreams;
+      readonly pid: number;
+      readonly startedAtMs: number;
+      readonly registrationPromise: Promise<void>;
+    } | null = null;
+    let queryLoopPromise: Promise<void> | null = null;
+    let latestRateLimitResetAt: string | null = null;
+    let lastRateLimitStatus: SDKRateLimitInfo["status"] | null = null;
+    let authError: string | null = null;
+
+    let activeTurn: {
+      readonly turnId: string;
+      attemptingResume: boolean;
+      hadOutput: boolean;
+      terminated: boolean;
+      accumulatedText: string;
+      assistantError: string | null;
+      readonly emittedToolIds: Set<string>;
+      resolveWaiter?: (() => void) | undefined;
+    } | null = null;
+
+    const pendingInteractions = new Map<
+      string,
+      {
+        resolve: (res: DriverInteractionResolution) => void;
+        reject: (err: Error) => void;
+      }
+    >();
+
+    const terminateActiveChild = async (): Promise<void> => {
+      const current = activeChild;
+      if (!current) return;
+      const child = current.child;
+      if (child.exitCode === null && !child.killed) {
+        await new Promise<void>((resolve) => {
+          const onExit = () => {
+            clearTimeout(killTimer);
+            resolve();
+          };
+          child.once("exit", onExit);
+          signalProcessGroup(child, "SIGTERM");
+          const killTimer = setTimeout(() => {
+            if (child.exitCode === null) {
+              signalProcessGroup(child, "SIGKILL");
+            }
+            child.removeListener("exit", onExit);
+            resolve();
+          }, PROCESS_KILL_GRACE_MS);
+          killTimer.unref?.();
+        });
+      }
+      await current.registrationPromise.catch(() => {});
+      activeChild = null;
+    };
+
+    const spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {
+      const ledgerMarker = generateChildLedgerMarker();
+      const env = scrubClaudeSpawnEnv(spawnOpts.env, {
+        resolvedPath,
+        ledgerMarker,
+        sourceHome: this.#sourceHome,
+      });
+
+      const startedAtMs = Date.now();
+      const child = spawn(spawnOpts.command, spawnOpts.args, {
+        cwd: spawnOpts.cwd ?? params.cwd,
+        env,
+        shell: false,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      child.stdin.on("error", () => {});
+
+      const pid = child.pid;
+      const pgid = process.platform !== "win32" && pid ? pid : null;
+      const registrationPromise = pid
+        ? (async () => {
+            try {
+              if (this.#processLedger) {
+                await this.#processLedger.registerChildProcess({
+                  pid,
+                  pgid,
+                  startedAtMs,
+                  kind: "claude",
+                  commandName: binaryCommandName,
+                  marker: ledgerMarker,
+                  threadId: params.threadId,
+                });
+              }
+              if (this.#sessionPool) {
+                await this.#sessionPool.trackChildProcess(params.sessionId, {
+                  pid,
+                  pgid,
+                  startedAtMs,
+                  kind: "claude",
+                  commandName: binaryCommandName,
+                  marker: ledgerMarker,
+                });
+              }
+            } catch {
+              signalProcessGroup(child, "SIGTERM");
+            }
+          })()
+        : Promise.resolve();
+      if (pid) {
+        activeChild = { child, pid, startedAtMs, registrationPromise };
+      }
+
+      const onSignalAbort = () => {
+        if (child.exitCode !== null) return;
+        signalProcessGroup(child, "SIGTERM");
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null) {
+            signalProcessGroup(child, "SIGKILL");
+          }
+        }, PROCESS_KILL_GRACE_MS);
+        killTimer.unref?.();
+      };
+      if (spawnOpts.signal.aborted) {
+        onSignalAbort();
+      } else {
+        spawnOpts.signal.addEventListener("abort", onSignalAbort, { once: true });
+      }
+
+      child.once("exit", (code, signal) => {
+        spawnOpts.signal.removeEventListener("abort", onSignalAbort);
+        if (activeChild?.child === child) {
+          activeChild = null;
+        }
+        if (pid) {
+          void registrationPromise.finally(() => {
+            if (this.#processLedger) {
+              void this.#processLedger
+                .markChildExited(pid, startedAtMs)
+                .catch(() => {});
+            }
+            if (this.#sessionPool) {
+              void this.#sessionPool
+                .markChildExited(params.sessionId)
+                .catch(() => {});
+            }
+          });
+        }
+        if (!closingIntentionally && !closed) {
+          unexpectedExitInfo = { code, signal };
+          if (!activeQuery && !processExitedEmitted) {
+            processExitedEmitted = true;
+            emit({ type: "process_exited", code, signal });
+          }
+        }
+      });
+
+      return child;
+    };
+
+    const requestInteraction = async (req: {
+      readonly toolName: string;
+      readonly title: string;
+      readonly payload: Record<string, unknown>;
+      readonly signal: AbortSignal;
+    }): Promise<DriverInteractionResolution> => {
+      const turn = activeTurn;
+      if (!turn || turn.terminated || closed) {
+        return { decision: "reject", note: "No active turn" };
+      }
+      const interactionId = `claude-perm-${randomUUID()}`;
+      return new Promise<DriverInteractionResolution>((resolve) => {
+        const onAbort = () => {
+          pendingInteractions.delete(interactionId);
+          resolve({ decision: "reject", note: "Turn aborted" });
+        };
+        if (req.signal.aborted) {
+          resolve({ decision: "reject", note: "Turn aborted" });
+          return;
+        }
+        req.signal.addEventListener("abort", onAbort, { once: true });
+        pendingInteractions.set(interactionId, {
+          resolve: (res) => {
+            req.signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          },
+          reject: (err) => {
+            req.signal.removeEventListener("abort", onAbort);
+            resolve({ decision: "reject", note: err.message });
+          },
+        });
+        emit({
+          type: "interaction_requested",
+          turnId: turn.turnId,
+          interactionId,
+          kind: "provider_permission",
+          title: req.title,
+          payload: req.payload,
+        });
+      });
+    };
+
+    const canUseTool: CanUseTool = async (toolName, input, options) => {
+      return evaluateClaudeCanUseTool({
+        capabilityProfile: params.capabilityProfile,
+        cwd: params.cwd,
+        toolName,
+        input,
+        options,
+        requestInteraction,
+      });
+    };
+
+    const handleSdkMessage = (msg: SDKMessage): void => {
+      const current = activeTurn;
+
+      if (msg.type === "system" && msg.subtype === "init") {
+        if (typeof msg.session_id === "string" && msg.session_id.trim()) {
+          remoteSessionId = msg.session_id;
+        }
+        if (
+          typeof msg.claude_code_version === "string" &&
+          msg.claude_code_version.trim()
+        ) {
+          providerVersion = msg.claude_code_version;
+        }
+        emit({
+          type: "session_updated",
+          remoteSessionId,
+          providerVersion,
+        });
+        return;
+      }
+
+      if (msg.type === "auth_status") {
+        if (typeof msg.error === "string" && msg.error.trim()) {
+          authError = msg.error.trim();
+        }
+        return;
+      }
+
+      if (msg.type === "rate_limit_event") {
+        const info = msg.rate_limit_info;
+        lastRateLimitStatus = info.status;
+        const resetIso = normalizeEpochTimestampIso(info.resetsAt);
+        if (resetIso) {
+          latestRateLimitResetAt = resetIso;
+        }
+        const util =
+          typeof info.utilization === "number" && Number.isFinite(info.utilization)
+            ? Math.max(0, Math.min(1, info.utilization))
+            : null;
+        const key = info.rateLimitType ?? "rate_limit";
+        const label = formatRateLimitLabel(info.rateLimitType);
+        this.#rateLimitWindows.set(key, {
+          id: key,
+          label,
+          window: info.rateLimitType ?? "limit",
+          remainingFraction: util !== null ? Math.max(0, 1 - util) : null,
+          usedPercent: util !== null ? Math.round(util * 1000) / 10 : null,
+          resetAt: resetIso,
+        });
+        this.#latestUsageSnapshot = {
+          providerId: "claude",
+          status:
+            info.status === "rejected"
+              ? "rate_limited"
+              : info.status === "allowed_warning"
+                ? "warning"
+                : "ok",
+          windows: Array.from(this.#rateLimitWindows.values()),
+          note: info.overageDisabledReason ?? null,
+          updatedAt: new Date().toISOString(),
+        };
+        if (info.status === "allowed_warning" || info.status === "rejected") {
+          emit({
+            type: "rate_limit_updated",
+            ...(current ? { turnId: current.turnId } : {}),
+            providerId: "claude",
+            status: info.status,
+            rateLimitResetAt: resetIso,
+            utilization: util,
+            limitLabel: info.rateLimitType ?? null,
+          });
+        }
+        return;
+      }
+
+      if (!current || current.terminated) {
+        return;
+      }
+
+      if (msg.type === "stream_event") {
+        const ev = asRecord(msg.event);
+        if (ev["type"] === "content_block_delta") {
+          const delta = asRecord(ev["delta"]);
+          if (
+            delta["type"] === "text_delta" &&
+            typeof delta["text"] === "string" &&
+            delta["text"].length > 0
+          ) {
+            current.hadOutput = true;
+            current.accumulatedText += delta["text"];
+            emit({
+              type: "assistant_delta",
+              turnId: current.turnId,
+              delta: delta["text"],
+            });
+          } else if (
+            delta["type"] === "thinking_delta" &&
+            typeof delta["thinking"] === "string" &&
+            delta["thinking"].length > 0
+          ) {
+            current.hadOutput = true;
+            emit({
+              type: "assistant_delta",
+              turnId: current.turnId,
+              delta: delta["thinking"],
+              reasoning: true,
+            });
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "assistant") {
+        if (typeof msg.error === "string") {
+          current.assistantError = msg.error;
+        }
+        const content = msg.message?.content;
+        if (Array.isArray(content)) {
+          for (const rawBlock of content) {
+            const block = asRecord(rawBlock);
+            if (block["type"] === "tool_use") {
+              const toolCallId =
+                typeof block["id"] === "string" ? block["id"] : randomUUID();
+              if (!current.emittedToolIds.has(toolCallId)) {
+                current.emittedToolIds.add(toolCallId);
+                current.hadOutput = true;
+                emit({
+                  type: "tool_call",
+                  turnId: current.turnId,
+                  toolCallId,
+                  toolName:
+                    typeof block["name"] === "string" ? block["name"] : "unknown",
+                  inputSummary: asRecord(block["input"]),
+                  status: "started",
+                });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "user") {
+        const content = msg.message?.content;
+        if (Array.isArray(content)) {
+          for (const rawBlock of content) {
+            const block = asRecord(rawBlock);
+            if (block["type"] === "tool_result") {
+              const toolCallId =
+                typeof block["tool_use_id"] === "string"
+                  ? block["tool_use_id"]
+                  : randomUUID();
+              const isError = block["is_error"] === true;
+              const rawContent = block["content"];
+              let textOut = "";
+              if (typeof rawContent === "string") {
+                textOut = rawContent;
+              } else if (Array.isArray(rawContent)) {
+                textOut = rawContent
+                  .map((c) => {
+                    const rec = asRecord(c);
+                    return typeof rec["text"] === "string" ? rec["text"] : "";
+                  })
+                  .filter(Boolean)
+                  .join("\n");
+              }
+              emit({
+                type: "tool_call",
+                turnId: current.turnId,
+                toolCallId,
+                toolName: "tool_result",
+                inputSummary: {},
+                status: isError ? "failed" : "succeeded",
+                ...(isError
+                  ? { error: textOut || "Tool failed" }
+                  : textOut
+                    ? { output: textOut }
+                    : {}),
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (msg.type === "result") {
+        if (typeof msg.session_id === "string" && msg.session_id.trim()) {
+          remoteSessionId = msg.session_id;
+        }
+        current.terminated = true;
+        current.resolveWaiter?.();
+        if (activeTurn === current) {
+          activeTurn = null;
+        }
+
+        if (msg.subtype === "success" && !msg.is_error) {
+          const finalText =
+            typeof msg.result === "string" && msg.result.length > 0
+              ? msg.result
+              : current.accumulatedText || undefined;
+          emit({
+            type: "turn_completed",
+            turnId: current.turnId,
+            ...(finalText !== undefined ? { finalText } : {}),
+          });
+        } else {
+          const msgRec = msg as unknown as Record<string, unknown>;
+          const errorsArr = Array.isArray(msgRec["errors"])
+            ? (msgRec["errors"] as string[])
+            : [];
+          const resultStr =
+            typeof msgRec["result"] === "string" ? [msgRec["result"]] : [];
+          const apiStatus =
+            typeof msgRec["api_error_status"] === "number"
+              ? msgRec["api_error_status"]
+              : null;
+          const classified = classifyClaudeError({
+            messages: [...errorsArr, ...resultStr],
+            apiErrorStatus: apiStatus,
+            lastRateLimitStatus,
+            authError,
+            assistantError: current.assistantError,
+            attemptingResume: current.attemptingResume,
+            hadOutput: current.hadOutput,
+          });
+          emit({
+            type: "turn_failed",
+            turnId: current.turnId,
+            errorCode: classified.errorCode,
+            errorMessage: classified.errorMessage,
+            ...(classified.errorCode === "RATE_LIMITED" &&
+            latestRateLimitResetAt
+              ? { rateLimitResetAt: latestRateLimitResetAt }
+              : {}),
+          });
+        }
+      }
+    };
+
+    const ensureActiveQueryLoop = (input: DriverTurnInput): void => {
+      if (activeQuery && activeMessageQueue) {
+        return;
+      }
+
+      const queue = new AsyncUserMessageQueue();
+      const abortController = new AbortController();
+      const gwUrl = input.gatewayUrl ?? params.gatewayUrl;
+      const gwToken = input.gatewayToken ?? params.gatewayToken;
+      const hasMcpServer = Boolean(gwUrl && gwToken && gwToken.trim());
+      const mcpServers: Record<string, McpServerConfig> | undefined = hasMcpServer
+        ? {
+            owneverything: {
+              type: "http",
+              url: gwUrl!,
+              headers: {
+                Authorization: `Bearer ${gwToken!}`,
+              },
+            },
+          }
+        : undefined;
+
+      const profileOpts = buildClaudeProfileSdkOptions(
+        params.capabilityProfile,
+        hasMcpServer,
+      );
+
+      const sdkOptions: ClaudeSdkOptions = {
+        cwd: params.cwd,
+        pathToClaudeCodeExecutable: binaryPath,
+        ...profileOpts,
+        ...(remoteSessionId ? { resume: remoteSessionId } : {}),
+        ...(input.model ?? params.model
+          ? { model: (input.model ?? params.model)! }
+          : {}),
+        ...(mcpServers
+          ? { mcpServers, mcpServersDelivery: "initialize" as const }
+          : {}),
+        includePartialMessages: true,
+        abortController,
+        canUseTool,
+        spawnClaudeCodeProcess,
+      };
+
+      const q = this.#queryFn({
+        prompt: queue,
+        options: sdkOptions,
+      });
+
+      activeMessageQueue = queue;
+      activeAbortController = abortController;
+      activeQuery = q;
+
+      queryLoopPromise = (async () => {
+        try {
+          for await (const msg of q) {
+            handleSdkMessage(msg);
+          }
+        } catch (err) {
+          const current = activeTurn;
+          if (current && !current.terminated) {
+            current.terminated = true;
+            current.resolveWaiter?.();
+            activeTurn = null;
+            if (
+              (closingIntentionally || abortController.signal.aborted) &&
+              !unexpectedExitInfo
+            ) {
+              emit({
+                type: "turn_interrupted",
+                turnId: current.turnId,
+                reason: "interrupted",
+              });
+            } else {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              const classified = classifyClaudeError({
+                messages: [errMsg],
+                lastRateLimitStatus,
+                authError,
+                assistantError: current.assistantError,
+                attemptingResume: current.attemptingResume,
+                hadOutput: current.hadOutput,
+                unexpectedProcessExit: Boolean(unexpectedExitInfo),
+              });
+              emit({
+                type: "turn_failed",
+                turnId: current.turnId,
+                errorCode: classified.errorCode,
+                errorMessage: classified.errorMessage,
+                ...(classified.errorCode === "RATE_LIMITED" &&
+                latestRateLimitResetAt
+                  ? { rateLimitResetAt: latestRateLimitResetAt }
+                  : {}),
+              });
+            }
+          }
+        } finally {
+          if (activeQuery === q) {
+            activeQuery = null;
+            activeMessageQueue = null;
+            activeAbortController = null;
+          }
+          const leftover = activeTurn;
+          if (leftover && !leftover.terminated) {
+            leftover.terminated = true;
+            leftover.resolveWaiter?.();
+            activeTurn = null;
+            if (
+              (closingIntentionally || abortController.signal.aborted) &&
+              !unexpectedExitInfo
+            ) {
+              emit({
+                type: "turn_interrupted",
+                turnId: leftover.turnId,
+                reason: "interrupted",
+              });
+            } else {
+              const classified = classifyClaudeError({
+                messages: [
+                  "Claude Code process exited before completing turn",
+                ],
+                lastRateLimitStatus,
+                authError,
+                assistantError: leftover.assistantError,
+                attemptingResume: leftover.attemptingResume,
+                hadOutput: leftover.hadOutput,
+                unexpectedProcessExit: true,
+              });
+              emit({
+                type: "turn_failed",
+                turnId: leftover.turnId,
+                errorCode: classified.errorCode,
+                errorMessage: classified.errorMessage,
+              });
+            }
+          }
+          if (unexpectedExitInfo && !processExitedEmitted) {
+            processExitedEmitted = true;
+            emit({
+              type: "process_exited",
+              code: unexpectedExitInfo.code,
+              signal: unexpectedExitInfo.signal,
+            });
+          }
+        }
+      })();
+    };
+
+    emit({
+      type: "session_updated",
+      remoteSessionId,
+      providerVersion,
+    });
+
+    const handle: ProviderSessionHandle = {
+      sessionId: params.sessionId,
+      get remoteSessionId() {
+        return remoteSessionId;
+      },
+      get providerVersion() {
+        return providerVersion;
+      },
+      sendTurn: async (input: DriverTurnInput) => {
+        if (closed) {
+          throw makeDriverError(
+            "PROCESS_EXITED",
+            "Claude Code session is closed",
+          );
+        }
+
+        let effectivePrompt = input.prompt;
+        if (
+          pendingFallbackHistorySummary &&
+          !effectivePrompt.startsWith("[Resumed conversation context]")
+        ) {
+          effectivePrompt = `[Resumed conversation context]\n${pendingFallbackHistorySummary}\n\n[Current message]\n${effectivePrompt}`;
+        }
+
+        const attachmentsRoot = resolveThreadAttachmentsRoot({
+          appDataDir: params.appDataDir,
+          threadId: params.threadId,
+          cwd: params.cwd,
+          environmentKind: params.environmentKind,
+        });
+        const bundle = prepareHostReadAttachments(
+          input.attachments,
+          attachmentsRoot,
+        );
+        effectivePrompt = appendHostInlinedAttachmentsToPrompt(
+          effectivePrompt,
+          bundle,
+        );
+
+        const contentBlocks: Array<Record<string, unknown>> = [
+          { type: "text", text: effectivePrompt },
+        ];
+        for (const bin of bundle.binaryAttachments) {
+          if (bin.kind === "image") {
+            contentBlocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: bin.mimeType,
+                data: bin.base64,
+              },
+            });
+          } else if (bin.kind === "document") {
+            contentBlocks.push({
+              type: "document",
+              source: {
+                type: "base64",
+                media_type: "application/pdf",
+                data: bin.base64,
+              },
+            });
+          }
+        }
+
+        const messageContent =
+          bundle.binaryAttachments.length === 0
+            ? effectivePrompt
+            : (contentBlocks as unknown as SDKUserMessage["message"]["content"]);
+
+        const attemptingResume = Boolean(
+          remoteSessionId && !pendingFallbackHistorySummary,
+        );
+        authError = null;
+        lastRateLimitStatus = null;
+
+        activeTurn = {
+          turnId: input.turnId,
+          attemptingResume,
+          hadOutput: false,
+          terminated: false,
+          accumulatedText: "",
+          assistantError: null,
+          emittedToolIds: new Set(),
+          resolveWaiter: undefined,
+        };
+
+        ensureActiveQueryLoop(input);
+        emit({ type: "turn_started", turnId: input.turnId });
+
+        activeMessageQueue!.push({
+          type: "user",
+          message: {
+            role: "user",
+            content: messageContent,
+          },
+          parent_tool_use_id: null,
+          session_id: remoteSessionId ?? "",
+        });
+        pendingFallbackHistorySummary = null;
+
+        return { accepted: true as const };
+      },
+
+      interrupt: async () => {
+        const current = activeTurn;
+        if (!current || current.terminated) return;
+
+        for (const [id, waiter] of pendingInteractions.entries()) {
+          pendingInteractions.delete(id);
+          waiter.reject(new Error("Turn interrupted"));
+        }
+
+        const settled = new Promise<void>((resolve) => {
+          if (current.terminated) {
+            resolve();
+            return;
+          }
+          current.resolveWaiter = resolve;
+        });
+
+        await activeQuery?.interrupt().catch(() => {});
+
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        const timedOut = await Promise.race([
+          settled.then(() => false),
+          new Promise<boolean>((resolve) => {
+            graceTimer = setTimeout(
+              () => resolve(true),
+              this.#interruptGraceMs,
+            );
+            graceTimer.unref?.();
+          }),
+        ]);
+        if (graceTimer) clearTimeout(graceTimer);
+
+        if (timedOut && !current.terminated) {
+          current.terminated = true;
+          activeAbortController?.abort();
+          activeMessageQueue?.end();
+          activeQuery?.close();
+          await terminateActiveChild();
+          if (activeTurn === current) {
+            activeTurn = null;
+          }
+          emit({
+            type: "turn_interrupted",
+            turnId: current.turnId,
+            reason: "interrupt_timeout",
+          });
+        }
+      },
+
+      resolveInteraction: async (
+        interactionId: string,
+        resolution: DriverInteractionResolution,
+      ) => {
+        const waiter = pendingInteractions.get(interactionId);
+        if (!waiter) {
+          throw new Error(
+            `No pending Claude Code interaction found: ${interactionId}`,
+          );
+        }
+        pendingInteractions.delete(interactionId);
+        waiter.resolve(resolution);
+      },
+
+      close: async () => {
+        if (closed) return;
+        closed = true;
+        if (!unexpectedExitInfo) {
+          closingIntentionally = true;
+        }
+        for (const [id, waiter] of pendingInteractions.entries()) {
+          pendingInteractions.delete(id);
+          waiter.reject(new Error("Claude Code session closed"));
+        }
+        activeMessageQueue?.end();
+        activeAbortController?.abort();
+        activeQuery?.close();
+        await terminateActiveChild();
+        await queryLoopPromise?.catch(() => {});
+        if (this.#sessionPool) {
+          await this.#sessionPool.markChildExited(params.sessionId).catch(() => {});
+        }
+      },
+    };
+
+    if (this.#sessionPool) {
+      await this.#sessionPool.registerSession({
+        sessionId: params.sessionId,
+        threadId: params.threadId,
+        providerId: this.capabilities.id,
+        workspaceConnectionId: this.#workspaceConnectionId,
+        handle,
+        gatewayToken: params.gatewayToken ?? null,
+      });
+    }
+
+    return handle;
+  }
+}

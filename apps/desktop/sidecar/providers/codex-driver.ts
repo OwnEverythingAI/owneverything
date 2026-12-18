@@ -23,9 +23,13 @@ import type {
   DriverInteractionResolution,
   DriverSessionEvent,
   DriverTurnInput,
+  EnvironmentKind,
   ProviderDriver,
   ProviderSessionHandle,
+  ProviderUsageSnapshot,
+  ProviderUsageWindow,
   StartDriverSessionParams,
+  ThreadAttachment,
 } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -199,6 +203,284 @@ export type StartCodexSessionParams = StartDriverSessionParams & {
 };
 
 type CodexDriverErrorCode = DriverErrorCode | "RESUME_FAILED";
+
+export function isPathContainedWithin(targetPath: string, rootDir: string): boolean {
+  if (
+    typeof targetPath !== "string" ||
+    !targetPath.trim() ||
+    targetPath.includes("\0") ||
+    targetPath.split(/[/\\]+/).some((seg) => seg === "..")
+  ) {
+    return false;
+  }
+  try {
+    const resolvedRoot = fs.realpathSync(rootDir);
+    const candidate = path.isAbsolute(targetPath)
+      ? targetPath
+      : path.resolve(resolvedRoot, targetPath);
+    const resolvedTarget = fs.existsSync(candidate)
+      ? fs.realpathSync(candidate)
+      : path.resolve(candidate);
+    if (resolvedTarget === resolvedRoot) return true;
+    const rootWithSep = resolvedRoot.endsWith(path.sep)
+      ? resolvedRoot
+      : `${resolvedRoot}${path.sep}`;
+    return resolvedTarget.startsWith(rootWithSep);
+  } catch {
+    return false;
+  }
+}
+
+const MAX_HOST_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+const MAX_HOST_INLINE_TEXT_BYTES = 64 * 1024;
+const MAX_HOST_ATTACHMENTS_PER_TURN = 8;
+
+const TEXT_ATTACHMENT_MIMES = new Set([
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+]);
+
+const IMAGE_ATTACHMENT_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+]);
+
+const EXT_TO_ATTACHMENT_MIME: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".markdown": "text/markdown",
+  ".csv": "text/csv",
+  ".json": "application/json",
+};
+
+export interface HostReadBinaryAttachment {
+  readonly kind: "image" | "document";
+  readonly id: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly path: string;
+  readonly base64: string;
+  readonly byteLen: number;
+}
+
+export interface HostReadAttachmentBundle {
+  readonly inlinedTextBlocks: readonly string[];
+  readonly binaryAttachments: readonly HostReadBinaryAttachment[];
+}
+
+function escapeXmlAttr(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+export function resolveThreadAttachmentsRoot(params: {
+  readonly appDataDir?: string | undefined;
+  readonly threadId: string;
+  readonly cwd: string;
+  readonly environmentKind: EnvironmentKind;
+}): string | null {
+  if (params.appDataDir && params.appDataDir.trim()) {
+    const safeThreadId = assertContainedSessionId(params.threadId, "threadId");
+    return path.join(
+      path.resolve(params.appDataDir),
+      "scratch",
+      safeThreadId,
+      ".attachments",
+    );
+  }
+  if (params.environmentKind === "workspace-only") {
+    return path.join(path.resolve(params.cwd), ".attachments");
+  }
+  return null;
+}
+
+function assertNoSymlinkSegmentsWithin(rootDir: string, targetFile: string): void {
+  const rootStat = fs.lstatSync(rootDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      "Attachment root directory must be a non-symlink directory",
+    );
+  }
+  const realRoot = fs.realpathSync(rootDir);
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetFile);
+  let rel = path.relative(realRoot, resolvedTarget);
+  let walkBase = realRoot;
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+    // Handle OS parent-dir symlinks (e.g. macOS /var -> /private/var)
+    const relFromResolved = path.relative(resolvedRoot, resolvedTarget);
+    if (
+      !relFromResolved ||
+      relFromResolved.startsWith("..") ||
+      path.isAbsolute(relFromResolved)
+    ) {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        "Attachment path escaped thread .attachments directory",
+      );
+    }
+    rel = relFromResolved;
+    walkBase = resolvedRoot;
+  }
+  let cursor = walkBase;
+  for (const segment of rel.split(path.sep)) {
+    if (!segment || segment === "." || segment === "..") {
+      throw makeDriverError("PROTOCOL_ERROR", "Invalid attachment path segment");
+    }
+    cursor = path.join(cursor, segment);
+    const stat = fs.lstatSync(cursor);
+    if (stat.isSymbolicLink()) {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `Symlink segment rejected in attachment path: ${segment}`,
+      );
+    }
+  }
+  const realFile = fs.realpathSync(targetFile);
+  const rootPrefix = realRoot.endsWith(path.sep)
+    ? realRoot
+    : `${realRoot}${path.sep}`;
+  if (!realFile.startsWith(rootPrefix)) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      "Attachment realpath escaped thread .attachments directory",
+    );
+  }
+}
+
+export function prepareHostReadAttachments(
+  attachments: readonly ThreadAttachment[] | undefined,
+  attachmentsRoot: string | null,
+): HostReadAttachmentBundle {
+  if (!attachments || attachments.length === 0) {
+    return { inlinedTextBlocks: [], binaryAttachments: [] };
+  }
+  if (attachments.length > MAX_HOST_ATTACHMENTS_PER_TURN) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      `Too many attachments (${attachments.length} > ${MAX_HOST_ATTACHMENTS_PER_TURN})`,
+    );
+  }
+  if (!attachmentsRoot || !fs.existsSync(attachmentsRoot)) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      "Thread .attachments directory is missing or unavailable",
+    );
+  }
+
+  const inlinedTextBlocks: string[] = [];
+  const binaryAttachments: HostReadBinaryAttachment[] = [];
+
+  for (const att of attachments) {
+    const rawPath = att.path;
+    if (
+      typeof rawPath !== "string" ||
+      !rawPath.trim() ||
+      rawPath.includes("\0")
+    ) {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `Attachment '${att.name}' is missing a valid path`,
+      );
+    }
+
+    assertNoSymlinkSegmentsWithin(attachmentsRoot, rawPath);
+    const realFile = fs.realpathSync(rawPath);
+    const stat = fs.lstatSync(realFile);
+    if (!stat.isFile()) {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `Attachment '${att.name}' is not a regular file`,
+      );
+    }
+    if (stat.size > MAX_HOST_ATTACHMENT_BYTES) {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `Attachment '${att.name}' exceeds ${MAX_HOST_ATTACHMENT_BYTES} bytes`,
+      );
+    }
+
+    const ext = path.extname(att.name || realFile).toLowerCase();
+    const mimeType = (
+      att.mimeType?.trim().toLowerCase() ||
+      EXT_TO_ATTACHMENT_MIME[ext] ||
+      ""
+    ).split(";")[0]!.trim();
+
+    const buf = fs.readFileSync(realFile);
+    if (TEXT_ATTACHMENT_MIMES.has(mimeType)) {
+      const truncated = buf.length > MAX_HOST_INLINE_TEXT_BYTES;
+      const body = (
+        truncated ? buf.subarray(0, MAX_HOST_INLINE_TEXT_BYTES) : buf
+      ).toString("utf8");
+      const suffix = truncated ? "\n...[truncated to 64 KiB]" : "";
+      inlinedTextBlocks.push(
+        `<attached_file name="${escapeXmlAttr(att.name)}" mimeType="${escapeXmlAttr(mimeType)}">\n${body}${suffix}\n</attached_file>`,
+      );
+    } else if (IMAGE_ATTACHMENT_MIMES.has(mimeType)) {
+      binaryAttachments.push({
+        kind: "image",
+        id: att.id,
+        name: att.name,
+        mimeType,
+        path: realFile,
+        base64: buf.toString("base64"),
+        byteLen: buf.length,
+      });
+    } else if (mimeType === "application/pdf") {
+      binaryAttachments.push({
+        kind: "document",
+        id: att.id,
+        name: att.name,
+        mimeType,
+        path: realFile,
+        base64: buf.toString("base64"),
+        byteLen: buf.length,
+      });
+    } else {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `Unsupported attachment MIME type '${mimeType || "unknown"}' for '${att.name}'`,
+      );
+    }
+  }
+
+  return { inlinedTextBlocks, binaryAttachments };
+}
+
+export function appendHostInlinedAttachmentsToPrompt(
+  prompt: string,
+  bundle: HostReadAttachmentBundle,
+  options: { readonly includeBinaryMetadataForDocuments?: boolean } = {},
+): string {
+  const extraBlocks = [...bundle.inlinedTextBlocks];
+  if (options.includeBinaryMetadataForDocuments) {
+    for (const bin of bundle.binaryAttachments) {
+      if (bin.kind === "document") {
+        extraBlocks.push(
+          `<attached_file name="${escapeXmlAttr(bin.name)}" mimeType="${escapeXmlAttr(bin.mimeType)}" bytes="${bin.byteLen}">PDF document attached (${bin.byteLen} bytes, verified on host).</attached_file>`,
+        );
+      }
+    }
+  }
+  if (extraBlocks.length === 0) return prompt;
+  const joined = extraBlocks.join("\n\n");
+  return prompt.trim() ? `${prompt}\n\n${joined}` : joined;
+}
 
 function makeDriverError(
   code: CodexDriverErrorCode,
@@ -536,6 +818,7 @@ export class CodexDriver implements ProviderDriver {
   readonly #requestTimeoutMs: number;
   readonly #probeTimeoutMs: number;
   readonly #allowUnverifiedVersion: boolean;
+  #latestUsageSnapshot: ProviderUsageSnapshot | null = null;
 
   constructor(options: CodexDriverOptions = {}) {
     this.capabilities = {
@@ -566,6 +849,10 @@ export class CodexDriver implements ProviderDriver {
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
     this.#allowUnverifiedVersion = options.allowUnverifiedVersion ?? false;
+  }
+
+  getUsageSnapshot(): ProviderUsageSnapshot | null {
+    return this.#latestUsageSnapshot;
   }
 
   async probe(
@@ -1096,6 +1383,98 @@ export class CodexDriver implements ProviderDriver {
                   : null;
             if (resetsAtSec !== null && Number.isFinite(resetsAtSec)) {
               latestRateLimitResetAt = new Date(resetsAtSec * 1000).toISOString();
+            }
+
+            const windows: ProviderUsageWindow[] = [];
+            const buildWindow = (
+              id: string,
+              label: string,
+              win: Record<string, unknown>,
+            ) => {
+              const usedPercent =
+                typeof win["usedPercent"] === "number" && Number.isFinite(win["usedPercent"])
+                  ? win["usedPercent"]
+                  : null;
+              const mins =
+                typeof win["windowDurationMins"] === "number" &&
+                Number.isFinite(win["windowDurationMins"])
+                  ? win["windowDurationMins"]
+                  : null;
+              const resetSec =
+                typeof win["resetsAt"] === "number" && Number.isFinite(win["resetsAt"])
+                  ? win["resetsAt"]
+                  : null;
+              if (usedPercent !== null || resetSec !== null || mins !== null) {
+                windows.push({
+                  id,
+                  label,
+                  window: mins !== null ? `${mins}m` : id,
+                  remainingFraction:
+                    usedPercent !== null
+                      ? Math.max(0, Math.min(1, (100 - usedPercent) / 100))
+                      : null,
+                  usedPercent,
+                  resetAt:
+                    resetSec !== null
+                      ? new Date(resetSec * 1000).toISOString()
+                      : null,
+                });
+              }
+            };
+            buildWindow("primary", "Primary window", primary);
+            buildWindow("secondary", "Secondary window", secondary);
+
+            const maxUsedPercent = windows.reduce<number | null>((acc, w) => {
+              if (w.usedPercent === null) return acc;
+              return acc === null ? w.usedPercent : Math.max(acc, w.usedPercent);
+            }, null);
+            const reachedType =
+              typeof rateLimits["rateLimitReachedType"] === "string" &&
+              rateLimits["rateLimitReachedType"].trim()
+                ? rateLimits["rateLimitReachedType"].trim()
+                : typeof rateLimits["limitId"] === "string" &&
+                    rateLimits["limitId"].trim()
+                  ? rateLimits["limitId"].trim()
+                  : null;
+            const limitStatus: "allowed" | "allowed_warning" | "rejected" =
+              typeof rateLimits["rateLimitReachedType"] === "string" &&
+              rateLimits["rateLimitReachedType"].trim()
+                ? "rejected"
+                : maxUsedPercent !== null && maxUsedPercent >= 100
+                  ? "rejected"
+                  : maxUsedPercent !== null && maxUsedPercent >= 90
+                    ? "allowed_warning"
+                    : "allowed";
+
+            this.#latestUsageSnapshot = {
+              providerId: "codex",
+              status:
+                limitStatus === "rejected"
+                  ? "rate_limited"
+                  : limitStatus === "allowed_warning"
+                    ? "warning"
+                    : "ok",
+              windows,
+              note: reachedType,
+              updatedAt: new Date().toISOString(),
+            };
+
+            if (
+              limitStatus === "allowed_warning" ||
+              limitStatus === "rejected"
+            ) {
+              emit({
+                type: "rate_limit_updated",
+                ...(activeTurn ? { turnId: activeTurn.localTurnId } : {}),
+                providerId: "codex",
+                status: limitStatus,
+                rateLimitResetAt: latestRateLimitResetAt,
+                utilization:
+                  maxUsedPercent !== null
+                    ? Math.max(0, Math.min(1, maxUsedPercent / 100))
+                    : null,
+                limitLabel: reachedType,
+              });
             }
             return;
           }
@@ -1640,6 +2019,33 @@ export class CodexDriver implements ProviderDriver {
             effectivePrompt = `[Resumed conversation context]\n${pendingFallbackHistorySummary}\n\n[Current message]\n${effectivePrompt}`;
           }
 
+          const attachmentsRoot = resolveThreadAttachmentsRoot({
+            appDataDir: params.appDataDir,
+            threadId: params.threadId,
+            cwd: params.cwd,
+            environmentKind: params.environmentKind,
+          });
+          const attachmentBundle = prepareHostReadAttachments(
+            input.attachments,
+            attachmentsRoot,
+          );
+          effectivePrompt = appendHostInlinedAttachmentsToPrompt(
+            effectivePrompt,
+            attachmentBundle,
+            { includeBinaryMetadataForDocuments: true },
+          );
+          const turnInputItems: Array<Record<string, unknown>> = [
+            { type: "text", text: effectivePrompt },
+          ];
+          for (const bin of attachmentBundle.binaryAttachments) {
+            if (bin.kind === "image") {
+              turnInputItems.push({
+                type: "image",
+                url: `data:${bin.mimeType};base64,${bin.base64}`,
+              });
+            }
+          }
+
           let resp: { turn: { id: string } };
           try {
             resp = await sendRequest<{ turn: { id: string } }>("turn/start", {
@@ -1649,7 +2055,7 @@ export class CodexDriver implements ProviderDriver {
               sandboxPolicy: profileSettings.cwdForPolicy(params.cwd),
               ...(input.model !== undefined ? { model: input.model } : {}),
               ...(input.effort !== undefined ? { effort: input.effort } : {}),
-              input: [{ type: "text", text: effectivePrompt }],
+              input: turnInputItems,
             });
             pendingFallbackHistorySummary = null;
           } catch (err) {

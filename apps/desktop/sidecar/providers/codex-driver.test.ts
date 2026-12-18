@@ -674,7 +674,7 @@ rl.on("line", (line) => {
     const prodDefaultRegistry = new ProviderRegistry();
     assert.deepEqual(
       prodDefaultRegistry.listCapabilities().map((c) => c.id).sort(),
-      ["agy", "codex", "gemini"],
+      ["agy", "claude", "codex", "gemini"],
     );
     assert.equal(prodDefaultRegistry.getDriver("fake"), undefined);
     assert.equal(prodDefaultRegistry.getDefaultProviderId(), "codex");
@@ -724,7 +724,7 @@ rl.on("line", (line) => {
       const caps = registry.listCapabilities();
       assert.deepEqual(
         caps.map((c) => c.id).sort(),
-        ["agy", "codex", "fake", "gemini"],
+        ["agy", "claude", "codex", "fake", "gemini"],
       );
       const probed = await registry.probeAll(binDir);
       assert.equal(probed["fake"]?.available, true);
@@ -1011,6 +1011,128 @@ rl.on("line", (line) => {
       }
     } finally {
       await store.close();
+    }
+  });
+
+  it("emits rate_limit_updated + caches getUsageSnapshot and inlines host-read attachments in business mode", async () => {
+    const base = makeTempDir("oe-codex-rl-att-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const scratchCwd = path.join(appDataDir, "scratch", "th-codex-att");
+    const attachDir = path.join(scratchCwd, ".attachments");
+    const outsideFile = path.join(base, "outside.txt");
+    const capturePath = path.join(base, "cap.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(attachDir, { recursive: true });
+    fs.writeFileSync(outsideFile, "secret");
+
+    const mdFile = path.join(attachDir, "brief.md");
+    const imgFile = path.join(attachDir, "shot.png");
+    fs.writeFileSync(mdFile, "Hello attachment");
+    fs.writeFileSync(imgFile, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const inputs = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "c-att-th" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    inputs.push(msg.params.input);
+    fs.writeFileSync(capturePath, JSON.stringify(inputs));
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "c-att-t1" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "account/rateLimits/updated",
+      params: {
+        rateLimits: {
+          limitId: "codex_5h",
+          primary: { usedPercent: 94, resetsAt: 1800000000, windowDurationMins: 300 },
+          secondary: { usedPercent: 20, resetsAt: 1800500000, windowDurationMins: 10080 }
+        }
+      }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "turn/completed",
+      params: { threadId: "c-att-th", turn: { id: "c-att-t1", status: "completed", error: null } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "no-codex") });
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-att",
+        threadId: "th-codex-att",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      await assert.rejects(
+        () =>
+          handle.sendTurn({
+            turnId: "t-bad",
+            prompt: "Leak",
+            attachments: [{ id: "bad", name: "outside.txt", mimeType: "text/plain", path: outsideFile }],
+            executionPolicy: {
+              capabilityProfile: "business",
+              workspaceAuthority: { read: "allow", internal_write: "allow", external_effect: "confirm", destructive: "confirm", admin: "confirm" },
+            },
+          }),
+        (err: unknown) => err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+      );
+
+      await handle.sendTurn({
+        turnId: "t-ok",
+        prompt: "Review these",
+        attachments: [
+          { id: "a1", name: "brief.md", mimeType: "text/markdown", path: mdFile },
+          { id: "a2", name: "shot.png", mimeType: "image/png", path: imgFile },
+        ],
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: { read: "allow", internal_write: "allow", external_effect: "confirm", destructive: "confirm", admin: "confirm" },
+        },
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      const capturedInputs = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<Array<{ type: string; text?: string; url?: string }>>;
+      assert.ok(capturedInputs[0]?.[0]?.text?.includes('<attached_file name="brief.md"'));
+      assert.ok(capturedInputs[0]?.[0]?.text?.includes("Hello attachment"));
+      assert.equal(capturedInputs[0]?.[1]?.type, "image");
+      assert.ok(capturedInputs[0]?.[1]?.url?.startsWith("data:image/png;base64,"));
+
+      assert.ok(
+        events.some(
+          (e) =>
+            e.type === "rate_limit_updated" &&
+            e.providerId === "codex" &&
+            e.status === "allowed_warning" &&
+            e.limitLabel === "codex_5h",
+        ),
+      );
+      const snap = driver.getUsageSnapshot();
+      assert.equal(snap?.providerId, "codex");
+      assert.equal(snap?.status, "warning");
+      assert.equal(snap?.windows.length, 2);
+      assert.equal(snap?.windows[0]?.usedPercent, 94);
+    } finally {
+      await handle.close();
     }
   });
 });

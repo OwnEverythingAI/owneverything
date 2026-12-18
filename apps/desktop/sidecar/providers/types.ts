@@ -61,6 +61,23 @@ export type DriverErrorCode =
   | "PROTOCOL_ERROR"
   | "PROCESS_EXITED";
 
+export interface ProviderUsageWindow {
+  readonly id: string;
+  readonly label: string;
+  readonly window: string;
+  readonly remainingFraction: number | null;
+  readonly usedPercent: number | null;
+  readonly resetAt: string | null;
+}
+
+export interface ProviderUsageSnapshot {
+  readonly providerId: string;
+  readonly status: "ok" | "warning" | "rate_limited" | "unavailable";
+  readonly windows: readonly ProviderUsageWindow[];
+  readonly note?: string | null;
+  readonly updatedAt: string;
+}
+
 export interface DriverHealth {
   readonly available: boolean;
   readonly version: string | null;
@@ -154,6 +171,15 @@ export type DriverSessionEvent =
       readonly providerVersion?: string | null;
     }
   | {
+      readonly type: "rate_limit_updated";
+      readonly turnId?: string;
+      readonly providerId: string;
+      readonly status: "allowed" | "allowed_warning" | "rejected";
+      readonly rateLimitResetAt: string | null;
+      readonly utilization?: number | null;
+      readonly limitLabel?: string | null;
+    }
+  | {
       readonly type: "process_exited";
       readonly code: number | null;
       readonly signal: string | null;
@@ -175,6 +201,7 @@ export interface ProviderSessionHandle {
 export interface ProviderDriver {
   readonly capabilities: DriverCapabilities;
   probe(resolvedPath: string, overridePath?: string): Promise<DriverHealth>;
+  getUsageSnapshot?(): ProviderUsageSnapshot | null;
   startOrResumeSession(
     params: StartDriverSessionParams,
     emit: (event: DriverSessionEvent) => void,

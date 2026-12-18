@@ -1,4 +1,8 @@
 import type { ProcessLedger } from "../process-ledger.ts";
+import {
+  ClaudeCodeDriver,
+  type ClaudeDriverOptions,
+} from "./claude-driver.ts";
 import { CodexDriver, type CodexDriverOptions } from "./codex-driver.ts";
 import { FakeDriver, type FakeDriverOptions } from "./fake-driver.ts";
 import {
@@ -19,6 +23,7 @@ export interface ProviderRegistryOptions {
   readonly codexOptions?: CodexDriverOptions;
   readonly agyOptions?: Omit<GeminiAcpDriverOptions, "kind">;
   readonly geminiOptions?: Omit<GeminiAcpDriverOptions, "kind">;
+  readonly claudeOptions?: ClaudeDriverOptions;
   readonly processLedger?: ProcessLedger;
   readonly sessionPool?: SessionPool;
   readonly extraDrivers?: readonly ProviderDriver[];
@@ -52,6 +57,12 @@ export class ProviderRegistry {
       kind: "gemini",
     });
     this.#drivers.set(gemini.capabilities.id, gemini);
+
+    const claude = new ClaudeCodeDriver({
+      ...sharedDeps,
+      ...options.claudeOptions,
+    });
+    this.#drivers.set(claude.capabilities.id, claude);
 
     const fakeEnvEnabled =
       process.env["OWNEVERYTHING_PACKAGED"] !== "1" &&
