@@ -355,26 +355,61 @@ function extractConfigIncludePaths(
     }
 
     if (trimmed.startsWith("[")) {
-      const header = splitConfigSectionHeader(trimmed);
-      if (header.malformedIncludeHeader) {
-        if (strict) failStrict("malformed include section header");
-        inIncludeSection = false;
-        prevLineContinued = lineContinued;
-        continue;
-      }
-      if (header.isHeader) {
+      let segment = trimmed;
+      let chainedSections = 0;
+      while (segment.startsWith("[")) {
+        const header = splitConfigSectionHeader(segment);
+        if (header.malformedIncludeHeader) {
+          if (strict) failStrict("malformed include section header");
+          inIncludeSection = false;
+          segment = "";
+          break;
+        }
+        if (!header.isHeader) {
+          break;
+        }
+        chainedSections += 1;
         inIncludeSection = header.isIncludeSection;
+        const rem = header.remainder;
+        if (!rem || rem.startsWith("#") || rem.startsWith(";")) {
+          segment = "";
+          break;
+        }
+        if (rem.startsWith("[")) {
+          if (strict) {
+            failStrict("chained section headers on single line");
+          }
+          segment = rem;
+          continue;
+        }
+        if (strict && /\[\s*(?:include|includeIf)\b/i.test(rem)) {
+          failStrict("ambiguous include section token on single line");
+        }
         if (inIncludeSection) {
-          if (lineContinued) {
-            if (strict) failStrict("line continuation in include section");
+          if (lineContinued && strict) {
+            failStrict("line continuation in include section");
           }
-          if (header.remainder) {
-            parseIncludeEntry(header.remainder);
-          }
+          parseIncludeEntry(rem);
+        }
+        segment = "";
+        break;
+      }
+      if (chainedSections > 0) {
+        if (inIncludeSection && lineContinued && strict) {
+          failStrict("line continuation in include section");
         }
         prevLineContinued = lineContinued;
         continue;
       }
+    }
+
+    if (
+      strict &&
+      !inIncludeSection &&
+      (/^(?:include|includeIf)\./i.test(trimmed) ||
+        /\[\s*(?:include|includeIf)\b/i.test(trimmed))
+    ) {
+      failStrict("ambiguous include directive outside include section");
     }
 
     if (inIncludeSection) {

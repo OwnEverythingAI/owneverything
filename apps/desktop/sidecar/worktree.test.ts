@@ -480,6 +480,9 @@ describe("worktree & repository containment", () => {
       `\n[include] path = ${outsideShared}\n`,
       `\n[includeIf "gitdir:${evilIncludeRepo}"] path = ${outsideShared}\n`,
       `\n[include]\n\tpath = "${outsideShared}" # shared settings\n`,
+      `\n[core] [include] path = ${outsideShared}\n`,
+      `\n[core] bare = false [include] path = ${outsideShared}\n`,
+      `\ninclude.path = ${outsideShared}\n`,
       `\n[include]\n\tpath = \\\n\t${outsideShared}\n`,
       '\n[include]\n\tpath = "unclosed-quote\n',
     ]) {
