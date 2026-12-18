@@ -675,7 +675,7 @@ rl.on("line", (line) => {
     const prodDefaultRegistry = new ProviderRegistry();
     assert.deepEqual(
       prodDefaultRegistry.listCapabilities().map((c) => c.id).sort(),
-      ["agy", "claude", "codex", "gemini"],
+      ["agy", "byok", "claude", "codex", "gemini"],
     );
     assert.equal(prodDefaultRegistry.getDriver("fake"), undefined);
     assert.equal(prodDefaultRegistry.getDefaultProviderId(), "codex");
@@ -725,7 +725,7 @@ rl.on("line", (line) => {
       const caps = registry.listCapabilities();
       assert.deepEqual(
         caps.map((c) => c.id).sort(),
-        ["agy", "claude", "codex", "fake", "gemini"],
+        ["agy", "byok", "claude", "codex", "fake", "gemini"],
       );
       const probed = await registry.probeAll(binDir);
       assert.equal(probed["fake"]?.available, true);

@@ -1,4 +1,5 @@
 import type { ProcessLedger } from "../process-ledger.ts";
+import { ByokApiDriver, type ByokDriverOptions } from "./byok-driver.ts";
 import {
   ClaudeCodeDriver,
   type ClaudeDriverOptions,
@@ -11,6 +12,7 @@ import {
 } from "./gemini-acp-driver.ts";
 import type { SessionPool } from "./session-pool.ts";
 import type {
+  ByokProviderId,
   DriverCapabilities,
   DriverHealth,
   ProviderDriver,
@@ -24,6 +26,7 @@ export interface ProviderRegistryOptions {
   readonly agyOptions?: Omit<GeminiAcpDriverOptions, "kind">;
   readonly geminiOptions?: Omit<GeminiAcpDriverOptions, "kind">;
   readonly claudeOptions?: ClaudeDriverOptions;
+  readonly byokOptions?: ByokDriverOptions;
   readonly processLedger?: ProcessLedger;
   readonly sessionPool?: SessionPool;
   readonly extraDrivers?: readonly ProviderDriver[];
@@ -31,6 +34,7 @@ export interface ProviderRegistryOptions {
 
 export class ProviderRegistry {
   readonly #drivers = new Map<string, ProviderDriver>();
+  readonly #byokDriver: ByokApiDriver;
 
   constructor(options: ProviderRegistryOptions = {}) {
     const sharedDeps = {
@@ -64,6 +68,13 @@ export class ProviderRegistry {
     });
     this.#drivers.set(claude.capabilities.id, claude);
 
+    const byok = new ByokApiDriver({
+      ...(options.sessionPool ? { sessionPool: options.sessionPool } : {}),
+      ...options.byokOptions,
+    });
+    this.#byokDriver = byok;
+    this.#drivers.set(byok.capabilities.id, byok);
+
     const fakeEnvEnabled =
       process.env["OWNEVERYTHING_PACKAGED"] !== "1" &&
       process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"] === "1";
@@ -95,6 +106,16 @@ export class ProviderRegistry {
 
   getDriver(providerId: string): ProviderDriver | undefined {
     return this.#drivers.get(providerId);
+  }
+
+  getByokDriver(): ByokApiDriver {
+    return this.#byokDriver;
+  }
+
+  setByokCredentials(
+    creds: Partial<Record<ByokProviderId, string | null | undefined>>,
+  ): void {
+    this.#byokDriver.setCredentials(creds);
   }
 
   listDrivers(): ProviderDriver[] {
