@@ -286,8 +286,8 @@ export const desktopIpc = {
     );
   },
 
-  cancelOAuthPairing(flowId?: string): Promise<void> {
-    return invokeDesktop<void>("desktop_cancel_oauth_pairing", { flowId });
+  cancelOAuthPairing(flowId?: string): Promise<boolean> {
+    return invokeDesktop<boolean>("desktop_cancel_oauth_pairing", { flowId });
   },
 
   listGrantedFolders(): Promise<string[]> {

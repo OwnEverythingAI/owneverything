@@ -298,7 +298,7 @@ export interface CockpitTransport {
   startOAuthPairing?: (
     input: StartOAuthPairingInput,
   ) => Promise<OAuthPairingStartResult>;
-  cancelOAuthPairing?: (flowId?: string) => Promise<void>;
+  cancelOAuthPairing?: (flowId?: string) => Promise<boolean | void>;
   openExternalUrl(url: string): Promise<void>;
   listGrantedFolders(): Promise<string[]>;
   addGrantedFolder(folderPath: string): Promise<string[]>;
@@ -3410,21 +3410,37 @@ export function createCockpitStore(
     },
 
     async cancelOAuthPairing(): Promise<void> {
-      const flowId = state.oauthFlow?.flowId;
+      const current = state.oauthFlow;
+      const flowId = current?.flowId;
+      if (current?.status === "exchanging" && transport.cancelOAuthPairing) {
+        const cancelled = await transport
+          .cancelOAuthPairing(flowId)
+          .catch(() => true);
+        if (cancelled === false) {
+          // Commit point already claimed the flow in Rust; keep UI in exchanging
+          // until the imminent `completed` (or `error`) event arrives.
+          return;
+        }
+      } else if (transport.cancelOAuthPairing) {
+        oauthStartInFlight = false;
+        oauthGeneration += 1;
+        setState((prev) =>
+          prev.oauthFlow ? { ...prev, oauthFlow: null } : prev,
+        );
+        await transport.cancelOAuthPairing(flowId).catch(() => {});
+        return;
+      }
       oauthStartInFlight = false;
       oauthGeneration += 1;
       setState((prev) => (prev.oauthFlow ? { ...prev, oauthFlow: null } : prev));
-      if (transport.cancelOAuthPairing) {
-        await transport.cancelOAuthPairing(flowId).catch(() => {});
-      }
     },
 
     async applyOAuthPairingState(
       event: OAuthPairingStateEvent,
     ): Promise<void> {
       const current = state.oauthFlow;
-      if (!current) return;
-      if (current.flowId && current.flowId !== event.flowId) {
+      if (!current && event.status !== "completed") return;
+      if (current?.flowId && current.flowId !== event.flowId) {
         return;
       }
 
@@ -3449,7 +3465,7 @@ export function createCockpitStore(
       }
 
       if (event.status === "cancelled") {
-        if (current.status === "preparing" && !current.flowId) {
+        if (current?.status === "preparing" && !current.flowId) {
           return;
         }
         oauthStartInFlight = false;

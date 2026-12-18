@@ -799,7 +799,7 @@ export function mcpOAuthAuthorizeHandlers(
           "X-Frame-Options": "DENY",
           "Content-Security-Policy":
             "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
-          "Referrer-Policy": "no-referrer",
+          "Referrer-Policy": "same-origin",
           "Set-Cookie": `${CSRF_COOKIE_NAME}=${csrf}; HttpOnly; SameSite=Lax; Path=/api/mcp/oauth/authorize; Max-Age=600${secureFlag}`,
           ...noStore,
         },

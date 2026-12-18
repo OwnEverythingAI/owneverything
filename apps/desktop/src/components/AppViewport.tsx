@@ -248,6 +248,7 @@ export function AppViewport({
                 <button
                   type="button"
                   className="btn"
+                  disabled={oauthFlow.status === "exchanging"}
                   onClick={() =>
                     onPasteTokenManually(oauthFlow.baseUrl, oauthFlow.name)
                   }
@@ -257,6 +258,7 @@ export function AppViewport({
                 <button
                   type="button"
                   className="btn"
+                  disabled={oauthFlow.status === "exchanging"}
                   onClick={onCancelOAuth}
                 >
                   Cancel

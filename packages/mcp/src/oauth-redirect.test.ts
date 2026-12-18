@@ -206,11 +206,38 @@ test("desktop_session scope requires loopback redirect, shows explicit consent, 
     consentRes.headers.get("content-security-policy") ?? "",
     /frame-ancestors 'none'/,
   );
+  // Referrer-Policy must be same-origin (not no-referrer) so browsers send the
+  // workspace Origin header on standard HTML form POST rather than Origin: null.
+  assert.equal(consentRes.headers.get("referrer-policy"), "same-origin");
   const consentHtml = await consentRes.text();
   assert.match(consentHtml, /Authorize Desktop Sign-In/);
   assert.match(consentHtml, /Desktop WebView session/);
   const csrfCookie = consentRes.headers.get("set-cookie")!.split(";")[0]!;
   const csrfValue = csrfCookie.split("=")[1]!;
+
+  // Origin: null is still rejected with 403 while same-origin POST succeeds.
+  const nullOriginRes = await authorize.POST({
+    request: new Request(`${baseURL}/api/mcp/oauth/authorize`, {
+      method: "POST",
+      headers: {
+        origin: "null",
+        cookie: csrfCookie,
+        "content-type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        csrf: csrfValue,
+        decision: "approve",
+        response_type: "code",
+        client_id: "client_desktop",
+        redirect_uri: "http://127.0.0.1:45555/oauth/callback",
+        code_challenge: codeChallenge,
+        code_challenge_method: "S256",
+        state: "st_1",
+        scope: "mcp desktop_session",
+      }).toString(),
+    }),
+  });
+  assert.equal(nullOriginRes.status, 403);
 
   // 4. Approving desktop_session + passing desktop_handoff_challenge returns desktop_handoff_token
   const approveRes = await authorize.POST({

@@ -3252,6 +3252,57 @@ describe("cockpitStore", () => {
       assert.equal(store.getSnapshot().oauthFlow, null);
       assert.deepEqual(cancelCalls, ["flow_1"]);
 
+      // Regression: if Cancel races with Rust's atomic commit point during exchanging
+      // and Rust returns false, frontend retains exchanging until `completed` arrives.
+      const committedWs: WorkspaceSummary = {
+        id: "ws_committed",
+        name: "Commit",
+        baseUrl: "https://commit.example.com",
+        hasToken: true,
+        connected: true,
+        lastSyncAt: null,
+        lastError: null,
+      };
+      const storeCommitRace = createCockpitStore(
+        makeMockTransport(
+          async (method) => {
+            if (method === "connection.list") return { connections: [] };
+            if (method === "thread.list") return { threads: [] };
+            return {};
+          },
+          {
+            listWorkspaces: async () => [committedWs],
+            setInlineWorkspaceView: async () => {},
+            startOAuthPairing: async (input) => ({
+              flowId: "flow_commit",
+              baseUrl: input.baseUrl,
+            }),
+            cancelOAuthPairing: async () => false,
+          },
+        ),
+      );
+      try {
+        storeCommitRace.beginOAuthPairing("https://commit.example.com", "Commit");
+        await storeCommitRace.launchOAuthPairing(bounds);
+        await storeCommitRace.applyOAuthPairingState({
+          status: "exchanging",
+          flowId: "flow_commit",
+          baseUrl: "https://commit.example.com",
+        });
+        await storeCommitRace.cancelOAuthPairing();
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow?.status, "exchanging");
+        await storeCommitRace.applyOAuthPairingState({
+          status: "completed",
+          flowId: "flow_commit",
+          baseUrl: "https://commit.example.com",
+          workspace: committedWs,
+        });
+        assert.equal(storeCommitRace.getSnapshot().oauthFlow, null);
+        assert.equal(storeCommitRace.getSnapshot().activeWorkspaceId, "ws_committed");
+      } finally {
+        storeCommitRace._disposeTimers();
+      }
+
       // Starting a new OAuth flow while one is active cancels the prior flow cleanly.
       store.beginOAuthPairing("https://first.example.com", "First");
       await store.launchOAuthPairing(bounds);
