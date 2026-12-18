@@ -17,6 +17,7 @@
         "agents.managed.validationFinish",
         "agents.operations.get",
         "agents.paired.claimRun",
+        "agents.paired.renewRunLease",
         "agents.paired.reportRun",
         "agents.profile.get",
         "agents.profile.list",
@@ -131,6 +132,7 @@
         "automations.schedule.dispatch",
         "automations.schedule.list",
         "automations.schedule.pause",
+        "automations.schedule.renewPairedLease",
         "automations.schedule.reportPaired",
         "automations.schedule.resume",
         "automations.schedule.runs",
@@ -1237,6 +1239,7 @@
         "workspace.externalTool.list",
         "workspace.externalTool.status",
         "workspace.member.list",
+        "workspace.member.whoami",
         "workspace.notification.acknowledge",
         "workspace.notification.acknowledgeAll",
         "workspace.notification.count",
@@ -3856,6 +3859,56 @@
         },
         "required": [
           "claim"
+        ],
+        "type": "object"
+      },
+      "permission": "agents:paired"
+    },
+    "agents.paired.renewRunLease": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseSeconds": {
+            "default": 300,
+            "maximum": 3600,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "leaseToken": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "runId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseToken",
+          "runId"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "runId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseExpiresAt",
+          "runId"
         ],
         "type": "object"
       },
@@ -14110,6 +14163,60 @@
         "type": "object"
       },
       "permission": "configuration:publish"
+    },
+    "automations.schedule.renewPairedLease": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseSeconds": {
+            "default": 300,
+            "maximum": 3600,
+            "minimum": 10,
+            "type": "integer"
+          },
+          "leaseToken": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "runId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
+          "scheduleRunId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseToken"
+        ],
+        "type": "object"
+      },
+      "mutation": true,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "leaseExpiresAt": {
+            "type": "string"
+          },
+          "scheduleRunId": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "leaseExpiresAt",
+          "scheduleRunId"
+        ],
+        "type": "object"
+      },
+      "permission": "automations:paired"
     },
     "automations.schedule.reportPaired": {
       "input": {
@@ -153956,6 +154063,49 @@
           "type": "object"
         },
         "type": "array"
+      },
+      "permission": "member:read"
+    },
+    "workspace.member.whoami": {
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {},
+        "type": "object"
+      },
+      "mutation": false,
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "memberId": {
+            "type": "string"
+          },
+          "organizationId": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "owner",
+              "editor",
+              "viewer"
+            ],
+            "type": "string"
+          },
+          "tokenId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "memberId",
+          "organizationId",
+          "role",
+          "tokenId"
+        ],
+        "type": "object"
       },
       "permission": "member:read"
     },
