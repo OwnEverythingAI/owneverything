@@ -1,0 +1,113 @@
+import type { ProcessLedger } from "../process-ledger.ts";
+import { CodexDriver, type CodexDriverOptions } from "./codex-driver.ts";
+import { FakeDriver, type FakeDriverOptions } from "./fake-driver.ts";
+import {
+  GeminiAcpDriver,
+  type GeminiAcpDriverOptions,
+} from "./gemini-acp-driver.ts";
+import type { SessionPool } from "./session-pool.ts";
+import type {
+  DriverCapabilities,
+  DriverHealth,
+  ProviderDriver,
+} from "./types.ts";
+
+export interface ProviderRegistryOptions {
+  readonly includeFakeDriver?: boolean;
+  readonly includeFake?: boolean;
+  readonly fakeOptions?: FakeDriverOptions;
+  readonly codexOptions?: CodexDriverOptions;
+  readonly agyOptions?: Omit<GeminiAcpDriverOptions, "kind">;
+  readonly geminiOptions?: Omit<GeminiAcpDriverOptions, "kind">;
+  readonly processLedger?: ProcessLedger;
+  readonly sessionPool?: SessionPool;
+  readonly extraDrivers?: readonly ProviderDriver[];
+}
+
+export class ProviderRegistry {
+  readonly #drivers = new Map<string, ProviderDriver>();
+
+  constructor(options: ProviderRegistryOptions = {}) {
+    const sharedDeps = {
+      ...(options.processLedger ? { processLedger: options.processLedger } : {}),
+      ...(options.sessionPool ? { sessionPool: options.sessionPool } : {}),
+    };
+
+    const codex = new CodexDriver({
+      ...sharedDeps,
+      ...options.codexOptions,
+    });
+    this.#drivers.set(codex.capabilities.id, codex);
+
+    const agy = new GeminiAcpDriver({
+      ...sharedDeps,
+      ...options.agyOptions,
+      kind: "agy",
+    });
+    this.#drivers.set(agy.capabilities.id, agy);
+
+    const gemini = new GeminiAcpDriver({
+      ...sharedDeps,
+      ...options.geminiOptions,
+      kind: "gemini",
+    });
+    this.#drivers.set(gemini.capabilities.id, gemini);
+
+    const fakeEnvEnabled =
+      process.env["OWNEVERYTHING_PACKAGED"] !== "1" &&
+      process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"] === "1";
+    const includeFake =
+      options.includeFakeDriver ?? options.includeFake ?? fakeEnvEnabled;
+
+    if (includeFake) {
+      const fake = new FakeDriver(options.fakeOptions);
+      this.#drivers.set(fake.capabilities.id, fake);
+    }
+
+    for (const driver of options.extraDrivers ?? []) {
+      this.#drivers.set(driver.capabilities.id, driver);
+    }
+  }
+
+  getDefaultProviderId(): string {
+    if (this.#drivers.has("codex")) return "codex";
+    if (this.#drivers.has("agy")) return "agy";
+    for (const id of this.#drivers.keys()) {
+      if (id !== "fake") return id;
+    }
+    return this.#drivers.keys().next().value ?? "codex";
+  }
+
+  registerDriver(driver: ProviderDriver): void {
+    this.#drivers.set(driver.capabilities.id, driver);
+  }
+
+  getDriver(providerId: string): ProviderDriver | undefined {
+    return this.#drivers.get(providerId);
+  }
+
+  listDrivers(): ProviderDriver[] {
+    return Array.from(this.#drivers.values());
+  }
+
+  getDriversMap(): Map<string, ProviderDriver> {
+    return new Map(this.#drivers);
+  }
+
+  listCapabilities(): DriverCapabilities[] {
+    return Array.from(this.#drivers.values()).map((d) => d.capabilities);
+  }
+
+  async probeAll(
+    resolvedPath: string,
+    overrides: Readonly<Record<string, string>> = {},
+  ): Promise<Record<string, DriverHealth>> {
+    const entries = await Promise.all(
+      Array.from(this.#drivers.entries()).map(async ([id, driver]) => {
+        const health = await driver.probe(resolvedPath, overrides[id]);
+        return [id, health] as const;
+      }),
+    );
+    return Object.fromEntries(entries);
+  }
+}

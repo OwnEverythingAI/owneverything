@@ -1,0 +1,2058 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http, { type Server } from "node:http";
+import type { Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { ThreadStore } from "../store/thread-store.ts";
+import { DEFAULT_WORKSPACE_AUTHORITY } from "../thread-host.ts";
+import type { ThreadEvent } from "../types.ts";
+import { WorkspaceConnectionRegistry } from "../workspace-connection.ts";
+import {
+  SemanticMcpGateway,
+  evaluateHardBlock,
+} from "./semantic-gateway.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+async function startMockWorkspaceServer(
+  options: {
+    readonly memberId?: string;
+    readonly catalogVersion?: () => string;
+    readonly onToolCall?: (
+      name: string,
+      args: Record<string, unknown>,
+      events: string[],
+    ) => unknown | Promise<unknown>;
+  } = {},
+) {
+  const sockets = new Set<Socket>();
+  const upstreamToolCalls: Array<{
+    name: string;
+    args: Record<string, unknown>;
+    toolsParam: string | null;
+  }> = [];
+  const events: string[] = [];
+
+  const allTools = [
+    {
+      name: "crm_deal_search",
+      description: "Search CRM deals",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "crm.deal.search",
+          riskTier: "read",
+          mutation: false,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "crm_deal_update",
+      description: "Update CRM deal",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "crm.deal.update",
+          riskTier: "internal_write",
+          mutation: true,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "crm_deal_delete",
+      description: "Delete CRM deal",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "crm.deal.delete",
+          riskTier: "destructive",
+          mutation: true,
+          destructive: true,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "ext_slack_post_message",
+      description: "Post a message to Slack",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "ext.slack.post_message",
+          riskTier: "external_effect",
+          mutation: true,
+          destructive: false,
+          external: true,
+        },
+      },
+    },
+    {
+      name: "workspace_externalTool_invoke",
+      description: "Invoke an external tool",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "workspace.externalTool.invoke",
+          riskTier: "external_effect",
+          mutation: true,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "workspace_approval_list",
+      description: "List workspace approvals",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "workspace.approval.list",
+          riskTier: "read",
+          mutation: false,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "workspace_approval_approve",
+      description: "Approve workspace approval",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "workspace.approval.approve",
+          riskTier: "external_effect",
+          mutation: true,
+          destructive: true,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "workspace_personalToken_issue",
+      description: "Issue personal token",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "workspace.personalToken.issue",
+          riskTier: "admin",
+          mutation: true,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "automations_schedule_list",
+      description: "List schedules",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "automations.schedule.list",
+          riskTier: "read",
+          mutation: false,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "automations_schedule_update",
+      description: "Update schedule",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "automations.schedule.update",
+          // Intentionally internal_write upstream to prove gateway elevates to admin + confirm
+          riskTier: "internal_write",
+          mutation: true,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+    {
+      name: "automations_automation_publish",
+      description: "Publish automation",
+      inputSchema: { type: "object", properties: {} },
+      _meta: {
+        "owneverything/action": {
+          canonicalName: "automations.automation.publish",
+          riskTier: "admin",
+          mutation: true,
+          destructive: false,
+          external: false,
+        },
+      },
+    },
+  ];
+
+  const hybridTools = [
+    { name: "actions_search", description: "Search", inputSchema: { type: "object" } },
+    { name: "actions_describe", description: "Describe", inputSchema: { type: "object" } },
+    { name: "actions_read", description: "Read", inputSchema: { type: "object" } },
+    { name: "actions_run", description: "Run", inputSchema: { type: "object" } },
+    { name: "actions_run_destructive", description: "Run destructive", inputSchema: { type: "object" } },
+    allTools[0]!,
+    allTools[1]!,
+    // Include a blocked tool in hybrid list to verify gateway strips it
+    allTools[6]!,
+  ];
+
+  let activeToken = "oe_user_gw_test";
+  let currentMemberId = options.memberId ?? "user-gw-1";
+
+  const server: Server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) {
+      chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+    }
+    const bodyText = Buffer.concat(chunks).toString("utf8");
+    const auth = String(req.headers.authorization ?? "");
+    if (auth !== `Bearer ${activeToken}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/api/actions") {
+      const body = JSON.parse(bodyText) as { action: string };
+      if (body.action === "workspace.member.list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: currentMemberId, name: "Gateway User", role: "owner" }],
+          }),
+        );
+        return;
+      }
+    }
+
+    if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+      const u = new URL(req.url, "http://127.0.0.1");
+      const toolsMode = u.searchParams.get("tools");
+      const rpc = JSON.parse(bodyText) as {
+        id: unknown;
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      const version = options.catalogVersion ? options.catalogVersion() : "v1";
+
+      if (rpc.method === "tools/list") {
+        const list = toolsMode === "all" ? allTools : hybridTools;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              tools: list,
+              _meta: { "owneverything/catalogVersion": version },
+            },
+          }),
+        );
+        return;
+      }
+
+      if (rpc.method === "tools/call") {
+        const toolName = rpc.params?.name ?? "";
+        const args = rpc.params?.arguments ?? {};
+        upstreamToolCalls.push({ name: toolName, args, toolsParam: toolsMode });
+        events.push(`upstream:${toolName}`);
+
+        if (toolName === "actions_search") {
+          const payload = {
+            total: 4,
+            returned: 4,
+            availableApps: ["crm", "workspace", "automations"],
+            actions: [
+              { name: "crm_deal_search", kind: "read", destructive: false, callVia: "actions_read", direct: true, description: "Search", requiredFields: [] },
+              { name: "workspace_approval_approve", kind: "write", destructive: true, callVia: "actions_run_destructive", direct: false, description: "Approve", requiredFields: [] },
+              { name: "workspace_personalToken_issue", kind: "write", destructive: true, callVia: "actions_run_destructive", direct: false, description: "Token", requiredFields: [] },
+              { name: "automations_schedule_update", kind: "write", destructive: false, callVia: "actions_run", direct: false, description: "Update", requiredFields: [] },
+            ],
+          };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(payload) }],
+                structuredContent: payload,
+              },
+            }),
+          );
+          return;
+        }
+
+        if (toolName === "actions_describe") {
+          const reqActions = Array.isArray(args["actions"])
+            ? (args["actions"] as string[])
+            : [];
+          const payload = {
+            actions: reqActions.map((a) => ({
+              name: a,
+              canonicalName: a.replaceAll("_", "."),
+              kind: "read",
+              destructive: false,
+              callVia: "actions_read",
+              description: "Desc",
+              inputSchema: { type: "object" },
+            })),
+          };
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify(payload) }],
+                structuredContent: payload,
+              },
+            }),
+          );
+          return;
+        }
+
+        const custom = options.onToolCall
+          ? await options.onToolCall(toolName, args, events)
+          : {
+              content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+              structuredContent: { ok: true },
+            };
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: custom }));
+        return;
+      }
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on("connection", (s) => {
+    sockets.add(s);
+    s.once("close", () => sockets.delete(s));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    upstreamToolCalls,
+    events,
+    setActiveToken: (token: string, memberId?: string) => {
+      activeToken = token;
+      if (memberId) currentMemberId = memberId;
+    },
+    close: async () => {
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+async function setupThreadFixture(
+  store: ThreadStore,
+  registry: WorkspaceConnectionRegistry,
+  baseUrl: string,
+  options: {
+    readonly threadId?: string;
+    readonly turnId?: string;
+    readonly token?: string;
+  } = {},
+) {
+  const conn = await registry.connectPaired({
+    id: "ws-main",
+    name: "Main Workspace",
+    baseUrl,
+    token: options.token ?? "oe_user_gw_test",
+    installationId: "inst-main",
+  });
+
+  const threadId = options.threadId ?? "th-1";
+  const turnId = options.turnId ?? "turn-1";
+
+  await store.createThread({
+    id: threadId,
+    title: "Gateway Thread",
+    workspaceConnectionId: conn.id,
+    executionPolicy: {
+      workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+      capabilityProfile: "business",
+    },
+    environmentKind: "workspace-only",
+    environmentConfig: {},
+    originKind: "user",
+    originRef: null,
+    connection: conn,
+  });
+
+  await store.acceptTurn({
+    threadId,
+    turnId,
+    userMessageId: `msg-${turnId}`,
+    text: "Run tool",
+    attachments: [],
+    providerSessionId: null,
+    principalKind: "human",
+    triggerKind: "user_message",
+  });
+
+  return { conn, threadId, turnId };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("SemanticMcpGateway", () => {
+  it("enforces Host, Origin, and timing-safe Bearer session auth (and Gate 3 revocation)", async () => {
+    const appDataDir = makeTempDir("oe-gw-auth-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const upstream = await startMockWorkspaceServer();
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      const { baseUrl, port } = await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+      );
+
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. Untrusted Host rejected with 403 using raw node:http request
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/mcp",
+            method: "POST",
+            headers: {
+              Host: "evil.example:80",
+              Authorization: `Bearer ${session.token}`,
+              "Content-Type": "application/json",
+            },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+      });
+      assert.equal(badHostStatus, 403);
+
+      // 2. Untrusted Origin rejected with 403
+      const badOriginRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Origin: "https://evil.example",
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(badOriginRes.status, 403);
+
+      // 3. Missing / wrong Bearer rejected with 401
+      const noAuthRes = await fetch(session.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(noAuthRes.status, 401);
+
+      const wrongAuthRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer oe_gw_wrong_token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(wrongAuthRes.status, 401);
+
+      // 4. Valid bearer + loopback Host succeeds
+      const okRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(okRes.status, 200);
+
+      // 5. Gate 3: Principal swap / token change immediately revokes gateway token -> 401
+      upstream.setActiveToken("oe_user_other_member", "user-gw-2");
+      const swappedConn = await registry.connectPaired({
+        id: "ws-main",
+        name: "Main Workspace",
+        baseUrl: upstream.baseUrl,
+        token: "oe_user_other_member",
+        installationId: "inst-main",
+      });
+      assert.equal(swappedConn.generation, 2);
+
+      const afterSwapRes = await fetch(`${baseUrl}/mcp/${session.sessionId}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      });
+      assert.equal(afterSwapRes.status, 401);
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
+
+  it("Gate 5: blocks approval mutations, security-admin actions, and unattended schedule mutations before upstream dispatch", async () => {
+    const appDataDir = makeTempDir("oe-gw-gate5-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const upstream = await startMockWorkspaceServer();
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+      );
+
+      const humanSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. tools/list strips blocked tools and strips _meta["owneverything/action"]
+      const listRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      });
+      const listJson = (await listRes.json()) as {
+        result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+      };
+      const toolNames = listJson.result.tools.map((t) => t.name);
+      assert.ok(toolNames.includes("actions_search"));
+      assert.ok(toolNames.includes("crm_deal_search"));
+      assert.equal(toolNames.includes("workspace_approval_approve"), false);
+      assert.equal(
+        listJson.result.tools.some((t) => Boolean(t._meta?.["owneverything/action"])),
+        false,
+      );
+
+      // 2. actions_search & actions_describe strip blocked actions
+      const searchRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "actions_search", arguments: {} },
+        }),
+      });
+      const searchJson = (await searchRes.json()) as {
+        result: { structuredContent: { actions: Array<{ name: string }> } };
+      };
+      const searchedNames = searchJson.result.structuredContent.actions.map((a) => a.name);
+      assert.ok(searchedNames.includes("crm_deal_search"));
+      assert.ok(searchedNames.includes("automations_schedule_update"));
+      assert.equal(searchedNames.includes("workspace_approval_approve"), false);
+      assert.equal(searchedNames.includes("workspace_personalToken_issue"), false);
+
+      const descRes = await fetch(humanSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${humanSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "actions_describe",
+            arguments: {
+              actions: ["crm_deal_search", "workspace.approval.approve"],
+            },
+          },
+        }),
+      });
+      const descJson = (await descRes.json()) as {
+        result: {
+          structuredContent: {
+            actions: Array<{ name: string }>;
+            notFound?: string[];
+          };
+        };
+      };
+      assert.equal(descJson.result.structuredContent.actions.length, 1);
+      assert.equal(descJson.result.structuredContent.actions[0]!.name, "crm_deal_search");
+      assert.deepEqual(descJson.result.structuredContent.notFound, [
+        "workspace.approval.approve",
+      ]);
+
+      const callsBeforeBlocks = upstream.upstreamToolCalls.length;
+
+      // 3. Hard-blocked calls across direct, actions_run, actions_run_destructive, and ., -, _ spellings
+      const blockedCalls = [
+        { name: "workspace_approval_approve", arguments: { retryKey: "rk-1", input: {} } },
+        { name: "actions_run", arguments: { action: "workspace.approval.approve", retryKey: "rk-2", input: {} } },
+        { name: "actions_run_destructive", arguments: { action: "workspace_approval_reject", retryKey: "rk-3", input: {} } },
+        { name: "actions_run_destructive", arguments: { action: "workspace-approval-batchApprove", retryKey: "rk-4", input: {} } },
+        { name: "actions_run", arguments: { action: "workspace.personalToken.issue", retryKey: "rk-5", input: {} } },
+        { name: "actions_run", arguments: { action: "workspace.app.configure", retryKey: "rk-6", input: {} } },
+        { name: "actions_run", arguments: { action: "external-apps.install", retryKey: "rk-7", input: {} } },
+        { name: "actions_run", arguments: { action: "team.invitation.create", retryKey: "rk-8", input: {} } },
+        { name: "actions_run", arguments: { action: "agents.paired.claimRun", retryKey: "rk-9", input: {} } },
+        { name: "actions_run", arguments: { action: "automations.schedule.claimPaired", retryKey: "rk-10", input: {} } },
+        // Uncatalogued action & uncatalogued externalTool.invoke must fail closed
+        { name: "nonexistent_tool", arguments: {} },
+        { name: "actions_run", arguments: { action: "unknown.secret.action", retryKey: "rk-11", input: {} } },
+        {
+          name: "workspace_externalTool_invoke",
+          arguments: { retryKey: "rk-12", input: { appSlug: "unknown", toolName: "do_thing" } },
+        },
+      ];
+
+      for (const call of blockedCalls) {
+        const res = await fetch(humanSession.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${humanSession.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `blk-${call.name}`,
+            method: "tools/call",
+            params: call,
+          }),
+        });
+        const body = (await res.json()) as { result: { isError?: boolean } };
+        assert.equal(
+          body.result.isError,
+          true,
+          `Expected ${JSON.stringify(call)} to be blocked`,
+        );
+      }
+      assert.equal(
+        upstream.upstreamToolCalls.length,
+        callsBeforeBlocks,
+        "Blocked & unknown actions must NEVER reach upstream POST /api/mcp",
+      );
+
+      // 4. Allowed read allowlist actions pass cleanly
+      for (const readAction of [
+        "workspace.approval.list",
+        "automations.schedule.list",
+      ]) {
+        const res = await fetch(humanSession.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${humanSession.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `ok-${readAction}`,
+            method: "tools/call",
+            params: { name: "actions_read", arguments: { action: readAction, input: {} } },
+          }),
+        });
+        const body = (await res.json()) as { result: { isError?: boolean } };
+        assert.notEqual(body.result.isError, true);
+      }
+
+      // 5. Unattended / automation session hard-blocks automations.schedule.* mutations & publish
+      const autoSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            admin: "allow", // Even if policy allowed admin, unattended hard-block wins!
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "automation",
+        triggerKind: "scheduled",
+      });
+
+      const autoCallsBefore = upstream.upstreamToolCalls.length;
+      for (const act of [
+        "automations.schedule.update",
+        "automations_schedule_create",
+        "automations.automation.publish",
+      ]) {
+        const res = await fetch(autoSession.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${autoSession.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `auto-${act}`,
+            method: "tools/call",
+            params: {
+              name: "actions_run",
+              arguments: { action: act, retryKey: "rk-auto", input: {} },
+            },
+          }),
+        });
+        const body = (await res.json()) as { result: { isError?: boolean } };
+        assert.equal(body.result.isError, true);
+      }
+      assert.equal(upstream.upstreamToolCalls.length, autoCallsBefore);
+
+      // Verify helper normalization directly
+      assert.equal(
+        evaluateHardBlock("WORKSPACE.APPROVAL.POLICY.GET", "human", "user_message").blocked,
+        false,
+      );
+      assert.equal(
+        evaluateHardBlock("workspace-approval-policy-publish", "human", "user_message").blocked,
+        true,
+      );
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
+
+  it("Gate 4 & Write-Ahead Order: confirms external/admin calls, invalidates device_execution_grants, attaches thread_records, and expires on socket disconnect", async () => {
+    const appDataDir = makeTempDir("oe-gw-wa-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+    const timeline: string[] = [];
+
+    const upstream = await startMockWorkspaceServer({
+      onToolCall: (name, args, events) => {
+        timeline.push(`upstream_received:${name}`);
+        if (name === "actions_run" && args["action"] === "automations.schedule.update") {
+          const payload = {
+            id: "sched-1",
+            executionTarget: "paired_desktop",
+            version: 2,
+          };
+          return {
+            content: [{ type: "text", text: JSON.stringify(payload) }],
+            structuredContent: payload,
+          };
+        }
+        const payload = {
+          id: "msg-slack-1",
+          record: {
+            module: "crm",
+            type: "deal",
+            id: "deal-42",
+            label: "Acme Renewal",
+          },
+        };
+        void events;
+        return {
+          content: [{ type: "text", text: JSON.stringify(payload) }],
+          structuredContent: payload,
+        };
+      },
+    });
+
+    const threadEvents: ThreadEvent[] = [];
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      hooks: {
+        onThreadEvent: (ev) => threadEvents.push(ev),
+      },
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstream.baseUrl,
+      );
+
+      // Seed active device_execution_grants for sched-1 (Gate 4)
+      await store.upsertDeviceExecutionGrant({
+        id: "grant-1",
+        workspaceId: conn.installationId,
+        memberId: conn.memberId,
+        scheduleId: "sched-1",
+        commandIdentity: "node:script.js",
+        workingDir: "/tmp/granted",
+        configVersion: "1",
+        status: "active",
+        grantedAt: new Date().toISOString(),
+        invalidatedAt: null,
+      });
+
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            // Even if admin were set to allow, schedule mutations MUST confirm!
+            admin: "allow",
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. Trigger external_effect call without retryKey -> deterministic retryKey + desktop_confirmation
+      const extCallPromise = fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "tc-ext-1",
+          method: "tools/call",
+          params: {
+            name: "ext_slack_post_message",
+            arguments: { channel: "#general", text: "Hello" },
+          },
+        }),
+      });
+
+      await waitUntil(() =>
+        threadEvents.some((e) => e.kind === "interaction_requested"),
+      );
+      assert.equal(
+        upstream.upstreamToolCalls.length,
+        0,
+        "Must NOT dispatch upstream before confirmation",
+      );
+
+      const midSnap = await store.getThreadSnapshot(threadId);
+      assert.equal(midSnap.toolExecutions.length, 1);
+      const execBeforeConfirm = midSnap.toolExecutions[0]!;
+      assert.equal(execBeforeConfirm.status, "intent_logged");
+      assert.ok(execBeforeConfirm.retryKey.startsWith("dt:"));
+      const interaction = midSnap.interactions[0]!;
+      assert.equal(interaction.kind, "desktop_confirmation");
+      assert.equal(interaction.status, "pending");
+      assert.equal(interaction.payload["retryKey"], execBeforeConfirm.retryKey);
+
+      await gateway.resolveConfirmation({
+        interactionId: interaction.id,
+        decision: "approve",
+        expectedBinding: {
+          canonicalAction: String(interaction.payload["canonicalAction"]),
+          argsHash: String(interaction.payload["argsHash"]),
+          retryKey: String(interaction.payload["retryKey"]),
+        },
+      });
+
+      const extRes = await extCallPromise;
+      const extBody = (await extRes.json()) as { result: { isError?: boolean } };
+      assert.notEqual(extBody.result.isError, true);
+
+      const afterSnap = await store.getThreadSnapshot(threadId);
+      assert.equal(afterSnap.toolExecutions[0]!.status, "succeeded");
+      assert.ok(
+        afterSnap.records.some(
+          (r) => r.module === "crm" && r.entity === "deal" && r.recordId === "deal-42",
+        ),
+        "Typed RecordReference should be attached to thread_records",
+      );
+
+      // 2. Gate 4: Interactive automations.schedule.update requires confirmation as admin AND invalidates device_execution_grants
+      const schedCallPromise = fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "tc-sched-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "automations.schedule.update",
+              retryKey: "rk-sched-1",
+              input: { id: "sched-1", expectedVersion: 1, enabled: true },
+            },
+          },
+        }),
+      });
+
+      await waitUntil(async () => {
+        const s = await store.getThreadSnapshot(threadId);
+        return s.interactions.filter((i) => i.status === "pending").length === 1;
+      });
+      const schedSnap = await store.getThreadSnapshot(threadId);
+      const schedExec = schedSnap.toolExecutions.find(
+        (e) => e.retryKey === "rk-sched-1",
+      )!;
+      assert.equal(schedExec.riskTier, "admin");
+      assert.equal(schedExec.status, "intent_logged");
+
+      const schedInter = schedSnap.interactions.find((i) => i.status === "pending")!;
+      await gateway.resolveConfirmation({
+        interactionId: schedInter.id,
+        decision: "approve",
+      });
+
+      const schedRes = await schedCallPromise;
+      const schedJson = (await schedRes.json()) as { result: { isError?: boolean } };
+      assert.notEqual(schedJson.result.isError, true);
+
+      const grantAfter = await store.getActiveDeviceExecutionGrant({
+        workspaceId: conn.installationId,
+        memberId: conn.memberId,
+        scheduleId: "sched-1",
+        commandIdentity: "node:script.js",
+        workingDir: "/tmp/granted",
+        configVersion: "1",
+      });
+      assert.equal(
+        grantAfter,
+        null,
+        "Active device_execution_grants must be invalidated after schedule mutation",
+      );
+
+      // 3. Socket disconnect while waiting on desktop_confirmation immediately expires interaction and blocks late approval
+      const upstreamCallsBeforeDisconnect = upstream.upstreamToolCalls.length;
+      const abortController = new AbortController();
+      const disconnectCallPromise = fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        signal: abortController.signal,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "tc-disc-1",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_delete",
+            arguments: { retryKey: "rk-disc-1", input: { id: "deal-99" } },
+          },
+        }),
+      }).catch(() => null);
+
+      await waitUntil(async () => {
+        const s = await store.getThreadSnapshot(threadId);
+        return s.interactions.some(
+          (i) =>
+            i.status === "pending" &&
+            i.payload["retryKey"] === "rk-disc-1",
+        );
+      });
+
+      const pendingDiscSnap = await store.getThreadSnapshot(threadId);
+      const discInter = pendingDiscSnap.interactions.find(
+        (i) => i.payload["retryKey"] === "rk-disc-1",
+      )!;
+
+      // Abort the HTTP socket mid-wait
+      abortController.abort();
+      await disconnectCallPromise;
+
+      await waitUntil(async () => {
+        const s = await store.getThreadSnapshot(threadId);
+        const inter = s.interactions.find((i) => i.id === discInter.id);
+        const exec = s.toolExecutions.find((e) => e.retryKey === "rk-disc-1");
+        return inter?.status === "expired" && exec?.status === "denied";
+      });
+
+      // Late UI click MUST fail and NEVER dispatch upstream
+      await assert.rejects(
+        () =>
+          gateway.resolveConfirmation({
+            interactionId: discInter.id,
+            decision: "approve",
+          }),
+        /no longer pending/,
+      );
+      assert.equal(upstream.upstreamToolCalls.length, upstreamCallsBeforeDisconnect);
+    } finally {
+      await gateway.close();
+      await upstream.close();
+      await store.close();
+    }
+  });
+
+  it("handles malformed HTTP URLs cleanly (400), marks post-dispatched 5xx/transport errors unknown_outcome, replays duplicate retryKey safely, and supports fenceTurn + external tool unwrapping", async () => {
+    const appDataDir = makeTempDir("oe-gw-p0-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    const upstreamCalls: Array<{ name: string; args: Record<string, unknown>; toolsParam: string | null }> = [];
+    let nextCallBehavior: "ok" | "500" | "reset" = "ok";
+
+    const mockTools = [
+      {
+        name: "crm_deal_update",
+        description: "Update deal",
+        inputSchema: { type: "object" },
+        _meta: {
+          "owneverything/action": {
+            canonicalName: "crm.deal.update",
+            riskTier: "internal_write",
+            mutation: true,
+            destructive: false,
+            external: false,
+          },
+        },
+      },
+      {
+        name: "workspace_externalTool_invoke",
+        description: "Invoke external tool",
+        inputSchema: { type: "object" },
+        _meta: {
+          "owneverything/action": {
+            canonicalName: "workspace.externalTool.invoke",
+            riskTier: "external_effect",
+            mutation: true,
+            destructive: false,
+            external: true,
+          },
+        },
+      },
+      {
+        name: "ext_slack_list",
+        description: "List Slack channels",
+        inputSchema: { type: "object" },
+        _meta: {
+          "owneverything/action": {
+            canonicalName: "ext.slack.list",
+            riskTier: "read",
+            mutation: false,
+            destructive: false,
+            external: true,
+          },
+        },
+      },
+      {
+        name: "automations_schedule_update",
+        description: "Update schedule",
+        inputSchema: { type: "object" },
+        _meta: {
+          "owneverything/action": {
+            canonicalName: "automations.schedule.update",
+            riskTier: "admin",
+            mutation: true,
+            destructive: false,
+            external: false,
+          },
+        },
+      },
+    ];
+
+    const sockets = new Set<Socket>();
+    const upstreamServer: Server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) {
+        chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array));
+      }
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        const body = JSON.parse(bodyText) as { action: string };
+        if (body.action === "workspace.member.whoami") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: {
+                memberId: "user-p0",
+                role: "owner",
+                organizationId: "org-p0",
+                tokenId: "tok-p0",
+              },
+            }),
+          );
+          return;
+        }
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const toolsParam = u.searchParams.get("tools");
+        const rpc = JSON.parse(bodyText) as {
+          id: unknown;
+          method: string;
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: mockTools,
+                _meta: { "owneverything/catalogVersion": "v1" },
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          upstreamCalls.push({
+            name: rpc.params?.name ?? "",
+            args: rpc.params?.arguments ?? {},
+            toolsParam,
+          });
+          if (nextCallBehavior === "500") {
+            res.writeHead(502, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Bad Gateway" }));
+            return;
+          }
+          if (nextCallBehavior === "reset") {
+            req.socket.destroy();
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    upstreamServer.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => upstreamServer.listen(0, "127.0.0.1", r));
+    const upstreamBaseUrl = `http://127.0.0.1:${(upstreamServer.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({
+      registry,
+      store,
+      externalReadPolicy: "workspace_read",
+    });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        upstreamBaseUrl,
+      );
+
+      // 1. Pre-auth malformed URLs MUST return 400 cleanly without crashing server
+      const badPct = await fetch(`${gateway.baseUrl}/mcp/%E0%A4%A`, {
+        method: "GET",
+      });
+      assert.equal(badPct.status, 400);
+
+      // 2. admin: "deny" MUST stay denied even on interactive schedule mutation (never upgraded to confirm)
+      const denyAdminSession = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            admin: "deny",
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const deniedSched = await fetch(denyAdminSession.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${denyAdminSession.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "deny-adm-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "automations.schedule.update",
+              retryKey: "rk-adm-deny",
+              input: { id: "sched-9" },
+            },
+          },
+        }),
+      });
+      const deniedSchedJson = (await deniedSched.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(deniedSchedJson.result.isError, true);
+      assert.match(deniedSchedJson.result.content[0]!.text, /DENIED/);
+      assert.equal(upstreamCalls.length, 0);
+
+      // 3. Unwrap workspace.externalTool.invoke { tool, input } for external read
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      const extReadRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ext-read-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "workspace.externalTool.invoke",
+              retryKey: "rk-ext-read",
+              input: { tool: "slack.list", input: { limit: 10 } },
+            },
+          },
+        }),
+      });
+      assert.equal(extReadRes.status, 200);
+      assert.equal(upstreamCalls.length, 1);
+      assert.equal(upstreamCalls[0]!.toolsParam, "hybrid");
+
+      // 4. Post-dispatched 5xx MUST mark tool_executions as unknown_outcome (NOT failed)
+      nextCallBehavior = "500";
+      const err502Res = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "mut-502",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-uncertain-502",
+              input: { id: "d-1" },
+            },
+          },
+        }),
+      });
+      const err502Body = (await err502Res.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(err502Body.result.isError, true);
+      assert.match(err502Body.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      const snapAfter502 = await store.getThreadSnapshot(threadId);
+      const exec502 = snapAfter502.toolExecutions.find(
+        (e) => e.retryKey === "rk-uncertain-502",
+      );
+      assert.equal(exec502?.status, "unknown_outcome");
+      assert.ok(exec502?.inputSummary?.["_argsHash"]);
+
+      // 5. Duplicate retryKey on unknown_outcome returns UNCERTAIN_OUTCOME without SQLite UNIQUE throw or upstream call
+      nextCallBehavior = "ok";
+      const callsBeforeReplay = upstreamCalls.length;
+      const replayRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "mut-502-replay",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-uncertain-502",
+              input: { id: "d-1" },
+            },
+          },
+        }),
+      });
+      const replayBody = (await replayRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(replayBody.result.isError, true);
+      assert.match(replayBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+      assert.equal(upstreamCalls.length, callsBeforeReplay);
+
+      // 6. fenceTurn rejects subsequent MCP calls on the fenced turn with 401
+      gateway.fenceTurn(session.sessionId, turnId);
+      const afterFence = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "post-fence",
+          method: "tools/list",
+          params: {},
+        }),
+      });
+      assert.equal(afterFence.status, 401);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      upstreamServer.closeAllConnections?.();
+      await new Promise<void>((r) => upstreamServer.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("enforces default externalReadPolicy=external_effect, marks empty SSE unknown_outcome with argsHash, refreshes on X-OwnEverything-Catalog-Version header, and rejects alias metadata collisions", async () => {
+    const appDataDir = makeTempDir("oe-gw-auth-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let catalogFetchCount = 0;
+    let currentCatalogVer = "v1";
+    let returnEmptySse = false;
+    let duplicateCollision = false;
+    const seenToolCalls: string[] = [];
+
+    const sockets = new Set<Socket>();
+    const server: Server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-a",
+              role: "owner",
+              organizationId: "org-a",
+              tokenId: "tok-a",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const u = new URL(req.url, "http://127.0.0.1");
+        const toolsMode = u.searchParams.get("tools");
+        const rpc = JSON.parse(bodyText) as {
+          id: unknown;
+          method: string;
+          params?: { name?: string };
+        };
+        if (rpc.method === "tools/list") {
+          if (toolsMode === "all") catalogFetchCount += 1;
+          const tools = [
+            {
+              name: "ext_slack_list",
+              description: "List Slack",
+              inputSchema: { type: "object" },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "ext.slack.list",
+                  riskTier: "read",
+                  mutation: false,
+                  destructive: false,
+                  external: true,
+                },
+              },
+            },
+            {
+              name: "crm_deal_update",
+              description: "Update deal",
+              inputSchema: { type: "object" },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.update",
+                  riskTier: "internal_write",
+                  mutation: true,
+                  destructive: false,
+                  external: false,
+                },
+              },
+            },
+          ];
+          if (duplicateCollision) {
+            tools.push({
+              name: "crm.deal.update",
+              description: "Colliding metadata",
+              inputSchema: { type: "object" },
+              _meta: {
+                "owneverything/action": {
+                  canonicalName: "crm.deal.update",
+                  riskTier: "destructive",
+                  mutation: true,
+                  destructive: true,
+                  external: false,
+                },
+              },
+            });
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools,
+                _meta: { "owneverything/catalogVersion": currentCatalogVer },
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          seenToolCalls.push(rpc.params?.name ?? "");
+          if (returnEmptySse) {
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream",
+              "X-OwnEverything-Catalog-Version": currentCatalogVer,
+            });
+            res.end(": keep-alive\n\n");
+            return;
+          }
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            "X-OwnEverything-Catalog-Version": currentCatalogVer,
+          });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+                structuredContent: { ok: true },
+              },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: {
+            ...DEFAULT_WORKSPACE_AUTHORITY,
+            external_effect: "deny",
+          },
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // Default externalReadPolicy ("external_effect") denies external read when external_effect: "deny"
+      const extDenied = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "ext-default-1",
+          method: "tools/call",
+          params: { name: "ext_slack_list", arguments: {} },
+        }),
+      });
+      const extDeniedBody = (await extDenied.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(extDeniedBody.result.isError, true);
+      assert.match(extDeniedBody.result.content[0]!.text, /DENIED/);
+      assert.equal(seenToolCalls.length, 0);
+
+      // Empty SSE response post-dispatched MUST mark unknown_outcome + populate dedicated argsHash column
+      returnEmptySse = true;
+      currentCatalogVer = "v2";
+      const sseEmptyRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "empty-sse-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-empty-sse",
+              input: { id: "d-sse" },
+            },
+          },
+        }),
+      });
+      const sseEmptyBody = (await sseEmptyRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(sseEmptyBody.result.isError, true);
+      assert.match(sseEmptyBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      const snap = await store.getThreadSnapshot(threadId);
+      const emptyExec = snap.toolExecutions.find(
+        (e) => e.retryKey === "rk-empty-sse",
+      );
+      assert.equal(emptyExec?.status, "unknown_outcome");
+      assert.equal(typeof emptyExec?.argsHash, "string");
+      assert.equal(emptyExec?.argsHash?.length, 64);
+
+      // X-OwnEverything-Catalog-Version header ("v2" != "v1") triggered proactive catalog refresh
+      assert.equal(catalogFetchCount, 2);
+
+      // Alias collision with differing metadata fails closed on prewarmCatalog
+      duplicateCollision = true;
+      gateway.invalidateCatalog(conn.id);
+      await assert.rejects(
+        () => gateway.prewarmCatalog(conn.id),
+        /Catalog alias collision/,
+      );
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("marks notification-only SSE and missing JSON-RPC result as unknown_outcome and rejects turnId mutation during HTTP body read against capturedTurnId", async () => {
+    const appDataDir = makeTempDir("oe-gw-gate-bc-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+    });
+
+    let mode:
+      | "notif_sse"
+      | "missing_result_json"
+      | "both_result_and_error"
+      | "bare_empty_object_result"
+      | "structured_null"
+      | "structured_array"
+      | "ok" = "notif_sse";
+    const upstreamCalls: string[] = [];
+    const sockets = new Set<Socket>();
+
+    const server: Server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: "mem-bc",
+              role: "owner",
+              organizationId: "org-bc",
+              tokenId: "tok-bc",
+            },
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(bodyText) as {
+          id: unknown;
+          method: string;
+          params?: { name?: string };
+        };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  {
+                    name: "crm_deal_update",
+                    description: "Update deal",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.update",
+                        riskTier: "internal_write",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ],
+                _meta: { "owneverything/catalogVersion": "v1" },
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          upstreamCalls.push(rpc.params?.name ?? "");
+          if (mode === "notif_sse") {
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.end(
+              `event: message\ndata: ${JSON.stringify({
+                jsonrpc: "2.0",
+                method: "notifications/progress",
+                params: { progress: 50 },
+              })}\n\n`,
+            );
+            return;
+          }
+          if (mode === "missing_result_json") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id }));
+            return;
+          }
+          if (mode === "both_result_and_error") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { content: [{ type: "text", text: "ok" }] },
+                error: { code: -32603, message: "Contradictory error" },
+              }),
+            );
+            return;
+          }
+          if (mode === "bare_empty_object_result") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: {} }));
+            return;
+          }
+          if (mode === "structured_null") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { structuredContent: null },
+              }),
+            );
+            return;
+          }
+          if (mode === "structured_array") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: rpc.id,
+                result: { structuredContent: [] },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: { content: [{ type: "text", text: '{"ok":true}' }] },
+            }),
+          );
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.once("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      await gateway.start();
+      const { conn, threadId, turnId } = await setupThreadFixture(
+        store,
+        registry,
+        baseUrl,
+      );
+      const session = gateway.issueSession({
+        threadId,
+        turnId,
+        workspaceConnectionId: conn.id,
+        memberId: conn.memberId,
+        generation: conn.generation,
+        executionPolicy: {
+          workspaceAuthority: DEFAULT_WORKSPACE_AUTHORITY,
+          capabilityProfile: "business",
+        },
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      // 1. Notification-only SSE MUST throw 502 in WorkspaceClient and record unknown_outcome
+      mode = "notif_sse";
+      const notifRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "notif-sse-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-notif-sse",
+              input: { id: "d-notif" },
+            },
+          },
+        }),
+      });
+      const notifBody = (await notifRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(notifBody.result.isError, true);
+      assert.match(notifBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      // 2. JSON 200 lacking result & error MUST record unknown_outcome (never succeeded)
+      mode = "missing_result_json";
+      const missingRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "missing-res-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-missing-res",
+              input: { id: "d-missing" },
+            },
+          },
+        }),
+      });
+      const missingBody = (await missingRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(missingBody.result.isError, true);
+      assert.match(missingBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      const snap = await store.getThreadSnapshot(threadId);
+      assert.equal(
+        snap.toolExecutions.find((e) => e.retryKey === "rk-notif-sse")?.status,
+        "unknown_outcome",
+      );
+      assert.equal(
+        snap.toolExecutions.find((e) => e.retryKey === "rk-missing-res")?.status,
+        "unknown_outcome",
+      );
+
+      // 2b. Contradictory { result, error } envelope and bare {} CallToolResult MUST both record unknown_outcome
+      mode = "both_result_and_error";
+      const bothRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "both-res-err-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-both-res-err",
+              input: { id: "d-both" },
+            },
+          },
+        }),
+      });
+      const bothBody = (await bothRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(bothBody.result.isError, true);
+      assert.match(bothBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      mode = "bare_empty_object_result";
+      const bareRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "bare-res-1",
+          method: "tools/call",
+          params: {
+            name: "actions_run",
+            arguments: {
+              action: "crm.deal.update",
+              retryKey: "rk-bare-res",
+              input: { id: "d-bare" },
+            },
+          },
+        }),
+      });
+      const bareBody = (await bareRes.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      assert.equal(bareBody.result.isError, true);
+      assert.match(bareBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+
+      const snap2 = await store.getThreadSnapshot(threadId);
+      assert.equal(
+        snap2.toolExecutions.find((e) => e.retryKey === "rk-both-res-err")?.status,
+        "unknown_outcome",
+      );
+      assert.equal(
+        snap2.toolExecutions.find((e) => e.retryKey === "rk-bare-res")?.status,
+        "unknown_outcome",
+      );
+
+      for (const [subMode, rk] of [
+        ["structured_null", "rk-struct-null"],
+        ["structured_array", "rk-struct-arr"],
+      ] as const) {
+        mode = subMode;
+        const structRes = await fetch(session.url, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${session.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: `${subMode}-1`,
+            method: "tools/call",
+            params: {
+              name: "actions_run",
+              arguments: {
+                action: "crm.deal.update",
+                retryKey: rk,
+                input: { id: subMode },
+              },
+            },
+          }),
+        });
+        const structBody = (await structRes.json()) as {
+          result: { isError?: boolean; content: Array<{ text: string }> };
+        };
+        assert.equal(structBody.result.isError, true);
+        assert.match(structBody.result.content[0]!.text, /UNCERTAIN_OUTCOME/);
+      }
+      const snap3 = await store.getThreadSnapshot(threadId);
+      assert.equal(
+        snap3.toolExecutions.find((e) => e.retryKey === "rk-struct-null")?.status,
+        "unknown_outcome",
+      );
+      assert.equal(
+        snap3.toolExecutions.find((e) => e.retryKey === "rk-struct-arr")?.status,
+        "unknown_outcome",
+      );
+
+      // 3. Mutating session.turnId mid-body stream MUST reject with 401 against auth-entry capturedTurnId
+      mode = "ok";
+      const callsBeforeRace = upstreamCalls.length;
+      const raceTargetUrl = new URL(session.url);
+      const racePayload = JSON.stringify({
+        jsonrpc: "2.0",
+        id: "race-turn-1",
+        method: "tools/call",
+        params: {
+          name: "actions_run",
+          arguments: {
+            action: "crm.deal.update",
+            retryKey: "rk-race-turn",
+            input: { id: "d-race" },
+          },
+        },
+      });
+      const splitAt = Math.floor(racePayload.length / 2);
+      const raceStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: raceTargetUrl.hostname,
+            port: Number(raceTargetUrl.port),
+            path: raceTargetUrl.pathname,
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${session.token}`,
+              "Content-Type": "application/json",
+              "Content-Length": Buffer.byteLength(racePayload),
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolve(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.write(racePayload.slice(0, splitAt), () => {
+          setTimeout(() => {
+            gateway.updateSessionTurn(session.sessionId, {
+              turnId: "turn-next-after-auth",
+            });
+            req.end(racePayload.slice(splitAt));
+          }, 25);
+        });
+      });
+      assert.equal(raceStatus, 401);
+      assert.equal(upstreamCalls.length, callsBeforeRace);
+    } finally {
+      await gateway.close();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+});

@@ -4,20 +4,37 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
 
+function collectSourceFiles(dir: string): string[] {
+  const collected: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collected.push(...collectSourceFiles(fullPath));
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) &&
+      !entry.name.endsWith(".test.ts") &&
+      !entry.name.endsWith(".test.tsx")
+    ) {
+      collected.push(fullPath);
+    }
+  }
+  return collected;
+}
+
 describe("Cockpit IPC isolation boundary", () => {
   it("contains zero direct fetch() calls in src/ UI code", () => {
     const srcDir = path.dirname(new URL(import.meta.url).pathname);
-    const files = fs
-      .readdirSync(srcDir)
-      .filter((f) => (f.endsWith(".ts") || f.endsWith(".tsx")) && !f.endsWith(".test.ts"));
+    const files = collectSourceFiles(srcDir);
     assert.ok(files.length >= 3);
 
     for (const file of files) {
-      const content = fs.readFileSync(path.join(srcDir, file), "utf8");
+      const content = fs.readFileSync(file, "utf8");
+      const rel = path.relative(srcDir, file);
       assert.equal(
         /\bfetch\s*\(/.test(content),
         false,
-        `Cockpit source file ${file} must never call fetch() directly`,
+        `Cockpit source file ${rel} must never call fetch() directly`,
       );
     }
   });

@@ -6,6 +6,26 @@
   "permissions": [
     "core:default",
     "dialog:allow-open",
-    "notification:default"
+    "notification:default",
+    "allow-desktop-list-workspaces",
+    "allow-desktop-pair-workspace",
+    "allow-desktop-unpair-workspace",
+    "allow-desktop-open-workspace-window",
+    "allow-desktop-get-local-mode-status",
+    "allow-desktop-start-local-mode",
+    "allow-desktop-stop-local-mode",
+    "allow-desktop-open-local-workspace-window",
+    "allow-desktop-migrate-local-to-cloud",
+    "allow-desktop-list-granted-folders",
+    "allow-desktop-add-granted-folder",
+    "allow-desktop-remove-granted-folder",
+    "allow-desktop-probe-clis",
+    "allow-desktop-list-approvals",
+    "allow-desktop-resolve-approval",
+    "allow-desktop-list-automations",
+    "allow-desktop-list-runs",
+    "allow-desktop-set-provider-overrides",
+    "allow-desktop-open-external-url",
+    "allow-desktop-thread-rpc"
   ]
 }

@@ -1,0 +1,684 @@
+import { useEffect, useState } from "react";
+import { LocalOnboarding } from "../LocalOnboarding.tsx";
+import type {
+  CliProbeResult,
+  DeviceExecutionGrant,
+  DriverCapabilities,
+  DriverHealth,
+  LocalModeStatus,
+  OperationState,
+  ProviderOverridesMap,
+  ProviderUsageResult,
+  SidecarStatusEvent,
+  WorkspaceConnection,
+  WorkspaceSummary,
+} from "../types.ts";
+
+const OVERRIDE_PROVIDER_IDS = [
+  { id: "codex", label: "Codex CLI (codex)" },
+  { id: "agy", label: "Antigravity CLI (agy)" },
+  { id: "gemini", label: "Gemini CLI (gemini)" },
+  { id: "claude", label: "Claude Code CLI (claude)" },
+] as const;
+
+export interface SettingsViewProps {
+  readonly inTauri: boolean;
+  readonly localStatus: LocalModeStatus | null;
+  readonly sidecarStatus: SidecarStatusEvent | null;
+  readonly activeWorkspaceId: string;
+  readonly workspaces: readonly WorkspaceSummary[];
+  readonly connections: readonly WorkspaceConnection[];
+  readonly providers: readonly DriverCapabilities[];
+  readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
+  readonly providerUsageById: Readonly<Record<string, ProviderUsageResult>>;
+  readonly grantedFolders: readonly string[];
+  readonly cliProbes: readonly CliProbeResult[];
+  readonly providerOverrides: ProviderOverridesMap;
+  readonly deviceGrants: readonly DeviceExecutionGrant[];
+  readonly operationsByKey: Readonly<Record<string, OperationState>>;
+  readonly onStartLocal: () => Promise<void>;
+  readonly onStopLocal: () => Promise<void>;
+  readonly onOpenLocalWindow: () => Promise<void>;
+  readonly onOpenPairModal: () => void;
+  readonly onOpenMoveToCloud: () => void;
+  readonly onOpenWorkspaceWindow: (workspaceId: string) => Promise<void>;
+  readonly onUnpairWorkspace: (workspaceId: string) => Promise<void>;
+  readonly onRefreshConnections: () => Promise<void>;
+  readonly onRetrySidecar: () => Promise<void>;
+  readonly onAddGrantedFolder: () => Promise<void>;
+  readonly onRemoveGrantedFolder: (path: string) => Promise<void>;
+  readonly onSaveProviderOverrides: (
+    overrides: ProviderOverridesMap,
+  ) => Promise<ProviderOverridesMap>;
+  readonly onProbeProviders: () => Promise<void>;
+  readonly onRefreshUsage: (providerId?: "agy" | "codex") => Promise<unknown>;
+  readonly onRefreshDeviceGrants: () => Promise<void>;
+  readonly onGrantDeviceExecution: (params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly commandIdentity: string;
+    readonly workingDir: string;
+    readonly configVersion: string;
+  }) => Promise<unknown>;
+  readonly onRevokeDeviceExecution: (grantId: string) => Promise<void>;
+}
+
+function connectionBadgeClass(status: WorkspaceConnection["status"]): string {
+  if (status === "connected") return "ok";
+  if (status === "auth_required" || status === "revoked") return "danger";
+  return "warn";
+}
+
+function grantBadgeClass(status: DeviceExecutionGrant["status"]): string {
+  if (status === "active") return "ok";
+  if (status === "revoked") return "danger";
+  return "warn";
+}
+
+export function SettingsView({
+  inTauri,
+  localStatus,
+  sidecarStatus,
+  activeWorkspaceId,
+  workspaces,
+  connections,
+  providers,
+  providerHealthById,
+  providerUsageById,
+  grantedFolders,
+  cliProbes,
+  providerOverrides,
+  deviceGrants,
+  operationsByKey,
+  onStartLocal,
+  onStopLocal,
+  onOpenLocalWindow,
+  onOpenPairModal,
+  onOpenMoveToCloud,
+  onOpenWorkspaceWindow,
+  onUnpairWorkspace,
+  onRefreshConnections,
+  onRetrySidecar,
+  onAddGrantedFolder,
+  onRemoveGrantedFolder,
+  onSaveProviderOverrides,
+  onProbeProviders,
+  onRefreshUsage,
+  onRefreshDeviceGrants,
+  onGrantDeviceExecution,
+  onRevokeDeviceExecution,
+}: SettingsViewProps) {
+  const [draftOverrides, setDraftOverrides] = useState<ProviderOverridesMap>(
+    () => ({ ...providerOverrides }),
+  );
+  const [dirtyOverrides, setDirtyOverrides] = useState(false);
+  const [savedNotice, setSavedNotice] = useState<string | null>(null);
+
+  const [grantScheduleId, setGrantScheduleId] = useState("");
+  const [grantCommandIdentity, setGrantCommandIdentity] = useState("");
+  const [grantWorkingDir, setGrantWorkingDir] = useState(
+    () => grantedFolders[0] ?? "",
+  );
+  const [grantConfigVersion, setGrantConfigVersion] = useState("1");
+
+  useEffect(() => {
+    if (!dirtyOverrides) {
+      setDraftOverrides({ ...providerOverrides });
+    }
+  }, [providerOverrides, dirtyOverrides]);
+
+  useEffect(() => {
+    if (!grantWorkingDir && grantedFolders[0]) {
+      setGrantWorkingDir(grantedFolders[0]);
+    }
+  }, [grantedFolders, grantWorkingDir]);
+
+  const localBusy =
+    (operationsByKey["local:start"]?.busy ?? false) ||
+    (operationsByKey["local:stop"]?.busy ?? false);
+  const foldersBusy = operationsByKey["folders"]?.busy ?? false;
+  const overridesOp = operationsByKey["providers:overrides"];
+  const probeOp = operationsByKey["providers:probe"];
+  const connOp = operationsByKey["refresh:connections"];
+  const agyUsageOp = operationsByKey["providers:usage:agy"];
+  const retryOp = operationsByKey["sidecar:retry"];
+  const grantsListOp = operationsByKey["deviceGrants:list"];
+  const grantsCreateOp = operationsByKey["deviceGrants:grant"];
+
+  const agyUsage = providerUsageById["agy"];
+  const activeConnection = connections.find((c) => c.id === activeWorkspaceId);
+
+  async function handleSaveOverrides(e: React.FormEvent) {
+    e.preventDefault();
+    setSavedNotice(null);
+    const cleaned: ProviderOverridesMap = {};
+    for (const [k, v] of Object.entries(draftOverrides)) {
+      if (v.trim()) cleaned[k] = v.trim();
+    }
+    const saved = await onSaveProviderOverrides(cleaned);
+    setDraftOverrides(saved);
+    setDirtyOverrides(false);
+    setSavedNotice("Provider paths saved.");
+  }
+
+  async function handleCreateGrant(e: React.FormEvent) {
+    e.preventDefault();
+    const scheduleId = grantScheduleId.trim();
+    const commandIdentity = grantCommandIdentity.trim();
+    const workingDir = grantWorkingDir.trim();
+    const configVersion = grantConfigVersion.trim() || "1";
+    if (!scheduleId || !commandIdentity || !workingDir) return;
+    await onGrantDeviceExecution({
+      workspaceId: activeWorkspaceId,
+      memberId: activeConnection?.memberId ?? "owner",
+      scheduleId,
+      commandIdentity,
+      workingDir,
+      configVersion,
+    });
+    setGrantScheduleId("");
+    setGrantCommandIdentity("");
+  }
+
+  return (
+    <div className="page">
+      <div className="sub">
+        Local Mode, workspace connections, granted folders, device execution grants, and provider runtime diagnostics.
+      </div>
+
+      {sidecarStatus && sidecarStatus.status === "degraded" && (
+        <div className="card recovery-card" style={{ marginBottom: 14 }} role="alert">
+          <div
+            className="actions-inline"
+            style={{ justifyContent: "space-between", marginBottom: 6 }}
+          >
+            <div className="ct" style={{ margin: 0 }}>
+              Thread Host Degraded
+            </div>
+            <button
+              type="button"
+              className="btn p"
+              disabled={!inTauri || (retryOp?.busy ?? false)}
+              onClick={() => void onRetrySidecar()}
+            >
+              {retryOp?.busy ? "Retrying..." : "Retry sidecar"}
+            </button>
+          </div>
+          <div className="muted">
+            {sidecarStatus.error ??
+              sidecarStatus.reason ??
+              "The desktop thread host stopped after repeated restarts."}
+          </div>
+          {retryOp?.error && (
+            <div className="muted" style={{ color: "var(--danger)", marginTop: 6 }}>
+              {retryOp.error}
+            </div>
+          )}
+        </div>
+      )}
+
+      <LocalOnboarding
+        inTauri={inTauri}
+        busy={localBusy}
+        status={localStatus}
+        onStartLocal={onStartLocal}
+        onStopLocal={onStopLocal}
+        onOpenLocalWindow={onOpenLocalWindow}
+        onOpenPairForm={onOpenPairModal}
+        onOpenMoveToCloud={onOpenMoveToCloud}
+      />
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div
+          className="actions-inline"
+          style={{ justifyContent: "space-between", marginBottom: 10 }}
+        >
+          <div className="ct" style={{ margin: 0 }}>
+            Workspace Connections &amp; Paired Workspaces
+          </div>
+          <div className="actions-inline">
+            <button
+              type="button"
+              className="btn"
+              disabled={!inTauri || (connOp?.busy ?? false)}
+              onClick={() => void onRefreshConnections()}
+            >
+              {connOp?.busy ? "Refreshing..." : "Refresh connections"}
+            </button>
+            <button
+              type="button"
+              className="btn p"
+              onClick={onOpenPairModal}
+            >
+              + Pair workspace
+            </button>
+          </div>
+        </div>
+
+        {connections.length === 0 && workspaces.length === 0 ? (
+          <p className="muted">No workspace connections registered yet.</p>
+        ) : (
+          <div className="row-list">
+            {connections.map((conn) => {
+              const ws = workspaces.find((w) => w.id === conn.id);
+              const unpairBusy =
+                operationsByKey[`unpair:${conn.id}`]?.busy ?? false;
+              return (
+                <div key={conn.id} className="item-row">
+                  <div>
+                    <div className="actions-inline">
+                      <strong>{conn.name}</strong>
+                      <span className={`badge ${connectionBadgeClass(conn.status)}`}>
+                        {conn.status}
+                      </span>
+                      <span className="badge">{conn.kind}</span>
+                      <span className="muted">
+                        {conn.memberRole} · gen {conn.generation}
+                      </span>
+                    </div>
+                    <div className="muted mono">{conn.baseUrl}</div>
+                    {ws?.lastError && (
+                      <div className="muted" style={{ color: "var(--danger)" }}>
+                        {ws.lastError}
+                      </div>
+                    )}
+                  </div>
+                  <div className="actions-inline">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() =>
+                        conn.kind === "local"
+                          ? void onOpenLocalWindow()
+                          : void onOpenWorkspaceWindow(conn.id)
+                      }
+                    >
+                      Open Web App
+                    </button>
+                    {conn.kind === "paired" && (
+                      <button
+                        type="button"
+                        className="btn danger"
+                        disabled={unpairBusy}
+                        onClick={() => void onUnpairWorkspace(conn.id)}
+                      >
+                        Unpair
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {workspaces
+              .filter((ws) => !connections.some((c) => c.id === ws.id))
+              .map((ws) => {
+                const unpairBusy =
+                  operationsByKey[`unpair:${ws.id}`]?.busy ?? false;
+                return (
+                  <div key={ws.id} className="item-row">
+                    <div>
+                      <div className="actions-inline">
+                        <strong>{ws.name}</strong>
+                        <span className={`badge ${ws.connected ? "ok" : "warn"}`}>
+                          {ws.connected ? "connected" : "offline"}
+                        </span>
+                      </div>
+                      <div className="muted mono">{ws.baseUrl}</div>
+                      {ws.lastError && (
+                        <div className="muted" style={{ color: "var(--danger)" }}>
+                          {ws.lastError}
+                        </div>
+                      )}
+                    </div>
+                    <div className="actions-inline">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void onOpenWorkspaceWindow(ws.id)}
+                      >
+                        Open Web App
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        disabled={unpairBusy}
+                        onClick={() => void onUnpairWorkspace(ws.id)}
+                      >
+                        Unpair
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div
+          className="actions-inline"
+          style={{ justifyContent: "space-between", marginBottom: 10 }}
+        >
+          <div className="ct" style={{ margin: 0 }}>
+            Granted Local Folders
+          </div>
+          <button
+            type="button"
+            className="btn p"
+            disabled={!inTauri || foldersBusy}
+            onClick={() => void onAddGrantedFolder()}
+          >
+            + Grant folder
+          </button>
+        </div>
+        {operationsByKey["folders"]?.error && (
+          <div
+            className="muted"
+            style={{ color: "var(--danger)", marginBottom: 8 }}
+          >
+            {operationsByKey["folders"].error}
+          </div>
+        )}
+        {grantedFolders.length === 0 ? (
+          <p className="muted">
+            No folders granted yet. Business threads stay confined to an empty
+            scratch workspace until you explicitly grant a folder.
+          </p>
+        ) : (
+          <div className="row-list">
+            {grantedFolders.map((folder) => (
+              <div key={folder} className="item-row">
+                <span className="mono">{folder}</span>
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={foldersBusy}
+                  onClick={() => void onRemoveGrantedFolder(folder)}
+                >
+                  Revoke
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div
+          className="actions-inline"
+          style={{ justifyContent: "space-between", marginBottom: 10 }}
+        >
+          <div className="ct" style={{ margin: 0 }}>
+            Device Execution Grants
+          </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={!inTauri || (grantsListOp?.busy ?? false)}
+            onClick={() => void onRefreshDeviceGrants()}
+          >
+            {grantsListOp?.busy ? "Refreshing..." : "Refresh grants"}
+          </button>
+        </div>
+        <p className="muted" style={{ marginBottom: 10 }}>
+          Paired local automation runs fail closed unless an active grant matches
+          the workspace, member, schedule, command, working folder, and config version.
+        </p>
+
+        {deviceGrants.length === 0 ? (
+          <p className="muted" style={{ marginBottom: 10 }}>
+            No device execution grants recorded yet.
+          </p>
+        ) : (
+          <div className="row-list" style={{ marginBottom: 12 }}>
+            {deviceGrants.map((grant) => {
+              const revokeBusy =
+                operationsByKey[`deviceGrants:revoke:${grant.id}`]?.busy ?? false;
+              return (
+                <div key={grant.id} className="item-row">
+                  <div>
+                    <div className="actions-inline">
+                      <strong className="mono">{grant.commandIdentity}</strong>
+                      <span className={`badge ${grantBadgeClass(grant.status)}`}>
+                        {grant.status}
+                      </span>
+                      <span className="muted mono">
+                        schedule {grant.scheduleId} · {grant.configVersion}
+                      </span>
+                    </div>
+                    <div className="muted mono">{grant.workingDir}</div>
+                  </div>
+                  {grant.status === "active" && (
+                    <button
+                      type="button"
+                      className="btn danger"
+                      disabled={revokeBusy}
+                      onClick={() => void onRevokeDeviceExecution(grant.id)}
+                    >
+                      {revokeBusy ? "Revoking..." : "Revoke"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <form onSubmit={(e) => void handleCreateGrant(e)} className="row-list">
+          <div className="onboarding-grid">
+            <label className="field-label">
+              Schedule ID
+              <input
+                type="text"
+                placeholder="sched_..."
+                value={grantScheduleId}
+                onChange={(e) => setGrantScheduleId(e.target.value)}
+                required
+              />
+            </label>
+            <label className="field-label">
+              Command Identity
+              <input
+                type="text"
+                placeholder="e.g. script:build or cli:pnpm"
+                value={grantCommandIdentity}
+                onChange={(e) => setGrantCommandIdentity(e.target.value)}
+                required
+              />
+            </label>
+            <label className="field-label">
+              Working Folder
+              <input
+                type="text"
+                placeholder="/Users/.../repo"
+                value={grantWorkingDir}
+                onChange={(e) => setGrantWorkingDir(e.target.value)}
+                required
+              />
+            </label>
+            <label className="field-label">
+              Config Version
+              <input
+                type="text"
+                placeholder="1"
+                value={grantConfigVersion}
+                onChange={(e) => setGrantConfigVersion(e.target.value)}
+                required
+              />
+            </label>
+          </div>
+          {grantsCreateOp?.error && (
+            <div className="muted" style={{ color: "var(--danger)" }}>
+              {grantsCreateOp.error}
+            </div>
+          )}
+          <div className="acts" style={{ marginTop: 4 }}>
+            <button
+              type="submit"
+              className="btn p"
+              disabled={!inTauri || (grantsCreateOp?.busy ?? false)}
+            >
+              {grantsCreateOp?.busy ? "Authorizing..." : "Authorize grant"}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      <div className="card" style={{ marginTop: 14 }}>
+        <div
+          className="actions-inline"
+          style={{ justifyContent: "space-between", marginBottom: 10 }}
+        >
+          <div className="ct" style={{ margin: 0 }}>
+            Provider Drivers, Binary Overrides &amp; Usage
+          </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={
+              !inTauri ||
+              (probeOp?.busy ?? false) ||
+              (agyUsageOp?.busy ?? false)
+            }
+            onClick={() => {
+              void onProbeProviders();
+              void onRefreshUsage("agy");
+            }}
+          >
+            {probeOp?.busy || agyUsageOp?.busy
+              ? "Probing..."
+              : "Probe providers & usage"}
+          </button>
+        </div>
+
+        <form onSubmit={(e) => void handleSaveOverrides(e)} className="row-list">
+          {OVERRIDE_PROVIDER_IDS.map((entry) => {
+            const driverHealth = providerHealthById[entry.id];
+            const driverCaps = providers.find((p) => p.id === entry.id);
+            const cliProbe = cliProbes.find((p) => p.preset === entry.id);
+            const available =
+              driverHealth?.available ?? cliProbe?.available ?? false;
+            const versionText =
+              driverHealth?.version ?? cliProbe?.version ?? null;
+            const binaryPath =
+              driverHealth?.binaryPath ?? cliProbe?.command ?? null;
+            const errText = driverHealth?.error ?? cliProbe?.error ?? null;
+
+            return (
+              <div
+                key={entry.id}
+                className="item-row"
+                style={{ flexDirection: "column", alignItems: "stretch" }}
+              >
+                <div
+                  className="actions-inline"
+                  style={{ justifyContent: "space-between" }}
+                >
+                  <strong>{driverCaps?.displayName ?? entry.label}</strong>
+                  <span className={`badge ${available ? "ok" : "warn"}`}>
+                    {available
+                      ? versionText ?? "Ready"
+                      : driverHealth?.errorCode ?? "Unavailable"}
+                  </span>
+                </div>
+                {driverCaps && (
+                  <div className="muted">
+                    Supported profiles: {driverCaps.supportedProfiles.join(", ")}
+                  </div>
+                )}
+                {binaryPath && (
+                  <div className="muted mono">Binary: {binaryPath}</div>
+                )}
+                {!available && errText && (
+                  <div className="muted" style={{ color: "var(--danger)" }}>
+                    {errText}
+                  </div>
+                )}
+                <input
+                  type="text"
+                  placeholder={`Optional absolute binary path override for ${entry.id}`}
+                  value={draftOverrides[entry.id] ?? ""}
+                  onChange={(e) => {
+                    setDirtyOverrides(true);
+                    setDraftOverrides((prev) => ({
+                      ...prev,
+                      [entry.id]: e.target.value,
+                    }));
+                  }}
+                />
+              </div>
+            );
+          })}
+
+          {overridesOp?.error && (
+            <div className="muted" style={{ color: "var(--danger)" }}>
+              {overridesOp.error}
+            </div>
+          )}
+          {savedNotice && (
+            <div className="muted" style={{ color: "var(--success)" }}>
+              {savedNotice}
+            </div>
+          )}
+
+          <div className="acts" style={{ marginTop: 4 }}>
+            <button
+              type="submit"
+              className="btn p"
+              disabled={!inTauri || (overridesOp?.busy ?? false)}
+            >
+              {overridesOp?.busy ? "Saving..." : "Save binary overrides"}
+            </button>
+          </div>
+        </form>
+
+        {agyUsage && (
+          <div style={{ marginTop: 16 }}>
+            <div className="field-label" style={{ marginBottom: 6 }}>
+              Antigravity (agy) Quota Buckets
+            </div>
+            {agyUsage.error ? (
+              <div className="muted" style={{ color: "var(--warn)" }}>
+                {agyUsage.error}
+              </div>
+            ) : agyUsage.report && agyUsage.report.groups.length > 0 ? (
+              <div className="row-list">
+                {agyUsage.report.groups.map((group) => (
+                  <div
+                    key={group.name}
+                    className="item-row"
+                    style={{ flexDirection: "column", alignItems: "stretch" }}
+                  >
+                    <strong>{group.name}</strong>
+                    {group.description && (
+                      <div className="muted">{group.description}</div>
+                    )}
+                    <div className="quota-buckets">
+                      {group.buckets.map((bucket) => (
+                        <div key={bucket.id} className="quota-row">
+                          <span>
+                            {bucket.name} ({bucket.window})
+                          </span>
+                          <span className="mono">
+                            {Math.round(bucket.remainingFraction * 100)}% left
+                            {bucket.resetTime
+                              ? ` · resets ${new Date(bucket.resetTime).toLocaleString()}`
+                              : ""}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="muted">No active quota buckets reported.</div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

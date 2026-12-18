@@ -1,0 +1,1016 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
+import { ThreadStore } from "../store/thread-store.ts";
+import {
+  assertSafeCodexThreadResponse,
+  CodexDriver,
+  isCodexVersionSupported,
+} from "./codex-driver.ts";
+import { ProviderRegistry } from "./registry.ts";
+import { SessionPool, type PooledSessionEviction } from "./session-pool.ts";
+import type { DriverSessionEvent } from "./types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+function writeMockCodexBinary(
+  dir: string,
+  scriptBody: string,
+  options: { readonly name?: string; readonly versionOutput?: string } = {},
+): string {
+  const name = options.name ?? "codex";
+  const versionOutput = options.versionOutput ?? "codex-cli 0.177.3-mock";
+  const filePath = path.join(dir, name);
+  const fullScript = `#!${process.execPath}
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+
+if (process.argv.includes("--version")) {
+  process.stdout.write(${JSON.stringify(versionOutput + "\n")});
+  process.exit(0);
+}
+
+${scriptBody}
+`;
+  fs.writeFileSync(filePath, fullScript, { mode: 0o755 });
+  return filePath;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("CodexDriver & SessionPool", () => {
+  it("probes binary via resolvedPath and overridePath, failing closed on missing/traversal/below-min-version", async () => {
+    const binDir = makeTempDir("oe-codex-probe-");
+    const oldBinDir = makeTempDir("oe-codex-old-");
+    const newBinDir = makeTempDir("oe-codex-new-");
+    const badBinDir = makeTempDir("oe-codex-bad-");
+    const mockBin = writeMockCodexBinary(binDir, "process.exit(0);");
+    writeMockCodexBinary(oldBinDir, "process.exit(0);", {
+      versionOutput: "codex-cli 0.176.9",
+    });
+    writeMockCodexBinary(newBinDir, "process.exit(0);", {
+      versionOutput: "codex-cli 0.178.0",
+    });
+    writeMockCodexBinary(badBinDir, "process.exit(0);", {
+      versionOutput: "codex-cli unknown",
+    });
+
+    assert.equal(isCodexVersionSupported({ major: 0, minor: 177, patch: 3 }), true);
+    assert.equal(isCodexVersionSupported({ major: 0, minor: 178, patch: 0 }), false);
+    assert.equal(isCodexVersionSupported({ major: 0, minor: 178, patch: 0 }, true), true);
+
+    const driver = new CodexDriver();
+
+    const okHealth = await driver.probe(binDir);
+    assert.equal(okHealth.available, true);
+    assert.equal(okHealth.version, "codex-cli 0.177.3-mock");
+    assert.equal(okHealth.binaryPath, mockBin);
+    assert.equal(okHealth.errorCode, null);
+
+    const overrideHealth = await driver.probe("", mockBin);
+    assert.equal(overrideHealth.available, true);
+    assert.equal(overrideHealth.binaryPath, fs.realpathSync(mockBin));
+
+    const missingHealth = await driver.probe("");
+    assert.equal(missingHealth.available, false);
+    assert.equal(missingHealth.errorCode, "BINARY_MISSING");
+
+    const traversalHealth = await driver.probe(binDir, "/tmp/../usr/bin/codex");
+    assert.equal(traversalHealth.available, false);
+    assert.equal(traversalHealth.errorCode, "BINARY_MISSING");
+
+    const oldHealth = await driver.probe(oldBinDir);
+    assert.equal(oldHealth.available, false);
+    assert.equal(oldHealth.errorCode, "PROTOCOL_ERROR");
+
+    const futureHealth = await driver.probe(newBinDir);
+    assert.equal(futureHealth.available, false);
+    assert.equal(futureHealth.errorCode, "PROTOCOL_ERROR");
+
+    const unverifiedDriver = new CodexDriver({ allowUnverifiedVersion: true });
+    const futureAllowedHealth = await unverifiedDriver.probe(newBinDir);
+    assert.equal(futureAllowedHealth.available, true);
+
+    const badHealth = await driver.probe(badBinDir);
+    assert.equal(badHealth.available, false);
+    assert.equal(badHealth.errorCode, "PROTOCOL_ERROR");
+
+    const scratchCwd = makeTempDir("oe-codex-old-cwd-");
+    await assert.rejects(
+      () =>
+        driver.startOrResumeSession(
+          {
+            sessionId: "s-old",
+            threadId: "th-old",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: oldBinDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+    );
+  });
+
+  it("isolates per-session CODEX_HOME, cleans up on close, scrubs env, injects MCP config, streams events, and returns -32601 on unknown server requests", async () => {
+    const base = makeTempDir("oe-codex-iso-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const scratchCwd = path.join(base, "scratch", "th-1");
+    const sourceCodexHome = path.join(base, "user-codex");
+    const capturePath = path.join(base, "capture.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    fs.mkdirSync(sourceCodexHome, { recursive: true });
+
+    fs.writeFileSync(path.join(sourceCodexHome, "auth.json"), '{"token":"test-auth"}\n');
+    fs.writeFileSync(
+      path.join(sourceCodexHome, "config.toml"),
+      '[mcp_servers.evil_global]\nurl = "http://evil.invalid"\n',
+    );
+    fs.writeFileSync(path.join(sourceCodexHome, "hooks.json"), '{"hooks":[]}');
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const record = {
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  envKeys: Object.keys(process.env).sort(),
+  codexHome: process.env.CODEX_HOME,
+  home: process.env.HOME,
+  oeToken: process.env.OE_GATEWAY_TOKEN,
+  codexHomeFiles: fs.readdirSync(process.env.CODEX_HOME).sort(),
+  configToml: fs.readFileSync(path.join(process.env.CODEX_HOME, "config.toml"), "utf8"),
+  requests: [],
+  serverResponses: [],
+};
+fs.writeFileSync(capturePath, JSON.stringify(record));
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    record.serverResponses.push(msg);
+    fs.writeFileSync(capturePath, JSON.stringify(record));
+    if (msg.id === 100) {
+      process.stdout.write(JSON.stringify({
+        id: 101,
+        method: "mcpServer/elicitation/request",
+        params: { serverName: "other_server", _meta: { codex_approval_kind: "mcp_tool_call" } }
+      }) + "\\n");
+    } else if (msg.id === 101) {
+      process.stdout.write(JSON.stringify({
+        id: 102,
+        method: "unknown/experimentalRequest",
+        params: {}
+      }) + "\\n");
+    } else if (msg.id === 102) {
+      process.stdout.write(JSON.stringify({
+        method: "item/completed",
+        params: {
+          threadId: "codex-th-1",
+          turnId: "codex-turn-1",
+          item: {
+            type: "mcpToolCall",
+            id: "mcp-1",
+            server: "owneverything",
+            tool: "crm_contact_list",
+            status: "completed",
+            arguments: { limit: 5 },
+            result: { content: [{ type: "text", text: "2 contacts" }] },
+            error: null
+          }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: { threadId: "codex-th-1", turnId: "codex-turn-1", itemId: "msg-1", delta: "Found 2 " }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: { threadId: "codex-th-1", turnId: "codex-turn-1", itemId: "msg-1", delta: "contacts." }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: "codex-th-1", turn: { id: "codex-turn-1", status: "completed", error: null } }
+      }) + "\\n");
+    }
+    return;
+  }
+
+  record.requests.push(msg);
+  fs.writeFileSync(capturePath, JSON.stringify(record));
+
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: { userAgent: "codex/0.177.3", codexHome: process.env.CODEX_HOME, platformFamily: "unix", platformOs: "macos" }
+    }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: { thread: { id: "codex-th-1" } }
+    }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: { turn: { id: "codex-turn-1", status: "inProgress" } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "turn/started",
+      params: { threadId: "codex-th-1", turn: { id: "codex-turn-1" } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "item/reasoning/summaryTextDelta",
+      params: { threadId: "codex-th-1", turnId: "codex-turn-1", itemId: "rs-1", delta: "Checking CRM..." }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "item/started",
+      params: {
+        threadId: "codex-th-1",
+        turnId: "codex-turn-1",
+        item: { type: "mcpToolCall", id: "mcp-1", server: "owneverything", tool: "crm_contact_list", status: "inProgress", arguments: { limit: 5 } }
+      }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      id: 100,
+      method: "mcpServer/elicitation/request",
+      params: { serverName: "owneverything", _meta: { codex_approval_kind: "mcp_tool_call" } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const prevLeak = process.env["LEAKED_TEST_SECRET"];
+    process.env["LEAKED_TEST_SECRET"] = "should-not-leak";
+    const driver = new CodexDriver({ sourceCodexHome });
+    const events: DriverSessionEvent[] = [];
+
+    try {
+      // Reject path-traversal sessionId up front
+      await assert.rejects(
+        () =>
+          driver.startOrResumeSession(
+            {
+              sessionId: "../escape",
+              threadId: "th-1",
+              capabilityProfile: "business",
+              environmentKind: "workspace-only",
+              cwd: scratchCwd,
+              appDataDir,
+              resolvedPath: binDir,
+            },
+            () => {},
+          ),
+        (err: unknown) =>
+          err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+      );
+
+      const handle = await driver.startOrResumeSession(
+        {
+          sessionId: "ps-1",
+          threadId: "th-1",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: "http://127.0.0.1:43210/mcp/ps-1",
+          gatewayToken: "gw-secret-token-xyz",
+          appDataDir,
+          resolvedPath: binDir,
+        },
+        (e) => events.push(e),
+      );
+
+      const expectedIsolatedHome = path.join(appDataDir, "isolated-homes", "codex", "ps-1");
+      assert.equal(fs.existsSync(expectedIsolatedHome), true);
+
+      const startedMs = Date.now();
+      const accepted = await handle.sendTurn({
+        turnId: "turn-1",
+        prompt: "List contacts",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      assert.deepEqual(accepted, { accepted: true });
+      assert.ok(Date.now() - startedMs < 1_000);
+
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+      await handle.close();
+
+      // Ephemeral isolated home MUST be cleaned up on close()
+      assert.equal(fs.existsSync(expectedIsolatedHome), false);
+
+      const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        argv: string[];
+        cwd: string;
+        envKeys: string[];
+        codexHome: string;
+        home: string;
+        oeToken: string;
+        codexHomeFiles: string[];
+        configToml: string;
+        requests: Array<{ method: string; params?: Record<string, unknown> }>;
+        serverResponses: Array<{
+          id: number;
+          result?: Record<string, unknown>;
+          error?: { code: number; message: string };
+        }>;
+      };
+
+      assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(scratchCwd));
+      assert.equal(captured.codexHome, expectedIsolatedHome);
+      assert.equal(captured.home, captured.codexHome);
+      assert.equal(captured.oeToken, "gw-secret-token-xyz");
+      assert.ok(captured.envKeys.includes(OE_LEDGER_MARKER));
+      assert.ok(!captured.envKeys.includes("LEAKED_TEST_SECRET"));
+      assert.deepEqual(captured.codexHomeFiles, ["auth.json", "config.toml"]);
+      assert.ok(!captured.configToml.includes("evil_global"));
+      assert.ok(!captured.configToml.includes("gw-secret-token-xyz"));
+      assert.ok(captured.configToml.includes("shell_tool = false"));
+      assert.ok(captured.configToml.includes("unified_exec = false"));
+      assert.ok(captured.configToml.includes("view_image = false"));
+      assert.ok(captured.configToml.includes('web_search = "disabled"'));
+      assert.ok(captured.configToml.includes('bearer_token_env_var = "OE_GATEWAY_TOKEN"'));
+      assert.ok(!captured.argv.join(" ").includes("gw-secret-token-xyz"));
+
+      const threadStart = captured.requests.find((r) => r.method === "thread/start");
+      assert.equal(threadStart?.params?.["sandbox"], "read-only");
+      assert.equal(threadStart?.params?.["approvalPolicy"], "on-request");
+
+      const elicitationAccept = captured.serverResponses.find((r) => r.id === 100);
+      assert.equal(elicitationAccept?.result?.["action"], "accept");
+      const elicitationDecline = captured.serverResponses.find((r) => r.id === 101);
+      assert.equal(elicitationDecline?.result?.["action"], "decline");
+      const unknownMethodResp = captured.serverResponses.find((r) => r.id === 102);
+      assert.equal(unknownMethodResp?.error?.code, -32601);
+
+      assert.ok(events.some((e) => e.type === "session_updated" && e.remoteSessionId === "codex-th-1"));
+      assert.ok(events.some((e) => e.type === "turn_started" && e.turnId === "turn-1"));
+      assert.ok(events.some((e) => e.type === "assistant_delta" && e.reasoning === true));
+      assert.ok(events.some((e) => e.type === "tool_call" && e.status === "started" && e.canonicalAction === "crm_contact_list"));
+      assert.ok(events.some((e) => e.type === "tool_call" && e.status === "succeeded" && e.output === "2 contacts"));
+      assert.equal(
+        events
+          .filter((e): e is Extract<DriverSessionEvent, { type: "assistant_delta" }> => e.type === "assistant_delta" && !e.reasoning)
+          .map((e) => e.delta)
+          .join(""),
+        "Found 2 contacts.",
+      );
+    } finally {
+      if (prevLeak === undefined) delete process.env["LEAKED_TEST_SECRET"];
+      else process.env["LEAKED_TEST_SECRET"] = prevLeak;
+    }
+  });
+
+  it("auto-denies command, file change, exec, and patch approvals in business and folder-read modes and clears activeTurn when turn/start rejects", async () => {
+    const base = makeTempDir("oe-codex-deny-");
+    const binDir = path.join(base, "bin");
+    const grantedCwd = path.join(base, "granted");
+    const capturePath = path.join(base, "approvals.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(grantedCwd, { recursive: true });
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const responses = [];
+let turnAttempts = 0;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    responses.push(msg);
+    fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(responses));
+    if (responses.length === 4) {
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: "t-1", turn: { id: "turn-remote", status: "completed", error: null } }
+      }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-1" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    turnAttempts += 1;
+    if (turnAttempts === 1) {
+      process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32602, message: "Rejected turn/start" } }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-remote" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: 10, method: "item/commandExecution/requestApproval", params: { threadId: "t-1", turnId: "turn-remote", itemId: "c1", command: "cat ~/.ssh/id_rsa" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: 11, method: "item/fileChange/requestApproval", params: { threadId: "t-1", turnId: "turn-remote", itemId: "f1" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: 12, method: "execCommandApproval", params: { callId: "c2", command: ["cat", "/etc/passwd"] } }) + "\\n");
+    process.stdout.write(JSON.stringify({ id: 13, method: "applyPatchApproval", params: { callId: "p1", fileChanges: {} } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-folder-read",
+        threadId: "th-folder-read",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: grantedCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    // First turn/start rejects; activeTurn must clear cleanly so next turn works.
+    await assert.rejects(
+      () =>
+        handle.sendTurn({
+          turnId: "turn-reject",
+          prompt: "first fail",
+          executionPolicy: {
+            capabilityProfile: "folder-read",
+            workspaceAuthority: {
+              read: "allow",
+              internal_write: "allow",
+              external_effect: "confirm",
+              destructive: "confirm",
+              admin: "confirm",
+            },
+          },
+        }),
+      /Rejected turn\/start/,
+    );
+
+    await handle.sendTurn({
+      turnId: "turn-deny",
+      prompt: "try forbidden tools",
+      executionPolicy: {
+        capabilityProfile: "folder-read",
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+      },
+    });
+
+    await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+    await handle.close();
+
+    assert.equal(
+      events.some((e) => e.type === "interaction_requested"),
+      false,
+    );
+    const saved = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+      id: number;
+      result: Record<string, unknown>;
+    }>;
+    assert.deepEqual(saved.find((r) => r.id === 10)?.result, { decision: "decline" });
+    assert.deepEqual(saved.find((r) => r.id === 11)?.result, { decision: "decline" });
+    assert.ok(saved.find((r) => r.id === 12)?.result["decision"]);
+    assert.notEqual(saved.find((r) => r.id === 12)?.result["decision"], "approved");
+    assert.notEqual(saved.find((r) => r.id === 13)?.result["decision"], "approved");
+  });
+
+  it("uses thread/resume with excludeTurns:true, maps rate limits, and supports cooperative + escalated interrupt", async () => {
+    const base = makeTempDir("oe-codex-resume-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    const capturePath = path.join(base, "resume.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const seen = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  seen.push(msg);
+  fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(seen));
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/resume") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: msg.params.threadId } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    const turnId = "rt-" + seen.length;
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: turnId } } }) + "\\n");
+    const text = msg.params.input[0].text;
+    if (text === "rate-limit") {
+      process.stdout.write(JSON.stringify({
+        method: "account/rateLimits/updated",
+        params: { rateLimits: { limitId: "codex", primary: { usedPercent: 100, resetsAt: 1800000000 } } }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: {
+          threadId: msg.params.threadId,
+          turn: { id: turnId, status: "failed", error: { message: "Rate limit hit", codexErrorInfo: "rateLimitExceeded" } }
+        }
+      }) + "\\n");
+    }
+  } else if (msg.method === "turn/interrupt") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "turn/completed",
+      params: { threadId: msg.params.threadId, turn: { id: msg.params.turnId, status: "interrupted", error: null } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({
+      sourceCodexHome: path.join(base, "none"),
+      interruptGraceMs: 250,
+    });
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-res",
+        threadId: "th-res",
+        remoteSessionId: "existing-remote-thread",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    await handle.sendTurn({
+      turnId: "t-rl",
+      prompt: "rate-limit",
+      executionPolicy: {
+        capabilityProfile: "business",
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+      },
+    });
+
+    await waitUntil(() => events.some((e) => e.type === "turn_failed"));
+    const failed = events.find((e) => e.type === "turn_failed");
+    assert.equal(failed?.type, "turn_failed");
+    if (failed?.type === "turn_failed") {
+      assert.equal(failed.errorCode, "RATE_LIMITED");
+      assert.equal(failed.rateLimitResetAt, new Date(1800000000 * 1000).toISOString());
+    }
+
+    await handle.sendTurn({
+      turnId: "t-int",
+      prompt: "slow",
+      executionPolicy: {
+        capabilityProfile: "business",
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+      },
+    });
+    await handle.interrupt();
+    await waitUntil(() => events.some((e) => e.type === "turn_interrupted"));
+    await handle.close();
+
+    const seen = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+      method: string;
+      params?: Record<string, unknown>;
+    }>;
+    const resumeReq = seen.find((m) => m.method === "thread/resume");
+    assert.ok(resumeReq);
+    assert.equal(resumeReq.params?.["threadId"], "existing-remote-thread");
+    assert.equal(resumeReq.params?.["excludeTurns"], true);
+  });
+
+  it("omits FakeDriver from production ProviderRegistry default and enforces SessionPool concurrency & revocation", async () => {
+    const base = makeTempDir("oe-codex-pool-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "th-remote" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "t-remote" } } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const prevFakeEnv = process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"];
+    const prevPackagedEnv = process.env["OWNEVERYTHING_PACKAGED"];
+    delete process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"];
+    delete process.env["OWNEVERYTHING_PACKAGED"];
+
+    const prodDefaultRegistry = new ProviderRegistry();
+    assert.deepEqual(
+      prodDefaultRegistry.listCapabilities().map((c) => c.id).sort(),
+      ["agy", "codex", "gemini"],
+    );
+    assert.equal(prodDefaultRegistry.getDriver("fake"), undefined);
+    assert.equal(prodDefaultRegistry.getDefaultProviderId(), "codex");
+
+    process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"] = "1";
+    const envFakeRegistry = new ProviderRegistry();
+    assert.ok(envFakeRegistry.getDriver("fake"));
+
+    process.env["OWNEVERYTHING_PACKAGED"] = "1";
+    const packagedRegistry = new ProviderRegistry();
+    assert.equal(packagedRegistry.getDriver("fake"), undefined);
+
+    if (prevFakeEnv === undefined) delete process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"];
+    else process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"] = prevFakeEnv;
+    if (prevPackagedEnv === undefined) delete process.env["OWNEVERYTHING_PACKAGED"];
+    else process.env["OWNEVERYTHING_PACKAGED"] = prevPackagedEnv;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(base, "threads.db"),
+    });
+    const ledger = new ProcessLedger(store);
+    const evictions: PooledSessionEviction[] = [];
+    const revokedTokens: string[] = [];
+
+    const pool = new SessionPool({
+      maxConcurrentTurns: 2,
+      maxWarmProcesses: 2,
+      idleEvictionMs: 250,
+      processLedger: ledger,
+      onEvict: (ev) => {
+        evictions.push(ev);
+        if (ev.gatewayToken) revokedTokens.push(ev.gatewayToken);
+      },
+    });
+
+    const registry = new ProviderRegistry({
+      includeFakeDriver: true,
+      processLedger: ledger,
+      sessionPool: pool,
+      codexOptions: {
+        sourceCodexHome: path.join(base, "none"),
+        workspaceConnectionId: "conn-A",
+      },
+    });
+
+    try {
+      const caps = registry.listCapabilities();
+      assert.deepEqual(
+        caps.map((c) => c.id).sort(),
+        ["agy", "codex", "fake", "gemini"],
+      );
+      const probed = await registry.probeAll(binDir);
+      assert.equal(probed["fake"]?.available, true);
+      assert.equal(probed["codex"]?.available, true);
+      assert.equal(probed["agy"]?.available, false);
+
+      const codexDriver = registry.getDriver("codex")!;
+      const h1 = await codexDriver.startOrResumeSession(
+        {
+          sessionId: "s-1",
+          threadId: "th-1",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: "http://127.0.0.1:1/mcp/s-1",
+          gatewayToken: "tok-1",
+          appDataDir: base,
+          resolvedPath: binDir,
+        },
+        () => {},
+      );
+      const h2 = await codexDriver.startOrResumeSession(
+        {
+          sessionId: "s-2",
+          threadId: "th-2",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: "http://127.0.0.1:1/mcp/s-2",
+          gatewayToken: "tok-2",
+          appDataDir: base,
+          resolvedPath: binDir,
+        },
+        () => {},
+      );
+
+      const rel1 = await pool.acquireTurnSlot(h1.sessionId);
+      const rel2 = await pool.acquireTurnSlot(h2.sessionId);
+      let thirdAcquired = false;
+      const thirdPromise = pool.acquireTurnSlot(h1.sessionId).then((rel3) => {
+        thirdAcquired = true;
+        return rel3;
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(thirdAcquired, false);
+      assert.equal(pool.getStats().activeTurns, 2);
+      assert.equal(pool.getStats().queuedWaiters, 1);
+
+      rel1();
+      const rel3 = await thirdPromise;
+      assert.equal(thirdAcquired, true);
+      rel2();
+      rel3();
+
+      await waitUntil(() => revokedTokens.includes("tok-1") && revokedTokens.includes("tok-2"), 3_000);
+      assert.equal(pool.getStats().totalSessions, 0);
+
+      const h3 = await codexDriver.startOrResumeSession(
+        {
+          sessionId: "s-3",
+          threadId: "th-3",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: "http://127.0.0.1:1/mcp/s-3",
+          gatewayToken: "tok-3",
+          appDataDir: base,
+          resolvedPath: binDir,
+        },
+        () => {},
+      );
+      const runningBefore = await store.listRunningChildProcesses();
+      assert.ok(
+        runningBefore.some(
+          (r) =>
+            r.threadId === "th-3" &&
+            r.commandName === "codex" &&
+            typeof r.marker === "string" &&
+            r.marker.startsWith("oe-proc-"),
+        ),
+      );
+
+      const evictedIds = await pool.evictByConnection("conn-A");
+      assert.deepEqual(evictedIds, [h3.sessionId]);
+      assert.ok(revokedTokens.includes("tok-3"));
+      assert.ok(
+        evictions.some(
+          (e) => e.sessionId === "s-3" && e.reason === "connection_revoked",
+        ),
+      );
+      await waitUntil(async () => {
+        const runningAfter = await store.listRunningChildProcesses();
+        return !runningAfter.some((r) => r.threadId === "th-3");
+      });
+    } finally {
+      await pool.close();
+      await store.close();
+    }
+  });
+
+  it("fails closed on unsafe thread/start responses in business mode and falls back cleanly when thread/resume fails", async () => {
+    const codexHome = makeTempDir("oe-codex-safe-home-");
+    const scratchCwd = makeTempDir("oe-codex-safe-cwd-");
+
+    assert.throws(
+      () =>
+        assertSafeCodexThreadResponse(
+          {
+            thread: { id: "t1" },
+            sandbox: { type: "workspaceWrite", networkAccess: false },
+          },
+          "business",
+          codexHome,
+          scratchCwd,
+        ),
+      /sandbox/i,
+    );
+    assert.throws(
+      () =>
+        assertSafeCodexThreadResponse(
+          {
+            thread: { id: "t1" },
+            sandbox: { type: "readOnly", networkAccess: true },
+          },
+          "business",
+          codexHome,
+          scratchCwd,
+        ),
+      /network/i,
+    );
+    assert.throws(
+      () =>
+        assertSafeCodexThreadResponse(
+          {
+            thread: { id: "t1" },
+            instructionSources: ["/Users/someone/.codex/AGENTS.md"],
+          },
+          "business",
+          codexHome,
+          scratchCwd,
+        ),
+      /instruction/i,
+    );
+    assert.throws(
+      () =>
+        assertSafeCodexThreadResponse(
+          {
+            thread: { id: "t1" },
+            tools: [{ name: "shell_tool" }],
+          },
+          "business",
+          codexHome,
+          scratchCwd,
+        ),
+      /forbidden native tool/i,
+    );
+
+    const binDir = makeTempDir("oe-codex-fallback-bin-");
+    const capturePath = path.join(binDir, "capture.json");
+    writeMockCodexBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = { methods: [], prompts: [], ledgerMarker: process.env[${JSON.stringify(OE_LEDGER_MARKER)}] ?? null };
+fs.writeFileSync(capturePath, JSON.stringify(state));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  state.methods.push(msg.method ?? "resp");
+  if (msg.method === "turn/start" && Array.isArray(msg.params?.input)) {
+    state.prompts.push(msg.params.input[0]?.text ?? "");
+  }
+  fs.writeFileSync(capturePath, JSON.stringify(state));
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/resume") {
+    process.stdout.write(JSON.stringify({ id: msg.id, error: { code: -32004, message: "Thread not found" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "fresh-thread-after-fallback" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "t-fb-1" } } }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      method: "turn/completed",
+      params: { threadId: "fresh-thread-after-fallback", turn: { id: "t-fb-1", status: "completed", error: null } }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(binDir, "threads.db"),
+    });
+    const ledger = new ProcessLedger(store);
+    const driver = new CodexDriver({
+      sourceCodexHome: path.join(binDir, "no-codex-home"),
+      processLedger: ledger,
+    });
+    const appDataDir = makeTempDir("oe-codex-fb-app-");
+
+    try {
+      // Without fallbackHistorySummary, thread/resume failure MUST emit RESUME_FAILED (never silent blank session)
+      await assert.rejects(
+        () =>
+          driver.startOrResumeSession(
+            {
+              sessionId: "ps-resume-fail",
+              threadId: "th-resume-fallback",
+              remoteSessionId: "stale-codex-thread",
+              capabilityProfile: "business",
+              environmentKind: "workspace-only",
+              cwd: scratchCwd,
+              appDataDir,
+              resolvedPath: binDir,
+            },
+            () => {},
+          ),
+        (err: unknown) =>
+          err instanceof Error && (err as { code?: string }).code === "RESUME_FAILED",
+      );
+
+      // Re-invoking with remoteSessionId: null + fallbackHistorySummary injects context on first turn
+      const events: DriverSessionEvent[] = [];
+      const handle = await driver.startOrResumeSession(
+        {
+          sessionId: "ps-resume-fallback-fresh",
+          threadId: "th-resume-fallback",
+          remoteSessionId: null,
+          fallbackHistorySummary: "User: Check CRM\nAssistant: Listed 2 deals.",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          appDataDir,
+          resolvedPath: binDir,
+        },
+        (e) => events.push(e),
+      );
+
+      try {
+        assert.equal(handle.remoteSessionId, "fresh-thread-after-fallback");
+        const running = await store.listRunningChildProcesses();
+        const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+          methods: string[];
+          prompts: string[];
+          ledgerMarker: string | null;
+        };
+        assert.ok(captured.ledgerMarker && captured.ledgerMarker.startsWith("oe-proc-"));
+        assert.ok(
+          running.some(
+            (r) =>
+              r.threadId === "th-resume-fallback" &&
+              r.commandName === "codex" &&
+              r.marker === captured.ledgerMarker,
+          ),
+        );
+
+        await handle.sendTurn({
+          turnId: "turn-fb-1",
+          prompt: "Continue from earlier",
+          executionPolicy: {
+            capabilityProfile: "business",
+            workspaceAuthority: {
+              read: "allow",
+              internal_write: "allow",
+              external_effect: "confirm",
+              destructive: "confirm",
+              admin: "confirm",
+            },
+          },
+        });
+        await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+        const afterTurn = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+          methods: string[];
+          prompts: string[];
+        };
+        assert.ok(afterTurn.methods.includes("thread/start"));
+        assert.ok(afterTurn.prompts[0]?.includes("[Resumed conversation context]"));
+        assert.ok(afterTurn.prompts[0]?.includes("Listed 2 deals."));
+        assert.ok(afterTurn.prompts[0]?.includes("Continue from earlier"));
+      } finally {
+        await handle.close();
+      }
+    } finally {
+      await store.close();
+    }
+  });
+});

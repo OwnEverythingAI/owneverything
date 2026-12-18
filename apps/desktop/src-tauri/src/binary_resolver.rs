@@ -1,7 +1,10 @@
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub const REQUIRED_PG_BINARIES: &[&str] = &[
@@ -413,6 +416,345 @@ pub fn resolve_pg_binaries_with_inputs(
     })
 }
 
+const LOGIN_SHELL_PATH_MARKER: &str = "__OE_PATH__";
+const ALLOWED_LOGIN_SHELLS: &[&str] = &["/bin/zsh", "/bin/bash", "/bin/sh"];
+const KNOWN_PROVIDER_IDS: &[&str] = &["codex", "agy", "gemini", "claude", "ollama", "openclaw"];
+
+static CACHED_LOGIN_SHELL_PATH: OnceLock<Option<String>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinaryResolveError {
+    InvalidProviderId {
+        provider_id: String,
+    },
+    InvalidOverride {
+        provider_id: String,
+        path: PathBuf,
+        reason: String,
+    },
+    #[cfg_attr(not(test), allow(dead_code))]
+    NotFound {
+        provider_id: String,
+        checked_dirs: Vec<PathBuf>,
+    },
+}
+
+impl fmt::Display for BinaryResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidProviderId { provider_id } => {
+                write!(f, "Unsupported provider identifier '{provider_id}'")
+            }
+            Self::InvalidOverride {
+                provider_id,
+                path,
+                reason,
+            } => write!(
+                f,
+                "Invalid binary override for '{provider_id}' at '{}': {reason}",
+                path.display()
+            ),
+            Self::NotFound {
+                provider_id,
+                checked_dirs,
+            } => write!(
+                f,
+                "Provider binary '{provider_id}' not found (checked {} directory(s) on PATH)",
+                checked_dirs.len()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BinaryResolveError {}
+
+pub fn validate_provider_id(provider_id: &str) -> Result<&str, BinaryResolveError> {
+    let trimmed = provider_id.trim();
+    if KNOWN_PROVIDER_IDS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(BinaryResolveError::InvalidProviderId {
+            provider_id: provider_id.to_string(),
+        })
+    }
+}
+
+pub fn validate_override_binary_path(
+    provider_id: &str,
+    raw_path: &Path,
+) -> Result<PathBuf, BinaryResolveError> {
+    let raw_str = raw_path.as_os_str().to_string_lossy();
+    if raw_str.trim().is_empty() {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: raw_path.to_path_buf(),
+            reason: "path must not be empty".to_string(),
+        });
+    }
+    if !raw_path.is_absolute() {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: raw_path.to_path_buf(),
+            reason: "override path must be absolute".to_string(),
+        });
+    }
+    if raw_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: raw_path.to_path_buf(),
+            reason: "path traversal ('..') is not allowed".to_string(),
+        });
+    }
+    let canonical = std::fs::canonicalize(raw_path).map_err(|e| BinaryResolveError::InvalidOverride {
+        provider_id: provider_id.to_string(),
+        path: raw_path.to_path_buf(),
+        reason: format!("failed to resolve override path: {e}"),
+    })?;
+    if canonical
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: raw_path.to_path_buf(),
+            reason: "canonical path traversal is not allowed".to_string(),
+        });
+    }
+    if !canonical.is_file() {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: canonical,
+            reason: "path must be a regular file".to_string(),
+        });
+    }
+    if !is_executable_file(&canonical) {
+        return Err(BinaryResolveError::InvalidOverride {
+            provider_id: provider_id.to_string(),
+            path: canonical,
+            reason: "file is not executable".to_string(),
+        });
+    }
+    Ok(canonical)
+}
+
+pub fn extract_login_shell_path_marker(output: &str) -> Option<String> {
+    let start = output.find(LOGIN_SHELL_PATH_MARKER)?;
+    let rest = &output[start + LOGIN_SHELL_PATH_MARKER.len()..];
+    let end = rest.find(LOGIN_SHELL_PATH_MARKER)?;
+    let extracted = rest[..end].trim();
+    if extracted.is_empty() {
+        None
+    } else {
+        Some(extracted.to_string())
+    }
+}
+
+pub fn select_allowed_login_shell(shell_env: Option<&str>) -> Option<PathBuf> {
+    if let Some(candidate) = shell_env.map(str::trim).filter(|s| !s.is_empty())
+        && ALLOWED_LOGIN_SHELLS.contains(&candidate)
+        && Path::new(candidate).is_file()
+    {
+        return Some(PathBuf::from(candidate));
+    }
+    for fallback in ALLOWED_LOGIN_SHELLS {
+        let path = Path::new(fallback);
+        if path.is_file() {
+            return Some(path.to_path_buf());
+        }
+    }
+    None
+}
+
+pub fn merge_path_entries(
+    login_shell_path: Option<&str>,
+    existing_path: Option<&str>,
+    home_dir: Option<&Path>,
+) -> Option<String> {
+    let mut ordered: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    let mut push_entry = |entry: PathBuf| {
+        if entry.as_os_str().is_empty() {
+            return;
+        }
+        if seen.insert(entry.clone()) {
+            ordered.push(entry);
+        }
+    };
+
+    if let Some(raw) = login_shell_path {
+        for entry in env::split_paths(raw) {
+            push_entry(entry);
+        }
+    }
+    if let Some(raw) = existing_path {
+        for entry in env::split_paths(raw) {
+            push_entry(entry);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        push_entry(PathBuf::from("/opt/homebrew/bin"));
+        push_entry(PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = home_dir
+        && !home.as_os_str().is_empty()
+    {
+        push_entry(home.join(".local").join("bin"));
+    }
+
+    if ordered.is_empty() {
+        return None;
+    }
+    env::join_paths(ordered)
+        .ok()
+        .map(|os| os.to_string_lossy().into_owned())
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+#[cfg(unix)]
+fn kill_probe_process_group(child: &mut std::process::Child) {
+    let pid = child.id();
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: Child was spawned with `process_group(0)`, so `-pid` targets its process group.
+        unsafe {
+            let _ = kill(-(pid as i32), 9);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn run_shell_path_probe(shell: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    let mut cmd = Command::new(shell);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().ok()?;
+
+    let stdout_pipe = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        const MAX_PROBE_STDOUT: usize = 256 * 1024;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(MAX_PROBE_STDOUT as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                // Ensure any background grandchild spawned by an interactive rc file cannot hold stdout open.
+                let wait_deadline = Instant::now() + Duration::from_millis(100);
+                while !reader_handle.is_finished() && Instant::now() < wait_deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if !reader_handle.is_finished() {
+                    kill_probe_process_group(&mut child);
+                }
+                let bytes = reader_handle.join().unwrap_or_default();
+                let stdout = String::from_utf8_lossy(&bytes);
+                return extract_login_shell_path_marker(&stdout);
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    kill_probe_process_group(&mut child);
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                kill_probe_process_group(&mut child);
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn probe_login_shell_path(shell: &Path, timeout: Duration) -> Option<String> {
+    const PROBE_CMD: &str = "printf \"__OE_PATH__%s__OE_PATH__\" \"$PATH\"";
+    run_shell_path_probe(shell, &["-l", "-i", "-c", PROBE_CMD], timeout)
+        .or_else(|| run_shell_path_probe(shell, &["-l", "-c", PROBE_CMD], timeout))
+}
+
+pub fn resolve_login_shell_path_uncached() -> Option<String> {
+    let existing_path = env::var("PATH").ok();
+    let home_dir = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+
+    #[cfg(unix)]
+    let login_path = {
+        let shell_env = env::var("SHELL").ok();
+        select_allowed_login_shell(shell_env.as_deref())
+            .and_then(|shell| probe_login_shell_path(&shell, Duration::from_secs(2)))
+    };
+    #[cfg(not(unix))]
+    let login_path: Option<String> = None;
+
+    merge_path_entries(
+        login_path.as_deref(),
+        existing_path.as_deref(),
+        home_dir.as_deref(),
+    )
+}
+
+pub fn resolve_login_shell_path() -> Option<String> {
+    CACHED_LOGIN_SHELL_PATH
+        .get_or_init(resolve_login_shell_path_uncached)
+        .clone()
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn resolve_provider_binary(
+    provider_id: &str,
+    overrides: &HashMap<String, PathBuf>,
+    resolved_path: &str,
+) -> Result<PathBuf, BinaryResolveError> {
+    let valid_id = validate_provider_id(provider_id)?;
+
+    if let Some(override_path) = overrides.get(valid_id) {
+        return validate_override_binary_path(valid_id, override_path);
+    }
+
+    let bin_name = exe_name(valid_id);
+    let mut checked_dirs = Vec::new();
+    for dir in env::split_paths(resolved_path) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        checked_dirs.push(dir.clone());
+        let candidate = dir.join(&bin_name);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+
+    Err(BinaryResolveError::NotFound {
+        provider_id: valid_id.to_string(),
+        checked_dirs,
+    })
+}
+
 #[cfg(test)]
 pub mod test_support {
     use super::REQUIRED_PG_BINARIES;
@@ -449,11 +791,14 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::{
-        PgBinaryError, ResolverEnvOverrides, parse_pg_major_version,
-        resolve_pg_binaries_with_inputs, test_support::create_mock_pg_bin_dir,
+        BinaryResolveError, PgBinaryError, ResolverEnvOverrides, extract_login_shell_path_marker,
+        merge_path_entries, parse_pg_major_version, resolve_pg_binaries_with_inputs,
+        resolve_provider_binary, select_allowed_login_shell, test_support::create_mock_pg_bin_dir,
+        validate_override_binary_path,
     };
+    use std::collections::HashMap;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -627,5 +972,140 @@ mod tests {
         assert_eq!(prev.bin_dir, pg17_dir);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extracts_login_shell_path_marker_ignoring_rc_banner_noise() {
+        let noisy = "Welcome to zsh\n__OE_PATH__/opt/homebrew/bin:/usr/bin:/bin__OE_PATH__\nbye\n";
+        assert_eq!(
+            extract_login_shell_path_marker(noisy),
+            Some("/opt/homebrew/bin:/usr/bin:/bin".to_string())
+        );
+        assert_eq!(extract_login_shell_path_marker("no marker"), None);
+        assert_eq!(
+            extract_login_shell_path_marker("__OE_PATH__   __OE_PATH__"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selects_only_allowlisted_login_shells() {
+        assert_eq!(
+            select_allowed_login_shell(Some("/bin/sh")),
+            Some(PathBuf::from("/bin/sh"))
+        );
+        // Untrusted $SHELL must not be executed; falls back to allowlisted shell
+        let fallback = select_allowed_login_shell(Some("/tmp/evil-shell"));
+        assert!(fallback.is_some());
+        let fallback_str = fallback.unwrap().to_string_lossy().into_owned();
+        assert!(matches!(
+            fallback_str.as_str(),
+            "/bin/zsh" | "/bin/bash" | "/bin/sh"
+        ));
+    }
+
+    #[test]
+    fn merges_and_deduplicates_paths_preserving_precedence_and_fallbacks() {
+        let merged = merge_path_entries(
+            Some("/Users/dev/.nvm/bin:/opt/homebrew/bin:/usr/bin"),
+            Some("/usr/bin:/bin:/usr/local/bin"),
+            Some(Path::new("/Users/dev")),
+        )
+        .unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&merged).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/Users/dev/.nvm/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/Users/dev/.local/bin"),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_provider_binary_and_rejects_invalid_or_traversing_overrides() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("provider-bin");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let path_codex = bin_dir.join("codex");
+        fs::write(&path_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&path_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let override_codex = base.join("custom-codex");
+        fs::write(&override_codex, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&override_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let non_exec = base.join("non-exec-codex");
+        fs::write(&non_exec, "not executable").unwrap();
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let resolved_path = bin_dir.to_string_lossy().into_owned();
+
+        // 1. Falls back to resolved PATH when no override is configured
+        let found = resolve_provider_binary("codex", &HashMap::new(), &resolved_path).unwrap();
+        assert_eq!(found, path_codex);
+
+        // 2. Valid override takes precedence over PATH and canonicalizes symlinks
+        let symlink_codex = base.join("codex-symlink");
+        std::os::unix::fs::symlink(&override_codex, &symlink_codex).unwrap();
+        let mut overrides = HashMap::new();
+        overrides.insert("codex".to_string(), symlink_codex.clone());
+        let found_override = resolve_provider_binary("codex", &overrides, &resolved_path).unwrap();
+        assert_eq!(found_override, fs::canonicalize(&override_codex).unwrap());
+
+        // 2b. Relative override path fails closed
+        let mut rel_overrides = HashMap::new();
+        rel_overrides.insert("codex".to_string(), PathBuf::from("./custom-codex"));
+        let err = resolve_provider_binary("codex", &rel_overrides, &resolved_path).unwrap_err();
+        assert!(matches!(err, BinaryResolveError::InvalidOverride { .. }));
+
+        // 3. Path traversal in override fails closed without falling back to PATH
+        let traversing = bin_dir.join("..").join("custom-codex");
+        let mut bad_overrides = HashMap::new();
+        bad_overrides.insert("codex".to_string(), traversing);
+        let err = resolve_provider_binary("codex", &bad_overrides, &resolved_path).unwrap_err();
+        assert!(matches!(err, BinaryResolveError::InvalidOverride { .. }));
+
+        // 4. Non-executable override fails closed
+        let mut non_exec_overrides = HashMap::new();
+        non_exec_overrides.insert("codex".to_string(), non_exec);
+        let err =
+            resolve_provider_binary("codex", &non_exec_overrides, &resolved_path).unwrap_err();
+        assert!(matches!(err, BinaryResolveError::InvalidOverride { .. }));
+
+        // 5. Directory override fails closed
+        assert!(validate_override_binary_path("codex", &bin_dir).is_err());
+
+        // 6. Unknown provider ID fails closed
+        let err = resolve_provider_binary("../sh", &HashMap::new(), &resolved_path).unwrap_err();
+        assert!(matches!(err, BinaryResolveError::InvalidProviderId { .. }));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_path_probe_kills_hanging_shell_on_timeout_without_leaking() {
+        let start = std::time::Instant::now();
+        let res = super::run_shell_path_probe(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 30"],
+            std::time::Duration::from_millis(100),
+        );
+        assert_eq!(res, None);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "hanging shell probe took too long: {:?}",
+            start.elapsed()
+        );
     }
 }

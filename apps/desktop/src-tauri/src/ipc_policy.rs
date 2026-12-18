@@ -1,5 +1,222 @@
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 use url::Url;
+
+pub const REGISTERED_COMMANDS: &[&str] = &[
+    "desktop_list_workspaces",
+    "desktop_pair_workspace",
+    "desktop_unpair_workspace",
+    "desktop_open_workspace_window",
+    "desktop_get_local_mode_status",
+    "desktop_start_local_mode",
+    "desktop_stop_local_mode",
+    "desktop_open_local_workspace_window",
+    "desktop_migrate_local_to_cloud",
+    "desktop_list_granted_folders",
+    "desktop_add_granted_folder",
+    "desktop_remove_granted_folder",
+    "desktop_probe_clis",
+    "desktop_list_approvals",
+    "desktop_resolve_approval",
+    "desktop_list_automations",
+    "desktop_list_runs",
+    "desktop_set_provider_overrides",
+    "desktop_open_external_url",
+    "desktop_thread_rpc",
+];
+
+pub const ALLOWED_THREAD_RPC_METHODS: &[&str] = &[
+    "thread.list",
+    "thread.create",
+    "thread.get",
+    "thread.sendTurn",
+    "thread.interrupt",
+    "thread.enqueueFollowUp",
+    "thread.editQueuedInput",
+    "thread.reorderQueuedInput",
+    "thread.cancelQueuedInput",
+    "thread.resolveInteraction",
+    "thread.queued.edit",
+    "thread.queued.reorder",
+    "thread.queued.cancel",
+    "thread.interaction.resolve",
+    "thread.archive",
+    "thread.setDraft",
+    "thread.markRead",
+    "thread.subscribe",
+    "thread.unsubscribe",
+    "provider.list",
+    "provider.probe",
+    "provider.usage",
+    "connection.list",
+    "connection.refresh",
+    "deviceGrant.list",
+    "deviceGrant.grant",
+    "deviceGrant.revoke",
+    "sidecar.retry",
+];
+
+pub fn validate_thread_rpc_method(method: &str) -> Result<&str, String> {
+    let trimmed = method.trim();
+    if ALLOWED_THREAD_RPC_METHODS.contains(&trimmed) {
+        Ok(trimmed)
+    } else {
+        Err(format!(
+            "Thread RPC method '{trimmed}' is not in the allowed sidecar method list"
+        ))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRouteTarget {
+    pub module: String,
+    #[serde(default)]
+    pub record_type: Option<String>,
+    #[serde(default)]
+    pub record_id: Option<String>,
+}
+
+fn is_valid_route_segment(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 80
+        && bytes[0].is_ascii_lowercase()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn is_valid_record_id(record_id: &str) -> bool {
+    let char_count = record_id.chars().count();
+    (1..=200).contains(&char_count)
+        && record_id != "."
+        && record_id != ".."
+        && !record_id
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn build_workspace_target_url(
+    origin: &Url,
+    route: Option<&WorkspaceRouteTarget>,
+) -> Result<Url, String> {
+    let Some(target_route) = route else {
+        return Ok(origin.clone());
+    };
+
+    if !is_valid_route_segment(&target_route.module) {
+        return Err(format!(
+            "Invalid workspace route module '{}'",
+            target_route.module
+        ));
+    }
+
+    let mut target = origin.clone();
+    target.set_query(None);
+    target.set_fragment(None);
+
+    match (
+        target_route.record_type.as_deref(),
+        target_route.record_id.as_deref(),
+    ) {
+        (None, None) => {
+            let mut segments = target
+                .path_segments_mut()
+                .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
+            segments.clear();
+            segments.push(&target_route.module);
+        }
+        (Some(record_type), Some(record_id)) => {
+            if !is_valid_route_segment(record_type) {
+                return Err(format!("Invalid workspace route recordType '{record_type}'"));
+            }
+            if !is_valid_record_id(record_id) {
+                return Err("Invalid workspace route recordId".to_string());
+            }
+            let mut segments = target
+                .path_segments_mut()
+                .map_err(|_| "Workspace origin cannot carry path segments".to_string())?;
+            segments.clear();
+            segments.push(&target_route.module);
+            segments.push(record_type);
+            segments.push(record_id);
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "Workspace route target must provide both recordType and recordId when targeting a record"
+                    .to_string(),
+            );
+        }
+    }
+
+    if !is_allowed_remote_navigation(origin, &target) {
+        return Err("Constructed workspace target URL escaped paired origin".to_string());
+    }
+
+    Ok(target)
+}
+
+pub fn validate_main_cockpit_caller(
+    label: &str,
+    url: &Url,
+    is_debug: bool,
+) -> Result<(), String> {
+    if label != "main" {
+        return Err(format!(
+            "Privileged desktop IPC rejected for non-main WebView '{label}'"
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Privileged desktop IPC rejected for URL with credentials".to_string());
+    }
+    let trusted_release = (url.scheme() == "tauri"
+        && url.host_str() == Some("localhost")
+        && url.port().is_none())
+        || (url.scheme() == "https"
+            && url.host_str() == Some("tauri.localhost")
+            && url.port().is_none());
+    let trusted_debug = is_debug
+        && url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && url.port() == Some(1420);
+
+    if !trusted_release && !trusted_debug {
+        return Err(format!(
+            "Privileged desktop IPC rejected for untrusted origin '{}'",
+            url.origin().ascii_serialization()
+        ));
+    }
+    Ok(())
+}
+
+pub fn assert_main_cockpit_caller<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), String> {
+    let url = window
+        .url()
+        .map_err(|e| format!("Failed to inspect invoking WebView URL: {e}"))?;
+    validate_main_cockpit_caller(window.label(), &url, cfg!(debug_assertions))
+}
+
+pub fn validate_external_https_url(raw_url: &str) -> Result<Url, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("External URL is required".to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| format!("Invalid external URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("External URL must not contain embedded credentials".to_string());
+    }
+    if parsed.scheme() != "https" {
+        return Err("External URL must use https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("External URL must include a hostname".to_string());
+    }
+    Ok(parsed)
+}
 
 fn is_loopback_host(url: &Url) -> bool {
     matches!(url.host_str(), Some("localhost" | "127.0.0.1"))
@@ -94,10 +311,22 @@ pub fn audit_capabilities(
         .get("permissions")
         .and_then(|v| v.as_array())
         .ok_or("cockpit.json missing permissions array")?;
+    let mut perm_set: HashSet<&str> = HashSet::new();
     for perm in cockpit_perms {
         let p = perm.as_str().unwrap_or("");
         if p.starts_with("shell:") || p.contains('*') {
             return Err(format!("cockpit.json contains forbidden permission: {p}"));
+        }
+        if !p.is_empty() {
+            perm_set.insert(p);
+        }
+    }
+    for cmd in REGISTERED_COMMANDS {
+        let expected_perm = format!("allow-{}", cmd.replace('_', "-"));
+        if !perm_set.contains(expected_perm.as_str()) {
+            return Err(format!(
+                "cockpit.json missing explicit permission '{expected_perm}' for command '{cmd}'"
+            ));
         }
     }
 
@@ -137,6 +366,29 @@ pub fn audit_capabilities(
     if !csp.contains("connect-src 'self'") {
         return Err("tauri.conf.json CSP must lock connect-src 'self'".to_string());
     }
+    let main_https_scheme = conf
+        .pointer("/app/windows")
+        .and_then(|v| v.as_array())
+        .and_then(|windows| {
+            windows
+                .iter()
+                .find(|w| w.get("label").and_then(|l| l.as_str()) == Some("main"))
+        })
+        .and_then(|w| w.get("useHttpsScheme"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !main_https_scheme {
+        return Err("tauri.conf.json main window must set useHttpsScheme = true".to_string());
+    }
+    if let Some(resources) = conf.pointer("/bundle/resources").and_then(|v| v.as_object()) {
+        for (src, dst) in resources {
+            if src.ends_with(".ts") || dst.as_str().is_some_and(|d| d.ends_with(".ts")) {
+                return Err(format!(
+                    "tauri.conf.json bundle.resources must not ship raw TypeScript source '{src}'"
+                ));
+            }
+        }
+    }
 
     Ok(())
 }
@@ -144,8 +396,9 @@ pub fn audit_capabilities(
 #[cfg(test)]
 mod tests {
     use super::{
-        audit_capabilities, is_allowed_remote_navigation, normalize_local_origin,
-        normalize_paired_origin,
+        REGISTERED_COMMANDS, WorkspaceRouteTarget, audit_capabilities, build_workspace_target_url,
+        is_allowed_remote_navigation, normalize_local_origin, normalize_paired_origin,
+        validate_external_https_url, validate_main_cockpit_caller, validate_thread_rpc_method,
     };
     use url::Url;
 
@@ -254,6 +507,196 @@ mod tests {
         let remote = include_str!("../capabilities/workspace-remote.json");
         let conf = include_str!("../tauri.conf.json");
         let cargo = include_str!("../Cargo.toml");
+        let build_rs = include_str!("../build.rs");
         audit_capabilities(cockpit, remote, conf, cargo).unwrap();
+
+        for cmd in REGISTERED_COMMANDS {
+            let quoted = format!("\"{cmd}\"");
+            assert!(
+                build_rs.contains(&quoted),
+                "build.rs AppManifest::commands missing {quoted}"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_main_cockpit_label_and_origin_in_release_and_debug() {
+        let tauri_url = Url::parse("tauri://localhost/index.html").unwrap();
+        let https_tauri_url = Url::parse("https://tauri.localhost/index.html").unwrap();
+        let http_tauri_url = Url::parse("http://tauri.localhost/index.html").unwrap();
+        let dev_url = Url::parse("http://127.0.0.1:1420/").unwrap();
+        let remote_url = Url::parse("https://workspace.example.com/").unwrap();
+
+        assert!(validate_main_cockpit_caller("main", &tauri_url, false).is_ok());
+        assert!(validate_main_cockpit_caller("main", &https_tauri_url, false).is_ok());
+        assert!(validate_main_cockpit_caller("main", &dev_url, true).is_ok());
+
+        // Plain HTTP tauri.localhost must stay rejected when useHttpsScheme = true
+        assert!(validate_main_cockpit_caller("main", &http_tauri_url, false).is_err());
+        assert!(validate_main_cockpit_caller("main", &http_tauri_url, true).is_err());
+        // Dev server URL rejected in release builds
+        assert!(validate_main_cockpit_caller("main", &dev_url, false).is_err());
+        // Remote URL rejected even on main label
+        assert!(validate_main_cockpit_caller("main", &remote_url, true).is_err());
+        // Workspace window label rejected even with local URL
+        assert!(validate_main_cockpit_caller("workspace-test", &tauri_url, true).is_err());
+        assert!(validate_main_cockpit_caller("workspace-local", &dev_url, true).is_err());
+    }
+
+    #[test]
+    fn validates_external_https_urls_strictly() {
+        assert_eq!(
+            validate_external_https_url("https://docs.owneverything.org/guide")
+                .unwrap()
+                .as_str(),
+            "https://docs.owneverything.org/guide"
+        );
+        assert!(validate_external_https_url("http://example.com").is_err());
+        assert!(validate_external_https_url("file:///etc/passwd").is_err());
+        assert!(validate_external_https_url("javascript:alert(1)").is_err());
+        assert!(validate_external_https_url("tauri://localhost").is_err());
+        assert!(validate_external_https_url("https://user:pass@example.com").is_err());
+        assert!(validate_external_https_url("   ").is_err());
+    }
+
+    #[test]
+    fn validates_thread_rpc_method_allowlist() {
+        for allowed in [
+            "thread.list",
+            "thread.create",
+            "thread.get",
+            "thread.sendTurn",
+            "thread.interrupt",
+            "thread.enqueueFollowUp",
+            "thread.editQueuedInput",
+            "thread.reorderQueuedInput",
+            "thread.cancelQueuedInput",
+            "thread.resolveInteraction",
+            "thread.queued.edit",
+            "thread.queued.reorder",
+            "thread.queued.cancel",
+            "thread.interaction.resolve",
+            "thread.archive",
+            "thread.setDraft",
+            "thread.markRead",
+            "thread.subscribe",
+            "thread.unsubscribe",
+            "provider.list",
+            "provider.probe",
+            "provider.usage",
+            "connection.list",
+            "connection.refresh",
+            "deviceGrant.list",
+            "deviceGrant.grant",
+            "deviceGrant.revoke",
+            "sidecar.retry",
+        ] {
+            assert_eq!(validate_thread_rpc_method(allowed).unwrap(), allowed);
+        }
+
+        for denied in [
+            "",
+            "initialize",
+            "shutdown",
+            "system_wake",
+            "start_local_workspace",
+            "migrate_local_to_cloud",
+            "os.exec",
+            "thread.unknown",
+        ] {
+            assert!(
+                validate_thread_rpc_method(denied).is_err(),
+                "expected denied thread rpc method: {denied}"
+            );
+        }
+    }
+
+    #[test]
+    fn builds_and_validates_workspace_target_urls() {
+        let origin = normalize_paired_origin("https://workspace.example.com").unwrap();
+
+        assert_eq!(
+            build_workspace_target_url(&origin, None).unwrap().as_str(),
+            "https://workspace.example.com/"
+        );
+
+        let module_only = WorkspaceRouteTarget {
+            module: "crm".to_string(),
+            record_type: None,
+            record_id: None,
+        };
+        assert_eq!(
+            build_workspace_target_url(&origin, Some(&module_only))
+                .unwrap()
+                .as_str(),
+            "https://workspace.example.com/crm"
+        );
+
+        let record_target = WorkspaceRouteTarget {
+            module: "crm".to_string(),
+            record_type: Some("deal".to_string()),
+            record_id: Some("deal_123/rev?1#frag".to_string()),
+        };
+        let built = build_workspace_target_url(&origin, Some(&record_target)).unwrap();
+        assert_eq!(
+            built.as_str(),
+            "https://workspace.example.com/crm/deal/deal_123%2Frev%3F1%23frag"
+        );
+        assert!(is_allowed_remote_navigation(&origin, &built));
+
+        // Reject missing pair (recordType without recordId or vice-versa)
+        assert!(
+            build_workspace_target_url(
+                &origin,
+                Some(&WorkspaceRouteTarget {
+                    module: "crm".to_string(),
+                    record_type: Some("deal".to_string()),
+                    record_id: None,
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            build_workspace_target_url(
+                &origin,
+                Some(&WorkspaceRouteTarget {
+                    module: "crm".to_string(),
+                    record_type: None,
+                    record_id: Some("deal_1".to_string()),
+                })
+            )
+            .is_err()
+        );
+
+        // Reject traversal, invalid chars, whitespace, uppercase module
+        for bad_route in [
+            WorkspaceRouteTarget {
+                module: "../admin".to_string(),
+                record_type: None,
+                record_id: None,
+            },
+            WorkspaceRouteTarget {
+                module: "CRM".to_string(),
+                record_type: None,
+                record_id: None,
+            },
+            WorkspaceRouteTarget {
+                module: "crm".to_string(),
+                record_type: Some("deal".to_string()),
+                record_id: Some("..".to_string()),
+            },
+            WorkspaceRouteTarget {
+                module: "crm".to_string(),
+                record_type: Some("deal".to_string()),
+                record_id: Some("has space".to_string()),
+            },
+            WorkspaceRouteTarget {
+                module: "crm".to_string(),
+                record_type: Some("deal".to_string()),
+                record_id: Some("a\nb".to_string()),
+            },
+        ] {
+            assert!(build_workspace_target_url(&origin, Some(&bad_route)).is_err());
+        }
     }
 }

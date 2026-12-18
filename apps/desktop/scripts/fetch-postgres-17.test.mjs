@@ -13,8 +13,13 @@ import {
   PG17_MANIFEST,
   REQUIRED_BINARIES,
   SUPPORTED_TARGETS,
+  auditDarwinPostgresMacho,
   fetchAndInstallPg17,
   inspectInstalledPg17,
+  isForbiddenMachoRef,
+  parseOtoolDeps,
+  parseOtoolId,
+  relocateDarwinPostgresDylibs,
   validateManifest,
 } from "./fetch-postgres-17.mjs";
 
@@ -100,7 +105,8 @@ test("fetchAndInstallPg17 extracts share/postgres.bki directly under outputDir/s
       await fsp.writeFile(binFile, "#!/bin/sh\nexit 0\n");
       await fsp.chmod(binFile, 0o755);
     }
-    await fsp.writeFile(path.join(archiveSrc, "lib", "libpq.dylib"), "mock-lib");
+    await fsp.writeFile(path.join(archiveSrc, "lib", "libpq.5.dylib"), "mock-lib");
+    await fsp.symlink("libpq.5.dylib", path.join(archiveSrc, "lib", "libpq.dylib"));
     await fsp.writeFile(
       path.join(archiveSrc, "share", "postgres.bki"),
       "# mock postgres.bki",
@@ -140,6 +146,9 @@ test("fetchAndInstallPg17 extracts share/postgres.bki directly under outputDir/s
         fs.existsSync(path.join(outputDir, "share", "postgresql", "postgres.bki")),
         false,
       );
+      const copiedLibStat = fs.lstatSync(path.join(outputDir, "lib", "libpq.dylib"));
+      assert.equal(copiedLibStat.isSymbolicLink(), false);
+      assert.equal(copiedLibStat.isFile(), true);
       const inspected = await inspectInstalledPg17(outputDir);
       assert.equal(inspected.installed, true);
     } finally {
@@ -166,5 +175,129 @@ test("CLI --check --require-installed exits 1 when PG17 binaries are absent", as
     assert.equal(exitCode, 1);
   } finally {
     await fsp.rm(emptyDir, { recursive: true, force: true });
+  }
+});
+
+test("Mach-O otool parser, forbidden path audit, and relocation rewriter enforce self-contained dylibs", async () => {
+  const otoolL = [
+    "/tmp/pg/bin/postgres:",
+    "\t/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib (compatibility version 3.0.0, current version 3.0.0)",
+    "\t/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib (compatibility version 3.0.0, current version 3.0.0)",
+    "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)",
+  ].join("\n");
+  assert.deepEqual(parseOtoolDeps(otoolL), [
+    "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+    "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+    "/usr/lib/libSystem.B.dylib",
+  ]);
+  assert.equal(
+    parseOtoolId("/tmp/pg/lib/libpq.5.dylib:\n/Users/runner/work/postgresql-binaries/lib/libpq.5.dylib\n"),
+    "/Users/runner/work/postgresql-binaries/lib/libpq.5.dylib",
+  );
+  assert.equal(isForbiddenMachoRef("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"), true);
+  assert.equal(isForbiddenMachoRef("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib"), true);
+  assert.equal(isForbiddenMachoRef("/Users/runner/work/pg/lib/libpq.5.dylib"), true);
+  assert.equal(isForbiddenMachoRef("@loader_path/../lib/libssl.3.dylib"), false);
+  assert.equal(isForbiddenMachoRef("/usr/lib/libSystem.B.dylib"), false);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "oe-macho-reloc-"));
+  try {
+    await fsp.mkdir(path.join(tmpDir, "bin"), { recursive: true });
+    await fsp.mkdir(path.join(tmpDir, "lib"), { recursive: true });
+    const fakeMachOHeader = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]);
+    const pgBin = path.join(tmpDir, "bin", "postgres");
+    const libpq = path.join(tmpDir, "lib", "libpq.5.dylib");
+    const libssl = path.join(tmpDir, "lib", "libssl.3.dylib");
+    const libcrypto = path.join(tmpDir, "lib", "libcrypto.3.dylib");
+    await fsp.writeFile(pgBin, fakeMachOHeader);
+    await fsp.writeFile(libpq, fakeMachOHeader);
+    await fsp.writeFile(libssl, fakeMachOHeader);
+    await fsp.writeFile(libcrypto, fakeMachOHeader);
+
+    const state = new Map([
+      [
+        pgBin,
+        {
+          id: null,
+          deps: [
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+            "/usr/lib/libSystem.B.dylib",
+          ],
+        },
+      ],
+      [
+        libpq,
+        {
+          id: "/Users/runner/work/pg/lib/libpq.5.dylib",
+          deps: [
+            "/Users/runner/work/pg/lib/libpq.5.dylib",
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+          ],
+        },
+      ],
+      [
+        libssl,
+        {
+          id: "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+          deps: [
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/opt/homebrew/Cellar/openssl@3/3.6.4/lib/libcrypto.3.dylib",
+          ],
+        },
+      ],
+      [
+        libcrypto,
+        {
+          id: "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+          deps: ["/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib"],
+        },
+      ],
+    ]);
+    const signed = [];
+
+    const mockExec = (cmd, args) => {
+      if (cmd === "otool" && args[0] === "-L") {
+        const file = args[1];
+        const info = state.get(file);
+        return `${file}:\n${info.deps.map((d) => `\t${d} (compatibility version 3.0.0, current version 3.0.0)`).join("\n")}\n`;
+      }
+      if (cmd === "otool" && args[0] === "-D") {
+        const file = args[1];
+        const info = state.get(file);
+        return `${file}:\n${info.id ?? ""}\n`;
+      }
+      if (cmd === "install_name_tool" && args[0] === "-id") {
+        const newId = args[1];
+        const file = args[2];
+        state.get(file).id = newId;
+        return "";
+      }
+      if (cmd === "install_name_tool" && args[0] === "-change") {
+        const oldRef = args[1];
+        const newRef = args[2];
+        const file = args[3];
+        const info = state.get(file);
+        info.deps = info.deps.map((d) => (d === oldRef ? newRef : d));
+        return "";
+      }
+      if (cmd === "codesign") {
+        signed.push(args[3]);
+        return "";
+      }
+      throw new Error(`Unexpected command: ${cmd} ${args.join(" ")}`);
+    };
+
+    assert.ok(auditDarwinPostgresMacho(tmpDir, { execCmd: mockExec }).length > 0);
+    await relocateDarwinPostgresDylibs(tmpDir, { execCmd: mockExec });
+    assert.deepEqual(auditDarwinPostgresMacho(tmpDir, { execCmd: mockExec }), []);
+    assert.equal(signed.length, 4);
+    assert.ok(state.get(pgBin).deps.includes("@loader_path/../lib/libssl.3.dylib"));
+    assert.ok(state.get(pgBin).deps.includes("@loader_path/../lib/libcrypto.3.dylib"));
+    assert.equal(state.get(libpq).id, "@loader_path/libpq.5.dylib");
+    assert.ok(state.get(libssl).deps.includes("@loader_path/libcrypto.3.dylib"));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });

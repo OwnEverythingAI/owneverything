@@ -9,8 +9,12 @@ import type {
   MigrationProgressEvent,
   PairWorkspaceInput,
   PairedRunSummary,
+  ProviderOverridesMap,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
+  SidecarStatusEvent,
+  ThreadStreamEvent,
+  WorkspaceRouteTarget,
   WorkspaceSummary,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
@@ -24,6 +28,7 @@ interface TauriInternals {
     callback: (payload: unknown) => void,
     once?: boolean,
   ) => number;
+  unregisterCallback?: (id: number) => void;
 }
 
 declare global {
@@ -49,7 +54,16 @@ export type DesktopCommandName =
   | "desktop_start_local_mode"
   | "desktop_stop_local_mode"
   | "desktop_open_local_workspace_window"
-  | "desktop_migrate_local_to_cloud";
+  | "desktop_migrate_local_to_cloud"
+  | "desktop_set_provider_overrides"
+  | "desktop_open_external_url"
+  | "desktop_thread_rpc";
+
+export interface TauriChannelHandle {
+  readonly id: number;
+  serialize(): string;
+  dispose(): void;
+}
 
 export function isTauriRuntime(): boolean {
   return (
@@ -74,6 +88,134 @@ async function invokeDesktop<T>(
   return getInternals().invoke<T>(command, args);
 }
 
+/**
+ * Lightweight Tauri v2 IPC Channel wrapper using `window.__TAURI_INTERNALS__.transformCallback`
+ * without requiring `@tauri-apps/api`. Matches `tauri::ipc::Channel` (`__CHANNEL__:<id>`
+ * and ordered `{ index, message, end }` envelopes).
+ */
+export function createTauriChannel<T>(
+  onMessage: (payload: T) => void,
+): TauriChannelHandle {
+  const internals = getInternals();
+  if (typeof internals.transformCallback !== "function") {
+    throw new Error(
+      "Tauri callback bridge unavailable; cannot open streaming Channel.",
+    );
+  }
+
+  let nextIndex = 0;
+  let disposed = false;
+  const pending = new Map<number, { message?: T; end?: boolean }>();
+
+  const flush = () => {
+    while (!disposed) {
+      const entry = pending.get(nextIndex);
+      if (!entry) break;
+      pending.delete(nextIndex);
+      nextIndex += 1;
+      if (entry.end) {
+        dispose();
+        break;
+      }
+      if ("message" in entry && entry.message !== undefined) {
+        onMessage(entry.message);
+      }
+    }
+  };
+
+  const callbackId = internals.transformCallback((raw: unknown) => {
+    if (disposed) return;
+    if (
+      raw &&
+      typeof raw === "object" &&
+      typeof (raw as { index?: unknown }).index === "number"
+    ) {
+      const frame = raw as { index: number; message?: T; end?: boolean };
+      pending.set(frame.index, frame);
+      flush();
+      return;
+    }
+    onMessage(raw as T);
+  }, false);
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    pending.clear();
+    if (typeof internals.unregisterCallback === "function") {
+      try {
+        internals.unregisterCallback(callbackId);
+      } catch {
+        // Ignore teardown races when WebView is closing.
+      }
+    }
+  };
+
+  return {
+    id: callbackId,
+    serialize() {
+      return `__CHANNEL__:${callbackId}`;
+    },
+    dispose,
+  };
+}
+
+export async function desktopThreadRpc<T>(
+  method: string,
+  params: Record<string, unknown> = {},
+  onEvent?: (ev: ThreadStreamEvent) => void,
+): Promise<T> {
+  if (!onEvent) {
+    return invokeDesktop<T>("desktop_thread_rpc", {
+      method,
+      params,
+    });
+  }
+
+  const channel = createTauriChannel<ThreadStreamEvent>(onEvent);
+  try {
+    return await invokeDesktop<T>("desktop_thread_rpc", {
+      method,
+      params,
+      onEvent: channel.serialize(),
+    });
+  } catch (error) {
+    channel.dispose();
+    throw error;
+  }
+}
+
+export function desktopOpenWorkspaceWindow(
+  workspaceId: string,
+  route?: WorkspaceRouteTarget,
+): Promise<void> {
+  return invokeDesktop<void>("desktop_open_workspace_window", {
+    workspaceId,
+    ...(route ? { route } : {}),
+  });
+}
+
+export function desktopOpenLocalWorkspaceWindow(
+  route?: WorkspaceRouteTarget,
+): Promise<void> {
+  return invokeDesktop<void>(
+    "desktop_open_local_workspace_window",
+    route ? { route } : undefined,
+  );
+}
+
+export function desktopOpenExternalUrl(url: string): Promise<void> {
+  return invokeDesktop<void>("desktop_open_external_url", { url });
+}
+
+export function desktopSetProviderOverrides(
+  overrides: ProviderOverridesMap,
+): Promise<ProviderOverridesMap> {
+  return invokeDesktop<ProviderOverridesMap>("desktop_set_provider_overrides", {
+    overrides,
+  });
+}
+
 export const desktopIpc = {
   listWorkspaces(): Promise<WorkspaceSummary[]> {
     return invokeDesktop<WorkspaceSummary[]>("desktop_list_workspaces");
@@ -87,8 +229,11 @@ export const desktopIpc = {
     return invokeDesktop<void>("desktop_unpair_workspace", { workspaceId });
   },
 
-  openWorkspaceWindow(workspaceId: string): Promise<void> {
-    return invokeDesktop<void>("desktop_open_workspace_window", { workspaceId });
+  openWorkspaceWindow(
+    workspaceId: string,
+    route?: WorkspaceRouteTarget,
+  ): Promise<void> {
+    return desktopOpenWorkspaceWindow(workspaceId, route);
   },
 
   listGrantedFolders(): Promise<string[]> {
@@ -109,6 +254,24 @@ export const desktopIpc = {
 
   probeClis(): Promise<CliProbeResult[]> {
     return invokeDesktop<CliProbeResult[]>("desktop_probe_clis");
+  },
+
+  setProviderOverrides(
+    overrides: ProviderOverridesMap,
+  ): Promise<ProviderOverridesMap> {
+    return desktopSetProviderOverrides(overrides);
+  },
+
+  openExternalUrl(url: string): Promise<void> {
+    return desktopOpenExternalUrl(url);
+  },
+
+  threadRpc<T>(
+    method: string,
+    params: Record<string, unknown> = {},
+    onEvent?: (ev: ThreadStreamEvent) => void,
+  ): Promise<T> {
+    return desktopThreadRpc<T>(method, params, onEvent);
   },
 
   listApprovals(workspaceId?: string): Promise<ApprovalWithWorkspace[]> {
@@ -159,8 +322,8 @@ export const desktopIpc = {
     return invokeDesktop<LocalModeStatus>("desktop_stop_local_mode");
   },
 
-  openLocalWorkspaceWindow(): Promise<void> {
-    return invokeDesktop<void>("desktop_open_local_workspace_window");
+  openLocalWorkspaceWindow(route?: WorkspaceRouteTarget): Promise<void> {
+    return desktopOpenLocalWorkspaceWindow(route);
   },
 
   migrateLocalToCloud(
@@ -224,7 +387,8 @@ export const desktopIpc = {
       | "desktop://run-update"
       | "desktop://sync-state"
       | "desktop://invalidation"
-      | "desktop://migration-progress",
+      | "desktop://migration-progress"
+      | "desktop://sidecar-status",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
@@ -265,3 +429,4 @@ export type DesktopSyncStateHandler = (payload: WorkspaceSyncStateEvent) => void
 export type DesktopMigrationProgressHandler = (
   payload: MigrationProgressEvent,
 ) => void;
+export type DesktopSidecarStatusHandler = (payload: SidecarStatusEvent) => void;

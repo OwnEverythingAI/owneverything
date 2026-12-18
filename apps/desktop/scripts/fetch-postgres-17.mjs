@@ -40,6 +40,17 @@ export const REQUIRED_BINARIES = [
 export const EMPTY_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+export const FORBIDDEN_MACHO_PREFIXES = [
+  "/opt/homebrew/",
+  "/usr/local/",
+  "/Users/runner/",
+];
+
+const OPENSSL_LIB_DIRS = [
+  "/opt/homebrew/opt/openssl@3/lib",
+  "/usr/local/opt/openssl@3/lib",
+];
+
 export const PG17_MANIFEST = {
   "aarch64-apple-darwin": {
     version: POSTGRES_VERSION,
@@ -112,7 +123,219 @@ export function verifySha256Buffer(buffer, expectedSha256) {
   return actual;
 }
 
-export async function inspectInstalledPg17(outputDir = DEFAULT_OUTPUT_DIR, exeSuffix = "") {
+export function isMachOBinary(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(4);
+    const bytesRead = fs.readSync(fd, buf, 0, 4, 0);
+    if (bytesRead < 4) return false;
+    const magicBE = buf.readUInt32BE(0);
+    return (
+      magicBE === 0xfeedface ||
+      magicBE === 0xcefaedfe ||
+      magicBE === 0xfeedfacf ||
+      magicBE === 0xcffaedfe ||
+      magicBE === 0xcafebabe ||
+      magicBE === 0xbebafeca
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function parseOtoolDeps(otoolOutput) {
+  const lines = otoolOutput.split(/\r?\n/);
+  const deps = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    const match = /^(.+?)\s+\(compatibility version /.exec(trimmed);
+    if (match) {
+      deps.push(match[1]);
+    } else {
+      deps.push(trimmed.split(/\s+/)[0]);
+    }
+  }
+  return deps;
+}
+
+export function parseOtoolId(otoolDOutput) {
+  const lines = otoolDOutput
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return null;
+  return lines[1];
+}
+
+export function isForbiddenMachoRef(ref) {
+  return FORBIDDEN_MACHO_PREFIXES.some((prefix) => ref.startsWith(prefix));
+}
+
+function defaultExecCmd(cmd, args) {
+  return execFileSync(cmd, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+function resolveOpenSslDylibSource(dylibName, referencedPath) {
+  if (referencedPath && fs.existsSync(referencedPath)) {
+    return referencedPath;
+  }
+  for (const dir of OPENSSL_LIB_DIRS) {
+    const candidate = path.join(dir, dylibName);
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+export async function relocateDarwinPostgresDylibs(
+  outputDir,
+  { execCmd = defaultExecCmd } = {},
+) {
+  const binDir = path.join(outputDir, "bin");
+  const libDir = path.join(outputDir, "lib");
+
+  const collectMachoTargets = () => {
+    const files = [];
+    if (fs.existsSync(binDir)) {
+      for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const full = path.join(binDir, entry.name);
+        if (isMachOBinary(full)) files.push({ path: full, isBin: true });
+      }
+    }
+    if (fs.existsSync(libDir)) {
+      for (const entry of fs.readdirSync(libDir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith(".dylib")) continue;
+        const full = path.join(libDir, entry.name);
+        if (isMachOBinary(full)) files.push({ path: full, isBin: false });
+      }
+    }
+    return files;
+  };
+
+  // Ensure OpenSSL 3 dylibs referenced by postgres/libpq are copied into lib/ (and transitively libssl -> libcrypto).
+  const processedOpenSsl = new Set();
+  let copiedNewDylib = true;
+  while (copiedNewDylib) {
+    copiedNewDylib = false;
+    for (const target of collectMachoTargets()) {
+      const deps = parseOtoolDeps(execCmd("otool", ["-L", target.path]));
+      for (const dep of deps) {
+        const base = path.basename(dep);
+        if (
+          (base === "libssl.3.dylib" || base === "libcrypto.3.dylib") &&
+          !processedOpenSsl.has(base)
+        ) {
+          processedOpenSsl.add(base);
+          const dst = path.join(libDir, base);
+          if (!fs.existsSync(dst)) {
+            const src = resolveOpenSslDylibSource(base, isForbiddenMachoRef(dep) ? dep : null);
+            if (!src) {
+              throw new Error(
+                `Unable to locate ${base} (referenced by ${path.basename(target.path)} as ${dep})`,
+              );
+            }
+            const realSrc = fs.realpathSync(src);
+            await fsp.copyFile(realSrc, dst);
+            await fsp.chmod(dst, 0o755);
+            copiedNewDylib = true;
+          }
+        }
+      }
+    }
+  }
+
+  for (const target of collectMachoTargets()) {
+    await fsp.chmod(target.path, 0o755);
+    let modified = false;
+    const baseName = path.basename(target.path);
+
+    if (!target.isBin) {
+      const currentId = parseOtoolId(execCmd("otool", ["-D", target.path]));
+      const desiredId = `@loader_path/${baseName}`;
+      if (
+        currentId &&
+        currentId !== desiredId &&
+        (isForbiddenMachoRef(currentId) ||
+          baseName === "libpq.5.dylib" ||
+          baseName === "libssl.3.dylib" ||
+          baseName === "libcrypto.3.dylib")
+      ) {
+        execCmd("install_name_tool", ["-id", desiredId, target.path]);
+        modified = true;
+      }
+    }
+
+    const deps = parseOtoolDeps(execCmd("otool", ["-L", target.path]));
+    for (const dep of deps) {
+      if (!isForbiddenMachoRef(dep)) continue;
+      const depBase = path.basename(dep);
+      const replacement = target.isBin
+        ? `@loader_path/../lib/${depBase}`
+        : `@loader_path/${depBase}`;
+      execCmd("install_name_tool", ["-change", dep, replacement, target.path]);
+      modified = true;
+    }
+
+    if (modified) {
+      execCmd("codesign", ["--force", "--sign", "-", target.path]);
+    }
+  }
+
+  const violations = auditDarwinPostgresMacho(outputDir, { execCmd });
+  if (violations.length > 0) {
+    throw new Error(
+      `PostgreSQL Mach-O relocation audit failed:\n${violations.join("\n")}`,
+    );
+  }
+}
+
+export function auditDarwinPostgresMacho(
+  outputDir,
+  { execCmd = defaultExecCmd } = {},
+) {
+  const violations = [];
+  const dirs = [
+    { dir: path.join(outputDir, "bin"), filter: () => true },
+    { dir: path.join(outputDir, "lib"), filter: (name) => name.endsWith(".dylib") },
+  ];
+  for (const { dir, filter } of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !filter(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (!isMachOBinary(fullPath)) continue;
+      const rel = path.relative(outputDir, fullPath);
+      const deps = parseOtoolDeps(execCmd("otool", ["-L", fullPath]));
+      for (const dep of deps) {
+        if (isForbiddenMachoRef(dep)) {
+          violations.push(`${rel}: forbidden dependency ${dep}`);
+        }
+      }
+      if (entry.name.endsWith(".dylib")) {
+        const dylibId = parseOtoolId(execCmd("otool", ["-D", fullPath]));
+        if (dylibId && isForbiddenMachoRef(dylibId)) {
+          violations.push(`${rel}: forbidden install name ${dylibId}`);
+        }
+      }
+    }
+  }
+  return violations;
+}
+
+export async function inspectInstalledPg17(
+  outputDir = DEFAULT_OUTPUT_DIR,
+  exeSuffix = "",
+  { verifyMacho = false } = {},
+) {
   const binDir = path.join(outputDir, "bin");
   const libDir = path.join(outputDir, "lib");
   const shareBki = path.join(outputDir, "share", "postgres.bki");
@@ -129,6 +352,10 @@ export async function inspectInstalledPg17(outputDir = DEFAULT_OUTPUT_DIR, exeSu
   }
   if (!fs.existsSync(shareBki)) {
     missing.push("share/postgres.bki");
+  }
+  if (missing.length === 0 && verifyMacho && process.platform === "darwin" && !exeSuffix) {
+    const machoViolations = auditDarwinPostgresMacho(outputDir);
+    missing.push(...machoViolations);
   }
   return {
     outputDir,
@@ -180,16 +407,16 @@ async function copyFilteredPostgresTree(extractedRoot, outputDir, exeSuffix) {
   if (!fs.existsSync(srcLib)) {
     throw new Error("Required PostgreSQL lib/ directory missing from archive");
   }
-  await fsp.cp(srcLib, targetLib, { recursive: true });
+  await fsp.cp(srcLib, targetLib, { recursive: true, dereference: true });
 
   const srcShareDirect = path.join(extractedRoot, "share");
   const srcSharePg = path.join(extractedRoot, "share", "postgresql");
   if (fs.existsSync(path.join(srcShareDirect, "postgres.bki"))) {
-    await fsp.cp(srcShareDirect, targetShare, { recursive: true });
+    await fsp.cp(srcShareDirect, targetShare, { recursive: true, dereference: true });
   } else if (fs.existsSync(path.join(srcSharePg, "postgres.bki"))) {
-    await fsp.cp(srcSharePg, targetShare, { recursive: true });
+    await fsp.cp(srcSharePg, targetShare, { recursive: true, dereference: true });
   } else if (fs.existsSync(srcShareDirect)) {
-    await fsp.cp(srcShareDirect, targetShare, { recursive: true });
+    await fsp.cp(srcShareDirect, targetShare, { recursive: true, dereference: true });
   } else {
     throw new Error("Required PostgreSQL share/ directory missing from archive");
   }
@@ -238,11 +465,16 @@ export async function fetchAndInstallPg17({
 
     const extractedRoot = findExtractedRoot(stagingDir);
     await copyFilteredPostgresTree(extractedRoot, outputDir, entry.exeSuffix);
+    if (process.platform === "darwin" && target.endsWith("-apple-darwin")) {
+      await relocateDarwinPostgresDylibs(outputDir);
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 
-  return inspectInstalledPg17(outputDir, entry.exeSuffix);
+  return inspectInstalledPg17(outputDir, entry.exeSuffix, {
+    verifyMacho: process.platform === "darwin" && target.endsWith("-apple-darwin"),
+  });
 }
 
 function parseArgs(argv) {
@@ -326,7 +558,12 @@ async function main() {
       throw new Error(`Manifest validation failed: ${manifestValidation.errors.join("; ")}`);
     }
     const entry = PG17_MANIFEST[target];
-    const installState = await inspectInstalledPg17(opts.outputDir, entry.exeSuffix);
+    const installState = await inspectInstalledPg17(opts.outputDir, entry.exeSuffix, {
+      verifyMacho:
+        opts.requireInstalled &&
+        process.platform === "darwin" &&
+        target.endsWith("-apple-darwin"),
+    });
     const report = {
       ok: opts.requireInstalled ? installState.installed : true,
       postgresMajor: POSTGRES_MAJOR,

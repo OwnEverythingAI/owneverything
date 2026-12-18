@@ -1,0 +1,1489 @@
+import {
+  type ChildProcessWithoutNullStreams,
+  execFile,
+  spawn,
+} from "node:child_process";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Readable, Writable } from "node:stream";
+import { promisify } from "node:util";
+import {
+  type Client,
+  ClientSideConnection,
+  type McpServer,
+  PROTOCOL_VERSION,
+  RequestError,
+  type RequestPermissionRequest,
+  type RequestPermissionResponse,
+  type SessionNotification,
+  ndJsonStream,
+} from "@agentclientprotocol/sdk";
+import {
+  generateChildLedgerMarker,
+  OE_LEDGER_MARKER,
+  type ProcessLedger,
+} from "../process-ledger.ts";
+import { isSemverAtLeast, parseSemver } from "./codex-driver.ts";
+import type { SessionPool } from "./session-pool.ts";
+import type {
+  CapabilityProfile,
+  DriverCapabilities,
+  DriverErrorCode,
+  DriverHealth,
+  DriverInteractionResolution,
+  DriverSessionEvent,
+  DriverTurnInput,
+  ProviderDriver,
+  ProviderSessionHandle,
+  StartDriverSessionParams,
+} from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_INTERRUPT_GRACE_MS = 5_000;
+const DEFAULT_PROBE_TIMEOUT_MS = 4_000;
+const DEFAULT_USAGE_TIMEOUT_MS = 10_000;
+const PROCESS_KILL_GRACE_MS = 1_500;
+
+export const MIN_AGY_VERSION = "1.6.0";
+export const MIN_GEMINI_VERSION = "0.1.0";
+const MIN_AGY_SEMVER = parseSemver(MIN_AGY_VERSION)!;
+const MIN_GEMINI_SEMVER = parseSemver(MIN_GEMINI_VERSION)!;
+
+const DISALLOWED_MCP_TOOL_KINDS = new Set([
+  "read",
+  "edit",
+  "delete",
+  "move",
+  "search",
+  "fetch",
+  "think",
+  "switch_mode",
+]);
+
+const SAFE_MCP_TOOL_NAME_RE = /^[a-zA-Z0-9_.:-]+$/;
+
+const RAW_INPUT_PATH_KEYS = [
+  "Path",
+  "path",
+  "AbsolutePath",
+  "TargetFile",
+  "TargetDir",
+  "Directory",
+  "SearchDirectory",
+  "filePath",
+] as const;
+
+export type GeminiAcpBackendKind = "agy" | "gemini";
+
+export interface AgyUsageBucket {
+  readonly id: string;
+  readonly name: string;
+  readonly window: string;
+  readonly remainingFraction: number;
+  readonly resetTime: string | null;
+}
+
+export interface AgyUsageGroup {
+  readonly name: string;
+  readonly description: string | null;
+  readonly buckets: readonly AgyUsageBucket[];
+}
+
+export interface AgyUsageReport {
+  readonly description: string | null;
+  readonly groups: readonly AgyUsageGroup[];
+}
+
+export interface AntigravityTurnUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cachedReadTokens: number;
+  readonly cachedWriteTokens: number;
+  readonly thoughtTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface GeminiAcpDriverOptions {
+  readonly kind?: GeminiAcpBackendKind;
+  readonly supportedProfiles?: readonly CapabilityProfile[];
+  readonly processLedger?: ProcessLedger;
+  readonly sessionPool?: SessionPool;
+  readonly workspaceConnectionId?: string;
+  readonly sourceAgyAppDataDir?: string;
+  readonly sourceGeminiDir?: string;
+  readonly sourceHome?: string;
+  readonly byokGeminiApiKey?: string;
+  readonly byokCredentialsPath?: string;
+  readonly interruptGraceMs?: number;
+  readonly probeTimeoutMs?: number;
+  readonly usageTimeoutMs?: number;
+}
+
+export interface GeminiAcpSessionHandle extends ProviderSessionHandle {
+  readonly lastTurnUsage: AntigravityTurnUsage | null;
+}
+
+export type StartGeminiAcpSessionParams = StartDriverSessionParams & {
+  readonly fallbackHistorySummary?: string | null;
+};
+
+type AcpDriverErrorCode = DriverErrorCode | "RESUME_FAILED";
+
+function makeDriverError(
+  code: AcpDriverErrorCode,
+  message: string,
+): Error & { code: AcpDriverErrorCode } {
+  const err = new Error(message) as Error & { code: AcpDriverErrorCode };
+  err.code = code;
+  return err;
+}
+
+function assertContainedSessionId(rawId: string, label: string): string {
+  const trimmed = rawId.trim();
+  if (
+    !trimmed ||
+    trimmed.includes("\0") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..")
+  ) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      `Invalid ${label} for isolated home confinement`,
+    );
+  }
+  const safe = trimmed.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+  if (!safe || safe === "." || safe === "..") {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      `Invalid ${label} for isolated home confinement`,
+    );
+  }
+  return safe;
+}
+
+function resolveContainedSubdir(rootDir: string, segment: string): string {
+  const resolvedRoot = path.resolve(rootDir);
+  const candidate = path.resolve(resolvedRoot, segment);
+  const rootPrefix = resolvedRoot.endsWith(path.sep)
+    ? resolvedRoot
+    : `${resolvedRoot}${path.sep}`;
+  if (!candidate.startsWith(rootPrefix)) {
+    throw makeDriverError(
+      "PROTOCOL_ERROR",
+      "Isolated home path escaped containment root",
+    );
+  }
+  return candidate;
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile()) return false;
+    fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function exeName(base: string): string {
+  return process.platform === "win32" ? `${base}.exe` : base;
+}
+
+export function resolveAcpBinary(
+  kind: GeminiAcpBackendKind,
+  resolvedPath: string,
+  overridePath?: string,
+): { readonly binaryPath: string } | { readonly error: string } {
+  if (overridePath !== undefined && overridePath.trim() !== "") {
+    const trimmed = overridePath.trim();
+    if (trimmed.includes("\0")) {
+      return { error: `Invalid ${kind} binary override path: NUL byte` };
+    }
+    if (!path.isAbsolute(trimmed)) {
+      return { error: `${kind} binary override must be an absolute path: ${trimmed}` };
+    }
+    if (trimmed.split(/[/\\]+/).some((seg) => seg === "..")) {
+      return { error: `${kind} binary override must not contain '..': ${trimmed}` };
+    }
+    try {
+      const canonical = fs.realpathSync(trimmed);
+      if (!isExecutableFile(canonical)) {
+        return { error: `${kind} binary override is not executable: ${canonical}` };
+      }
+      return { binaryPath: canonical };
+    } catch (err) {
+      return {
+        error: `${kind} binary override not found at '${trimmed}': ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      };
+    }
+  }
+
+  const binaryName = exeName(kind);
+  for (const dir of resolvedPath.split(path.delimiter)) {
+    const trimmedDir = dir.trim();
+    if (!trimmedDir) continue;
+    const candidate = path.join(trimmedDir, binaryName);
+    if (isExecutableFile(candidate)) {
+      return { binaryPath: candidate };
+    }
+  }
+
+  return {
+    error: `Binary '${binaryName}' was not found on PATH`,
+  };
+}
+
+export function parseAgyUsageJson(rawStdout: string): AgyUsageReport {
+  const parsed = JSON.parse(rawStdout) as Record<string, unknown>;
+  const command = asRecord(parsed["command"]);
+  const data = asRecord(command["data"]);
+  const rawGroups = Array.isArray(data["groups"]) ? data["groups"] : [];
+
+  const groups: AgyUsageGroup[] = rawGroups.map((g) => {
+    const groupRec = asRecord(g);
+    const rawBuckets = Array.isArray(groupRec["buckets"])
+      ? groupRec["buckets"]
+      : [];
+    const buckets: AgyUsageBucket[] = rawBuckets.map((b) => {
+      const bRec = asRecord(b);
+      return {
+        id: typeof bRec["id"] === "string" ? bRec["id"] : "",
+        name: typeof bRec["name"] === "string" ? bRec["name"] : "",
+        window: typeof bRec["window"] === "string" ? bRec["window"] : "",
+        remainingFraction:
+          typeof bRec["remaining_fraction"] === "number"
+            ? bRec["remaining_fraction"]
+            : 0,
+        resetTime:
+          typeof bRec["reset_time"] === "string" ? bRec["reset_time"] : null,
+      };
+    });
+    return {
+      name: typeof groupRec["name"] === "string" ? groupRec["name"] : "",
+      description:
+        typeof groupRec["description"] === "string"
+          ? groupRec["description"]
+          : null,
+      buckets,
+    };
+  });
+
+  return {
+    description:
+      typeof data["description"] === "string" ? data["description"] : null,
+    groups,
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function isContainedWithin(targetPath: string, rootDir: string): boolean {
+  if (
+    typeof targetPath !== "string" ||
+    !targetPath.trim() ||
+    targetPath.includes("\0") ||
+    targetPath.split(/[/\\]+/).some((seg) => seg === "..")
+  ) {
+    return false;
+  }
+  try {
+    const resolvedRoot = fs.realpathSync(rootDir);
+    const candidate = path.isAbsolute(targetPath)
+      ? targetPath
+      : path.resolve(resolvedRoot, targetPath);
+    const resolvedTarget = fs.existsSync(candidate)
+      ? fs.realpathSync(candidate)
+      : path.resolve(candidate);
+    if (resolvedTarget === resolvedRoot) return true;
+    const rootWithSep = resolvedRoot.endsWith(path.sep)
+      ? resolvedRoot
+      : `${resolvedRoot}${path.sep}`;
+    return resolvedTarget.startsWith(rootWithSep);
+  } catch {
+    return false;
+  }
+}
+
+function areToolLocationsContained(
+  req: RequestPermissionRequest,
+  cwd: string,
+): boolean {
+  const locations = req.toolCall?.locations ?? [];
+  if (locations.length === 0) {
+    return false;
+  }
+  for (const loc of locations) {
+    if (typeof loc.path !== "string" || !isContainedWithin(loc.path, cwd)) {
+      return false;
+    }
+  }
+  const rawInput = asRecord(req.toolCall?.rawInput);
+  for (const key of RAW_INPUT_PATH_KEYS) {
+    const val = rawInput[key];
+    if (typeof val === "string" && !isContainedWithin(val, cwd)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strictly identifies an ACP permission prompt for the registered `owneverything`
+ * MCP server.
+ *
+ * Security invariants:
+ * - Never matches filesystem/search/fetch/think tool kinds (`read`, `edit`,
+ *   `delete`, `move`, `search`, `fetch`, `think`, `switch_mode`), nor any call
+ *   carrying filesystem `locations`.
+ * - Note on `agy 1.6.0` empirical wire behavior: `agy`'s `call_mcp_tool` emits
+ *   `kind: "execute"` with host-constructed `title: "MCP Tool <ToolName>"` and
+ *   exact 3-key `rawInput: { Arguments, ServerName, ToolName }` (whereas shell
+ *   `run_command` emits `rawInput.CommandLine` and command title). We therefore
+ *   require exact key-set equality `["Arguments", "ServerName", "ToolName"]`
+ *   plus exact `title === "MCP Tool " + ToolName` so no shell/command or
+ *   lowercase model-injected `serverName` can match.
+ */
+export function isOwnEverythingMcpPermission(
+  req: RequestPermissionRequest,
+): boolean {
+  const tc = req.toolCall;
+  if (!tc) return false;
+
+  if (typeof tc.kind !== "string" || DISALLOWED_MCP_TOOL_KINDS.has(tc.kind) || tc.kind !== "execute") {
+    return false;
+  }
+
+  if (Array.isArray(tc.locations) && tc.locations.length > 0) {
+    return false;
+  }
+
+  const raw = tc.rawInput;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return false;
+  }
+  const rawRec = raw as Record<string, unknown>;
+  const keys = Object.keys(rawRec).sort();
+  if (
+    keys.length !== 3 ||
+    keys[0] !== "Arguments" ||
+    keys[1] !== "ServerName" ||
+    keys[2] !== "ToolName"
+  ) {
+    return false;
+  }
+
+  if (rawRec["ServerName"] !== "owneverything") {
+    return false;
+  }
+  const toolName = rawRec["ToolName"];
+  if (typeof toolName !== "string" || !SAFE_MCP_TOOL_NAME_RE.test(toolName)) {
+    return false;
+  }
+  const args = rawRec["Arguments"];
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return false;
+  }
+  if (tc.title !== `MCP Tool ${toolName}`) {
+    return false;
+  }
+
+  return true;
+}
+
+function selectAllowOnceOption(
+  req: RequestPermissionRequest,
+): RequestPermissionResponse {
+  const allowOnce = req.options.find(
+    (o) =>
+      o.kind === "allow_once" ||
+      (o.optionId === "allow" && o.kind !== "allow_always"),
+  );
+  if (allowOnce) {
+    return { outcome: { outcome: "selected", optionId: allowOnce.optionId } };
+  }
+  return { outcome: { outcome: "cancelled" } };
+}
+
+function selectAllowOption(
+  req: RequestPermissionRequest,
+  allowAlways = false,
+): RequestPermissionResponse {
+  if (allowAlways) {
+    const alwaysOpt = req.options.find((o) => o.kind === "allow_always");
+    if (alwaysOpt) {
+      return { outcome: { outcome: "selected", optionId: alwaysOpt.optionId } };
+    }
+  }
+  return selectAllowOnceOption(req);
+}
+
+function selectDenyOption(
+  req: RequestPermissionRequest,
+): RequestPermissionResponse {
+  const rejectOpt = req.options.find(
+    (o) => o.kind === "reject_once" || o.optionId === "deny",
+  );
+  if (rejectOpt) {
+    return { outcome: { outcome: "selected", optionId: rejectOpt.optionId } };
+  }
+  return { outcome: { outcome: "cancelled" } };
+}
+
+function mapAcpErrorCode(err: unknown): DriverErrorCode {
+  if (err instanceof RequestError) {
+    if (err.code === -32000) return "UNAUTHENTICATED";
+    const lower = err.message.toLowerCase();
+    if (lower.includes("auth") || lower.includes("login")) return "UNAUTHENTICATED";
+    if (lower.includes("rate limit") || lower.includes("quota") || lower.includes("429")) {
+      return "RATE_LIMITED";
+    }
+    if (lower.includes("overloaded") || lower.includes("503")) {
+      return "OVERLOADED";
+    }
+    return "PROTOCOL_ERROR";
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  if (lower.includes("auth_required") || lower.includes("unauthenticated")) {
+    return "UNAUTHENTICATED";
+  }
+  if (lower.includes("rate limit") || lower.includes("429") || lower.includes("quota")) {
+    return "RATE_LIMITED";
+  }
+  if (lower.includes("overloaded") || lower.includes("503")) {
+    return "OVERLOADED";
+  }
+  return "PROTOCOL_ERROR";
+}
+
+function extractToolText(update: {
+  readonly rawOutput?: unknown;
+  readonly content?: unknown;
+}): string | undefined {
+  if (typeof update.rawOutput === "string" && update.rawOutput.trim()) {
+    return update.rawOutput;
+  }
+  if (
+    update.rawOutput &&
+    typeof update.rawOutput === "object" &&
+    !Array.isArray(update.rawOutput)
+  ) {
+    const rec = update.rawOutput as Record<string, unknown>;
+    if (typeof rec["output"] === "string") {
+      return rec["output"];
+    }
+  }
+  if (Array.isArray(update.content)) {
+    const parts: string[] = [];
+    for (const entry of update.content) {
+      const e = asRecord(entry);
+      const inner = asRecord(e["content"]);
+      if (inner["type"] === "text" && typeof inner["text"] === "string") {
+        parts.push(inner["text"]);
+      }
+    }
+    if (parts.length > 0) return parts.join("\n");
+  }
+  return undefined;
+}
+
+function signalProcessGroup(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals,
+): void {
+  if (process.platform !== "win32" && child.pid) {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch {
+      // Fall back to direct kill.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited.
+  }
+}
+
+export class GeminiAcpDriver implements ProviderDriver {
+  readonly capabilities: DriverCapabilities;
+  readonly #kind: GeminiAcpBackendKind;
+  readonly #processLedger?: ProcessLedger | undefined;
+  readonly #sessionPool?: SessionPool | undefined;
+  readonly #workspaceConnectionId: string;
+  readonly #sourceAgyAppDataDir: string;
+  readonly #sourceGeminiDir: string;
+  readonly #sourceHome?: string | undefined;
+  readonly #byokGeminiApiKey?: string | undefined;
+  readonly #byokCredentialsPath?: string | undefined;
+  readonly #interruptGraceMs: number;
+  readonly #probeTimeoutMs: number;
+  readonly #usageTimeoutMs: number;
+
+  constructor(options: GeminiAcpDriverOptions = {}) {
+    const kind: GeminiAcpBackendKind = options.kind ?? "agy";
+    this.#kind = kind;
+    this.capabilities = {
+      id: kind,
+      displayName: kind === "agy" ? "Antigravity (agy)" : "Gemini CLI",
+      // Fail-closed per ADR 0092:
+      // - `agy >= 1.6.0` blocks native file reads/writes & commands outside scratch cwd
+      //   via `--sandbox --include-default-customizations=false`, per-session isolated
+      //   HOME/app-data/gemini dirs, disabled ACP fs/terminal capabilities, and
+      //   auto-denied `session/request_permission` (except strict OwnEverything MCP).
+      // - `gemini` binary is absent from the verified runtime environment, so `"business"`
+      //   is omitted fail-closed for `gemini` unless explicitly overridden after verification.
+      supportedProfiles:
+        options.supportedProfiles ??
+        (kind === "agy"
+          ? ["business", "folder-read", "folder-write", "code-execution"]
+          : ["folder-read", "folder-write", "code-execution"]),
+      streaming: true,
+      durableResume: true,
+      cooperativeInterrupt: true,
+      steerWhileRunning: false,
+      compaction: false,
+      supportsMcpHttp: true,
+    };
+    this.#processLedger = options.processLedger;
+    this.#sessionPool = options.sessionPool;
+    this.#workspaceConnectionId = options.workspaceConnectionId ?? "local";
+    this.#sourceAgyAppDataDir =
+      options.sourceAgyAppDataDir ??
+      path.join(os.homedir(), ".gemini", "antigravity-cli");
+    this.#sourceGeminiDir =
+      options.sourceGeminiDir ?? path.join(os.homedir(), ".gemini");
+    this.#sourceHome = options.sourceHome;
+    this.#byokGeminiApiKey = options.byokGeminiApiKey;
+    this.#byokCredentialsPath = options.byokCredentialsPath;
+    this.#interruptGraceMs =
+      options.interruptGraceMs ?? DEFAULT_INTERRUPT_GRACE_MS;
+    this.#probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+    this.#usageTimeoutMs = options.usageTimeoutMs ?? DEFAULT_USAGE_TIMEOUT_MS;
+  }
+
+  async probe(
+    resolvedPath: string,
+    overridePath?: string,
+  ): Promise<DriverHealth> {
+    const resolved = resolveAcpBinary(this.#kind, resolvedPath, overridePath);
+    if ("error" in resolved) {
+      return {
+        available: false,
+        version: null,
+        binaryPath: overridePath ?? null,
+        errorCode: "BINARY_MISSING",
+        error: resolved.error,
+      };
+    }
+
+    try {
+      const { stdout } = await execFileAsync(resolved.binaryPath, ["--version"], {
+        timeout: this.#probeTimeoutMs,
+        env: {
+          PATH: resolvedPath || process.env["PATH"] || "/usr/bin:/bin",
+          LANG: process.env["LANG"] ?? "en_US.UTF-8",
+          HOME: this.#sourceHome ?? os.homedir(),
+        },
+      });
+      const versionLine =
+        stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) ?? null;
+
+      const minSemver = this.#kind === "agy" ? MIN_AGY_SEMVER : MIN_GEMINI_SEMVER;
+      const minVersion = this.#kind === "agy" ? MIN_AGY_VERSION : MIN_GEMINI_VERSION;
+      const parsed = parseSemver(versionLine);
+      if (!parsed || !isSemverAtLeast(parsed, minSemver)) {
+        return {
+          available: false,
+          version: versionLine,
+          binaryPath: resolved.binaryPath,
+          errorCode: "PROTOCOL_ERROR",
+          error: `${this.#kind} CLI version '${versionLine ?? "unknown"}' does not meet minimum supported version >= ${minVersion}`,
+        };
+      }
+
+      return {
+        available: true,
+        version: versionLine,
+        binaryPath: resolved.binaryPath,
+        errorCode: null,
+        error: null,
+      };
+    } catch (err) {
+      return {
+        available: false,
+        version: null,
+        binaryPath: resolved.binaryPath,
+        errorCode: "PROCESS_EXITED",
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async probeUsage(
+    resolvedPath: string,
+    overridePath?: string,
+  ): Promise<AgyUsageReport> {
+    if (this.#kind !== "agy") {
+      throw makeDriverError(
+        "PROTOCOL_ERROR",
+        `probeUsage is only supported for 'agy' (current driver: '${this.#kind}')`,
+      );
+    }
+    const health = await this.probe(resolvedPath, overridePath);
+    if (!health.available || !health.binaryPath) {
+      throw makeDriverError(
+        health.errorCode ?? "BINARY_MISSING",
+        health.error ?? "agy binary is unavailable",
+      );
+    }
+
+    const { stdout } = await execFileAsync(
+      health.binaryPath,
+      ["usage", "--json"],
+      {
+        timeout: this.#usageTimeoutMs,
+        env: {
+          PATH: resolvedPath || process.env["PATH"] || "/usr/bin:/bin",
+          LANG: process.env["LANG"] ?? "en_US.UTF-8",
+          HOME: this.#sourceHome ?? os.homedir(),
+        },
+      },
+    );
+    return parseAgyUsageJson(stdout);
+  }
+
+  async startOrResumeSession(
+    params: StartGeminiAcpSessionParams,
+    emit: (event: DriverSessionEvent) => void,
+  ): Promise<GeminiAcpSessionHandle> {
+    if (
+      !this.capabilities.supportedProfiles.includes(params.capabilityProfile)
+    ) {
+      throw makeDriverError(
+        "UNSUPPORTED_PROFILE",
+        `Driver '${this.capabilities.id}' does not support capability profile '${params.capabilityProfile}'`,
+      );
+    }
+
+    const resolvedPath = params.resolvedPath ?? process.env["PATH"] ?? "";
+    const health = await this.probe(resolvedPath, params.overridePath);
+    if (!health.available || !health.binaryPath) {
+      throw makeDriverError(
+        health.errorCode ?? "BINARY_MISSING",
+        health.error ?? `${this.#kind} binary is unavailable`,
+      );
+    }
+
+    const safeSessionId = assertContainedSessionId(params.sessionId, "sessionId");
+    const ownedTempBase = params.appDataDir
+      ? null
+      : fs.mkdtempSync(path.join(os.tmpdir(), `oe-${this.#kind}-session-`));
+    const appDataBase = params.appDataDir
+      ? path.resolve(params.appDataDir)
+      : ownedTempBase!;
+
+    const isolatedHomesRoot = path.join(appDataBase, "isolated-homes", this.#kind);
+    fs.mkdirSync(isolatedHomesRoot, { recursive: true, mode: 0o700 });
+    fs.chmodSync(isolatedHomesRoot, 0o700);
+
+    const isolatedHome = resolveContainedSubdir(isolatedHomesRoot, safeSessionId);
+    const isolatedGeminiDir = path.join(isolatedHome, ".gemini");
+    const isolatedAgyAppDataDir = path.join(isolatedGeminiDir, "antigravity-cli");
+    fs.mkdirSync(isolatedAgyAppDataDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(isolatedHome, 0o700);
+    fs.chmodSync(isolatedGeminiDir, 0o700);
+    fs.chmodSync(isolatedAgyAppDataDir, 0o700);
+
+    const cleanupIsolatedHome = () => {
+      try {
+        fs.rmSync(isolatedHome, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors.
+      }
+      if (ownedTempBase) {
+        try {
+          fs.rmSync(ownedTempBase, { recursive: true, force: true });
+        } catch {
+          // Ignore cleanup errors.
+        }
+      }
+    };
+
+    try {
+      // Copy ONLY auth credential files; never copy global settings.json, MCPs, hooks, or plugins.
+      const authFiles: ReadonlyArray<{ src: string; dst: string }> = [
+        {
+          src: path.join(this.#sourceAgyAppDataDir, "antigravity-oauth-token"),
+          dst: path.join(isolatedAgyAppDataDir, "antigravity-oauth-token"),
+        },
+        {
+          src: path.join(this.#sourceGeminiDir, "oauth_creds.json"),
+          dst: path.join(isolatedGeminiDir, "oauth_creds.json"),
+        },
+        {
+          src: path.join(this.#sourceGeminiDir, "google_accounts.json"),
+          dst: path.join(isolatedGeminiDir, "google_accounts.json"),
+        },
+      ];
+      for (const { src, dst } of authFiles) {
+        if (fs.existsSync(src)) {
+          fs.copyFileSync(src, dst);
+          fs.chmodSync(dst, 0o600);
+        }
+      }
+
+      const spawnArgs: string[] =
+        this.#kind === "agy"
+          ? [
+              "acp",
+              "--stdio",
+              ...(params.capabilityProfile !== "code-execution"
+                ? ["--sandbox"]
+                : []),
+              "--include-default-customizations=false",
+              "--app-data-dir",
+              "antigravity-cli",
+              "--gemini-dir",
+              ".gemini",
+              "--process-per-session",
+              "--disable-telemetry",
+            ]
+          : [
+              "--acp",
+              ...(params.capabilityProfile !== "code-execution"
+                ? ["--sandbox"]
+                : []),
+            ];
+
+      // Scrub ambient GEMINI_API_KEY / GOOGLE_APPLICATION_CREDENTIALS in business mode
+      // unless explicitly configured via BYOK options.
+      const isBusiness = params.capabilityProfile === "business";
+      const apiKey = isBusiness
+        ? this.#byokGeminiApiKey
+        : (this.#byokGeminiApiKey ?? process.env["GEMINI_API_KEY"]);
+      const adcPath = isBusiness
+        ? this.#byokCredentialsPath
+        : (this.#byokCredentialsPath ??
+          process.env["GOOGLE_APPLICATION_CREDENTIALS"]);
+
+      const ledgerMarker = generateChildLedgerMarker();
+      const scrubbedEnv: NodeJS.ProcessEnv = {
+        HOME: isolatedHome,
+        PATH: resolvedPath || "/usr/local/bin:/usr/bin:/bin",
+        LANG: process.env["LANG"] ?? "en_US.UTF-8",
+        TERM: process.env["TERM"] ?? "xterm-256color",
+        [OE_LEDGER_MARKER]: ledgerMarker,
+        ...(apiKey ? { GEMINI_API_KEY: apiKey } : {}),
+        ...(adcPath ? { GOOGLE_APPLICATION_CREDENTIALS: adcPath } : {}),
+      };
+
+      const startedAtMs = Date.now();
+      const child = spawn(health.binaryPath, spawnArgs, {
+        cwd: params.cwd,
+        env: scrubbedEnv,
+        shell: false,
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      child.stdin.on("error", () => {});
+
+      const binaryCommandName = path.basename(health.binaryPath);
+      if (child.pid && this.#processLedger) {
+        try {
+          await this.#processLedger.registerChildProcess({
+            pid: child.pid,
+            pgid: process.platform !== "win32" ? child.pid : null,
+            startedAtMs,
+            kind: this.#kind,
+            commandName: binaryCommandName,
+            marker: ledgerMarker,
+            threadId: params.threadId,
+          });
+        } catch (regErr) {
+          signalProcessGroup(child, "SIGTERM");
+          cleanupIsolatedHome();
+          throw regErr;
+        }
+      }
+
+      let closed = false;
+      let childExited = false;
+      let remoteSessionId: string | null = params.remoteSessionId ?? null;
+      let providerVersion: string | null = health.version;
+      let lastTurnUsage: AntigravityTurnUsage | null = null;
+
+      let activeTurn: {
+        localTurnId: string;
+        terminated: boolean;
+        hadDelta: boolean;
+        accumulatedText: string;
+        toolStates: Map<
+          string,
+          {
+            toolName: string;
+            canonicalAction?: string;
+            inputSummary: Record<string, unknown>;
+            startedEmitted: boolean;
+            terminalEmitted: boolean;
+          }
+        >;
+        resolveWaiter?: (() => void) | undefined;
+      } | null = null;
+
+      const pendingInteractions = new Map<
+        string,
+        {
+          req: RequestPermissionRequest;
+          resolve: (res: DriverInteractionResolution) => void;
+          reject: (err: Error) => void;
+        }
+      >();
+      const stderrLines: string[] = [];
+
+      child.stderr.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8").trim();
+        if (text) {
+          stderrLines.push(text.slice(0, 500));
+          if (stderrLines.length > 20) stderrLines.shift();
+        }
+      });
+
+      const handleSessionUpdate = (notification: SessionNotification): void => {
+        const u = notification.update;
+        const turn = activeTurn;
+
+        if (u.sessionUpdate === "usage_update") {
+          const meta = asRecord(u._meta);
+          const agyMeta = asRecord(meta["antigravity"]);
+          const turnUsage = asRecord(agyMeta["turnUsage"]);
+          if (typeof turnUsage["totalTokens"] === "number") {
+            lastTurnUsage = {
+              inputTokens:
+                typeof turnUsage["inputTokens"] === "number"
+                  ? turnUsage["inputTokens"]
+                  : 0,
+              outputTokens:
+                typeof turnUsage["outputTokens"] === "number"
+                  ? turnUsage["outputTokens"]
+                  : 0,
+              cachedReadTokens:
+                typeof turnUsage["cachedReadTokens"] === "number"
+                  ? turnUsage["cachedReadTokens"]
+                  : 0,
+              cachedWriteTokens:
+                typeof turnUsage["cachedWriteTokens"] === "number"
+                  ? turnUsage["cachedWriteTokens"]
+                  : 0,
+              thoughtTokens:
+                typeof turnUsage["thoughtTokens"] === "number"
+                  ? turnUsage["thoughtTokens"]
+                  : 0,
+              totalTokens: turnUsage["totalTokens"],
+            };
+          }
+          return;
+        }
+
+        if (!turn || turn.terminated) return;
+
+        switch (u.sessionUpdate) {
+          case "agent_message_chunk": {
+            if (u.content.type === "text" && u.content.text) {
+              turn.hadDelta = true;
+              turn.accumulatedText += u.content.text;
+              emit({
+                type: "assistant_delta",
+                turnId: turn.localTurnId,
+                delta: u.content.text,
+              });
+            }
+            return;
+          }
+
+          case "agent_thought_chunk": {
+            if (u.content.type === "text" && u.content.text) {
+              emit({
+                type: "assistant_delta",
+                turnId: turn.localTurnId,
+                delta: u.content.text,
+                reasoning: true,
+              });
+            }
+            return;
+          }
+
+          case "plan": {
+            if (Array.isArray(u.entries) && u.entries.length > 0) {
+              const summary = u.entries
+                .map((entry) => `[${entry.status}] ${entry.content}`)
+                .join("\n");
+              emit({
+                type: "assistant_delta",
+                turnId: turn.localTurnId,
+                delta: `${summary}\n`,
+                reasoning: true,
+              });
+            }
+            return;
+          }
+
+          case "tool_call":
+          case "tool_call_update": {
+            const toolCallId = u.toolCallId;
+            const rawInput = asRecord(u.rawInput);
+            const serverName =
+              typeof rawInput["ServerName"] === "string"
+                ? rawInput["ServerName"]
+                : typeof rawInput["serverName"] === "string"
+                  ? rawInput["serverName"]
+                  : null;
+            const rawToolName =
+              typeof rawInput["ToolName"] === "string"
+                ? rawInput["ToolName"]
+                : typeof rawInput["toolName"] === "string"
+                  ? rawInput["toolName"]
+                  : null;
+
+            let state = turn.toolStates.get(toolCallId);
+            if (!state) {
+              const toolName = rawToolName
+                ? serverName
+                  ? `${serverName}_${rawToolName}`
+                  : rawToolName
+                : u.title || "tool";
+              state = {
+                toolName,
+                ...(serverName === "owneverything" && rawToolName
+                  ? { canonicalAction: rawToolName }
+                  : {}),
+                inputSummary:
+                  Object.keys(rawInput).length > 0
+                    ? rawInput
+                    : u.title
+                      ? { title: u.title }
+                      : {},
+                startedEmitted: false,
+                terminalEmitted: false,
+              };
+              turn.toolStates.set(toolCallId, state);
+            }
+
+            const acpStatus = u.status;
+            if (
+              (acpStatus === "pending" || acpStatus === "in_progress" || !acpStatus) &&
+              !state.startedEmitted
+            ) {
+              state.startedEmitted = true;
+              emit({
+                type: "tool_call",
+                turnId: turn.localTurnId,
+                toolCallId,
+                toolName: state.toolName,
+                ...(state.canonicalAction
+                  ? { canonicalAction: state.canonicalAction }
+                  : {}),
+                inputSummary: state.inputSummary,
+                status: "started",
+              });
+            } else if (
+              (acpStatus === "completed" || acpStatus === "failed") &&
+              !state.terminalEmitted
+            ) {
+              state.terminalEmitted = true;
+              const text = extractToolText(u);
+              const isDenied =
+                acpStatus === "failed" &&
+                typeof text === "string" &&
+                (text.toLowerCase().includes("user denied permission") ||
+                  text.toLowerCase().includes("permission check failed"));
+              emit({
+                type: "tool_call",
+                turnId: turn.localTurnId,
+                toolCallId,
+                toolName: state.toolName,
+                ...(state.canonicalAction
+                  ? { canonicalAction: state.canonicalAction }
+                  : {}),
+                inputSummary: state.inputSummary,
+                status:
+                  acpStatus === "completed"
+                    ? "succeeded"
+                    : isDenied
+                      ? "denied"
+                      : "failed",
+                ...(acpStatus === "completed" && text !== undefined
+                  ? { output: text }
+                  : {}),
+                ...(acpStatus === "failed"
+                  ? { error: text ?? "Tool execution failed" }
+                  : {}),
+              });
+            }
+            return;
+          }
+        }
+      };
+
+      const handlePermissionRequest = async (
+        req: RequestPermissionRequest,
+      ): Promise<RequestPermissionResponse> => {
+        const profile = params.capabilityProfile;
+        const kind = req.toolCall?.kind;
+
+        if (profile === "business") {
+          if (isOwnEverythingMcpPermission(req)) {
+            return selectAllowOnceOption(req);
+          }
+          return selectDenyOption(req);
+        }
+
+        if (profile === "folder-read") {
+          if (isOwnEverythingMcpPermission(req)) {
+            return selectAllowOnceOption(req);
+          }
+          if (
+            (kind === "read" || kind === "search") &&
+            areToolLocationsContained(req, params.cwd)
+          ) {
+            return selectAllowOnceOption(req);
+          }
+          return selectDenyOption(req);
+        }
+
+        if (profile === "folder-write") {
+          if (isOwnEverythingMcpPermission(req)) {
+            return selectAllowOnceOption(req);
+          }
+          if (kind === "execute" || kind === "fetch") {
+            return selectDenyOption(req);
+          }
+          if (!areToolLocationsContained(req, params.cwd)) {
+            return selectDenyOption(req);
+          }
+        } else {
+          // code-execution
+          if (isOwnEverythingMcpPermission(req)) {
+            return selectAllowOnceOption(req);
+          }
+        }
+
+        const turn = activeTurn;
+        if (!turn || turn.terminated) {
+          return selectDenyOption(req);
+        }
+
+        const interactionId = `acp-perm-${randomUUID()}`;
+        const resolution = await new Promise<DriverInteractionResolution>(
+          (resolve, reject) => {
+            pendingInteractions.set(interactionId, { req, resolve, reject });
+            emit({
+              type: "interaction_requested",
+              turnId: turn.localTurnId,
+              interactionId,
+              kind: "provider_permission",
+              title: req.toolCall?.title || "Allow provider action?",
+              payload: {
+                sessionId: req.sessionId,
+                toolCall: req.toolCall,
+                options: req.options,
+              },
+            });
+          },
+        ).catch(() => null);
+
+        if (resolution?.decision === "approve") {
+          const allowAlways = resolution.input?.["scope"] === "always";
+          return selectAllowOption(req, allowAlways);
+        }
+        return selectDenyOption(req);
+      };
+
+      const rejectDisabledCapability = (method: string): never => {
+        throw RequestError.methodNotFound(method);
+      };
+
+      const clientImpl: Client = {
+        requestPermission: handlePermissionRequest,
+        sessionUpdate: async (notification) => {
+          handleSessionUpdate(notification);
+        },
+        readTextFile: async () => rejectDisabledCapability("fs/read_text_file"),
+        writeTextFile: async () => rejectDisabledCapability("fs/write_text_file"),
+        createTerminal: async () => rejectDisabledCapability("terminal/create"),
+        terminalOutput: async () => rejectDisabledCapability("terminal/output"),
+        releaseTerminal: async () => rejectDisabledCapability("terminal/release"),
+        waitForTerminalExit: async () =>
+          rejectDisabledCapability("terminal/wait_for_exit"),
+        killTerminal: async () => rejectDisabledCapability("terminal/kill"),
+      };
+
+      const stream = ndJsonStream(
+        Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
+        Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>,
+      );
+      const connection = new ClientSideConnection(() => clientImpl, stream);
+
+      child.on("close", (code, signal) => {
+        childExited = true;
+        if (child.pid && this.#processLedger) {
+          void this.#processLedger.markChildExited(child.pid, startedAtMs).catch(() => {});
+        }
+        for (const [id, waiter] of pendingInteractions.entries()) {
+          pendingInteractions.delete(id);
+          waiter.reject(new Error(`${this.#kind} ACP process exited`));
+        }
+        if (!closed) {
+          emit({ type: "process_exited", code, signal });
+          if (activeTurn && !activeTurn.terminated) {
+            const t = activeTurn;
+            activeTurn.terminated = true;
+            activeTurn.resolveWaiter?.();
+            activeTurn = null;
+            const stderrMsg = stderrLines.join(" | ");
+            emit({
+              type: "turn_failed",
+              turnId: t.localTurnId,
+              errorCode: "PROCESS_EXITED",
+              errorMessage:
+                stderrMsg ||
+                `${this.#kind} ACP process exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+            });
+          }
+        }
+        cleanupIsolatedHome();
+      });
+
+      const terminateProcess = async (): Promise<void> => {
+        if (childExited) return;
+        await new Promise<void>((resolve) => {
+          const onClose = () => {
+            clearTimeout(killTimer);
+            resolve();
+          };
+          child.once("close", onClose);
+          signalProcessGroup(child, "SIGTERM");
+          const killTimer = setTimeout(() => {
+            if (!childExited) {
+              signalProcessGroup(child, "SIGKILL");
+            }
+            child.removeListener("close", onClose);
+            resolve();
+          }, PROCESS_KILL_GRACE_MS);
+          killTimer.unref?.();
+        });
+      };
+
+      const fallbackSummary =
+        typeof params.fallbackHistorySummary === "string" &&
+        params.fallbackHistorySummary.trim().length > 0
+          ? params.fallbackHistorySummary.trim()
+          : null;
+      let pendingFallbackHistorySummary: string | null = fallbackSummary;
+
+      try {
+        const initRes = await connection.initialize({
+          protocolVersion: PROTOCOL_VERSION,
+          clientInfo: { name: "owneverything-desktop", version: "0.7.4" },
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+          },
+        });
+        if (initRes.agentInfo?.version) {
+          const minSemver = this.#kind === "agy" ? MIN_AGY_SEMVER : MIN_GEMINI_SEMVER;
+          const minVersion = this.#kind === "agy" ? MIN_AGY_VERSION : MIN_GEMINI_VERSION;
+          const semver = parseSemver(initRes.agentInfo.version);
+          if (semver && !isSemverAtLeast(semver, minSemver)) {
+            throw makeDriverError(
+              "PROTOCOL_ERROR",
+              `${this.#kind} ACP server version '${initRes.agentInfo.version}' is below minimum ${minVersion}`,
+            );
+          }
+          providerVersion = initRes.agentInfo.version;
+        }
+
+        const mcpServers: McpServer[] =
+          params.gatewayUrl && params.gatewayToken && params.gatewayToken.trim()
+            ? [
+                {
+                  type: "http",
+                  name: "owneverything",
+                  url: params.gatewayUrl,
+                  headers: [
+                    {
+                      name: "Authorization",
+                      value: `Bearer ${params.gatewayToken}`,
+                    },
+                  ],
+                },
+              ]
+            : [];
+
+        if (params.remoteSessionId) {
+          if (initRes.agentCapabilities?.loadSession) {
+            try {
+              await connection.loadSession({
+                sessionId: params.remoteSessionId,
+                cwd: params.cwd,
+                mcpServers,
+              });
+              remoteSessionId = params.remoteSessionId;
+            } catch (resumeErr) {
+              if (!fallbackSummary) {
+                throw makeDriverError(
+                  "RESUME_FAILED",
+                  `${this.#kind} ACP loadSession failed for '${params.remoteSessionId}': ${
+                    resumeErr instanceof Error ? resumeErr.message : String(resumeErr)
+                  }`,
+                );
+              }
+              const created = await connection.newSession({
+                cwd: params.cwd,
+                mcpServers,
+              });
+              remoteSessionId = created.sessionId;
+            }
+          } else if (!fallbackSummary) {
+            throw makeDriverError(
+              "RESUME_FAILED",
+              `${this.#kind} ACP agent does not advertise loadSession capability for resuming '${params.remoteSessionId}'`,
+            );
+          } else {
+            const created = await connection.newSession({
+              cwd: params.cwd,
+              mcpServers,
+            });
+            remoteSessionId = created.sessionId;
+          }
+        } else {
+          const created = await connection.newSession({
+            cwd: params.cwd,
+            mcpServers,
+          });
+          remoteSessionId = created.sessionId;
+        }
+
+        emit({
+          type: "session_updated",
+          remoteSessionId,
+          providerVersion,
+        });
+      } catch (err) {
+        closed = true;
+        await terminateProcess();
+        cleanupIsolatedHome();
+        const mappedCode =
+          err &&
+          typeof err === "object" &&
+          typeof (err as { code?: unknown }).code === "string"
+            ? ((err as { code: AcpDriverErrorCode }).code)
+            : mapAcpErrorCode(err);
+        throw makeDriverError(
+          mappedCode,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+
+      const handle: GeminiAcpSessionHandle = {
+        sessionId: params.sessionId,
+        get remoteSessionId() {
+          return remoteSessionId;
+        },
+        get providerVersion() {
+          return providerVersion;
+        },
+        get lastTurnUsage() {
+          return lastTurnUsage;
+        },
+        sendTurn: async (input: DriverTurnInput) => {
+          if (closed || childExited || !remoteSessionId) {
+            throw makeDriverError(
+              "PROCESS_EXITED",
+              `${this.#kind} ACP session is closed or not initialized`,
+            );
+          }
+
+          const turnState = {
+            localTurnId: input.turnId,
+            terminated: false,
+            hadDelta: false,
+            accumulatedText: "",
+            toolStates: new Map(),
+            resolveWaiter: undefined as (() => void) | undefined,
+          };
+          activeTurn = turnState;
+          emit({ type: "turn_started", turnId: input.turnId });
+
+          let effectivePrompt = input.prompt;
+          if (
+            pendingFallbackHistorySummary &&
+            !effectivePrompt.startsWith("[Resumed conversation context]")
+          ) {
+            effectivePrompt = `[Resumed conversation context]\n${pendingFallbackHistorySummary}\n\n[Current message]\n${effectivePrompt}`;
+          }
+          pendingFallbackHistorySummary = null;
+
+          void connection
+            .prompt({
+              sessionId: remoteSessionId,
+              prompt: [{ type: "text", text: effectivePrompt }],
+            })
+            .then((promptRes) => {
+              if (turnState.terminated) return;
+              turnState.terminated = true;
+              turnState.resolveWaiter?.();
+              if (activeTurn === turnState) {
+                activeTurn = null;
+              }
+              if (promptRes.stopReason === "cancelled") {
+                emit({
+                  type: "turn_interrupted",
+                  turnId: input.turnId,
+                  reason: "cancelled",
+                });
+              } else {
+                emit({
+                  type: "turn_completed",
+                  turnId: input.turnId,
+                  ...(turnState.accumulatedText
+                    ? { finalText: turnState.accumulatedText }
+                    : {}),
+                });
+              }
+            })
+            .catch((err) => {
+              if (turnState.terminated) return;
+              turnState.terminated = true;
+              turnState.resolveWaiter?.();
+              if (activeTurn === turnState) {
+                activeTurn = null;
+              }
+              emit({
+                type: "turn_failed",
+                turnId: input.turnId,
+                errorCode: mapAcpErrorCode(err),
+                errorMessage: err instanceof Error ? err.message : String(err),
+              });
+            });
+
+          return { accepted: true as const };
+        },
+
+        interrupt: async () => {
+          const current = activeTurn;
+          if (!current || current.terminated || !remoteSessionId) return;
+
+          const settled = new Promise<void>((resolve) => {
+            if (current.terminated) {
+              resolve();
+              return;
+            }
+            current.resolveWaiter = resolve;
+          });
+
+          await connection
+            .cancel({ sessionId: remoteSessionId })
+            .catch(() => {});
+
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const timedOut = await Promise.race([
+            settled.then(() => false),
+            new Promise<boolean>((resolve) => {
+              graceTimer = setTimeout(() => resolve(true), this.#interruptGraceMs);
+              graceTimer.unref?.();
+            }),
+          ]);
+          if (graceTimer) clearTimeout(graceTimer);
+
+          if (timedOut && !current.terminated) {
+            current.terminated = true;
+            emit({
+              type: "turn_interrupted",
+              turnId: current.localTurnId,
+              reason: "interrupt_timeout",
+            });
+            if (activeTurn === current) {
+              activeTurn = null;
+            }
+            await terminateProcess();
+          }
+        },
+
+        resolveInteraction: async (
+          interactionId: string,
+          resolution: DriverInteractionResolution,
+        ) => {
+          const waiter = pendingInteractions.get(interactionId);
+          if (!waiter) {
+            throw new Error(
+              `No pending ${this.#kind} ACP interaction found: ${interactionId}`,
+            );
+          }
+          pendingInteractions.delete(interactionId);
+          waiter.resolve(resolution);
+        },
+
+        close: async () => {
+          if (closed) return;
+          closed = true;
+          for (const [id, waiter] of pendingInteractions.entries()) {
+            pendingInteractions.delete(id);
+            waiter.reject(new Error(`${this.#kind} ACP session closed`));
+          }
+          await terminateProcess();
+          if (this.#sessionPool) {
+            await this.#sessionPool.markChildExited(params.sessionId).catch(() => {});
+          }
+          cleanupIsolatedHome();
+        },
+      };
+
+      if (this.#sessionPool) {
+        await this.#sessionPool.registerSession({
+          sessionId: params.sessionId,
+          threadId: params.threadId,
+          providerId: this.capabilities.id,
+          workspaceConnectionId: this.#workspaceConnectionId,
+          handle,
+          gatewayToken: params.gatewayToken ?? null,
+          childProcess: child.pid
+            ? {
+                pid: child.pid,
+                pgid: process.platform !== "win32" ? child.pid : null,
+                startedAtMs,
+                kind: this.#kind,
+                commandName: binaryCommandName,
+                marker: ledgerMarker,
+              }
+            : null,
+        });
+      }
+
+      return handle;
+    } catch (err) {
+      cleanupIsolatedHome();
+      throw err;
+    }
+  }
+}

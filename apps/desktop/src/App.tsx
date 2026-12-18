@@ -1,97 +1,39 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { LocalOnboarding } from "./LocalOnboarding.tsx";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
+import { ContextRail } from "./components/ContextRail.tsx";
+import { CockpitIcon, Rail, type WorkspaceModuleId } from "./components/Rail.tsx";
+import { SettingsView } from "./components/SettingsView.tsx";
+import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
+import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
+import { cockpitStore } from "./store/cockpitStore.ts";
 import type {
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
-  CliProbeResult,
-  LocalModeStatus,
   MigrateLocalToCloudResponse,
-  PairedRunSummary,
   RunUpdateEvent,
-  ScheduledJobWithWorkspace,
-  WorkspaceSummary,
+  SidecarStatusEvent,
+  ThreadSummary,
   WorkspaceSyncStateEvent,
 } from "./types.ts";
 
-type CockpitTab = "approvals" | "automations" | "local" | "settings";
-
 export function App() {
   const inTauri = isTauriRuntime();
-  const [activeTab, setActiveTab] = useState<CockpitTab>("approvals");
-  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string>("all");
-  const [approvals, setApprovals] = useState<ApprovalWithWorkspace[]>([]);
-  const [automations, setAutomations] = useState<ScheduledJobWithWorkspace[]>([]);
-  const [runs, setRuns] = useState<PairedRunSummary[]>([]);
-  const [grantedFolders, setGrantedFolders] = useState<string[]>([]);
-  const [cliProbes, setCliProbes] = useState<CliProbeResult[]>([]);
-  const [localStatus, setLocalStatus] = useState<LocalModeStatus | null>(null);
-  const [busy, setBusy] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
-  const [migrationBanner, setMigrationBanner] = useState<string | null>(null);
+  const state = useSyncExternalStore(
+    cockpitStore.subscribe,
+    cockpitStore.getSnapshot,
+  );
 
-  const [showPairForm, setShowPairForm] = useState<boolean>(false);
-  const [showMoveToCloud, setShowMoveToCloud] = useState<boolean>(false);
-  const [pairName, setPairName] = useState<string>("");
-  const [pairUrl, setPairUrl] = useState<string>("https://workspace.example.com");
-  const [pairToken, setPairToken] = useState<string>("");
-
-  const filterWorkspaceId =
-    selectedWorkspaceId === "all" || selectedWorkspaceId === "local"
-      ? undefined
-      : selectedWorkspaceId;
-
-  const refreshData = useCallback(async () => {
-    if (!inTauri) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const [wsList, folders, local] = await Promise.all([
-        desktopIpc.listWorkspaces(),
-        desktopIpc.listGrantedFolders(),
-        desktopIpc.getLocalModeStatus().catch(() => null),
-      ]);
-      setWorkspaces(wsList);
-      setGrantedFolders(folders);
-      setLocalStatus(local);
-
-      if (wsList.length > 0) {
-        const [approvalRows, automationRows, runRows] = await Promise.all([
-          desktopIpc.listApprovals(filterWorkspaceId),
-          desktopIpc.listAutomations(filterWorkspaceId),
-          desktopIpc.listRuns(filterWorkspaceId),
-        ]);
-        setApprovals(approvalRows);
-        setAutomations(automationRows);
-        setRuns(runRows);
-      } else {
-        setApprovals([]);
-        setAutomations([]);
-        setRuns([]);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to refresh Cockpit");
-    } finally {
-      setBusy(false);
-    }
-  }, [filterWorkspaceId, inTauri]);
-
-  const refreshCliProbes = useCallback(async () => {
-    if (!inTauri) return;
-    try {
-      const probes = await desktopIpc.probeClis();
-      setCliProbes(probes);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "CLI probe failed");
-    }
-  }, [inTauri]);
+  const [subNavIndex, setSubNavIndex] = useState(0);
+  const [showPairModal, setShowPairModal] = useState(false);
+  const [showMoveToCloud, setShowMoveToCloud] = useState(false);
+  const [pairName, setPairName] = useState("");
+  const [pairUrl, setPairUrl] = useState("https://workspace.example.com");
+  const [pairToken, setPairToken] = useState("");
 
   useEffect(() => {
-    void refreshData();
-    void refreshCliProbes();
-  }, [refreshData, refreshCliProbes]);
+    void cockpitStore.initialize();
+  }, []);
 
   useEffect(() => {
     if (!inTauri) return;
@@ -103,35 +45,39 @@ export function App() {
         "desktop://approval-notification",
         () => {
           if (!active) return;
-          void refreshData();
+          void cockpitStore.refreshOperationalLists(
+            cockpitStore.getSnapshot().activeWorkspaceId ?? undefined,
+          );
         },
       ),
       desktopIpc.listen<RunUpdateEvent>("desktop://run-update", () => {
         if (!active) return;
-        void refreshData();
+        void cockpitStore.refreshOperationalLists(
+          cockpitStore.getSnapshot().activeWorkspaceId ?? undefined,
+        );
       }),
       desktopIpc.listen<WorkspaceSyncStateEvent>(
         "desktop://sync-state",
         (payload) => {
           if (!active) return;
-          setWorkspaces((prev) =>
-            prev.map((ws) =>
-              ws.id === payload.workspaceId
-                ? {
-                    ...ws,
-                    connected: payload.connected,
-                    lastSyncAt: payload.lastSyncAt,
-                    lastError: payload.lastError,
-                  }
-                : ws,
-            ),
-          );
+          cockpitStore.applySyncStateEvent(payload);
         },
       ),
       desktopIpc.listen("desktop://invalidation", () => {
         if (!active) return;
-        void refreshData();
+        const wsId = cockpitStore.getSnapshot().activeWorkspaceId ?? undefined;
+        void cockpitStore.refreshOperationalLists(wsId);
       }),
+      desktopIpc.listen<SidecarStatusEvent>(
+        "desktop://sidecar-status",
+        (payload) => {
+          if (!active) return;
+          cockpitStore.setSidecarStatus(payload);
+          if (payload.status === "ready") {
+            void cockpitStore.initialize();
+          }
+        },
+      ),
     ]).then((fns) => {
       if (!active) {
         for (const fn of fns) fn();
@@ -144,12 +90,85 @@ export function App() {
       active = false;
       for (const fn of unlisteners) fn();
     };
-  }, [inTauri, refreshData]);
+  }, [inTauri]);
 
-  const activeWorkspace = useMemo(
-    () => workspaces.find((w) => w.id === selectedWorkspaceId) ?? null,
-    [selectedWorkspaceId, workspaces],
+  const workspaceOptions = useMemo(
+    () =>
+      buildWorkspaceOptions(
+        state.workspacesById,
+        state.connectionsById,
+        state.workspaceOrder,
+        state.localStatus,
+      ),
+    [
+      state.workspacesById,
+      state.connectionsById,
+      state.workspaceOrder,
+      state.localStatus,
+    ],
   );
+
+  const activeWorkspaceId =
+    state.activeWorkspaceId ?? workspaceOptions[0]?.id ?? "local";
+  const activeWorkspaceOption =
+    workspaceOptions.find((w) => w.id === activeWorkspaceId) ??
+    workspaceOptions[0] ?? {
+      id: "local",
+      name: "Local Mode",
+      subLabel: "PG17",
+    };
+
+  const activeThreads: ThreadSummary[] = useMemo(() => {
+    const ids = state.threadIdsByWorkspace[activeWorkspaceId] ?? [];
+    return ids
+      .map((id) => state.threadsById[id])
+      .filter((t): t is ThreadSummary => Boolean(t && !t.archivedAt));
+  }, [state.threadIdsByWorkspace, state.threadsById, activeWorkspaceId]);
+
+  const activeThreadId =
+    state.activeThreadIdByWorkspace[activeWorkspaceId] ??
+    activeThreads[0]?.id ??
+    null;
+  const activeThread = activeThreadId
+    ? (state.threadsById[activeThreadId] ?? null)
+    : null;
+
+  const providers = useMemo(
+    () =>
+      state.providerOrder
+        .map((id) => state.providersById[id])
+        .filter((p): p is NonNullable<typeof p> => Boolean(p)),
+    [state.providerOrder, state.providersById],
+  );
+
+  const workspacesList = useMemo(
+    () => Object.values(state.workspacesById),
+    [state.workspacesById],
+  );
+
+  const pendingApprovalsCount = useMemo(() => {
+    const threadPending = activeThreads.reduce(
+      (sum, t) => sum + (t.pendingInteractionCount ?? 0),
+      0,
+    );
+    return state.approvals.length + threadPending;
+  }, [state.approvals.length, activeThreads]);
+
+  async function handleOpenWorkspaceModule(module: WorkspaceModuleId) {
+    if (!inTauri) {
+      cockpitStore.showToast(
+        `Launch desktop app to open ${module.toUpperCase()}`,
+      );
+      return;
+    }
+    try {
+      await cockpitStore.openWorkspaceRoute(activeWorkspaceId, { module });
+    } catch (err) {
+      cockpitStore.showToast(
+        err instanceof Error ? err.message : `Failed to open ${module}`,
+      );
+    }
+  }
 
   async function handlePairSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -157,648 +176,455 @@ export function App() {
     const name = pairName.trim();
     const baseUrl = pairUrl.trim();
     if (!name || !baseUrl || !token) return;
-
-    setBusy(true);
-    setError(null);
-    // Clear raw token from React state immediately before/during IPC send.
     setPairToken("");
     try {
-      const paired = await desktopIpc.pairWorkspace({ name, baseUrl, token });
+      await cockpitStore.pairWorkspace({ name, baseUrl, token });
       setPairName("");
-      setShowPairForm(false);
-      setSelectedWorkspaceId(paired.id);
-      await refreshData();
+      setShowPairModal(false);
+      cockpitStore.showToast(`Paired ${name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to pair workspace");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleUnpair(workspaceId: string) {
-    setBusy(true);
-    setError(null);
-    try {
-      await desktopIpc.unpairWorkspace(workspaceId);
-      if (selectedWorkspaceId === workspaceId) {
-        setSelectedWorkspaceId("all");
-      }
-      await refreshData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to unpair");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleResolveApproval(
-    item: ApprovalWithWorkspace,
-    decision: "approve" | "reject",
-  ) {
-    setBusy(true);
-    setError(null);
-    try {
-      await desktopIpc.resolveApproval({
-        workspaceId: item.workspaceId,
-        approvalId: item.approval.id,
-        decision,
-        expectedVersion: item.approval.version,
-      });
-      await refreshData();
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to resolve approval",
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleAddFolder() {
-    setError(null);
-    try {
-      const picked = await desktopIpc.pickDirectory();
-      if (!picked) return;
-      const updated = await desktopIpc.addGrantedFolder(picked);
-      setGrantedFolders(updated);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add folder");
-    }
-  }
-
-  async function handleRemoveFolder(folderPath: string) {
-    setError(null);
-    try {
-      const updated = await desktopIpc.removeGrantedFolder(folderPath);
-      setGrantedFolders(updated);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to remove folder");
-    }
-  }
-
-  async function handleStartLocal() {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await desktopIpc.startLocalMode();
-      setLocalStatus(next);
-      setSelectedWorkspaceId("local");
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to start Local Mode",
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleStopLocal() {
-    setBusy(true);
-    setError(null);
-    try {
-      const next = await desktopIpc.stopLocalMode();
-      setLocalStatus(next);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to stop Local Mode",
-      );
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleOpenLocalWindow() {
-    setError(null);
-    try {
-      await desktopIpc.openLocalWorkspaceWindow();
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Failed to open Local Workspace window",
+      cockpitStore.showToast(
+        err instanceof Error ? err.message : "Failed to pair workspace",
       );
     }
   }
 
   async function handleMigrationCompleted(result: MigrateLocalToCloudResponse) {
-    setMigrationBanner(
-      `Migrated Local Workspace to ${result.workspaceUrl} (${result.organizationId}) and switched Desktop to Paired Mode.`,
-    );
-    setSelectedWorkspaceId(result.workspaceId);
-    setActiveTab("approvals");
-    await refreshData();
+    await cockpitStore.refreshConnections();
+    await cockpitStore.selectWorkspace(result.workspaceId);
+    cockpitStore.setInlineView("threads");
+    cockpitStore.showToast(`Migrated workspace to ${result.workspaceUrl}`);
   }
 
-  const localIsRunning = Boolean(
-    localStatus?.pgRunning && localStatus?.nodeRunning,
-  );
+  const pairBusy = state.operationsByKey["pair"]?.busy ?? false;
+  const createBusy =
+    state.operationsByKey[`thread:create:${activeWorkspaceId}`]?.busy ?? false;
 
   return (
-    <div className="cockpit-shell">
-      <aside className="workspace-rail">
-        <div className="rail-header">
-          <h1 className="rail-title">OwnEverything</h1>
-          <button
-            type="button"
-            className="small"
-            onClick={() => setShowPairForm((v) => !v)}
-          >
-            {showPairForm ? "Cancel" : "+ Pair"}
-          </button>
+    <div className="win">
+      <div className="left">
+        <div className="lbody">
+          <Rail
+            activeInlineView={state.activeInlineView}
+            pendingApprovalsCount={pendingApprovalsCount}
+            onSelectInlineView={(view) => {
+              setSubNavIndex(0);
+              cockpitStore.setInlineView(view);
+            }}
+            onOpenWorkspaceModule={(mod) => void handleOpenWorkspaceModule(mod)}
+          />
+          <Sidebar
+            activeInlineView={state.activeInlineView}
+            workspaces={workspaceOptions}
+            activeWorkspaceId={activeWorkspaceId}
+            localStatus={state.localStatus}
+            threads={activeThreads}
+            activeThreadId={activeThreadId}
+            creatingThread={createBusy}
+            refreshingConnections={
+              state.operationsByKey["refresh:connections"]?.busy ?? false
+            }
+            onSelectWorkspace={(wsId) => void cockpitStore.selectWorkspace(wsId)}
+            onRefreshConnections={() =>
+              void cockpitStore.forceRefreshConnections()
+            }
+            onOpenPairModal={() => setShowPairModal(true)}
+            onCreateThread={() => {
+              const firstAvailable = providers.find(
+                (p) => state.providerHealthById[p.id]?.available !== false,
+              );
+              const firstProviderId = firstAvailable?.id ?? providers[0]?.id;
+              void cockpitStore.createThread({
+                workspaceConnectionId: activeWorkspaceId,
+                ...(firstProviderId ? { providerId: firstProviderId } : {}),
+              });
+            }}
+            onSelectThread={(threadId) =>
+              void cockpitStore.selectThread(threadId)
+            }
+            onArchiveThread={(threadId) =>
+              void cockpitStore.archiveThread(threadId, true)
+            }
+            subNavIndex={subNavIndex}
+            onSelectSubNav={setSubNavIndex}
+          />
         </div>
+      </div>
 
-        {showPairForm && (
-          <form className="pair-form" onSubmit={(e) => void handlePairSubmit(e)}>
-            <label className="field-label">
-              Workspace Name
-              <input
-                type="text"
-                placeholder="Studio Workspace"
-                value={pairName}
-                onChange={(e) => setPairName(e.target.value)}
-                required
-              />
-            </label>
-            <label className="field-label">
-              Workspace URL
-              <input
-                type="url"
-                placeholder="https://workspace.example.com"
-                value={pairUrl}
-                onChange={(e) => setPairUrl(e.target.value)}
-                required
-              />
-            </label>
-            <label className="field-label">
-              Personal AI Token (stored in OS Keychain)
-              <input
-                type="password"
-                placeholder="oe_user_..."
-                value={pairToken}
-                onChange={(e) => setPairToken(e.target.value)}
-                autoComplete="off"
-                required
-              />
-            </label>
-            <button type="submit" className="primary" disabled={busy}>
-              Pair Workspace
+      {state.activeInlineView === "threads" ? (
+        <>
+          <ThreadCanvas
+            workspaceName={activeWorkspaceOption.name}
+            workspaceId={activeWorkspaceId}
+            thread={activeThread}
+            messages={
+              activeThread
+                ? (state.messagesByThread[activeThread.id] ?? [])
+                : []
+            }
+            turns={
+              activeThread ? (state.turnsByThread[activeThread.id] ?? []) : []
+            }
+            streamingDelta={
+              activeThread
+                ? (state.streamingDeltaByThread[activeThread.id] ?? null)
+                : null
+            }
+            interactions={
+              activeThread
+                ? (state.interactionsByThread[activeThread.id] ?? [])
+                : []
+            }
+            queuedInputs={
+              activeThread
+                ? (state.queuedInputsByThread[activeThread.id] ?? [])
+                : []
+            }
+            records={
+              activeThread
+                ? (state.recordsByThread[activeThread.id] ?? [])
+                : []
+            }
+            toolExecutions={
+              activeThread
+                ? (state.toolExecutionsByThread[activeThread.id] ?? [])
+                : []
+            }
+            rateLimitState={
+              activeThread
+                ? (state.rateLimitByThread[activeThread.id] ?? null)
+                : null
+            }
+            principalMismatchError={
+              activeThread
+                ? (state.principalMismatchByThread[activeThread.id] ?? null)
+                : null
+            }
+            draftText={
+              activeThread
+                ? (state.viewStateByThread[activeThread.id]?.draftText ?? "")
+                : ""
+            }
+            contextRailOpen={
+              activeThread
+                ? Boolean(state.contextRailOpenByThread[activeThread.id])
+                : false
+            }
+            providers={providers}
+            providerHealthById={state.providerHealthById}
+            grantedFolders={state.grantedFolders}
+            operationsByKey={state.operationsByKey}
+            onToggleContextRail={() => {
+              if (!activeThread) return;
+              cockpitStore.setContextRailOpen(
+                activeThread.id,
+                !state.contextRailOpenByThread[activeThread.id],
+              );
+            }}
+            onCreateThread={async (opts) => {
+              const providerId = opts?.providerId ?? providers[0]?.id;
+              const created = await cockpitStore.createThread({
+                workspaceConnectionId: activeWorkspaceId,
+                ...(providerId ? { providerId } : {}),
+                ...(opts?.capabilityProfile
+                  ? { capabilityProfile: opts.capabilityProfile }
+                  : {}),
+                ...(opts?.environmentKind
+                  ? { environmentKind: opts.environmentKind }
+                  : {}),
+                ...(opts?.environmentConfig
+                  ? { environmentConfig: opts.environmentConfig }
+                  : {}),
+              });
+              if (opts?.initialText) {
+                await cockpitStore.sendTurn({
+                  threadId: created.id,
+                  text: opts.initialText,
+                  ...(opts.providerId ? { providerId: opts.providerId } : {}),
+                });
+              }
+            }}
+            onSendTurn={async (text, providerId) => {
+              if (!activeThread) return;
+              await cockpitStore.sendTurn({
+                threadId: activeThread.id,
+                text,
+                ...(providerId ? { providerId } : {}),
+              });
+            }}
+            onEnqueueFollowUp={async (text) => {
+              if (!activeThread) return;
+              await cockpitStore.enqueueFollowUp({
+                threadId: activeThread.id,
+                text,
+              });
+            }}
+            onEditQueuedInput={async (inputId, text) => {
+              if (!activeThread) return;
+              await cockpitStore.editQueuedInput(activeThread.id, inputId, text);
+            }}
+            onReorderQueuedInput={async (orderedIds) => {
+              if (!activeThread) return;
+              await cockpitStore.reorderQueuedInput(
+                activeThread.id,
+                orderedIds,
+              );
+            }}
+            onCancelQueuedInput={async (inputId) => {
+              if (!activeThread) return;
+              await cockpitStore.cancelQueuedInput(activeThread.id, inputId);
+            }}
+            onInterruptTurn={async () => {
+              if (!activeThread) return;
+              await cockpitStore.interruptTurn(activeThread.id);
+            }}
+            onResolveInteraction={async (interactionId, decision, input) => {
+              if (!activeThread) return;
+              await cockpitStore.resolveInteraction({
+                threadId: activeThread.id,
+                interactionId,
+                decision,
+                ...(input ? { input } : {}),
+              });
+            }}
+            onDraftChange={(draftText) => {
+              if (!activeThread) return;
+              cockpitStore.setDraft(activeThread.id, draftText);
+            }}
+            onOpenExternalUrl={(url) => {
+              void cockpitStore.openExternalUrl(url).catch((err) => {
+                cockpitStore.showToast(
+                  err instanceof Error ? err.message : "Blocked external URL",
+                );
+              });
+            }}
+            onOpenRecord={(rec) => {
+              void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
+                module: rec.module,
+                recordType: rec.entity,
+                recordId: rec.recordId,
+              });
+            }}
+          />
+
+          <ContextRail
+            open={
+              Boolean(activeThread) &&
+              Boolean(
+                activeThread && state.contextRailOpenByThread[activeThread.id],
+              )
+            }
+            thread={activeThread}
+            records={
+              activeThread
+                ? (state.recordsByThread[activeThread.id] ?? [])
+                : []
+            }
+            interactions={
+              activeThread
+                ? (state.interactionsByThread[activeThread.id] ?? [])
+                : []
+            }
+            onOpenRecord={(rec) => {
+              void cockpitStore.openWorkspaceRoute(activeWorkspaceId, {
+                module: rec.module,
+                recordType: rec.entity,
+                recordId: rec.recordId,
+              });
+            }}
+          />
+        </>
+      ) : state.activeInlineView === "approvals" ? (
+        <ApprovalsInlineView
+          workspaceName={activeWorkspaceOption.name}
+          approvals={state.approvals}
+          subNavIndex={subNavIndex}
+          operationsByKey={state.operationsByKey}
+          onResolve={(item, decision) =>
+            void cockpitStore.resolveWorkspaceApproval(item, decision)
+          }
+          onRefresh={() =>
+            void cockpitStore.refreshOperationalLists(activeWorkspaceId)
+          }
+        />
+      ) : state.activeInlineView === "automations" ? (
+        <AutomationsInlineView
+          workspaceName={activeWorkspaceOption.name}
+          automations={state.automations}
+          runs={state.runs}
+          subNavIndex={subNavIndex}
+          onRefresh={() =>
+            void cockpitStore.refreshOperationalLists(activeWorkspaceId)
+          }
+        />
+      ) : (
+        <section className="main" aria-label="Settings">
+          <header className="topbar">
+            <h2>Settings</h2>
+          </header>
+          <SettingsView
+            inTauri={inTauri}
+            localStatus={state.localStatus}
+            sidecarStatus={state.sidecarStatus}
+            activeWorkspaceId={activeWorkspaceId}
+            workspaces={workspacesList}
+            connections={Object.values(state.connectionsById)}
+            providers={providers}
+            providerHealthById={state.providerHealthById}
+            providerUsageById={state.providerUsageById}
+            grantedFolders={state.grantedFolders}
+            cliProbes={state.cliProbes}
+            providerOverrides={state.providerOverrides}
+            deviceGrants={state.deviceGrants}
+            operationsByKey={state.operationsByKey}
+            onStartLocal={() => cockpitStore.startLocalMode()}
+            onStopLocal={() => cockpitStore.stopLocalMode()}
+            onOpenLocalWindow={() =>
+              cockpitStore.openWorkspaceRoute("local")
+            }
+            onOpenPairModal={() => setShowPairModal(true)}
+            onOpenMoveToCloud={() => setShowMoveToCloud(true)}
+            onOpenWorkspaceWindow={(wsId) =>
+              cockpitStore.openWorkspaceRoute(wsId)
+            }
+            onUnpairWorkspace={(wsId) => cockpitStore.unpairWorkspace(wsId)}
+            onRefreshConnections={() =>
+              cockpitStore.forceRefreshConnections()
+            }
+            onRetrySidecar={() => cockpitStore.retrySidecar()}
+            onAddGrantedFolder={() => cockpitStore.addGrantedFolder()}
+            onRemoveGrantedFolder={(p) =>
+              cockpitStore.removeGrantedFolder(p)
+            }
+            onSaveProviderOverrides={(o) =>
+              cockpitStore.saveProviderOverrides(o)
+            }
+            onProbeProviders={async () => {
+              await Promise.allSettled([
+                cockpitStore.probeClis(),
+                cockpitStore.probeProviders(),
+              ]);
+            }}
+            onRefreshUsage={(providerId) =>
+              cockpitStore.refreshProviderUsage(providerId)
+            }
+            onRefreshDeviceGrants={() =>
+              cockpitStore.refreshDeviceGrants(activeWorkspaceId)
+            }
+            onGrantDeviceExecution={(params) =>
+              cockpitStore.grantDeviceExecution(params)
+            }
+            onRevokeDeviceExecution={(grantId) =>
+              cockpitStore.revokeDeviceExecution(grantId)
+            }
+          />
+        </section>
+      )}
+
+      {state.sidecarStatus &&
+        (state.sidecarStatus.status === "degraded" ||
+          state.sidecarStatus.status === "restarting") && (
+          <div className="sidecar-banner" role="alert">
+            <span>
+              {state.sidecarStatus.status === "restarting"
+                ? "Reconnecting desktop thread host..."
+                : `Desktop thread host degraded: ${state.sidecarStatus.error ?? state.sidecarStatus.reason ?? "restart limit reached"}`}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={state.operationsByKey["sidecar:retry"]?.busy ?? false}
+              onClick={() =>
+                void (state.sidecarStatus?.status === "degraded"
+                  ? cockpitStore.retrySidecar()
+                  : cockpitStore.initialize())
+              }
+            >
+              {state.sidecarStatus.status === "degraded"
+                ? "Retry sidecar"
+                : "Retry"}
             </button>
-          </form>
+          </div>
         )}
 
-        <div className="workspace-list">
-          <div
-            className={`workspace-card ${selectedWorkspaceId === "all" ? "active" : ""}`}
-            onClick={() => setSelectedWorkspaceId("all")}
-          >
-            <div className="workspace-card-top">
-              <span className="workspace-name">All Workspaces</span>
-              <span className="badge">
-                {workspaces.length + (localStatus?.initialized ? 1 : 0)}
-              </span>
-            </div>
-            <span className="workspace-url">
-              Unified Approvals &amp; Local Runner
-            </span>
-          </div>
-
-          <div
-            className={`workspace-card ${selectedWorkspaceId === "local" ? "active" : ""}`}
-            onClick={() => {
-              setSelectedWorkspaceId("local");
-              setActiveTab("local");
-            }}
-          >
-            <div className="workspace-card-top">
-              <span className="workspace-name">Local Workspace</span>
-              <span
-                className={`status-dot ${localIsRunning ? "connected" : ""}`}
-                title={localIsRunning ? "Local PG 17 + Node running" : "Stopped"}
-              />
-            </div>
-            <span className="workspace-url">
-              {localStatus?.localOrigin ?? "Embedded PG 17 (127.0.0.1)"}
-            </span>
-            <div className="workspace-meta">
-              <span>mode: local</span>
-              <span>{localIsRunning ? "Running" : "Stopped"}</span>
-            </div>
+      {showPairModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pair-workspace-title"
+        >
+          <div className="modal-card">
             <div
               className="actions-inline"
-              onClick={(e) => e.stopPropagation()}
+              style={{ justifyContent: "space-between", marginBottom: 12 }}
             >
-              {localIsRunning ? (
-                <>
-                  <button
-                    type="button"
-                    className="small"
-                    disabled={!inTauri || busy}
-                    onClick={() => void handleOpenLocalWindow()}
-                  >
-                    Open Web App
-                  </button>
-                  <button
-                    type="button"
-                    className="small"
-                    disabled={!inTauri || busy}
-                    onClick={() => void handleStopLocal()}
-                  >
-                    Stop
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  className="small primary"
-                  disabled={!inTauri || busy}
-                  onClick={() => void handleStartLocal()}
-                >
-                  Start Local
-                </button>
-              )}
-              {localStatus?.initialized && (
-                <button
-                  type="button"
-                  className="small"
-                  disabled={!inTauri || busy}
-                  onClick={() => setShowMoveToCloud(true)}
-                >
-                  Move to Cloud
-                </button>
-              )}
+              <h2 id="pair-workspace-title" style={{ margin: 0 }}>
+                Pair Cloud Workspace
+              </h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowPairModal(false)}
+              >
+                Close
+              </button>
             </div>
-          </div>
-
-          {workspaces.map((ws) => (
-            <div
-              key={ws.id}
-              className={`workspace-card ${selectedWorkspaceId === ws.id ? "active" : ""}`}
-              onClick={() => setSelectedWorkspaceId(ws.id)}
+            <form
+              className="row-list"
+              onSubmit={(e) => void handlePairSubmit(e)}
             >
-              <div className="workspace-card-top">
-                <span className="workspace-name">{ws.name}</span>
-                <span
-                  className={`status-dot ${ws.connected ? "connected" : ""}`}
-                  title={ws.connected ? "SSE connected" : "Disconnected"}
+              <label className="field-label">
+                Workspace Name
+                <input
+                  type="text"
+                  placeholder="Northstar Studio"
+                  value={pairName}
+                  onChange={(e) => setPairName(e.target.value)}
+                  required
                 />
-              </div>
-              <span className="workspace-url">{ws.baseUrl}</span>
-              <div className="workspace-meta">
-                <span>{ws.hasToken ? "Keychain OK" : "No Token"}</span>
-                <span>{ws.connected ? "Synced" : "Offline"}</span>
-              </div>
-              {ws.lastError && (
-                <div className="muted" style={{ color: "var(--danger)" }}>
-                  {ws.lastError}
-                </div>
-              )}
-              <div
-                className="actions-inline"
-                onClick={(e) => e.stopPropagation()}
-              >
+              </label>
+              <label className="field-label">
+                Workspace URL
+                <input
+                  type="url"
+                  placeholder="https://workspace.example.com"
+                  value={pairUrl}
+                  onChange={(e) => setPairUrl(e.target.value)}
+                  required
+                />
+              </label>
+              <label className="field-label">
+                Personal AI Token (stored in OS Keychain)
+                <input
+                  type="password"
+                  placeholder="oe_user_..."
+                  value={pairToken}
+                  onChange={(e) => setPairToken(e.target.value)}
+                  autoComplete="off"
+                  required
+                />
+              </label>
+              <div className="acts">
                 <button
                   type="button"
-                  className="small"
-                  onClick={() => void desktopIpc.openWorkspaceWindow(ws.id)}
+                  className="btn"
+                  onClick={() => setShowPairModal(false)}
                 >
-                  Open Web App
+                  Cancel
                 </button>
                 <button
-                  type="button"
-                  className="small danger"
-                  onClick={() => void handleUnpair(ws.id)}
+                  type="submit"
+                  className="btn p"
+                  disabled={!inTauri || pairBusy}
                 >
-                  Unpair
+                  {pairBusy ? "Pairing..." : "Pair workspace"}
                 </button>
               </div>
-            </div>
-          ))}
+            </form>
+          </div>
         </div>
-      </aside>
-
-      <main className="main-pane">
-        <header className="topbar">
-          <div className="tabs">
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "approvals" ? "active" : ""}`}
-              onClick={() => setActiveTab("approvals")}
-            >
-              Approvals Inbox ({approvals.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "automations" ? "active" : ""}`}
-              onClick={() => setActiveTab("automations")}
-            >
-              Threads &amp; Automations ({automations.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "local" ? "active" : ""}`}
-              onClick={() => setActiveTab("local")}
-            >
-              Local Workspace
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${activeTab === "settings" ? "active" : ""}`}
-              onClick={() => setActiveTab("settings")}
-            >
-              Local Runner &amp; Folders
-            </button>
-          </div>
-          <div className="actions-inline">
-            {selectedWorkspaceId === "local" && localIsRunning && (
-              <button
-                type="button"
-                onClick={() => void handleOpenLocalWindow()}
-              >
-                Open Local Web App
-              </button>
-            )}
-            {activeWorkspace && (
-              <button
-                type="button"
-                onClick={() =>
-                  void desktopIpc.openWorkspaceWindow(activeWorkspace.id)
-                }
-              >
-                Open {activeWorkspace.name}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void refreshData()}
-              disabled={busy || !inTauri}
-            >
-              {busy ? "Syncing..." : "Refresh"}
-            </button>
-          </div>
-        </header>
-
-        <section className="content">
-          {!inTauri && (
-            <div className="banner error">
-              Tauri desktop runtime not detected. Remote workspace sync, OS
-              Keychain storage, and local CLI execution are disabled outside the
-              OwnEverything Desktop shell.
-            </div>
-          )}
-
-          {error && <div className="banner error">{error}</div>}
-          {migrationBanner && <div className="banner">{migrationBanner}</div>}
-
-          {(activeTab === "local" ||
-            (activeTab === "approvals" && workspaces.length === 0)) && (
-            <LocalOnboarding
-              inTauri={inTauri}
-              busy={busy}
-              status={localStatus}
-              onStartLocal={handleStartLocal}
-              onStopLocal={handleStopLocal}
-              onOpenLocalWindow={handleOpenLocalWindow}
-              onOpenPairForm={() => setShowPairForm(true)}
-              onOpenMoveToCloud={() => setShowMoveToCloud(true)}
-            />
-          )}
-
-          {activeTab === "approvals" && (
-            <div className="card">
-              <h2>Pending Approvals &amp; Resumable Checkpoints</h2>
-              {approvals.length === 0 ? (
-                <p className="muted">
-                  No pending approvals across selected paired workspaces.
-                </p>
-              ) : (
-                <div className="row-list">
-                  {approvals.map((item) => {
-                    const cp = item.approval.checkpoint;
-                    return (
-                      <div key={item.approval.id} className="item-row">
-                        <div>
-                          <div className="actions-inline">
-                            <strong>{item.approval.action}</strong>
-                            <span className="badge warn">
-                              {item.approval.riskTier}
-                            </span>
-                            <span className="badge">{item.workspaceName}</span>
-                          </div>
-                          {item.approval.reason && (
-                            <div className="muted">{item.approval.reason}</div>
-                          )}
-                          {cp && (
-                            <div style={{ marginTop: 6 }}>
-                              <div>
-                                <strong>Checkpoint:</strong> {cp.stepTitle}{" "}
-                                (step {cp.stepIndex + 1}/{cp.totalSteps})
-                              </div>
-                              <div className="mono">{cp.commandPreview}</div>
-                              {cp.workingDir && (
-                                <div className="muted mono">
-                                  cwd: {cp.workingDir}
-                                </div>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                        <div className="actions-inline">
-                          <button
-                            type="button"
-                            className="primary small"
-                            disabled={busy}
-                            onClick={() =>
-                              void handleResolveApproval(item, "approve")
-                            }
-                          >
-                            Approve
-                          </button>
-                          <button
-                            type="button"
-                            className="danger small"
-                            disabled={busy}
-                            onClick={() =>
-                              void handleResolveApproval(item, "reject")
-                            }
-                          >
-                            Reject
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {activeTab === "automations" && (
-            <>
-              <div className="card">
-                <h2>Scheduled Automations</h2>
-                {automations.length === 0 ? (
-                  <p className="muted">
-                    No scheduled automations found for selected workspaces.
-                  </p>
-                ) : (
-                  <div className="row-list">
-                    {automations.map((entry) => (
-                      <div key={entry.schedule.id} className="item-row">
-                        <div>
-                          <div className="actions-inline">
-                            <strong>{entry.schedule.name}</strong>
-                            <span className="badge">{entry.workspaceName}</span>
-                            <span className="badge">
-                              {entry.schedule.executionTarget}
-                            </span>
-                            <span className="badge">{entry.schedule.mode}</span>
-                          </div>
-                          <div className="muted">
-                            {entry.schedule.scheduleKind === "cron"
-                              ? `${entry.schedule.cronExpression} (${entry.schedule.timeZone})`
-                              : `Once at ${entry.schedule.runAt ?? "scheduled"}`}
-                            {entry.schedule.nextRunAt
-                              ? ` • Next: ${entry.schedule.nextRunAt}`
-                              : ""}
-                          </div>
-                        </div>
-                        <span
-                          className={`badge ${entry.schedule.lastOutcome === "failed" ? "danger" : "ok"}`}
-                        >
-                          {entry.schedule.lastOutcome ??
-                            (entry.schedule.enabled ? "enabled" : "disabled")}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="card">
-                <h2>Recent Runs &amp; Threads</h2>
-                {runs.length === 0 ? (
-                  <p className="muted">No recent runs recorded.</p>
-                ) : (
-                  <div className="row-list">
-                    {runs.map((run) => (
-                      <div key={run.id} className="item-row">
-                        <div>
-                          <div className="actions-inline">
-                            <strong>{run.title}</strong>
-                            <span className="badge">{run.workspaceName}</span>
-                            <span className="badge">{run.target}</span>
-                          </div>
-                          {run.summary && (
-                            <div className="muted">{run.summary}</div>
-                          )}
-                          {run.error && (
-                            <div
-                              className="muted"
-                              style={{ color: "var(--danger)" }}
-                            >
-                              {run.error}
-                            </div>
-                          )}
-                        </div>
-                        <span
-                          className={`badge ${run.status === "failed" ? "danger" : run.status === "paused_approval" ? "warn" : "ok"}`}
-                        >
-                          {run.status}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-
-          {activeTab === "settings" && (
-            <>
-              <div className="card">
-                <div className="actions-inline" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                  <h2 style={{ margin: 0 }}>Granted Local Folders</h2>
-                  <button
-                    type="button"
-                    className="primary small"
-                    disabled={!inTauri}
-                    onClick={() => void handleAddFolder()}
-                  >
-                    + Grant Folder
-                  </button>
-                </div>
-                {grantedFolders.length === 0 ? (
-                  <p className="muted">
-                    No folders granted yet. Local CLI and script runners fail
-                    closed until you explicitly grant a working folder.
-                  </p>
-                ) : (
-                  <div className="row-list">
-                    {grantedFolders.map((folder) => (
-                      <div key={folder} className="item-row">
-                        <span className="mono">{folder}</span>
-                        <button
-                          type="button"
-                          className="small danger"
-                          onClick={() => void handleRemoveFolder(folder)}
-                        >
-                          Revoke
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="card">
-                <div className="actions-inline" style={{ justifyContent: "space-between", marginBottom: 10 }}>
-                  <h2 style={{ margin: 0 }}>Local CLI Runner Presets</h2>
-                  <button
-                    type="button"
-                    className="small"
-                    disabled={!inTauri}
-                    onClick={() => void refreshCliProbes()}
-                  >
-                    Re-probe CLIs
-                  </button>
-                </div>
-                <div className="row-list">
-                  {cliProbes.map((probe) => (
-                    <div key={probe.preset} className="item-row">
-                      <div>
-                        <div className="actions-inline">
-                          <strong>{probe.preset}</strong>
-                          <span className="mono muted">{probe.command}</span>
-                        </div>
-                        <div className="muted">
-                          {probe.available
-                            ? probe.version ?? "Available"
-                            : probe.error ?? "Not installed"}
-                        </div>
-                      </div>
-                      <span
-                        className={`badge ${probe.available ? "ok" : "warn"}`}
-                      >
-                        {probe.available ? "Ready" : "Unavailable"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="card">
-                <h3>Security Isolation</h3>
-                <div className="muted">
-                  Cockpit CSP locks network egress to <code>self</code>; remote
-                  workspace WebViews run with zero Tauri IPC and pinned{" "}
-                  <code>on_navigation</code> origins; tokens stay in OS Keychain
-                  and are piped only to the Node sidecar over stdin/stdout.
-                </div>
-              </div>
-            </>
-          )}
-        </section>
-      </main>
+      )}
 
       <MoveToCloudModal
         open={showMoveToCloud}
@@ -806,6 +632,271 @@ export function App() {
         onClose={() => setShowMoveToCloud(false)}
         onCompleted={handleMigrationCompleted}
       />
+
+      <div
+        className={`toast ${state.toast ? "show" : ""}`}
+        role="status"
+        aria-live="polite"
+      >
+        {state.toast ?? ""}
+      </div>
     </div>
+  );
+}
+
+function ApprovalsInlineView({
+  workspaceName,
+  approvals,
+  subNavIndex,
+  operationsByKey,
+  onResolve,
+  onRefresh,
+}: {
+  readonly workspaceName: string;
+  readonly approvals: readonly ApprovalWithWorkspace[];
+  readonly subNavIndex: number;
+  readonly operationsByKey: Readonly<Record<string, { busy: boolean; error: string | null }>>;
+  readonly onResolve: (
+    item: ApprovalWithWorkspace,
+    decision: "approve" | "reject",
+  ) => void;
+  readonly onRefresh: () => void;
+}) {
+  const pending = approvals.filter((a) => a.approval.status === "pending");
+  const history = approvals.filter((a) => a.approval.status !== "pending");
+  const shown = subNavIndex === 1 ? history : pending;
+
+  return (
+    <section className="main" aria-label="Approvals">
+      <header className="topbar">
+        <h2>
+          Approvals{" "}
+          <span className="crumb">
+            / {subNavIndex === 1 ? "History" : "Waiting"}
+          </span>
+        </h2>
+        <span className="sp" />
+        <button type="button" className="btn" onClick={onRefresh}>
+          Refresh
+        </button>
+      </header>
+      <div className="page">
+        <div className="sub">
+          Actions that reach outside {workspaceName} and wait for a person.
+        </div>
+        {shown.length === 0 ? (
+          <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
+            {subNavIndex === 1 ? "No resolved approvals yet." : "Nothing is waiting."}
+          </div>
+        ) : (
+          shown.map((item) => {
+            const cp = item.approval.checkpoint;
+            const op = operationsByKey[`approval:${item.approval.id}`];
+            const isPending = item.approval.status === "pending";
+            if (!isPending) {
+              return (
+                <div key={item.approval.id} className="done">
+                  {item.approval.status === "approved" && (
+                    <CockpitIcon name="check" size={14} />
+                  )}
+                  <span>
+                    <b>{item.approval.action}</b> · {item.approval.status} (
+                    {item.workspaceName})
+                  </span>
+                </div>
+              );
+            }
+            return (
+              <div key={item.approval.id} className="card">
+                <div className="lab">
+                  <span>Needs your approval</span>
+                </div>
+                <div className="ct">{item.approval.action}</div>
+                <dl className="kv">
+                  <dt>Workspace</dt>
+                  <dd>{item.workspaceName}</dd>
+                  <dt>Risk tier</dt>
+                  <dd>{item.approval.riskTier}</dd>
+                  {item.approval.reason && (
+                    <>
+                      <dt>Reason</dt>
+                      <dd>{item.approval.reason}</dd>
+                    </>
+                  )}
+                </dl>
+                {cp && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="muted" style={{ marginBottom: 4 }}>
+                      Checkpoint: {cp.stepTitle} (step {cp.stepIndex + 1}/
+                      {cp.totalSteps})
+                    </div>
+                    <div className="cmd">{cp.commandPreview}</div>
+                  </div>
+                )}
+                {op?.error && (
+                  <div className="muted" style={{ color: "var(--danger)", marginTop: 8 }}>
+                    {op.error}
+                  </div>
+                )}
+                <div className="acts">
+                  <button
+                    type="button"
+                    className="btn p"
+                    disabled={op?.busy}
+                    onClick={() => onResolve(item, "approve")}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={op?.busy}
+                    onClick={() => onResolve(item, "reject")}
+                  >
+                    Reject
+                  </button>
+                  <span className="hint">Only you can approve this.</span>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+}
+
+function AutomationsInlineView({
+  workspaceName,
+  automations,
+  runs,
+  subNavIndex,
+  onRefresh,
+}: {
+  readonly workspaceName: string;
+  readonly automations: readonly {
+    workspaceId: string;
+    workspaceName: string;
+    schedule: {
+      id: string;
+      name: string;
+      scheduleKind: string;
+      cronExpression: string | null;
+      timeZone: string;
+      runAt: string | null;
+      executionTarget: string;
+      mode: string;
+      enabled: boolean;
+      lastOutcome: string | null;
+    };
+  }[];
+  readonly runs: readonly {
+    id: string;
+    title: string;
+    workspaceName: string;
+    status: string;
+    target: string;
+    summary: string | null;
+    error: string | null;
+  }[];
+  readonly subNavIndex: number;
+  readonly onRefresh: () => void;
+}) {
+  return (
+    <section className="main" aria-label="Automations">
+      <header className="topbar">
+        <h2>
+          Automations{" "}
+          <span className="crumb">
+            / {subNavIndex === 1 ? "Recent runs" : "Schedules"}
+          </span>
+        </h2>
+        <span className="sp" />
+        <button type="button" className="btn" onClick={onRefresh}>
+          Refresh
+        </button>
+      </header>
+      <div className="page">
+        <div className="sub">
+          Scheduled work and recent runs across {workspaceName}.
+        </div>
+        {subNavIndex === 0 ? (
+          automations.length === 0 ? (
+            <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
+              No scheduled automations found.
+            </div>
+          ) : (
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Schedule</th>
+                  <th>Target</th>
+                  <th className="r">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {automations.map((entry) => (
+                  <tr key={entry.schedule.id}>
+                    <td>{entry.schedule.name}</td>
+                    <td style={{ color: "var(--muted)" }}>
+                      {entry.schedule.scheduleKind === "cron"
+                        ? `${entry.schedule.cronExpression ?? ""} (${entry.schedule.timeZone})`
+                        : `Once at ${entry.schedule.runAt ?? "scheduled"}`}
+                    </td>
+                    <td style={{ color: "var(--muted)" }}>
+                      {entry.schedule.executionTarget}
+                    </td>
+                    <td className="r">
+                      <span className="st">
+                        {entry.schedule.lastOutcome ??
+                          (entry.schedule.enabled ? "enabled" : "disabled")}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )
+        ) : runs.length === 0 ? (
+          <div style={{ color: "var(--muted)", padding: "28px 0", textAlign: "center" }}>
+            No recent runs recorded.
+          </div>
+        ) : (
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Workspace</th>
+                <th>Target</th>
+                <th className="r">Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((run) => (
+                <tr key={run.id}>
+                  <td>
+                    <div>{run.title}</div>
+                    {run.summary && (
+                      <div className="muted">{run.summary}</div>
+                    )}
+                    {run.error && (
+                      <div className="muted" style={{ color: "var(--danger)" }}>
+                        {run.error}
+                      </div>
+                    )}
+                  </td>
+                  <td style={{ color: "var(--muted)" }}>{run.workspaceName}</td>
+                  <td style={{ color: "var(--muted)" }}>{run.target}</td>
+                  <td className="r">
+                    <span className="st">{run.status}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </section>
   );
 }

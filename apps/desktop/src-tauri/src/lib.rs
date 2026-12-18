@@ -5,30 +5,40 @@ mod pg_supervisor;
 mod pg_upgrade;
 mod sidecar;
 
-use crate::binary_resolver::resolve_pg_binaries;
+use crate::binary_resolver::{
+    resolve_login_shell_path, resolve_pg_binaries, validate_override_binary_path,
+    validate_provider_id,
+};
 use crate::ipc_policy::{
+    WorkspaceRouteTarget, assert_main_cockpit_caller, build_workspace_target_url,
     is_allowed_remote_navigation, normalize_local_origin, normalize_paired_origin,
+    validate_external_https_url, validate_thread_rpc_method,
 };
 use crate::keychain::{
-    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token, get_local_secrets,
-    get_paired_workspace_token, has_local_secrets, has_paired_workspace_token,
-    set_paired_workspace_token, validate_paired_workspace_id,
+    KeyringTokenStore, SecretString, TokenStore, delete_paired_workspace_token,
+    ensure_local_installation_id, get_local_owner_email, get_local_owner_password,
+    get_local_personal_token, get_local_secrets, get_paired_workspace_token, has_local_secrets,
+    has_paired_workspace_token, set_local_owner_email, set_local_owner_password,
+    set_local_personal_token, set_paired_workspace_token, validate_paired_workspace_id,
 };
 use crate::pg_supervisor::{
     DesktopLifecycleAction, DesktopRunEventKind, LocalModeConfig, PgSupervisor,
     evaluate_run_event_policy, load_local_config, resolve_data_dir,
     resolve_or_initialize_local_secrets, save_local_config,
 };
-use crate::sidecar::{SidecarSupervisor, SidecarWorkspacePayload};
+use crate::sidecar::{
+    LocalCredentialsPayload, SidecarInitContext, SidecarSupervisor, SidecarWorkspacePayload,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
@@ -42,6 +52,8 @@ const LOCAL_WORKSPACE_WINDOW_LABEL: &str = "workspace-local";
 struct DesktopConfig {
     workspaces: Vec<PairedWorkspaceRecord>,
     granted_folders: Vec<String>,
+    #[serde(default)]
+    provider_overrides: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,12 +85,22 @@ pub struct WorkspaceSummary {
     pub last_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairWorkspaceInput {
     pub name: String,
     pub base_url: String,
     pub token: String,
+}
+
+impl fmt::Debug for PairWorkspaceInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairWorkspaceInput")
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -146,6 +168,186 @@ struct LocalRuntimeState {
     external_database_url: Option<SecretString>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceLockError {
+    AlreadyRunning(PathBuf),
+    Io(String),
+}
+
+impl fmt::Display for InstanceLockError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyRunning(path) => {
+                write!(
+                    f,
+                    "OwnEverything Desktop is already running (lock held at '{}')",
+                    path.display()
+                )
+            }
+            Self::Io(msg) => write!(f, "Instance lock error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for InstanceLockError {}
+
+pub struct InstanceLockGuard {
+    _file: File,
+    #[allow(dead_code)]
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        const LOCK_UN: std::ffi::c_int = 8;
+        // SAFETY: `self._file.as_raw_fd()` is a valid open descriptor; explicit LOCK_UN
+        // releases the advisory lock immediately even if a concurrent fork/exec briefly duped it.
+        unsafe {
+            let _ = flock(self._file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+}
+
+pub fn resolve_instance_lock_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join("desktop.lock")
+}
+
+pub fn acquire_instance_lock(lock_path: &Path) -> Result<InstanceLockGuard, InstanceLockError> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| InstanceLockError::Io(format!("Failed to create lock dir: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(lock_path)
+        .map_err(|e| InstanceLockError::Io(format!("Failed to open lockfile: {e}")))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        const LOCK_EX: std::ffi::c_int = 2;
+        const LOCK_NB: std::ffi::c_int = 4;
+        // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Err(InstanceLockError::AlreadyRunning(lock_path.to_path_buf()));
+            }
+            return Err(InstanceLockError::Io(format!("flock failed: {err}")));
+        }
+    }
+
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
+
+    Ok(InstanceLockGuard {
+        _file: file,
+        path: lock_path.to_path_buf(),
+    })
+}
+
+#[derive(Default)]
+pub struct KeepAwakeManager {
+    child: Mutex<Option<std::process::Child>>,
+}
+
+impl KeepAwakeManager {
+    pub fn sync_active_turns(&self, active_turns: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command, Stdio};
+
+            let Ok(mut guard) = self.child.lock() else {
+                return;
+            };
+            if let Some(existing) = guard.as_mut()
+                && let Ok(Some(_)) = existing.try_wait()
+            {
+                *guard = None;
+            }
+
+            if active_turns > 0 {
+                if guard.is_none()
+                    && let Ok(child) = Command::new("/usr/bin/caffeinate")
+                        .args(["-i", "-w", &std::process::id().to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                {
+                    *guard = Some(child);
+                }
+            } else if let Some(mut existing) = guard.take() {
+                let _ = existing.kill();
+                let _ = existing.wait();
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = active_turns;
+        }
+    }
+}
+
+impl Drop for KeepAwakeManager {
+    fn drop(&mut self) {
+        self.sync_active_turns(0);
+    }
+}
+
+pub fn detect_wall_clock_wake_jump(
+    prev_instant: Instant,
+    prev_sys: SystemTime,
+    now_instant: Instant,
+    now_sys: SystemTime,
+    threshold: Duration,
+) -> Option<Duration> {
+    let wall_elapsed = now_sys.duration_since(prev_sys).unwrap_or(Duration::ZERO);
+    let mono_elapsed = now_instant.saturating_duration_since(prev_instant);
+    if wall_elapsed > mono_elapsed.saturating_add(threshold) {
+        Some(wall_elapsed - mono_elapsed)
+    } else {
+        None
+    }
+}
+
+pub fn evaluate_desktop_run_event_policy(
+    event: DesktopRunEventKind,
+    local_mode_active: bool,
+    active_turns: usize,
+    explicit_quit: bool,
+    tray_available: bool,
+) -> DesktopLifecycleAction {
+    evaluate_run_event_policy(
+        event,
+        local_mode_active || active_turns > 0,
+        explicit_quit,
+        tray_available,
+    )
+}
+
 pub struct AppState {
     config: Mutex<DesktopConfig>,
     sync_states: Mutex<HashMap<String, WorkspaceSyncState>>,
@@ -154,6 +356,9 @@ pub struct AppState {
     token_store: Arc<dyn TokenStore>,
     sidecar: SidecarSupervisor,
     pg_supervisor: PgSupervisor,
+    keep_awake: KeepAwakeManager,
+    #[allow(dead_code)]
+    instance_lock: Mutex<Option<InstanceLockGuard>>,
     config_path: PathBuf,
     resource_dir: Option<PathBuf>,
     explicit_quit: AtomicBool,
@@ -268,6 +473,80 @@ fn collect_sidecar_payloads(
     (workspaces, config.granted_folders.clone())
 }
 
+fn collect_local_credentials_payload(
+    token_store: &dyn TokenStore,
+) -> Result<LocalCredentialsPayload, String> {
+    let installation_id = ensure_local_installation_id(token_store)?;
+    let personal_token = get_local_personal_token(token_store)?;
+    let owner_email = get_local_owner_email(token_store)?;
+    let owner_password =
+        get_local_owner_password(token_store)?.map(|secret| secret.expose().to_string());
+    Ok(LocalCredentialsPayload {
+        installation_id,
+        personal_token,
+        owner_email,
+        owner_password,
+    })
+}
+
+fn build_sidecar_init_context(
+    app_data_dir: PathBuf,
+    data_dir: PathBuf,
+    config: &DesktopConfig,
+    token_store: &dyn TokenStore,
+) -> SidecarInitContext {
+    let (workspaces, granted_folders) = collect_sidecar_payloads(config, token_store);
+    let local_credentials = collect_local_credentials_payload(token_store).ok();
+    SidecarInitContext {
+        app_data_dir,
+        data_dir,
+        provider_overrides: config.provider_overrides.clone(),
+        workspaces,
+        granted_folders,
+        local_credentials,
+    }
+}
+
+fn persist_bootstrapped_local_credentials(
+    token_store: &dyn TokenStore,
+    result: &mut Value,
+) -> Result<(), String> {
+    let Some(creds) = result
+        .as_object_mut()
+        .and_then(|obj| obj.remove("bootstrappedLocalCredentials"))
+    else {
+        return Ok(());
+    };
+
+    if let Some(personal_token) = creds
+        .get("personalToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_local_personal_token(token_store, personal_token)?;
+    }
+
+    if let Some(owner_email) = creds
+        .get("ownerEmail")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        set_local_owner_email(token_store, owner_email)?;
+    }
+
+    if let Some(owner_password) = creds
+        .get("ownerPassword")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        set_local_owner_password(token_store, owner_password)?;
+    }
+
+    Ok(())
+}
+
 fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
     let pg_snapshot = state.pg_supervisor.snapshot();
     let local_cfg = load_local_config(state.pg_supervisor.data_dir());
@@ -277,9 +556,7 @@ fn build_local_mode_status(state: &AppState) -> LocalModeStatus {
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    let mode = if local_rt.node_running || pg_snapshot.running {
-        "local".to_string()
-    } else if local_cfg.mode == "local" {
+    let mode = if local_rt.node_running || pg_snapshot.running || local_cfg.mode == "local" {
         "local".to_string()
     } else {
         "paired".to_string()
@@ -363,12 +640,17 @@ async fn stop_local_mode_inner<R: tauri::Runtime>(
 }
 
 async fn shutdown_all_services(state: &AppState) {
+    state.keep_awake.sync_active_turns(0);
     let _ = stop_local_mode_inner::<tauri::Wry>(None, state).await;
     state.sidecar.shutdown().await;
 }
 
 #[tauri::command]
-fn desktop_list_workspaces(state: State<'_, Arc<AppState>>) -> Result<Vec<WorkspaceSummary>, String> {
+fn desktop_list_workspaces<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<WorkspaceSummary>, String> {
+    assert_main_cockpit_caller(&webview)?;
     let cfg = state
         .config
         .lock()
@@ -385,10 +667,12 @@ fn desktop_list_workspaces(state: State<'_, Arc<AppState>>) -> Result<Vec<Worksp
 }
 
 #[tauri::command]
-async fn desktop_pair_workspace(
+async fn desktop_pair_workspace<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     input: PairWorkspaceInput,
 ) -> Result<WorkspaceSummary, String> {
+    assert_main_cockpit_caller(&webview)?;
     let name = input.name.trim().to_string();
     if name.is_empty() {
         return Err("Workspace name is required".to_string());
@@ -455,10 +739,12 @@ async fn desktop_pair_workspace(
 
 #[tauri::command]
 async fn desktop_unpair_workspace<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
 ) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
     validate_paired_workspace_id(&workspace_id)?;
     delete_paired_workspace_token(state.token_store.as_ref(), &workspace_id)?;
     {
@@ -484,10 +770,13 @@ async fn desktop_unpair_workspace<R: tauri::Runtime>(
 
 #[tauri::command]
 async fn desktop_open_workspace_window<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     workspace_id: String,
+    route: Option<WorkspaceRouteTarget>,
 ) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
     validate_paired_workspace_id(&workspace_id)?;
     let ws = {
         let cfg = state
@@ -502,15 +791,21 @@ async fn desktop_open_workspace_window<R: tauri::Runtime>(
     };
 
     let paired_origin = normalize_paired_origin(&ws.base_url)?;
+    let target_url = build_workspace_target_url(&paired_origin, route.as_ref())?;
     let label = workspace_window_label(&ws.id);
 
     if let Some(existing) = app.get_webview_window(&label) {
+        if route.is_some() {
+            let _ = existing.navigate(target_url);
+        }
+        let _ = existing.show();
+        let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(());
     }
 
     let pinned_origin = paired_origin.clone();
-    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(paired_origin))
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::External(target_url))
         .title(format!("{} — OwnEverything", ws.name))
         .inner_size(1200.0, 820.0)
         .on_navigation(move |target| is_allowed_remote_navigation(&pinned_origin, target))
@@ -521,15 +816,16 @@ async fn desktop_open_workspace_window<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn desktop_get_local_mode_status(
+fn desktop_get_local_mode_status<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalModeStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
     Ok(build_local_mode_status(&state))
 }
 
-#[tauri::command]
-async fn desktop_start_local_mode(
-    state: State<'_, Arc<AppState>>,
+async fn start_local_mode_inner(
+    state: &AppState,
     preferred_port: Option<u16>,
 ) -> Result<LocalModeStatus, String> {
     let _local_guard = state.local_mode_lock.lock().await;
@@ -552,6 +848,7 @@ async fn desktop_start_local_mode(
 
     let existing_cfg = load_local_config(state.pg_supervisor.data_dir());
     let effective_preferred_port = preferred_port.or(existing_cfg.preferred_web_port);
+    let local_credentials = collect_local_credentials_payload(state.token_store.as_ref())?;
 
     let sidecar_res = state
         .sidecar
@@ -562,12 +859,13 @@ async fn desktop_start_local_mode(
                 "authSecret": secrets.auth_secret.expose(),
                 "agentEncryptionKey": secrets.agent_encryption_key.expose(),
                 "preferredPort": effective_preferred_port,
+                "localCredentials": local_credentials,
             }),
             Duration::from_secs(180),
         )
         .await;
 
-    let result = match sidecar_res {
+    let mut result = match sidecar_res {
         Ok(val) => val,
         Err(err) => {
             if started_pg_here {
@@ -578,6 +876,7 @@ async fn desktop_start_local_mode(
     };
 
     let finalize = (|| -> Result<(), String> {
+        persist_bootstrapped_local_credentials(state.token_store.as_ref(), &mut result)?;
         let raw_origin = result
             .get("origin")
             .or_else(|| result.get("url"))
@@ -631,14 +930,26 @@ async fn desktop_start_local_mode(
         return Err(err);
     }
 
-    Ok(build_local_mode_status(&state))
+    Ok(build_local_mode_status(state))
+}
+
+#[tauri::command]
+async fn desktop_start_local_mode<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    preferred_port: Option<u16>,
+) -> Result<LocalModeStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
+    start_local_mode_inner(&state, preferred_port).await
 }
 
 #[tauri::command]
 async fn desktop_stop_local_mode<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalModeStatus, String> {
+    assert_main_cockpit_caller(&webview)?;
     let _local_guard = state.local_mode_lock.lock().await;
     stop_local_mode_inner(Some(&app), &state).await?;
     Ok(build_local_mode_status(&state))
@@ -646,9 +957,12 @@ async fn desktop_stop_local_mode<R: tauri::Runtime>(
 
 #[tauri::command]
 async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
+    route: Option<WorkspaceRouteTarget>,
 ) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
     let origin_str = {
         let rt = state
             .local_runtime
@@ -660,8 +974,14 @@ async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
     };
 
     let local_origin = normalize_local_origin(&origin_str)?;
+    let target_url = build_workspace_target_url(&local_origin, route.as_ref())?;
 
     if let Some(existing) = app.get_webview_window(LOCAL_WORKSPACE_WINDOW_LABEL) {
+        if route.is_some() {
+            let _ = existing.navigate(target_url);
+        }
+        let _ = existing.show();
+        let _ = existing.unminimize();
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -670,7 +990,7 @@ async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
     WebviewWindowBuilder::new(
         &app,
         LOCAL_WORKSPACE_WINDOW_LABEL,
-        WebviewUrl::External(local_origin),
+        WebviewUrl::External(target_url),
     )
     .title("Local Workspace — OwnEverything")
     .inner_size(1200.0, 820.0)
@@ -683,10 +1003,12 @@ async fn desktop_open_local_workspace_window<R: tauri::Runtime>(
 
 #[tauri::command]
 async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     app: AppHandle<R>,
     state: State<'_, Arc<AppState>>,
     input: MigrateLocalToCloudInput,
 ) -> Result<MigrateLocalToCloudResult, String> {
+    assert_main_cockpit_caller(&webview)?;
     let _local_guard = state.local_mode_lock.lock().await;
     let cloud_origin = normalize_paired_origin(&input.cloud_api_url)?;
     let cloud_api_url = cloud_origin.as_str().trim_end_matches('/').to_string();
@@ -850,7 +1172,11 @@ async fn desktop_migrate_local_to_cloud<R: tauri::Runtime>(
 }
 
 #[tauri::command]
-fn desktop_list_granted_folders(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
+fn desktop_list_granted_folders<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    assert_main_cockpit_caller(&webview)?;
     let cfg = state
         .config
         .lock()
@@ -858,20 +1184,48 @@ fn desktop_list_granted_folders(state: State<'_, Arc<AppState>>) -> Result<Vec<S
     Ok(cfg.granted_folders.clone())
 }
 
-#[tauri::command]
-async fn desktop_add_granted_folder(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-) -> Result<Vec<String>, String> {
-    let canonical = fs::canonicalize(path.trim())
-        .map_err(|e| format!("Selected folder does not exist: {e}"))?;
+pub fn validate_granted_folder_path(raw_path: &str) -> Result<String, String> {
+    use std::path::Component;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Granted folder path is required".to_string());
+    }
+    let candidate = Path::new(trimmed);
+    if !candidate.is_absolute() {
+        return Err("Granted folder path must be absolute".to_string());
+    }
+    if candidate
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Granted folder path must not contain '..' traversal".to_string());
+    }
+    let canonical =
+        fs::canonicalize(candidate).map_err(|e| format!("Selected folder does not exist: {e}"))?;
+    if canonical
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("Canonical granted folder path must not contain '..'".to_string());
+    }
     if !canonical.is_dir() {
         return Err("Selected path must be a directory".to_string());
     }
-    let canonical_str = canonical
+    canonical
         .to_str()
-        .ok_or_else(|| "Folder path must be valid UTF-8".to_string())?
-        .to_string();
+        .map(|s| s.to_string())
+        .ok_or_else(|| "Folder path must be valid UTF-8".to_string())
+}
+
+#[tauri::command]
+async fn desktop_add_granted_folder<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<Vec<String>, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let canonical_str = validate_granted_folder_path(&path)?;
 
     let updated = {
         let mut cfg = state
@@ -896,10 +1250,12 @@ async fn desktop_add_granted_folder(
 }
 
 #[tauri::command]
-async fn desktop_remove_granted_folder(
+async fn desktop_remove_granted_folder<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<Vec<String>, String> {
+    assert_main_cockpit_caller(&webview)?;
     let updated = {
         let mut cfg = state
             .config
@@ -921,7 +1277,11 @@ async fn desktop_remove_granted_folder(
 }
 
 #[tauri::command]
-async fn desktop_probe_clis(state: State<'_, Arc<AppState>>) -> Result<Value, String> {
+async fn desktop_probe_clis<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
     state
         .sidecar
         .send_command("probe_clis", serde_json::json!({}))
@@ -929,10 +1289,12 @@ async fn desktop_probe_clis(state: State<'_, Arc<AppState>>) -> Result<Value, St
 }
 
 #[tauri::command]
-async fn desktop_list_approvals(
+async fn desktop_list_approvals<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     workspace_id: Option<String>,
 ) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
     state
         .sidecar
         .send_command(
@@ -943,10 +1305,12 @@ async fn desktop_list_approvals(
 }
 
 #[tauri::command]
-async fn desktop_resolve_approval(
+async fn desktop_resolve_approval<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     input: ResolveApprovalInput,
 ) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
     if input.decision != "approve" && input.decision != "reject" {
         return Err("Decision must be 'approve' or 'reject'".to_string());
     }
@@ -966,10 +1330,12 @@ async fn desktop_resolve_approval(
 }
 
 #[tauri::command]
-async fn desktop_list_automations(
+async fn desktop_list_automations<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     workspace_id: Option<String>,
 ) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
     state
         .sidecar
         .send_command(
@@ -980,10 +1346,12 @@ async fn desktop_list_automations(
 }
 
 #[tauri::command]
-async fn desktop_list_runs(
+async fn desktop_list_runs<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
     state: State<'_, Arc<AppState>>,
     workspace_id: Option<String>,
 ) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
     state
         .sidecar
         .send_command(
@@ -991,6 +1359,132 @@ async fn desktop_list_runs(
             serde_json::json!({ "workspaceId": workspace_id }),
         )
         .await
+}
+
+#[tauri::command]
+async fn desktop_set_provider_overrides<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    overrides: HashMap<String, String>,
+) -> Result<HashMap<String, String>, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let mut validated: HashMap<String, String> = HashMap::new();
+    for (raw_provider, raw_path) in overrides {
+        let provider_id = validate_provider_id(&raw_provider).map_err(|e| e.to_string())?;
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid_path =
+            validate_override_binary_path(provider_id, Path::new(trimmed)).map_err(|e| e.to_string())?;
+        validated.insert(
+            provider_id.to_string(),
+            valid_path.to_string_lossy().into_owned(),
+        );
+    }
+
+    {
+        let mut cfg = state
+            .config
+            .lock()
+            .map_err(|_| "Desktop config lock poisoned".to_string())?;
+        cfg.provider_overrides = validated.clone();
+        save_config(&state.config_path, &cfg)?;
+    }
+    state.sidecar.set_provider_overrides(validated.clone());
+
+    if state.sidecar.is_running().await
+        && let Err(err) = state
+            .sidecar
+            .send_command(
+                "set_provider_overrides",
+                serde_json::json!({ "providerOverrides": validated }),
+            )
+            .await
+        && !err.contains("Unknown sidecar method")
+    {
+        return Err(err);
+    }
+
+    Ok(validated)
+}
+
+#[tauri::command]
+async fn desktop_open_external_url<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    url: String,
+) -> Result<(), String> {
+    assert_main_cockpit_caller(&webview)?;
+    let parsed = validate_external_https_url(&url)?;
+    open_url_in_os_browser(parsed.as_str())
+}
+
+#[tauri::command]
+async fn desktop_thread_rpc<R: tauri::Runtime>(
+    webview: tauri::WebviewWindow<R>,
+    state: State<'_, Arc<AppState>>,
+    method: String,
+    params: Value,
+    on_event: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<Value, String> {
+    assert_main_cockpit_caller(&webview)?;
+    let valid_method = validate_thread_rpc_method(&method)?;
+    if valid_method == "sidecar.retry" {
+        state.sidecar.retry_from_degraded().await?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "status": "ready",
+            "generation": state.sidecar.generation(),
+        }));
+    }
+    let channel = on_event.map(|id| id.channel_on(webview.as_ref().clone()));
+    state
+        .sidecar
+        .send_thread_rpc(valid_method, params, channel)
+        .await
+}
+
+fn open_url_in_os_browser(url: &str) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err("Opening external URLs is not supported on this platform".to_string());
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to launch system browser: {e}"))?;
+        Ok(())
+    }
+}
+
+fn reset_local_runtime_on_sidecar_stop(local_runtime: &Mutex<LocalRuntimeState>) {
+    if let Ok(mut rt) = local_runtime.lock() {
+        rt.node_running = false;
+        rt.local_origin = None;
+        rt.mcp_url = None;
+    }
 }
 
 fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, payload: Value) {
@@ -1034,6 +1528,19 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
         }
         "migration_progress" => {
             let _ = app.emit_to("main", "desktop://migration-progress", payload);
+        }
+        "sidecar_exited" => {
+            reset_local_runtime_on_sidecar_stop(&state.local_runtime);
+        }
+        "sidecar_status" => {
+            if payload
+                .get("status")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s, "restarting" | "degraded" | "stopped"))
+            {
+                reset_local_runtime_on_sidecar_stop(&state.local_runtime);
+            }
+            let _ = app.emit_to("main", "desktop://sidecar-status", payload);
         }
         _ => {}
     }
@@ -1079,7 +1586,344 @@ fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> bool {
     builder.build(app).is_ok()
 }
 
+fn resolve_smoke_resource_dir() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        #[cfg(target_os = "macos")]
+        if let Some(macos_dir) = exe.parent()
+            && macos_dir.file_name().and_then(|n| n.to_str()) == Some("MacOS")
+            && let Some(contents_dir) = macos_dir.parent()
+        {
+            let resources = contents_dir.join("Resources");
+            if resources.is_dir() {
+                return Some(resources);
+            }
+        }
+        if let Some(exe_dir) = exe.parent() {
+            let sibling_resources = exe_dir.join("resources");
+            if sibling_resources.is_dir() {
+                return Some(sibling_resources);
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if manifest_dir.is_dir() {
+            return Some(manifest_dir);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct SmokeEphemeralTokenStore {
+    entries: Mutex<HashMap<String, String>>,
+}
+
+impl TokenStore for SmokeEphemeralTokenStore {
+    fn set_token(&self, workspace_id: &str, token: &str) -> Result<(), String> {
+        let mut map = self
+            .entries
+            .lock()
+            .map_err(|_| "Smoke token store lock poisoned".to_string())?;
+        map.insert(workspace_id.to_string(), token.to_string());
+        Ok(())
+    }
+
+    fn get_token(&self, workspace_id: &str) -> Result<Option<String>, String> {
+        let map = self
+            .entries
+            .lock()
+            .map_err(|_| "Smoke token store lock poisoned".to_string())?;
+        Ok(map.get(workspace_id).cloned())
+    }
+
+    fn delete_token(&self, workspace_id: &str) -> Result<(), String> {
+        let mut map = self
+            .entries
+            .lock()
+            .map_err(|_| "Smoke token store lock poisoned".to_string())?;
+        map.remove(workspace_id);
+        Ok(())
+    }
+}
+
+async fn http_get_health_status(origin: &str) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    let parsed = Url::parse(origin).map_err(|e| format!("Invalid local origin '{origin}': {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Local origin missing host: '{origin}'"))?;
+    let port = parsed
+        .port()
+        .ok_or_else(|| format!("Local origin missing port: '{origin}'"))?;
+    let addr: SocketAddr = format!("{host}:{port}")
+        .parse()
+        .map_err(|e| format!("Invalid local socket address '{host}:{port}': {e}"))?;
+    let host_header = format!("{host}:{port}");
+
+    tokio::task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+            .map_err(|e| format!("Failed to connect to local web server at {addr}: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let req =
+            format!("GET /api/health HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("Failed to write /api/health request: {e}"))?;
+
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read /api/health response: {e}"))?;
+
+        let raw = String::from_utf8_lossy(&buf);
+        let status_line = raw.lines().next().unwrap_or("").trim().to_string();
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                format!("Malformed HTTP status line from /api/health: '{status_line}'")
+            })?;
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.trim().to_string())
+            .unwrap_or_default();
+        Ok((status_code, body))
+    })
+    .await
+    .map_err(|e| format!("Health check task failed: {e}"))?
+}
+
+async fn execute_smoke_check(state: &AppState) -> Result<Value, String> {
+    let node_bin = state.sidecar.resolve_node_bin()?;
+    if !cfg!(debug_assertions) && node_bin == "node" {
+        return Err("Release smoke check resolved bare 'node' instead of bundled binary".to_string());
+    }
+    if !cfg!(debug_assertions) && !Path::new(&node_bin).is_file() {
+        return Err(format!("Bundled Node binary does not exist at '{node_bin}'"));
+    }
+
+    let script_path = state.sidecar.script_path();
+    if !script_path.is_file() {
+        return Err(format!(
+            "Bundled sidecar script missing at '{}'",
+            script_path.display()
+        ));
+    }
+
+    let local_web_root = state.sidecar.local_web_root();
+    if !cfg!(debug_assertions) {
+        let web_root = local_web_root.as_ref().ok_or_else(|| {
+            format!(
+                "Bundled local web root missing under resource_dir ({:?})",
+                state.resource_dir
+            )
+        })?;
+        let required_web_files = [
+            web_root.join(".output").join("server").join("index.mjs"),
+            web_root.join(".output-migrate").join("migrate.mjs"),
+            web_root
+                .join(".output-migrate")
+                .join("migrations")
+                .join("core")
+                .join("meta")
+                .join("_journal.json"),
+        ];
+        for file in required_web_files {
+            if !file.is_file() {
+                return Err(format!(
+                    "Required bundled web asset missing: '{}'",
+                    file.display()
+                ));
+            }
+        }
+    }
+
+    let resolved_path = resolve_login_shell_path();
+    let run_result: Result<(LocalModeStatus, u16, String), String> = async {
+        let status = start_local_mode_inner(state, None).await?;
+        let origin = status
+            .local_origin
+            .as_deref()
+            .ok_or_else(|| "Smoke check start_local_mode_inner returned no local_origin".to_string())?;
+        let (http_status, health_body) = http_get_health_status(origin).await?;
+        if http_status != 200 {
+            return Err(format!(
+                "Expected HTTP 200 from {origin}/api/health, got {http_status} ({health_body})"
+            ));
+        }
+        Ok((status, http_status, health_body))
+    }
+    .await;
+
+    let stop_result = {
+        let _local_guard = state.local_mode_lock.lock().await;
+        stop_local_mode_inner::<tauri::Wry>(None, state).await
+    };
+    state.sidecar.shutdown().await;
+
+    let (local_status, health_status, health_body) = run_result?;
+    stop_result?;
+
+    Ok(serde_json::json!({
+        "ok": true,
+        "nodeBin": node_bin,
+        "sidecarScript": script_path.to_string_lossy(),
+        "localWebRoot": local_web_root.map(|p| p.to_string_lossy().into_owned()),
+        "dataDir": state.pg_supervisor.data_dir().to_string_lossy(),
+        "resolvedPathEntries": resolved_path
+            .as_deref()
+            .map(|p| std::env::split_paths(p).count())
+            .unwrap_or(0),
+        "localStatus": local_status,
+        "healthHttpStatus": health_status,
+        "healthBody": health_body,
+    }))
+}
+
+fn default_user_data_dir(home: Option<&str>, user_profile: Option<&str>) -> Option<PathBuf> {
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(h).join(".owneverything").join("data"));
+    }
+    if let Some(p) = user_profile.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(p).join(".owneverything").join("data"));
+    }
+    None
+}
+
+fn resolve_smoke_data_dir_with_inputs(
+    explicit_env: Option<&str>,
+    home: Option<&str>,
+    user_profile: Option<&str>,
+) -> Result<(PathBuf, bool), String> {
+    let default_user_dir = default_user_data_dir(home, user_profile);
+    if let Some(raw) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        if let Some(ref user_dir) = default_user_dir {
+            let same_raw = candidate == *user_dir;
+            let same_canon = fs::canonicalize(&candidate)
+                .ok()
+                .zip(fs::canonicalize(user_dir).ok())
+                .is_some_and(|(a, b)| a == b);
+            if same_raw || same_canon {
+                return Err(format!(
+                    "Refusing to run OWNEVERYTHING_SMOKE_CHECK against default user data directory '{}'",
+                    user_dir.display()
+                ));
+            }
+        }
+        return Ok((candidate, false));
+    }
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_smoke_dir =
+        std::env::temp_dir().join(format!("oe-desktop-smoke-{}-{nanos}", std::process::id()));
+    if let Some(ref user_dir) = default_user_dir
+        && temp_smoke_dir == *user_dir
+    {
+        return Err("Smoke check temp directory collided with default user data directory".to_string());
+    }
+    fs::create_dir_all(&temp_smoke_dir)
+        .map_err(|e| format!("Failed to create disposable smoke data directory: {e}"))?;
+    Ok((temp_smoke_dir, true))
+}
+
+fn resolve_smoke_data_dir() -> Result<(PathBuf, bool), String> {
+    let explicit = std::env::var("OWNEVERYTHING_DESKTOP_DATA_DIR").ok();
+    let home = std::env::var("HOME").ok();
+    let user_profile = std::env::var("USERPROFILE").ok();
+    resolve_smoke_data_dir_with_inputs(
+        explicit.as_deref(),
+        home.as_deref(),
+        user_profile.as_deref(),
+    )
+}
+
+fn desktop_context<R: tauri::Runtime>() -> tauri::Context<R> {
+    tauri::generate_context!()
+}
+
 pub fn run() {
+    if std::env::var("OWNEVERYTHING_SMOKE_CHECK").as_deref() == Ok("1") {
+        let (data_dir, cleanup_data_dir) = match resolve_smoke_data_dir() {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("OwnEverything Desktop smoke check failed: {err}");
+                std::process::exit(1);
+            }
+        };
+        let resource_dir = resolve_smoke_resource_dir();
+        let sidecar_script = SidecarSupervisor::resolve_script_path(resource_dir.as_deref());
+        let config_path = data_dir.join("smoke-paired-desktop.json");
+        let sidecar = SidecarSupervisor::new_with_resources(
+            sidecar_script,
+            resource_dir.clone(),
+            Arc::new(|_, _| {}),
+        );
+        let state = Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState::default()),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: Arc::new(SmokeEphemeralTokenStore::default()),
+            sidecar,
+            pg_supervisor: PgSupervisor::new(data_dir.clone(), resource_dir.clone()),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path,
+            resource_dir,
+            explicit_quit: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+        });
+        {
+            let init_state = Arc::downgrade(&state);
+            let smoke_data_dir = data_dir.clone();
+            state.sidecar.set_init_context_provider(Arc::new(move || {
+                if let Some(st) = init_state.upgrade()
+                    && let Ok(cfg) = st.config.lock()
+                {
+                    return build_sidecar_init_context(
+                        smoke_data_dir.clone(),
+                        smoke_data_dir.clone(),
+                        &cfg,
+                        st.token_store.as_ref(),
+                    );
+                }
+                SidecarInitContext {
+                    app_data_dir: smoke_data_dir.clone(),
+                    data_dir: smoke_data_dir.clone(),
+                    ..Default::default()
+                }
+            }));
+        }
+        let outcome = tauri::async_runtime::block_on(execute_smoke_check(&state));
+        if outcome.is_err() {
+            tauri::async_runtime::block_on(shutdown_all_services(&state));
+        }
+        if cleanup_data_dir {
+            let _ = fs::remove_dir_all(&data_dir);
+        }
+        match outcome {
+            Ok(diag) => {
+                println!("{diag}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("OwnEverything Desktop smoke check failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1094,13 +1938,33 @@ pub fn run() {
             let resource_dir = app.path().resource_dir().ok();
             let sidecar_script = SidecarSupervisor::resolve_script_path(resource_dir.as_deref());
             let data_dir = resolve_data_dir();
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| data_dir.clone());
+
+            let instance_lock_path = resolve_instance_lock_path(&app_data_dir);
+            let instance_lock_guard = match acquire_instance_lock(&instance_lock_path) {
+                Ok(guard) => guard,
+                Err(InstanceLockError::AlreadyRunning(path)) => {
+                    eprintln!(
+                        "OwnEverything Desktop is already running (lock held at '{}'); exiting duplicate launch.",
+                        path.display()
+                    );
+                    std::process::exit(0);
+                }
+                Err(err) => {
+                    return Err(Box::new(err));
+                }
+            };
 
             let state_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::new(Mutex::new(None));
             let state_slot_cb = Arc::clone(&state_slot);
             let app_handle_cb = app_handle.clone();
 
-            let sidecar = SidecarSupervisor::new(
+            let sidecar = SidecarSupervisor::new_with_resources(
                 sidecar_script,
+                resource_dir.clone(),
                 Arc::new(move |event, payload| {
                     if let Ok(guard) = state_slot_cb.lock()
                         && let Some(ref st) = *guard
@@ -1109,6 +1973,7 @@ pub fn run() {
                     }
                 }),
             );
+            sidecar.set_provider_overrides(initial_config.provider_overrides.clone());
 
             let state = Arc::new(AppState {
                 config: Mutex::new(initial_config),
@@ -1117,12 +1982,43 @@ pub fn run() {
                 local_mode_lock: tokio::sync::Mutex::new(()),
                 token_store: Arc::new(KeyringTokenStore),
                 sidecar,
-                pg_supervisor: PgSupervisor::new(data_dir, resource_dir.clone()),
+                pg_supervisor: PgSupervisor::new(data_dir.clone(), resource_dir.clone()),
+                keep_awake: KeepAwakeManager::default(),
+                instance_lock: Mutex::new(Some(instance_lock_guard)),
                 config_path,
                 resource_dir,
                 explicit_quit: AtomicBool::new(false),
                 tray_available: AtomicBool::new(false),
             });
+            {
+                let init_state = Arc::downgrade(&state);
+                let init_app_data_dir = app_data_dir.clone();
+                let init_data_dir = data_dir.clone();
+                state.sidecar.set_init_context_provider(Arc::new(move || {
+                    if let Some(st) = init_state.upgrade()
+                        && let Ok(cfg) = st.config.lock()
+                    {
+                        return build_sidecar_init_context(
+                            init_app_data_dir.clone(),
+                            init_data_dir.clone(),
+                            &cfg,
+                            st.token_store.as_ref(),
+                        );
+                    }
+                    SidecarInitContext {
+                        app_data_dir: init_app_data_dir.clone(),
+                        data_dir: init_data_dir.clone(),
+                        ..Default::default()
+                    }
+                }));
+
+                let turns_state = Arc::downgrade(&state);
+                state.sidecar.set_active_turns_callback(Arc::new(move |count| {
+                    if let Some(st) = turns_state.upgrade() {
+                        st.keep_awake.sync_active_turns(count);
+                    }
+                }));
+            }
             *state_slot.lock().expect("state slot") = Some(Arc::clone(&state));
             app.manage(Arc::clone(&state));
 
@@ -1141,6 +2037,35 @@ pub fn run() {
                 }
             });
 
+            let wake_state = Arc::downgrade(&state);
+            tauri::async_runtime::spawn(async move {
+                let mut prev_instant = Instant::now();
+                let mut prev_sys = SystemTime::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    let Some(st) = wake_state.upgrade() else {
+                        break;
+                    };
+                    let now_instant = Instant::now();
+                    let now_sys = SystemTime::now();
+                    let jumped = detect_wall_clock_wake_jump(
+                        prev_instant,
+                        prev_sys,
+                        now_instant,
+                        now_sys,
+                        Duration::from_secs(15),
+                    );
+                    prev_instant = now_instant;
+                    prev_sys = now_sys;
+                    if jumped.is_some() && st.sidecar.is_running().await {
+                        let _ = st
+                            .sidecar
+                            .send_command("system_wake", serde_json::json!({}))
+                            .await;
+                    }
+                }
+            });
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1150,7 +2075,15 @@ pub fn run() {
             {
                 let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
                 let tray_available = state.tray_available.load(Ordering::SeqCst);
-                if is_local_mode_active(&state) && !explicit_quit && tray_available {
+                let active_turns = state.sidecar.active_turns();
+                if evaluate_desktop_run_event_policy(
+                    DesktopRunEventKind::ExitRequested,
+                    is_local_mode_active(&state),
+                    active_turns,
+                    explicit_quit,
+                    tray_available,
+                ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 }
@@ -1174,8 +2107,11 @@ pub fn run() {
             desktop_resolve_approval,
             desktop_list_automations,
             desktop_list_runs,
+            desktop_set_provider_overrides,
+            desktop_open_external_url,
+            desktop_thread_rpc,
         ])
-        .build(tauri::generate_context!())
+        .build(desktop_context())
         .expect("error while building OwnEverything Desktop");
 
     app.run(|app_handle, event| {
@@ -1183,14 +2119,16 @@ pub fn run() {
             return;
         };
         let local_active = is_local_mode_active(&state);
+        let active_turns = state.sidecar.active_turns();
         let explicit_quit = state.explicit_quit.load(Ordering::SeqCst);
         let tray_available = state.tray_available.load(Ordering::SeqCst);
 
         match event {
             RunEvent::ExitRequested { api, .. } => {
-                if evaluate_run_event_policy(
+                if evaluate_desktop_run_event_policy(
                     DesktopRunEventKind::ExitRequested,
                     local_active,
+                    active_turns,
                     explicit_quit,
                     tray_available,
                 ) == DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
@@ -1201,17 +2139,17 @@ pub fn run() {
                     }
                 }
             }
-            RunEvent::Exit => {
-                if evaluate_run_event_policy(
+            RunEvent::Exit
+                if evaluate_desktop_run_event_policy(
                     DesktopRunEventKind::Exit,
                     local_active,
+                    active_turns,
                     explicit_quit,
                     tray_available,
-                ) == DesktopLifecycleAction::ShutdownLocalAndSidecar
-                {
-                    let st = Arc::clone(&state);
-                    tauri::async_runtime::block_on(shutdown_all_services(&st));
-                }
+                ) == DesktopLifecycleAction::ShutdownLocalAndSidecar =>
+            {
+                let st = Arc::clone(&state);
+                tauri::async_runtime::block_on(shutdown_all_services(&st));
             }
             _ => {}
         }
@@ -1221,19 +2159,24 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppState, DesktopConfig, LocalRuntimeState, MigrateLocalToCloudInput,
-        MigrateLocalToCloudResult, PairedWorkspaceRecord, build_local_mode_status,
-        build_workspace_summaries, collect_sidecar_payloads,
+        AppState, DesktopConfig, InstanceLockError, KeepAwakeManager, LocalRuntimeState,
+        MigrateLocalToCloudInput, MigrateLocalToCloudResult, PairWorkspaceInput,
+        PairedWorkspaceRecord, acquire_instance_lock, build_local_mode_status,
+        build_sidecar_init_context, build_workspace_summaries, collect_local_credentials_payload,
+        collect_sidecar_payloads, detect_wall_clock_wake_jump, evaluate_desktop_run_event_policy,
+        persist_bootstrapped_local_credentials, reset_local_runtime_on_sidecar_stop,
+        resolve_instance_lock_path, validate_granted_folder_path,
     };
     use crate::keychain::{
         ensure_local_secrets, set_paired_workspace_token, test_support::InMemoryTokenStore,
     };
-    use crate::pg_supervisor::PgSupervisor;
+    use crate::pg_supervisor::{DesktopLifecycleAction, DesktopRunEventKind, PgSupervisor};
     use crate::sidecar::SidecarSupervisor;
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime};
 
     #[test]
     fn workspace_summary_never_exposes_raw_keychain_token() {
@@ -1254,6 +2197,7 @@ mod tests {
                 },
             ],
             granted_folders: vec!["/tmp".to_string()],
+            provider_overrides: HashMap::new(),
         };
 
         let summaries = build_workspace_summaries(&cfg, &HashMap::new(), &store);
@@ -1286,6 +2230,8 @@ mod tests {
             token_store: store,
             sidecar: SidecarSupervisor::new(PathBuf::from("sidecar/index.ts"), Arc::new(|_, _| {})),
             pg_supervisor: PgSupervisor::new(temp_data, None),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
             config_path: PathBuf::from("paired-desktop.json"),
             resource_dir: None,
             explicit_quit: AtomicBool::new(false),
@@ -1329,9 +2275,30 @@ mod tests {
         assert!(!res_json.contains("personalToken"));
     }
 
-    #[test]
-    fn mock_tauri_builder_registers_all_desktop_commands() {
-        let app = tauri::test::mock_builder()
+    fn create_test_app_state(temp_root: &std::path::Path) -> Arc<AppState> {
+        let store = Arc::new(InMemoryTokenStore::default());
+        Arc::new(AppState {
+            config: Mutex::new(DesktopConfig::default()),
+            sync_states: Mutex::new(HashMap::new()),
+            local_runtime: Mutex::new(LocalRuntimeState::default()),
+            local_mode_lock: tokio::sync::Mutex::new(()),
+            token_store: store,
+            sidecar: SidecarSupervisor::new(PathBuf::from("sidecar/index.ts"), Arc::new(|_, _| {})),
+            pg_supervisor: PgSupervisor::new(temp_root.join("data"), None),
+            keep_awake: KeepAwakeManager::default(),
+            instance_lock: Mutex::new(None),
+            config_path: temp_root.join("paired-desktop.json"),
+            resource_dir: None,
+            explicit_quit: AtomicBool::new(false),
+            tray_available: AtomicBool::new(false),
+        })
+    }
+
+    fn build_mock_cockpit_app(
+        state: Arc<AppState>,
+    ) -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .manage(state)
             .invoke_handler(tauri::generate_handler![
                 super::desktop_list_workspaces,
                 super::desktop_pair_workspace,
@@ -1350,9 +2317,615 @@ mod tests {
                 super::desktop_resolve_approval,
                 super::desktop_list_automations,
                 super::desktop_list_runs,
+                super::desktop_set_provider_overrides,
+                super::desktop_open_external_url,
+                super::desktop_thread_rpc,
             ])
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .expect("mock tauri app builds cleanly");
-        drop(app);
+            .build(super::desktop_context())
+            .expect("mock tauri app builds cleanly")
+    }
+
+    #[test]
+    fn mock_tauri_builder_enforces_main_only_ipc_and_rejects_remote_webviews() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "oe-lib-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let state = create_test_app_state(&temp_root);
+        let app = build_mock_cockpit_app(Arc::clone(&state));
+
+        let main_wv = tauri::WebviewWindowBuilder::new(
+            &app,
+            "main",
+            tauri::WebviewUrl::App("index.html".into()),
+        )
+        .build()
+        .expect("main mock webview");
+
+        let remote_wv = tauri::WebviewWindowBuilder::new(
+            &app,
+            "workspace-test",
+            tauri::WebviewUrl::External("https://workspace.example.com".parse().unwrap()),
+        )
+        .build()
+        .expect("remote mock webview");
+
+        let local_ws_wv = tauri::WebviewWindowBuilder::new(
+            &app,
+            "workspace-local",
+            tauri::WebviewUrl::External("http://127.0.0.1:3000".parse().unwrap()),
+        )
+        .build()
+        .expect("local workspace mock webview");
+
+        let local_ipc_url: url::Url = if cfg!(any(windows, target_os = "android")) {
+            "https://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        }
+        .parse()
+        .unwrap();
+        let http_tauri_ipc_url: url::Url = "http://tauri.localhost".parse().unwrap();
+        let https_local_ipc_url: url::Url = "https://tauri.localhost".parse().unwrap();
+        let remote_ipc_url: url::Url = "https://workspace.example.com".parse().unwrap();
+        let local_ws_ipc_url: url::Url = "http://127.0.0.1:3000".parse().unwrap();
+
+        // 1. "main" WebView can invoke desktop_list_workspaces at the platform local origin,
+        // and rejects plain http://tauri.localhost
+        let ok_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_workspaces".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            ok_res.is_ok(),
+            "main webview should invoke desktop_list_workspaces at {local_ipc_url}: {ok_res:?}"
+        );
+        let http_rejected = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_list_workspaces".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: http_tauri_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::default(),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(
+            http_rejected.is_err(),
+            "http://tauri.localhost must be rejected on main webview"
+        );
+
+        // 2. "main" WebView can persist validated provider overrides (canonicalized) and rejects relative/invalid ones
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin_path = temp_root.join("codex-bin");
+            std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let set_res = tauri::test::get_ipc_response(
+                &main_wv,
+                tauri::webview::InvokeRequest {
+                    cmd: "desktop_set_provider_overrides".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: local_ipc_url.clone(),
+                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                        "overrides": {
+                            "codex": bin_path.to_string_lossy()
+                        }
+                    })),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            );
+            assert!(set_res.is_ok(), "main webview should set valid provider override: {set_res:?}");
+
+            let canonical_bin = std::fs::canonicalize(&bin_path).unwrap();
+            let saved = super::load_config(&state.config_path);
+            assert_eq!(
+                saved.provider_overrides.get("codex").map(String::as_str),
+                Some(canonical_bin.to_string_lossy().as_ref())
+            );
+
+            let rel_res = tauri::test::get_ipc_response(
+                &main_wv,
+                tauri::webview::InvokeRequest {
+                    cmd: "desktop_set_provider_overrides".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: local_ipc_url.clone(),
+                    body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                        "overrides": {
+                            "codex": "./codex-bin"
+                        }
+                    })),
+                    headers: Default::default(),
+                    invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                },
+            );
+            assert!(rel_res.is_err(), "relative override path must be rejected");
+        }
+
+        // 3. "main" WebView rejects non-https URLs on desktop_open_external_url
+        let bad_url_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_open_external_url".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "url": "file:///etc/passwd"
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(bad_url_res.is_err(), "non-https URL must be rejected");
+
+        // 3b. "main" WebView rejects disallowed method on desktop_thread_rpc
+        let bad_rpc_res = tauri::test::get_ipc_response(
+            &main_wv,
+            tauri::webview::InvokeRequest {
+                cmd: "desktop_thread_rpc".into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: local_ipc_url.clone(),
+                body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "method": "shutdown",
+                    "params": {}
+                })),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        );
+        assert!(bad_rpc_res.is_err(), "disallowed thread RPC method must be rejected");
+
+        // 4. ALL REGISTERED_COMMANDS are REJECTED from both "workspace-test" and "workspace-local"
+        let sample_bodies: HashMap<&str, tauri::ipc::InvokeBody> = HashMap::from([
+            ("desktop_list_workspaces", tauri::ipc::InvokeBody::default()),
+            (
+                "desktop_pair_workspace",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "input": { "name": "Evil", "baseUrl": "https://evil.example.com", "token": "tok" }
+                })),
+            ),
+            (
+                "desktop_unpair_workspace",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "workspaceId": "ws-1" })),
+            ),
+            (
+                "desktop_open_workspace_window",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "workspaceId": "ws-1" })),
+            ),
+            ("desktop_get_local_mode_status", tauri::ipc::InvokeBody::default()),
+            ("desktop_start_local_mode", tauri::ipc::InvokeBody::Json(serde_json::json!({}))),
+            ("desktop_stop_local_mode", tauri::ipc::InvokeBody::default()),
+            ("desktop_open_local_workspace_window", tauri::ipc::InvokeBody::default()),
+            (
+                "desktop_migrate_local_to_cloud",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "input": {
+                        "cloudApiUrl": "https://cloud.example.com",
+                        "workspaceId": "ws-1",
+                        "cloudAuthToken": "tok",
+                        "ownerEmail": "a@example.com",
+                        "ownerPassword": "secret"
+                    }
+                })),
+            ),
+            ("desktop_list_granted_folders", tauri::ipc::InvokeBody::default()),
+            (
+                "desktop_add_granted_folder",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "path": "/tmp" })),
+            ),
+            (
+                "desktop_remove_granted_folder",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "path": "/tmp" })),
+            ),
+            ("desktop_probe_clis", tauri::ipc::InvokeBody::default()),
+            ("desktop_list_approvals", tauri::ipc::InvokeBody::Json(serde_json::json!({}))),
+            (
+                "desktop_resolve_approval",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "input": { "workspaceId": "ws-1", "approvalId": "apr-1", "decision": "approve" }
+                })),
+            ),
+            ("desktop_list_automations", tauri::ipc::InvokeBody::Json(serde_json::json!({}))),
+            ("desktop_list_runs", tauri::ipc::InvokeBody::Json(serde_json::json!({}))),
+            (
+                "desktop_set_provider_overrides",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "overrides": {} })),
+            ),
+            (
+                "desktop_open_external_url",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({ "url": "https://example.com" })),
+            ),
+            (
+                "desktop_thread_rpc",
+                tauri::ipc::InvokeBody::Json(serde_json::json!({
+                    "method": "thread.list",
+                    "params": {}
+                })),
+            ),
+        ]);
+        assert_eq!(
+            sample_bodies.len(),
+            crate::ipc_policy::REGISTERED_COMMANDS.len()
+        );
+
+        for cmd in crate::ipc_policy::REGISTERED_COMMANDS {
+            let body = sample_bodies
+                .get(cmd)
+                .expect("every registered command must have a negative test payload");
+            for (wv_name, wv, origin_url) in [
+                ("workspace-test", &remote_wv, &remote_ipc_url),
+                ("workspace-local", &local_ws_wv, &local_ws_ipc_url),
+            ] {
+                for request_url in [origin_url, &local_ipc_url, &https_local_ipc_url] {
+                    let res = tauri::test::get_ipc_response(
+                        wv,
+                        tauri::webview::InvokeRequest {
+                            cmd: (*cmd).into(),
+                            callback: tauri::ipc::CallbackFn(0),
+                            error: tauri::ipc::CallbackFn(1),
+                            url: request_url.clone(),
+                            body: body.clone(),
+                            headers: Default::default(),
+                            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+                        },
+                    );
+                    assert!(
+                        res.is_err(),
+                        "{wv_name} must be rejected for {cmd} at {request_url}"
+                    );
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn resolve_smoke_data_dir_never_returns_default_user_data_dir() {
+        let fake_home = std::env::temp_dir().join(format!(
+            "oe-smoke-home-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let default_user_dir = fake_home.join(".owneverything").join("data");
+        std::fs::create_dir_all(&default_user_dir).unwrap();
+        let home_str = fake_home.to_string_lossy().into_owned();
+
+        // 1. Unset or blank OWNEVERYTHING_DESKTOP_DATA_DIR creates a disposable temp dir, never default_user_dir
+        let (temp_dir_1, cleanup_1) =
+            super::resolve_smoke_data_dir_with_inputs(None, Some(&home_str), None).unwrap();
+        assert!(cleanup_1);
+        assert!(temp_dir_1.is_dir());
+        assert_ne!(temp_dir_1, default_user_dir);
+        let _ = std::fs::remove_dir_all(&temp_dir_1);
+
+        let (temp_dir_2, cleanup_2) =
+            super::resolve_smoke_data_dir_with_inputs(Some("   "), Some(&home_str), None).unwrap();
+        assert!(cleanup_2);
+        assert_ne!(temp_dir_2, default_user_dir);
+        let _ = std::fs::remove_dir_all(&temp_dir_2);
+
+        // 2. Explicitly pointing at default_user_dir is rejected
+        let default_str = default_user_dir.to_string_lossy().into_owned();
+        let err = super::resolve_smoke_data_dir_with_inputs(
+            Some(&default_str),
+            Some(&home_str),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("Refusing to run OWNEVERYTHING_SMOKE_CHECK"));
+
+        // 3. Explicit isolated dir is accepted without auto-cleanup ownership
+        let isolated_dir = fake_home.join("isolated-smoke-data");
+        let isolated_str = isolated_dir.to_string_lossy().into_owned();
+        let (resolved_isolated, cleanup_3) = super::resolve_smoke_data_dir_with_inputs(
+            Some(&isolated_str),
+            Some(&home_str),
+            None,
+        )
+        .unwrap();
+        assert!(!cleanup_3);
+        assert_eq!(resolved_isolated, isolated_dir);
+
+        let _ = std::fs::remove_dir_all(&fake_home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_lock_prevents_second_instance_and_releases_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "oe-lock-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let lock_path = base.join("desktop.lock");
+
+        let guard1 = acquire_instance_lock(&lock_path).expect("first lock acquisition succeeds");
+        let second_err = acquire_instance_lock(&lock_path)
+            .err()
+            .expect("second lock acquisition must fail with AlreadyRunning");
+        assert_eq!(
+            second_err,
+            InstanceLockError::AlreadyRunning(lock_path.clone())
+        );
+
+        drop(guard1);
+        let guard2 =
+            acquire_instance_lock(&lock_path).expect("lock succeeds again after guard drops");
+        drop(guard2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wall_clock_wake_jump_detector_handles_normal_ticks_clock_skew_and_wake() {
+        let prev_i = Instant::now();
+        let prev_s = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let threshold = Duration::from_secs(15);
+
+        // Normal 5s tick -> None
+        assert_eq!(
+            detect_wall_clock_wake_jump(
+                prev_i,
+                prev_s,
+                prev_i + Duration::from_secs(5),
+                prev_s + Duration::from_secs(5),
+                threshold,
+            ),
+            None
+        );
+
+        // Backward NTP adjustment -> None
+        assert_eq!(
+            detect_wall_clock_wake_jump(
+                prev_i,
+                prev_s,
+                prev_i + Duration::from_secs(5),
+                prev_s - Duration::from_secs(20),
+                threshold,
+            ),
+            None
+        );
+
+        // Sleep/wake jump: monotonic advanced 5s, wall clock jumped 45s -> Some(40s)
+        assert_eq!(
+            detect_wall_clock_wake_jump(
+                prev_i,
+                prev_s,
+                prev_i + Duration::from_secs(5),
+                prev_s + Duration::from_secs(45),
+                threshold,
+            ),
+            Some(Duration::from_secs(40))
+        );
+    }
+
+    #[test]
+    fn close_to_tray_policy_keeps_active_cloud_turns_alive() {
+        // Active cloud turn (even without local mode) hides main window instead of quitting
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::ExitRequested,
+                false,
+                1,
+                false,
+                true,
+            ),
+            DesktopLifecycleAction::HideMainWindowAndKeepLocalAlive
+        );
+        // Zero active turns and no local mode -> allows exit
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::ExitRequested,
+                false,
+                0,
+                false,
+                true,
+            ),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+        // Explicit quit overrides active turns
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::ExitRequested,
+                false,
+                3,
+                true,
+                true,
+            ),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+        // Missing tray allows exit
+        assert_eq!(
+            evaluate_desktop_run_event_policy(
+                DesktopRunEventKind::ExitRequested,
+                false,
+                3,
+                false,
+                false,
+            ),
+            DesktopLifecycleAction::AllowDefaultExit
+        );
+    }
+
+    #[test]
+    fn local_credentials_roundtrip_and_strip_bootstrapped_credentials_from_result() {
+        use crate::keychain::{
+            get_local_installation_id, get_local_owner_email, get_local_owner_password,
+            get_local_personal_token,
+        };
+
+        let store = InMemoryTokenStore::default();
+        let initial = collect_local_credentials_payload(&store).unwrap();
+        assert!(!initial.installation_id.is_empty());
+        assert_eq!(initial.personal_token, None);
+        assert_eq!(initial.owner_email, None);
+        assert_eq!(initial.owner_password, None);
+
+        let mut sidecar_result = serde_json::json!({
+            "ok": true,
+            "origin": "http://127.0.0.1:4321",
+            "bootstrappedLocalCredentials": {
+                "personalToken": "oe_user_local_bootstrapped_123",
+                "ownerEmail": "local@owneverything.local",
+                "ownerPassword": "super-secret-bootstrap-password-24chars"
+            }
+        });
+        persist_bootstrapped_local_credentials(&store, &mut sidecar_result).unwrap();
+
+        // Credentials must be stripped from result immediately
+        assert!(sidecar_result.get("bootstrappedLocalCredentials").is_none());
+
+        // Persisted cleanly in Keychain under dedicated local:* keys
+        assert_eq!(
+            get_local_installation_id(&store).unwrap(),
+            Some(initial.installation_id.clone())
+        );
+        assert_eq!(
+            get_local_personal_token(&store).unwrap(),
+            Some("oe_user_local_bootstrapped_123".to_string())
+        );
+        assert_eq!(
+            get_local_owner_email(&store).unwrap(),
+            Some("local@owneverything.local".to_string())
+        );
+        assert_eq!(
+            get_local_owner_password(&store)
+                .unwrap()
+                .map(|s| s.expose().to_string()),
+            Some("super-secret-bootstrap-password-24chars".to_string())
+        );
+
+        let ctx = build_sidecar_init_context(
+            PathBuf::from("/tmp/app-data"),
+            PathBuf::from("/tmp/data"),
+            &DesktopConfig::default(),
+            &store,
+        );
+        let creds = ctx.local_credentials.expect("local credentials included");
+        assert_eq!(creds.installation_id, initial.installation_id);
+        assert_eq!(
+            creds.personal_token.as_deref(),
+            Some("oe_user_local_bootstrapped_123")
+        );
+        assert_eq!(creds.owner_email.as_deref(), Some("local@owneverything.local"));
+        assert_eq!(
+            creds.owner_password.as_deref(),
+            Some("super-secret-bootstrap-password-24chars")
+        );
+    }
+
+    #[test]
+    fn pair_workspace_input_debug_redacts_token() {
+        let input = PairWorkspaceInput {
+            name: "Studio".to_string(),
+            base_url: "https://workspace.example.com".to_string(),
+            token: "oe_user_super_secret_pair_token".to_string(),
+        };
+        let dbg = format!("{input:?}");
+        assert!(dbg.contains("Studio"));
+        assert!(!dbg.contains("oe_user_super_secret_pair_token"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn validate_granted_folder_path_rejects_relative_traversal_and_files() {
+        let base = std::env::temp_dir().join(format!(
+            "oe-folder-val-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sub = base.join("subdir");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file_path = base.join("not-a-dir.txt");
+        std::fs::write(&file_path, "hi").unwrap();
+
+        assert!(validate_granted_folder_path("").is_err());
+        assert!(validate_granted_folder_path("./relative").is_err());
+        assert!(validate_granted_folder_path("relative/path").is_err());
+        let traversal = format!("{}/../subdir", sub.display());
+        assert!(validate_granted_folder_path(&traversal).is_err());
+        assert!(validate_granted_folder_path(&file_path.to_string_lossy()).is_err());
+
+        let valid = validate_granted_folder_path(&sub.to_string_lossy()).unwrap();
+        assert_eq!(
+            valid,
+            std::fs::canonicalize(&sub).unwrap().to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn instance_lock_lives_in_app_data_dir_and_fails_closed_on_io_errors() {
+        let base = std::env::temp_dir().join(format!(
+            "oe-lock-failclosed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let expected = resolve_instance_lock_path(&base);
+        assert_eq!(expected, base.join("desktop.lock"));
+
+        // Non-WouldBlock lock error (parent path is a regular file, not a directory) must fail closed
+        let file_as_dir = base.join("not_a_dir");
+        std::fs::write(&file_as_dir, "occupied").unwrap();
+        let invalid_lock = resolve_instance_lock_path(&file_as_dir);
+        let err = acquire_instance_lock(&invalid_lock)
+            .err()
+            .expect("must fail closed on non-WouldBlock IO error");
+        assert!(matches!(err, InstanceLockError::Io(_)));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reset_local_runtime_clears_stale_node_running_on_sidecar_stop() {
+        let rt = Mutex::new(LocalRuntimeState {
+            node_running: true,
+            local_origin: Some("http://127.0.0.1:4321".to_string()),
+            mcp_url: Some("http://127.0.0.1:4321/api/mcp".to_string()),
+            external_database_url: None,
+        });
+        reset_local_runtime_on_sidecar_stop(&rt);
+        let guard = rt.lock().unwrap();
+        assert!(!guard.node_running);
+        assert!(guard.local_origin.is_none());
+        assert!(guard.mcp_url.is_none());
     }
 }

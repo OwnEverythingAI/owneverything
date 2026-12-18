@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
 
 export interface LocalWorkspaceStatus {
   readonly running: boolean;
@@ -35,6 +36,7 @@ export interface LocalWorkspaceRuntimeOptions {
   readonly stopGraceMs?: number | undefined;
   readonly onDiagnostic?: ((message: string) => void) | undefined;
   readonly attachExitHooks?: boolean | undefined;
+  readonly processLedger?: ProcessLedger | undefined;
 }
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 60_000;
@@ -113,10 +115,16 @@ export function buildLocalWorkspaceEnv(params: {
   readonly authSecret: string;
   readonly agentEncryptionKey: string;
   readonly port: number;
+  readonly webRoot?: string | undefined;
   readonly baseEnv?: NodeJS.ProcessEnv | undefined;
 }): NodeJS.ProcessEnv {
   const sourceEnv = params.baseEnv ?? process.env;
   const origin = `http://127.0.0.1:${params.port}`;
+  const bundledMigrationsDir = params.webRoot
+    ? path.join(params.webRoot, ".output-migrate", "migrations")
+    : null;
+  const hasBundledMigrationsDir =
+    bundledMigrationsDir !== null && existsSync(bundledMigrationsDir);
   const cleanEnv: NodeJS.ProcessEnv = {
     PATH: sourceEnv["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
     HOME: sourceEnv["HOME"] ?? "",
@@ -147,22 +155,80 @@ export function buildLocalWorkspaceEnv(params: {
     OWNEVERYTHING_OPS_ENCRYPTION_KEY: params.agentEncryptionKey,
     OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY: params.agentEncryptionKey,
     OWNEVERYTHING_EMBEDDED_WORKER: "1",
+    ...(hasBundledMigrationsDir
+      ? { OWNEVERYTHING_MIGRATIONS_DIR: bundledMigrationsDir }
+      : {}),
   };
   return cleanEnv;
 }
 
-function defaultWebRoot(): string {
-  const here = path.dirname(fileURLToPath(import.meta.url));
+export function isPackagedRuntime(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env["OWNEVERYTHING_PACKAGED"] === "1";
+}
+
+export function defaultWebRoot(options?: {
+  readonly moduleDir?: string | undefined;
+  readonly env?: NodeJS.ProcessEnv | undefined;
+}): string {
+  const env = options?.env ?? process.env;
+  const here = options?.moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
+  const packagedWebRoot = path.resolve(here, "../web");
+  if (isPackagedRuntime(env)) {
+    return packagedWebRoot;
+  }
+  const explicit = env["OWNEVERYTHING_LOCAL_WEB_ROOT"]?.trim();
+  if (explicit) {
+    return path.resolve(explicit);
+  }
+  if (existsSync(packagedWebRoot)) {
+    return packagedWebRoot;
+  }
   return path.resolve(here, "../../web");
 }
 
-export function resolveDefaultCommands(webRoot: string, port: number): {
+export function resolveDefaultCommands(
+  webRoot: string,
+  port: number,
+  options?: {
+    readonly env?: NodeJS.ProcessEnv | undefined;
+  },
+): {
   migrate: LocalCommandSpec | null;
   server: LocalCommandSpec;
 } {
-  const explicitMigrate =
-    process.env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"]?.trim();
+  const env = options?.env ?? process.env;
+  const packaged = isPackagedRuntime(env);
   const builtMigrate = path.join(webRoot, ".output-migrate", "migrate.mjs");
+  const builtServer = path.join(webRoot, ".output", "server", "index.mjs");
+
+  if (packaged) {
+    if (!existsSync(builtMigrate)) {
+      throw new Error(
+        `Bundled local migration entrypoint not found under packaged web root: ${builtMigrate}`,
+      );
+    }
+    if (!existsSync(builtServer)) {
+      throw new Error(
+        `Bundled local web server entrypoint not found under packaged web root: ${builtServer}`,
+      );
+    }
+    return {
+      migrate: {
+        command: process.execPath,
+        args: [builtMigrate],
+        cwd: webRoot,
+      },
+      server: {
+        command: process.execPath,
+        args: [builtServer],
+        cwd: webRoot,
+      },
+    };
+  }
+
+  const explicitMigrate = env["OWNEVERYTHING_LOCAL_MIGRATE_ENTRY"]?.trim();
   const devMigrate = path.join(webRoot, "scripts", "boot-migrate.ts");
 
   let migrate: LocalCommandSpec | null = null;
@@ -191,9 +257,7 @@ export function resolveDefaultCommands(webRoot: string, port: number): {
     };
   }
 
-  const explicitServer =
-    process.env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"]?.trim();
-  const builtServer = path.join(webRoot, ".output", "server", "index.mjs");
+  const explicitServer = env["OWNEVERYTHING_LOCAL_SERVER_ENTRY"]?.trim();
   if (explicitServer) {
     if (!existsSync(explicitServer)) {
       throw new Error(
@@ -256,29 +320,76 @@ async function runMigrationStep(
   secrets: readonly string[],
   onDiagnostic?: (message: string) => void,
   signal?: AbortSignal,
+  processLedger?: ProcessLedger,
 ): Promise<void> {
   if (signal?.aborted) {
     throw new Error("Local workspace start aborted");
   }
   await new Promise<void>((resolve, reject) => {
+    const migrateMarker = `local-migrate:${Date.now()}`;
     const child = spawn(spec.command, [...spec.args], {
       cwd: spec.cwd,
-      env,
+      env: {
+        ...env,
+        [OE_LEDGER_MARKER]: migrateMarker,
+      },
       shell: false,
       detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const startedAtMs = Date.now();
+    const pid = child.pid ?? null;
+    const registerPromise =
+      pid && processLedger
+        ? processLedger.registerChildProcess({
+            pid,
+            pgid: process.platform !== "win32" ? pid : null,
+            startedAtMs,
+            kind: "migrate",
+            commandName: path.basename(spec.command),
+            marker: migrateMarker,
+            threadId: null,
+          })
+        : Promise.resolve();
+    const markExited = async (): Promise<Error | null> => {
+      try {
+        await registerPromise;
+      } catch (regErr) {
+        return regErr instanceof Error
+          ? regErr
+          : new Error("Failed to register migrate child process in ledger");
+      }
+      if (pid && processLedger) {
+        await processLedger.markChildExited(pid, startedAtMs).catch(() => {});
+      }
+      return null;
+    };
     let settled = false;
     let outputTail = "";
     const onAbort = () => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
-      void terminateChildProcess(child, DEFAULT_ORPHAN_GRACE_MS).finally(() => {
-        reject(new Error("Local workspace start aborted"));
-      });
+      void terminateChildProcess(child, DEFAULT_ORPHAN_GRACE_MS)
+        .then(() => markExited())
+        .finally(() => {
+          reject(new Error("Local workspace start aborted"));
+        });
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+
+    registerPromise.catch((regErr) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      void terminateChildProcess(child, DEFAULT_ORPHAN_GRACE_MS).finally(() => {
+        reject(
+          regErr instanceof Error
+            ? regErr
+            : new Error("Failed to register migrate child process in ledger"),
+        );
+      });
+    });
 
     child.stdout?.on("data", (buf: Buffer) => {
       const text = scrubSensitiveText(buf.toString("utf8"), secrets);
@@ -294,34 +405,40 @@ async function runMigrationStep(
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
-      reject(
-        new Error(
-          scrubSensitiveText(
-            `Local database migration failed to start: ${err.message}`,
-            secrets,
+      void markExited().finally(() => {
+        reject(
+          new Error(
+            scrubSensitiveText(
+              `Local database migration failed to start: ${err.message}`,
+              secrets,
+            ),
           ),
-        ),
-      );
+        );
+      });
     });
     child.once("close", (code, signalName) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      const detail = outputTail.trim()
-        ? `: ${outputTail.trim()}`
-        : "";
-      reject(
-        new Error(
-          scrubSensitiveText(
-            `Local database migration failed (code=${code ?? "null"}, signal=${signalName ?? "none"})${detail}`,
-            secrets,
+      void markExited().then((regFailure) => {
+        if (regFailure) {
+          reject(regFailure);
+          return;
+        }
+        if (code === 0) {
+          resolve();
+          return;
+        }
+        const detail = outputTail.trim() ? `: ${outputTail.trim()}` : "";
+        reject(
+          new Error(
+            scrubSensitiveText(
+              `Local database migration failed (code=${code ?? "null"}, signal=${signalName ?? "none"})${detail}`,
+              secrets,
+            ),
           ),
-        ),
-      );
+        );
+      });
     });
   });
 }
@@ -442,6 +559,7 @@ interface ActiveLocalServer {
 export class LocalWorkspaceRuntime {
   readonly #options: LocalWorkspaceRuntimeOptions;
   readonly #fetch: typeof fetch;
+  #processLedger: ProcessLedger | undefined;
   #active: ActiveLocalServer | null = null;
   #lifecycleQueue: Promise<unknown> = Promise.resolve();
   #startAbortController: AbortController | null = null;
@@ -451,11 +569,16 @@ export class LocalWorkspaceRuntime {
   constructor(options: LocalWorkspaceRuntimeOptions = {}) {
     this.#options = options;
     this.#fetch = options.fetchFn ?? globalThis.fetch;
+    this.#processLedger = options.processLedger;
     if (options.attachExitHooks) {
       this.#uninstallGuards = installParentDisconnectGuards({
         onShutdown: () => this.stop(DEFAULT_ORPHAN_GRACE_MS),
       });
     }
+  }
+
+  setProcessLedger(processLedger: ProcessLedger | undefined): void {
+    this.#processLedger = processLedger;
   }
 
   getStatus(): LocalWorkspaceStatus {
@@ -554,14 +677,15 @@ export class LocalWorkspaceRuntime {
       }
       const origin = `http://127.0.0.1:${port}`;
       const mcpUrl = `${origin}/api/mcp`;
+      const webRoot = this.#options.webRoot ?? defaultWebRoot();
       const env = buildLocalWorkspaceEnv({
         databaseUrl,
         authSecret,
         agentEncryptionKey,
         port,
+        webRoot,
       });
 
-      const webRoot = this.#options.webRoot ?? defaultWebRoot();
       const defaults = this.#options.serverCommand
         ? { migrate: null, server: this.#options.serverCommand }
         : resolveDefaultCommands(webRoot, port);
@@ -578,6 +702,7 @@ export class LocalWorkspaceRuntime {
           secrets,
           this.#options.onDiagnostic,
           startAbort.signal,
+          this.#processLedger,
         );
       }
 
@@ -585,13 +710,41 @@ export class LocalWorkspaceRuntime {
         throw new Error("Local workspace start aborted");
       }
 
+      const webMarker = `local-web:${Date.now()}`;
       const child = spawn(serverSpec.command, [...serverSpec.args], {
         cwd: serverSpec.cwd ?? webRoot,
-        env,
+        env: {
+          ...env,
+          [OE_LEDGER_MARKER]: webMarker,
+        },
         shell: false,
         detached: process.platform !== "win32",
         stdio: ["ignore", "pipe", "pipe"],
       });
+      const webStartedAtMs = Date.now();
+      const webPid = child.pid ?? null;
+      const webRegPromise =
+        webPid && this.#processLedger
+          ? this.#processLedger.registerChildProcess({
+              pid: webPid,
+              pgid: process.platform !== "win32" ? webPid : null,
+              startedAtMs: webStartedAtMs,
+              kind: "local-web",
+              commandName: path.basename(serverSpec.command),
+              marker: webMarker,
+              threadId: null,
+            })
+          : Promise.resolve();
+      const markWebExited = () => {
+        if (webPid) {
+          void webRegPromise
+            .then(
+              () => this.#processLedger?.markChildExited(webPid, webStartedAtMs),
+              () => {},
+            )
+            .catch(() => {});
+        }
+      };
 
       let logTail = "";
       let childExitedMessage: string | null = null;
@@ -612,9 +765,11 @@ export class LocalWorkspaceRuntime {
       });
 
       child.once("error", (err) => {
+        markWebExited();
         childExitedMessage = scrubSensitiveText(err.message, secrets);
       });
       child.once("close", (code, signal) => {
+        markWebExited();
         childExitedMessage = `Local server exited (code=${code ?? "null"}, signal=${signal ?? "none"})`;
         if (this.#active?.child === child) {
           this.#active = null;
@@ -630,6 +785,7 @@ export class LocalWorkspaceRuntime {
       const deadline = Date.now() + timeoutMs;
 
       try {
+        await webRegPromise;
         while (Date.now() < deadline) {
           if (startAbort.signal.aborted) {
             throw new Error("Local workspace start aborted");

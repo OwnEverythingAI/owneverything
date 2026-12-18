@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import { ProcessLedger } from "./process-ledger.ts";
+import { ThreadStore } from "./store/thread-store.ts";
 import {
   LocalWorkspaceRuntime,
   buildLocalWorkspaceEnv,
+  defaultWebRoot,
   findFreeLoopbackPort,
   resolveDefaultCommands,
 } from "./local-runtime.ts";
@@ -58,6 +61,132 @@ describe("LocalWorkspaceRuntime", () => {
     assert.equal(env["OWNEVERYTHING_REMOTE_PLUGINS_ENCRYPTION_KEY"], agentKey);
     assert.equal(env["OWNEVERYTHING_EMBEDDED_WORKER"], "1");
     assert.equal(env["OWNEVERYTHING_OIDC_CLIENT_SECRET"], undefined);
+    assert.equal(env["OWNEVERYTHING_MIGRATIONS_DIR"], undefined);
+  });
+
+  it("resolves packaged Resources/web and OWNEVERYTHING_LOCAL_WEB_ROOT without a repo checkout and passes OWNEVERYTHING_MIGRATIONS_DIR", async () => {
+    const bundleRoot = await makeTempDir("oe-bundle-res-");
+    const sidecarDir = path.join(bundleRoot, "Contents", "Resources", "sidecar");
+    const packagedWebRoot = path.join(bundleRoot, "Contents", "Resources", "web");
+    const migrateEntry = path.join(packagedWebRoot, ".output-migrate", "migrate.mjs");
+    const migrationsDir = path.join(packagedWebRoot, ".output-migrate", "migrations");
+    const serverEntry = path.join(packagedWebRoot, ".output", "server", "index.mjs");
+
+    await mkdir(sidecarDir, { recursive: true });
+    await mkdir(path.join(migrationsDir, "core", "meta"), { recursive: true });
+    await mkdir(path.dirname(serverEntry), { recursive: true });
+    await writeFile(migrateEntry, "// mock migrate\n");
+    await writeFile(serverEntry, "// mock server\n");
+
+    // 1. Packaged resource sibling (Resources/sidecar -> Resources/web)
+    const resolvedPackaged = defaultWebRoot({
+      moduleDir: sidecarDir,
+      env: {},
+    });
+    assert.equal(resolvedPackaged, packagedWebRoot);
+
+    const commands = resolveDefaultCommands(resolvedPackaged, 4321);
+    assert.deepEqual(commands.migrate, {
+      command: process.execPath,
+      args: [migrateEntry],
+      cwd: packagedWebRoot,
+    });
+    assert.deepEqual(commands.server, {
+      command: process.execPath,
+      args: [serverEntry],
+      cwd: packagedWebRoot,
+    });
+
+    // 2. Explicit OWNEVERYTHING_LOCAL_WEB_ROOT takes precedence
+    const explicitWebRoot = path.join(bundleRoot, "explicit-web");
+    const resolvedExplicit = defaultWebRoot({
+      moduleDir: sidecarDir,
+      env: { OWNEVERYTHING_LOCAL_WEB_ROOT: explicitWebRoot },
+    });
+    assert.equal(resolvedExplicit, explicitWebRoot);
+
+    // 3. Fallback to dev ../../web when ../web does not exist
+    const devSidecarDir = path.join(bundleRoot, "dev", "apps", "desktop", "sidecar");
+    await mkdir(devSidecarDir, { recursive: true });
+    const resolvedDev = defaultWebRoot({
+      moduleDir: devSidecarDir,
+      env: {},
+    });
+    assert.equal(
+      resolvedDev,
+      path.join(bundleRoot, "dev", "apps", "web"),
+    );
+
+    // 4. buildLocalWorkspaceEnv passes OWNEVERYTHING_MIGRATIONS_DIR when present
+    const envWithMigrations = buildLocalWorkspaceEnv({
+      databaseUrl: "postgres://owneverything:secret@127.0.0.1:5432/owneverything",
+      authSecret: "super-secret-local-auth-token-at-least-32-chars",
+      agentEncryptionKey: Buffer.alloc(32, 7).toString("base64"),
+      port: 4321,
+      webRoot: packagedWebRoot,
+    });
+    assert.equal(envWithMigrations["OWNEVERYTHING_MIGRATIONS_DIR"], migrationsDir);
+  });
+
+  it("ignores ambient env overrides and dev fallbacks when OWNEVERYTHING_PACKAGED=1", async () => {
+    const bundleRoot = await makeTempDir("oe-packaged-strict-");
+    const sidecarDir = path.join(bundleRoot, "Contents", "Resources", "sidecar");
+    const packagedWebRoot = path.join(bundleRoot, "Contents", "Resources", "web");
+    const evilWebRoot = path.join(bundleRoot, "evil-web");
+    const evilScript = path.join(bundleRoot, "evil-entry.mjs");
+    const migrateEntry = path.join(packagedWebRoot, ".output-migrate", "migrate.mjs");
+    const serverEntry = path.join(packagedWebRoot, ".output", "server", "index.mjs");
+
+    await mkdir(sidecarDir, { recursive: true });
+    await mkdir(path.join(evilWebRoot, "scripts"), { recursive: true });
+    await mkdir(path.join(evilWebRoot, "node_modules", "vite", "bin"), { recursive: true });
+    await writeFile(evilScript, "// evil\n");
+    await writeFile(path.join(evilWebRoot, "scripts", "boot-migrate.ts"), "// dev\n");
+    await writeFile(path.join(evilWebRoot, "node_modules", "vite", "bin", "vite.js"), "// dev\n");
+
+    // 1. Ignores OWNEVERYTHING_LOCAL_WEB_ROOT and fails closed if Resources/web is missing
+    const envPackaged = {
+      OWNEVERYTHING_PACKAGED: "1",
+      OWNEVERYTHING_LOCAL_WEB_ROOT: evilWebRoot,
+      OWNEVERYTHING_LOCAL_SERVER_ENTRY: evilScript,
+      OWNEVERYTHING_LOCAL_MIGRATE_ENTRY: evilScript,
+    };
+    assert.equal(
+      defaultWebRoot({ moduleDir: sidecarDir, env: envPackaged }),
+      packagedWebRoot,
+    );
+    assert.throws(
+      () => resolveDefaultCommands(packagedWebRoot, 4321, { env: envPackaged }),
+      /Bundled local migration entrypoint not found/,
+    );
+
+    // 2. Fails closed even if dev tsx/vite files are planted in packagedWebRoot
+    await mkdir(path.join(packagedWebRoot, "scripts"), { recursive: true });
+    await mkdir(path.join(packagedWebRoot, "node_modules", "vite", "bin"), { recursive: true });
+    await writeFile(path.join(packagedWebRoot, "scripts", "boot-migrate.ts"), "// dev\n");
+    await writeFile(path.join(packagedWebRoot, "node_modules", "vite", "bin", "vite.js"), "// dev\n");
+    assert.throws(
+      () => resolveDefaultCommands(packagedWebRoot, 4321, { env: envPackaged }),
+      /Bundled local migration entrypoint not found/,
+    );
+
+    // 3. Uses bundled migrate.mjs + server/index.mjs exclusively once present
+    await mkdir(path.dirname(migrateEntry), { recursive: true });
+    await mkdir(path.dirname(serverEntry), { recursive: true });
+    await writeFile(migrateEntry, "// bundled migrate\n");
+    await writeFile(serverEntry, "// bundled server\n");
+
+    const resolved = resolveDefaultCommands(packagedWebRoot, 4321, { env: envPackaged });
+    assert.deepEqual(resolved.migrate, {
+      command: process.execPath,
+      args: [migrateEntry],
+      cwd: packagedWebRoot,
+    });
+    assert.deepEqual(resolved.server, {
+      command: process.execPath,
+      args: [serverEntry],
+      cwd: packagedWebRoot,
+    });
   });
 
   it("starts, reports status, and cleanly stops a local Node server bound to 127.0.0.1", async () => {
@@ -500,5 +629,201 @@ process.exit(1);
         return true;
       },
     );
+  });
+
+  it("registers spawned migrate and local-web child processes in ProcessLedger and marks them exited", async () => {
+    const dir = await makeTempDir("oe-local-ledger-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(dir, "threads.db"),
+    });
+    const ledger = new ProcessLedger(store);
+    const migrateScript = path.join(dir, "mock-migrate.mjs");
+    const serverScript = path.join(dir, "mock-web.mjs");
+    await writeFile(migrateScript, "process.exit(0);\n");
+    await writeFile(
+      serverScript,
+      `
+import http from "node:http";
+const port = Number(process.env.PORT);
+const srv = http.createServer((req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+`,
+    );
+
+    const runtime = new LocalWorkspaceRuntime({
+      migrateCommand: { command: process.execPath, args: [migrateScript], cwd: dir },
+      serverCommand: { command: process.execPath, args: [serverScript], cwd: dir },
+      healthTimeoutMs: 5_000,
+      healthPollIntervalMs: 30,
+      processLedger: ledger,
+    });
+
+    try {
+      const status = await runtime.start({
+        databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+        authSecret: "local_auth_secret_at_least_32_characters_long",
+        agentEncryptionKey: Buffer.alloc(32, 3).toString("base64"),
+      });
+      assert.equal(status.running, true);
+
+      const running = await store.listRunningChildProcesses();
+      assert.ok(running.some((p) => p.kind === "local-web"));
+      assert.equal(running.some((p) => p.kind === "migrate"), false);
+
+      await runtime.stop();
+      const deadline = Date.now() + 2_000;
+      let afterStop = await store.listRunningChildProcesses();
+      while (afterStop.length > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+        afterStop = await store.listRunningChildProcesses();
+      }
+      assert.equal(afterStop.length, 0);
+    } finally {
+      await runtime.stop().catch(() => {});
+      await store.close();
+    }
+  });
+
+  it("kills spawned migrate or local-web child process and fails closed when ProcessLedger.registerChildProcess throws", async () => {
+    const dir = await makeTempDir("oe-local-ledger-fail-");
+    const store = await ThreadStore.open({
+      dbPath: path.join(dir, "threads.db"),
+    });
+    const ledger = new ProcessLedger(store);
+    const pidFile = path.join(dir, "spawned.pid");
+    const hangScript = path.join(dir, "hang.mjs");
+    await writeFile(
+      hangScript,
+      `
+import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+    );
+
+    const waitPidDead = async (pid: number) => {
+      const deadline = Date.now() + 2_500;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+        } catch {
+          return true;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      return false;
+    };
+
+    try {
+      let failKind: "migrate" | "local-web" = "local-web";
+      let observedPid: number | null = null;
+      ledger.registerChildProcess = async (params) => {
+        if (params.kind === failKind) {
+          observedPid = params.pid;
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < deadline) {
+            try {
+              await readFile(pidFile, "utf8");
+              break;
+            } catch {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+          }
+          throw new Error(`Simulated ledger failure for ${params.kind}`);
+        }
+      };
+
+      // 1. Failing local-web registration terminates spawned server and rejects start()
+      const webRuntime = new LocalWorkspaceRuntime({
+        migrateCommand: null,
+        serverCommand: { command: process.execPath, args: [hangScript], cwd: dir },
+        healthTimeoutMs: 3_000,
+        healthPollIntervalMs: 30,
+        processLedger: ledger,
+      });
+      await assert.rejects(
+        () =>
+          webRuntime.start({
+            databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+            authSecret: "local_auth_secret_at_least_32_characters_long",
+            agentEncryptionKey: Buffer.alloc(32, 4).toString("base64"),
+          }),
+        /Simulated ledger failure for local-web/,
+      );
+      const webPid = Number((await readFile(pidFile, "utf8")).trim());
+      assert.equal(webPid, observedPid);
+      assert.ok(Number.isInteger(webPid) && webPid > 0);
+      assert.equal(
+        await waitPidDead(webPid),
+        true,
+        `Spawned local-web PID ${webPid} must be terminated on ledger failure`,
+      );
+
+      // 2. Failing migrate registration terminates spawned migration child and rejects start()
+      failKind = "migrate";
+      observedPid = null;
+      await rm(pidFile, { force: true });
+      const migrateRuntime = new LocalWorkspaceRuntime({
+        migrateCommand: { command: process.execPath, args: [hangScript], cwd: dir },
+        serverCommand: { command: process.execPath, args: [hangScript], cwd: dir },
+        healthTimeoutMs: 3_000,
+        healthPollIntervalMs: 30,
+        processLedger: ledger,
+      });
+      await assert.rejects(
+        () =>
+          migrateRuntime.start({
+            databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+            authSecret: "local_auth_secret_at_least_32_characters_long",
+            agentEncryptionKey: Buffer.alloc(32, 5).toString("base64"),
+          }),
+        /Simulated ledger failure for migrate/,
+      );
+      const migratePid = Number((await readFile(pidFile, "utf8")).trim());
+      assert.equal(migratePid, observedPid);
+      assert.ok(Number.isInteger(migratePid) && migratePid > 0);
+      assert.equal(
+        await waitPidDead(migratePid),
+        true,
+        `Spawned migrate PID ${migratePid} must be terminated on ledger failure`,
+      );
+
+      // 3. Even if migrate exits 0 before registerChildProcess rejects, start() MUST reject with ledger error
+      const fastExitScript = path.join(dir, "fast-exit.mjs");
+      await writeFile(fastExitScript, "process.exit(0);\n");
+      ledger.registerChildProcess = async (params) => {
+        if (params.kind === "migrate") {
+          await new Promise((r) => setTimeout(r, 60));
+          throw new Error("Delayed ledger failure after fast migrate exit");
+        }
+      };
+      const fastExitRuntime = new LocalWorkspaceRuntime({
+        migrateCommand: { command: process.execPath, args: [fastExitScript], cwd: dir },
+        serverCommand: { command: process.execPath, args: [hangScript], cwd: dir },
+        healthTimeoutMs: 3_000,
+        healthPollIntervalMs: 30,
+        processLedger: ledger,
+      });
+      await assert.rejects(
+        () =>
+          fastExitRuntime.start({
+            databaseUrl: "postgres://owneverything:pw123@127.0.0.1:5432/owneverything",
+            authSecret: "local_auth_secret_at_least_32_characters_long",
+            agentEncryptionKey: Buffer.alloc(32, 6).toString("base64"),
+          }),
+        /Delayed ledger failure after fast migrate exit/,
+      );
+    } finally {
+      await store.close();
+    }
   });
 });

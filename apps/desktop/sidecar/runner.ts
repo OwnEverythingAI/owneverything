@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -14,12 +15,17 @@ import type {
   WorkspaceApproval,
   WorkspaceApprovalPage,
 } from "@owneverything/contracts";
+import type { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   PolicyError,
+  type ValidatedScriptExecutionSpec,
   assertAllowedCliPreset,
   assertAllowedScriptSpec,
   assertGrantedWorkingDir,
 } from "./policy.ts";
+import { OE_LEDGER_MARKER, type ProcessLedger } from "./process-ledger.ts";
+import type { ExecutionPolicy } from "./providers/types.ts";
+import type { ThreadStore } from "./store/thread-store.ts";
 import {
   DESKTOP_CLI_PRESETS,
   type ApprovalNotificationEvent,
@@ -34,7 +40,12 @@ import {
   type ScheduledJobWithWorkspace,
   type WorkspaceSyncState,
 } from "./types.ts";
-import { WorkspaceActionError, WorkspaceClient } from "./workspace-client.ts";
+import {
+  WorkspaceActionError,
+  WorkspaceClient,
+  normalizeWorkspaceOrigin,
+} from "./workspace-client.ts";
+import type { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 
 export interface CliCommandOverride {
   readonly command: string;
@@ -53,6 +64,21 @@ export interface PairedRunnerHooks {
   readonly onDiagnostic?: (message: string) => void;
 }
 
+export type AllowedScriptSpec = ValidatedScriptExecutionSpec;
+
+export interface DeviceExecutionGrantRequest {
+  readonly workspaceId: string;
+  readonly scheduleId: string;
+  readonly workingDir: string;
+  readonly commandIdentity: string;
+  readonly configVersion: string;
+  readonly spec: AllowedScriptSpec;
+}
+
+export type DeviceGrantVerifier = (
+  req: DeviceExecutionGrantRequest,
+) => Promise<boolean> | boolean;
+
 export interface PairedRunnerOptions {
   readonly fetchFn?: typeof fetch | undefined;
   readonly cliCommands?: CliCommandOverrideMap | undefined;
@@ -60,6 +86,57 @@ export interface PairedRunnerOptions {
   readonly tempRoot?: string | undefined;
   readonly minBackoffMs?: number | undefined;
   readonly maxBackoffMs?: number | undefined;
+  readonly leaseSeconds?: number | undefined;
+  readonly leaseRenewIntervalMs?: number | undefined;
+  readonly processLedger?: ProcessLedger | undefined;
+  readonly store?: ThreadStore | undefined;
+  readonly gateway?: SemanticMcpGateway | undefined;
+  readonly connectionRegistry?: WorkspaceConnectionRegistry | undefined;
+  readonly verifyDeviceGrant?: DeviceGrantVerifier | undefined;
+}
+
+const UNATTENDED_AUTHORITY = {
+  read: "allow",
+  internal_write: "allow",
+  external_effect: "deny",
+  destructive: "deny",
+  admin: "deny",
+} as const;
+
+const UNATTENDED_WORKSPACE_POLICY: ExecutionPolicy = {
+  workspaceAuthority: UNATTENDED_AUTHORITY,
+  capabilityProfile: "business",
+};
+
+const UNATTENDED_GRANTED_FOLDER_POLICY: ExecutionPolicy = {
+  workspaceAuthority: UNATTENDED_AUTHORITY,
+  capabilityProfile: "code-execution",
+};
+
+export function resolveScheduledProjectionThreadId(params: {
+  readonly workspaceId: string;
+  readonly memberId: string;
+  readonly runId: string;
+  readonly threadMode?: string | null | undefined;
+  readonly threadKey?: string | null | undefined;
+}): string {
+  const mode = (params.threadMode ?? "fresh").trim().toLowerCase();
+  const key = params.threadKey?.trim() ?? "";
+  const isKeyedMode =
+    (mode === "persistent" || mode === "keyed" || mode === "reuse") &&
+    key.length > 0;
+  if (isKeyedMode) {
+    const digest = createHash("sha256")
+      .update(`${params.workspaceId}:${params.memberId}:${key}`, "utf8")
+      .digest("hex")
+      .slice(0, 24);
+    return `paired-schedule:${digest}`;
+  }
+  const runDigest = createHash("sha256")
+    .update(`${params.workspaceId}:${params.memberId}:run:${params.runId}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `paired-schedule-run:${runDigest}`;
 }
 
 interface WorkspaceRuntime {
@@ -88,22 +165,120 @@ const MAX_SCHEDULE_STDOUT_CHARS = 100_000;
 const MAX_REPORT_ERROR_CHARS = 4_000;
 const MAX_SEQUENTIAL_SCHEDULE_CLAIMS = 10;
 
-const FORBIDDEN_PIPELINE_ACTIONS = new Set([
-  "workspace.approval.approve",
-  "workspace.approval.reject",
-  "workspace.approval.batchApprove",
-  "workspace.approval.claimResume",
-  "workspace.personalToken.issue",
-  "workspace.personalToken.revoke",
-  "agents.paired.claimRun",
-  "agents.paired.reportRun",
-  "automations.schedule.claimPaired",
-  "automations.schedule.reportPaired",
+const FORBIDDEN_APPROVAL_READ_ACTIONS = new Set([
+  "workspace_approval_list",
+  "workspace_approval_get",
+  "workspace_approval_count",
+  "workspace_approval_policy_get",
 ]);
+
+const FORBIDDEN_SCHEDULE_READ_ACTIONS = new Set([
+  "automations_schedule_list",
+  "automations_schedule_get",
+  "automations_schedule_runs",
+]);
+
+const FORBIDDEN_PIPELINE_ACTION_PREFIXES = [
+  "workspace_personaltoken_",
+  "workspace_personal_token_",
+  "workspace_app_",
+  "automations_automation_publish",
+  "agents_paired_",
+  "external_apps_",
+  "team_",
+  "workspace_connection_",
+  "workspace_agentcredential_",
+  "workspace_agent_credential_",
+  "agents_provider_",
+  "agents_budget_",
+] as const;
+
+export function normalizePipelineActionName(actionName: string): string {
+  return actionName.trim().toLowerCase().replaceAll(".", "_").replaceAll("-", "_");
+}
+
+export function isForbiddenPipelineAction(actionName: string): boolean {
+  const normalized = normalizePipelineActionName(actionName);
+  if (!normalized) return true;
+  if (
+    normalized === "workspace_approval" ||
+    normalized.startsWith("workspace_approval_")
+  ) {
+    return !FORBIDDEN_APPROVAL_READ_ACTIONS.has(normalized);
+  }
+  if (
+    normalized === "automations_schedule" ||
+    normalized.startsWith("automations_schedule_")
+  ) {
+    return !FORBIDDEN_SCHEDULE_READ_ACTIONS.has(normalized);
+  }
+  return FORBIDDEN_PIPELINE_ACTION_PREFIXES.some(
+    (prefix) =>
+      normalized === prefix.replace(/_$/, "") || normalized.startsWith(prefix),
+  );
+}
 
 export function truncateText(value: string, maxChars: number): string {
   if (value.length <= maxChars) return value;
   return value.slice(0, maxChars);
+}
+
+export function loadCliOverridesFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): CliCommandOverrideMap {
+  const overrides: Partial<Record<DesktopCliPreset, CliCommandOverride>> = {};
+
+  for (const preset of DESKTOP_CLI_PRESETS) {
+    const envKey = `OWNEVERYTHING_CLI_COMMAND_${preset.toUpperCase()}`;
+    const envCmd = env[envKey]?.trim();
+    if (envCmd) {
+      if (!SAFE_COMMAND_PATTERN.test(envCmd)) {
+        throw new PolicyError(
+          "INVALID_CLI_COMMAND",
+          `Unsafe CLI executable override for ${preset}`,
+        );
+      }
+      overrides[preset] = { command: envCmd };
+    }
+  }
+
+  const rawProviderOverrides = env["OWNEVERYTHING_PROVIDER_OVERRIDES"]?.trim();
+  if (rawProviderOverrides) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawProviderOverrides);
+    } catch {
+      throw new PolicyError(
+        "INVALID_CLI_COMMAND",
+        "Malformed OWNEVERYTHING_PROVIDER_OVERRIDES JSON",
+      );
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new PolicyError(
+        "INVALID_CLI_COMMAND",
+        "OWNEVERYTHING_PROVIDER_OVERRIDES must be a JSON object",
+      );
+    }
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!(DESKTOP_CLI_PRESETS as readonly string[]).includes(key)) {
+        continue;
+      }
+      if (typeof value !== "string" || !value.trim()) continue;
+      const trimmed = value.trim();
+      if (
+        /[\x00-\x1f]/.test(trimmed) ||
+        (!path.isAbsolute(trimmed) && !SAFE_COMMAND_PATTERN.test(trimmed))
+      ) {
+        throw new PolicyError(
+          "INVALID_CLI_COMMAND",
+          `Unsafe provider override executable for ${key}`,
+        );
+      }
+      overrides[key as DesktopCliPreset] = { command: trimmed };
+    }
+  }
+
+  return overrides;
 }
 
 function resolveCliCommand(
@@ -113,17 +288,10 @@ function resolveCliCommand(
   const custom = overrides?.[preset];
   if (custom) return custom;
 
-  const envKey = `OWNEVERYTHING_CLI_COMMAND_${preset.toUpperCase()}`;
-  const envCmd = process.env[envKey]?.trim();
-  if (envCmd) {
-    if (!SAFE_COMMAND_PATTERN.test(envCmd)) {
-      throw new PolicyError(
-        "INVALID_CLI_COMMAND",
-        `Unsafe CLI executable override for ${preset}`,
-      );
-    }
-    return { command: envCmd };
-  }
+  const envOverrides = loadCliOverridesFromEnv();
+  const fromEnv = envOverrides[preset];
+  if (fromEnv) return fromEnv;
+
   return { command: preset };
 }
 
@@ -208,65 +376,72 @@ async function spawnScrubbedProcess(params: {
   readonly timeoutMs: number;
   readonly stdinData?: string | undefined;
   readonly signal?: AbortSignal | undefined;
+  readonly processLedger?: ProcessLedger | undefined;
+  readonly processKind?: "script" | "cli" | undefined;
 }): Promise<{
   readonly code: number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly timedOut: boolean;
 }> {
-  return new Promise((resolve, reject) => {
-    if (params.signal?.aborted) {
-      resolve({ code: null, stdout: "", stderr: "", timedOut: true });
-      return;
-    }
+  if (params.signal?.aborted) {
+    return { code: null, stdout: "", stderr: "", timedOut: true };
+  }
 
-    const child = spawn(params.command, [...params.args], {
-      shell: false,
-      cwd: params.cwd,
-      env: params.env,
-      detached: process.platform !== "win32",
-      stdio: [params.stdinData !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-    });
+  const kind = params.processKind ?? "script";
+  const startedAtMs = Date.now();
+  const marker = `${kind}:${startedAtMs}`;
+  const child = spawn(params.command, [...params.args], {
+    shell: false,
+    cwd: params.cwd,
+    env: {
+      ...params.env,
+      [OE_LEDGER_MARKER]: marker,
+    },
+    detached: process.platform !== "win32",
+    stdio: [params.stdinData !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+  });
+  const pid = child.pid ?? null;
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-    let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let stdout = "";
+  let stderr = "";
+  let timedOut = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const killGroup = (sig: NodeJS.Signals) => {
-      if (process.platform !== "win32" && child.pid) {
-        try {
-          process.kill(-child.pid, sig);
-          return;
-        } catch {
-          // Fall back to direct child signal.
-        }
-      }
+  const killGroup = (sig: NodeJS.Signals) => {
+    if (process.platform !== "win32" && child.pid) {
       try {
-        child.kill(sig);
+        process.kill(-child.pid, sig);
+        return;
       } catch {
-        // ignore
+        // Fall back to direct child signal.
       }
-    };
+    }
+    try {
+      child.kill(sig);
+    } catch {
+      // ignore
+    }
+  };
 
-    const finish = (cb: () => void) => {
+  const terminate = () => {
+    killGroup("SIGTERM");
+    killTimer = setTimeout(() => {
+      killGroup("SIGKILL");
+    }, 1500);
+    killTimer.unref?.();
+  };
+
+  const exitPromise = new Promise<number | null>((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       params.signal?.removeEventListener("abort", onAbort);
-      cb();
+      fn();
     };
-
-    const terminate = () => {
-      killGroup("SIGTERM");
-      killTimer = setTimeout(() => {
-        killGroup("SIGKILL");
-      }, 1500);
-      killTimer.unref?.();
-    };
-
     const onAbort = () => {
       timedOut = true;
       terminate();
@@ -298,11 +473,38 @@ async function spawnScrubbedProcess(params: {
       child.stdin.end();
     }
 
-    child.on("error", (err) => finish(() => reject(err)));
-    child.on("close", (code) =>
-      finish(() => resolve({ code, stdout, stderr, timedOut })),
-    );
+    child.once("error", (err) => finish(() => reject(err)));
+    child.once("close", (code) => finish(() => resolve(code)));
   });
+
+  if (pid && params.processLedger) {
+    try {
+      await params.processLedger.registerChildProcess({
+        pid,
+        pgid: process.platform !== "win32" ? pid : null,
+        startedAtMs,
+        kind,
+        commandName: path.basename(params.command),
+        marker,
+        threadId: null,
+      });
+    } catch (regErr) {
+      terminate();
+      await exitPromise.catch(() => {});
+      throw regErr;
+    }
+  }
+
+  try {
+    const code = await exitPromise;
+    return { code, stdout, stderr, timedOut };
+  } finally {
+    if (pid && params.processLedger) {
+      await params.processLedger
+        .markChildExited(pid, startedAtMs)
+        .catch(() => {});
+    }
+  }
 }
 
 /**
@@ -358,26 +560,29 @@ function resolveRequestedWorkingDir(
   explicitWorkingDir: string | null | undefined,
   grantedFolders: readonly string[],
 ): string {
-  if (explicitWorkingDir && explicitWorkingDir.trim().length > 0) {
-    return assertGrantedWorkingDir(explicitWorkingDir.trim(), grantedFolders);
-  }
-  const firstGrant = grantedFolders.find((f) => f.trim().length > 0);
-  if (!firstGrant) {
+  if (!explicitWorkingDir || explicitWorkingDir.trim().length === 0) {
     throw new PolicyError(
-      "NO_GRANTED_FOLDERS",
-      "No granted folders are configured for local execution",
+      "EXPLICIT_WORKING_DIR_REQUIRED",
+      "Explicit workingDir is required for paired execution (implicit first-folder fallback is disabled)",
     );
   }
-  return assertGrantedWorkingDir(firstGrant, grantedFolders);
+  return assertGrantedWorkingDir(explicitWorkingDir.trim(), grantedFolders);
 }
 
 export class PairedRunner {
   readonly #fetchFn?: typeof fetch | undefined;
-  readonly #cliCommands?: CliCommandOverrideMap | undefined;
+  #cliCommands?: CliCommandOverrideMap | undefined;
   readonly #hooks: PairedRunnerHooks;
   readonly #tempRoot?: string | undefined;
   readonly #minBackoffMs?: number | undefined;
   readonly #maxBackoffMs?: number | undefined;
+  readonly #leaseSeconds: number;
+  readonly #leaseRenewIntervalMs: number;
+  #processLedger?: ProcessLedger | undefined;
+  #store?: ThreadStore | undefined;
+  #gateway?: SemanticMcpGateway | undefined;
+  #connectionRegistry?: WorkspaceConnectionRegistry | undefined;
+  #verifyDeviceGrant: DeviceGrantVerifier;
   readonly #workspaces = new Map<string, WorkspaceRuntime>();
   readonly #pausedCheckpoints = new Map<string, PausedCheckpointEntry>();
   readonly #abortController = new AbortController();
@@ -391,6 +596,328 @@ export class PairedRunner {
     this.#tempRoot = options.tempRoot;
     this.#minBackoffMs = options.minBackoffMs;
     this.#maxBackoffMs = options.maxBackoffMs;
+    this.#leaseSeconds = Math.max(30, Math.min(3600, options.leaseSeconds ?? 300));
+    this.#leaseRenewIntervalMs =
+      options.leaseRenewIntervalMs ??
+      Math.max(10_000, Math.floor(this.#leaseSeconds * 500));
+    this.#processLedger = options.processLedger;
+    this.#store = options.store;
+    this.#gateway = options.gateway;
+    this.#connectionRegistry = options.connectionRegistry;
+    this.#verifyDeviceGrant = options.verifyDeviceGrant ?? (() => false);
+  }
+
+  setProcessLedger(processLedger: ProcessLedger | undefined): void {
+    this.#processLedger = processLedger;
+  }
+
+  setThreadStore(store: ThreadStore | undefined): void {
+    this.#store = store;
+  }
+
+  setGateway(gateway: SemanticMcpGateway | undefined): void {
+    this.#gateway = gateway;
+  }
+
+  setConnectionRegistry(
+    registry: WorkspaceConnectionRegistry | undefined,
+  ): void {
+    this.#connectionRegistry = registry;
+  }
+
+  setVerifyDeviceGrant(verifier: DeviceGrantVerifier): void {
+    this.#verifyDeviceGrant = verifier;
+  }
+
+  setCliCommands(cliCommands: CliCommandOverrideMap | undefined): void {
+    this.#cliCommands = cliCommands;
+  }
+
+  restorePausedCheckpoints(entries: readonly PausedCheckpointEntry[]): number {
+    for (const entry of entries) {
+      this.#pausedCheckpoints.set(entry.approvalId, entry);
+    }
+    return entries.length;
+  }
+
+  async hydratePausedCheckpointsFromStore(): Promise<number> {
+    if (!this.#store) return 0;
+    try {
+      const entries = await this.#store.listPausedCheckpoints();
+      return this.restorePausedCheckpoints(entries);
+    } catch (err) {
+      this.#hooks.onDiagnostic?.(
+        `Failed to hydrate paused checkpoints from store: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return 0;
+    }
+  }
+
+  async #persistPausedCheckpoint(entry: PausedCheckpointEntry): Promise<void> {
+    if (!this.#store) return;
+    try {
+      await this.#store.upsertPausedCheckpoint(entry);
+    } catch (err) {
+      this.#hooks.onDiagnostic?.(
+        `Failed to persist paused checkpoint ${entry.approvalId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  async #removePersistedPausedCheckpoint(approvalId: string): Promise<void> {
+    if (!this.#store) return;
+    try {
+      await this.#store.deletePausedCheckpoint(approvalId);
+    } catch (err) {
+      this.#hooks.onDiagnostic?.(
+        `Failed to remove persisted paused checkpoint ${approvalId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
+  async #withLeaseRenewal<T>(
+    rt: WorkspaceRuntime,
+    kind: "schedule" | "agent",
+    runId: string,
+    leaseToken: string | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (!leaseToken || this.#closed) {
+      return fn();
+    }
+    const action =
+      kind === "schedule"
+        ? "automations.schedule.renewPairedLease"
+        : "agents.paired.renewRunLease";
+    let disabledByMissingAction = false;
+    let inFlight = false;
+    const timer = setInterval(() => {
+      if (this.#closed || disabledByMissingAction || inFlight) return;
+      inFlight = true;
+      void rt.client
+        .callAction(
+          action,
+          { runId, leaseToken, leaseSeconds: this.#leaseSeconds },
+          `renew-${kind}:${runId}:${Date.now()}`,
+        )
+        .catch((err) => {
+          if (
+            err instanceof WorkspaceActionError &&
+            (err.status === 404 || err.code === "UNKNOWN_ACTION")
+          ) {
+            disabledByMissingAction = true;
+            return;
+          }
+          this.#hooks.onDiagnostic?.(
+            `Lease renewal warning for ${kind} ${runId}: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          );
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, this.#leaseRenewIntervalMs);
+    timer.unref?.();
+    try {
+      return await fn();
+    } finally {
+      clearInterval(timer);
+    }
+  }
+
+  async #issueUnattendedGatewaySession(params: {
+    readonly workspaceConnectionId: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly triggerKind: "agent_run" | "scheduled";
+    readonly prompt: string;
+    readonly workingDir?: string | null | undefined;
+    readonly upstreamClient: WorkspaceClient;
+  }): Promise<{ readonly sessionId: string; readonly url: string; readonly token: string } | null> {
+    if (!this.#gateway || !this.#connectionRegistry) {
+      return null;
+    }
+    const conn = this.#connectionRegistry.getConnection(
+      params.workspaceConnectionId,
+    );
+    if (!conn || conn.status !== "connected") {
+      throw new PolicyError(
+        "CONNECTION_UNAVAILABLE",
+        `Workspace connection "${params.workspaceConnectionId}" is not active for unattended execution`,
+      );
+    }
+    const trimmedDir = params.workingDir?.trim() || null;
+    const executionPolicy = trimmedDir
+      ? UNATTENDED_GRANTED_FOLDER_POLICY
+      : UNATTENDED_WORKSPACE_POLICY;
+    const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
+    const environmentConfig = trimmedDir ? { cwd: trimmedDir } : {};
+
+    if (this.#store) {
+      let existingThread = false;
+      try {
+        await this.#store.getThreadSnapshot(params.threadId);
+        existingThread = true;
+      } catch {
+        existingThread = false;
+      }
+      if (existingThread) {
+        const binding = await this.#store.getThreadWorkspaceBinding(
+          params.threadId,
+          conn.id,
+        );
+        if (
+          !binding ||
+          binding.installationId !== conn.installationId ||
+          binding.memberId !== conn.memberId
+        ) {
+          throw new PolicyError(
+            "PRINCIPAL_MISMATCH",
+            `Thread "${params.threadId}" is bound to another workspace principal`,
+          );
+        }
+      } else {
+        await this.#store.createThread({
+          id: params.threadId,
+          title: `Unattended run ${params.turnId}`,
+          workspaceConnectionId: conn.id,
+          executionPolicy,
+          environmentKind,
+          environmentConfig,
+          originKind: params.triggerKind === "agent_run" ? "agent_run" : "schedule",
+          originRef: params.turnId,
+          connection: conn,
+        });
+      }
+      await this.#store.acceptTurn({
+        threadId: params.threadId,
+        turnId: params.turnId,
+        userMessageId: `msg-${params.turnId}`,
+        text: params.prompt,
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "automation",
+        triggerKind: params.triggerKind,
+      });
+      await this.#store.updateTurnStatus({
+        turnId: params.turnId,
+        threadId: params.threadId,
+        status: "running",
+      });
+    }
+    return this.#gateway.issueSession({
+      threadId: params.threadId,
+      turnId: params.turnId,
+      workspaceConnectionId: conn.id,
+      memberId: conn.memberId,
+      generation: conn.generation,
+      executionPolicy,
+      principalKind: "automation",
+      triggerKind: params.triggerKind,
+      upstreamClient: params.upstreamClient,
+    });
+  }
+
+  async #projectScheduledThreadTurn(params: {
+    readonly workspaceConnectionId: string;
+    readonly runId: string;
+    readonly threadMode?: string | null | undefined;
+    readonly threadKey?: string | null | undefined;
+    readonly workingDir?: string | null | undefined;
+    readonly turnId: string;
+    readonly prompt: string;
+  }): Promise<{ readonly threadId: string } | null> {
+    if (!this.#store || !this.#connectionRegistry) {
+      return null;
+    }
+    const conn = this.#connectionRegistry.getConnection(
+      params.workspaceConnectionId,
+    );
+    if (!conn || conn.status !== "connected") {
+      return null;
+    }
+    const threadId = resolveScheduledProjectionThreadId({
+      workspaceId: conn.id,
+      memberId: conn.memberId,
+      runId: params.runId,
+      threadMode: params.threadMode,
+      threadKey: params.threadKey,
+    });
+    const trimmedDir = params.workingDir?.trim() || null;
+    const executionPolicy = trimmedDir
+      ? UNATTENDED_GRANTED_FOLDER_POLICY
+      : UNATTENDED_WORKSPACE_POLICY;
+    const environmentKind = trimmedDir ? "granted-folder" : "workspace-only";
+    const environmentConfig = trimmedDir ? { cwd: trimmedDir } : {};
+
+    let existingThread = false;
+    try {
+      await this.#store.getThreadSnapshot(threadId);
+      existingThread = true;
+    } catch {
+      existingThread = false;
+    }
+    if (existingThread) {
+      const binding = await this.#store.getThreadWorkspaceBinding(
+        threadId,
+        conn.id,
+      );
+      if (
+        !binding ||
+        binding.installationId !== conn.installationId ||
+        binding.memberId !== conn.memberId
+      ) {
+        throw new PolicyError(
+          "PRINCIPAL_MISMATCH",
+          `Scheduled projection thread "${threadId}" does not match current workspace/member binding`,
+        );
+      }
+    } else {
+      await this.#store.createThread({
+        id: threadId,
+        title: `Scheduled run ${params.threadKey?.trim() || params.runId}`,
+        workspaceConnectionId: conn.id,
+        executionPolicy,
+        environmentKind,
+        environmentConfig,
+        originKind: "schedule",
+        originRef: params.threadKey?.trim() || params.runId,
+        connection: conn,
+      });
+    }
+    await this.#store.acceptTurn({
+      threadId,
+      turnId: params.turnId,
+      userMessageId: `msg-${params.turnId}`,
+      text: params.prompt,
+      attachments: [],
+      providerSessionId: null,
+      principalKind: "automation",
+      triggerKind: "scheduled",
+    });
+    await this.#store.updateTurnStatus({
+      turnId: params.turnId,
+      threadId,
+      status: "running",
+    });
+    return { threadId };
+  }
+
+  async #assertDeviceGrant(req: DeviceExecutionGrantRequest): Promise<void> {
+    const granted = await this.#verifyDeviceGrant(req);
+    if (!granted) {
+      throw new PolicyError(
+        "DEVICE_EXECUTION_GRANT_REQUIRED",
+        `DEVICE_EXECUTION_GRANT_REQUIRED: On-device execution grant required for schedule "${req.scheduleId}" in "${req.workingDir}"`,
+      );
+    }
   }
 
   get grantedFolders(): readonly string[] {
@@ -841,6 +1368,7 @@ export class PairedRunner {
           `reject:${entry.scheduleRunId}:${entry.approvalId}`,
         );
         this.#pausedCheckpoints.delete(entry.approvalId);
+        await this.#removePersistedPausedCheckpoint(entry.approvalId);
         this.#hooks.onRunUpdate?.({
           workspaceId: rt.config.id,
           kind: "scheduled_run",
@@ -865,6 +1393,7 @@ export class PairedRunner {
             `claim-resume:${entry.approvalId}:${approval.version}`,
           );
         this.#pausedCheckpoints.delete(entry.approvalId);
+        await this.#removePersistedPausedCheckpoint(entry.approvalId);
         const resumedPriorOutputs = Array.isArray(
           resumed.checkpoint.resumeContext?.["outputs"],
         )
@@ -872,11 +1401,42 @@ export class PairedRunner {
               (v): v is string => typeof v === "string",
             )
           : entry.priorOutputs;
+        const resumedConfigVersion =
+          typeof resumed.checkpoint.resumeContext?.["configVersion"] ===
+            "string" &&
+          resumed.checkpoint.resumeContext["configVersion"].trim()
+            ? resumed.checkpoint.resumeContext["configVersion"].trim()
+            : typeof entry.checkpoint.resumeContext?.["configVersion"] ===
+                  "string" &&
+                entry.checkpoint.resumeContext["configVersion"].trim()
+              ? entry.checkpoint.resumeContext["configVersion"].trim()
+              : undefined;
+        const resumedThreadKey =
+          typeof resumed.checkpoint.resumeContext?.["threadKey"] === "string" &&
+          resumed.checkpoint.resumeContext["threadKey"].trim()
+            ? resumed.checkpoint.resumeContext["threadKey"].trim()
+            : typeof entry.checkpoint.resumeContext?.["threadKey"] ===
+                  "string" &&
+                entry.checkpoint.resumeContext["threadKey"].trim()
+              ? entry.checkpoint.resumeContext["threadKey"].trim()
+              : null;
+        const resumedThreadMode =
+          typeof resumed.checkpoint.resumeContext?.["threadMode"] === "string" &&
+          resumed.checkpoint.resumeContext["threadMode"].trim()
+            ? resumed.checkpoint.resumeContext["threadMode"].trim()
+            : typeof entry.checkpoint.resumeContext?.["threadMode"] ===
+                  "string" &&
+                entry.checkpoint.resumeContext["threadMode"].trim()
+              ? entry.checkpoint.resumeContext["threadMode"].trim()
+              : "fresh";
         await this.#executePipelineSteps({
           rt,
           scheduleId: entry.scheduleId,
           scheduleRunId: entry.scheduleRunId,
           leaseToken: entry.leaseToken,
+          configVersion: resumedConfigVersion,
+          threadMode: resumedThreadMode,
+          threadKey: resumedThreadKey,
           wakeAgentId: entry.wakeAgentId,
           steps: resumed.checkpoint.remainingSteps.map((s) => ({
             stepIndex: s.stepIndex,
@@ -902,7 +1462,7 @@ export class PairedRunner {
       try {
         claimed = await rt.client.callAction<ClaimPairedScheduledRunsResult>(
           "automations.schedule.claimPaired",
-          { limit: 1, leaseSeconds: 300 },
+          { limit: 1, leaseSeconds: this.#leaseSeconds },
           `claim-paired:${rt.config.id}:${Date.now()}:${claimIdx}`,
         );
       } catch (err) {
@@ -926,6 +1486,13 @@ export class PairedRunner {
         status: "running",
       });
 
+      const jobVersion =
+        typeof (job as { version?: unknown }).version === "number"
+          ? String((job as { version: number }).version)
+          : "1";
+      const jobThreadMode = job.threadMode ?? "fresh";
+      const jobThreadKey = job.threadKey?.trim() || null;
+
       if (job.mode === "agent") {
         await this.#executeScheduledAgentJob(rt, job, run.id, leaseToken);
         continue;
@@ -933,17 +1500,27 @@ export class PairedRunner {
 
       const cfg = job.scriptConfig;
       if (cfg?.steps && cfg.steps.length > 0) {
-        await this.#executePipelineSteps({
+        await this.#withLeaseRenewal(
           rt,
-          scheduleId: job.id,
-          scheduleRunId: run.id,
+          "schedule",
+          run.id,
           leaseToken,
-          wakeAgentId: job.agentId,
-          steps: cfg.steps,
-          totalSteps: cfg.steps.length,
-          defaultWorkingDir: cfg.workingDir,
-          alreadyApprovedFirstStep: false,
-        });
+          () =>
+            this.#executePipelineSteps({
+              rt,
+              scheduleId: job.id,
+              scheduleRunId: run.id,
+              leaseToken,
+              configVersion: jobVersion,
+              threadMode: jobThreadMode,
+              threadKey: jobThreadKey,
+              wakeAgentId: job.agentId,
+              steps: cfg.steps!,
+              totalSteps: cfg.steps!.length,
+              defaultWorkingDir: cfg.workingDir,
+              alreadyApprovedFirstStep: false,
+            }),
+        );
         continue;
       }
 
@@ -964,14 +1541,31 @@ export class PairedRunner {
           },
           this.#grantedFolders,
         );
-        const result = await spawnScrubbedProcess({
-          command: spec.command,
-          args: spec.args,
-          cwd: spec.workingDir,
-          env: buildScrubbedEnv({ tempDir: tmpdir() }),
-          timeoutMs: spec.timeoutMs,
-          signal: this.#abortController.signal,
+        await this.#assertDeviceGrant({
+          workspaceId: rt.config.id,
+          scheduleId: job.id,
+          workingDir,
+          commandIdentity: spec.command,
+          configVersion: jobVersion,
+          spec,
         });
+        const result = await this.#withLeaseRenewal(
+          rt,
+          "schedule",
+          run.id,
+          leaseToken,
+          () =>
+            spawnScrubbedProcess({
+              command: spec.command,
+              args: spec.args,
+              cwd: spec.workingDir,
+              env: buildScrubbedEnv({ tempDir: tmpdir() }),
+              timeoutMs: spec.timeoutMs,
+              signal: this.#abortController.signal,
+              processLedger: this.#processLedger,
+              processKind: "script",
+            }),
+        );
 
         const exitCode = result.timedOut ? 1 : (result.code ?? 1);
         const normalizedStdout = truncateText(
@@ -1032,12 +1626,53 @@ export class PairedRunner {
     }
   }
 
+  async #assertCliDeviceGrant(params: {
+    readonly workspaceId: string;
+    readonly scheduleId: string;
+    readonly preset: string;
+    readonly workingDir: string;
+    readonly timeoutMs: number;
+    readonly configVersion?: string | undefined;
+  }): Promise<void> {
+    if (!params.configVersion) {
+      throw new PolicyError(
+        "MISSING_CONFIG_VERSION",
+        `Missing configVersion for device execution grant on schedule "${params.scheduleId}"`,
+      );
+    }
+    const preset = assertAllowedCliPreset(params.preset);
+    const cwd = assertGrantedWorkingDir(params.workingDir, this.#grantedFolders);
+    const cliSpec = resolveCliCommand(preset, this.#cliCommands);
+    const spec: AllowedScriptSpec = {
+      command: cliSpec.command,
+      args: cliSpec.args ?? [],
+      workingDir: cwd,
+      shell: false,
+      timeoutMs: params.timeoutMs,
+    };
+    await this.#assertDeviceGrant({
+      workspaceId: params.workspaceId,
+      scheduleId: params.scheduleId,
+      workingDir: cwd,
+      commandIdentity: spec.command,
+      configVersion: params.configVersion,
+      spec,
+    });
+  }
+
   async #executeScheduledAgentJob(
     rt: WorkspaceRuntime,
     job: ScheduledJob,
     runId: string,
     leaseToken: string,
   ): Promise<void> {
+    const jobVersion =
+      typeof (job as { version?: unknown }).version === "number"
+        ? String((job as { version: number }).version)
+        : "1";
+    const turnId = `turn-${runId}`;
+    let projectedThreadId: string | null = null;
+
     try {
       const cfg = job.scriptConfig;
       const presetRaw = cfg?.commandId ?? "claude";
@@ -1045,12 +1680,53 @@ export class PairedRunner {
         cfg?.workingDir,
         this.#grantedFolders,
       );
-      const outcome = await this.#runCliExecution({
+      const timeoutMs = cfg?.timeoutMs ?? 120_000;
+      await this.#assertCliDeviceGrant({
+        workspaceId: rt.config.id,
+        scheduleId: job.id,
         preset: presetRaw,
-        prompt: job.prompt || `Scheduled run for ${job.name}`,
         workingDir,
-        timeoutMs: cfg?.timeoutMs ?? 120_000,
+        timeoutMs,
+        configVersion: jobVersion,
       });
+      const prompt = job.prompt || `Scheduled run for ${job.name}`;
+      // Scheduled CLI/agent jobs without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
+      const projected = await this.#projectScheduledThreadTurn({
+        workspaceConnectionId: rt.config.id,
+        runId,
+        threadMode: job.threadMode,
+        threadKey: job.threadKey,
+        workingDir,
+        turnId,
+        prompt,
+      });
+      projectedThreadId = projected?.threadId ?? null;
+
+      const outcome = await this.#withLeaseRenewal(
+        rt,
+        "schedule",
+        runId,
+        leaseToken,
+        () =>
+          this.#runCliExecution({
+            preset: presetRaw,
+            prompt,
+            workingDir,
+            timeoutMs,
+          }),
+      );
+      if (projectedThreadId && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId: projectedThreadId,
+            status: outcome.exitCode === 0 ? "completed" : "failed",
+            ...(outcome.exitCode !== 0 && outcome.error
+              ? { errorMessage: outcome.error }
+              : {}),
+          })
+          .catch(() => {});
+      }
 
       const safeStdout = truncateText(
         outcome.stdout,
@@ -1080,6 +1756,17 @@ export class PairedRunner {
         error: safeError ?? null,
       });
     } catch (err) {
+      if (projectedThreadId && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId: projectedThreadId,
+            status: "failed",
+            errorMessage:
+              err instanceof Error ? err.message : "Paired CLI execution failed",
+          })
+          .catch(() => {});
+      }
       const errorMsg = truncateText(
         err instanceof Error ? err.message : "Paired CLI execution failed",
         MAX_REPORT_ERROR_CHARS,
@@ -1109,6 +1796,9 @@ export class PairedRunner {
     readonly scheduleId: string;
     readonly scheduleRunId: string;
     readonly leaseToken: string;
+    readonly configVersion?: string | undefined;
+    readonly threadMode?: string | null | undefined;
+    readonly threadKey?: string | null | undefined;
     readonly wakeAgentId: string | null;
     readonly steps: readonly ScheduledScriptStep[];
     readonly totalSteps: number;
@@ -1159,7 +1849,14 @@ export class PairedRunner {
                 : {}),
             },
           })),
-          resumeContext: { outputs },
+          resumeContext: {
+            outputs,
+            ...(params.configVersion
+              ? { configVersion: params.configVersion }
+              : {}),
+            ...(params.threadMode ? { threadMode: params.threadMode } : {}),
+            ...(params.threadKey ? { threadKey: params.threadKey } : {}),
+          },
         };
 
         const pending =
@@ -1172,7 +1869,7 @@ export class PairedRunner {
             `checkpoint:${params.scheduleRunId}:${stepIndex}`,
           );
 
-        this.#pausedCheckpoints.set(pending.approvalId, {
+        const cpEntry: PausedCheckpointEntry = {
           workspaceId: params.rt.config.id,
           approvalId: pending.approvalId,
           expectedVersion: pending.version,
@@ -1182,7 +1879,8 @@ export class PairedRunner {
           wakeAgentId: params.wakeAgentId,
           checkpoint,
           priorOutputs: outputs,
-        });
+        };
+        await this.#persistPausedCheckpoint(cpEntry);
 
         await params.rt.client.callAction(
           "automations.schedule.reportPaired",
@@ -1194,6 +1892,7 @@ export class PairedRunner {
           },
           `pause:${params.scheduleRunId}:${pending.approvalId}`,
         );
+        this.#pausedCheckpoints.set(pending.approvalId, cpEntry);
         this.#hooks.onRunUpdate?.({
           workspaceId: params.rt.config.id,
           kind: "scheduled_run",
@@ -1236,6 +1935,20 @@ export class PairedRunner {
             },
             this.#grantedFolders,
           );
+          if (!params.configVersion) {
+            throw new PolicyError(
+              "MISSING_CONFIG_VERSION",
+              `Missing configVersion for device execution grant on schedule "${params.scheduleId}"`,
+            );
+          }
+          await this.#assertDeviceGrant({
+            workspaceId: params.rt.config.id,
+            scheduleId: params.scheduleId,
+            workingDir,
+            commandIdentity: spec.command,
+            configVersion: params.configVersion,
+            spec,
+          });
           const res = await spawnScrubbedProcess({
             command: spec.command,
             args: spec.args,
@@ -1243,6 +1956,8 @@ export class PairedRunner {
             env: buildScrubbedEnv({ tempDir: tmpdir() }),
             timeoutMs: spec.timeoutMs,
             signal: this.#abortController.signal,
+            processLedger: this.#processLedger,
+            processKind: "script",
           });
           lastExitCode = res.timedOut ? 1 : (res.code ?? 1);
           if (lastExitCode !== 0) {
@@ -1280,25 +1995,59 @@ export class PairedRunner {
               : params.defaultWorkingDir,
             this.#grantedFolders,
           );
+          const preset =
+            typeof step.spec["preset"] === "string"
+              ? step.spec["preset"]
+              : "claude";
+          const timeoutMs =
+            typeof step.spec["timeoutMs"] === "number"
+              ? step.spec["timeoutMs"]
+              : 120_000;
+          await this.#assertCliDeviceGrant({
+            workspaceId: params.rt.config.id,
+            scheduleId: params.scheduleId,
+            preset,
+            workingDir,
+            timeoutMs,
+            configVersion: params.configVersion,
+          });
+          const stepPrompt =
+            typeof step.spec["prompt"] === "string"
+              ? step.spec["prompt"]
+              : step.title;
+          const stepTurnId = `turn-${params.scheduleRunId}-s${stepIndex}`;
+          // Scheduled CLI steps without an oe_run_ token MUST NOT receive an oe_user_ gateway session.
+          const projectedStep = await this.#projectScheduledThreadTurn({
+            workspaceConnectionId: params.rt.config.id,
+            runId: params.scheduleRunId,
+            threadMode: params.threadMode,
+            threadKey: params.threadKey,
+            workingDir,
+            turnId: stepTurnId,
+            prompt: stepPrompt,
+          });
           const outcome = await this.#runCliExecution({
-            preset:
-              typeof step.spec["preset"] === "string"
-                ? step.spec["preset"]
-                : "claude",
-            prompt:
-              typeof step.spec["prompt"] === "string"
-                ? step.spec["prompt"]
-                : step.title,
+            preset,
+            prompt: stepPrompt,
             workingDir,
             model:
               typeof step.spec["model"] === "string"
                 ? step.spec["model"]
                 : undefined,
-            timeoutMs:
-              typeof step.spec["timeoutMs"] === "number"
-                ? step.spec["timeoutMs"]
-                : 120_000,
+            timeoutMs,
           });
+          if (projectedStep && this.#store) {
+            await this.#store
+              .updateTurnStatus({
+                turnId: stepTurnId,
+                threadId: projectedStep.threadId,
+                status: outcome.exitCode === 0 ? "completed" : "failed",
+                ...(outcome.exitCode !== 0 && outcome.error
+                  ? { errorMessage: outcome.error }
+                  : {}),
+              })
+              .catch(() => {});
+          }
           if (outcome.exitCode !== 0) {
             await params.rt.client.callAction(
               "automations.schedule.reportPaired",
@@ -1325,7 +2074,7 @@ export class PairedRunner {
           if (!actionName) {
             throw new PolicyError("INVALID_ACTION_STEP", "Action step missing action name");
           }
-          if (FORBIDDEN_PIPELINE_ACTIONS.has(actionName)) {
+          if (isForbiddenPipelineAction(actionName)) {
             throw new PolicyError(
               "FORBIDDEN_PIPELINE_ACTION",
               `Pipeline action "${actionName}" is not permitted in automated script steps`,
@@ -1394,7 +2143,10 @@ export class PairedRunner {
     try {
       claimed = await rt.client.callAction<ClaimedAgentRunResult>(
         "agents.paired.claimRun",
-        { gatewayUrl: `${rt.client.origin}/api/mcp` },
+        {
+          gatewayUrl: `${rt.client.origin}/api/mcp`,
+          leaseSeconds: this.#leaseSeconds,
+        },
         `claim-agent:${rt.config.id}:${Date.now()}`,
       );
     } catch (err) {
@@ -1419,11 +2171,29 @@ export class PairedRunner {
       status: "running",
     });
 
+    let gwSession: {
+      readonly sessionId: string;
+      readonly url: string;
+      readonly token: string;
+    } | null = null;
+    const threadId = `paired-agent:${run.id}`;
+    const turnId = `turn-${run.id}`;
+
     try {
       const workingDir = resolveRequestedWorkingDir(
         request.cliWorkingDir,
         this.#grantedFolders,
       );
+      const preset = request.cliPreset ?? "claude";
+      const timeoutMs = request.cliTimeoutMs ?? 120_000;
+      await this.#assertCliDeviceGrant({
+        workspaceId: rt.config.id,
+        scheduleId: `agent-run:${run.id}`,
+        preset,
+        workingDir,
+        timeoutMs,
+        configVersion: String((run as { version?: number }).version ?? "1"),
+      });
       const prompt = [
         request.instructions.trim(),
         `Trigger: ${request.trigger.kind}`,
@@ -1432,19 +2202,78 @@ export class PairedRunner {
         .filter(Boolean)
         .join("\n\n");
 
-      const outcome = await this.#runCliExecution({
-        preset: request.cliPreset ?? "claude",
-        prompt,
-        workingDir,
-        mcpUrl: request.mcpUrl,
-        runToken,
-        model: request.model,
-        agentId: request.agentId,
-        runId: request.runId,
-        timeoutMs: request.cliTimeoutMs ?? 120_000,
-      });
+      // Route CLI tool calls through SemanticMcpGateway using the run-scoped oe_run_
+      // WorkspaceClient so server-side oe_run_ scopes AND desktop unattended policy both apply.
+      if (this.#gateway && this.#connectionRegistry && runToken) {
+        const scopedUpstreamClient = new WorkspaceClient({
+          workspaceId: rt.config.id,
+          baseUrl: rt.config.baseUrl,
+          token: runToken,
+          fetchFn: this.#fetchFn,
+        });
+        gwSession = await this.#issueUnattendedGatewaySession({
+          workspaceConnectionId: rt.config.id,
+          threadId,
+          turnId,
+          triggerKind: "agent_run",
+          prompt,
+          workingDir,
+          upstreamClient: scopedUpstreamClient,
+        });
+      }
+
+      let effectiveMcpUrl = gwSession?.url;
+      let effectiveRunToken = gwSession?.token;
+      if (!gwSession && request.mcpUrl && runToken) {
+        if (this.#gateway && this.#connectionRegistry) {
+          throw new PolicyError(
+            "RUN_TOKEN_REQUIRED",
+            "Paired agent run with MCP access requires an oe_run_ token when SemanticMcpGateway is active",
+          );
+        }
+        const mcpOrigin = normalizeWorkspaceOrigin(request.mcpUrl);
+        if (mcpOrigin !== rt.client.origin) {
+          throw new PolicyError(
+            "UNTRUSTED_MCP_ORIGIN",
+            `Paired agent run mcpUrl origin "${mcpOrigin}" does not match workspace origin "${rt.client.origin}"`,
+          );
+        }
+        effectiveMcpUrl = request.mcpUrl;
+        effectiveRunToken = runToken;
+      }
+
+      const outcome = await this.#withLeaseRenewal(
+        rt,
+        "agent",
+        run.id,
+        leaseToken,
+        () =>
+          this.#runCliExecution({
+            preset,
+            prompt,
+            workingDir,
+            mcpUrl: effectiveMcpUrl,
+            runToken: effectiveRunToken,
+            model: request.model,
+            agentId: request.agentId,
+            runId: request.runId,
+            timeoutMs,
+          }),
+      );
 
       const finalStatus = outcome.exitCode === 0 ? "completed" : "failed";
+      if (gwSession && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId,
+            status: finalStatus === "completed" ? "completed" : "failed",
+            ...(finalStatus === "failed" && outcome.error
+              ? { errorMessage: outcome.error }
+              : {}),
+          })
+          .catch(() => {});
+      }
       const safeSummary =
         outcome.exitCode === 0
           ? truncateText(
@@ -1481,6 +2310,17 @@ export class PairedRunner {
         error: safeError,
       });
     } catch (err) {
+      if (gwSession && this.#store) {
+        await this.#store
+          .updateTurnStatus({
+            turnId,
+            threadId,
+            status: "failed",
+            errorMessage:
+              err instanceof Error ? err.message : "Paired agent execution failed",
+          })
+          .catch(() => {});
+      }
       const msg = truncateText(
         err instanceof Error ? err.message : "Paired agent execution failed",
         MAX_REPORT_ERROR_CHARS,
@@ -1502,6 +2342,10 @@ export class PairedRunner {
         status: "failed",
         error: msg,
       });
+    } finally {
+      if (gwSession) {
+        this.#gateway?.revokeSession(gwSession.sessionId);
+      }
     }
   }
 
@@ -1576,6 +2420,8 @@ export class PairedRunner {
         timeoutMs: params.timeoutMs,
         stdinData: params.prompt,
         signal: this.#abortController.signal,
+        processLedger: this.#processLedger,
+        processKind: "cli",
       });
 
       const cleanOut = scrubToken(res.stdout.trim(), params.runToken);

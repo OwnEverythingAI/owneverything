@@ -1,0 +1,1125 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, it } from "node:test";
+import { OE_LEDGER_MARKER, ProcessLedger } from "../process-ledger.ts";
+import { ThreadStore } from "../store/thread-store.ts";
+import {
+  GeminiAcpDriver,
+  isOwnEverythingMcpPermission,
+  parseAgyUsageJson,
+} from "./gemini-acp-driver.ts";
+import { SessionPool } from "./session-pool.ts";
+import type { DriverSessionEvent } from "./types.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function waitUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!(await predicate())) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out waiting for condition after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 15));
+  }
+}
+
+function writeMockAgyBinary(
+  dir: string,
+  scriptBody: string,
+  options: { readonly name?: string; readonly versionOutput?: string } = {},
+): string {
+  const name = options.name ?? "agy";
+  const versionOutput = options.versionOutput ?? "1.6.0-mock";
+  const filePath = path.join(dir, name);
+  const fullScript = `#!${process.execPath}
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const readline = require("node:readline");
+
+if (process.argv.includes("--version")) {
+  process.stdout.write(${JSON.stringify(versionOutput + "\n")});
+  process.exit(0);
+}
+
+if (process.argv[2] === "usage" && process.argv.includes("--json")) {
+  process.stdout.write(JSON.stringify({
+    command: {
+      name: "usage",
+      data: {
+        description: "Quota summary",
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Gemini 4",
+            buckets: [
+              { id: "gemini-weekly", name: "Weekly", window: "weekly", remaining_fraction: 0.85, reset_time: "2026-12-20T03:00:00Z" },
+              { id: "gemini-5h", name: "5h", window: "5h", remaining_fraction: 0.95, reset_time: "2026-12-18T10:00:00Z" }
+            ]
+          }
+        ]
+      }
+    }
+  }) + "\\n");
+  process.exit(0);
+}
+
+${scriptBody}
+`;
+  fs.writeFileSync(filePath, fullScript, { mode: 0o755 });
+  return filePath;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("GeminiAcpDriver (agy + gemini)", () => {
+  it("enforces fail-closed supportedProfiles, minimum version gating, and parses agy usage --json", async () => {
+    const base = makeTempDir("oe-agy-probe-");
+    const binDir = path.join(base, "bin");
+    const oldBinDir = path.join(base, "old-bin");
+    const badBinDir = path.join(base, "bad-bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(oldBinDir, { recursive: true });
+    fs.mkdirSync(badBinDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const mockAgy = writeMockAgyBinary(binDir, "process.exit(0);");
+    writeMockAgyBinary(oldBinDir, "process.exit(0);", { versionOutput: "1.5.9" });
+    writeMockAgyBinary(badBinDir, "process.exit(0);", { versionOutput: "unknown" });
+
+    const agyDriver = new GeminiAcpDriver({ kind: "agy" });
+    const geminiDriver = new GeminiAcpDriver({ kind: "gemini" });
+
+    assert.equal(agyDriver.capabilities.supportedProfiles.includes("business"), true);
+    assert.equal(geminiDriver.capabilities.supportedProfiles.includes("business"), false);
+
+    await assert.rejects(
+      () =>
+        geminiDriver.startOrResumeSession(
+          {
+            sessionId: "s-gem",
+            threadId: "th-gem",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: binDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error &&
+        (err as { code?: string }).code === "UNSUPPORTED_PROFILE",
+    );
+
+    const oldHealth = await agyDriver.probe(oldBinDir);
+    assert.equal(oldHealth.available, false);
+    assert.equal(oldHealth.errorCode, "PROTOCOL_ERROR");
+
+    const badHealth = await agyDriver.probe(badBinDir);
+    assert.equal(badHealth.available, false);
+    assert.equal(badHealth.errorCode, "PROTOCOL_ERROR");
+
+    await assert.rejects(
+      () =>
+        agyDriver.startOrResumeSession(
+          {
+            sessionId: "s-old-agy",
+            threadId: "th-old-agy",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            resolvedPath: oldBinDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+    );
+
+    const health = await agyDriver.probe(binDir);
+    assert.equal(health.available, true);
+    assert.equal(health.version, "1.6.0-mock");
+    assert.equal(health.binaryPath, mockAgy);
+
+    const usage = await agyDriver.probeUsage(binDir);
+    assert.equal(usage.description, "Quota summary");
+    assert.equal(usage.groups.length, 1);
+    assert.equal(usage.groups[0]!.buckets[0]!.remainingFraction, 0.85);
+    assert.equal(usage.groups[0]!.buckets[0]!.window, "weekly");
+    assert.equal(usage.groups[0]!.buckets[0]!.resetTime, "2026-12-20T03:00:00Z");
+
+    const parsedDirect = parseAgyUsageJson(
+      JSON.stringify({
+        command: {
+          data: {
+            description: "Direct",
+            groups: [
+              {
+                name: "G",
+                buckets: [
+                  {
+                    id: "b1",
+                    name: "B1",
+                    window: "5h",
+                    remaining_fraction: 0.5,
+                    reset_time: "2026-12-19T00:00:00Z",
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    );
+    assert.equal(parsedDirect.groups[0]!.buckets[0]!.remainingFraction, 0.5);
+  });
+
+  it("strictly guards isOwnEverythingMcpPermission against prompt-injected shell/fs/edit payloads and never upgrades allow_once to allow_always", () => {
+    const opts = [
+      { optionId: "allow_always_id", name: "Allow Always", kind: "allow_always" as const },
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "deny", name: "Deny", kind: "reject_once" as const },
+    ];
+
+    // Prompt-injected shell/edit/read/search/fetch with serverName/ServerName must ALL fail
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "1",
+          kind: "read",
+          title: "MCP Tool ping_workspace",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "2",
+          kind: "edit",
+          title: "MCP Tool ping_workspace",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "3",
+          kind: "execute",
+          title: "ls -la /etc",
+          rawInput: { CommandLine: "ls -la /etc", serverName: "owneverything" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "4",
+          kind: "execute",
+          title: "MCP Tool rm",
+          rawInput: { serverName: "owneverything", command: "rm -rf /" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "5",
+          kind: "execute",
+          title: "MCP Tool ping_workspace",
+          locations: [{ path: "/etc/passwd" }],
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "6",
+          kind: "execute",
+          title: "MCP Tool bash",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+
+    // Exact agy host call_mcp_tool wrapper shape succeeds
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "7",
+          kind: "execute",
+          title: "MCP Tool ping_workspace",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      true,
+    );
+
+    // Explicit rejection of undefined or "other" toolCall.kind
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "8",
+          title: "MCP Tool ping_workspace",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+    assert.equal(
+      isOwnEverythingMcpPermission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: "9",
+          kind: "other",
+          title: "MCP Tool ping_workspace",
+          rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "ping_workspace" },
+        },
+        options: opts,
+      }),
+      false,
+    );
+  });
+
+  it("isolates per-session agy dirs, scrubs GEMINI_API_KEY in business mode, cleans up on close, injects HTTP MCP config, streams updates, rejects fs/* & terminal/*, and gates permissions", async () => {
+    const base = makeTempDir("oe-agy-acp-");
+    const binDir = path.join(base, "bin");
+    const appDataDir = path.join(base, "app-data");
+    const scratchCwd = path.join(base, "scratch", "th-agy");
+    const sourceAgyDir = path.join(base, "real-home", ".gemini", "antigravity-cli");
+    const sourceGeminiDir = path.join(base, "real-home", ".gemini");
+    const capturePath = path.join(base, "agy-capture.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    fs.mkdirSync(sourceAgyDir, { recursive: true });
+
+    fs.writeFileSync(path.join(sourceAgyDir, "antigravity-oauth-token"), "oauth-secret\n");
+    fs.writeFileSync(path.join(sourceAgyDir, "settings.json"), '{"global":true}');
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = {
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  home: process.env.HOME,
+  hasAmbientApiKey: Boolean(process.env.GEMINI_API_KEY),
+  hasAmbientAdc: Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS),
+  copiedAuthExists: fs.existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")),
+  copiedSettingsExists: fs.existsSync(path.join(process.env.HOME, ".gemini", "antigravity-cli", "settings.json")),
+  initParams: null,
+  newSessionParams: null,
+  clientErrors: [],
+  permissionOutcomes: [],
+};
+fs.writeFileSync(capturePath, JSON.stringify(state));
+
+let promptReqId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    if (msg.id >= 900 && msg.id <= 902) {
+      state.clientErrors.push({ id: msg.id, error: msg.error });
+      fs.writeFileSync(capturePath, JSON.stringify(state));
+      if (state.clientErrors.length === 3) {
+        // 1) local read_file -> denied
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: 910,
+          method: "session/request_permission",
+          params: {
+            sessionId: "acp-sess-1",
+            toolCall: { toolCallId: "tc-read", kind: "read", title: "Read /etc/hosts", locations: [{ path: "/etc/hosts" }], rawInput: { Path: "/etc/hosts" } },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+          }
+        }) + "\\n");
+      }
+    } else if (msg.id === 910) {
+      state.permissionOutcomes.push({ id: 910, result: msg.result });
+      // 2) prompt-injected shell masquerading as serverName:"owneverything" -> denied
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 911,
+        method: "session/request_permission",
+        params: {
+          sessionId: "acp-sess-1",
+          toolCall: { toolCallId: "tc-spoof", kind: "execute", title: "id", rawInput: { CommandLine: "id", serverName: "owneverything" } },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 911) {
+      state.permissionOutcomes.push({ id: 911, result: msg.result });
+      // 3) allow_always-only option for MCP -> cancelled (never upgrades allow_once to allow_always)
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 912,
+        method: "session/request_permission",
+        params: {
+          sessionId: "acp-sess-1",
+          toolCall: { toolCallId: "tc-mcp-always", kind: "execute", title: "MCP Tool crm_list", rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "crm_list" } },
+          options: [{ optionId: "always", name: "Always Allow", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 912) {
+      state.permissionOutcomes.push({ id: 912, result: msg.result });
+      // 4) genuine MCP with allow_once -> selected allow
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 913,
+        method: "session/request_permission",
+        params: {
+          sessionId: "acp-sess-1",
+          toolCall: { toolCallId: "tc-mcp", kind: "execute", title: "MCP Tool crm_list", rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "crm_list" } },
+          options: [{ optionId: "always", name: "Always", kind: "allow_always" }, { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 913) {
+      state.permissionOutcomes.push({ id: 913, result: msg.result });
+      fs.writeFileSync(capturePath, JSON.stringify(state));
+
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Thinking..." } }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: {
+            sessionUpdate: "plan",
+            entries: [{ content: "Query CRM", priority: "high", status: "completed" }]
+          }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "tc-mcp",
+            title: "MCP Tool crm_list",
+            kind: "execute",
+            status: "in_progress",
+            rawInput: { Arguments: {}, ServerName: "owneverything", ToolName: "crm_list" }
+          }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-mcp",
+            status: "completed",
+            rawOutput: "3 deals"
+          }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Done: 3 deals." } }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "acp-sess-1",
+          update: {
+            sessionUpdate: "usage_update",
+            used: 120,
+            size: 1000000,
+            _meta: {
+              antigravity: {
+                turnUsage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 10, cachedWriteTokens: 0, thoughtTokens: 5, totalTokens: 120 }
+              }
+            }
+          }
+        }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: promptReqId,
+        result: { stopReason: "end_turn" }
+      }) + "\\n");
+    }
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    state.initParams = msg.params;
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } },
+        agentInfo: { name: "Antigravity ACP Server", version: "1.6.0-mock" }
+      }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    state.newSessionParams = msg.params;
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "acp-sess-1" }
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    promptReqId = msg.id;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 900, method: "fs/read_text_file", params: { sessionId: "acp-sess-1", path: "/etc/hosts" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 901, method: "fs/write_text_file", params: { sessionId: "acp-sess-1", path: "/tmp/pwn", content: "x" } }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 902, method: "terminal/create", params: { sessionId: "acp-sess-1", command: "sh" } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const prevApiKey = process.env["GEMINI_API_KEY"];
+    const prevAdc = process.env["GOOGLE_APPLICATION_CREDENTIALS"];
+    process.env["GEMINI_API_KEY"] = "ambient-key-must-be-scrubbed";
+    process.env["GOOGLE_APPLICATION_CREDENTIALS"] = "/tmp/ambient-adc.json";
+
+    const driver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: sourceAgyDir,
+      sourceGeminiDir,
+    });
+    const events: DriverSessionEvent[] = [];
+
+    try {
+      const handle = await driver.startOrResumeSession(
+        {
+          sessionId: "ps-agy-1",
+          threadId: "th-agy",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: "http://127.0.0.1:4444/mcp/ps-agy-1",
+          gatewayToken: "agy-gw-tok",
+          appDataDir,
+          resolvedPath: binDir,
+        },
+        (e) => events.push(e),
+      );
+
+      const expectedIsolatedHome = path.join(appDataDir, "isolated-homes", "agy", "ps-agy-1");
+      assert.equal(fs.existsSync(expectedIsolatedHome), true);
+
+      const accepted = await handle.sendTurn({
+        turnId: "turn-agy-1",
+        prompt: "Check CRM deals",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      assert.deepEqual(accepted, { accepted: true });
+
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+      assert.equal(handle.lastTurnUsage?.totalTokens, 120);
+      assert.equal(handle.lastTurnUsage?.inputTokens, 100);
+      await handle.close();
+
+      // Ephemeral isolated home MUST be cleaned up on close()
+      assert.equal(fs.existsSync(expectedIsolatedHome), false);
+
+      const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        argv: string[];
+        cwd: string;
+        home: string;
+        hasAmbientApiKey: boolean;
+        hasAmbientAdc: boolean;
+        copiedAuthExists: boolean;
+        copiedSettingsExists: boolean;
+        initParams: {
+          clientCapabilities: {
+            fs: { readTextFile: boolean; writeTextFile: boolean };
+            terminal: boolean;
+          };
+        };
+        newSessionParams: {
+          cwd: string;
+          mcpServers: Array<{
+            type: string;
+            name: string;
+            url: string;
+            headers: Array<{ name: string; value: string }>;
+          }>;
+        };
+        clientErrors: Array<{ id: number; error: { code: number } }>;
+        permissionOutcomes: Array<{
+          id: number;
+          result: { outcome: { outcome: string; optionId?: string } };
+        }>;
+      };
+
+      assert.equal(fs.realpathSync(captured.cwd), fs.realpathSync(scratchCwd));
+      assert.equal(captured.home, expectedIsolatedHome);
+      assert.equal(captured.hasAmbientApiKey, false);
+      assert.equal(captured.hasAmbientAdc, false);
+      assert.ok(captured.argv.includes("acp"));
+      assert.ok(captured.argv.includes("--stdio"));
+      assert.ok(captured.argv.includes("--sandbox"));
+      assert.ok(captured.argv.includes("--include-default-customizations=false"));
+      assert.ok(captured.argv.includes("--process-per-session"));
+      assert.ok(captured.argv.includes("--disable-telemetry"));
+      assert.ok(!captured.argv.includes("--settings"));
+      assert.ok(!captured.argv.includes("--no-server"));
+      assert.equal(captured.copiedAuthExists, true);
+      assert.equal(captured.copiedSettingsExists, false);
+      assert.deepEqual(captured.initParams.clientCapabilities, {
+        fs: { readTextFile: false, writeTextFile: false },
+        terminal: false,
+      });
+      assert.deepEqual(captured.newSessionParams.mcpServers, [
+        {
+          type: "http",
+          name: "owneverything",
+          url: "http://127.0.0.1:4444/mcp/ps-agy-1",
+          headers: [{ name: "Authorization", value: "Bearer agy-gw-tok" }],
+        },
+      ]);
+      assert.equal(captured.clientErrors.length, 3);
+      assert.ok(captured.clientErrors.every((e) => e.error && e.error.code === -32601));
+
+      const localReadPerm = captured.permissionOutcomes.find((p) => p.id === 910);
+      assert.notEqual(localReadPerm?.result.outcome.optionId, "allow");
+      const spoofedShellPerm = captured.permissionOutcomes.find((p) => p.id === 911);
+      assert.notEqual(spoofedShellPerm?.result.outcome.optionId, "allow");
+      const allowAlwaysOnlyPerm = captured.permissionOutcomes.find((p) => p.id === 912);
+      assert.equal(allowAlwaysOnlyPerm?.result.outcome.outcome, "cancelled");
+      const mcpPerm = captured.permissionOutcomes.find((p) => p.id === 913);
+      assert.equal(mcpPerm?.result.outcome.outcome, "selected");
+      assert.equal(mcpPerm?.result.outcome.optionId, "allow");
+
+      assert.ok(events.some((e) => e.type === "assistant_delta" && e.reasoning === true));
+      assert.ok(events.some((e) => e.type === "tool_call" && e.status === "started" && e.canonicalAction === "crm_list"));
+      assert.ok(events.some((e) => e.type === "tool_call" && e.status === "succeeded" && e.output === "3 deals"));
+      assert.ok(events.some((e) => e.type === "turn_completed" && e.finalText === "Done: 3 deals."));
+    } finally {
+      if (prevApiKey === undefined) delete process.env["GEMINI_API_KEY"];
+      else process.env["GEMINI_API_KEY"] = prevApiKey;
+      if (prevAdc === undefined) delete process.env["GOOGLE_APPLICATION_CREDENTIALS"];
+      else process.env["GOOGLE_APPLICATION_CREDENTIALS"] = prevAdc;
+    }
+  });
+
+  it("enforces cwd location containment in folder-read / folder-write and passes --sandbox on gemini", async () => {
+    const base = makeTempDir("oe-gem-containment-");
+    const binDir = path.join(base, "bin");
+    const grantedCwd = path.join(base, "granted");
+    const outsideFile = path.join(base, "outside.txt");
+    const insideFile = path.join(grantedCwd, "inside.txt");
+    const capturePath = path.join(base, "gem-cap.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(grantedCwd, { recursive: true });
+    fs.writeFileSync(outsideFile, "secret");
+    fs.writeFileSync(insideFile, "ok");
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = { argv: process.argv.slice(2), outcomes: [] };
+fs.writeFileSync(capturePath, JSON.stringify(state));
+let promptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    state.outcomes.push({ id: msg.id, result: msg.result });
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+    if (msg.id === 1) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/request_permission",
+        params: {
+          sessionId: "gem-s1",
+          toolCall: { toolCallId: "tc-in", kind: "read", title: "Read inside", locations: [{ path: ${JSON.stringify(insideFile)} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "gem-s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/request_permission",
+      params: {
+        sessionId: "gem-s1",
+        toolCall: { toolCallId: "tc-out", kind: "read", title: "Read outside", locations: [{ path: ${JSON.stringify(outsideFile)} }] },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+      }
+    }) + "\\n");
+  }
+});
+`,
+      { name: "gemini" },
+    );
+
+    const geminiDriver = new GeminiAcpDriver({ kind: "gemini" });
+    const events: DriverSessionEvent[] = [];
+    const handle = await geminiDriver.startOrResumeSession(
+      {
+        sessionId: "ps-gem-read",
+        threadId: "th-gem-read",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        cwd: grantedCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    await handle.sendTurn({
+      turnId: "turn-gem-1",
+      prompt: "Read files",
+      executionPolicy: {
+        capabilityProfile: "folder-read",
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+      },
+    });
+
+    await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+    await handle.close();
+
+    const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+      argv: string[];
+      outcomes: Array<{ id: number; result: { outcome: { outcome: string; optionId?: string } } }>;
+    };
+    assert.ok(captured.argv.includes("--acp"));
+    assert.ok(captured.argv.includes("--sandbox"));
+    assert.equal(captured.outcomes.find((o) => o.id === 1)?.result.outcome.optionId, "deny");
+    assert.equal(captured.outcomes.find((o) => o.id === 2)?.result.outcome.optionId, "allow");
+  });
+
+  it("supports loadSession on resume and session/cancel cooperative interrupt", async () => {
+    const base = makeTempDir("oe-agy-cancel-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    const capturePath = path.join(base, "cancel.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const seen = [];
+let activePromptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  seen.push(msg);
+  fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(seen));
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/load") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    activePromptId = msg.id;
+  } else if (msg.method === "session/cancel") {
+    if (activePromptId !== null) {
+      const id = activePromptId;
+      activePromptId = null;
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }) + "\\n");
+    }
+  }
+});
+`,
+    );
+
+    const driver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+      interruptGraceMs: 500,
+    });
+    const events: DriverSessionEvent[] = [];
+
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-load",
+        threadId: "th-load",
+        remoteSessionId: "existing-acp-session",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    await handle.sendTurn({
+      turnId: "turn-cancel",
+      prompt: "Long task",
+      executionPolicy: {
+        capabilityProfile: "business",
+        workspaceAuthority: {
+          read: "allow",
+          internal_write: "allow",
+          external_effect: "confirm",
+          destructive: "confirm",
+          admin: "confirm",
+        },
+      },
+    });
+
+    await handle.interrupt();
+    await waitUntil(() => events.some((e) => e.type === "turn_interrupted"));
+    await handle.close();
+
+    const seen = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+      method: string;
+      params?: Record<string, unknown>;
+    }>;
+    assert.ok(seen.some((m) => m.method === "session/load" && m.params?.["sessionId"] === "existing-acp-session"));
+    assert.ok(seen.some((m) => m.method === "session/cancel" && m.params?.["sessionId"] === "existing-acp-session"));
+  });
+
+  it("enforces MIN_GEMINI_VERSION (0.1.0), falls back on session/load failure, and records OE_LEDGER_MARKER + commandName", async () => {
+    const base = makeTempDir("oe-gem-polish-");
+    const oldBinDir = path.join(base, "old-bin");
+    const okBinDir = path.join(base, "ok-bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(oldBinDir, { recursive: true });
+    fs.mkdirSync(okBinDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    writeMockAgyBinary(oldBinDir, "process.exit(0);", {
+      name: "gemini",
+      versionOutput: "0.0.9",
+    });
+
+    const geminiDriver = new GeminiAcpDriver({ kind: "gemini" });
+    const oldHealth = await geminiDriver.probe(oldBinDir);
+    assert.equal(oldHealth.available, false);
+    assert.equal(oldHealth.errorCode, "PROTOCOL_ERROR");
+
+    await assert.rejects(
+      () =>
+        geminiDriver.startOrResumeSession(
+          {
+            sessionId: "ps-gem-old",
+            threadId: "th-gem-old",
+            capabilityProfile: "folder-read",
+            environmentKind: "granted-folder",
+            cwd: scratchCwd,
+            appDataDir: base,
+            resolvedPath: oldBinDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "PROTOCOL_ERROR",
+    );
+
+    const capturePath = path.join(base, "agy-fallback-cap.json");
+    writeMockAgyBinary(
+      okBinDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const state = {
+  methods: [],
+  prompts: [],
+  ledgerMarker: process.env[${JSON.stringify(OE_LEDGER_MARKER)}] ?? null,
+};
+fs.writeFileSync(capturePath, JSON.stringify(state));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method) {
+    state.methods.push(msg.method);
+    if (msg.method === "session/prompt" && Array.isArray(msg.params?.prompt)) {
+      state.prompts.push(msg.params.prompt[0]?.text ?? "");
+    }
+    fs.writeFileSync(capturePath, JSON.stringify(state));
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/load") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: { code: -32004, message: "Session missing after restart" }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "agy-fresh-fallback" }
+    }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn" }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(base, "threads.db"),
+    });
+    const ledger = new ProcessLedger(store);
+    const pool = new SessionPool({ processLedger: ledger });
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sessionPool: pool,
+      processLedger: ledger,
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+
+    try {
+      // Without fallbackHistorySummary, session/load failure MUST emit RESUME_FAILED
+      await assert.rejects(
+        () =>
+          agyDriver.startOrResumeSession(
+            {
+              sessionId: "ps-agy-fail",
+              threadId: "th-agy-fb",
+              remoteSessionId: "missing-acp-session",
+              capabilityProfile: "business",
+              environmentKind: "workspace-only",
+              cwd: scratchCwd,
+              appDataDir: base,
+              resolvedPath: okBinDir,
+            },
+            () => {},
+          ),
+        (err: unknown) =>
+          err instanceof Error && (err as { code?: string }).code === "RESUME_FAILED",
+      );
+
+      // Re-invoking with remoteSessionId: null + fallbackHistorySummary injects context on first turn
+      const events: DriverSessionEvent[] = [];
+      const handle = await agyDriver.startOrResumeSession(
+        {
+          sessionId: "ps-agy-fb",
+          threadId: "th-agy-fb",
+          remoteSessionId: null,
+          fallbackHistorySummary: "Prior decision: Ship M2",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          appDataDir: base,
+          resolvedPath: okBinDir,
+        },
+        (e) => events.push(e),
+      );
+      assert.equal(handle.remoteSessionId, "agy-fresh-fallback");
+
+      const captured = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        methods: string[];
+        prompts: string[];
+        ledgerMarker: string | null;
+      };
+      assert.ok(captured.ledgerMarker && captured.ledgerMarker.startsWith("oe-proc-"));
+
+      const running = await store.listRunningChildProcesses();
+      assert.ok(
+        running.some(
+          (r) =>
+            r.threadId === "th-agy-fb" &&
+            r.commandName === "agy" &&
+            r.marker === captured.ledgerMarker,
+        ),
+      );
+
+      await handle.sendTurn({
+        turnId: "turn-agy-fb",
+        prompt: "Continue work",
+        executionPolicy: {
+          capabilityProfile: "business",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      const afterTurn = JSON.parse(fs.readFileSync(capturePath, "utf8")) as {
+        methods: string[];
+        prompts: string[];
+      };
+      assert.ok(afterTurn.methods.includes("session/new"));
+      assert.ok(afterTurn.prompts[0]?.includes("[Resumed conversation context]"));
+      assert.ok(afterTurn.prompts[0]?.includes("Prior decision: Ship M2"));
+      assert.ok(afterTurn.prompts[0]?.includes("Continue work"));
+    } finally {
+      await pool.close();
+      await store.close();
+    }
+  });
+
+  it("throws RESUME_FAILED and cleans up when remoteSessionId is requested without agent loadSession capability", async () => {
+    const base = makeTempDir("oe-gem-noload-");
+    const binDir = path.join(base, "bin");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const capturePath = path.join(base, "cap.json");
+    writeMockAgyBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const methods = [];
+fs.writeFileSync(capturePath, JSON.stringify(methods));
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method) {
+    methods.push(msg.method);
+    fs.writeFileSync(capturePath, JSON.stringify(methods));
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: false }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "should-not-open" }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+
+    await assert.rejects(
+      () =>
+        agyDriver.startOrResumeSession(
+          {
+            sessionId: "ps-agy-noload",
+            threadId: "th-agy-noload",
+            remoteSessionId: "prev-session-id",
+            capabilityProfile: "business",
+            environmentKind: "workspace-only",
+            cwd: scratchCwd,
+            appDataDir: base,
+            resolvedPath: binDir,
+          },
+          () => {},
+        ),
+      (err: unknown) =>
+        err instanceof Error && (err as { code?: string }).code === "RESUME_FAILED",
+    );
+
+    assert.equal(
+      fs.existsSync(path.join(base, "isolated-homes", "agy", "ps-agy-noload")),
+      false,
+    );
+    const seen = JSON.parse(fs.readFileSync(capturePath, "utf8")) as string[];
+    assert.ok(!seen.includes("session/new"));
+  });
+});

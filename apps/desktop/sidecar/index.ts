@@ -1,20 +1,130 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import readline from "node:readline";
+import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   LocalWorkspaceRuntime,
   installParentDisconnectGuards,
+  type StartLocalWorkspaceParams,
 } from "./local-runtime.ts";
-import { PairedRunner } from "./runner.ts";
-import type { SidecarCommand, SidecarOutboundMessage } from "./types.ts";
+import { ProcessLedger } from "./process-ledger.ts";
+import { FakeDriver } from "./providers/fake-driver.ts";
+import type { GeminiAcpDriver } from "./providers/gemini-acp-driver.ts";
+import { ProviderRegistry } from "./providers/registry.ts";
+import { SessionPool } from "./providers/session-pool.ts";
+import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
+import { ThreadStore } from "./store/thread-store.ts";
+import { ThreadHost } from "./thread-host.ts";
+import {
+  DESKTOP_CLI_PRESETS,
+  type DesktopCliPreset,
+  type PairedWorkspaceConfig,
+  type SidecarCommand,
+  type SidecarOutboundMessage,
+  type WorkspaceConnection,
+} from "./types.ts";
+import {
+  WorkspaceConnectionRegistry,
+  type WorkspaceConnectionRecord,
+} from "./workspace-connection.ts";
 
-function emit(message: SidecarOutboundMessage): void {
+interface LocalCredentialsPayload {
+  readonly installationId?: string | null;
+  readonly personalToken?: string | null;
+  readonly ownerEmail?: string | null;
+  readonly ownerPassword?: string | null;
+}
+
+type EmittableSidecarMessage =
+  | SidecarOutboundMessage
+  | {
+      readonly type: "response";
+      readonly id: string;
+      readonly ok: false;
+      readonly error: string;
+      readonly code?: string;
+    }
+  | {
+      readonly type: "event";
+      readonly event: "thread_subscription_revoked";
+      readonly payload: {
+        readonly threadIds: readonly string[];
+        readonly workspaceConnectionId: string;
+        readonly reason: string;
+      };
+    };
+
+function emit(message: EmittableSidecarMessage): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function toCliCommandOverrides(
+  overrides: Readonly<Record<string, string>>,
+): CliCommandOverrideMap {
+  const out: Partial<Record<DesktopCliPreset, { readonly command: string }>> = {};
+  for (const preset of DESKTOP_CLI_PRESETS) {
+    const val = overrides[preset]?.trim();
+    if (val) {
+      out[preset] = { command: val };
+    }
+  }
+  return out;
 }
 
 function logDiagnostic(message: string): void {
   process.stderr.write(`[oe-desktop-sidecar] ${message}\n`);
 }
 
+function toPublicConnection(conn: WorkspaceConnectionRecord): WorkspaceConnection {
+  return {
+    id: conn.id,
+    kind: conn.kind,
+    name: conn.name,
+    baseUrl: conn.baseUrl,
+    installationId: conn.installationId,
+    memberId: conn.memberId,
+    memberRole: conn.memberRole,
+    generation: conn.generation,
+    status: conn.status,
+    updatedAt: conn.updatedAt,
+  };
+}
+
+function toPairedConnection(ws: PairedWorkspaceConfig): WorkspaceConnection {
+  return {
+    id: ws.id,
+    kind: "paired",
+    name: ws.name,
+    baseUrl: ws.baseUrl.replace(/\/+$/, ""),
+    installationId: ws.id,
+    memberId: "paired-member",
+    memberRole: "owner",
+    generation: 1,
+    status: "connected",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
 async function main(): Promise<void> {
+  let store: ThreadStore | null = null;
+  let ledger: ProcessLedger | null = null;
+  let connectionRegistry: WorkspaceConnectionRegistry | null = null;
+  let gateway: SemanticMcpGateway | null = null;
+  let sessionPool: SessionPool | null = null;
+  let providerRegistry: ProviderRegistry | null = null;
+  let threadHost: ThreadHost | null = null;
+  let unsubscribeRevocation: (() => void) | null = null;
+  let resolvedPath = process.env["PATH"] ?? "";
+  let providerOverrides: Record<string, string> = {};
+  const knownWorkspaceIds = new Set<string>();
+
+  const requireHost = (): ThreadHost => {
+    if (!threadHost) {
+      throw new Error("Sidecar is not initialized; call initialize first");
+    }
+    return threadHost;
+  };
+
   const runner = new PairedRunner({
     hooks: {
       onInvalidation(workspaceId, hint) {
@@ -55,12 +165,35 @@ async function main(): Promise<void> {
     onDiagnostic: logDiagnostic,
   });
 
+  const closeThreadRuntime = async (): Promise<void> => {
+    unsubscribeRevocation?.();
+    unsubscribeRevocation = null;
+    localRuntime.setProcessLedger(undefined);
+    runner.setVerifyDeviceGrant(() => false);
+    runner.setGateway(undefined);
+    runner.setConnectionRegistry(undefined);
+    runner.setThreadStore(undefined);
+    runner.setProcessLedger(undefined);
+    await Promise.allSettled([threadHost ? threadHost.close() : Promise.resolve()]);
+    await Promise.allSettled([sessionPool ? sessionPool.close() : Promise.resolve()]);
+    await Promise.allSettled([gateway ? gateway.close() : Promise.resolve()]);
+    await Promise.allSettled([store ? store.close() : Promise.resolve()]);
+    sessionPool = null;
+    gateway = null;
+    threadHost = null;
+    store = null;
+    connectionRegistry = null;
+    providerRegistry = null;
+    ledger = null;
+  };
+
   let shutdownPromise: Promise<void> | null = null;
   const shutdownAll = (graceMs = 3_000): Promise<void> => {
     if (shutdownPromise) return shutdownPromise;
     shutdownPromise = Promise.allSettled([
       localRuntime.stop(graceMs),
       runner.close(),
+      closeThreadRuntime(),
     ]).then(() => {});
     return shutdownPromise;
   };
@@ -69,12 +202,72 @@ async function main(): Promise<void> {
     onShutdown: () => shutdownAll(3_000),
   });
 
+  process.on("unhandledRejection", (reason) => {
+    logDiagnostic(
+      `Unhandled rejection (non-fatal): ${
+        reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)
+      }`,
+    );
+  });
+
   const rl = readline.createInterface({
     input: process.stdin,
     crlfDelay: Infinity,
   });
 
-  emit({ type: "ready", pid: process.pid });
+  const fakeDriverEnabled =
+    process.env["OWNEVERYTHING_PACKAGED"] !== "1" &&
+    (process.env["OWNEVERYTHING_ENABLE_FAKE_DRIVER"] === "1" ||
+      Boolean(process.env["NODE_TEST_CONTEXT"]));
+
+  emit({
+    type: "ready",
+    protocolVersion: 1,
+    pid: process.pid,
+    capabilities: [
+      "threads",
+      "sqlite",
+      ...(fakeDriverEnabled ? ["fake-driver"] : []),
+      "semantic-gateway",
+      "codex",
+      "agy",
+    ],
+  });
+
+  const syncConnections = async (
+    workspaces: readonly PairedWorkspaceConfig[],
+  ): Promise<void> => {
+    knownWorkspaceIds.clear();
+    for (const ws of workspaces) {
+      knownWorkspaceIds.add(ws.id);
+    }
+    if (connectionRegistry) {
+      await connectionRegistry.syncPairedWorkspaces(
+        workspaces.map((ws) => ({
+          id: ws.id,
+          name: ws.name,
+          baseUrl: ws.baseUrl,
+          token: ws.token,
+        })),
+      );
+      return;
+    }
+    if (store) {
+      for (const ws of workspaces) {
+        await store.upsertConnection(toPairedConnection(ws));
+      }
+    }
+  };
+
+  const listPublicConnections = async (): Promise<WorkspaceConnection[]> => {
+    if (connectionRegistry) {
+      return connectionRegistry.listConnections().map(toPublicConnection);
+    }
+    if (store) {
+      return store.listConnections();
+    }
+    return [];
+  };
 
   const handleLine = async (line: string) => {
     const trimmed = line.trim();
@@ -92,18 +285,706 @@ async function main(): Promise<void> {
     }
 
     const cmdId = cmd.id;
+    const method = cmd.method as string;
     try {
-      switch (cmd.method) {
+      switch (method) {
+        case "initialize": {
+          const p = (cmd as Extract<SidecarCommand, { method: "initialize" }>)
+            .params as Extract<SidecarCommand, { method: "initialize" }>["params"] & {
+            readonly localCredentials?: LocalCredentialsPayload;
+          };
+          if (!p || typeof p.appDataDir !== "string" || !p.appDataDir.trim()) {
+            throw new Error("initialize requires appDataDir");
+          }
+          if (p.protocolVersion !== 1) {
+            throw new Error(
+              `Unsupported protocolVersion: ${String(p.protocolVersion)}`,
+            );
+          }
+          const appDataDir = path.resolve(p.appDataDir);
+          resolvedPath = p.resolvedPath ?? process.env["PATH"] ?? "";
+          providerOverrides = { ...(p.providerOverrides ?? {}) };
+
+          await closeThreadRuntime();
+
+          store = await ThreadStore.open({
+            dbPath: path.join(appDataDir, "threads.db"),
+            blobsDir: path.join(appDataDir, "blobs"),
+          });
+          ledger = new ProcessLedger(store);
+          await ledger.reapOrphanedChildren();
+          localRuntime.setProcessLedger(ledger);
+
+          connectionRegistry = new WorkspaceConnectionRegistry({ store });
+          await connectionRegistry.hydrateFromStore();
+          const activeStore = store;
+          unsubscribeRevocation = connectionRegistry.onRevocation((ev) => {
+            void activeStore
+              .listThreads({ workspaceConnectionId: ev.workspaceConnectionId })
+              .then((threads) => {
+                const threadIds = threads.map((t) => t.id);
+                if (threadIds.length > 0) {
+                  emit({
+                    type: "event",
+                    event: "thread_subscription_revoked",
+                    payload: {
+                      threadIds,
+                      workspaceConnectionId: ev.workspaceConnectionId,
+                      reason: ev.reason,
+                    },
+                  });
+                }
+              })
+              .catch(() => {});
+          });
+
+          gateway = new SemanticMcpGateway({
+            registry: connectionRegistry,
+            store,
+            hooks: {
+              onThreadEvent(payload) {
+                emit({
+                  type: "event",
+                  event: "thread_event",
+                  payload,
+                });
+              },
+              onDiagnostic(message) {
+                logDiagnostic(message);
+              },
+            },
+          });
+          await gateway.start();
+
+          runner.setProcessLedger(ledger);
+          runner.setThreadStore(store);
+          runner.setGateway(gateway);
+          runner.setConnectionRegistry(connectionRegistry);
+          runner.setCliCommands(toCliCommandOverrides(providerOverrides));
+          runner.setVerifyDeviceGrant(async (req) => {
+            if (!store || !connectionRegistry) return false;
+            const conn = connectionRegistry.getConnection(req.workspaceId);
+            if (!conn || conn.status !== "connected" || !conn.memberId) {
+              return false;
+            }
+            const primary = await store.getActiveDeviceExecutionGrant({
+              workspaceId: conn.installationId || conn.id,
+              memberId: conn.memberId,
+              scheduleId: req.scheduleId,
+              commandIdentity: req.commandIdentity,
+              workingDir: req.workingDir,
+              configVersion: req.configVersion,
+            });
+            if (primary && primary.status === "active") {
+              return true;
+            }
+            if (conn.installationId && conn.installationId !== conn.id) {
+              const byConnId = await store.getActiveDeviceExecutionGrant({
+                workspaceId: conn.id,
+                memberId: conn.memberId,
+                scheduleId: req.scheduleId,
+                commandIdentity: req.commandIdentity,
+                workingDir: req.workingDir,
+                configVersion: req.configVersion,
+              });
+              return Boolean(byConnId && byConnId.status === "active");
+            }
+            return false;
+          });
+          await runner.hydratePausedCheckpointsFromStore();
+
+          sessionPool = new SessionPool({
+            processLedger: ledger,
+            onEvict: (ev) => {
+              gateway?.revokeSession(ev.sessionId);
+            },
+          });
+
+          providerRegistry = new ProviderRegistry({
+            processLedger: ledger,
+            sessionPool,
+            ...(fakeDriverEnabled ? { includeFakeDriver: true } : {}),
+          });
+
+          threadHost = new ThreadHost({
+            store,
+            appDataDir,
+            drivers: providerRegistry.getDriversMap(),
+            connectionRegistry,
+            gateway,
+            sessionPool,
+            grantedFolders: p.grantedFolders ?? [],
+            resolvedPath,
+            providerOverrides,
+            clampCallerPolicy: true,
+            hooks: {
+              onStreamDelta(payload) {
+                emit({
+                  type: "event",
+                  event: "stream_delta",
+                  payload,
+                });
+              },
+              onThreadEvent(payload) {
+                emit({
+                  type: "event",
+                  event: "thread_event",
+                  payload,
+                });
+              },
+              onThreadSubscriptionsRevoked(threadIds, workspaceConnectionId) {
+                emit({
+                  type: "event",
+                  event: "thread_subscription_revoked",
+                  payload: {
+                    threadIds,
+                    ...(workspaceConnectionId !== undefined
+                      ? { workspaceConnectionId }
+                      : {}),
+                  },
+                });
+              },
+              onActiveTurnsChanged(activeTurnsCount) {
+                emit({
+                  type: "event",
+                  event: "active_turns",
+                  payload: { activeTurnsCount, count: activeTurnsCount },
+                });
+              },
+              onDiagnostic(message) {
+                logDiagnostic(message);
+              },
+            },
+          });
+
+          if (p.workspaces || p.grantedFolders) {
+            const workspaces = p.workspaces ?? [];
+            const grantedFolders = p.grantedFolders ?? [];
+            await syncConnections(workspaces);
+            await runner.syncWorkspaces(workspaces, grantedFolders);
+          }
+
+          const localStatus = localRuntime.getStatus();
+          if (localStatus.running && localStatus.origin && connectionRegistry) {
+            await connectionRegistry.connectLocal({
+              baseUrl: localStatus.origin,
+              name: "Local Mode",
+              installationId: p.localCredentials?.installationId ?? null,
+              personalToken: p.localCredentials?.personalToken ?? null,
+              ownerEmail: p.localCredentials?.ownerEmail ?? null,
+              ownerPassword: p.localCredentials?.ownerPassword ?? null,
+            });
+          }
+
+          await threadHost.reconcileOnBoot();
+
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: {
+              ok: true,
+              protocolVersion: 1,
+              gatewayPort: gateway.port,
+            },
+          });
+          break;
+        }
+        case "system_wake": {
+          if (connectionRegistry) {
+            const conns = connectionRegistry.listConnections();
+            await Promise.allSettled(
+              conns.map((c) => connectionRegistry!.refreshConnection(c.id)),
+            );
+          }
+          for (const wsId of knownWorkspaceIds) {
+            await runner.wakeWorkspace(wsId).catch((err) => {
+              logDiagnostic(
+                `Wake workspace ${wsId} failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }
+          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
+          break;
+        }
+        case "provider.list": {
+          const providers = threadHost
+            ? threadHost.listDrivers()
+            : providerRegistry
+              ? providerRegistry.listCapabilities()
+              : [new FakeDriver().capabilities];
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { providers },
+          });
+          break;
+        }
+        case "provider.probe": {
+          const params = (cmd.params ?? {}) as { readonly providerId?: string };
+          const reg = providerRegistry ?? new ProviderRegistry();
+          if (params.providerId) {
+            const driver = reg.getDriver(params.providerId);
+            if (!driver) {
+              throw new Error(`Unknown provider driver: ${params.providerId}`);
+            }
+            const health = {
+              ...(await driver.probe(
+                resolvedPath,
+                providerOverrides[params.providerId],
+              )),
+              overridePath: providerOverrides[params.providerId] ?? null,
+            };
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: {
+                probes: { [driver.capabilities.id]: health },
+                providers: [{ capabilities: driver.capabilities, health }],
+                overrides: { ...providerOverrides },
+              },
+            });
+          } else {
+            const rawProbes = await reg.probeAll(resolvedPath, providerOverrides);
+            const probes = Object.fromEntries(
+              Object.entries(rawProbes).map(([id, h]) => [
+                id,
+                { ...h, overridePath: providerOverrides[id] ?? null },
+              ]),
+            );
+            const providers = reg.listDrivers().map((d) => ({
+              capabilities: d.capabilities,
+              health: probes[d.capabilities.id]!,
+            }));
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { probes, providers, overrides: { ...providerOverrides } },
+            });
+          }
+          break;
+        }
+        case "provider.usage": {
+          const params = (cmd.params ?? {}) as { readonly providerId?: string };
+          const providerId = params.providerId?.trim() || "agy";
+          const reg = providerRegistry ?? new ProviderRegistry();
+          if (providerId === "agy") {
+            const agyDriver = reg.getDriver("agy") as GeminiAcpDriver | undefined;
+            if (!agyDriver) {
+              throw new Error("Driver 'agy' is not registered");
+            }
+            try {
+              const report = await agyDriver.probeUsage(
+                resolvedPath,
+                providerOverrides["agy"],
+              );
+              emit({
+                type: "response",
+                id: cmdId,
+                ok: true,
+                result: { providerId: "agy", report, error: null },
+              });
+            } catch (err) {
+              emit({
+                type: "response",
+                id: cmdId,
+                ok: true,
+                result: {
+                  providerId: "agy",
+                  report: null,
+                  error: err instanceof Error ? err.message : String(err),
+                },
+              });
+            }
+          } else if (providerId === "codex") {
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { providerId: "codex", report: null, error: null },
+            });
+          } else {
+            throw new Error(`Usage probe not supported for provider '${providerId}'`);
+          }
+          break;
+        }
+        case "connection.list": {
+          const connections = await listPublicConnections();
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { connections },
+          });
+          break;
+        }
+        case "connection.refresh": {
+          const params = (cmd.params ?? {}) as { readonly connectionId?: string };
+          if (connectionRegistry) {
+            if (params.connectionId) {
+              await connectionRegistry.refreshConnection(params.connectionId);
+            } else {
+              const conns = connectionRegistry.listConnections();
+              await Promise.allSettled(
+                conns.map((c) => connectionRegistry!.refreshConnection(c.id)),
+              );
+            }
+          }
+          const connections = await listPublicConnections();
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { connections },
+          });
+          break;
+        }
+        case "thread.list": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.list" }>;
+          const threads = await host.listThreads(c.params ?? {});
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { threads },
+          });
+          break;
+        }
+        case "thread.get": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.get" }>;
+          const snapshot = await host.getThreadSnapshot(c.params.threadId);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { snapshot },
+          });
+          break;
+        }
+        case "thread.create": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.create" }>;
+          const created = await host.createThread(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: created,
+          });
+          break;
+        }
+        case "thread.archive": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.archive" }>;
+          const result = await host.archiveThread(
+            c.params.threadId,
+            c.params.archived,
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.sendTurn": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.sendTurn" }>;
+          const result = await host.sendTurn(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.interrupt": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.interrupt" }>;
+          const result = await host.interrupt(c.params.threadId);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.subscribe": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.subscribe" }>;
+          const result = await host.subscribe(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.unsubscribe": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.unsubscribe" }>;
+          const result = await host.unsubscribe(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.enqueueFollowUp": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.enqueueFollowUp" }
+          >;
+          const result = await host.enqueueFollowUp(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.editQueuedInput":
+        case "thread.queued.edit": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.editQueuedInput" }
+          >;
+          const result = await host.editQueuedInput(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.reorderQueuedInput":
+        case "thread.queued.reorder": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.reorderQueuedInput" }
+          >;
+          const result = await host.reorderQueuedInput(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.cancelQueuedInput":
+        case "thread.queued.cancel": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.cancelQueuedInput" }
+          >;
+          const result = await host.cancelQueuedInput(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.resolveInteraction":
+        case "thread.interaction.resolve": {
+          const host = requireHost();
+          const rawParams = (cmd.params ?? {}) as {
+            readonly threadId: string;
+            readonly interactionId: string;
+            readonly decision: "approve" | "reject" | "deny" | "answer";
+            readonly input?: Record<string, unknown>;
+            readonly note?: string;
+          };
+          const normalizedDecision: "approve" | "reject" | "answer" =
+            rawParams.decision === "deny" ? "reject" : rawParams.decision;
+          const result = await host.resolveInteraction({
+            ...rawParams,
+            decision: normalizedDecision,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "deviceGrant.list": {
+          if (!store) {
+            throw new Error("Sidecar is not initialized; call initialize first");
+          }
+          const params = (cmd.params ?? {}) as { readonly workspaceId?: string };
+          const grants = await store.listDeviceExecutionGrants(
+            params.workspaceId,
+          );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { grants },
+          });
+          break;
+        }
+        case "deviceGrant.grant": {
+          if (!store) {
+            throw new Error("Sidecar is not initialized; call initialize first");
+          }
+          const params = (cmd.params ?? {}) as {
+            readonly id?: string;
+            readonly workspaceId: string;
+            readonly memberId?: string;
+            readonly scheduleId: string;
+            readonly commandIdentity: string;
+            readonly workingDir: string;
+            readonly configVersion: string;
+          };
+          const conn = connectionRegistry?.getConnection(params.workspaceId);
+          const resolvedMemberId =
+            params.memberId?.trim() || conn?.memberId || "";
+          if (!resolvedMemberId) {
+            throw new Error(
+              `Cannot create device grant: memberId could not be resolved for workspace "${params.workspaceId}"`,
+            );
+          }
+          const grant = await store.upsertDeviceExecutionGrant({
+            id: params.id?.trim() || `dg-${randomUUID()}`,
+            workspaceId: params.workspaceId,
+            memberId: resolvedMemberId,
+            scheduleId: params.scheduleId,
+            commandIdentity: params.commandIdentity,
+            workingDir: params.workingDir,
+            configVersion: params.configVersion,
+            status: "active",
+            grantedAt: new Date().toISOString(),
+            invalidatedAt: null,
+          });
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { grant },
+          });
+          break;
+        }
+        case "deviceGrant.revoke": {
+          if (!store) {
+            throw new Error("Sidecar is not initialized; call initialize first");
+          }
+          const params = (cmd.params ?? {}) as {
+            readonly grantId?: string;
+            readonly id?: string;
+            readonly workspaceId?: string;
+            readonly scheduleId?: string;
+          };
+          const grantId = params.grantId?.trim() || params.id?.trim();
+          if (grantId) {
+            await store.revokeDeviceExecutionGrant(grantId);
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { ok: true },
+            });
+            break;
+          }
+          if (params.workspaceId && params.scheduleId) {
+            const inv = await store.invalidateDeviceExecutionGrants(
+              params.workspaceId,
+              params.scheduleId,
+            );
+            emit({
+              type: "response",
+              id: cmdId,
+              ok: true,
+              result: { ok: true, invalidated: inv.invalidated },
+            });
+            break;
+          }
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result: { ok: true },
+          });
+          break;
+        }
+        case "thread.setDraft": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.setDraft" }>;
+          const result = await host.setDraft(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.markRead": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.markRead" }>;
+          const result = await host.markRead(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
         case "sync_workspaces": {
+          const c = cmd as Extract<SidecarCommand, { method: "sync_workspaces" }>;
+          await syncConnections(c.params.workspaces);
+          threadHost?.setGrantedFolders(c.params.grantedFolders);
           await runner.syncWorkspaces(
-            cmd.params.workspaces,
-            cmd.params.grantedFolders,
+            c.params.workspaces,
+            c.params.grantedFolders,
           );
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
         case "set_granted_folders": {
-          runner.setGrantedFolders(cmd.params.grantedFolders);
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "set_granted_folders" }
+          >;
+          threadHost?.setGrantedFolders(c.params.grantedFolders);
+          runner.setGrantedFolders(c.params.grantedFolders);
+          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
+          break;
+        }
+        case "set_provider_overrides": {
+          const p = (cmd.params ?? {}) as {
+            readonly providerOverrides?: Record<string, string>;
+            readonly resolvedPath?: string;
+          };
+          if (typeof p.resolvedPath === "string") {
+            resolvedPath = p.resolvedPath;
+          }
+          if (p.providerOverrides && typeof p.providerOverrides === "object") {
+            providerOverrides = { ...p.providerOverrides };
+          }
+          threadHost?.setBinaryResolution(resolvedPath, providerOverrides);
+          runner.setCliCommands(toCliCommandOverrides(providerOverrides));
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -113,42 +994,112 @@ async function main(): Promise<void> {
           break;
         }
         case "list_approvals": {
-          const result = await runner.listApprovals(cmd.params.workspaceId);
+          const c = cmd as Extract<SidecarCommand, { method: "list_approvals" }>;
+          const result = await runner.listApprovals(c.params.workspaceId);
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }
         case "resolve_approval": {
-          const result = await runner.resolveApproval(cmd.params);
+          const c = cmd as Extract<SidecarCommand, { method: "resolve_approval" }>;
+          const result = await runner.resolveApproval(c.params);
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }
         case "list_automations": {
-          const result = await runner.listAutomations(cmd.params.workspaceId);
+          const c = cmd as Extract<SidecarCommand, { method: "list_automations" }>;
+          const result = await runner.listAutomations(c.params.workspaceId);
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }
         case "list_runs": {
-          const result = await runner.listRuns(cmd.params.workspaceId);
+          const c = cmd as Extract<SidecarCommand, { method: "list_runs" }>;
+          const result = await runner.listRuns(c.params.workspaceId);
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }
         case "wake_workspace": {
-          await runner.wakeWorkspace(cmd.params.workspaceId);
+          const c = cmd as Extract<SidecarCommand, { method: "wake_workspace" }>;
+          await runner.wakeWorkspace(c.params.workspaceId);
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
         case "start_local_workspace": {
-          const status = await localRuntime.start(cmd.params);
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "start_local_workspace" }
+          >;
+          const p = c.params as StartLocalWorkspaceParams & {
+            readonly localCredentials?: LocalCredentialsPayload;
+          };
+          const status = await localRuntime.start(p);
+          let bootstrappedLocalCredentials:
+            | {
+                readonly installationId: string;
+                readonly personalToken: string;
+                readonly ownerEmail: string;
+                readonly ownerPassword: string;
+              }
+            | undefined;
+
+          if (status.running && status.origin) {
+            if (connectionRegistry) {
+              await connectionRegistry.connectLocal({
+                baseUrl: status.origin,
+                name: "Local Mode",
+                authSecret: p.authSecret,
+                installationId: p.localCredentials?.installationId ?? null,
+                personalToken: p.localCredentials?.personalToken ?? null,
+                ownerEmail: p.localCredentials?.ownerEmail ?? null,
+                ownerPassword: p.localCredentials?.ownerPassword ?? null,
+                onPersistCredentials: (creds) => {
+                  bootstrappedLocalCredentials = creds;
+                },
+              });
+            } else if (store) {
+              await store.upsertConnection({
+                id: "local",
+                kind: "local",
+                name: "Local Mode",
+                baseUrl: status.origin,
+                installationId: "local",
+                memberId: "local-owner",
+                memberRole: "owner",
+                generation: 1,
+                status: "connected",
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
           emit({
             type: "response",
             id: cmdId,
             ok: true,
-            result: { ok: true, ...status },
+            result: {
+              ok: true,
+              ...status,
+              ...(bootstrappedLocalCredentials
+                ? { bootstrappedLocalCredentials }
+                : {}),
+            },
           });
           break;
         }
         case "stop_local_workspace": {
           await localRuntime.stop();
+          await sessionPool?.evictByConnection("local").catch(() => {});
+          gateway?.revokeConnectionSessions("local");
+          if (connectionRegistry) {
+            await connectionRegistry.markOffline("local");
+          } else if (store) {
+            const existingLocal = await store.getConnection("local");
+            if (existingLocal) {
+              await store.upsertConnection({
+                ...existingLocal,
+                status: "offline",
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          }
           emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
@@ -158,8 +1109,12 @@ async function main(): Promise<void> {
           break;
         }
         case "migrate_local_to_cloud": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "migrate_local_to_cloud" }
+          >;
           const { migrateLocalToCloud } = await import("./cloud-migration.ts");
-          const result = await migrateLocalToCloud(cmd.params, {
+          const result = await migrateLocalToCloud(c.params, {
             stopLocalRuntime: () => localRuntime.stop(),
             onProgress(step, message) {
               emit({
@@ -189,11 +1144,18 @@ async function main(): Promise<void> {
         }
       }
     } catch (err) {
+      const code =
+        err &&
+        typeof err === "object" &&
+        typeof (err as { code?: unknown }).code === "string"
+          ? (err as { code: string }).code
+          : undefined;
       emit({
         type: "response",
         id: cmdId,
         ok: false,
         error: err instanceof Error ? err.message : "Sidecar command failed",
+        ...(code ? { code } : {}),
       });
     }
   };

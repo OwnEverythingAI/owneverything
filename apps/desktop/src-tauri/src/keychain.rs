@@ -10,12 +10,23 @@ const SERVICE_NAME: &str = "com.owneverything.desktop";
 pub const LOCAL_PG17_PASSWORD_KEY: &str = "local:pg17:password";
 pub const LOCAL_AUTH_SECRET_KEY: &str = "local:auth_secret";
 pub const LOCAL_AGENT_ENCRYPTION_KEY: &str = "local:agent_encryption_key";
+#[allow(dead_code)]
+pub const LOCAL_INSTALLATION_ID_KEY: &str = "local:installation_id";
+#[allow(dead_code)]
+pub const LOCAL_PERSONAL_TOKEN_KEY: &str = "local:personal_token";
+#[allow(dead_code)]
+pub const LOCAL_OWNER_EMAIL_KEY: &str = "local:owner_email";
+#[allow(dead_code)]
+pub const LOCAL_OWNER_PASSWORD_KEY: &str = "local:owner_password";
 
 pub fn validate_paired_workspace_id(workspace_id: &str) -> Result<(), String> {
     if workspace_id.is_empty() || workspace_id.len() > 128 {
         return Err("Workspace ID must be 1..=128 characters".to_string());
     }
-    if workspace_id.starts_with("local:") || workspace_id.starts_with("paired:") {
+    if workspace_id.starts_with("local:")
+        || workspace_id.starts_with("paired:")
+        || workspace_id.starts_with("byok:")
+    {
         return Err("Workspace ID uses a reserved Keychain namespace prefix".to_string());
     }
     if !workspace_id
@@ -32,6 +43,40 @@ pub fn validate_paired_workspace_id(workspace_id: &str) -> Result<(), String> {
 pub fn paired_token_key(workspace_id: &str) -> Result<String, String> {
     validate_paired_workspace_id(workspace_id)?;
     Ok(format!("paired:{workspace_id}:token"))
+}
+
+#[allow(dead_code)]
+pub fn validate_byok_provider_id(provider_id: &str) -> Result<&str, String> {
+    if provider_id.is_empty() || provider_id.len() > 64 {
+        return Err("BYOK provider ID must be 1..=64 characters".to_string());
+    }
+    if provider_id.contains(':')
+        || provider_id.contains('/')
+        || provider_id.contains('\\')
+        || provider_id.contains("..")
+    {
+        return Err("BYOK provider ID contains forbidden path or namespace characters".to_string());
+    }
+    let bytes = provider_id.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return Err("BYOK provider ID must start with a lowercase ASCII letter".to_string());
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    {
+        return Err(
+            "BYOK provider ID may only contain lowercase ASCII letters, digits, '_', or '-'"
+                .to_string(),
+        );
+    }
+    Ok(provider_id)
+}
+
+#[allow(dead_code)]
+pub fn byok_credential_key(provider_id: &str) -> Result<String, String> {
+    let valid = validate_byok_provider_id(provider_id)?;
+    Ok(format!("byok:{valid}"))
 }
 
 pub fn wipe_bytes(bytes: &mut [u8]) {
@@ -290,6 +335,148 @@ pub fn delete_paired_workspace_token(
     store.delete_token(&key)
 }
 
+fn generate_uuid_v4() -> Result<String, String> {
+    let mut bytes = random_bytes(16)?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let uuid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    );
+    wipe_bytes(&mut bytes);
+    Ok(uuid)
+}
+
+#[allow(dead_code)]
+pub fn ensure_local_installation_id(store: &dyn TokenStore) -> Result<String, String> {
+    if let Some(existing) = get_local_installation_id(store)? {
+        return Ok(existing);
+    }
+    let id = generate_uuid_v4()?;
+    store.set_token(LOCAL_INSTALLATION_ID_KEY, &id)?;
+    Ok(id)
+}
+
+#[allow(dead_code)]
+pub fn get_local_installation_id(store: &dyn TokenStore) -> Result<Option<String>, String> {
+    Ok(store
+        .get_token(LOCAL_INSTALLATION_ID_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+#[allow(dead_code)]
+pub fn set_local_personal_token(store: &dyn TokenStore, token: &str) -> Result<(), String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Local personal token must not be empty".to_string());
+    }
+    store.set_token(LOCAL_PERSONAL_TOKEN_KEY, trimmed)
+}
+
+#[allow(dead_code)]
+pub fn get_local_personal_token(store: &dyn TokenStore) -> Result<Option<String>, String> {
+    Ok(store
+        .get_token(LOCAL_PERSONAL_TOKEN_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+#[allow(dead_code)]
+pub fn delete_local_personal_token(store: &dyn TokenStore) -> Result<(), String> {
+    store.delete_token(LOCAL_PERSONAL_TOKEN_KEY)
+}
+
+#[allow(dead_code)]
+pub fn set_local_owner_email(store: &dyn TokenStore, email: &str) -> Result<(), String> {
+    let trimmed = email.trim();
+    if trimmed.is_empty() {
+        return Err("Local owner email must not be empty".to_string());
+    }
+    store.set_token(LOCAL_OWNER_EMAIL_KEY, trimmed)
+}
+
+#[allow(dead_code)]
+pub fn get_local_owner_email(store: &dyn TokenStore) -> Result<Option<String>, String> {
+    Ok(store
+        .get_token(LOCAL_OWNER_EMAIL_KEY)?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+#[allow(dead_code)]
+pub fn delete_local_owner_email(store: &dyn TokenStore) -> Result<(), String> {
+    store.delete_token(LOCAL_OWNER_EMAIL_KEY)
+}
+
+#[allow(dead_code)]
+pub fn set_local_owner_password(store: &dyn TokenStore, password: &str) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("Local owner password must not be empty".to_string());
+    }
+    store.set_token(LOCAL_OWNER_PASSWORD_KEY, password)
+}
+
+#[allow(dead_code)]
+pub fn get_local_owner_password(store: &dyn TokenStore) -> Result<Option<SecretString>, String> {
+    Ok(store
+        .get_token(LOCAL_OWNER_PASSWORD_KEY)?
+        .filter(|s| !s.is_empty())
+        .map(SecretString::new))
+}
+
+#[allow(dead_code)]
+pub fn delete_local_owner_password(store: &dyn TokenStore) -> Result<(), String> {
+    store.delete_token(LOCAL_OWNER_PASSWORD_KEY)
+}
+
+#[allow(dead_code)]
+pub fn set_byok_credential(
+    store: &dyn TokenStore,
+    provider_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return Err("BYOK credential must not be empty".to_string());
+    }
+    let key = byok_credential_key(provider_id)?;
+    store.set_token(&key, trimmed)
+}
+
+#[allow(dead_code)]
+pub fn get_byok_credential(
+    store: &dyn TokenStore,
+    provider_id: &str,
+) -> Result<Option<SecretString>, String> {
+    let key = byok_credential_key(provider_id)?;
+    Ok(store
+        .get_token(&key)?
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new))
+}
+
+#[allow(dead_code)]
+pub fn delete_byok_credential(store: &dyn TokenStore, provider_id: &str) -> Result<(), String> {
+    let key = byok_credential_key(provider_id)?;
+    store.delete_token(&key)
+}
+
 #[cfg(test)]
 pub mod test_support {
     use super::TokenStore;
@@ -332,11 +519,18 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::{
-        LOCAL_AGENT_ENCRYPTION_KEY, LOCAL_AUTH_SECRET_KEY, LOCAL_PG17_PASSWORD_KEY, SecretString,
-        TokenStore, delete_paired_workspace_token, ensure_local_secrets, get_local_secrets,
+        LOCAL_AGENT_ENCRYPTION_KEY, LOCAL_AUTH_SECRET_KEY, LOCAL_INSTALLATION_ID_KEY,
+        LOCAL_OWNER_EMAIL_KEY, LOCAL_OWNER_PASSWORD_KEY, LOCAL_PERSONAL_TOKEN_KEY,
+        LOCAL_PG17_PASSWORD_KEY, SecretString, TokenStore, byok_credential_key,
+        delete_byok_credential, delete_local_owner_email, delete_local_owner_password,
+        delete_local_personal_token, delete_paired_workspace_token, ensure_local_installation_id,
+        ensure_local_secrets, get_byok_credential, get_local_installation_id, get_local_owner_email,
+        get_local_owner_password, get_local_personal_token, get_local_secrets,
         get_paired_workspace_token, has_local_secrets, has_paired_workspace_token,
-        is_valid_agent_encryption_key, paired_token_key, set_paired_workspace_token,
-        test_support::InMemoryTokenStore, wipe_bytes,
+        is_valid_agent_encryption_key, paired_token_key, set_byok_credential,
+        set_local_owner_email, set_local_owner_password, set_local_personal_token,
+        set_paired_workspace_token, test_support::InMemoryTokenStore, validate_byok_provider_id,
+        wipe_bytes,
     };
 
     #[test]
@@ -428,8 +622,13 @@ mod tests {
             LOCAL_AGENT_ENCRYPTION_KEY,
             LOCAL_AUTH_SECRET_KEY,
             LOCAL_PG17_PASSWORD_KEY,
+            LOCAL_INSTALLATION_ID_KEY,
+            LOCAL_PERSONAL_TOKEN_KEY,
+            LOCAL_OWNER_EMAIL_KEY,
+            LOCAL_OWNER_PASSWORD_KEY,
             "local:anything",
             "paired:ws_123:token",
+            "byok:openai",
             "",
             "../evil",
             &"a".repeat(129),
@@ -448,5 +647,86 @@ mod tests {
 
         delete_paired_workspace_token(&store, "ws_123").unwrap();
         assert!(!has_paired_workspace_token(&store, "ws_123"));
+    }
+
+    #[test]
+    fn local_mode_connection_helpers_use_dedicated_keys_without_breaking_paired_validation() {
+        let store = InMemoryTokenStore::default();
+        assert_eq!(get_local_installation_id(&store).unwrap(), None);
+        let id1 = ensure_local_installation_id(&store).unwrap();
+        assert_eq!(id1.len(), 36);
+        assert_eq!(get_local_installation_id(&store).unwrap(), Some(id1.clone()));
+        assert_eq!(ensure_local_installation_id(&store).unwrap(), id1);
+        assert!(store.has_token(LOCAL_INSTALLATION_ID_KEY));
+
+        assert!(set_local_personal_token(&store, "   ").is_err());
+        set_local_personal_token(&store, "oe_user_local_abc").unwrap();
+        assert_eq!(
+            get_local_personal_token(&store).unwrap(),
+            Some("oe_user_local_abc".to_string())
+        );
+        assert_eq!(
+            store.get_token(LOCAL_PERSONAL_TOKEN_KEY).unwrap(),
+            Some("oe_user_local_abc".to_string())
+        );
+        delete_local_personal_token(&store).unwrap();
+        assert_eq!(get_local_personal_token(&store).unwrap(), None);
+
+        assert!(set_local_owner_email(&store, "  ").is_err());
+        set_local_owner_email(&store, "local@owneverything.local").unwrap();
+        assert_eq!(
+            get_local_owner_email(&store).unwrap(),
+            Some("local@owneverything.local".to_string())
+        );
+        delete_local_owner_email(&store).unwrap();
+        assert_eq!(get_local_owner_email(&store).unwrap(), None);
+
+        assert!(set_local_owner_password(&store, "").is_err());
+        set_local_owner_password(&store, "super-long-csprng-password-12345").unwrap();
+        let pw = get_local_owner_password(&store).unwrap().unwrap();
+        assert_eq!(pw.expose(), "super-long-csprng-password-12345");
+        assert_eq!(format!("{pw:?}"), "[REDACTED]");
+        delete_local_owner_password(&store).unwrap();
+        assert!(get_local_owner_password(&store).unwrap().is_none());
+    }
+
+    #[test]
+    fn byok_provider_namespace_validation_isolates_credentials() {
+        let store = InMemoryTokenStore::default();
+        assert_eq!(validate_byok_provider_id("openai").unwrap(), "openai");
+        assert_eq!(validate_byok_provider_id("anthropic-2").unwrap(), "anthropic-2");
+        assert_eq!(byok_credential_key("gemini_api").unwrap(), "byok:gemini_api");
+
+        for invalid in [
+            "",
+            "OpenAI",
+            "1provider",
+            "-provider",
+            "byok:openai",
+            "local:personal_token",
+            "paired:ws1:token",
+            "a:b",
+            "../secret",
+            "a/b",
+            "a\\b",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                validate_byok_provider_id(invalid).is_err(),
+                "expected invalid byok provider id: {invalid}"
+            );
+            assert!(byok_credential_key(invalid).is_err());
+        }
+
+        assert!(set_byok_credential(&store, "openai", "  ").is_err());
+        set_byok_credential(&store, "openai", "sk-test-12345").unwrap();
+        assert_eq!(
+            store.get_token("byok:openai").unwrap(),
+            Some("sk-test-12345".to_string())
+        );
+        let loaded = get_byok_credential(&store, "openai").unwrap().unwrap();
+        assert_eq!(loaded.expose(), "sk-test-12345");
+        delete_byok_credential(&store, "openai").unwrap();
+        assert!(get_byok_credential(&store, "openai").unwrap().is_none());
     }
 }

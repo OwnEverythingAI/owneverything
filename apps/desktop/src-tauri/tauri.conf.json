@@ -15,6 +15,7 @@
       {
         "label": "main",
         "title": "OwnEverything Desktop",
+        "useHttpsScheme": true,
         "width": 1220,
         "height": 820,
         "minWidth": 900,
@@ -22,23 +23,20 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
+      "csp": "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; base-uri 'self'; form-action 'self'; object-src 'none'"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "externalBin": [
+      "binaries/node"
+    ],
     "resources": {
       "../dist-sidecar/*.mjs": "sidecar/",
-      "resources/postgres/**/*": "postgres/",
-      "../sidecar/cloud-migration.ts": "sidecar/cloud-migration.ts",
-      "../sidecar/index.ts": "sidecar/index.ts",
-      "../sidecar/local-runtime.ts": "sidecar/local-runtime.ts",
-      "../sidecar/policy.ts": "sidecar/policy.ts",
-      "../sidecar/runner.ts": "sidecar/runner.ts",
-      "../sidecar/types.ts": "sidecar/types.ts",
-      "../sidecar/workspace-client.ts": "sidecar/workspace-client.ts",
-      "../sidecar/worktree.ts": "sidecar/worktree.ts"
+      "../dist-local-web/.output": "web/.output",
+      "../dist-local-web/.output-migrate": "web/.output-migrate",
+      "resources/postgres": "postgres"
     },
     "icon": [
       "icons/32x32.png",

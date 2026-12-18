@@ -1,0 +1,2379 @@
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parentPort, workerData } from "node:worker_threads";
+import type {
+  CapabilityProfile,
+  ExecutionPolicy,
+  ThreadAttachment,
+} from "../providers/types.ts";
+import type {
+  ChildProcessRecord,
+  DeviceExecutionGrant,
+  InteractionKind,
+  InteractionStatus,
+  MessageRole,
+  PausedCheckpointEntry,
+  ProviderSession,
+  ProviderSessionStatus,
+  QueuedInput,
+  QueuedInputStatus,
+  ThreadEvent,
+  ThreadInteraction,
+  ThreadMessage,
+  ThreadMessageContent,
+  ThreadRecord,
+  ThreadSnapshot,
+  ThreadSummary,
+  ThreadSummaryStatus,
+  ThreadTurn,
+  ThreadViewState,
+  ThreadWorkspaceBinding,
+  ToolExecution,
+  ToolExecutionStatus,
+  TurnStatus,
+  WorkspaceConnection,
+} from "../types.ts";
+
+export const BLOB_SPILL_THRESHOLD_BYTES = 32 * 1024;
+export const BLOB_PREVIEW_MAX_BYTES = 4 * 1024;
+
+interface WorkerInitData {
+  readonly dbPath: string;
+  readonly blobsDir: string;
+}
+
+interface WorkerRequest {
+  readonly id: string;
+  readonly method: string;
+  readonly params: Record<string, unknown>;
+}
+
+const DEFAULT_EXECUTION_POLICY: ExecutionPolicy = {
+  workspaceAuthority: {
+    read: "allow",
+    internal_write: "allow",
+    external_effect: "confirm",
+    destructive: "confirm",
+    admin: "confirm",
+  },
+  capabilityProfile: "business",
+};
+
+const MIGRATIONS: ReadonlyArray<{
+  readonly version: number;
+  readonly sql: string;
+}> = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS workspace_connections (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK(kind IN ('local','paired')),
+        name TEXT NOT NULL,
+        base_url TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        member_role TEXT NOT NULL,
+        generation INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS threads (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        workspace_connection_id TEXT NOT NULL,
+        archived_at TEXT,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        section TEXT NOT NULL DEFAULT 'default',
+        execution_policy_json TEXT NOT NULL,
+        environment_kind TEXT NOT NULL DEFAULT 'workspace-only',
+        environment_config_json TEXT NOT NULL DEFAULT '{}',
+        origin_kind TEXT NOT NULL DEFAULT 'user',
+        origin_ref TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_workspaces (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        workspace_connection_id TEXT NOT NULL,
+        alias TEXT NOT NULL,
+        installation_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        connection_generation INTEGER NOT NULL,
+        attached_at TEXT NOT NULL,
+        detached_at TEXT,
+        PRIMARY KEY (thread_id, workspace_connection_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_sessions (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        provider_version TEXT,
+        remote_session_id TEXT,
+        model TEXT,
+        effort TEXT,
+        config_generation INTEGER NOT NULL,
+        environment_kind TEXT NOT NULL,
+        cwd TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('active','idle','suspended','closed','broken')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        provider_session_id TEXT REFERENCES provider_sessions(id),
+        turn_seq INTEGER NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('accepted','running','waiting_interaction','completed','interrupted','failed','unknown_outcome')),
+        principal_kind TEXT NOT NULL,
+        trigger_kind TEXT NOT NULL,
+        error_code TEXT,
+        error_message TEXT,
+        rate_limit_reset_at TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+        role TEXT NOT NULL CHECK(role IN ('user','assistant','system','tool_summary')),
+        content_json TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        blob_path TEXT,
+        seq INTEGER NOT NULL,
+        finalized INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_events (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        event_id TEXT NOT NULL UNIQUE,
+        turn_id TEXT,
+        provider_session_id TEXT,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (thread_id, seq)
+      );
+
+      CREATE TABLE IF NOT EXISTS interactions (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT REFERENCES turns(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL CHECK(kind IN ('provider_permission','desktop_confirmation','user_question','workspace_approval_link')),
+        status TEXT NOT NULL CHECK(status IN ('pending','resolved','expired','cancelled')),
+        title TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        resolution_json TEXT,
+        created_at TEXT NOT NULL,
+        resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS queued_inputs (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        model_override TEXT,
+        status TEXT NOT NULL CHECK(status IN ('queued','dispatched','cancelled')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS tool_executions (
+        id TEXT PRIMARY KEY,
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        turn_id TEXT NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+        workspace_connection_id TEXT NOT NULL,
+        canonical_action TEXT NOT NULL,
+        via_tool TEXT NOT NULL,
+        risk_tier TEXT NOT NULL,
+        retry_key TEXT NOT NULL UNIQUE,
+        input_summary_json TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('intent_logged','confirmed','denied','dispatched','succeeded','failed','unknown_outcome','pending_approval')),
+        receipt_json TEXT,
+        error_message TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_records (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        workspace_id TEXT NOT NULL,
+        module TEXT NOT NULL,
+        entity TEXT NOT NULL,
+        record_id TEXT NOT NULL,
+        label TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (thread_id, workspace_id, module, entity, record_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS thread_view_state (
+        thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+        draft_text TEXT NOT NULL DEFAULT '',
+        last_read_seq INTEGER NOT NULL DEFAULT 0,
+        scroll_offset INTEGER NOT NULL DEFAULT 0,
+        context_rail_open INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS child_processes (
+        pid INTEGER NOT NULL,
+        pgid INTEGER,
+        started_at_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        thread_id TEXT,
+        status TEXT NOT NULL CHECK(status IN ('running','exited','reaped')),
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (pid, started_at_ms)
+      );
+
+      CREATE TABLE IF NOT EXISTS device_execution_grants (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        member_id TEXT NOT NULL,
+        schedule_id TEXT NOT NULL,
+        command_identity TEXT NOT NULL,
+        working_dir TEXT NOT NULL,
+        config_version TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('active','invalidated','revoked')),
+        granted_at TEXT NOT NULL,
+        invalidated_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS paused_checkpoints (
+        approval_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        expected_version INTEGER NOT NULL,
+        schedule_id TEXT NOT NULL,
+        schedule_run_id TEXT NOT NULL,
+        lease_token TEXT NOT NULL,
+        wake_agent_id TEXT,
+        thread_id TEXT,
+        checkpoint_json TEXT NOT NULL,
+        prior_outputs_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_threads_workspace_updated
+        ON threads(workspace_connection_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_provider_sessions_thread_status
+        ON provider_sessions(thread_id, status);
+      CREATE INDEX IF NOT EXISTS idx_turns_thread_seq
+        ON turns(thread_id, turn_seq);
+      CREATE INDEX IF NOT EXISTS idx_turns_status
+        ON turns(status);
+      CREATE INDEX IF NOT EXISTS idx_messages_thread_seq
+        ON messages(thread_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_interactions_thread_status
+        ON interactions(thread_id, status);
+      CREATE INDEX IF NOT EXISTS idx_queued_inputs_thread_status_pos
+        ON queued_inputs(thread_id, status, position);
+      CREATE INDEX IF NOT EXISTS idx_tool_executions_turn
+        ON tool_executions(turn_id, status);
+      CREATE INDEX IF NOT EXISTS idx_child_processes_status
+        ON child_processes(status);
+      CREATE INDEX IF NOT EXISTS idx_device_grants_lookup
+        ON device_execution_grants(workspace_id, member_id, schedule_id, status);
+    `,
+  },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE tool_executions ADD COLUMN args_hash TEXT;
+      ALTER TABLE child_processes ADD COLUMN command_name TEXT;
+      ALTER TABLE child_processes ADD COLUMN marker TEXT;
+    `,
+  },
+  {
+    version: 3,
+    sql: `
+      ALTER TABLE provider_sessions ADD COLUMN capability_profile TEXT;
+    `,
+  },
+];
+
+function ensureSecureDir(dirPath: string): void {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(dirPath, 0o700);
+    } catch {
+      // ignore if unsupported
+    }
+  }
+}
+
+function enforceSecureFileMode(filePath: string): void {
+  if (process.platform === "win32") return;
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // ignore if file disappeared concurrently
+    }
+  }
+}
+
+function enforceDbFilePermissions(dbPath: string): void {
+  enforceSecureFileMode(dbPath);
+  enforceSecureFileMode(`${dbPath}-wal`);
+  enforceSecureFileMode(`${dbPath}-shm`);
+}
+
+function truncateUtf8(input: string, maxBytes: number): string {
+  const buf = Buffer.from(input, "utf8");
+  if (buf.length <= maxBytes) return input;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function spillTextToBlob(
+  blobsDir: string,
+  text: string,
+): {
+  readonly spilled: boolean;
+  readonly blobPath: string | null;
+  readonly byteLen: number;
+  readonly preview: string;
+} {
+  const byteLen = Buffer.byteLength(text, "utf8");
+  if (byteLen <= BLOB_SPILL_THRESHOLD_BYTES) {
+    return {
+      spilled: false,
+      blobPath: null,
+      byteLen,
+      preview: text,
+    };
+  }
+  ensureSecureDir(blobsDir);
+  const hash = createHash("sha256").update(text, "utf8").digest("hex");
+  const blobPath = path.join(blobsDir, `${hash}.txt`);
+  if (!fs.existsSync(blobPath)) {
+    fs.writeFileSync(blobPath, text, { encoding: "utf8", mode: 0o600 });
+  }
+  enforceSecureFileMode(blobPath);
+  return {
+    spilled: true,
+    blobPath,
+    byteLen,
+    preview: truncateUtf8(text, BLOB_PREVIEW_MAX_BYTES),
+  };
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+function mapProviderSession(row: Record<string, unknown>): ProviderSession {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    providerId: String(row["provider_id"]),
+    providerVersion:
+      row["provider_version"] != null ? String(row["provider_version"]) : null,
+    remoteSessionId:
+      row["remote_session_id"] != null ? String(row["remote_session_id"]) : null,
+    model: row["model"] != null ? String(row["model"]) : null,
+    effort: row["effort"] != null ? String(row["effort"]) : null,
+    configGeneration: Number(row["config_generation"]),
+    capabilityProfile:
+      row["capability_profile"] != null
+        ? (String(row["capability_profile"]) as CapabilityProfile)
+        : null,
+    environmentKind: String(row["environment_kind"]) as ProviderSession["environmentKind"],
+    cwd: String(row["cwd"]),
+    status: String(row["status"]) as ProviderSessionStatus,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapTurn(row: Record<string, unknown>): ThreadTurn {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    providerSessionId:
+      row["provider_session_id"] != null
+        ? String(row["provider_session_id"])
+        : null,
+    turnSeq: Number(row["turn_seq"]),
+    status: String(row["status"]) as TurnStatus,
+    principalKind: String(row["principal_kind"]),
+    triggerKind: String(row["trigger_kind"]),
+    errorCode: row["error_code"] != null ? String(row["error_code"]) : null,
+    errorMessage:
+      row["error_message"] != null ? String(row["error_message"]) : null,
+    rateLimitResetAt:
+      row["rate_limit_reset_at"] != null
+        ? String(row["rate_limit_reset_at"])
+        : null,
+    startedAt: String(row["started_at"]),
+    finishedAt: row["finished_at"] != null ? String(row["finished_at"]) : null,
+  };
+}
+
+function mapMessage(row: Record<string, unknown>): ThreadMessage {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    turnId: row["turn_id"] != null ? String(row["turn_id"]) : null,
+    role: String(row["role"]) as MessageRole,
+    content: safeJsonParse<ThreadMessageContent>(
+      String(row["content_json"]),
+      { text: "" },
+    ),
+    attachments: safeJsonParse<ThreadAttachment[]>(
+      String(row["attachments_json"]),
+      [],
+    ),
+    blobPath: row["blob_path"] != null ? String(row["blob_path"]) : null,
+    seq: Number(row["seq"]),
+    finalized: Number(row["finalized"]) === 1,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapThreadEvent(row: Record<string, unknown>): ThreadEvent {
+  return {
+    threadId: String(row["thread_id"]),
+    seq: Number(row["seq"]),
+    eventId: String(row["event_id"]),
+    turnId: row["turn_id"] != null ? String(row["turn_id"]) : null,
+    providerSessionId:
+      row["provider_session_id"] != null
+        ? String(row["provider_session_id"])
+        : null,
+    kind: String(row["kind"]),
+    payload: safeJsonParse<Record<string, unknown>>(
+      String(row["payload_json"]),
+      {},
+    ),
+    createdAt: String(row["created_at"]),
+  };
+}
+
+function mapInteraction(row: Record<string, unknown>): ThreadInteraction {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    turnId: row["turn_id"] != null ? String(row["turn_id"]) : null,
+    kind: String(row["kind"]) as InteractionKind,
+    status: String(row["status"]) as InteractionStatus,
+    title: String(row["title"]),
+    payload: safeJsonParse<Record<string, unknown>>(
+      String(row["payload_json"]),
+      {},
+    ),
+    resolution:
+      row["resolution_json"] != null
+        ? safeJsonParse<Record<string, unknown>>(
+            String(row["resolution_json"]),
+            {},
+          )
+        : null,
+    createdAt: String(row["created_at"]),
+    resolvedAt: row["resolved_at"] != null ? String(row["resolved_at"]) : null,
+  };
+}
+
+function mapQueuedInput(row: Record<string, unknown>): QueuedInput {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    position: Number(row["position"]),
+    text: String(row["text"]),
+    attachments: safeJsonParse<ThreadAttachment[]>(
+      String(row["attachments_json"]),
+      [],
+    ),
+    modelOverride:
+      row["model_override"] != null ? String(row["model_override"]) : null,
+    status: String(row["status"]) as QueuedInputStatus,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapToolExecution(row: Record<string, unknown>): ToolExecution {
+  return {
+    id: String(row["id"]),
+    threadId: String(row["thread_id"]),
+    turnId: String(row["turn_id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    canonicalAction: String(row["canonical_action"]),
+    viaTool: String(row["via_tool"]),
+    riskTier: String(row["risk_tier"]),
+    retryKey: String(row["retry_key"]),
+    argsHash: row["args_hash"] != null ? String(row["args_hash"]) : null,
+    inputSummary: safeJsonParse<Record<string, unknown>>(
+      String(row["input_summary_json"]),
+      {},
+    ),
+    status: String(row["status"]) as ToolExecutionStatus,
+    receipt:
+      row["receipt_json"] != null
+        ? safeJsonParse<Record<string, unknown>>(String(row["receipt_json"]), {})
+        : null,
+    errorMessage:
+      row["error_message"] != null ? String(row["error_message"]) : null,
+    createdAt: String(row["created_at"]),
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapThreadWorkspaceBinding(
+  row: Record<string, unknown>,
+): ThreadWorkspaceBinding {
+  return {
+    threadId: String(row["thread_id"]),
+    workspaceConnectionId: String(row["workspace_connection_id"]),
+    alias: String(row["alias"]),
+    installationId: String(row["installation_id"]),
+    memberId: String(row["member_id"]),
+    connectionGeneration: Number(row["connection_generation"]),
+    attachedAt: String(row["attached_at"]),
+    detachedAt: row["detached_at"] != null ? String(row["detached_at"]) : null,
+  };
+}
+
+function mapThreadRecord(row: Record<string, unknown>): ThreadRecord {
+  return {
+    threadId: String(row["thread_id"]),
+    workspaceId: String(row["workspace_id"]),
+    module: String(row["module"]),
+    entity: String(row["entity"]),
+    recordId: String(row["record_id"]),
+    label: String(row["label"]),
+    createdAt: String(row["created_at"]),
+  };
+}
+
+function mapViewState(
+  threadId: string,
+  row: Record<string, unknown> | undefined,
+): ThreadViewState {
+  if (!row) {
+    return {
+      threadId,
+      draftText: "",
+      lastReadSeq: 0,
+      scrollOffset: 0,
+      contextRailOpen: false,
+      updatedAt: nowIso(),
+    };
+  }
+  return {
+    threadId: String(row["thread_id"]),
+    draftText: String(row["draft_text"]),
+    lastReadSeq: Number(row["last_read_seq"]),
+    scrollOffset: Number(row["scroll_offset"]),
+    contextRailOpen: Number(row["context_rail_open"]) === 1,
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+function mapConnection(row: Record<string, unknown>): WorkspaceConnection {
+  return {
+    id: String(row["id"]),
+    kind: String(row["kind"]) as WorkspaceConnection["kind"],
+    name: String(row["name"]),
+    baseUrl: String(row["base_url"]),
+    installationId: String(row["installation_id"]),
+    memberId: String(row["member_id"]),
+    memberRole: String(row["member_role"]) as WorkspaceConnection["memberRole"],
+    generation: Number(row["generation"]),
+    status: String(row["status"]) as WorkspaceConnection["status"],
+    updatedAt: String(row["updated_at"]),
+  };
+}
+
+class SqliteWorkerEngine {
+  readonly #dbPath: string;
+  readonly #blobsDir: string;
+  readonly #db: DatabaseSync;
+
+  constructor(dbPath: string, blobsDir: string) {
+    this.#dbPath = dbPath;
+    this.#blobsDir = blobsDir;
+
+    ensureSecureDir(path.dirname(dbPath));
+    ensureSecureDir(blobsDir);
+
+    this.#db = new DatabaseSync(dbPath);
+    this.#db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 5000;
+    `);
+    this.#applyMigrations();
+    enforceDbFilePermissions(this.#dbPath);
+  }
+
+  #applyMigrations(): void {
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      );
+    `);
+
+    const appliedRows = this.#db
+      .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+      .all() as Array<{ version: number }>;
+    const applied = new Set(appliedRows.map((r) => Number(r.version)));
+
+    for (const migration of MIGRATIONS) {
+      if (applied.has(migration.version)) continue;
+      this.#withTx(() => {
+        this.#db.exec(migration.sql);
+        this.#db
+          .prepare(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+          )
+          .run(migration.version, nowIso());
+      });
+    }
+  }
+
+  #withTx<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#db.exec("COMMIT");
+      enforceDbFilePermissions(this.#dbPath);
+      return result;
+    } catch (err) {
+      try {
+        this.#db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback failure
+      }
+      throw err;
+    }
+  }
+
+  #appendEventInTx(params: {
+    readonly threadId: string;
+    readonly turnId?: string | null;
+    readonly providerSessionId?: string | null;
+    readonly kind: string;
+    readonly payload: Record<string, unknown>;
+    readonly createdAt?: string;
+  }): ThreadEvent {
+    const seqRow = this.#db
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM thread_events WHERE thread_id = ?",
+      )
+      .get(params.threadId) as { next_seq: number };
+    const seq = Number(seqRow.next_seq);
+    const eventId = randomUUID();
+    const createdAt = params.createdAt ?? nowIso();
+    this.#db
+      .prepare(
+        `INSERT INTO thread_events
+         (thread_id, seq, event_id, turn_id, provider_session_id, kind, payload_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        params.threadId,
+        seq,
+        eventId,
+        params.turnId ?? null,
+        params.providerSessionId ?? null,
+        params.kind,
+        JSON.stringify(params.payload),
+        createdAt,
+      );
+    return {
+      threadId: params.threadId,
+      seq,
+      eventId,
+      turnId: params.turnId ?? null,
+      providerSessionId: params.providerSessionId ?? null,
+      kind: params.kind,
+      payload: params.payload,
+      createdAt,
+    };
+  }
+
+  #buildThreadSummary(row: Record<string, unknown>): ThreadSummary {
+    const threadId = String(row["id"]);
+    const latestTurnRow = this.#db
+      .prepare(
+        "SELECT id, status, provider_session_id FROM turns WHERE thread_id = ? ORDER BY turn_seq DESC LIMIT 1",
+      )
+      .get(threadId) as Record<string, unknown> | undefined;
+
+    const latestSessionRow = this.#db
+      .prepare(
+        "SELECT provider_id, model FROM provider_sessions WHERE thread_id = ? ORDER BY updated_at DESC LIMIT 1",
+      )
+      .get(threadId) as Record<string, unknown> | undefined;
+
+    const lastSeqRow = this.#db
+      .prepare(
+        "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM thread_events WHERE thread_id = ?",
+      )
+      .get(threadId) as { max_seq: number };
+    const lastSeq = Number(lastSeqRow.max_seq);
+
+    const viewStateRow = this.#db
+      .prepare("SELECT last_read_seq FROM thread_view_state WHERE thread_id = ?")
+      .get(threadId) as { last_read_seq: number } | undefined;
+    const lastReadSeq = viewStateRow ? Number(viewStateRow.last_read_seq) : 0;
+
+    const unreadRow = this.#db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM thread_events
+         WHERE thread_id = ? AND seq > ?
+         AND kind IN ('turn_completed','turn_failed','turn_interrupted','turn_unknown_outcome','interaction_requested')`,
+      )
+      .get(threadId, lastReadSeq) as { cnt: number };
+
+    const pendingInterRow = this.#db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM interactions WHERE thread_id = ? AND status = 'pending'",
+      )
+      .get(threadId) as { cnt: number };
+
+    const queuedRow = this.#db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM queued_inputs WHERE thread_id = ? AND status = 'queued'",
+      )
+      .get(threadId) as { cnt: number };
+
+    const turnStatus = latestTurnRow ? String(latestTurnRow["status"]) : null;
+    let status: ThreadSummaryStatus = "idle";
+    let activeTurnId: string | null = null;
+    if (
+      turnStatus === "accepted" ||
+      turnStatus === "running" ||
+      turnStatus === "waiting_interaction"
+    ) {
+      status =
+        turnStatus === "waiting_interaction"
+          ? "waiting_interaction"
+          : "running";
+      activeTurnId = String(latestTurnRow!["id"]);
+    } else if (
+      turnStatus === "interrupted" ||
+      turnStatus === "failed" ||
+      turnStatus === "unknown_outcome"
+    ) {
+      status = turnStatus;
+    }
+
+    const envConfig = safeJsonParse<Record<string, unknown>>(
+      String(row["environment_config_json"]),
+      {},
+    );
+    const defaultProviderId =
+      typeof envConfig["providerId"] === "string"
+        ? envConfig["providerId"]
+        : null;
+    const defaultModel =
+      typeof envConfig["model"] === "string" ? envConfig["model"] : null;
+
+    return {
+      id: threadId,
+      title: String(row["title"]),
+      workspaceConnectionId: String(row["workspace_connection_id"]),
+      archivedAt: row["archived_at"] != null ? String(row["archived_at"]) : null,
+      pinned: Number(row["pinned"]) === 1,
+      section: String(row["section"]),
+      executionPolicy: safeJsonParse<ExecutionPolicy>(
+        String(row["execution_policy_json"]),
+        DEFAULT_EXECUTION_POLICY,
+      ),
+      environmentKind: String(
+        row["environment_kind"],
+      ) as ThreadSummary["environmentKind"],
+      environmentConfig: envConfig,
+      originKind: String(row["origin_kind"]),
+      originRef: row["origin_ref"] != null ? String(row["origin_ref"]) : null,
+      createdAt: String(row["created_at"]),
+      updatedAt: String(row["updated_at"]),
+      status,
+      activeTurnId,
+      providerId: latestSessionRow
+        ? String(latestSessionRow["provider_id"])
+        : defaultProviderId,
+      model:
+        latestSessionRow && latestSessionRow["model"] != null
+          ? String(latestSessionRow["model"])
+          : defaultModel,
+      lastSeq,
+      lastReadSeq,
+      unreadCount: Number(unreadRow.cnt),
+      pendingInteractionCount: Number(pendingInterRow.cnt),
+      queuedInputCount: Number(queuedRow.cnt),
+    };
+  }
+
+  handle(method: string, params: Record<string, unknown>): unknown {
+    switch (method) {
+      case "get_schema_info": {
+        const migrations = this.#db
+          .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
+          .all();
+        const pragmas = {
+          journalMode: this.#db.prepare("PRAGMA journal_mode").get(),
+          foreignKeys: this.#db.prepare("PRAGMA foreign_keys").get(),
+          synchronous: this.#db.prepare("PRAGMA synchronous").get(),
+          busyTimeout: this.#db.prepare("PRAGMA busy_timeout").get(),
+        };
+        const tables = (
+          this.#db
+            .prepare(
+              "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            )
+            .all() as Array<{ name: string }>
+        ).map((r) => r.name);
+        return { migrations, pragmas, tables };
+      }
+
+      case "upsert_connection": {
+        const conn = params["connection"] as WorkspaceConnection;
+        this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO workspace_connections
+               (id, kind, name, base_url, installation_id, member_id, member_role, generation, status, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 kind = excluded.kind,
+                 name = excluded.name,
+                 base_url = excluded.base_url,
+                 installation_id = excluded.installation_id,
+                 member_id = excluded.member_id,
+                 member_role = excluded.member_role,
+                 generation = excluded.generation,
+                 status = excluded.status,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              conn.id,
+              conn.kind,
+              conn.name,
+              conn.baseUrl,
+              conn.installationId,
+              conn.memberId,
+              conn.memberRole,
+              conn.generation,
+              conn.status,
+              conn.updatedAt,
+            );
+        });
+        return conn;
+      }
+
+      case "list_connections": {
+        const rows = this.#db
+          .prepare("SELECT * FROM workspace_connections ORDER BY kind ASC, name ASC")
+          .all() as Array<Record<string, unknown>>;
+        return rows.map(mapConnection);
+      }
+
+      case "get_connection": {
+        const row = this.#db
+          .prepare("SELECT * FROM workspace_connections WHERE id = ?")
+          .get(String(params["id"])) as Record<string, unknown> | undefined;
+        return row ? mapConnection(row) : null;
+      }
+
+      case "create_thread": {
+        const p = params as {
+          id: string;
+          title: string;
+          workspaceConnectionId: string;
+          executionPolicy: ExecutionPolicy;
+          environmentKind: string;
+          environmentConfig: Record<string, unknown>;
+          originKind: string;
+          originRef: string | null;
+          section?: string;
+          pinned?: boolean;
+          connection?: WorkspaceConnection | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO threads
+               (id, title, workspace_connection_id, archived_at, pinned, section, execution_policy_json, environment_kind, environment_config_json, origin_kind, origin_ref, created_at, updated_at)
+               VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              p.id,
+              p.title,
+              p.workspaceConnectionId,
+              p.pinned ? 1 : 0,
+              p.section ?? "default",
+              JSON.stringify(p.executionPolicy),
+              p.environmentKind,
+              JSON.stringify(p.environmentConfig ?? {}),
+              p.originKind,
+              p.originRef ?? null,
+              ts,
+              ts,
+            );
+
+          this.#db
+            .prepare(
+              `INSERT INTO thread_view_state
+               (thread_id, draft_text, last_read_seq, scroll_offset, context_rail_open, updated_at)
+               VALUES (?, '', 0, 0, 0, ?)`,
+            )
+            .run(p.id, ts);
+
+          if (p.connection) {
+            this.#db
+              .prepare(
+                `INSERT INTO thread_workspaces
+                 (thread_id, workspace_connection_id, alias, installation_id, member_id, connection_generation, attached_at, detached_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+              )
+              .run(
+                p.id,
+                p.connection.id,
+                p.connection.name,
+                p.connection.installationId,
+                p.connection.memberId,
+                p.connection.generation,
+                ts,
+              );
+          }
+
+          const event = this.#appendEventInTx({
+            threadId: p.id,
+            kind: "thread_created",
+            payload: {
+              title: p.title,
+              workspaceConnectionId: p.workspaceConnectionId,
+              environmentKind: p.environmentKind,
+              capabilityProfile: p.executionPolicy.capabilityProfile,
+            },
+            createdAt: ts,
+          });
+
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return {
+            thread: this.#buildThreadSummary(threadRow),
+            event,
+          };
+        });
+      }
+
+      case "list_threads": {
+        const workspaceConnectionId = params["workspaceConnectionId"] as
+          | string
+          | undefined;
+        const includeArchived = Boolean(params["includeArchived"]);
+        const clauses: string[] = [];
+        const args: unknown[] = [];
+        if (workspaceConnectionId) {
+          clauses.push("workspace_connection_id = ?");
+          args.push(workspaceConnectionId);
+        }
+        if (!includeArchived) {
+          clauses.push("archived_at IS NULL");
+        }
+        const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+        const rows = this.#db
+          .prepare(
+            `SELECT * FROM threads ${where} ORDER BY pinned DESC, updated_at DESC`,
+          )
+          .all(...(args as string[])) as Array<Record<string, unknown>>;
+        return rows.map((row) => this.#buildThreadSummary(row));
+      }
+
+      case "get_thread": {
+        const threadId = String(params["threadId"]);
+        const row = this.#db
+          .prepare("SELECT * FROM threads WHERE id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        return row ? this.#buildThreadSummary(row) : null;
+      }
+
+      case "get_thread_snapshot": {
+        const threadId = String(params["threadId"]);
+        const threadRow = this.#db
+          .prepare("SELECT * FROM threads WHERE id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        if (!threadRow) {
+          throw new Error(`Thread not found: ${threadId}`);
+        }
+        const thread = this.#buildThreadSummary(threadRow);
+        const viewStateRow = this.#db
+          .prepare("SELECT * FROM thread_view_state WHERE thread_id = ?")
+          .get(threadId) as Record<string, unknown> | undefined;
+        const messageRows = this.#db
+          .prepare("SELECT * FROM messages WHERE thread_id = ? ORDER BY seq ASC, created_at ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const turnRows = this.#db
+          .prepare("SELECT * FROM turns WHERE thread_id = ? ORDER BY turn_seq ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const interactionRows = this.#db
+          .prepare("SELECT * FROM interactions WHERE thread_id = ? ORDER BY created_at ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const queuedRows = this.#db
+          .prepare(
+            "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC",
+          )
+          .all(threadId) as Array<Record<string, unknown>>;
+        const recordRows = this.#db
+          .prepare("SELECT * FROM thread_records WHERE thread_id = ? ORDER BY created_at ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const toolRows = this.#db
+          .prepare("SELECT * FROM tool_executions WHERE thread_id = ? ORDER BY created_at ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+        const sessionRows = this.#db
+          .prepare("SELECT * FROM provider_sessions WHERE thread_id = ? ORDER BY created_at ASC")
+          .all(threadId) as Array<Record<string, unknown>>;
+
+        const snapshot: ThreadSnapshot = {
+          thread,
+          viewState: mapViewState(threadId, viewStateRow),
+          messages: messageRows.map(mapMessage),
+          turns: turnRows.map(mapTurn),
+          interactions: interactionRows.map(mapInteraction),
+          queuedInputs: queuedRows.map(mapQueuedInput),
+          records: recordRows.map(mapThreadRecord),
+          toolExecutions: toolRows.map(mapToolExecution),
+          providerSessions: sessionRows.map(mapProviderSession),
+          lastSeq: thread.lastSeq,
+        };
+        return snapshot;
+      }
+
+      case "archive_thread": {
+        const threadId = String(params["threadId"]);
+        const archived = params["archived"] !== false;
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT id FROM threads WHERE id = ?")
+            .get(threadId);
+          if (!existing) throw new Error(`Thread not found: ${threadId}`);
+          this.#db
+            .prepare("UPDATE threads SET archived_at = ?, updated_at = ? WHERE id = ?")
+            .run(archived ? ts : null, ts, threadId);
+          const event = this.#appendEventInTx({
+            threadId,
+            kind: "thread_archived",
+            payload: { archived, archivedAt: archived ? ts : null },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(threadId) as Record<string, unknown>;
+          return { thread: this.#buildThreadSummary(row), event };
+        });
+      }
+
+      case "upsert_provider_session": {
+        const s = params["session"] as ProviderSession;
+        this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO provider_sessions
+               (id, thread_id, provider_id, provider_version, remote_session_id, model, effort, config_generation, capability_profile, environment_kind, cwd, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 provider_version = excluded.provider_version,
+                 remote_session_id = excluded.remote_session_id,
+                 model = excluded.model,
+                 effort = excluded.effort,
+                 config_generation = excluded.config_generation,
+                 capability_profile = excluded.capability_profile,
+                 status = excluded.status,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              s.id,
+              s.threadId,
+              s.providerId,
+              s.providerVersion,
+              s.remoteSessionId,
+              s.model,
+              s.effort,
+              s.configGeneration,
+              s.capabilityProfile ?? null,
+              s.environmentKind,
+              s.cwd,
+              s.status,
+              s.createdAt,
+              s.updatedAt,
+            );
+        });
+        return s;
+      }
+
+      case "list_provider_sessions": {
+        const threadId = String(params["threadId"]);
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM provider_sessions WHERE thread_id = ? ORDER BY created_at ASC",
+          )
+          .all(threadId) as Array<Record<string, unknown>>;
+        return rows.map(mapProviderSession);
+      }
+
+      case "accept_turn": {
+        const p = params as {
+          threadId: string;
+          turnId: string;
+          userMessageId: string;
+          text: string;
+          attachments: ThreadAttachment[];
+          providerSessionId: string | null;
+          principalKind: string;
+          triggerKind: string;
+          queuedInputId?: string;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const threadRow = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown> | undefined;
+          if (!threadRow) {
+            throw new Error(`Thread not found: ${p.threadId}`);
+          }
+          if (p.queuedInputId) {
+            this.#db
+              .prepare(
+                "UPDATE queued_inputs SET status = 'dispatched', updated_at = ? WHERE id = ? AND thread_id = ? AND status = 'queued'",
+              )
+              .run(ts, p.queuedInputId, p.threadId);
+          }
+
+          const turnSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(turn_seq), 0) + 1 AS next_turn_seq FROM turns WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_turn_seq: number };
+          const turnSeq = Number(turnSeqRow.next_turn_seq);
+
+          this.#db
+            .prepare(
+              `INSERT INTO turns
+               (id, thread_id, provider_session_id, turn_seq, status, principal_kind, trigger_kind, started_at)
+               VALUES (?, ?, ?, ?, 'accepted', ?, ?, ?)`,
+            )
+            .run(
+              p.turnId,
+              p.threadId,
+              p.providerSessionId,
+              turnSeq,
+              p.principalKind,
+              p.triggerKind,
+              ts,
+            );
+
+          const msgSeqRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(seq), 0) + 1 AS next_msg_seq FROM messages WHERE thread_id = ?",
+            )
+            .get(p.threadId) as { next_msg_seq: number };
+          const msgSeq = Number(msgSeqRow.next_msg_seq);
+
+          const spill = spillTextToBlob(this.#blobsDir, p.text);
+          const contentJson: ThreadMessageContent = spill.spilled
+            ? {
+                text: spill.preview,
+                preview: spill.preview,
+                byteLen: spill.byteLen,
+                truncated: true,
+              }
+            : { text: p.text };
+
+          this.#db
+            .prepare(
+              `INSERT INTO messages
+               (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, finalized, created_at, updated_at)
+               VALUES (?, ?, ?, 'user', ?, ?, ?, ?, 1, ?, ?)`,
+            )
+            .run(
+              p.userMessageId,
+              p.threadId,
+              p.turnId,
+              JSON.stringify(contentJson),
+              JSON.stringify(p.attachments ?? []),
+              spill.blobPath,
+              msgSeq,
+              ts,
+              ts,
+            );
+
+          this.#db
+            .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+            .run(ts, p.threadId);
+
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId: p.turnId,
+            providerSessionId: p.providerSessionId,
+            kind: "turn_accepted",
+            payload: {
+              turnId: p.turnId,
+              turnSeq,
+              userMessageId: p.userMessageId,
+              text: contentJson.text,
+              ...(p.queuedInputId ? { queuedInputId: p.queuedInputId } : {}),
+            },
+            createdAt: ts,
+          });
+
+          const turnRow = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          const msgRow = this.#db
+            .prepare("SELECT * FROM messages WHERE id = ?")
+            .get(p.userMessageId) as Record<string, unknown>;
+
+          return {
+            turn: mapTurn(turnRow),
+            userMessage: mapMessage(msgRow),
+            event,
+          };
+        });
+      }
+
+      case "update_turn_status": {
+        const p = params as {
+          turnId: string;
+          threadId: string;
+          status: TurnStatus;
+          providerSessionId?: string | null;
+          errorCode?: string | null;
+          errorMessage?: string | null;
+          rateLimitResetAt?: string | null;
+          finishedAt?: string | null;
+          eventKind?: string;
+          eventPayload?: Record<string, unknown>;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const isTerminal =
+            p.status === "completed" ||
+            p.status === "interrupted" ||
+            p.status === "failed" ||
+            p.status === "unknown_outcome";
+          const finishedAt =
+            p.finishedAt !== undefined ? p.finishedAt : isTerminal ? ts : null;
+
+          this.#db
+            .prepare(
+              `UPDATE turns SET
+                 status = ?,
+                 provider_session_id = COALESCE(?, provider_session_id),
+                 error_code = COALESCE(?, error_code),
+                 error_message = COALESCE(?, error_message),
+                 rate_limit_reset_at = COALESCE(?, rate_limit_reset_at),
+                 finished_at = COALESCE(?, finished_at)
+               WHERE id = ?`,
+            )
+            .run(
+              p.status,
+              p.providerSessionId ?? null,
+              p.errorCode ?? null,
+              p.errorMessage ?? null,
+              p.rateLimitResetAt ?? null,
+              finishedAt,
+              p.turnId,
+            );
+
+          this.#db
+            .prepare("UPDATE threads SET updated_at = ? WHERE id = ?")
+            .run(ts, p.threadId);
+
+          let event: ThreadEvent | null = null;
+          if (p.eventKind) {
+            event = this.#appendEventInTx({
+              threadId: p.threadId,
+              turnId: p.turnId,
+              providerSessionId: p.providerSessionId ?? null,
+              kind: p.eventKind,
+              payload: p.eventPayload ?? { turnId: p.turnId, status: p.status },
+              createdAt: ts,
+            });
+          }
+
+          const row = this.#db
+            .prepare("SELECT * FROM turns WHERE id = ?")
+            .get(p.turnId) as Record<string, unknown>;
+          return { turn: mapTurn(row), event };
+        });
+      }
+
+      case "upsert_message": {
+        const p = params as {
+          id: string;
+          threadId: string;
+          turnId: string | null;
+          role: MessageRole;
+          content: ThreadMessageContent;
+          attachments?: ThreadAttachment[];
+          finalized: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT seq, created_at FROM messages WHERE id = ?")
+            .get(p.id) as { seq: number; created_at: string } | undefined;
+
+          const spill = spillTextToBlob(this.#blobsDir, p.content.text ?? "");
+          const storedContent: ThreadMessageContent = spill.spilled
+            ? {
+                ...p.content,
+                text: spill.preview,
+                preview: spill.preview,
+                byteLen: spill.byteLen,
+                truncated: true,
+              }
+            : p.content;
+
+          if (existing) {
+            this.#db
+              .prepare(
+                `UPDATE messages SET
+                   content_json = ?,
+                   attachments_json = ?,
+                   blob_path = ?,
+                   finalized = ?,
+                   updated_at = ?
+                 WHERE id = ?`,
+              )
+              .run(
+                JSON.stringify(storedContent),
+                JSON.stringify(p.attachments ?? []),
+                spill.blobPath,
+                p.finalized ? 1 : 0,
+                ts,
+                p.id,
+              );
+          } else {
+            const seqRow = this.#db
+              .prepare(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM messages WHERE thread_id = ?",
+              )
+              .get(p.threadId) as { next_seq: number };
+            this.#db
+              .prepare(
+                `INSERT INTO messages
+                 (id, thread_id, turn_id, role, content_json, attachments_json, blob_path, seq, finalized, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              )
+              .run(
+                p.id,
+                p.threadId,
+                p.turnId,
+                p.role,
+                JSON.stringify(storedContent),
+                JSON.stringify(p.attachments ?? []),
+                spill.blobPath,
+                Number(seqRow.next_seq),
+                p.finalized ? 1 : 0,
+                ts,
+                ts,
+              );
+          }
+
+          const row = this.#db
+            .prepare("SELECT * FROM messages WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return mapMessage(row);
+        });
+      }
+
+      case "append_thread_event": {
+        const p = params as {
+          threadId: string;
+          turnId?: string | null;
+          providerSessionId?: string | null;
+          kind: string;
+          payload: Record<string, unknown>;
+        };
+        return this.#withTx(() => this.#appendEventInTx(p));
+      }
+
+      case "list_thread_events_after": {
+        const threadId = String(params["threadId"]);
+        const afterSeq = Number(params["afterSeq"] ?? 0);
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM thread_events WHERE thread_id = ? AND seq > ? ORDER BY seq ASC",
+          )
+          .all(threadId, afterSeq) as Array<Record<string, unknown>>;
+        const minRow = this.#db
+          .prepare(
+            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq FROM thread_events WHERE thread_id = ?",
+          )
+          .get(threadId) as { min_seq: number | null; max_seq: number | null };
+        return {
+          events: rows.map(mapThreadEvent),
+          minSeq: minRow.min_seq != null ? Number(minRow.min_seq) : 0,
+          maxSeq: minRow.max_seq != null ? Number(minRow.max_seq) : 0,
+        };
+      }
+
+      case "create_interaction": {
+        const p = params as {
+          id: string;
+          threadId: string;
+          turnId: string | null;
+          kind: InteractionKind;
+          title: string;
+          payload: Record<string, unknown>;
+          transitionTurnToWaiting?: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO interactions
+               (id, thread_id, turn_id, kind, status, title, payload_json, resolution_json, created_at, resolved_at)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, ?, NULL)`,
+            )
+            .run(
+              p.id,
+              p.threadId,
+              p.turnId,
+              p.kind,
+              p.title,
+              JSON.stringify(p.payload ?? {}),
+              ts,
+            );
+          if (p.transitionTurnToWaiting && p.turnId) {
+            this.#db
+              .prepare(
+                "UPDATE turns SET status = 'waiting_interaction' WHERE id = ? AND status IN ('accepted','running')",
+              )
+              .run(p.turnId);
+          }
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId: p.turnId,
+            kind: "interaction_requested",
+            payload: {
+              interactionId: p.id,
+              kind: p.kind,
+              title: p.title,
+              payload: p.payload ?? {},
+            },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM interactions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return { interaction: mapInteraction(row), event };
+        });
+      }
+
+      case "resolve_interaction": {
+        const p = params as {
+          id: string;
+          threadId: string;
+          status: Exclude<InteractionStatus, "pending">;
+          resolution: Record<string, unknown> | null;
+          resumeTurnToRunning?: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM interactions WHERE id = ? AND thread_id = ?")
+            .get(p.id, p.threadId) as Record<string, unknown> | undefined;
+          if (!existing) {
+            throw new Error(`Interaction not found: ${p.id}`);
+          }
+          if (existing["status"] !== "pending") {
+            throw new Error(
+              `Interaction ${p.id} is already ${String(existing["status"])}`,
+            );
+          }
+          this.#db
+            .prepare(
+              "UPDATE interactions SET status = ?, resolution_json = ?, resolved_at = ? WHERE id = ?",
+            )
+            .run(
+              p.status,
+              p.resolution ? JSON.stringify(p.resolution) : null,
+              ts,
+              p.id,
+            );
+          const turnId =
+            existing["turn_id"] != null ? String(existing["turn_id"]) : null;
+          if (p.resumeTurnToRunning && turnId) {
+            this.#db
+              .prepare(
+                "UPDATE turns SET status = 'running' WHERE id = ? AND status = 'waiting_interaction'",
+              )
+              .run(turnId);
+          }
+          const eventKind =
+            p.status === "expired"
+              ? "interaction_expired"
+              : "interaction_resolved";
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            turnId,
+            kind: eventKind,
+            payload: {
+              interactionId: p.id,
+              status: p.status,
+              resolution: p.resolution,
+            },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM interactions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return { interaction: mapInteraction(row), event };
+        });
+      }
+
+      case "enqueue_input": {
+        const p = params as {
+          id: string;
+          threadId: string;
+          text: string;
+          attachments?: ThreadAttachment[];
+          modelOverride?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const posRow = this.#db
+            .prepare(
+              "SELECT COALESCE(MAX(position), 0) + 1 AS next_pos FROM queued_inputs WHERE thread_id = ? AND status = 'queued'",
+            )
+            .get(p.threadId) as { next_pos: number };
+          const position = Number(posRow.next_pos);
+          this.#db
+            .prepare(
+              `INSERT INTO queued_inputs
+               (id, thread_id, position, text, attachments_json, model_override, status, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+            )
+            .run(
+              p.id,
+              p.threadId,
+              position,
+              p.text,
+              JSON.stringify(p.attachments ?? []),
+              p.modelOverride ?? null,
+              ts,
+              ts,
+            );
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_added",
+            payload: { inputId: p.id, position, text: p.text },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return { queuedInput: mapQueuedInput(row), event };
+        });
+      }
+
+      case "edit_queued_input": {
+        const p = params as { threadId: string; inputId: string; text: string };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const res = this.#db
+            .prepare(
+              "UPDATE queued_inputs SET text = ?, updated_at = ? WHERE id = ? AND thread_id = ? AND status = 'queued'",
+            )
+            .run(p.text, ts, p.inputId, p.threadId);
+          if (res.changes === 0) {
+            throw new Error(`Queued input not found or not queued: ${p.inputId}`);
+          }
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_updated",
+            payload: { inputId: p.inputId, text: p.text },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+            .get(p.inputId) as Record<string, unknown>;
+          return { queuedInput: mapQueuedInput(row), event };
+        });
+      }
+
+      case "reorder_queued_inputs": {
+        const p = params as { threadId: string; orderedIds: string[] };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existingRows = this.#db
+            .prepare(
+              "SELECT id FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC",
+            )
+            .all(p.threadId) as Array<{ id: string }>;
+          const existingSet = new Set(existingRows.map((r) => r.id));
+          const ordered: string[] = [];
+          const seen = new Set<string>();
+          for (const id of p.orderedIds) {
+            if (existingSet.has(id) && !seen.has(id)) {
+              ordered.push(id);
+              seen.add(id);
+            }
+          }
+          for (const row of existingRows) {
+            if (!seen.has(row.id)) ordered.push(row.id);
+          }
+          const stmt = this.#db.prepare(
+            "UPDATE queued_inputs SET position = ?, updated_at = ? WHERE id = ? AND thread_id = ?",
+          );
+          for (let i = 0; i < ordered.length; i++) {
+            stmt.run(i + 1, ts, ordered[i]!, p.threadId);
+          }
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_inputs_reordered",
+            payload: { orderedIds: ordered },
+            createdAt: ts,
+          });
+          const rows = this.#db
+            .prepare(
+              "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC",
+            )
+            .all(p.threadId) as Array<Record<string, unknown>>;
+          return { queuedInputs: rows.map(mapQueuedInput), event };
+        });
+      }
+
+      case "cancel_queued_input": {
+        const p = params as { threadId: string; inputId: string };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const res = this.#db
+            .prepare(
+              "UPDATE queued_inputs SET status = 'cancelled', updated_at = ? WHERE id = ? AND thread_id = ? AND status = 'queued'",
+            )
+            .run(ts, p.inputId, p.threadId);
+          if (res.changes === 0) {
+            throw new Error(`Queued input not found or not queued: ${p.inputId}`);
+          }
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "queued_input_cancelled",
+            payload: { inputId: p.inputId },
+            createdAt: ts,
+          });
+          return { ok: true, event };
+        });
+      }
+
+      case "pop_head_queued_input": {
+        const threadId = String(params["threadId"]);
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const head = this.#db
+            .prepare(
+              "SELECT * FROM queued_inputs WHERE thread_id = ? AND status = 'queued' ORDER BY position ASC, created_at ASC LIMIT 1",
+            )
+            .get(threadId) as Record<string, unknown> | undefined;
+          if (!head) return null;
+          this.#db
+            .prepare(
+              "UPDATE queued_inputs SET status = 'dispatched', updated_at = ? WHERE id = ?",
+            )
+            .run(ts, String(head["id"]));
+          const event = this.#appendEventInTx({
+            threadId,
+            kind: "queued_input_dispatched",
+            payload: { inputId: String(head["id"]) },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM queued_inputs WHERE id = ?")
+            .get(String(head["id"])) as Record<string, unknown>;
+          return { queuedInput: mapQueuedInput(row), event };
+        });
+      }
+
+      case "log_tool_intent": {
+        const p = params as {
+          id: string;
+          threadId: string;
+          turnId: string;
+          workspaceConnectionId: string;
+          canonicalAction: string;
+          viaTool: string;
+          riskTier: string;
+          retryKey: string;
+          argsHash?: string | null;
+          inputSummary: Record<string, unknown>;
+          status?: ToolExecutionStatus;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO tool_executions
+               (id, thread_id, turn_id, workspace_connection_id, canonical_action, via_tool, risk_tier, retry_key, args_hash, input_summary_json, status, receipt_json, error_message, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
+            )
+            .run(
+              p.id,
+              p.threadId,
+              p.turnId,
+              p.workspaceConnectionId,
+              p.canonicalAction,
+              p.viaTool,
+              p.riskTier,
+              p.retryKey,
+              p.argsHash ?? null,
+              JSON.stringify(p.inputSummary ?? {}),
+              p.status ?? "intent_logged",
+              ts,
+              ts,
+            );
+          const row = this.#db
+            .prepare("SELECT * FROM tool_executions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return mapToolExecution(row);
+        });
+      }
+
+      case "update_tool_execution": {
+        const p = params as {
+          id: string;
+          status: ToolExecutionStatus;
+          receipt?: Record<string, unknown> | null;
+          errorMessage?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existingRow = this.#db
+            .prepare(
+              "SELECT retry_key, canonical_action FROM tool_executions WHERE id = ?",
+            )
+            .get(p.id) as
+            | { retry_key: string; canonical_action: string }
+            | undefined;
+          if (!existingRow) {
+            throw new Error(`Tool execution not found: ${p.id}`);
+          }
+
+          let receiptToStore: Record<string, unknown> | null | undefined =
+            p.receipt;
+          if (p.receipt !== undefined && p.receipt !== null) {
+            const serialized = JSON.stringify(p.receipt);
+            const serializedBytes = Buffer.byteLength(serialized, "utf8");
+            const outputString =
+              typeof p.receipt["output"] === "string"
+                ? p.receipt["output"]
+                : null;
+            const outputBytes =
+              outputString !== null ? Buffer.byteLength(outputString, "utf8") : 0;
+
+            if (
+              serializedBytes > BLOB_SPILL_THRESHOLD_BYTES ||
+              outputBytes > BLOB_SPILL_THRESHOLD_BYTES
+            ) {
+              const rawToSpill =
+                outputString !== null &&
+                outputBytes > BLOB_SPILL_THRESHOLD_BYTES &&
+                Object.keys(p.receipt).length === 1
+                  ? outputString
+                  : serialized;
+              const spill = spillTextToBlob(this.#blobsDir, rawToSpill);
+              receiptToStore = {
+                spilled: true,
+                truncated: true,
+                blobPath: spill.blobPath,
+                byteLen: spill.byteLen,
+                preview: spill.preview,
+                retryKey: String(existingRow.retry_key),
+                canonicalAction: String(existingRow.canonical_action),
+              };
+            }
+          }
+          this.#db
+            .prepare(
+              `UPDATE tool_executions SET
+                 status = ?,
+                 receipt_json = CASE WHEN ? THEN ? ELSE receipt_json END,
+                 error_message = COALESCE(?, error_message),
+                 updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              p.status,
+              p.receipt !== undefined ? 1 : 0,
+              receiptToStore ? JSON.stringify(receiptToStore) : null,
+              p.errorMessage ?? null,
+              ts,
+              p.id,
+            );
+          const row = this.#db
+            .prepare("SELECT * FROM tool_executions WHERE id = ?")
+            .get(p.id) as Record<string, unknown>;
+          return mapToolExecution(row);
+        });
+      }
+
+      case "spill_blob": {
+        const text = String(params["text"] ?? "");
+        return spillTextToBlob(this.#blobsDir, text);
+      }
+
+      case "get_thread_workspace_binding": {
+        const threadId = String(params["threadId"]);
+        const workspaceConnectionId = params["workspaceConnectionId"] as
+          | string
+          | undefined;
+        const row = workspaceConnectionId
+          ? (this.#db
+              .prepare(
+                "SELECT * FROM thread_workspaces WHERE thread_id = ? AND workspace_connection_id = ? AND detached_at IS NULL LIMIT 1",
+              )
+              .get(threadId, workspaceConnectionId) as
+              | Record<string, unknown>
+              | undefined)
+          : (this.#db
+              .prepare(
+                "SELECT * FROM thread_workspaces WHERE thread_id = ? AND detached_at IS NULL ORDER BY attached_at DESC LIMIT 1",
+              )
+              .get(threadId) as Record<string, unknown> | undefined);
+        return row ? mapThreadWorkspaceBinding(row) : null;
+      }
+
+      case "list_thread_workspace_bindings": {
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM thread_workspaces WHERE detached_at IS NULL",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return rows.map(mapThreadWorkspaceBinding);
+      }
+
+      case "upsert_thread_workspace_binding": {
+        const p = params as {
+          threadId: string;
+          workspaceConnectionId: string;
+          alias: string;
+          installationId: string;
+          memberId: string;
+          connectionGeneration: number;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO thread_workspaces
+               (thread_id, workspace_connection_id, alias, installation_id, member_id, connection_generation, attached_at, detached_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+               ON CONFLICT(thread_id, workspace_connection_id) DO UPDATE SET
+                 alias = excluded.alias,
+                 installation_id = excluded.installation_id,
+                 member_id = excluded.member_id,
+                 connection_generation = excluded.connection_generation,
+                 detached_at = NULL`,
+            )
+            .run(
+              p.threadId,
+              p.workspaceConnectionId,
+              p.alias,
+              p.installationId,
+              p.memberId,
+              p.connectionGeneration,
+              ts,
+            );
+          const row = this.#db
+            .prepare(
+              "SELECT * FROM thread_workspaces WHERE thread_id = ? AND workspace_connection_id = ?",
+            )
+            .get(p.threadId, p.workspaceConnectionId) as Record<string, unknown>;
+          return mapThreadWorkspaceBinding(row);
+        });
+      }
+
+      case "list_unreconciled_tool_executions": {
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM tool_executions WHERE status IN ('intent_logged', 'confirmed', 'dispatched') ORDER BY created_at ASC",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return rows.map(mapToolExecution);
+      }
+
+      case "upsert_thread_record": {
+        const r = params["record"] as Omit<ThreadRecord, "createdAt"> & {
+          createdAt?: string;
+        };
+        const ts = r.createdAt ?? nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO thread_records
+               (thread_id, workspace_id, module, entity, record_id, label, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id, workspace_id, module, entity, record_id)
+               DO UPDATE SET label = excluded.label`,
+            )
+            .run(
+              r.threadId,
+              r.workspaceId,
+              r.module,
+              r.entity,
+              r.recordId,
+              r.label,
+              ts,
+            );
+          const event = this.#appendEventInTx({
+            threadId: r.threadId,
+            kind: "record_attached",
+            payload: {
+              workspaceId: r.workspaceId,
+              module: r.module,
+              entity: r.entity,
+              recordId: r.recordId,
+              label: r.label,
+            },
+            createdAt: ts,
+          });
+          return {
+            record: {
+              threadId: r.threadId,
+              workspaceId: r.workspaceId,
+              module: r.module,
+              entity: r.entity,
+              recordId: r.recordId,
+              label: r.label,
+              createdAt: ts,
+            },
+            event,
+          };
+        });
+      }
+
+      case "update_view_state": {
+        const p = params as {
+          threadId: string;
+          draftText?: string;
+          lastReadSeq?: number;
+          scrollOffset?: number;
+          contextRailOpen?: boolean;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT * FROM thread_view_state WHERE thread_id = ?")
+            .get(p.threadId) as Record<string, unknown> | undefined;
+          const nextDraft =
+            p.draftText !== undefined
+              ? p.draftText
+              : existing
+                ? String(existing["draft_text"])
+                : "";
+          const nextLastRead =
+            p.lastReadSeq !== undefined
+              ? Math.max(
+                  p.lastReadSeq,
+                  existing ? Number(existing["last_read_seq"]) : 0,
+                )
+              : existing
+                ? Number(existing["last_read_seq"])
+                : 0;
+          const nextScroll =
+            p.scrollOffset !== undefined
+              ? p.scrollOffset
+              : existing
+                ? Number(existing["scroll_offset"])
+                : 0;
+          const nextRail =
+            p.contextRailOpen !== undefined
+              ? p.contextRailOpen
+                ? 1
+                : 0
+              : existing
+                ? Number(existing["context_rail_open"])
+                : 0;
+
+          this.#db
+            .prepare(
+              `INSERT INTO thread_view_state
+               (thread_id, draft_text, last_read_seq, scroll_offset, context_rail_open, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(thread_id) DO UPDATE SET
+                 draft_text = excluded.draft_text,
+                 last_read_seq = excluded.last_read_seq,
+                 scroll_offset = excluded.scroll_offset,
+                 context_rail_open = excluded.context_rail_open,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(p.threadId, nextDraft, nextLastRead, nextScroll, nextRail, ts);
+
+          const row = this.#db
+            .prepare("SELECT * FROM thread_view_state WHERE thread_id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return mapViewState(p.threadId, row);
+        });
+      }
+
+      case "register_child_process": {
+        const p = params as {
+          pid: number;
+          pgid: number | null;
+          startedAtMs: number;
+          kind: string;
+          commandName?: string | null;
+          marker?: string | null;
+          threadId: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO child_processes
+               (pid, pgid, started_at_ms, kind, command_name, marker, thread_id, status, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)
+               ON CONFLICT(pid, started_at_ms) DO UPDATE SET
+                 pgid = excluded.pgid,
+                 kind = excluded.kind,
+                 command_name = COALESCE(excluded.command_name, child_processes.command_name),
+                 marker = COALESCE(excluded.marker, child_processes.marker),
+                 thread_id = excluded.thread_id,
+                 status = 'running'`,
+            )
+            .run(
+              p.pid,
+              p.pgid,
+              p.startedAtMs,
+              p.kind,
+              p.commandName ?? null,
+              p.marker ?? null,
+              p.threadId,
+              ts,
+            );
+          return { ok: true };
+        });
+      }
+
+      case "mark_child_process_status": {
+        const p = params as {
+          pid: number;
+          startedAtMs: number;
+          status: "exited" | "reaped";
+        };
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              "UPDATE child_processes SET status = ? WHERE pid = ? AND started_at_ms = ?",
+            )
+            .run(p.status, p.pid, p.startedAtMs);
+          return { ok: true };
+        });
+      }
+
+      case "list_running_child_processes": {
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM child_processes WHERE status = 'running' ORDER BY started_at_ms ASC",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return rows.map(
+          (row): ChildProcessRecord => ({
+            pid: Number(row["pid"]),
+            pgid: row["pgid"] != null ? Number(row["pgid"]) : null,
+            startedAtMs: Number(row["started_at_ms"]),
+            kind: String(row["kind"]),
+            commandName:
+              row["command_name"] != null ? String(row["command_name"]) : null,
+            marker: row["marker"] != null ? String(row["marker"]) : null,
+            threadId: row["thread_id"] != null ? String(row["thread_id"]) : null,
+            status: String(row["status"]) as ChildProcessRecord["status"],
+            createdAt: String(row["created_at"]),
+          }),
+        );
+      }
+
+      case "list_stranded_turns": {
+        const turnRows = this.#db
+          .prepare(
+            "SELECT * FROM turns WHERE status IN ('accepted','running','waiting_interaction') ORDER BY started_at ASC",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return turnRows.map((row) => {
+          const turn = mapTurn(row);
+          const pendingInteractions = (
+            this.#db
+              .prepare(
+                "SELECT * FROM interactions WHERE thread_id = ? AND status = 'pending' AND (turn_id = ? OR turn_id IS NULL) ORDER BY created_at ASC",
+              )
+              .all(turn.threadId, turn.id) as Array<Record<string, unknown>>
+          ).map(mapInteraction);
+          const toolExecutions = (
+            this.#db
+              .prepare("SELECT * FROM tool_executions WHERE turn_id = ? ORDER BY created_at ASC")
+              .all(turn.id) as Array<Record<string, unknown>>
+          ).map(mapToolExecution);
+          return {
+            turn,
+            pendingInteractions,
+            toolExecutions,
+          };
+        });
+      }
+
+      case "upsert_device_execution_grant": {
+        const g = params["grant"] as DeviceExecutionGrant;
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO device_execution_grants
+               (id, workspace_id, member_id, schedule_id, command_identity, working_dir, config_version, status, granted_at, invalidated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 command_identity = excluded.command_identity,
+                 working_dir = excluded.working_dir,
+                 config_version = excluded.config_version,
+                 status = excluded.status,
+                 invalidated_at = excluded.invalidated_at`,
+            )
+            .run(
+              g.id,
+              g.workspaceId,
+              g.memberId,
+              g.scheduleId,
+              g.commandIdentity,
+              g.workingDir,
+              g.configVersion,
+              g.status,
+              g.grantedAt,
+              g.invalidatedAt,
+            );
+          return g;
+        });
+      }
+
+      case "invalidate_device_execution_grants": {
+        const p = params as { workspaceId: string; scheduleId: string };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const res = this.#db
+            .prepare(
+              "UPDATE device_execution_grants SET status = 'invalidated', invalidated_at = ? WHERE workspace_id = ? AND schedule_id = ? AND status = 'active'",
+            )
+            .run(ts, p.workspaceId, p.scheduleId);
+          return { invalidated: res.changes };
+        });
+      }
+
+      case "get_active_device_execution_grant": {
+        const p = params as {
+          workspaceId: string;
+          memberId: string;
+          scheduleId: string;
+          commandIdentity: string;
+          workingDir: string;
+          configVersion: string;
+        };
+        const row = this.#db
+          .prepare(
+            `SELECT * FROM device_execution_grants
+             WHERE workspace_id = ? AND member_id = ? AND schedule_id = ?
+               AND command_identity = ? AND working_dir = ? AND config_version = ?
+               AND status = 'active'
+             LIMIT 1`,
+          )
+          .get(
+            p.workspaceId,
+            p.memberId,
+            p.scheduleId,
+            p.commandIdentity,
+            p.workingDir,
+            p.configVersion,
+          ) as Record<string, unknown> | undefined;
+        if (!row) return null;
+        return {
+          id: String(row["id"]),
+          workspaceId: String(row["workspace_id"]),
+          memberId: String(row["member_id"]),
+          scheduleId: String(row["schedule_id"]),
+          commandIdentity: String(row["command_identity"]),
+          workingDir: String(row["working_dir"]),
+          configVersion: String(row["config_version"]),
+          status: String(row["status"]) as DeviceExecutionGrant["status"],
+          grantedAt: String(row["granted_at"]),
+          invalidatedAt:
+            row["invalidated_at"] != null ? String(row["invalidated_at"]) : null,
+        };
+      }
+
+      case "list_device_execution_grants": {
+        const workspaceId = params["workspaceId"] as string | undefined;
+        const rows = (
+          workspaceId
+            ? this.#db
+                .prepare(
+                  "SELECT * FROM device_execution_grants WHERE workspace_id = ? ORDER BY granted_at DESC",
+                )
+                .all(workspaceId)
+            : this.#db
+                .prepare(
+                  "SELECT * FROM device_execution_grants ORDER BY granted_at DESC",
+                )
+                .all()
+        ) as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+          id: String(row["id"]),
+          workspaceId: String(row["workspace_id"]),
+          memberId: String(row["member_id"]),
+          scheduleId: String(row["schedule_id"]),
+          commandIdentity: String(row["command_identity"]),
+          workingDir: String(row["working_dir"]),
+          configVersion: String(row["config_version"]),
+          status: String(row["status"]) as DeviceExecutionGrant["status"],
+          grantedAt: String(row["granted_at"]),
+          invalidatedAt:
+            row["invalidated_at"] != null ? String(row["invalidated_at"]) : null,
+        }));
+      }
+
+      case "revoke_device_execution_grant": {
+        const grantId = String(params["grantId"]);
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              "UPDATE device_execution_grants SET status = 'revoked', invalidated_at = ? WHERE id = ?",
+            )
+            .run(ts, grantId);
+          return { ok: true };
+        });
+      }
+
+      case "upsert_paused_checkpoint": {
+        const c = params["checkpoint"] as PausedCheckpointEntry & {
+          threadId?: string | null;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          this.#db
+            .prepare(
+              `INSERT INTO paused_checkpoints
+               (approval_id, workspace_id, expected_version, schedule_id, schedule_run_id, lease_token, wake_agent_id, thread_id, checkpoint_json, prior_outputs_json, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(approval_id) DO UPDATE SET
+                 expected_version = excluded.expected_version,
+                 lease_token = excluded.lease_token,
+                 thread_id = excluded.thread_id,
+                 checkpoint_json = excluded.checkpoint_json,
+                 prior_outputs_json = excluded.prior_outputs_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(
+              c.approvalId,
+              c.workspaceId,
+              c.expectedVersion,
+              c.scheduleId,
+              c.scheduleRunId,
+              c.leaseToken,
+              c.wakeAgentId,
+              c.threadId ?? null,
+              JSON.stringify(c.checkpoint),
+              JSON.stringify(c.priorOutputs),
+              ts,
+            );
+          return { ok: true };
+        });
+      }
+
+      case "delete_paused_checkpoint": {
+        const approvalId = String(params["approvalId"]);
+        return this.#withTx(() => {
+          this.#db
+            .prepare("DELETE FROM paused_checkpoints WHERE approval_id = ?")
+            .run(approvalId);
+          return { ok: true };
+        });
+      }
+
+      case "list_paused_checkpoints": {
+        const rows = this.#db
+          .prepare(
+            "SELECT * FROM paused_checkpoints ORDER BY updated_at ASC",
+          )
+          .all() as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+          workspaceId: String(row["workspace_id"]),
+          approvalId: String(row["approval_id"]),
+          expectedVersion: Number(row["expected_version"]),
+          scheduleId: String(row["schedule_id"]),
+          scheduleRunId: String(row["schedule_run_id"]),
+          leaseToken: String(row["lease_token"]),
+          wakeAgentId:
+            row["wake_agent_id"] != null ? String(row["wake_agent_id"]) : null,
+          threadId: row["thread_id"] != null ? String(row["thread_id"]) : null,
+          checkpoint: safeJsonParse(String(row["checkpoint_json"]), {}),
+          priorOutputs: safeJsonParse<string[]>(
+            String(row["prior_outputs_json"]),
+            [],
+          ),
+        }));
+      }
+
+      case "close": {
+        this.#db.close();
+        enforceDbFilePermissions(this.#dbPath);
+        return { ok: true };
+      }
+
+      default:
+        throw new Error(`Unknown sqlite-worker method: ${method}`);
+    }
+  }
+}
+
+if (parentPort) {
+  const data = workerData as WorkerInitData;
+  const engine = new SqliteWorkerEngine(data.dbPath, data.blobsDir);
+  parentPort.on("message", (req: WorkerRequest) => {
+    try {
+      const result = engine.handle(req.method, req.params ?? {});
+      parentPort!.postMessage({ id: req.id, ok: true, result });
+      if (req.method === "close") {
+        parentPort!.close();
+      }
+    } catch (err) {
+      parentPort!.postMessage({
+        id: req.id,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+}

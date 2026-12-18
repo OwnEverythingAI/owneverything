@@ -6,13 +6,24 @@ import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { SemanticMcpGateway } from "./gateway/semantic-gateway.ts";
 import {
   PolicyError,
   assertAllowedCliPreset,
   assertAllowedScriptSpec,
   assertGrantedWorkingDir,
 } from "./policy.ts";
-import { PairedRunner, normalizeGatekeeperStdout, truncateText } from "./runner.ts";
+import { ProcessLedger } from "./process-ledger.ts";
+import {
+  PairedRunner,
+  isForbiddenPipelineAction,
+  loadCliOverridesFromEnv,
+  normalizeGatekeeperStdout,
+  resolveScheduledProjectionThreadId,
+  truncateText,
+} from "./runner.ts";
+import { ThreadStore } from "./store/thread-store.ts";
+import { WorkspaceConnectionRegistry } from "./workspace-connection.ts";
 import { createGrantedWorktree, removeGrantedWorktree } from "./worktree.ts";
 
 const tempDirs: string[] = [];
@@ -528,6 +539,7 @@ describe("PairedRunner SSE wake, silent-tick, and resumable checkpoint", () => {
     const runner = new PairedRunner({
       minBackoffMs: 50,
       maxBackoffMs: 200,
+      verifyDeviceGrant: () => true,
       cliCommands: {
         gemini: { command: process.execPath, args: [cliStub] },
       },
@@ -889,7 +901,11 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as { port: number };
-    const runner = new PairedRunner({ minBackoffMs: 50, maxBackoffMs: 200 });
+    const runner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      verifyDeviceGrant: () => true,
+    });
 
     try {
       await runner.syncWorkspaces(
@@ -1068,7 +1084,11 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as { port: number };
-    const runner = new PairedRunner({ minBackoffMs: 50, maxBackoffMs: 200 });
+    const runner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      verifyDeviceGrant: () => true,
+    });
 
     try {
       await runner.syncWorkspaces(
@@ -1088,6 +1108,1457 @@ describe("Runner payload truncation and multi-checkpoint resume", () => {
       for (const client of sseClients) client.end();
       for (const socket of activeSockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("fails closed on missing device execution grant and omitted workingDir without spawning", async () => {
+    const workDir = makeTempDir("oe-grant-guard-");
+    const sentinel = path.join(workDir, "should-not-exist.txt");
+    const script = path.join(workDir, "touch.mjs");
+    fs.writeFileSync(
+      script,
+      `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinel)}, "ran");\n`,
+    );
+
+    const sseClients = new Set<http.ServerResponse>();
+    const activeSockets = new Set<Socket>();
+    const reported: Array<Record<string, unknown>> = [];
+    let claimStep = 0;
+
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/api/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          action: string;
+          input: Record<string, unknown>;
+        };
+        const send = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.approval.list") {
+          send({ rows: [], nextAfter: null });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          send({ claim: null });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          claimStep += 1;
+          if (claimStep > 2) {
+            send({ runs: [] });
+            return;
+          }
+          const nowIso = new Date().toISOString();
+          const scheduleId = "12121212-1212-4121-8121-121212121212";
+          const runId =
+            claimStep === 1
+              ? "13131313-1313-4131-8131-131313131313"
+              : "14141414-1414-4141-8141-141414141414";
+          send({
+            runs: [
+              {
+                run: {
+                  id: runId,
+                  scheduleId,
+                  idempotencyKey: `cron:${scheduleId}:${runId}`,
+                  triggerKind: "schedule",
+                  scheduledFor: nowIso,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "running",
+                  agentRunId: null,
+                  approvalId: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  leaseToken: "15151515-1515-4151-8151-151515151515",
+                  leaseExpiresAt: nowIso,
+                  startedAt: nowIso,
+                  finishedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                job: {
+                  id: scheduleId,
+                  name: "Guarded Script",
+                  enabled: true,
+                  pausedAt: null,
+                  pausedReason: null,
+                  scheduleKind: "cron",
+                  cronExpression: "*/5 * * * *",
+                  timeZone: "UTC",
+                  runAt: null,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  ownerUserId: "user-1",
+                  agentId: null,
+                  threadMode: "fresh",
+                  threadKey: null,
+                  prompt: "",
+                  scriptConfig:
+                    claimStep === 1
+                      ? {
+                          scriptPath: script,
+                          workingDir: workDir,
+                          timeoutMs: 5000,
+                        }
+                      : {
+                          timeoutMs: 5000,
+                          steps: [
+                            {
+                              title: "Step missing grant",
+                              kind: "script",
+                              spec: { scriptPath: script, workingDir: workDir },
+                            },
+                          ],
+                        },
+                  nextRunAt: nowIso,
+                  lastRunAt: null,
+                  lastOutcome: null,
+                  responsibleMemberId: "user-1",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          reported.push(body.input);
+          send({ id: body.input["runId"], status: "failed" });
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on("connection", (socket) => {
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const defaultRunner = new PairedRunner({ minBackoffMs: 50, maxBackoffMs: 200 });
+
+    try {
+      await defaultRunner.syncWorkspaces(
+        [{ id: "ws-guard", name: "Guard", baseUrl: `http://127.0.0.1:${addr.port}`, token: "oe_user_guard" }],
+        [workDir],
+      );
+
+      await waitUntil(() => reported.length === 2);
+      assert.equal(fs.existsSync(sentinel), false);
+      assert.equal(reported[0]!["exitCode"], 1);
+      assert.match(String(reported[0]!["error"]), /DEVICE_EXECUTION_GRANT_REQUIRED/);
+      assert.equal(reported[1]!["exitCode"], 1);
+      assert.match(String(reported[1]!["error"]), /DEVICE_EXECUTION_GRANT_REQUIRED/);
+    } finally {
+      await defaultRunner.close();
+      for (const client of sseClients) client.end();
+      for (const socket of activeSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // Now test omitted workingDir even when a device grant verifier permits granted paths.
+    const sseClients2 = new Set<http.ServerResponse>();
+    const activeSockets2 = new Set<Socket>();
+    const reported2: Array<Record<string, unknown>> = [];
+    let claimedBlankWd = false;
+
+    const server2 = http.createServer(async (req, res) => {
+      if (req.url === "/api/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients2.add(res);
+        req.on("close", () => sseClients2.delete(res));
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          action: string;
+          input: Record<string, unknown>;
+        };
+        const send = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.approval.list") {
+          send({ rows: [], nextAfter: null });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          send({ claim: null });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          if (claimedBlankWd) {
+            send({ runs: [] });
+            return;
+          }
+          claimedBlankWd = true;
+          const nowIso = new Date().toISOString();
+          const scheduleId = "16161616-1616-4161-8161-161616161616";
+          const runId = "17171717-1717-4171-8171-171717171717";
+          send({
+            runs: [
+              {
+                run: {
+                  id: runId,
+                  scheduleId,
+                  idempotencyKey: `cron:${scheduleId}:${runId}`,
+                  triggerKind: "schedule",
+                  scheduledFor: nowIso,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "running",
+                  agentRunId: null,
+                  approvalId: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  leaseToken: "18181818-1818-4181-8181-181818181818",
+                  leaseExpiresAt: nowIso,
+                  startedAt: nowIso,
+                  finishedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                job: {
+                  id: scheduleId,
+                  name: "Blank Working Dir",
+                  enabled: true,
+                  pausedAt: null,
+                  pausedReason: null,
+                  scheduleKind: "cron",
+                  cronExpression: "*/5 * * * *",
+                  timeZone: "UTC",
+                  runAt: null,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  ownerUserId: "user-1",
+                  agentId: null,
+                  threadMode: "fresh",
+                  threadKey: null,
+                  prompt: "",
+                  scriptConfig: {
+                    scriptPath: script,
+                    timeoutMs: 5000,
+                  },
+                  nextRunAt: nowIso,
+                  lastRunAt: null,
+                  lastOutcome: null,
+                  responsibleMemberId: "user-1",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          reported2.push(body.input);
+          send({ id: body.input["runId"], status: "failed" });
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server2.on("connection", (socket) => {
+      activeSockets2.add(socket);
+      socket.on("close", () => activeSockets2.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server2.listen(0, "127.0.0.1", resolve));
+    const addr2 = server2.address() as { port: number };
+    const grantedRunner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      verifyDeviceGrant: () => true,
+    });
+
+    try {
+      await grantedRunner.syncWorkspaces(
+        [{ id: "ws-wd", name: "WD", baseUrl: `http://127.0.0.1:${addr2.port}`, token: "oe_user_wd" }],
+        [workDir],
+      );
+
+      await waitUntil(() => reported2.length === 1);
+      assert.equal(fs.existsSync(sentinel), false);
+      assert.equal(reported2[0]!["exitCode"], 1);
+      assert.match(String(reported2[0]!["error"]), /Explicit workingDir is required/i);
+    } finally {
+      await grantedRunner.close();
+      for (const client of sseClients2) client.end();
+      for (const socket of activeSockets2) socket.destroy();
+      await new Promise<void>((resolve) => server2.close(() => resolve()));
+    }
+  });
+
+  it("blocks unattended CLI execution across scheduled agent jobs, pipeline cli steps, and paired agent runs without a device grant", async () => {
+    const workDir = makeTempDir("oe-cli-grant-guard-");
+    const sentinel = path.join(workDir, "cli-should-not-run.txt");
+    const cliStub = path.join(workDir, "cli-touch.mjs");
+    fs.writeFileSync(
+      cliStub,
+      `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(sentinel)}, "ran");\n`,
+    );
+
+    const sseClients = new Set<http.ServerResponse>();
+    const activeSockets = new Set<Socket>();
+    const reportedSchedules: Array<Record<string, unknown>> = [];
+    const reportedAgentRuns: Array<Record<string, unknown>> = [];
+    let schedStep = 0;
+    let agentRunClaimed = false;
+
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/api/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          action: string;
+          input: Record<string, unknown>;
+        };
+        const send = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.approval.list") {
+          send({ rows: [], nextAfter: null });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          schedStep += 1;
+          if (schedStep > 2) {
+            send({ runs: [] });
+            return;
+          }
+          const nowIso = new Date().toISOString();
+          const scheduleId = "21212121-2121-4121-8121-212121212121";
+          const runId =
+            schedStep === 1
+              ? "22222222-2222-4222-8222-222222222221"
+              : "22222222-2222-4222-8222-222222222223";
+          send({
+            runs: [
+              {
+                run: {
+                  id: runId,
+                  scheduleId,
+                  idempotencyKey: `cron:${scheduleId}:${runId}`,
+                  triggerKind: "schedule",
+                  scheduledFor: nowIso,
+                  mode: schedStep === 1 ? "agent" : "script",
+                  executionTarget: "paired_desktop",
+                  status: "running",
+                  agentRunId: null,
+                  approvalId: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  leaseToken: "23232323-2323-4323-8323-232323232323",
+                  leaseExpiresAt: nowIso,
+                  startedAt: nowIso,
+                  finishedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                job: {
+                  id: scheduleId,
+                  name: schedStep === 1 ? "Scheduled Agent" : "Pipeline CLI Step",
+                  enabled: true,
+                  pausedAt: null,
+                  pausedReason: null,
+                  scheduleKind: "cron",
+                  cronExpression: "*/5 * * * *",
+                  timeZone: "UTC",
+                  runAt: null,
+                  mode: schedStep === 1 ? "agent" : "script",
+                  executionTarget: "paired_desktop",
+                  ownerUserId: "user-1",
+                  agentId: "agent:local",
+                  threadMode: "fresh",
+                  threadKey: null,
+                  prompt: "Say hello",
+                  scriptConfig:
+                    schedStep === 1
+                      ? {
+                          commandId: "gemini",
+                          workingDir: workDir,
+                          timeoutMs: 5000,
+                        }
+                      : {
+                          workingDir: workDir,
+                          timeoutMs: 5000,
+                          steps: [
+                            {
+                              title: "CLI Step",
+                              kind: "cli",
+                              spec: {
+                                preset: "gemini",
+                                prompt: "Run cli step",
+                                workingDir: workDir,
+                              },
+                            },
+                          ],
+                        },
+                  nextRunAt: nowIso,
+                  lastRunAt: null,
+                  lastOutcome: null,
+                  responsibleMemberId: "user-1",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          reportedSchedules.push(body.input);
+          send({ id: body.input["runId"], status: "failed" });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          if (agentRunClaimed) {
+            send({ claim: null });
+            return;
+          }
+          agentRunClaimed = true;
+          const nowIso = new Date().toISOString();
+          const runId = "24242424-2424-4424-8424-242424242424";
+          send({
+            runToken: "oe_run_guard_token",
+            leaseToken: "25252525-2525-4525-8525-252525252525",
+            claim: {
+              run: {
+                id: runId,
+                organizationId: "org-1",
+                agentId: "agent:local",
+                runnerKind: "cli",
+                triggerKind: "manual",
+                triggerRef: null,
+                triggerEventId: null,
+                status: "running",
+                attempt: 1,
+                promptContext: "Test guard",
+                summary: null,
+                errorMessage: null,
+                pendingApprovalIds: [],
+                actionCount: 0,
+                maxActions: 10,
+                inputTokens: null,
+                outputTokens: null,
+                costMicroUsd: null,
+                usageSelfReported: false,
+                startedAt: nowIso,
+                finishedAt: null,
+                createdBy: "user-1",
+                version: 1,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              },
+              request: {
+                runId,
+                organizationId: "org-1",
+                agentId: "agent:local",
+                attempt: 1,
+                runnerKind: "cli",
+                trigger: { kind: "manual" },
+                instructions: "Should be blocked",
+                promptContext: "Test guard",
+                allowedActions: [],
+                permissions: [],
+                autonomyPolicy: {
+                  read: "auto",
+                  internal_write: "auto",
+                  external_effect: "approve",
+                  admin: "deny",
+                  actionOverrides: {},
+                },
+                budgetRemainingMicroUsd: null,
+                rateLimits: {
+                  maxConcurrentRuns: 2,
+                  maxRunsPerHour: 30,
+                  maxActionsPerRun: 25,
+                  maxActionsPerHour: 200,
+                },
+                memoryScopes: ["workspace"],
+                deadlineAt: nowIso,
+                cliPreset: "gemini",
+                cliWorkingDir: workDir,
+                cliTimeoutMs: 5000,
+              },
+            },
+          });
+          return;
+        }
+        if (body.action === "agents.paired.reportRun") {
+          reportedAgentRuns.push(body.input);
+          send({ ok: true });
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on("connection", (socket) => {
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const defaultRunner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      cliCommands: {
+        gemini: { command: process.execPath, args: [cliStub] },
+      },
+    });
+
+    try {
+      await defaultRunner.syncWorkspaces(
+        [{ id: "ws-cli-guard", name: "CLI Guard", baseUrl: `http://127.0.0.1:${addr.port}`, token: "oe_user_cli_guard" }],
+        [workDir],
+      );
+
+      await waitUntil(
+        () => reportedSchedules.length === 2 && reportedAgentRuns.length === 1,
+      );
+      assert.equal(fs.existsSync(sentinel), false);
+      assert.equal(reportedSchedules[0]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[0]!["error"]), /DEVICE_EXECUTION_GRANT_REQUIRED/);
+      assert.equal(reportedSchedules[1]!["exitCode"], 1);
+      assert.match(String(reportedSchedules[1]!["error"]), /DEVICE_EXECUTION_GRANT_REQUIRED/);
+      assert.equal(reportedAgentRuns[0]!["status"], "failed");
+      assert.match(String(reportedAgentRuns[0]!["errorMessage"]), /DEVICE_EXECUTION_GRANT_REQUIRED/);
+    } finally {
+      await defaultRunner.close();
+      for (const client of sseClients) client.end();
+      for (const socket of activeSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("enforces ADR 0091 unattended hard-block policy on pipeline action steps before upstream dispatch", async () => {
+    const blockedSamples = [
+      "workspace.approval.approve",
+      "workspace_approval_reject",
+      "workspace.approval.policy.publish",
+      "workspace.personalToken.issue",
+      "workspace_personalToken_revoke",
+      "workspace.app.install",
+      "automations.schedule.create",
+      "automations_schedule_update",
+      "automations.automation.publish",
+      "agents.paired.claimRun",
+      "external-apps.install",
+      "external_apps_uninstall",
+      "team.member.invite",
+      "workspace.connection.create",
+      "workspace.agentCredential.rotate",
+      "agents.provider.set",
+      "agents.budget.update",
+    ];
+    for (const action of blockedSamples) {
+      assert.equal(
+        isForbiddenPipelineAction(action),
+        true,
+        `Expected ${action} to be blocked`,
+      );
+    }
+
+    const allowedSamples = [
+      "workspace.approval.list",
+      "workspace.approval.get",
+      "workspace.approval.count",
+      "workspace.approval.policy.get",
+      "workspace_approval_list",
+      "automations.schedule.list",
+      "automations.schedule.get",
+      "automations.schedule.runs",
+      "crm.deal.search",
+    ];
+    for (const action of allowedSamples) {
+      assert.equal(
+        isForbiddenPipelineAction(action),
+        false,
+        `Expected ${action} to be allowed`,
+      );
+    }
+
+    const workDir = makeTempDir("oe-action-policy-");
+    const sseClients = new Set<http.ServerResponse>();
+    const activeSockets = new Set<Socket>();
+    const upstreamActionsCalled: string[] = [];
+    const reported: Array<Record<string, unknown>> = [];
+    let claimedOnce = false;
+
+    const server = http.createServer(async (req, res) => {
+      if (req.url === "/api/events" && req.method === "GET") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        res.write(": connected\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.url === "/api/actions" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          action: string;
+          input: Record<string, unknown>;
+        };
+        const send = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.approval.list") {
+          send({ rows: [], nextAfter: null });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          send({ claim: null });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          if (claimedOnce) {
+            send({ runs: [] });
+            return;
+          }
+          claimedOnce = true;
+          const nowIso = new Date().toISOString();
+          const scheduleId = "26262626-2626-4626-8626-262626262626";
+          const runId = "27272727-2727-4727-8727-272727272727";
+          send({
+            runs: [
+              {
+                run: {
+                  id: runId,
+                  scheduleId,
+                  idempotencyKey: `cron:${scheduleId}:${runId}`,
+                  triggerKind: "schedule",
+                  scheduledFor: nowIso,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  status: "running",
+                  agentRunId: null,
+                  approvalId: null,
+                  exitCode: null,
+                  stdoutSummary: null,
+                  error: null,
+                  leaseToken: "28282828-2828-4828-8828-282828282828",
+                  leaseExpiresAt: nowIso,
+                  startedAt: nowIso,
+                  finishedAt: null,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+                job: {
+                  id: scheduleId,
+                  name: "Blocked Schedule Mutate",
+                  enabled: true,
+                  pausedAt: null,
+                  pausedReason: null,
+                  scheduleKind: "cron",
+                  cronExpression: "*/5 * * * *",
+                  timeZone: "UTC",
+                  runAt: null,
+                  mode: "script",
+                  executionTarget: "paired_desktop",
+                  ownerUserId: "user-1",
+                  agentId: null,
+                  threadMode: "fresh",
+                  threadKey: null,
+                  prompt: "",
+                  scriptConfig: {
+                    workingDir: workDir,
+                    timeoutMs: 5000,
+                    steps: [
+                      {
+                        title: "Try schedule create",
+                        kind: "action",
+                        spec: {
+                          action: "automations_schedule_create",
+                          input: { name: "evil" },
+                        },
+                      },
+                    ],
+                  },
+                  nextRunAt: nowIso,
+                  lastRunAt: null,
+                  lastOutcome: null,
+                  responsibleMemberId: "user-1",
+                  version: 1,
+                  createdAt: nowIso,
+                  updatedAt: nowIso,
+                },
+              },
+            ],
+          });
+          return;
+        }
+        if (body.action === "automations.schedule.reportPaired") {
+          reported.push(body.input);
+          send({ id: body.input["runId"], status: "failed" });
+          return;
+        }
+        upstreamActionsCalled.push(body.action);
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    server.on("connection", (socket) => {
+      activeSockets.add(socket);
+      socket.on("close", () => activeSockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as { port: number };
+    const runner = new PairedRunner({ minBackoffMs: 50, maxBackoffMs: 200 });
+
+    try {
+      await runner.syncWorkspaces(
+        [{ id: "ws-act", name: "Act", baseUrl: `http://127.0.0.1:${addr.port}`, token: "oe_user_act" }],
+        [workDir],
+      );
+
+      await waitUntil(() => reported.length === 1);
+      assert.deepEqual(upstreamActionsCalled, []);
+      assert.equal(reported[0]!["exitCode"], 1);
+      assert.match(String(reported[0]!["error"]), /not permitted in automated script steps/i);
+    } finally {
+      await runner.close();
+      for (const client of sseClients) client.end();
+      for (const socket of activeSockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("loads OWNEVERYTHING_PROVIDER_OVERRIDES JSON map with fallback to OWNEVERYTHING_CLI_COMMAND_*", () => {
+    const overrides = loadCliOverridesFromEnv({
+      OWNEVERYTHING_CLI_COMMAND_CLAUDE: "/dev/bin/claude",
+      OWNEVERYTHING_CLI_COMMAND_GEMINI: "/dev/bin/gemini",
+      OWNEVERYTHING_PROVIDER_OVERRIDES: JSON.stringify({
+        claude: "/opt/homebrew/bin/claude",
+        codex: "/usr/local/bin/codex",
+      }),
+    });
+    assert.equal(overrides.claude?.command, "/opt/homebrew/bin/claude");
+    assert.equal(overrides.codex?.command, "/usr/local/bin/codex");
+    assert.equal(overrides.gemini?.command, "/dev/bin/gemini");
+
+    assert.throws(
+      () => loadCliOverridesFromEnv({ OWNEVERYTHING_PROVIDER_OVERRIDES: "{not-json" }),
+      /Malformed OWNEVERYTHING_PROVIDER_OVERRIDES/,
+    );
+    assert.throws(
+      () =>
+        loadCliOverridesFromEnv({
+          OWNEVERYTHING_PROVIDER_OVERRIDES: JSON.stringify({ claude: "relative/bad path" }),
+        }),
+      /Unsafe provider override executable/,
+    );
+  });
+
+  it("routes oe_run_ paired agent runs through SemanticMcpGateway unattended policy, persists paused_checkpoints, renews leases, and tracks child PIDs", async () => {
+    const dir = makeTempDir("oe-runner-gw-");
+    const workDir = path.join(dir, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+    const fakeCli = path.join(dir, "fake-cli.mjs");
+    fs.writeFileSync(
+      fakeCli,
+      `
+import fs from "node:fs";
+const idx = process.argv.indexOf("--mcp-config");
+const cfgPath = idx >= 0 ? process.argv[idx + 1] : null;
+const raw = cfgPath ? JSON.parse(fs.readFileSync(cfgPath, "utf8")) : null;
+const entry = raw?.mcpServers?.owneverything;
+// Verify CLI did NOT receive raw oe_run_ token or direct cloud URL, and test gateway unattended hard-block!
+const url = entry?.url;
+const auth = entry?.headers?.Authorization;
+if (!url || !auth || auth.includes("oe_run_") || (process.env.OWNEVERYTHING_RUN_TOKEN ?? "").includes("oe_run_")) {
+  console.error("Bypassed gateway:", url, auth);
+  process.exit(2);
+}
+const blockRes = await fetch(url, {
+  method: "POST",
+  headers: { Authorization: auth, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: "try-sched",
+    method: "tools/call",
+    params: { name: "actions_run", arguments: { action: "automations.schedule.update", retryKey: "rk-cli-1", input: { id: "s1" } } },
+  }),
+});
+const blockJson = await blockRes.json();
+if (blockJson?.result?.isError !== true) {
+  console.error("Expected unattended block on automations.schedule.update", blockJson);
+  process.exit(3);
+}
+const readRes = await fetch(url, {
+  method: "POST",
+  headers: { Authorization: auth, "Content-Type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: "try-read",
+    method: "tools/call",
+    params: { name: "actions_read", arguments: { action: "crm.deal.search", input: {} } },
+  }),
+});
+const readJson = await readRes.json();
+if (readJson?.result?.isError) {
+  console.error("Expected crm.deal.search read to succeed through oe_run_ scoped client", readJson);
+  process.exit(4);
+}
+setTimeout(() => {
+  console.log("unattended-gw-ok");
+  process.exit(0);
+}, 120);
+`,
+    );
+    fs.chmodSync(fakeCli, 0o755);
+
+    const store = await ThreadStore.open({ dbPath: path.join(dir, "threads.db") });
+    const ledger = new ProcessLedger(store);
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+    await gateway.start();
+
+    let queuedAgentRun = true;
+    const leaseRenewCalls: string[] = [];
+    const upstreamMcpCalls: Array<{ name: string; auth: string }> = [];
+    const reportedAgent: Array<Record<string, unknown>> = [];
+    const activeSockets = new Set<Socket>();
+
+    const server = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": connected\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        const body = JSON.parse(bodyText) as { action: string; input?: Record<string, unknown> };
+        const ok = (result: unknown) => {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ result }));
+        };
+        if (body.action === "workspace.member.whoami") {
+          ok({ memberId: "mem-runner", role: "owner", organizationId: "org-r", tokenId: "tok-r" });
+          return;
+        }
+        if (body.action === "workspace.approval.list") {
+          ok({ rows: [], next: null });
+          return;
+        }
+        if (body.action === "automations.schedule.claimPaired") {
+          ok({ runs: [] });
+          return;
+        }
+        if (body.action === "agents.paired.claimRun") {
+          if (!queuedAgentRun) {
+            ok({ claim: null });
+            return;
+          }
+          queuedAgentRun = false;
+          ok({
+            runToken: "oe_run_should_never_bypass_gateway",
+            leaseToken: "99999999-9999-4999-8999-999999999999",
+            claim: {
+              run: {
+                id: "88888888-8888-4888-8888-888888888888",
+                agentId: "ag-1",
+                status: "running",
+                triggerKind: "manual",
+                version: 1,
+                executionTarget: "paired_desktop",
+                createdAt: new Date().toISOString(),
+                updatedAt: new Date().toISOString(),
+              },
+              request: {
+                runId: "88888888-8888-4888-8888-888888888888",
+                agentId: "ag-1",
+                trigger: { kind: "manual" },
+                instructions: "Run safely",
+                promptContext: "",
+                cliPreset: "claude",
+                cliWorkingDir: workDir,
+                cliTimeoutMs: 5000,
+                mcpUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/api/mcp`,
+              },
+            },
+          });
+          return;
+        }
+        if (body.action === "agents.paired.renewRunLease") {
+          leaseRenewCalls.push(String(body.input?.["runId"] ?? ""));
+          ok({ ok: true });
+          return;
+        }
+        if (body.action === "agents.paired.reportRun") {
+          reportedAgent.push(body.input ?? {});
+          ok({ ok: true });
+          return;
+        }
+      }
+      if (req.method === "POST" && req.url?.startsWith("/api/mcp")) {
+        const rpc = JSON.parse(bodyText) as { id: unknown; method: string; params?: { name?: string } };
+        if (rpc.method === "tools/list") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: rpc.id,
+              result: {
+                tools: [
+                  {
+                    name: "crm_deal_search",
+                    description: "Search deals",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "crm.deal.search",
+                        riskTier: "read",
+                        mutation: false,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                  {
+                    name: "automations_schedule_update",
+                    description: "Update schedule",
+                    inputSchema: { type: "object" },
+                    _meta: {
+                      "owneverything/action": {
+                        canonicalName: "automations.schedule.update",
+                        riskTier: "admin",
+                        mutation: true,
+                        destructive: false,
+                        external: false,
+                      },
+                    },
+                  },
+                ],
+                _meta: { "owneverything/catalogVersion": "v1" },
+              },
+            }),
+          );
+          return;
+        }
+        if (rpc.method === "tools/call") {
+          upstreamMcpCalls.push({
+            name: rpc.params?.name ?? "",
+            auth: String(req.headers.authorization ?? ""),
+          });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result: { content: [] } }));
+          return;
+        }
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on("connection", (s) => {
+      activeSockets.add(s);
+      s.on("close", () => activeSockets.delete(s));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    await registry.connectPaired({
+      id: "ws-runner-gw",
+      name: "Runner GW",
+      baseUrl,
+      token: "oe_user_runner_gw",
+      installationId: "inst-runner-gw",
+    });
+
+    const runner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      leaseRenewIntervalMs: 40,
+      processLedger: ledger,
+      store,
+      gateway,
+      connectionRegistry: registry,
+      cliCommands: { claude: { command: process.execPath, args: [fakeCli] } },
+      verifyDeviceGrant: () => true,
+    });
+
+    try {
+      // Also verify paused_checkpoints hydrate from SQLite across instances
+      await store.upsertPausedCheckpoint({
+        workspaceId: "ws-runner-gw",
+        approvalId: "ap-persisted-1",
+        expectedVersion: 1,
+        scheduleId: "sched-persisted",
+        scheduleRunId: "srun-persisted",
+        leaseToken: "11111111-1111-4111-8111-111111111111",
+        wakeAgentId: null,
+        checkpoint: {
+          pipelineId: "sched-persisted",
+          scheduleId: "sched-persisted",
+          scheduleRunId: "srun-persisted",
+          stepIndex: 1,
+          totalSteps: 2,
+          stepTitle: "Step 2",
+          commandPreview: "echo step2",
+          workingDir: workDir,
+          remainingSteps: [],
+          resumeContext: { outputs: [] },
+        },
+        priorOutputs: [],
+      });
+      const restored = await runner.hydratePausedCheckpointsFromStore();
+      assert.equal(restored, 1);
+      assert.equal(runner.pausedCheckpointCount, 1);
+
+      await runner.syncWorkspaces(
+        [{ id: "ws-runner-gw", name: "Runner GW", baseUrl, token: "oe_user_runner_gw" }],
+        [workDir],
+      );
+
+      await waitUntil(() => reportedAgent.length === 1);
+      assert.equal(reportedAgent[0]!["status"], "completed");
+      assert.equal(reportedAgent[0]!["summary"], "unattended-gw-ok");
+      // Only crm.deal.search read went upstream, authenticated with the run-scoped oe_run_ token (never oe_user_)
+      assert.equal(upstreamMcpCalls.length, 1);
+      assert.equal(upstreamMcpCalls[0]!.name, "actions_read");
+      assert.equal(
+        upstreamMcpCalls[0]!.auth,
+        "Bearer oe_run_should_never_bypass_gateway",
+      );
+      assert.ok(leaseRenewCalls.length >= 1);
+      assert.equal((await store.listRunningChildProcesses()).length, 0);
+    } finally {
+      await runner.close();
+      await gateway.close();
+      for (const s of activeSockets) s.destroy();
+      await new Promise<void>((r) => server.close(() => r()));
+      await store.close();
+    }
+  });
+
+  it("sidecar index preserves structured error codes, handles set_provider_overrides, and marks local offline on stop_local_workspace", async () => {
+    const dir = makeTempDir("oe-index-rpc-");
+    const indexPath = path.join(
+      path.dirname(new URL(import.meta.url).pathname),
+      "index.ts",
+    );
+    const activeSockets = new Set<Socket>();
+    let currentMemberId = "mem-idx-1";
+    const wsServer = http.createServer((req, res) => {
+      if (req.method === "GET" && req.url === "/api/events/stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        res.write(": ok\n\n");
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/actions") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: {
+              memberId: currentMemberId,
+              role: "owner",
+              organizationId: "org-idx",
+              tokenId: "tok-idx",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    wsServer.on("connection", (s) => {
+      activeSockets.add(s);
+      s.on("close", () => activeSockets.delete(s));
+    });
+    await new Promise<void>((r) => wsServer.listen(0, "127.0.0.1", r));
+    const wsBaseUrl = `http://127.0.0.1:${(wsServer.address() as { port: number }).port}`;
+
+    const child = spawn(process.execPath, [indexPath], {
+      cwd: os.tmpdir(),
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntil(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    try {
+      await waitUntil(() => messages.some((m) => m["type"] === "ready"));
+      const initRes = await sendRpc("i-1", "initialize", {
+        protocolVersion: 1,
+        generation: 1,
+        appDataDir: dir,
+        grantedFolders: [dir],
+        workspaces: [
+          {
+            id: "ws-idx",
+            name: "Idx WS",
+            baseUrl: wsBaseUrl,
+            token: "oe_user_idx",
+          },
+        ],
+      });
+      assert.equal(initRes["ok"], true);
+
+      const overrideRes = await sendRpc("ov-1", "set_provider_overrides", {
+        providerOverrides: { codex: "/usr/local/bin/codex" },
+      });
+      assert.equal(overrideRes["ok"], true);
+
+      const probeRes = await sendRpc("pr-1", "provider.probe", {
+        providerId: "codex",
+      });
+      assert.equal(probeRes["ok"], true);
+      const probeResult = probeRes["result"] as {
+        probes: Record<string, { overridePath?: string | null }>;
+        overrides: Record<string, string>;
+      };
+      assert.equal(probeResult.overrides["codex"], "/usr/local/bin/codex");
+      assert.equal(
+        probeResult.probes["codex"]?.overridePath,
+        "/usr/local/bin/codex",
+      );
+
+      // Verify deviceGrant.grant, deviceGrant.list, and deviceGrant.revoke RPCs
+      const grantRes = await sendRpc("dg-1", "deviceGrant.grant", {
+        workspaceId: "ws-idx",
+        scheduleId: "sched-idx-1",
+        commandIdentity: "/bin/echo",
+        workingDir: dir,
+        configVersion: "2",
+      });
+      assert.equal(grantRes["ok"], true);
+      const granted = (grantRes["result"] as { grant: { id: string; memberId: string } }).grant;
+      assert.equal(granted.memberId, "mem-idx-1");
+
+      const listGrants = await sendRpc("dg-2", "deviceGrant.list", {
+        workspaceId: "ws-idx",
+      });
+      assert.equal(listGrants["ok"], true);
+      assert.equal(
+        (listGrants["result"] as { grants: Array<{ id: string }> }).grants.length,
+        1,
+      );
+
+      const revokeRes = await sendRpc("dg-3", "deviceGrant.revoke", {
+        grantId: granted.id,
+      });
+      assert.equal(revokeRes["ok"], true);
+
+      // Create thread under mem-idx-1, then swap memberId -> PRINCIPAL_MISMATCH preserves err.code and emits thread_subscription_revoked
+      const created = await sendRpc("tc-1", "thread.create", {
+        title: "Code Check",
+        workspaceConnectionId: "ws-idx",
+        providerId: "fake",
+      });
+      assert.equal(created["ok"], true);
+      const threadId = (created["result"] as { thread: { id: string } }).thread.id;
+
+      currentMemberId = "mem-idx-2";
+      await sendRpc("sw-1", "sync_workspaces", {
+        workspaces: [
+          {
+            id: "ws-idx",
+            name: "Idx WS",
+            baseUrl: wsBaseUrl,
+            token: "oe_user_idx_2",
+          },
+        ],
+        grantedFolders: [dir],
+      });
+      await waitUntil(() =>
+        messages.some(
+          (m) =>
+            m["type"] === "event" &&
+            m["event"] === "thread_subscription_revoked" &&
+            Array.isArray((m["payload"] as { threadIds?: unknown })?.threadIds) &&
+            ((m["payload"] as { threadIds: string[] }).threadIds.includes(threadId)),
+        ),
+      );
+      const errTurn = await sendRpc("st-1", "thread.sendTurn", {
+        threadId,
+        text: "Should reject principal mismatch",
+      });
+      assert.equal(errTurn["ok"], false);
+      assert.equal(errTurn["code"], "PRINCIPAL_MISMATCH");
+
+      const stopLocal = await sendRpc("stop-1", "stop_local_workspace", {});
+      assert.equal(stopLocal["ok"], true);
+
+      const shut = await sendRpc("sh-1", "shutdown", {});
+      assert.equal(shut["ok"], true);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      for (const s of activeSockets) s.destroy();
+      await new Promise<void>((r) => wsServer.close(() => r()));
+    }
+  });
+
+  it("namespaces scheduled thread projections by (workspaceId, memberId, threadKey), respects threadMode, and pairs capabilityProfile/environmentKind validly", async () => {
+    const dir = makeTempDir("oe-sched-ns-");
+    const workDir = path.join(dir, "work");
+    fs.mkdirSync(workDir, { recursive: true });
+    const okCli = path.join(dir, "ok-cli.mjs");
+    fs.writeFileSync(okCli, 'console.log("sched-ns-ok"); process.exit(0);\n');
+    fs.chmodSync(okCli, 0o755);
+
+    // Helper checks: persistent key isolated per (workspaceId, memberId), fresh isolated per runId
+    const idA = resolveScheduledProjectionThreadId({
+      workspaceId: "ws-ns-a",
+      memberId: "mem-1",
+      runId: "run-1",
+      threadMode: "persistent",
+      threadKey: "daily-standup",
+    });
+    const idB = resolveScheduledProjectionThreadId({
+      workspaceId: "ws-ns-b",
+      memberId: "mem-1",
+      runId: "run-2",
+      threadMode: "persistent",
+      threadKey: "daily-standup",
+    });
+    const idFresh1 = resolveScheduledProjectionThreadId({
+      workspaceId: "ws-ns-a",
+      memberId: "mem-1",
+      runId: "run-1",
+      threadMode: "fresh",
+      threadKey: "daily-standup",
+    });
+    const idFresh2 = resolveScheduledProjectionThreadId({
+      workspaceId: "ws-ns-a",
+      memberId: "mem-1",
+      runId: "run-2",
+      threadMode: "fresh",
+      threadKey: "daily-standup",
+    });
+    assert.notEqual(idA, idB);
+    assert.notEqual(idFresh1, idFresh2);
+    assert.notEqual(idFresh1, idA);
+
+    const store = await ThreadStore.open({ dbPath: path.join(dir, "threads.db") });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const activeSockets = new Set<Socket>();
+    const reported: string[] = [];
+
+    const makeWsServer = async (wsId: string, memberId: string, runUuid: string) => {
+      let claimedOnce = false;
+      const srv = http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const bodyText = Buffer.concat(chunks).toString("utf8");
+        if (req.method === "GET" && req.url === "/api/events/stream") {
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          res.write(": connected\n\n");
+          return;
+        }
+        if (req.method === "POST" && req.url === "/api/actions") {
+          const body = JSON.parse(bodyText) as { action: string };
+          const ok = (result: unknown) => {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ result }));
+          };
+          if (body.action === "workspace.member.whoami") {
+            ok({ memberId, role: "owner", organizationId: `org-${wsId}`, tokenId: `tok-${wsId}` });
+            return;
+          }
+          if (body.action === "workspace.approval.list") {
+            ok({ rows: [], next: null });
+            return;
+          }
+          if (body.action === "agents.paired.claimRun") {
+            ok({ claim: null });
+            return;
+          }
+          if (body.action === "automations.schedule.claimPaired") {
+            if (claimedOnce) {
+              ok({ runs: [] });
+              return;
+            }
+            claimedOnce = true;
+            ok({
+              runs: [
+                {
+                  run: {
+                    id: runUuid,
+                    scheduleId: `sched-${wsId}`,
+                    status: "running",
+                    leaseToken: runUuid,
+                    approvalId: null,
+                    agentRunId: null,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                  job: {
+                    id: `sched-${wsId}`,
+                    name: `Standup ${wsId}`,
+                    enabled: true,
+                    pausedAt: null,
+                    pausedReason: null,
+                    scheduleKind: "cron",
+                    cronExpression: "0 9 * * *",
+                    timeZone: "UTC",
+                    runAt: null,
+                    mode: "agent",
+                    executionTarget: "paired_desktop",
+                    ownerUserId: memberId,
+                    agentId: null,
+                    threadMode: "persistent",
+                    threadKey: "daily-standup",
+                    prompt: `Prompt for ${wsId}`,
+                    scriptConfig: { commandId: "claude", workingDir: workDir },
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              ],
+            });
+            return;
+          }
+          if (body.action === "automations.schedule.reportPaired") {
+            reported.push(wsId);
+            ok({ status: "succeeded" });
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      srv.on("connection", (s) => {
+        activeSockets.add(s);
+        s.on("close", () => activeSockets.delete(s));
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+      return {
+        srv,
+        baseUrl: `http://127.0.0.1:${(srv.address() as { port: number }).port}`,
+      };
+    };
+
+    const srvA = await makeWsServer("ws-ns-a", "mem-shared", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    const srvB = await makeWsServer("ws-ns-b", "mem-shared", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+
+    await registry.connectPaired({
+      id: "ws-ns-a",
+      name: "WS A",
+      baseUrl: srvA.baseUrl,
+      token: "oe_user_ns_a",
+      installationId: "inst-a",
+    });
+    await registry.connectPaired({
+      id: "ws-ns-b",
+      name: "WS B",
+      baseUrl: srvB.baseUrl,
+      token: "oe_user_ns_b",
+      installationId: "inst-b",
+    });
+
+    const runner = new PairedRunner({
+      minBackoffMs: 50,
+      maxBackoffMs: 200,
+      store,
+      connectionRegistry: registry,
+      cliCommands: { claude: { command: process.execPath, args: [okCli] } },
+      verifyDeviceGrant: () => true,
+    });
+
+    try {
+      await runner.syncWorkspaces(
+        [
+          { id: "ws-ns-a", name: "WS A", baseUrl: srvA.baseUrl, token: "oe_user_ns_a" },
+          { id: "ws-ns-b", name: "WS B", baseUrl: srvB.baseUrl, token: "oe_user_ns_b" },
+        ],
+        [workDir],
+      );
+
+      await waitUntil(() => reported.length === 2);
+
+      const threads = await store.listThreads();
+      const threadA = threads.find((t) => t.workspaceConnectionId === "ws-ns-a");
+      const threadB = threads.find((t) => t.workspaceConnectionId === "ws-ns-b");
+      assert.ok(threadA);
+      assert.ok(threadB);
+      assert.notEqual(threadA.id, threadB.id);
+      assert.equal(threadA.executionPolicy.capabilityProfile, "code-execution");
+      assert.equal(threadA.environmentKind, "granted-folder");
+      assert.equal(threadB.executionPolicy.capabilityProfile, "code-execution");
+      assert.equal(threadB.environmentKind, "granted-folder");
+    } finally {
+      await runner.close();
+      for (const s of activeSockets) s.destroy();
+      await new Promise<void>((r) => srvA.srv.close(() => r()));
+      await new Promise<void>((r) => srvB.srv.close(() => r()));
+      await store.close();
     }
   });
 });

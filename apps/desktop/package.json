@@ -7,11 +7,14 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
     "build": "tsc -p tsconfig.json && vite build && pnpm run build:sidecar",
-    "build:sidecar": "esbuild sidecar/index.ts --bundle --platform=node --target=node22 --format=esm --outfile=dist-sidecar/index.mjs --banner:js=\"import { createRequire as __oeCreateRequire } from 'node:module'; const require = __oeCreateRequire(import.meta.url);\"",
+    "build:sidecar": "esbuild sidecar/index.ts sidecar/store/sqlite-worker.ts --bundle --platform=node --target=node22 --format=esm --outdir=dist-sidecar --out-extension:.js=.mjs --entry-names=[name] --banner:js=\"import { createRequire as __oeCreateRequire } from 'node:module'; const require = __oeCreateRequire(import.meta.url);\"",
+    "build:local-web": "pnpm --filter @owneverything/web build && node ../web/scripts/build-migrate.mjs && node -e \"import('node:fs').then(fs => { fs.rmSync('dist-local-web', { recursive: true, force: true }); fs.mkdirSync('dist-local-web', { recursive: true }); fs.cpSync('../web/.output', 'dist-local-web/.output', { recursive: true, dereference: true }); fs.cpSync('../web/.output-migrate', 'dist-local-web/.output-migrate', { recursive: true, dereference: true }); })\"",
+    "fetch:node": "node scripts/fetch-node-runtime.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test 'sidecar/*.test.ts' 'src/*.test.ts' 'scripts/*.test.mjs'"
+    "test": "node --import tsx --test 'sidecar/**/*.test.ts' 'src/**/*.test.ts' 'scripts/*.test.mjs'"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "^0.29.0",
     "@owneverything/contracts": "workspace:*",
     "@owneverything/host": "workspace:*",
     "react": "19.3.1",
@@ -23,6 +26,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.1.2",
+    "esbuild": "^0.28.2",
     "tsx": "4.23.15",
     "vite": "8.3.5"
   }

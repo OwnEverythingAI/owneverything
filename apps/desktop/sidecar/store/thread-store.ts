@@ -1,0 +1,534 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import type { ExecutionPolicy, ThreadAttachment } from "../providers/types.ts";
+import type {
+  ChildProcessRecord,
+  DeviceExecutionGrant,
+  InteractionKind,
+  InteractionStatus,
+  MessageRole,
+  PausedCheckpointEntry,
+  ProviderSession,
+  QueuedInput,
+  ThreadEvent,
+  ThreadInteraction,
+  ThreadMessage,
+  ThreadMessageContent,
+  ThreadRecord,
+  ThreadSnapshot,
+  ThreadSummary,
+  ThreadTurn,
+  ThreadViewState,
+  ThreadWorkspaceBinding,
+  ToolExecution,
+  ToolExecutionStatus,
+  TurnStatus,
+  WorkspaceConnection,
+} from "../types.ts";
+
+export interface ThreadStoreOptions {
+  readonly dbPath: string;
+  readonly blobsDir?: string;
+  readonly workerPath?: string;
+}
+
+export interface StrandedTurnRecord {
+  readonly turn: ThreadTurn;
+  readonly pendingInteractions: readonly ThreadInteraction[];
+  readonly toolExecutions: readonly ToolExecution[];
+}
+
+interface WorkerResponse {
+  readonly id: string;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: string;
+}
+
+export function resolveSqliteWorkerPath(moduleDir?: string): string {
+  const here = moduleDir ?? path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(here, "sqlite-worker.mjs"),
+    path.join(here, "store", "sqlite-worker.mjs"),
+    path.join(here, "sqlite-worker.ts"),
+    path.join(here, "store", "sqlite-worker.ts"),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0]!;
+}
+
+export class ThreadStore {
+  readonly dbPath: string;
+  readonly blobsDir: string;
+  readonly workerPath: string;
+  readonly #worker: Worker;
+  readonly #pending = new Map<
+    string,
+    { resolve: (value: unknown) => void; reject: (err: Error) => void }
+  >();
+  #closed = false;
+  #closing = false;
+  #closePromise: Promise<void> | null = null;
+
+  private constructor(
+    dbPath: string,
+    blobsDir: string,
+    workerPath: string,
+    worker: Worker,
+  ) {
+    this.dbPath = dbPath;
+    this.blobsDir = blobsDir;
+    this.workerPath = workerPath;
+    this.#worker = worker;
+
+    worker.on("message", (msg: WorkerResponse) => {
+      const entry = this.#pending.get(msg.id);
+      if (!entry) return;
+      this.#pending.delete(msg.id);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        entry.reject(new Error(msg.error ?? "SQLite worker RPC failed"));
+      }
+    });
+
+    worker.on("error", (err) => {
+      this.#rejectAllPending(
+        err instanceof Error ? err : new Error(String(err)),
+      );
+    });
+
+    worker.on("exit", (code) => {
+      this.#closed = true;
+      this.#rejectAllPending(
+        new Error(`SQLite worker exited with code ${code}`),
+      );
+    });
+  }
+
+  static async open(options: ThreadStoreOptions): Promise<ThreadStore> {
+    const dbPath = path.resolve(options.dbPath);
+    const blobsDir = path.resolve(
+      options.blobsDir ?? path.join(path.dirname(dbPath), "blobs"),
+    );
+    const workerPath = options.workerPath ?? resolveSqliteWorkerPath();
+    const worker = new Worker(workerPath, {
+      workerData: { dbPath, blobsDir },
+    });
+    const store = new ThreadStore(dbPath, blobsDir, workerPath, worker);
+    // Wait until schema migrations & pragmas are complete before returning.
+    await store.getSchemaInfo();
+    return store;
+  }
+
+  #rejectAllPending(err: Error): void {
+    for (const [id, entry] of this.#pending.entries()) {
+      this.#pending.delete(id);
+      entry.reject(err);
+    }
+  }
+
+  #call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (this.#closed || (this.#closing && method !== "close")) {
+      return Promise.reject(new Error("ThreadStore is closed"));
+    }
+    const id = randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      this.#pending.set(id, {
+        resolve: (v) => resolve(v as T),
+        reject,
+      });
+      this.#worker.postMessage({ id, method, params });
+    });
+  }
+
+  async close(): Promise<void> {
+    if (this.#closePromise) return this.#closePromise;
+    this.#closePromise = (async () => {
+      if (!this.#closed) {
+        this.#closing = true;
+        try {
+          await this.#call("close");
+        } catch {
+          // ignore if worker already closed
+        }
+        this.#closed = true;
+        await this.#worker.terminate();
+        this.#rejectAllPending(new Error("ThreadStore is closed"));
+      }
+    })();
+    return this.#closePromise;
+  }
+
+  getSchemaInfo(): Promise<{
+    migrations: Array<{ version: number; applied_at: string }>;
+    pragmas: Record<string, unknown>;
+    tables: string[];
+  }> {
+    return this.#call("get_schema_info");
+  }
+
+  upsertConnection(
+    connection: WorkspaceConnection,
+  ): Promise<WorkspaceConnection> {
+    return this.#call("upsert_connection", { connection });
+  }
+
+  listConnections(): Promise<WorkspaceConnection[]> {
+    return this.#call("list_connections");
+  }
+
+  getConnection(id: string): Promise<WorkspaceConnection | null> {
+    return this.#call("get_connection", { id });
+  }
+
+  createThread(params: {
+    readonly id: string;
+    readonly title: string;
+    readonly workspaceConnectionId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: string;
+    readonly environmentConfig: Record<string, unknown>;
+    readonly originKind: string;
+    readonly originRef: string | null;
+    readonly section?: string;
+    readonly pinned?: boolean;
+    readonly connection?: WorkspaceConnection | null;
+  }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
+    return this.#call("create_thread", params);
+  }
+
+  listThreads(params?: {
+    readonly workspaceConnectionId?: string;
+    readonly includeArchived?: boolean;
+  }): Promise<ThreadSummary[]> {
+    return this.#call("list_threads", params ?? {});
+  }
+
+  getThread(threadId: string): Promise<ThreadSummary | null> {
+    return this.#call("get_thread", { threadId });
+  }
+
+  getThreadSnapshot(threadId: string): Promise<ThreadSnapshot> {
+    return this.#call("get_thread_snapshot", { threadId });
+  }
+
+  archiveThread(
+    threadId: string,
+    archived = true,
+  ): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
+    return this.#call("archive_thread", { threadId, archived });
+  }
+
+  upsertProviderSession(session: ProviderSession): Promise<ProviderSession> {
+    return this.#call("upsert_provider_session", { session });
+  }
+
+  listProviderSessions(threadId: string): Promise<ProviderSession[]> {
+    return this.#call("list_provider_sessions", { threadId });
+  }
+
+  acceptTurn(params: {
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly userMessageId: string;
+    readonly text: string;
+    readonly attachments: readonly ThreadAttachment[];
+    readonly providerSessionId: string | null;
+    readonly principalKind: string;
+    readonly triggerKind: string;
+    readonly queuedInputId?: string;
+  }): Promise<{
+    turn: ThreadTurn;
+    userMessage: ThreadMessage;
+    event: ThreadEvent;
+  }> {
+    return this.#call("accept_turn", params);
+  }
+
+  updateTurnStatus(params: {
+    readonly turnId: string;
+    readonly threadId: string;
+    readonly status: TurnStatus;
+    readonly providerSessionId?: string | null;
+    readonly errorCode?: string | null;
+    readonly errorMessage?: string | null;
+    readonly rateLimitResetAt?: string | null;
+    readonly finishedAt?: string | null;
+    readonly eventKind?: string;
+    readonly eventPayload?: Record<string, unknown>;
+  }): Promise<{ turn: ThreadTurn; event: ThreadEvent | null }> {
+    return this.#call("update_turn_status", params);
+  }
+
+  upsertMessage(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly role: MessageRole;
+    readonly content: ThreadMessageContent;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly finalized: boolean;
+  }): Promise<ThreadMessage> {
+    return this.#call("upsert_message", params);
+  }
+
+  appendThreadEvent(params: {
+    readonly threadId: string;
+    readonly turnId?: string | null;
+    readonly providerSessionId?: string | null;
+    readonly kind: string;
+    readonly payload: Record<string, unknown>;
+  }): Promise<ThreadEvent> {
+    return this.#call("append_thread_event", params);
+  }
+
+  listThreadEventsAfter(
+    threadId: string,
+    afterSeq: number,
+  ): Promise<{ events: ThreadEvent[]; minSeq: number; maxSeq: number }> {
+    return this.#call("list_thread_events_after", { threadId, afterSeq });
+  }
+
+  createInteraction(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly turnId: string | null;
+    readonly kind: InteractionKind;
+    readonly title: string;
+    readonly payload: Record<string, unknown>;
+    readonly transitionTurnToWaiting?: boolean;
+  }): Promise<{ interaction: ThreadInteraction; event: ThreadEvent }> {
+    return this.#call("create_interaction", params);
+  }
+
+  resolveInteraction(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly status: Exclude<InteractionStatus, "pending">;
+    readonly resolution: Record<string, unknown> | null;
+    readonly resumeTurnToRunning?: boolean;
+  }): Promise<{ interaction: ThreadInteraction; event: ThreadEvent }> {
+    return this.#call("resolve_interaction", params);
+  }
+
+  enqueueInput(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly text: string;
+    readonly attachments?: readonly ThreadAttachment[];
+    readonly modelOverride?: string | null;
+  }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
+    return this.#call("enqueue_input", params);
+  }
+
+  editQueuedInput(params: {
+    readonly threadId: string;
+    readonly inputId: string;
+    readonly text: string;
+  }): Promise<{ queuedInput: QueuedInput; event: ThreadEvent }> {
+    return this.#call("edit_queued_input", params);
+  }
+
+  reorderQueuedInputs(params: {
+    readonly threadId: string;
+    readonly orderedIds: readonly string[];
+  }): Promise<{ queuedInputs: QueuedInput[]; event: ThreadEvent }> {
+    return this.#call("reorder_queued_inputs", params);
+  }
+
+  cancelQueuedInput(params: {
+    readonly threadId: string;
+    readonly inputId: string;
+  }): Promise<{ ok: true; event: ThreadEvent }> {
+    return this.#call("cancel_queued_input", params);
+  }
+
+  popHeadQueuedInput(
+    threadId: string,
+  ): Promise<{ queuedInput: QueuedInput; event: ThreadEvent } | null> {
+    return this.#call("pop_head_queued_input", { threadId });
+  }
+
+  logToolIntent(params: {
+    readonly id: string;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly workspaceConnectionId: string;
+    readonly canonicalAction: string;
+    readonly viaTool: string;
+    readonly riskTier: string;
+    readonly retryKey: string;
+    readonly argsHash?: string | null;
+    readonly inputSummary: Record<string, unknown>;
+    readonly status?: ToolExecutionStatus;
+  }): Promise<ToolExecution> {
+    return this.#call("log_tool_intent", params);
+  }
+
+  updateToolExecution(params: {
+    readonly id: string;
+    readonly status: ToolExecutionStatus;
+    readonly receipt?: Record<string, unknown> | null;
+    readonly errorMessage?: string | null;
+  }): Promise<ToolExecution> {
+    return this.#call("update_tool_execution", params);
+  }
+
+  spillBlob(text: string): Promise<{
+    readonly spilled: boolean;
+    readonly blobPath: string | null;
+    readonly byteLen: number;
+    readonly preview: string;
+  }> {
+    return this.#call("spill_blob", { text });
+  }
+
+  getThreadWorkspaceBinding(
+    threadId: string,
+    workspaceConnectionId?: string,
+  ): Promise<ThreadWorkspaceBinding | null> {
+    return this.#call("get_thread_workspace_binding", {
+      threadId,
+      ...(workspaceConnectionId !== undefined ? { workspaceConnectionId } : {}),
+    });
+  }
+
+  listThreadWorkspaceBindings(): Promise<ThreadWorkspaceBinding[]> {
+    return this.#call("list_thread_workspace_bindings");
+  }
+
+  upsertThreadWorkspaceBinding(params: {
+    readonly threadId: string;
+    readonly workspaceConnectionId: string;
+    readonly alias: string;
+    readonly installationId: string;
+    readonly memberId: string;
+    readonly connectionGeneration: number;
+  }): Promise<ThreadWorkspaceBinding> {
+    return this.#call("upsert_thread_workspace_binding", params);
+  }
+
+  listUnreconciledToolExecutions(): Promise<ToolExecution[]> {
+    return this.#call("list_unreconciled_tool_executions");
+  }
+
+  upsertThreadRecord(
+    record: Omit<ThreadRecord, "createdAt"> & { createdAt?: string },
+  ): Promise<{ record: ThreadRecord; event: ThreadEvent }> {
+    return this.#call("upsert_thread_record", { record });
+  }
+
+  updateViewState(params: {
+    readonly threadId: string;
+    readonly draftText?: string;
+    readonly lastReadSeq?: number;
+    readonly scrollOffset?: number;
+    readonly contextRailOpen?: boolean;
+  }): Promise<ThreadViewState> {
+    return this.#call("update_view_state", params);
+  }
+
+  registerChildProcess(params: {
+    readonly pid: number;
+    readonly pgid: number | null;
+    readonly startedAtMs: number;
+    readonly kind: string;
+    readonly commandName?: string | null;
+    readonly marker?: string | null;
+    readonly threadId: string | null;
+  }): Promise<{ ok: true }> {
+    return this.#call("register_child_process", params);
+  }
+
+  markChildProcessStatus(params: {
+    readonly pid: number;
+    readonly startedAtMs: number;
+    readonly status: "exited" | "reaped";
+  }): Promise<{ ok: true }> {
+    return this.#call("mark_child_process_status", params);
+  }
+
+  listRunningChildProcesses(): Promise<ChildProcessRecord[]> {
+    return this.#call("list_running_child_processes");
+  }
+
+  listStrandedTurns(): Promise<StrandedTurnRecord[]> {
+    return this.#call("list_stranded_turns");
+  }
+
+  upsertDeviceExecutionGrant(
+    grant: DeviceExecutionGrant,
+  ): Promise<DeviceExecutionGrant> {
+    return this.#call("upsert_device_execution_grant", { grant });
+  }
+
+  invalidateDeviceExecutionGrants(
+    workspaceId: string,
+    scheduleId: string,
+  ): Promise<{ invalidated: number }> {
+    return this.#call("invalidate_device_execution_grants", {
+      workspaceId,
+      scheduleId,
+    });
+  }
+
+  getActiveDeviceExecutionGrant(params: {
+    readonly workspaceId: string;
+    readonly memberId: string;
+    readonly scheduleId: string;
+    readonly commandIdentity: string;
+    readonly workingDir: string;
+    readonly configVersion: string;
+  }): Promise<DeviceExecutionGrant | null> {
+    return this.#call("get_active_device_execution_grant", params);
+  }
+
+  listDeviceExecutionGrants(
+    workspaceId?: string,
+  ): Promise<DeviceExecutionGrant[]> {
+    return this.#call("list_device_execution_grants", {
+      ...(workspaceId !== undefined ? { workspaceId } : {}),
+    });
+  }
+
+  async revokeDeviceExecutionGrant(grantId: string): Promise<void> {
+    await this.#call("revoke_device_execution_grant", { grantId });
+  }
+
+  upsertPausedCheckpoint(
+    checkpoint: PausedCheckpointEntry & { readonly threadId?: string | null },
+  ): Promise<{ ok: true }> {
+    return this.#call("upsert_paused_checkpoint", { checkpoint });
+  }
+
+  deletePausedCheckpoint(approvalId: string): Promise<{ ok: true }> {
+    return this.#call("delete_paused_checkpoint", { approvalId });
+  }
+
+  listPausedCheckpoints(): Promise<
+    Array<PausedCheckpointEntry & { readonly threadId: string | null }>
+  > {
+    return this.#call("list_paused_checkpoints");
+  }
+
+  async readBlob(blobPath: string): Promise<string> {
+    const resolvedBlobs = path.resolve(this.blobsDir);
+    const resolvedTarget = path.resolve(blobPath);
+    if (
+      resolvedTarget !== resolvedBlobs &&
+      !resolvedTarget.startsWith(`${resolvedBlobs}${path.sep}`)
+    ) {
+      throw new Error("Blob path escapes blobsDir");
+    }
+    return fsp.readFile(resolvedTarget, "utf8");
+  }
+}
