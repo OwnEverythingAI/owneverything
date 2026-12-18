@@ -1717,10 +1717,10 @@ describe("Sidecar NDJSON thread.* RPC integration", () => {
       const listedProviders = (
         provResp["result"] as { providers: Array<{ id: string }> }
       ).providers;
-      assert.equal(listedProviders.length, 5);
+      assert.equal(listedProviders.length, 6);
       assert.deepEqual(
         listedProviders.map((p) => p.id).sort(),
-        ["agy", "claude", "codex", "fake", "gemini"],
+        ["agy", "byok", "claude", "codex", "fake", "gemini"],
       );
 
       const probeResp = await sendRpc("pr1", "provider.probe", {
@@ -2945,6 +2945,232 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
       await store.close();
       mockServer.closeAllConnections?.();
       await new Promise<void>((r) => mockServer.close(() => r()));
+    }
+  });
+});
+
+describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
+  it("computes authoritative isGitRepo, creates/retains/removes managed worktrees, enforces escalation guard & session fork, and gates git RPCs", async () => {
+    const appDataDir = makeTempDir("th-p5-app-");
+    const root = makeTempDir("th-p5-folders-");
+    const repoDir = path.join(root, "repo");
+    const plainDir = path.join(root, "plain");
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(plainDir, { recursive: true });
+
+    const { execFileSync } = await import("node:child_process");
+    const runGit = (cwd: string, ...args: string[]) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+        },
+      });
+    runGit(repoDir, "init", "-b", "main");
+    fs.writeFileSync(path.join(repoDir, "index.ts"), "export const a = 1;\n");
+    runGit(repoDir, "add", "index.ts");
+    runGit(repoDir, "commit", "-m", "init");
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const startedSessions: Array<{
+      sessionId: string;
+      remoteSessionId: string | null | undefined;
+      capabilityProfile: string;
+      cwd: string;
+      fallbackHistorySummary?: string | null | undefined;
+    }> = [];
+    const customDriver: ProviderDriver = {
+      capabilities: {
+        id: "fake",
+        displayName: "Custom Fake",
+        supportedProfiles: ["business", "folder-read", "folder-write", "code-execution"],
+        streaming: true,
+        durableResume: true,
+        cooperativeInterrupt: true,
+        steerWhileRunning: false,
+        compaction: false,
+        supportsMcpHttp: false,
+      },
+      probe: async () => ({
+        available: true,
+        version: "1.0.0",
+        binaryPath: "fake",
+      }),
+      startOrResumeSession: async (params, emit) => {
+        startedSessions.push({
+          sessionId: params.sessionId,
+          remoteSessionId: params.remoteSessionId,
+          capabilityProfile: params.capabilityProfile,
+          cwd: params.cwd,
+          fallbackHistorySummary: params.fallbackHistorySummary,
+        });
+        const remoteId = params.remoteSessionId ?? `rem-${startedSessions.length}`;
+        emit({ type: "session_updated", remoteSessionId: remoteId, providerVersion: "1.0.0" });
+        return {
+          sessionId: params.sessionId,
+          remoteSessionId: remoteId,
+          providerVersion: "1.0.0",
+          sendTurn: async (turn) => {
+            emit({ type: "turn_started", turnId: turn.turnId });
+            emit({ type: "assistant_delta", turnId: turn.turnId, delta: "ok" });
+            emit({ type: "turn_completed", turnId: turn.turnId, finalText: "ok" });
+            return { accepted: true };
+          },
+          interrupt: async () => {},
+          resolveInteraction: async () => {},
+          close: async () => {},
+        };
+      },
+    };
+
+    const emittedEvents: ThreadEvent[] = [];
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [customDriver],
+      defaultProviderId: "fake",
+      grantedFolders: [root],
+      clampCallerPolicy: true,
+      hooks: {
+        onThreadEvent: (ev) => emittedEvents.push(ev),
+      },
+    });
+
+    try {
+      // 1. granted-folder authoritatively recomputes isGitRepo (ignores caller's forged boolean)
+      const nonGitThread = await host.createThread({
+        workspaceConnectionId: "local",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: plainDir, isGitRepo: true },
+      });
+      assert.equal(nonGitThread.thread.environmentConfig["isGitRepo"], false);
+
+      // Non-code-execution thread is blocked from gitStatus
+      await assert.rejects(
+        () => host.gitStatus({ threadId: nonGitThread.thread.id }),
+        (err: unknown) => err instanceof SidecarRpcError && err.code === "FORBIDDEN",
+      );
+
+      const codeFolderThread = await host.createThread({
+        workspaceConnectionId: "local",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir, isGitRepo: false },
+      });
+      assert.equal(codeFolderThread.thread.environmentConfig["isGitRepo"], true);
+
+      // 2. git-worktree creates managed <appDataDir>/worktrees/<threadId> worktree
+      const wtThread = await host.createThread({
+        id: "th-wt-1",
+        workspaceConnectionId: "local",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+      });
+      const wtCwd = String(wtThread.thread.environmentConfig["cwd"]);
+      assert.equal(wtThread.thread.environmentConfig["managedWorktree"], true);
+      assert.equal(wtThread.thread.environmentConfig["branchName"], "oe/th-wt-1");
+      assert.equal(fs.existsSync(wtCwd), true);
+
+      // Edit file in worktree, verify gitStatus/gitDiff, and archive retains dirty worktree
+      fs.writeFileSync(path.join(wtCwd, "index.ts"), "export const a = 42;\n");
+      const wtStatus = await host.gitStatus({ threadId: "th-wt-1" });
+      assert.equal(wtStatus.isWorktree, true);
+      assert.equal(wtStatus.files[0]?.path, "index.ts");
+
+      const archSkip = await host.archiveThread("th-wt-1", true, {
+        removeWorktree: true,
+      });
+      assert.equal(archSkip.worktreeRemovalSkippedReason, "dirty_or_unmerged");
+      assert.equal(fs.existsSync(wtCwd), true);
+
+      await host.archiveThread("th-wt-1", false);
+      await host.gitRevertFile({ threadId: "th-wt-1", filePath: "index.ts" });
+
+      // Clean removeWorktree marks worktreeRemovedAt and blocks subsequent turns/git calls
+      const removed = await host.removeWorktree({ threadId: "th-wt-1" });
+      assert.equal(removed.inspection.safeToRemove, true);
+      assert.ok(removed.thread.environmentConfig["worktreeRemovedAt"]);
+      assert.equal(fs.existsSync(wtCwd), false);
+      await assert.rejects(
+        () => host.gitStatus({ threadId: "th-wt-1" }),
+        (err: unknown) => err instanceof Error && /removed/i.test(err.message),
+      );
+      await assert.rejects(
+        () => host.sendTurn({ threadId: "th-wt-1", text: "hi" }),
+        (err: unknown) => err instanceof Error && /removed/i.test(err.message),
+      );
+
+      // 3. Escalation requires confirmEscalation: true and closes prior session cleanly ("manual")
+      const escThread = await host.createThread({
+        id: "th-esc-1",
+        workspaceConnectionId: "local",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+      });
+      await host.sendTurn({ threadId: "th-esc-1", text: "turn 1 business" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot("th-esc-1");
+        return s.turns[0]?.status === "completed";
+      });
+
+      await assert.rejects(
+        () =>
+          host.updateEnvironment({
+            threadId: "th-esc-1",
+            capabilityProfile: "code-execution",
+            environmentKind: "granted-folder",
+            environmentConfig: { cwd: repoDir },
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      const escalated = await host.updateEnvironment({
+        threadId: "th-esc-1",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      assert.equal(
+        escalated.thread.executionPolicy.capabilityProfile,
+        "code-execution",
+      );
+      assert.equal(escalated.thread.environmentConfig["isGitRepo"], true);
+      assert.ok(
+        emittedEvents.some(
+          (e) => e.threadId === "th-esc-1" && e.kind === "environment_updated",
+        ),
+      );
+
+      await host.sendTurn({ threadId: "th-esc-1", text: "turn 2 escalated" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot("th-esc-1");
+        return s.turns[1]?.status === "completed";
+      });
+      assert.equal(startedSessions.length, 2);
+      assert.equal(startedSessions[0]!.capabilityProfile, "business");
+      assert.equal(startedSessions[1]!.capabilityProfile, "code-execution");
+      assert.equal(startedSessions[1]!.remoteSessionId, null);
+      assert.equal(
+        startedSessions[1]!.cwd,
+        fs.realpathSync(repoDir),
+      );
+
+      await host.close();
+    } finally {
+      await store.close();
     }
   });
 });

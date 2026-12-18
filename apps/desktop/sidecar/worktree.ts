@@ -1,21 +1,84 @@
 import { spawn } from "node:child_process";
-import { PolicyError, assertGrantedNewChildPath, assertGrantedWorkingDir } from "./policy.ts";
+import fs from "node:fs";
+import path from "node:path";
+import {
+  PolicyError,
+  assertGrantedNewChildPath,
+  assertGrantedWorkingDir,
+  isPathContainedWithin,
+} from "./policy.ts";
+
+export interface GitRepoInspection {
+  readonly isGitRepo: boolean;
+  readonly repoRoot: string | null;
+  readonly currentBranch: string | null;
+  readonly headSha: string | null;
+  readonly isDetached: boolean;
+  readonly dirtyFileCount: number;
+  readonly branches: readonly string[];
+}
+
+export interface WorktreeListEntry {
+  readonly path: string;
+  readonly realPath: string;
+  readonly head: string | null;
+  readonly branchRef: string | null;
+  readonly detached: boolean;
+}
 
 export interface WorktreeRequest {
   readonly repoDir: string;
-  readonly worktreePath: string;
+  readonly worktreePath?: string | undefined;
   readonly branchName?: string | undefined;
+  readonly baseRef?: string | undefined;
+  readonly appDataDir?: string | undefined;
+  readonly threadId?: string | undefined;
   readonly grantedFolders: readonly string[];
 }
 
 export interface WorktreeResult {
+  readonly repoRoot: string;
   readonly worktreePath: string;
   readonly branchName: string | null;
+  readonly baseRef: string | null;
+  readonly createdAt: string;
+}
+
+export interface UnmergedCommitSummary {
+  readonly sha: string;
+  readonly subject: string;
+}
+
+export interface WorktreeInspection {
+  readonly owned: boolean;
+  readonly exists: boolean;
+  readonly repoRoot: string | null;
+  readonly worktreePath: string;
+  readonly branchName: string | null;
+  readonly dirtyCount: number;
+  readonly untrackedCount: number;
+  readonly unmergedCommitCount: number;
+  readonly unmergedCommits: readonly UnmergedCommitSummary[];
+  readonly safeToRemove: boolean;
+  readonly warnings: readonly string[];
+}
+
+export interface InspectWorktreeRequest {
+  readonly repoDir: string;
+  readonly worktreePath: string;
+  readonly appDataDir?: string | undefined;
+  readonly threadId?: string | undefined;
+  readonly grantedFolders: readonly string[];
+}
+
+export interface RemoveWorktreeRequest extends InspectWorktreeRequest {
+  readonly force?: boolean | undefined;
 }
 
 const SAFE_BRANCH_PATTERN = /^[a-zA-Z0-9._/-]{1,120}$/;
+const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9._:-]+$/;
 
-function runGit(
+export function runGitCommand(
   cwd: string,
   args: readonly string[],
   timeoutMs = 30_000,
@@ -30,6 +93,7 @@ function runGit(
         HOME: process.env["HOME"] ?? cwd,
         LANG: process.env["LANG"] ?? "en_US.UTF-8",
         GIT_TERMINAL_PROMPT: "0",
+        GIT_OPTIONAL_LOCKS: "0",
       },
     });
     let stdout = "";
@@ -40,15 +104,15 @@ function runGit(
       } catch {
         // ignore
       }
-      reject(new PolicyError("GIT_TIMEOUT", "git worktree operation timed out"));
+      reject(new PolicyError("GIT_TIMEOUT", "git operation timed out"));
     }, timeoutMs);
     timer.unref?.();
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < 32_768) stdout += chunk.toString("utf8");
+      if (stdout.length < 262_144) stdout += chunk.toString("utf8");
     });
     child.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 32_768) stderr += chunk.toString("utf8");
+      if (stderr.length < 65_536) stderr += chunk.toString("utf8");
     });
     child.on("error", (err) => {
       clearTimeout(timer);
@@ -56,37 +120,322 @@ function runGit(
     });
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? 1, stdout: stdout.trim(), stderr: stderr.trim() });
+      resolve({
+        code: code ?? 1,
+        stdout: stdout.replace(/\r\n/g, "\n"),
+        stderr: stderr.trim(),
+      });
     });
   });
+}
+
+export function validateBranchOrRef(
+  value: string,
+  label = "branchName",
+): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new PolicyError("INVALID_BRANCH_NAME", `${label} must not be empty`);
+  }
+  const ref = value;
+  if (
+    !SAFE_BRANCH_PATTERN.test(ref) ||
+    ref.startsWith("-") ||
+    ref.startsWith("/") ||
+    ref.endsWith("/") ||
+    ref.endsWith(".") ||
+    ref.endsWith(".lock") ||
+    ref.includes(".lock/") ||
+    ref.includes("..") ||
+    ref.includes("//") ||
+    ref.includes("@{")
+  ) {
+    throw new PolicyError(
+      "INVALID_BRANCH_NAME",
+      `Invalid git ${label}: "${value}"`,
+    );
+  }
+  return ref;
+}
+
+function assertSafeWorktreeSegment(threadId: string): string {
+  if (
+    typeof threadId !== "string" ||
+    threadId.length === 0 ||
+    threadId === "." ||
+    threadId === ".." ||
+    threadId.includes("\0") ||
+    threadId.includes("/") ||
+    threadId.includes("\\") ||
+    !SAFE_SEGMENT_PATTERN.test(threadId)
+  ) {
+    throw new PolicyError(
+      "INVALID_PATH",
+      `Invalid threadId for managed worktree: "${String(threadId)}"`,
+    );
+  }
+  return threadId;
+}
+
+export function resolveManagedWorktreePath(
+  appDataDir: string,
+  threadId: string,
+  customWorktreePath?: string,
+  grantedFolders?: readonly string[],
+): string {
+  if (customWorktreePath !== undefined && customWorktreePath.trim().length > 0) {
+    return assertGrantedNewChildPath(
+      customWorktreePath.trim(),
+      grantedFolders ?? [],
+    );
+  }
+  const safeThreadId = assertSafeWorktreeSegment(threadId);
+  if (typeof appDataDir !== "string" || !appDataDir.trim() || appDataDir.includes("\0")) {
+    throw new PolicyError("INVALID_PATH", "appDataDir is required for managed worktree");
+  }
+  const realAppData = fs.realpathSync(path.resolve(appDataDir));
+  const worktreesDir = path.join(realAppData, "worktrees");
+  if (fs.existsSync(worktreesDir)) {
+    const st = fs.lstatSync(worktreesDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Managed worktrees directory must be a non-symlink directory",
+      );
+    }
+  } else {
+    fs.mkdirSync(worktreesDir, { recursive: true, mode: 0o700 });
+  }
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(worktreesDir, 0o700);
+    } catch {
+      // ignore if unsupported
+    }
+  }
+  const realWorktreesDir = fs.realpathSync(worktreesDir);
+  const candidate = path.join(realWorktreesDir, safeThreadId);
+  try {
+    const targetStat = fs.lstatSync(candidate);
+    if (targetStat.isSymbolicLink()) {
+      throw new PolicyError(
+        "SYMLINK_ESCAPE",
+        "Managed worktree path must not be a symlink",
+      );
+    }
+  } catch (err) {
+    if (err instanceof PolicyError) throw err;
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+  if (
+    path.dirname(candidate) !== realWorktreesDir ||
+    !isPathContainedWithin(candidate, realWorktreesDir)
+  ) {
+    throw new PolicyError(
+      "SYMLINK_ESCAPE",
+      "Managed worktree path escapes worktrees root",
+    );
+  }
+  return candidate;
+}
+
+export function parseWorktreeListPorcelain(
+  stdout: string,
+): WorktreeListEntry[] {
+  const entries: WorktreeListEntry[] = [];
+  const blocks = stdout
+    .replace(/\r\n/g, "\n")
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  for (const block of blocks) {
+    let wtPath: string | null = null;
+    let head: string | null = null;
+    let branchRef: string | null = null;
+    let detached = false;
+    for (const line of block.split("\n")) {
+      if (line.startsWith("worktree ")) {
+        wtPath = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("HEAD ")) {
+        head = line.slice("HEAD ".length).trim();
+      } else if (line.startsWith("branch ")) {
+        branchRef = line.slice("branch ".length).trim();
+      } else if (line === "detached") {
+        detached = true;
+      }
+    }
+    if (!wtPath) continue;
+    let realPath = path.resolve(wtPath);
+    try {
+      realPath = fs.realpathSync(wtPath);
+    } catch {
+      // keep resolved path if missing on disk
+    }
+    entries.push({ path: wtPath, realPath, head, branchRef, detached });
+  }
+  return entries;
+}
+
+export async function listRepositoryWorktrees(
+  repoRoot: string,
+): Promise<WorktreeListEntry[]> {
+  const out = await runGitCommand(repoRoot, ["worktree", "list", "--porcelain"]);
+  if (out.code !== 0) {
+    throw new PolicyError(
+      "GIT_WORKTREE_LIST_FAILED",
+      out.stderr || out.stdout || "git worktree list failed",
+    );
+  }
+  return parseWorktreeListPorcelain(out.stdout);
+}
+
+export async function inspectGitRepository(
+  repoDir: string,
+  grantedFolders: readonly string[],
+): Promise<GitRepoInspection> {
+  const realDir = assertGrantedWorkingDir(repoDir, grantedFolders);
+  const [topOut, gitDirOut, commonDirOut] = await Promise.all([
+    runGitCommand(realDir, ["rev-parse", "--show-toplevel"]),
+    runGitCommand(realDir, ["rev-parse", "--git-dir"]),
+    runGitCommand(realDir, ["rev-parse", "--git-common-dir"]),
+  ]);
+  const rawTop = topOut.stdout.trim();
+  if (topOut.code !== 0 || !rawTop) {
+    return {
+      isGitRepo: false,
+      repoRoot: null,
+      currentBranch: null,
+      headSha: null,
+      isDetached: false,
+      dirtyFileCount: 0,
+      branches: [],
+    };
+  }
+
+  // Verify resolved repository toplevel, git-dir, and git-common-dir are all
+  // inside grantedFolders (blocks .git symlinks and `gitdir:` pointer escapes).
+  const realToplevel = assertGrantedWorkingDir(rawTop, grantedFolders);
+  const rawGitDir = gitDirOut.stdout.trim();
+  const rawCommonDir = commonDirOut.stdout.trim();
+  if (gitDirOut.code !== 0 || !rawGitDir || commonDirOut.code !== 0 || !rawCommonDir) {
+    throw new PolicyError(
+      "WORKING_DIR_NOT_GRANTED",
+      "Unable to verify git metadata directory containment inside granted folders",
+    );
+  }
+  const resolvedGitDir = path.isAbsolute(rawGitDir)
+    ? rawGitDir
+    : path.resolve(realDir, rawGitDir);
+  const resolvedCommonDir = path.isAbsolute(rawCommonDir)
+    ? rawCommonDir
+    : path.resolve(realDir, rawCommonDir);
+  assertGrantedWorkingDir(resolvedGitDir, grantedFolders);
+  assertGrantedWorkingDir(resolvedCommonDir, grantedFolders);
+
+  const [headOut, branchOut, branchesOut, statusOut] = await Promise.all([
+    runGitCommand(realToplevel, ["rev-parse", "--verify", "-q", "HEAD"]),
+    runGitCommand(realToplevel, ["symbolic-ref", "--short", "-q", "HEAD"]),
+    runGitCommand(realToplevel, [
+      "for-each-ref",
+      "--format=%(refname:short)",
+      "refs/heads",
+    ]),
+    runGitCommand(realToplevel, ["status", "--porcelain"]),
+  ]);
+
+  const headSha =
+    headOut.code === 0 && headOut.stdout.trim() ? headOut.stdout.trim() : null;
+  const currentBranch =
+    branchOut.code === 0 && branchOut.stdout.trim()
+      ? branchOut.stdout.trim()
+      : null;
+  const isDetached = headSha !== null && currentBranch === null;
+  const branches =
+    branchesOut.code === 0
+      ? branchesOut.stdout
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : [];
+  const dirtyFileCount =
+    statusOut.code === 0
+      ? statusOut.stdout.split("\n").filter((l) => l.length > 0).length
+      : 0;
+
+  return {
+    isGitRepo: true,
+    repoRoot: realToplevel,
+    currentBranch,
+    headSha,
+    isDetached,
+    dirtyFileCount,
+    branches,
+  };
 }
 
 export async function createGrantedWorktree(
   req: WorktreeRequest,
 ): Promise<WorktreeResult> {
-  const realRepo = assertGrantedWorkingDir(req.repoDir, req.grantedFolders);
-  const safeWorktreePath = assertGrantedNewChildPath(
-    req.worktreePath,
-    req.grantedFolders,
-  );
-
-  let branchName: string | null = null;
-  const gitArgs = ["worktree", "add"];
-  if (req.branchName) {
-    if (
-      !SAFE_BRANCH_PATTERN.test(req.branchName) ||
-      req.branchName.startsWith("-") ||
-      req.branchName.includes("..")
-    ) {
-      throw new PolicyError("INVALID_BRANCH_NAME", "Invalid git branch name");
-    }
-    branchName = req.branchName;
-    gitArgs.push("-b", branchName, safeWorktreePath);
-  } else {
-    gitArgs.push("--detach", safeWorktreePath);
+  const repoInfo = await inspectGitRepository(req.repoDir, req.grantedFolders);
+  if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
+    throw new PolicyError(
+      "NOT_A_GIT_REPO",
+      "Selected folder is not inside a Git repository",
+    );
+  }
+  if (!repoInfo.headSha) {
+    throw new PolicyError(
+      "GIT_NO_HEAD",
+      "Git repository has no initial commit (HEAD not found)",
+    );
   }
 
-  const out = await runGit(realRepo, gitArgs);
+  let safeWorktreePath: string;
+  if (req.worktreePath && req.worktreePath.trim().length > 0) {
+    const trimmed = req.worktreePath.trim();
+    if (req.appDataDir && req.threadId) {
+      const managed = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+      const resolvedCandidate = path.resolve(trimmed);
+      if (resolvedCandidate === managed) {
+        safeWorktreePath = managed;
+      } else {
+        safeWorktreePath = assertGrantedNewChildPath(trimmed, req.grantedFolders);
+      }
+    } else {
+      safeWorktreePath = assertGrantedNewChildPath(trimmed, req.grantedFolders);
+    }
+  } else if (req.appDataDir && req.threadId) {
+    safeWorktreePath = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+  } else {
+    throw new PolicyError(
+      "INVALID_PATH",
+      "worktreePath or appDataDir + threadId is required",
+    );
+  }
+
+  let branchName: string | null = null;
+  let baseRef: string | null = null;
+  const gitArgs = ["worktree", "add"];
+
+  if (req.branchName !== undefined && req.branchName.trim().length > 0) {
+    branchName = validateBranchOrRef(req.branchName, "branchName");
+    gitArgs.push("-b", branchName);
+  } else {
+    gitArgs.push("--detach");
+  }
+
+  if (req.baseRef !== undefined && req.baseRef.trim().length > 0) {
+    baseRef = validateBranchOrRef(req.baseRef, "baseRef");
+  }
+
+  gitArgs.push("--", safeWorktreePath);
+  if (baseRef) {
+    gitArgs.push(baseRef);
+  }
+
+  const out = await runGitCommand(repoInfo.repoRoot, gitArgs);
   if (out.code !== 0) {
     throw new PolicyError(
       "GIT_WORKTREE_FAILED",
@@ -94,30 +443,307 @@ export async function createGrantedWorktree(
     );
   }
 
-  return { worktreePath: safeWorktreePath, branchName };
+  const realCreatedPath = fs.existsSync(safeWorktreePath)
+    ? fs.realpathSync(safeWorktreePath)
+    : safeWorktreePath;
+
+  return {
+    repoRoot: repoInfo.repoRoot,
+    worktreePath: realCreatedPath,
+    branchName,
+    baseRef,
+    createdAt: new Date().toISOString(),
+  };
 }
 
-export async function removeGrantedWorktree(req: {
-  readonly repoDir: string;
-  readonly worktreePath: string;
-  readonly grantedFolders: readonly string[];
-}): Promise<void> {
-  const realRepo = assertGrantedWorkingDir(req.repoDir, req.grantedFolders);
-  const realWorktree = assertGrantedWorkingDir(
-    req.worktreePath,
-    req.grantedFolders,
-  );
+function isAuthorizedWorktreeTarget(
+  worktreePath: string,
+  grantedFolders: readonly string[],
+  appDataDir?: string,
+  threadId?: string,
+): { authorized: boolean; exists: boolean; resolvedPath: string } {
+  if (typeof worktreePath !== "string" || !worktreePath.trim() || worktreePath.includes("\0")) {
+    return { authorized: false, exists: false, resolvedPath: "" };
+  }
+  const exists = fs.existsSync(worktreePath);
+  let resolvedPath = path.resolve(worktreePath);
+  if (exists) {
+    try {
+      const lstat = fs.lstatSync(worktreePath);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+        return { authorized: false, exists: true, resolvedPath };
+      }
+      resolvedPath = fs.realpathSync(worktreePath);
+    } catch {
+      return { authorized: false, exists: false, resolvedPath };
+    }
+  }
 
-  const out = await runGit(realRepo, [
-    "worktree",
-    "remove",
-    "--force",
-    realWorktree,
-  ]);
-  if (out.code !== 0) {
+  // Check granted folders
+  try {
+    if (exists) {
+      assertGrantedWorkingDir(resolvedPath, grantedFolders);
+      return { authorized: true, exists: true, resolvedPath };
+    }
+    const childChecked = assertGrantedNewChildPath(resolvedPath, grantedFolders);
+    return { authorized: true, exists: false, resolvedPath: childChecked };
+  } catch {
+    // Check exact managed worktree path if supplied
+  }
+
+  if (appDataDir && threadId) {
+    try {
+      const managedPath = resolveManagedWorktreePath(appDataDir, threadId);
+      if (resolvedPath === managedPath) {
+        return { authorized: true, exists, resolvedPath: managedPath };
+      }
+    } catch {
+      return { authorized: false, exists, resolvedPath };
+    }
+  }
+
+  return { authorized: false, exists, resolvedPath };
+}
+
+export async function inspectGrantedWorktree(
+  req: InspectWorktreeRequest,
+): Promise<WorktreeInspection> {
+  const repoInfo = await inspectGitRepository(req.repoDir, req.grantedFolders);
+  if (!repoInfo.isGitRepo || !repoInfo.repoRoot) {
     throw new PolicyError(
-      "GIT_WORKTREE_REMOVE_FAILED",
-      out.stderr || out.stdout || `git worktree remove failed (${out.code})`,
+      "NOT_A_GIT_REPO",
+      "Selected folder is not inside a Git repository",
     );
   }
+
+  const target = isAuthorizedWorktreeTarget(
+    req.worktreePath,
+    req.grantedFolders,
+    req.appDataDir,
+    req.threadId,
+  );
+  if (!target.authorized) {
+    return {
+      owned: false,
+      exists: target.exists,
+      repoRoot: repoInfo.repoRoot,
+      worktreePath: target.resolvedPath || req.worktreePath,
+      branchName: null,
+      dirtyCount: 0,
+      untrackedCount: 0,
+      unmergedCommitCount: 0,
+      unmergedCommits: [],
+      safeToRemove: false,
+      warnings: ["Worktree path is not owned by this thread or granted folders"],
+    };
+  }
+
+  // Never allow removing the repository root itself as a linked worktree
+  if (target.resolvedPath === repoInfo.repoRoot) {
+    return {
+      owned: false,
+      exists: target.exists,
+      repoRoot: repoInfo.repoRoot,
+      worktreePath: target.resolvedPath,
+      branchName: repoInfo.currentBranch,
+      dirtyCount: 0,
+      untrackedCount: 0,
+      unmergedCommitCount: 0,
+      unmergedCommits: [],
+      safeToRemove: false,
+      warnings: ["Cannot treat the main repository root as a removable worktree"],
+    };
+  }
+
+  const registered = await listRepositoryWorktrees(repoInfo.repoRoot);
+  const matchingEntry = registered.find(
+    (entry) => entry.realPath === target.resolvedPath,
+  );
+  if (!matchingEntry) {
+    return {
+      owned: false,
+      exists: target.exists,
+      repoRoot: repoInfo.repoRoot,
+      worktreePath: target.resolvedPath,
+      branchName: null,
+      dirtyCount: 0,
+      untrackedCount: 0,
+      unmergedCommitCount: 0,
+      unmergedCommits: [],
+      safeToRemove: false,
+      warnings: ["Target directory is not registered as a worktree of this repository"],
+    };
+  }
+
+  if (!target.exists) {
+    return {
+      owned: true,
+      exists: false,
+      repoRoot: repoInfo.repoRoot,
+      worktreePath: target.resolvedPath,
+      branchName: matchingEntry.branchRef?.replace(/^refs\/heads\//, "") ?? null,
+      dirtyCount: 0,
+      untrackedCount: 0,
+      unmergedCommitCount: 0,
+      unmergedCommits: [],
+      safeToRemove: true,
+      warnings: ["Worktree directory is already missing from disk; stale git registration can be pruned"],
+    };
+  }
+
+  const [statusOut, branchOut, allHeadsOut] = await Promise.all([
+    runGitCommand(target.resolvedPath, ["status", "--porcelain"]),
+    runGitCommand(target.resolvedPath, ["symbolic-ref", "--short", "-q", "HEAD"]),
+    runGitCommand(repoInfo.repoRoot, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/heads",
+    ]),
+  ]);
+
+  let dirtyCount = 0;
+  let untrackedCount = 0;
+  if (statusOut.code === 0) {
+    for (const line of statusOut.stdout.split("\n")) {
+      if (line.length === 0) continue;
+      if (line.startsWith("?? ")) {
+        untrackedCount += 1;
+      } else {
+        dirtyCount += 1;
+      }
+    }
+  }
+
+  const branchName =
+    branchOut.code === 0 && branchOut.stdout.trim()
+      ? branchOut.stdout.trim()
+      : matchingEntry.branchRef?.replace(/^refs\/heads\//, "") ?? null;
+
+  const currentBranchFullRef = branchName ? `refs/heads/${branchName}` : null;
+  const otherBranchRefs =
+    allHeadsOut.code === 0
+      ? allHeadsOut.stdout
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((ref) => ref.length > 0 && ref !== currentBranchFullRef)
+      : [];
+
+  const logArgs = [
+    "log",
+    "HEAD",
+    "--not",
+    "--remotes",
+    "--tags",
+    ...otherBranchRefs,
+    "--format=%H%x09%s",
+  ];
+  const unmergedOut = await runGitCommand(target.resolvedPath, logArgs);
+  const unmergedCommits: UnmergedCommitSummary[] = [];
+  if (unmergedOut.code === 0) {
+    for (const line of unmergedOut.stdout.split("\n")) {
+      if (!line.trim()) continue;
+      const tabIdx = line.indexOf("\t");
+      if (tabIdx === -1) continue;
+      unmergedCommits.push({
+        sha: line.slice(0, tabIdx).trim(),
+        subject: line.slice(tabIdx + 1).trim(),
+      });
+    }
+  }
+
+  const warnings: string[] = [];
+  if (dirtyCount > 0) {
+    warnings.push(`${dirtyCount} uncommitted modified/staged change(s)`);
+  }
+  if (untrackedCount > 0) {
+    warnings.push(`${untrackedCount} untracked file(s)`);
+  }
+  if (unmergedCommits.length > 0) {
+    warnings.push(
+      `${unmergedCommits.length} commit(s) not merged into any other branch, tag, or remote`,
+    );
+  }
+
+  const safeToRemove =
+    dirtyCount === 0 && untrackedCount === 0 && unmergedCommits.length === 0;
+
+  return {
+    owned: true,
+    exists: true,
+    repoRoot: repoInfo.repoRoot,
+    worktreePath: target.resolvedPath,
+    branchName,
+    dirtyCount,
+    untrackedCount,
+    unmergedCommitCount: unmergedCommits.length,
+    unmergedCommits,
+    safeToRemove,
+    warnings,
+  };
+}
+
+export async function removeGrantedWorktree(
+  req: RemoveWorktreeRequest,
+): Promise<WorktreeInspection> {
+  const inspection = await inspectGrantedWorktree(req);
+  if (!inspection.owned || !inspection.repoRoot) {
+    throw new PolicyError(
+      "WORKTREE_NOT_OWNED",
+      inspection.warnings[0] ??
+        "Worktree path is not owned by this thread or repository",
+    );
+  }
+
+  if (
+    (!inspection.safeToRemove ||
+      inspection.dirtyCount > 0 ||
+      inspection.untrackedCount > 0 ||
+      inspection.unmergedCommitCount > 0) &&
+    !req.force
+  ) {
+    throw new PolicyError(
+      "WORKTREE_UNSAFE_REMOVE",
+      `Refusing to remove worktree with dirtyCount=${inspection.dirtyCount}, untrackedCount=${inspection.untrackedCount}, unmergedCommitCount=${inspection.unmergedCommitCount} without force=true`,
+    );
+  }
+
+  if (inspection.exists) {
+    const args = ["worktree", "remove"];
+    if (req.force) {
+      args.push("--force");
+    }
+    args.push("--", inspection.worktreePath);
+    const out = await runGitCommand(inspection.repoRoot, args);
+    if (out.code !== 0) {
+      throw new PolicyError(
+        "GIT_WORKTREE_REMOVE_FAILED",
+        out.stderr || out.stdout || `git worktree remove failed (${out.code})`,
+      );
+    }
+  }
+
+  await runGitCommand(inspection.repoRoot, [
+    "worktree",
+    "prune",
+    "--expire=now",
+  ]).catch(() => undefined);
+
+  if (req.appDataDir && req.threadId) {
+    try {
+      const managedPath = resolveManagedWorktreePath(req.appDataDir, req.threadId);
+      if (
+        managedPath === inspection.worktreePath &&
+        fs.existsSync(managedPath)
+      ) {
+        const remaining = fs.readdirSync(managedPath);
+        if (remaining.length === 0) {
+          fs.rmdirSync(managedPath);
+        }
+      }
+    } catch {
+      // ignore empty residue cleanup error
+    }
+  }
+
+  return inspection;
 }

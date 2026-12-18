@@ -16,6 +16,7 @@ import { FakeDriver } from "./providers/fake-driver.ts";
 import type { GeminiAcpDriver } from "./providers/gemini-acp-driver.ts";
 import { ProviderRegistry } from "./providers/registry.ts";
 import { SessionPool } from "./providers/session-pool.ts";
+import type { ByokProviderId } from "./providers/types.ts";
 import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import { ThreadHost, SidecarRpcError, sanitizeNotificationText } from "./thread-host.ts";
@@ -122,6 +123,7 @@ async function main(): Promise<void> {
   let unsubscribeRevocation: (() => void) | null = null;
   let resolvedPath = process.env["PATH"] ?? "";
   let providerOverrides: Record<string, string> = {};
+  const byokCredentials: Partial<Record<ByokProviderId, string | null>> = {};
   const knownWorkspaceIds = new Set<string>();
 
   const requireHost = (): ThreadHost => {
@@ -239,6 +241,7 @@ async function main(): Promise<void> {
       "codex",
       "agy",
       "claude",
+      "byok",
     ],
   });
 
@@ -483,6 +486,21 @@ async function main(): Promise<void> {
             processLedger: ledger,
             sessionPool,
             ...(fakeDriverEnabled ? { includeFakeDriver: true } : {}),
+          });
+          if (p.byokCredentials && typeof p.byokCredentials === "object") {
+            for (const key of ["anthropic", "openai", "google"] as const) {
+              const val = p.byokCredentials[key];
+              if (typeof val === "string" && val.trim()) {
+                byokCredentials[key] = val.trim();
+              } else if (val === null) {
+                delete byokCredentials[key];
+              }
+            }
+          }
+          providerRegistry.setByokCredentials({
+            anthropic: byokCredentials.anthropic ?? null,
+            openai: byokCredentials.openai ?? null,
+            google: byokCredentials.google ?? null,
           });
 
           threadHost = new ThreadHost({
@@ -788,7 +806,25 @@ async function main(): Promise<void> {
           const result = await host.archiveThread(
             c.params.threadId,
             c.params.archived,
+            c.params.removeWorktree !== undefined
+              ? { removeWorktree: c.params.removeWorktree }
+              : undefined,
           );
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.updateEnvironment": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.updateEnvironment" }
+          >;
+          const result = await host.updateEnvironment(c.params);
           emit({
             type: "response",
             id: cmdId,
@@ -1118,6 +1154,136 @@ async function main(): Promise<void> {
             ok: true,
             result,
           });
+          break;
+        }
+        case "git.inspectRepo": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "git.inspectRepo" }>;
+          const result = await host.inspectRepo(c.params.folderPath);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitStatus": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitStatus" }>;
+          const result = await host.gitStatus(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitDiff": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitDiff" }>;
+          const result = await host.gitDiff(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitStage": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitStage" }>;
+          const result = await host.gitStage(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitUnstage": {
+          const host = requireHost();
+          const c = cmd as Extract<SidecarCommand, { method: "thread.gitUnstage" }>;
+          const result = await host.gitUnstage(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.gitRevertFile": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.gitRevertFile" }
+          >;
+          const result = await host.gitRevertFile(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.worktree.inspect": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.worktree.inspect" }
+          >;
+          const result = await host.inspectWorktree(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "thread.worktree.remove": {
+          const host = requireHost();
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "thread.worktree.remove" }
+          >;
+          const result = await host.removeWorktree(c.params);
+          emit({
+            type: "response",
+            id: cmdId,
+            ok: true,
+            result,
+          });
+          break;
+        }
+        case "set_byok_credentials": {
+          const c = cmd as Extract<
+            SidecarCommand,
+            { method: "set_byok_credentials" }
+          >;
+          const incoming = c.params?.credentials;
+          if (incoming && typeof incoming === "object") {
+            for (const key of ["anthropic", "openai", "google"] as const) {
+              if (!Object.hasOwn(incoming, key)) continue;
+              const val = incoming[key];
+              if (typeof val === "string" && val.trim()) {
+                byokCredentials[key] = val.trim();
+              } else {
+                delete byokCredentials[key];
+              }
+            }
+          }
+          providerRegistry?.setByokCredentials({
+            anthropic: byokCredentials.anthropic ?? null,
+            openai: byokCredentials.openai ?? null,
+            google: byokCredentials.google ?? null,
+          });
+          emit({ type: "response", id: cmdId, ok: true, result: { ok: true } });
           break;
         }
         case "sync_workspaces": {

@@ -8,6 +8,7 @@ import type {
 import type { MigrateLocalToCloudParams } from "./cloud-migration.ts";
 import type { StartLocalWorkspaceParams } from "./local-runtime.ts";
 import type {
+  ByokProviderId,
   CapabilityProfile,
   DriverCapabilities,
   DriverErrorCode,
@@ -436,6 +437,7 @@ export interface InitializeParams {
   readonly providerOverrides?: Readonly<Record<string, string>>;
   readonly workspaces?: readonly PairedWorkspaceConfig[];
   readonly grantedFolders?: readonly string[];
+  readonly byokCredentials?: Partial<Record<ByokProviderId, string | null>>;
 }
 
 export interface StreamDeltaPayload {
@@ -508,6 +510,83 @@ export type SidecarCommand =
       readonly params: {
         readonly threadId: string;
         readonly archived?: boolean;
+        readonly removeWorktree?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.updateEnvironment";
+      readonly params: {
+        readonly threadId: string;
+        readonly capabilityProfile: CapabilityProfile;
+        readonly environmentKind: EnvironmentKind;
+        readonly environmentConfig?: Record<string, unknown>;
+        readonly confirmEscalation?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "git.inspectRepo";
+      readonly params: {
+        readonly folderPath: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitStatus";
+      readonly params: {
+        readonly threadId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitDiff";
+      readonly params: {
+        readonly threadId: string;
+        readonly scope?: "all" | "staged" | "unstaged";
+        readonly filePath?: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitStage";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePaths?: readonly string[];
+        readonly all?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitUnstage";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePaths?: readonly string[];
+        readonly all?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.gitRevertFile";
+      readonly params: {
+        readonly threadId: string;
+        readonly filePath: string;
+        readonly includeUntracked?: boolean;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.worktree.inspect";
+      readonly params: {
+        readonly threadId: string;
+      };
+    }
+  | {
+      readonly id: string;
+      readonly method: "thread.worktree.remove";
+      readonly params: {
+        readonly threadId: string;
+        readonly force?: boolean;
       };
     }
   | {
@@ -760,6 +839,13 @@ export type SidecarCommand =
       readonly id: string;
       readonly method: "migrate_local_to_cloud";
       readonly params: MigrateLocalToCloudParams;
+    }
+  | {
+      readonly id: string;
+      readonly method: "set_byok_credentials";
+      readonly params: {
+        readonly credentials: Partial<Record<ByokProviderId, string | null>>;
+      };
     }
   | {
       readonly id: string;

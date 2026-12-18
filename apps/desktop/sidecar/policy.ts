@@ -63,6 +63,13 @@ function hasParentTraversalSegment(rawPath: string): boolean {
   return rawPath.split(/[/\\]+/).some((seg) => seg === "..");
 }
 
+export function isPathContainedWithin(
+  candidateReal: string,
+  grantReal: string,
+): boolean {
+  return isContainedWithin(candidateReal, grantReal);
+}
+
 function isContainedWithin(candidateReal: string, grantReal: string): boolean {
   const candidate = normalizeForComparison(candidateReal);
   const grant = normalizeForComparison(grantReal);

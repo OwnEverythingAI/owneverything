@@ -5473,3 +5473,229 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
     }
   });
 });
+
+describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
+  it("delivers BYOK credentials strictly in memory, blocks DB leakage, and dispatches git.* / thread.git* / worktree.* / updateEnvironment RPCs", async () => {
+    const appDataDir = makeTempDir("p5-ndjson-app-");
+    const root = makeTempDir("p5-ndjson-repo-");
+    const repoDir = path.join(root, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, "main.ts"), "export const v = 1;\n");
+    execFileSync("git", ["add", "main.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "init"], {
+      cwd: repoDir,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.com",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.com",
+      },
+    });
+
+    const sidecarEntry = path.resolve(import.meta.dirname, "index.ts");
+    const child = spawn(process.execPath, [sidecarEntry], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, NODE_TEST_CONTEXT: "1" },
+    });
+
+    const messages: Array<Record<string, unknown>> = [];
+    let buf = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      let idx: number;
+      while ((idx = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line) messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    const waitUntilMsg = async (pred: () => boolean, timeoutMs = 8_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) {
+          throw new Error("Timed out waiting for sidecar NDJSON message");
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+
+    const sendRpc = async (id: string, method: string, params: unknown) => {
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      await waitUntilMsg(() =>
+        messages.some((m) => m["type"] === "response" && m["id"] === id),
+      );
+      return messages.find((m) => m["type"] === "response" && m["id"] === id)!;
+    };
+
+    const secretKey = "sk-test-phase5-ndjson-secret-value";
+    try {
+      await waitUntilMsg(() => messages.some((m) => m["type"] === "ready"));
+      const init = await sendRpc("init-1", "initialize", {
+        protocolVersion: 1,
+        appDataDir,
+        grantedFolders: [root],
+        workspaces: [
+          {
+            id: "ws-p5",
+            name: "P5 WS",
+            baseUrl: "http://127.0.0.1:9",
+            token: "oe_user_p5",
+          },
+        ],
+        byokCredentials: { openai: secretKey },
+      });
+      assert.equal(init["ok"], true);
+
+      const probeBefore = await sendRpc("pr-1", "provider.probe", {
+        providerId: "byok",
+      });
+      assert.equal(probeBefore["ok"], true);
+      assert.equal(
+        (
+          probeBefore["result"] as {
+            probes: Record<string, { available: boolean }>;
+          }
+        ).probes["byok"]?.available,
+        true,
+      );
+
+      const clearResp = await sendRpc("byok-clear", "set_byok_credentials", {
+        credentials: { openai: null },
+      });
+      assert.equal(clearResp["ok"], true);
+
+      const probeAfter = await sendRpc("pr-2", "provider.probe", {
+        providerId: "byok",
+      });
+      assert.equal(probeAfter["ok"], true);
+      assert.equal(
+        (
+          probeAfter["result"] as {
+            probes: Record<string, { available: boolean; errorCode?: string }>;
+          }
+        ).probes["byok"]?.available,
+        false,
+      );
+      assert.equal(
+        (
+          probeAfter["result"] as {
+            probes: Record<string, { errorCode?: string }>;
+          }
+        ).probes["byok"]?.errorCode,
+        "UNAUTHENTICATED",
+      );
+
+      // Secret must never appear in any outbound NDJSON message or threads.db
+      assert.equal(JSON.stringify(messages).includes(secretKey), false);
+      const dbBytes = fs.readFileSync(path.join(appDataDir, "threads.db"));
+      assert.equal(dbBytes.includes(secretKey), false);
+
+      // git.inspectRepo
+      const inspectResp = await sendRpc("gi-1", "git.inspectRepo", {
+        folderPath: repoDir,
+      });
+      assert.equal(inspectResp["ok"], true);
+      assert.equal(
+        (inspectResp["result"] as { isGitRepo: boolean }).isGitRepo,
+        true,
+      );
+
+      // Create workspace-only thread (fake provider), then escalate to git-worktree
+      const created = await sendRpc("th-1", "thread.create", {
+        id: "th-p5-ndjson",
+        workspaceConnectionId: "ws-p5",
+        providerId: "fake",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+      });
+      assert.equal(created["ok"], true);
+
+      const escFail = await sendRpc("esc-fail", "thread.updateEnvironment", {
+        threadId: "th-p5-ndjson",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+      });
+      assert.equal(escFail["ok"], false);
+      assert.equal(escFail["code"], "ESCALATION_CONFIRMATION_REQUIRED");
+
+      const escOk = await sendRpc("esc-ok", "thread.updateEnvironment", {
+        threadId: "th-p5-ndjson",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      assert.equal(escOk["ok"], true);
+      const wtCwd = (
+        escOk["result"] as {
+          thread: { environmentConfig: { cwd: string } };
+        }
+      ).thread.environmentConfig.cwd;
+      fs.writeFileSync(path.join(wtCwd, "main.ts"), "export const v = 99;\n");
+
+      const statusResp = await sendRpc("gs-1", "thread.gitStatus", {
+        threadId: "th-p5-ndjson",
+      });
+      assert.equal(statusResp["ok"], true);
+      assert.equal(
+        (statusResp["result"] as { files: Array<{ path: string }> }).files[0]?.path,
+        "main.ts",
+      );
+
+      const diffResp = await sendRpc("gd-1", "thread.gitDiff", {
+        threadId: "th-p5-ndjson",
+      });
+      assert.equal(diffResp["ok"], true);
+      assert.equal(
+        (diffResp["result"] as { files: Array<{ path: string }> }).files[0]?.path,
+        "main.ts",
+      );
+
+      const stageResp = await sendRpc("gst-1", "thread.gitStage", {
+        threadId: "th-p5-ndjson",
+        filePaths: ["main.ts"],
+      });
+      assert.equal(stageResp["ok"], true);
+
+      const unstageResp = await sendRpc("gun-1", "thread.gitUnstage", {
+        threadId: "th-p5-ndjson",
+        filePaths: ["main.ts"],
+      });
+      assert.equal(unstageResp["ok"], true);
+
+      const revertResp = await sendRpc("grev-1", "thread.gitRevertFile", {
+        threadId: "th-p5-ndjson",
+        filePath: "main.ts",
+      });
+      assert.equal(revertResp["ok"], true);
+
+      const wtInspect = await sendRpc("wti-1", "thread.worktree.inspect", {
+        threadId: "th-p5-ndjson",
+      });
+      assert.equal(wtInspect["ok"], true);
+      assert.equal(
+        (wtInspect["result"] as { safeToRemove: boolean }).safeToRemove,
+        true,
+      );
+
+      const wtRemove = await sendRpc("wtr-1", "thread.worktree.remove", {
+        threadId: "th-p5-ndjson",
+      });
+      assert.equal(wtRemove["ok"], true);
+      assert.equal(fs.existsSync(wtCwd), false);
+
+      const closePromise = new Promise<number | null>((resolve) => {
+        if (child.exitCode !== null) resolve(child.exitCode);
+        else child.once("close", resolve);
+      });
+      await sendRpc("shut-1", "shutdown", {});
+      assert.equal(await closePromise, 0);
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+    }
+  });
+});

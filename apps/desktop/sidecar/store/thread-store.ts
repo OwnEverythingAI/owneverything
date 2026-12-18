@@ -263,6 +263,15 @@ export class ThreadStore {
     return this.#call("archive_thread", { threadId, archived });
   }
 
+  updateThreadEnvironment(params: {
+    readonly threadId: string;
+    readonly executionPolicy: ExecutionPolicy;
+    readonly environmentKind: string;
+    readonly environmentConfig: Record<string, unknown>;
+  }): Promise<{ thread: ThreadSummary; event: ThreadEvent }> {
+    return this.#call("update_thread_environment", params);
+  }
+
   upsertProviderSession(session: ProviderSession): Promise<ProviderSession> {
     return this.#call("upsert_provider_session", { session });
   }

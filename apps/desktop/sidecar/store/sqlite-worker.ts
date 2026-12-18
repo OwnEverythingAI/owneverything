@@ -1475,6 +1475,57 @@ class SqliteWorkerEngine {
         });
       }
 
+      case "update_thread_environment": {
+        const p = params as {
+          threadId: string;
+          executionPolicy: ExecutionPolicy;
+          environmentKind: string;
+          environmentConfig: Record<string, unknown>;
+        };
+        const ts = nowIso();
+        return this.#withTx(() => {
+          const existing = this.#db
+            .prepare("SELECT id FROM threads WHERE id = ?")
+            .get(p.threadId);
+          if (!existing) throw new Error(`Thread not found: ${p.threadId}`);
+          this.#db
+            .prepare(
+              `UPDATE threads
+               SET execution_policy_json = ?,
+                   environment_kind = ?,
+                   environment_config_json = ?,
+                   updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(
+              JSON.stringify(p.executionPolicy),
+              p.environmentKind,
+              JSON.stringify(p.environmentConfig ?? {}),
+              ts,
+              p.threadId,
+            );
+          const envCfg = p.environmentConfig ?? {};
+          const event = this.#appendEventInTx({
+            threadId: p.threadId,
+            kind: "environment_updated",
+            payload: {
+              capabilityProfile: p.executionPolicy.capabilityProfile,
+              environmentKind: p.environmentKind,
+              cwd: typeof envCfg["cwd"] === "string" ? envCfg["cwd"] : null,
+              isGitRepo: Boolean(envCfg["isGitRepo"]),
+              ...(typeof envCfg["worktreeRemovedAt"] === "string"
+                ? { worktreeRemovedAt: envCfg["worktreeRemovedAt"] }
+                : {}),
+            },
+            createdAt: ts,
+          });
+          const row = this.#db
+            .prepare("SELECT * FROM threads WHERE id = ?")
+            .get(p.threadId) as Record<string, unknown>;
+          return { thread: this.#buildThreadSummary(row), event };
+        });
+      }
+
       case "upsert_provider_session": {
         const s = params["session"] as ProviderSession;
         this.#withTx(() => {
