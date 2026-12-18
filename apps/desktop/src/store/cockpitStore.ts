@@ -2342,16 +2342,11 @@ export function createCockpitStore(
                 "Workspace approval card is missing workspaceId or approvalId.",
               );
             }
-            const matchingApproval = state.approvals.find(
-              (item) =>
-                item.workspaceId === workspaceId &&
-                item.approval.id === approvalId,
-            );
             const expectedVersion =
               typeof payload["expectedVersion"] === "number" &&
               Number.isFinite(payload["expectedVersion"])
                 ? payload["expectedVersion"]
-                : matchingApproval?.approval.version;
+                : undefined;
             if (expectedVersion === undefined) {
               throw new Error(
                 "Refresh approvals before resolving — missing approval version",

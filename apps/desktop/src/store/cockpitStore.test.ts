@@ -1574,8 +1574,9 @@ describe("cockpitStore", () => {
     }
   });
 
-  it("drops stale searchThreads responses on workspace switch/revocation, forwards approval expectedVersion from state.approvals, clears persisted draft on send/enqueue, and tracks snapshotLoadedByThread", async () => {
+  it("drops stale searchThreads responses on workspace switch/revocation, rejects versionless workspace_approval_link even when state.approvals has a version, clears persisted draft on send/enqueue, and tracks snapshotLoadedByThread", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let listApprovalsCalls = 0;
     const resolveCalls: Array<{
       workspaceId: string;
       approvalId: string;
@@ -1663,22 +1664,25 @@ describe("cockpitStore", () => {
           return {};
         },
         {
-          listApprovals: async () => [
-            {
-              workspaceId: "ws_north",
-              workspaceName: "Northstar",
-              approval: {
-                id: "apr_sync_1",
-                version: 9,
-                status: "pending",
-                action: "crm.update",
-                riskTier: "external_effect",
-                stepTitle: "Update deal",
-                createdAt: "2026-12-18T00:00:00.000Z",
-                updatedAt: "2026-12-18T00:00:00.000Z",
-              } as never,
-            },
-          ],
+          listApprovals: async () => {
+            listApprovalsCalls += 1;
+            return [
+              {
+                workspaceId: "ws_north",
+                workspaceName: "Northstar",
+                approval: {
+                  id: "apr_sync_1",
+                  version: 9,
+                  status: "pending",
+                  action: "crm.update",
+                  riskTier: "external_effect",
+                  stepTitle: "Update deal",
+                  createdAt: "2026-12-18T00:00:00.000Z",
+                  updatedAt: "2026-12-18T00:00:00.000Z",
+                } as never,
+              },
+            ];
+          },
           resolveApproval: async (params) => {
             resolveCalls.push(params);
             return { ok: true };
@@ -1746,8 +1750,10 @@ describe("cockpitStore", () => {
         ),
       );
 
-      // 4. workspace_approval_link forwards expectedVersion from state.approvals when omitted in payload.
+      // 4. Versionless workspace_approval_link must reject even when state.approvals holds a matching approval with a version.
       await store.refreshOperationalLists("ws_north");
+      const listCallsBeforeResolve = listApprovalsCalls;
+      assert.equal(store.getSnapshot().approvals.length, 1);
       store._applySnapshotForTest({
         ...makeSnapshot(thPre, 1),
         interactions: [
@@ -1768,12 +1774,17 @@ describe("cockpitStore", () => {
           },
         ],
       });
-      await store.resolveInteraction({
-        threadId: "th_pre",
-        interactionId: "ix_apr_sync",
-        decision: "approve",
-      });
-      assert.equal(resolveCalls[0]?.expectedVersion, 9);
+      await assert.rejects(
+        () =>
+          store.resolveInteraction({
+            threadId: "th_pre",
+            interactionId: "ix_apr_sync",
+            decision: "approve",
+          }),
+        /missing approval version/,
+      );
+      assert.equal(resolveCalls.length, 0);
+      assert.equal(listApprovalsCalls, listCallsBeforeResolve);
     } finally {
       store._disposeTimers();
     }
