@@ -3589,7 +3589,8 @@ describe("cockpitStore", () => {
       );
       assert.equal(enabledAppsCalls.length, 3);
 
-      // 5. forceRefreshConnections & reloadActiveWorkspaceView reload the inline WebView
+      // 5. forceRefreshConnections & reloadActiveWorkspaceView reload the inline WebView only in app view
+      store.setInlineView("app");
       await store.forceRefreshConnections();
       assert.deepEqual(reloadCalls, ["ws_remote"]);
       await store.reloadActiveWorkspaceView();
@@ -3696,27 +3697,62 @@ describe("cockpitStore", () => {
       generation: 1,
       status: "offline",
     };
+    const wsPairedSummary: WorkspaceSummary = {
+      id: "ws_1",
+      name: "HQ",
+      baseUrl: "https://hq.example.com",
+      hasToken: true,
+      connected: false,
+      lastSyncAt: null,
+      lastError: null,
+    };
+    const connRevokedOld: WorkspaceConnection = {
+      id: "ws_old",
+      kind: "paired",
+      name: "Old Unpaired",
+      baseUrl: "https://old.example.com",
+      installationId: "i_old",
+      memberId: "m_old",
+      memberRole: "owner",
+      generation: 1,
+      status: "revoked",
+    };
     // Preserves explicit previous selection
     assert.equal(
       selectInitialActiveWorkspaceId({
         prevActiveWorkspaceId: "local",
         orderedIds: ["local", "ws_1"],
         connectionsById: { local: connOfflineLocal, ws_1: connPaired },
-        workspacesById: {},
+        workspacesById: { ws_1: wsPairedSummary },
         localStatus: null,
       }),
       "local",
     );
-    // Prefers paired workspace over offline local when no workspace is connected yet
+    // Skips revoked unpaired tombstone and picks current offline paired workspace over offline local
     assert.equal(
       selectInitialActiveWorkspaceId({
         prevActiveWorkspaceId: null,
-        orderedIds: ["local", "ws_1"],
-        connectionsById: { local: connOfflineLocal, ws_1: connPaired },
-        workspacesById: {},
+        orderedIds: ["local", "ws_old", "ws_1"],
+        connectionsById: {
+          local: connOfflineLocal,
+          ws_old: connRevokedOld,
+          ws_1: connPaired,
+        },
+        workspacesById: { ws_1: wsPairedSummary },
         localStatus: null,
       }),
       "ws_1",
+    );
+    // Falls back to local when only revoked unpaired tombstones remain
+    assert.equal(
+      selectInitialActiveWorkspaceId({
+        prevActiveWorkspaceId: null,
+        orderedIds: ["ws_old", "local"],
+        connectionsById: { local: connOfflineLocal, ws_old: connRevokedOld },
+        workspacesById: {},
+        localStatus: null,
+      }),
+      "local",
     );
     // Picks running local mode when local is actually running and first
     assert.equal(
@@ -3724,7 +3760,7 @@ describe("cockpitStore", () => {
         prevActiveWorkspaceId: null,
         orderedIds: ["local", "ws_1"],
         connectionsById: { local: connOfflineLocal, ws_1: connPaired },
-        workspacesById: {},
+        workspacesById: { ws_1: wsPairedSummary },
         localStatus: {
           mode: "local",
           initialized: true,
@@ -3739,5 +3775,116 @@ describe("cockpitStore", () => {
       }),
       "local",
     );
+  });
+
+  it("does not reload a newly switched workspace or hidden view when forceRefreshConnections finishes late", async () => {
+    const reloadCalls: string[] = [];
+    let resolveDelayedRefresh!: (value: { connections: WorkspaceConnection[] }) => void;
+    const delayedRefreshPromise = new Promise<{
+      connections: WorkspaceConnection[];
+    }>((resolve) => {
+      resolveDelayedRefresh = resolve;
+    });
+    let refreshCount = 0;
+
+    const conns: WorkspaceConnection[] = [
+      {
+        id: "ws_a",
+        kind: "paired",
+        name: "Workspace A",
+        baseUrl: "https://a.example.com",
+        installationId: "i_a",
+        memberId: "m_a",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+      {
+        id: "ws_b",
+        kind: "paired",
+        name: "Workspace B",
+        baseUrl: "https://b.example.com",
+        installationId: "i_b",
+        memberId: "m_b",
+        memberRole: "owner",
+        generation: 1,
+        status: "connected",
+      },
+    ];
+
+    const transport = makeMockTransport(
+      async (method) => {
+        if (method === "connection.list") {
+          return { connections: conns };
+        }
+        if (method === "connection.refresh") {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            return delayedRefreshPromise;
+          }
+          return { connections: conns };
+        }
+        if (method === "workspace.enabledApps") {
+          return { enabledApps: ["projects"], customModules: [] };
+        }
+        if (method === "thread.list") {
+          return { threads: [] };
+        }
+        return {};
+      },
+      {
+        listWorkspaces: async () => [
+          {
+            id: "ws_a",
+            name: "Workspace A",
+            baseUrl: "https://a.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+          {
+            id: "ws_b",
+            name: "Workspace B",
+            baseUrl: "https://b.example.com",
+            hasToken: true,
+            connected: true,
+            lastSyncAt: null,
+            lastError: null,
+          },
+        ],
+        reloadInlineWorkspaceView: async (wsId) => {
+          reloadCalls.push(wsId);
+        },
+      },
+    );
+
+    const store = createCockpitStore(transport);
+    try {
+      await store.refreshConnections();
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_a");
+
+      // Start forceRefreshConnections on A, then switch to B before A resolves.
+      const pendingRefresh = store.forceRefreshConnections();
+      await store.selectWorkspace("ws_b");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_b");
+
+      resolveDelayedRefresh({ connections: conns });
+      await pendingRefresh;
+      assert.deepEqual(reloadCalls, []);
+
+      // Settings/Threads view must not reload a hidden child WebView.
+      store.setInlineView("settings");
+      await store.forceRefreshConnections();
+      await store.reloadActiveWorkspaceView();
+      assert.deepEqual(reloadCalls, []);
+
+      // Returning to App view allows explicit reload on the current workspace B.
+      store.setInlineView("app");
+      await store.reloadActiveWorkspaceView();
+      assert.deepEqual(reloadCalls, ["ws_b"]);
+    } finally {
+      store._disposeTimers();
+    }
   });
 });

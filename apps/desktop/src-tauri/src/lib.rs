@@ -49,7 +49,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tauri::menu::{MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem};
+use tauri::menu::{
+    Menu, MenuBuilder, MenuItem, MenuItemBuilder, MenuItemKind, PredefinedMenuItem, Submenu,
+};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{
@@ -2070,6 +2072,14 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
     if has_active_oauth {
         return Ok(());
     }
+    let has_pending_handoff = state
+        .pending_handoffs
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(workspace_id));
+    if has_pending_handoff {
+        return Ok(());
+    }
 
     let (label, paired_origin, expected_session_id) = if workspace_id == "local" {
         let (origin_opt, local_session_id) = {
@@ -2107,6 +2117,15 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
         (workspace_window_label(&ws.id), origin, ws.session_id)
     };
 
+    let has_active_handoff_exchange = state
+        .active_handoff_verifiers
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(&label));
+    if has_active_handoff_exchange {
+        return Ok(());
+    }
+
     let Some(existing) = app.get_webview(&label) else {
         return Ok(());
     };
@@ -2122,17 +2141,16 @@ fn reload_inline_workspace_view_inner<R: tauri::Runtime>(
         return Ok(());
     }
 
-    let current_on_origin = existing
-        .url()
-        .ok()
-        .is_some_and(|u| {
-            is_allowed_remote_navigation(&paired_origin, &u)
-                && u.path() != "/api/auth/desktop/handoff"
-        });
-    if current_on_origin {
+    // Only reload when the WebView is resting on a regular paired-origin page.
+    // Never interrupt an active desktop handoff trampoline, permitted external SSO
+    // navigation, or a WebView whose current URL cannot be inspected.
+    let Ok(current_url) = existing.url() else {
+        return Ok(());
+    };
+    if is_allowed_remote_navigation(&paired_origin, &current_url)
+        && current_url.path() != "/api/auth/desktop/handoff"
+    {
         let _ = existing.reload();
-    } else {
-        let _ = existing.navigate(paired_origin);
     }
     Ok(())
 }
@@ -3562,6 +3580,30 @@ fn handle_sidecar_event(app: &AppHandle, state: &Arc<AppState>, event: &str, pay
     }
 }
 
+fn build_app_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let menu = Menu::default(app)?;
+    let reload_item = MenuItemBuilder::with_id("reload_workspace", "Reload Workspace")
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
+    let mut added_to_view = false;
+    if let Ok(items) = menu.items() {
+        for item in items {
+            if let MenuItemKind::Submenu(submenu) = item
+                && submenu.text().ok().as_deref() == Some("View")
+            {
+                let _ = submenu.prepend(&reload_item);
+                added_to_view = true;
+                break;
+            }
+        }
+    }
+    if !added_to_view {
+        let view_submenu = Submenu::with_items(app, "View", true, &[&reload_item])?;
+        let _ = menu.append(&view_submenu);
+    }
+    Ok(menu)
+}
+
 fn setup_tray_icon(app: &AppHandle, state: Arc<AppState>) -> Option<TrayMenuHandles> {
     let status_item = MenuItemBuilder::with_id("tray_status", "Idle")
         .enabled(false)
@@ -4143,6 +4185,19 @@ pub fn run() {
                 }
                 state.tray_available.store(true, Ordering::SeqCst);
                 refresh_tray_status(&state);
+            }
+
+            if let Ok(app_menu) = build_app_menu(&app_handle) {
+                let _ = app.set_menu(app_menu);
+                app.on_menu_event(|app_handle, event| {
+                    if event.id().as_ref() == "reload_workspace" {
+                        let _ = app_handle.emit_to(
+                            "main",
+                            "desktop://reload-workspace",
+                            serde_json::json!({}),
+                        );
+                    }
+                });
             }
 
             let boot_state = Arc::clone(&state);
@@ -6174,6 +6229,53 @@ mod tests {
         assert!(app.get_webview(&label).is_some());
         super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
         assert!(app.get_webview(&label).is_some());
+
+        // Pending handoff or in-flight handoff verifier makes reload a no-op (never evicts or interrupts).
+        {
+            let mut pending = state.pending_handoffs.lock().unwrap();
+            pending.insert(
+                "ws-reload".to_string(),
+                super::PendingDesktopHandoff {
+                    handoff_token: crate::keychain::SecretString::new("handoff-tok".to_string()),
+                    exchange_url: "https://workspace.example.com/api/auth/desktop/handoff"
+                        .to_string(),
+                    verifier: crate::keychain::SecretString::new(
+                        "a".repeat(48),
+                    ),
+                    created_at: std::time::Instant::now(),
+                },
+            );
+        }
+        super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
+        assert!(
+            state
+                .pending_handoffs
+                .lock()
+                .unwrap()
+                .contains_key("ws-reload")
+        );
+        state.pending_handoffs.lock().unwrap().remove("ws-reload");
+
+        {
+            let mut verifiers = state.active_handoff_verifiers.lock().unwrap();
+            verifiers.insert(
+                label.clone(),
+                crate::keychain::SecretString::new("b".repeat(48)),
+            );
+        }
+        super::reload_inline_workspace_view_inner(app.handle(), &state, "ws-reload").unwrap();
+        assert!(
+            state
+                .active_handoff_verifiers
+                .lock()
+                .unwrap()
+                .contains_key(&label)
+        );
+        state
+            .active_handoff_verifiers
+            .lock()
+            .unwrap()
+            .remove(&label);
 
         // Rotate persisted session_id without re-attaching -> reload evicts stale child instead of reloading it.
         {

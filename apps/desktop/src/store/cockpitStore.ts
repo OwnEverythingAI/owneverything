@@ -579,10 +579,17 @@ export function selectInitialActiveWorkspaceId(params: {
   if (prevActiveWorkspaceId && orderedIds.includes(prevActiveWorkspaceId)) {
     return prevActiveWorkspaceId;
   }
+  const isRevoked = (id: string) => connectionsById[id]?.status === "revoked";
+  const hasPairedRecords = Object.keys(workspacesById).length > 0;
+  const hasActivePairing = (id: string) =>
+    id === "local" ||
+    Boolean(workspacesById[id]) ||
+    (!hasPairedRecords && connectionsById[id]?.status === "connected");
   const localRunning = Boolean(
     localStatus?.nodeRunning && localStatus?.localOrigin,
   );
   const firstConnected = orderedIds.find((id) => {
+    if (isRevoked(id) || !hasActivePairing(id)) return false;
     if (id === "local") {
       return localRunning || connectionsById[id]?.status === "connected";
     }
@@ -592,9 +599,15 @@ export function selectInitialActiveWorkspaceId(params: {
     );
   });
   if (firstConnected) return firstConnected;
-  const firstPaired = orderedIds.find((id) => id !== "local");
+  const firstPaired = orderedIds.find(
+    (id) => id !== "local" && !isRevoked(id) && hasActivePairing(id),
+  );
   if (firstPaired) return firstPaired;
-  return orderedIds[0] ?? "local";
+  if (orderedIds.includes("local") && !isRevoked("local")) {
+    return "local";
+  }
+  const firstNonRevoked = orderedIds.find((id) => !isRevoked(id));
+  return firstNonRevoked ?? "local";
 }
 
 export function createCockpitStore(
@@ -1696,6 +1709,9 @@ export function createCockpitStore(
     async forceRefreshConnections(connectionId?: string): Promise<void> {
       if (!transport.isTauri()) return;
       const reqSeq = ++connectionsRequestSeq;
+      const initialActiveWs = state.activeWorkspaceId;
+      const initialSwitchSeq = workspaceSwitchSeq;
+      const reloadTargetWs = connectionId ?? initialActiveWs;
       await runOperation("refresh:connections", async () => {
         const [wsList, localStatus, connRes] = await Promise.all([
           transport.listWorkspaces().catch(() => [] as WorkspaceSummary[]),
@@ -1753,11 +1769,19 @@ export function createCockpitStore(
         ) {
           actions.clearSearch();
         }
-        const targetWsId = connectionId ?? state.activeWorkspaceId;
-        if (targetWsId) {
-          attemptedEnabledAppsWhenConnected.delete(targetWsId);
-          void actions.refreshWorkspaceEnabledApps(targetWsId);
-          void transport.reloadInlineWorkspaceView?.(targetWsId).catch(() => {});
+        const appsTargetWs = connectionId ?? state.activeWorkspaceId;
+        if (appsTargetWs) {
+          attemptedEnabledAppsWhenConnected.delete(appsTargetWs);
+          void actions.refreshWorkspaceEnabledApps(appsTargetWs);
+        }
+        if (
+          reloadTargetWs &&
+          workspaceSwitchSeq === initialSwitchSeq &&
+          state.activeWorkspaceId === reloadTargetWs &&
+          state.activeInlineView === "app" &&
+          state.oauthFlow === null
+        ) {
+          void transport.reloadInlineWorkspaceView?.(reloadTargetWs).catch(() => {});
         }
       });
     },
@@ -3398,6 +3422,7 @@ export function createCockpitStore(
 
     async reloadActiveWorkspaceView(): Promise<void> {
       if (!transport.isTauri()) return;
+      if (state.activeInlineView !== "app" || state.oauthFlow !== null) return;
       const wsId = state.activeWorkspaceId;
       if (!wsId) return;
       attemptedEnabledAppsWhenConnected.delete(wsId);

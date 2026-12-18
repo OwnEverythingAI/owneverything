@@ -681,7 +681,8 @@ export const desktopIpc = {
       | "desktop://notification-clicked"
       | "desktop://tray-action"
       | "desktop://oauth-pairing-state"
-      | "desktop://workspace-apps",
+      | "desktop://workspace-apps"
+      | "desktop://reload-workspace",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};

@@ -144,6 +144,28 @@ async function main(): Promise<void> {
   let providerOverrides: Record<string, string> = {};
   const byokCredentials: Partial<Record<ByokProviderId, string | null>> = {};
   const knownWorkspaceIds = new Set<string>();
+  const pendingOfflineRefreshes = new Map<
+    string,
+    Promise<ReturnType<WorkspaceConnectionRegistry["getConnection"]>>
+  >();
+
+  const refreshOfflineConnection = (wsId: string) => {
+    if (!connectionRegistry) return Promise.resolve(null);
+    const current = connectionRegistry.getConnection(wsId);
+    if (!current || current.status !== "offline") {
+      return Promise.resolve(current ?? null);
+    }
+    const existing = pendingOfflineRefreshes.get(wsId);
+    if (existing) return existing;
+    const promise = connectionRegistry
+      .refreshConnection(wsId)
+      .catch(() => connectionRegistry?.getConnection(wsId) ?? null)
+      .finally(() => {
+        pendingOfflineRefreshes.delete(wsId);
+      });
+    pendingOfflineRefreshes.set(wsId, promise);
+    return promise;
+  };
 
   const requireHost = (): ThreadHost => {
     if (!threadHost) {
@@ -176,6 +198,9 @@ async function main(): Promise<void> {
         });
       },
       onSyncState(payload) {
+        if (payload.connected) {
+          void refreshOfflineConnection(payload.workspaceId);
+        }
         emit({
           type: "event",
           event: "sync_state",
@@ -1783,7 +1808,10 @@ async function main(): Promise<void> {
               "workspace.enabledApps requires workspaceId",
             );
           }
-          const conn = connectionRegistry?.getConnection(wsId) ?? null;
+          let conn = connectionRegistry?.getConnection(wsId) ?? null;
+          if (conn && conn.status === "offline") {
+            conn = await refreshOfflineConnection(wsId);
+          }
           const token = connectionRegistry?.getToken(wsId) ?? null;
           let enabledApps: readonly string[] | null = null;
           let customModules: readonly { readonly slug: string; readonly title: string }[] = [];
