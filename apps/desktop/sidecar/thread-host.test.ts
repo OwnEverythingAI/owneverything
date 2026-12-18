@@ -1221,19 +1221,38 @@ describe("ThreadHost security & lifecycle hardening", () => {
           },
         },
       });
+      // Attempting direct capability escalation via sendTurn MUST fail fail-closed
+      await assert.rejects(
+        () =>
+          host2.sendTurn({
+            threadId: profileThread.id,
+            text: "[chunks:Blocked escalation]",
+            executionPolicy: {
+              capabilityProfile: "code-execution",
+              workspaceAuthority: {
+                read: "allow",
+                internal_write: "allow",
+                external_effect: "confirm",
+                destructive: "confirm",
+                admin: "confirm",
+              },
+            },
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      // Explicit updateEnvironment is required to escalate to code-execution
+      await host2.updateEnvironment({
+        threadId: profileThread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        confirmEscalation: true,
+      });
       await host2.sendTurn({
         threadId: profileThread.id,
         text: "[chunks:Code exec turn]",
-        executionPolicy: {
-          capabilityProfile: "code-execution",
-          workspaceAuthority: {
-            read: "allow",
-            internal_write: "allow",
-            external_effect: "confirm",
-            destructive: "confirm",
-            admin: "confirm",
-          },
-        },
       });
       await waitUntil(async () => {
         const s = await host2.getThreadSnapshot(profileThread.id);
@@ -1246,26 +1265,21 @@ describe("ThreadHost security & lifecycle hardening", () => {
       );
       await host2.close();
 
-      // Restart and run Turn 2 as folder-read -> must NOT pass code-execution remoteSessionId
+      // Restart and de-escalate via updateEnvironment to folder-read -> must NOT pass code-execution remoteSessionId
       const host3 = new ThreadHost({
         store,
         appDataDir,
         drivers: [baseDriver],
         grantedFolders: [grantDir],
       });
+      await host3.updateEnvironment({
+        threadId: profileThread.id,
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+      });
       await host3.sendTurn({
         threadId: profileThread.id,
         text: "[chunks:Folder read turn]",
-        executionPolicy: {
-          capabilityProfile: "folder-read",
-          workspaceAuthority: {
-            read: "allow",
-            internal_write: "confirm",
-            external_effect: "confirm",
-            destructive: "confirm",
-            admin: "confirm",
-          },
-        },
       });
       await waitUntil(async () => {
         const s = await host3.getThreadSnapshot(profileThread.id);
@@ -3163,10 +3177,123 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
       assert.equal(startedSessions[0]!.capabilityProfile, "business");
       assert.equal(startedSessions[1]!.capabilityProfile, "code-execution");
       assert.equal(startedSessions[1]!.remoteSessionId, null);
+      assert.ok(
+        startedSessions[1]!.fallbackHistorySummary?.includes("turn 1 business"),
+        "fresh session after environment escalation must receive conversation resume summary",
+      );
       assert.equal(
         startedSessions[1]!.cwd,
         fs.realpathSync(repoDir),
       );
+
+      // 4. sendTurn & enqueueFollowUp reject capabilityProfile escalation without updateEnvironment
+      await assert.rejects(
+        () =>
+          host.sendTurn({
+            threadId: nonGitThread.thread.id,
+            text: "escalate via sendTurn",
+            capabilityProfile: "code-execution",
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+      await assert.rejects(
+        () =>
+          host.enqueueFollowUp({
+            threadId: nonGitThread.thread.id,
+            text: "escalate via followUp",
+            capabilityProfile: "code-execution",
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      // 5. A -> B -> A round-trip: changing git-worktree -> granted-folder at SAME repoDir requires confirmEscalation,
+      // retains worktree metadata, retires prior A session (no remoteSessionId resurrection), and reuses retained worktree on return
+      const abaThread = await host.createThread({
+        id: "th-aba-1",
+        workspaceConnectionId: "local",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+      });
+      const abaWtCwd = String(abaThread.thread.environmentConfig["cwd"]);
+      await host.sendTurn({ threadId: "th-aba-1", text: "turn A1" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot("th-aba-1");
+        return s.turns[0]?.status === "completed";
+      });
+      const sessA1RemoteId = startedSessions[startedSessions.length - 1]!.remoteSessionId;
+      assert.equal(sessA1RemoteId, null);
+
+      await assert.rejects(
+        () =>
+          host.updateEnvironment({
+            threadId: "th-aba-1",
+            capabilityProfile: "code-execution",
+            environmentKind: "granted-folder",
+            environmentConfig: { cwd: repoDir },
+          }),
+        (err: unknown) =>
+          err instanceof SidecarRpcError &&
+          err.code === "ESCALATION_CONFIRMATION_REQUIRED",
+      );
+
+      const stateB = await host.updateEnvironment({
+        threadId: "th-aba-1",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      assert.ok(stateB.thread.environmentConfig["retainedWorktree"]);
+      assert.equal(
+        stateB.snapshot.providerSessions.every(
+          (ps) => ps.status === "closed" && ps.remoteSessionId === null,
+        ),
+        true,
+      );
+
+      await host.sendTurn({ threadId: "th-aba-1", text: "turn B" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot("th-aba-1");
+        return s.turns[1]?.status === "completed";
+      });
+
+      const backToA = await host.updateEnvironment({
+        threadId: "th-aba-1",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      assert.equal(backToA.thread.environmentConfig["cwd"], abaWtCwd);
+
+      await host.sendTurn({ threadId: "th-aba-1", text: "turn A2" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot("th-aba-1");
+        return s.turns[2]?.status === "completed";
+      });
+      const lastSession = startedSessions[startedSessions.length - 1]!;
+      assert.equal(lastSession.remoteSessionId, null);
+      assert.ok(lastSession.fallbackHistorySummary?.includes("turn A1"));
+
+      // 6. Granted subfolder of an ungranted parent git repo creates granted-folder thread with isGitRepo: false
+      const ungrantedParentRoot = makeTempDir("th-ungranted-parent-");
+      fs.mkdirSync(ungrantedParentRoot, { recursive: true });
+      runGit(ungrantedParentRoot, "init", "-b", "main");
+      const subOnly = path.join(ungrantedParentRoot, "sub");
+      fs.mkdirSync(subOnly, { recursive: true });
+      host.setGrantedFolders([root, subOnly]);
+      const subThread = await host.createThread({
+        workspaceConnectionId: "local",
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: subOnly },
+      });
+      assert.equal(subThread.thread.environmentConfig["isGitRepo"], false);
 
       await host.close();
     } finally {

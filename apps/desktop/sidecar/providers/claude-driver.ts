@@ -30,6 +30,7 @@ import {
   type SemverTuple,
   appendHostInlinedAttachmentsToPrompt,
   isPathContainedWithin,
+  isPathInsideDotGit,
   isSemverAtLeast,
   parseSemver,
   prepareHostReadAttachments,
@@ -437,6 +438,9 @@ function isWriteFolderToolContained(
   }
   const target = extractToolFilePath(input);
   if (!target) return false;
+  if (isPathInsideDotGit(target, cwd)) {
+    return false;
+  }
   return isPathContainedWithin(target, cwd);
 }
 

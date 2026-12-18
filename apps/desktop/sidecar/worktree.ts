@@ -60,6 +60,7 @@ export interface WorktreeInspection {
   readonly unmergedCommitCount: number;
   readonly unmergedCommits: readonly UnmergedCommitSummary[];
   readonly safeToRemove: boolean;
+  readonly inspectionFailed?: boolean;
   readonly warnings: readonly string[];
 }
 
@@ -78,26 +79,49 @@ export interface RemoveWorktreeRequest extends InspectWorktreeRequest {
 const SAFE_BRANCH_PATTERN = /^[a-zA-Z0-9._/-]{1,120}$/;
 const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9._:-]+$/;
 
+export const HARDENED_GIT_FLAGS = [
+  "--literal-pathspecs",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.autocrlf=false",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "filter.lfs.process=",
+] as const;
+
+export function buildHardenedGitEnv(cwd: string): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env["HOME"] ?? cwd,
+    LANG: process.env["LANG"] ?? "en_US.UTF-8",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_LITERAL_PATHSPECS: "1",
+  };
+}
+
 export function runGitCommand(
   cwd: string,
   args: readonly string[],
   timeoutMs = 30_000,
-): Promise<{ code: number; stdout: string; stderr: string }> {
+): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean }> {
+  const maxStdoutBytes = 262_144;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...args], {
+    const child = spawn("git", [...HARDENED_GIT_FLAGS, ...args], {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-        HOME: process.env["HOME"] ?? cwd,
-        LANG: process.env["LANG"] ?? "en_US.UTF-8",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-      },
+      env: buildHardenedGitEnv(cwd),
     });
     let stdout = "";
     let stderr = "";
+    let truncated = false;
     const timer = setTimeout(() => {
       try {
         child.kill("SIGKILL");
@@ -109,7 +133,14 @@ export function runGitCommand(
     timer.unref?.();
 
     child.stdout.on("data", (chunk: Buffer) => {
-      if (stdout.length < 262_144) stdout += chunk.toString("utf8");
+      const text = chunk.toString("utf8");
+      if (stdout.length + text.length <= maxStdoutBytes) {
+        stdout += text;
+      } else {
+        const remaining = maxStdoutBytes - stdout.length;
+        if (remaining > 0) stdout += text.slice(0, remaining);
+        truncated = true;
+      }
     });
     child.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < 65_536) stderr += chunk.toString("utf8");
@@ -124,6 +155,7 @@ export function runGitCommand(
         code: code ?? 1,
         stdout: stdout.replace(/\r\n/g, "\n"),
         stderr: stderr.trim(),
+        truncated,
       });
     });
   });
@@ -294,6 +326,10 @@ export async function listRepositoryWorktrees(
 export async function inspectGitRepository(
   repoDir: string,
   grantedFolders: readonly string[],
+  options?: {
+    readonly allowOutsideRepoAsNonGit?: boolean | undefined;
+    readonly includeStatus?: boolean | undefined;
+  },
 ): Promise<GitRepoInspection> {
   const realDir = assertGrantedWorkingDir(repoDir, grantedFolders);
   const [topOut, gitDirOut, commonDirOut] = await Promise.all([
@@ -314,9 +350,24 @@ export async function inspectGitRepository(
     };
   }
 
-  // Verify resolved repository toplevel, git-dir, and git-common-dir are all
-  // inside grantedFolders (blocks .git symlinks and `gitdir:` pointer escapes).
-  const realToplevel = assertGrantedWorkingDir(rawTop, grantedFolders);
+  let realToplevel: string;
+  try {
+    realToplevel = assertGrantedWorkingDir(rawTop, grantedFolders);
+  } catch (err) {
+    if (options?.allowOutsideRepoAsNonGit) {
+      return {
+        isGitRepo: false,
+        repoRoot: null,
+        currentBranch: null,
+        headSha: null,
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: [],
+      };
+    }
+    throw err;
+  }
+
   const rawGitDir = gitDirOut.stdout.trim();
   const rawCommonDir = commonDirOut.stdout.trim();
   if (gitDirOut.code !== 0 || !rawGitDir || commonDirOut.code !== 0 || !rawCommonDir) {
@@ -331,9 +382,25 @@ export async function inspectGitRepository(
   const resolvedCommonDir = path.isAbsolute(rawCommonDir)
     ? rawCommonDir
     : path.resolve(realDir, rawCommonDir);
-  assertGrantedWorkingDir(resolvedGitDir, grantedFolders);
-  assertGrantedWorkingDir(resolvedCommonDir, grantedFolders);
+  try {
+    assertGrantedWorkingDir(resolvedGitDir, grantedFolders);
+    assertGrantedWorkingDir(resolvedCommonDir, grantedFolders);
+  } catch (err) {
+    if (options?.allowOutsideRepoAsNonGit && realToplevel !== realDir) {
+      return {
+        isGitRepo: false,
+        repoRoot: null,
+        currentBranch: null,
+        headSha: null,
+        isDetached: false,
+        dirtyFileCount: 0,
+        branches: [],
+      };
+    }
+    throw err;
+  }
 
+  const includeStatus = options?.includeStatus !== false;
   const [headOut, branchOut, branchesOut, statusOut] = await Promise.all([
     runGitCommand(realToplevel, ["rev-parse", "--verify", "-q", "HEAD"]),
     runGitCommand(realToplevel, ["symbolic-ref", "--short", "-q", "HEAD"]),
@@ -342,7 +409,9 @@ export async function inspectGitRepository(
       "--format=%(refname:short)",
       "refs/heads",
     ]),
-    runGitCommand(realToplevel, ["status", "--porcelain"]),
+    includeStatus
+      ? runGitCommand(realToplevel, ["status", "--porcelain"])
+      : Promise.resolve({ code: 0, stdout: "", stderr: "", truncated: false }),
   ]);
 
   const headSha =
@@ -603,7 +672,13 @@ export async function inspectGrantedWorktree(
 
   let dirtyCount = 0;
   let untrackedCount = 0;
-  if (statusOut.code === 0) {
+  let inspectionFailed = false;
+  const warnings: string[] = [];
+
+  if (statusOut.code !== 0 || statusOut.truncated) {
+    inspectionFailed = true;
+    warnings.push("Failed to inspect worktree dirty status completely");
+  } else {
     for (const line of statusOut.stdout.split("\n")) {
       if (line.length === 0) continue;
       if (line.startsWith("?? ")) {
@@ -618,6 +693,11 @@ export async function inspectGrantedWorktree(
     branchOut.code === 0 && branchOut.stdout.trim()
       ? branchOut.stdout.trim()
       : matchingEntry.branchRef?.replace(/^refs\/heads\//, "") ?? null;
+
+  if (allHeadsOut.code !== 0 || allHeadsOut.truncated) {
+    inspectionFailed = true;
+    warnings.push("Failed to enumerate local repository branches completely");
+  }
 
   const currentBranchFullRef = branchName ? `refs/heads/${branchName}` : null;
   const otherBranchRefs =
@@ -639,7 +719,10 @@ export async function inspectGrantedWorktree(
   ];
   const unmergedOut = await runGitCommand(target.resolvedPath, logArgs);
   const unmergedCommits: UnmergedCommitSummary[] = [];
-  if (unmergedOut.code === 0) {
+  if (unmergedOut.code !== 0 || unmergedOut.truncated) {
+    inspectionFailed = true;
+    warnings.push("Failed to verify unmerged commits in worktree");
+  } else {
     for (const line of unmergedOut.stdout.split("\n")) {
       if (!line.trim()) continue;
       const tabIdx = line.indexOf("\t");
@@ -651,7 +734,6 @@ export async function inspectGrantedWorktree(
     }
   }
 
-  const warnings: string[] = [];
   if (dirtyCount > 0) {
     warnings.push(`${dirtyCount} uncommitted modified/staged change(s)`);
   }
@@ -665,7 +747,10 @@ export async function inspectGrantedWorktree(
   }
 
   const safeToRemove =
-    dirtyCount === 0 && untrackedCount === 0 && unmergedCommits.length === 0;
+    !inspectionFailed &&
+    dirtyCount === 0 &&
+    untrackedCount === 0 &&
+    unmergedCommits.length === 0;
 
   return {
     owned: true,
@@ -678,6 +763,7 @@ export async function inspectGrantedWorktree(
     unmergedCommitCount: unmergedCommits.length,
     unmergedCommits,
     safeToRemove,
+    ...(inspectionFailed ? { inspectionFailed: true } : {}),
     warnings,
   };
 }
@@ -685,6 +771,10 @@ export async function inspectGrantedWorktree(
 export async function removeGrantedWorktree(
   req: RemoveWorktreeRequest,
 ): Promise<WorktreeInspection> {
+  if (req.force !== undefined && typeof req.force !== "boolean") {
+    throw new PolicyError("INVALID_ARGUMENT", "force must be a boolean");
+  }
+  const force = req.force === true;
   const inspection = await inspectGrantedWorktree(req);
   if (!inspection.owned || !inspection.repoRoot) {
     throw new PolicyError(
@@ -694,12 +784,20 @@ export async function removeGrantedWorktree(
     );
   }
 
+  if (inspection.inspectionFailed && !force) {
+    throw new PolicyError(
+      "WORKTREE_INSPECTION_FAILED",
+      inspection.warnings[0] ??
+        "Unable to verify worktree safety before removal without force=true",
+    );
+  }
+
   if (
     (!inspection.safeToRemove ||
       inspection.dirtyCount > 0 ||
       inspection.untrackedCount > 0 ||
       inspection.unmergedCommitCount > 0) &&
-    !req.force
+    !force
   ) {
     throw new PolicyError(
       "WORKTREE_UNSAFE_REMOVE",
@@ -709,7 +807,7 @@ export async function removeGrantedWorktree(
 
   if (inspection.exists) {
     const args = ["worktree", "remove"];
-    if (req.force) {
+    if (force) {
       args.push("--force");
     }
     args.push("--", inspection.worktreePath);

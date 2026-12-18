@@ -299,4 +299,84 @@ describe("worktree & repository containment", () => {
     const listOut = git(repoDir, "worktree", "list", "--porcelain");
     assert.equal(listOut.includes("th-dirty"), false);
   });
+
+  it("handles granted subfolder of ungranted parent repo, fails closed when inspection fails, and rejects non-boolean force", async () => {
+    const outerRoot = makeTempDir("wt-outer-parent-");
+    const outerRepo = initRepo(path.join(outerRoot, "outer-repo"));
+    const grantedSub = path.join(outerRepo, "packages", "sub");
+    fs.mkdirSync(grantedSub, { recursive: true });
+
+    // Strict mode throws WORKING_DIR_NOT_GRANTED; allowOutsideRepoAsNonGit treats it as non-git
+    await assert.rejects(
+      () => inspectGitRepository(grantedSub, [grantedSub]),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKING_DIR_NOT_GRANTED",
+    );
+    const nonGitProbe = await inspectGitRepository(grantedSub, [grantedSub], {
+      allowOutsideRepoAsNonGit: true,
+      includeStatus: false,
+    });
+    assert.equal(nonGitProbe.isGitRepo, false);
+    assert.equal(nonGitProbe.repoRoot, null);
+
+    // Non-boolean force rejected
+    const appDataDir = makeTempDir("wt-failclosed-app-");
+    const wt = await createGrantedWorktree({
+      repoDir: outerRepo,
+      branchName: "oe/th-failclosed",
+      appDataDir,
+      threadId: "th-failclosed",
+      grantedFolders: [outerRoot],
+    });
+    await assert.rejects(
+      () =>
+        removeGrantedWorktree({
+          repoDir: outerRepo,
+          worktreePath: wt.worktreePath,
+          appDataDir,
+          threadId: "th-failclosed",
+          grantedFolders: [outerRoot],
+          force: "false" as unknown as boolean,
+        }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "INVALID_ARGUMENT",
+    );
+
+    // Corrupt worktree HEAD so `git log HEAD` fails -> inspectGrantedWorktree MUST fail closed (safeToRemove: false)
+    const wtGitFile = fs.readFileSync(path.join(wt.worktreePath, ".git"), "utf8");
+    const wtAdminDir = wtGitFile.replace(/^gitdir:\s*/, "").trim();
+    fs.writeFileSync(path.join(wtAdminDir, "HEAD"), "ref: refs/heads/nonexistent-ref\n");
+
+    const failedInspection = await inspectGrantedWorktree({
+      repoDir: outerRepo,
+      worktreePath: wt.worktreePath,
+      appDataDir,
+      threadId: "th-failclosed",
+      grantedFolders: [outerRoot],
+    });
+    assert.equal(failedInspection.safeToRemove, false);
+    assert.ok(failedInspection.warnings.length >= 1);
+
+    await assert.rejects(
+      () =>
+        removeGrantedWorktree({
+          repoDir: outerRepo,
+          worktreePath: wt.worktreePath,
+          appDataDir,
+          threadId: "th-failclosed",
+          grantedFolders: [outerRoot],
+        }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "WORKTREE_INSPECTION_FAILED",
+    );
+
+    await removeGrantedWorktree({
+      repoDir: outerRepo,
+      worktreePath: wt.worktreePath,
+      appDataDir,
+      threadId: "th-failclosed",
+      grantedFolders: [outerRoot],
+      force: true,
+    });
+  });
 });

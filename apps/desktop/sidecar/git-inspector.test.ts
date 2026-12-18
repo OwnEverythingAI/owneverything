@@ -185,4 +185,66 @@ describe("git-inspector security and diff/status operations", () => {
     assert.equal(diff.truncated, true);
     assert.ok(diff.totalBytes <= MAX_GIT_DIFF_BYTES);
   });
+
+  it("enforces literal pathspecs, case-insensitive .git block, index-preserving revert, subfolder scoping, and boolean validation", async () => {
+    const repo = initRepo(path.join(makeTempDir("gi-literal-"), "repo"));
+    fs.writeFileSync(path.join(repo, "foo.txt"), "one\n");
+    git(repo, "add", "foo.txt");
+    git(repo, "commit", "-m", "add foo");
+    fs.writeFileSync(path.join(repo, "foo.txt"), "staged-v\n");
+    git(repo, "add", "foo.txt");
+    fs.writeFileSync(path.join(repo, "foo.txt"), "unstaged-v\n");
+
+    // Literal pathspec: "*.txt" MUST NOT expand as glob to stage/match foo.txt
+    await assert.rejects(
+      () => stageThreadGitFiles(repo, { filePaths: ["*.txt"] }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "GIT_STAGE_FAILED",
+    );
+
+    // Case-insensitive .GIT rejection
+    assert.throws(
+      () => assertSafeRelativeGitPath(repo, ".GIT/config"),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "INVALID_GIT_PATH",
+    );
+    assert.throws(
+      () => assertSafeRelativeGitPath(repo, "sub/.git/hooks"),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "INVALID_GIT_PATH",
+    );
+
+    // Non-boolean flags rejected strictly
+    await assert.rejects(
+      () => stageThreadGitFiles(repo, { all: "false" as unknown as boolean }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "INVALID_ARGUMENT",
+    );
+    await assert.rejects(
+      () =>
+        revertThreadGitFile(repo, {
+          filePath: "foo.txt",
+          includeUntracked: "false" as unknown as boolean,
+        }),
+      (err: unknown) =>
+        err instanceof PolicyError && err.code === "INVALID_ARGUMENT",
+    );
+
+    // revertThreadGitFile restores working tree from index (preserving staged-v in index)
+    await revertThreadGitFile(repo, { filePath: "foo.txt" });
+    assert.equal(
+      fs.readFileSync(path.join(repo, "foo.txt"), "utf8"),
+      "staged-v\n",
+    );
+    const stagedDiffAfterRevert = await getThreadGitDiff(repo, { scope: "staged" });
+    assert.equal(stagedDiffAfterRevert.files[0]?.path, "foo.txt");
+
+    // Subfolder scoping: paths returned relative to subfolder cwd
+    const subDir = path.join(repo, "packages", "web");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, "page.ts"), "export const p = 1;\n");
+    const subStatus = await getThreadGitStatus(subDir);
+    assert.equal(subStatus.files.some((f) => f.path === "page.ts"), true);
+    assert.equal(subStatus.files.some((f) => f.path === "foo.txt"), false);
+  });
 });

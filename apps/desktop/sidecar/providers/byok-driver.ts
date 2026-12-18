@@ -540,6 +540,141 @@ export class ByokApiDriver implements ProviderDriver {
     return sanitizeByokSecrets(raw, this.#knownSecretValues());
   }
 
+  #sanitizeUnknown(value: unknown): unknown {
+    if (typeof value === "string") {
+      return this.#sanitizeError(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => this.#sanitizeUnknown(item));
+    }
+    if (value && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = this.#sanitizeUnknown(v);
+      }
+      return out;
+    }
+    return value;
+  }
+
+  #sanitizeEvent(event: DriverSessionEvent): DriverSessionEvent {
+    switch (event.type) {
+      case "assistant_delta":
+        return {
+          ...event,
+          delta: this.#sanitizeError(event.delta),
+        };
+      case "tool_call":
+        return {
+          ...event,
+          inputSummary: this.#sanitizeUnknown(event.inputSummary) as Record<
+            string,
+            unknown
+          >,
+          ...(event.output !== undefined
+            ? { output: this.#sanitizeError(event.output) }
+            : {}),
+          ...(event.error !== undefined
+            ? { error: this.#sanitizeError(event.error) }
+            : {}),
+        };
+      case "turn_completed":
+        return {
+          ...event,
+          ...(event.finalText !== undefined
+            ? { finalText: this.#sanitizeError(event.finalText) }
+            : {}),
+        };
+      case "turn_failed":
+        return {
+          ...event,
+          errorMessage: this.#sanitizeError(event.errorMessage),
+        };
+      default:
+        return event;
+    }
+  }
+
+  #createBufferedTextEmitter(
+    turnId: string,
+    emit: (event: DriverSessionEvent) => void,
+  ): {
+    readonly push: (chunk: string, reasoning?: boolean) => void;
+    readonly flush: () => void;
+  } {
+    let pendingText = "";
+    let pendingReasoning = false;
+
+    const findHoldbackStart = (buf: string): number => {
+      const lowerBuf = buf.toLowerCase();
+      let earliest = buf.length;
+      const checkPrefixes = (needle: string) => {
+        const lowerNeedle = needle.toLowerCase();
+        const maxCheck = Math.min(buf.length, lowerNeedle.length - 1);
+        for (let len = 1; len <= maxCheck; len += 1) {
+          if (lowerBuf.endsWith(lowerNeedle.slice(0, len))) {
+            earliest = Math.min(earliest, buf.length - len);
+          }
+        }
+      };
+      for (const secret of this.#knownSecretValues()) {
+        if (secret.length >= 4) checkPrefixes(secret);
+      }
+      for (const pat of [
+        "Bearer ",
+        "x-api-key:",
+        "x-goog-api-key:",
+        "authorization:",
+        "sk-ant-",
+        "AIza",
+      ]) {
+        checkPrefixes(pat);
+      }
+      return earliest;
+    };
+
+    const flushAll = () => {
+      if (!pendingText) return;
+      const clean = this.#sanitizeError(pendingText);
+      const isReasoning = pendingReasoning;
+      pendingText = "";
+      if (clean) {
+        emit({
+          type: "assistant_delta",
+          turnId,
+          delta: clean,
+          ...(isReasoning ? { reasoning: true } : {}),
+        });
+      }
+    };
+
+    return {
+      push: (chunk: string, reasoning = false) => {
+        if (!chunk) return;
+        if (pendingText && pendingReasoning !== reasoning) {
+          flushAll();
+        }
+        pendingReasoning = reasoning;
+        pendingText += chunk;
+        const sanitized = this.#sanitizeError(pendingText);
+        const holdStart = findHoldbackStart(sanitized);
+        if (holdStart > 0) {
+          const toEmit = sanitized.slice(0, holdStart);
+          pendingText = sanitized.slice(holdStart);
+          emit({
+            type: "assistant_delta",
+            turnId,
+            delta: toEmit,
+            ...(reasoning ? { reasoning: true } : {}),
+          });
+        } else {
+          pendingText = sanitized;
+        }
+      },
+      flush: flushAll,
+    };
+  }
+
   async probe(
     _resolvedPath: string,
     _overridePath?: string,
@@ -615,10 +750,14 @@ export class ByokApiDriver implements ProviderDriver {
     const workspaceConnectionId =
       params.workspaceConnectionId?.trim() || this.#workspaceConnectionId;
 
+    const safeEmit = (event: DriverSessionEvent): void => {
+      emit(this.#sanitizeEvent(event));
+    };
+
     let activeTurnAbort: AbortController | null = null;
     let activeTurnPromise: Promise<void> | null = null;
 
-    emit({
+    safeEmit({
       type: "session_updated",
       remoteSessionId,
       providerVersion: "http-api",
@@ -694,7 +833,8 @@ export class ByokApiDriver implements ProviderDriver {
 
         const runTurn = async () => {
           const historyCheckpoint = sessionState.history.length;
-          emit({ type: "turn_started", turnId: input.turnId });
+          const prevFallbackSummary = sessionState.pendingFallbackSummary;
+          safeEmit({ type: "turn_started", turnId: input.turnId });
 
           try {
             const mcpTools =
@@ -734,7 +874,7 @@ export class ByokApiDriver implements ProviderDriver {
                 tools: mcpTools,
                 turnId: input.turnId,
                 signal: turnAbort.signal,
-                emit,
+                emit: safeEmit,
               });
 
               if (vendorResult.usage) {
@@ -752,7 +892,7 @@ export class ByokApiDriver implements ProviderDriver {
                   role: "assistant",
                   text: vendorResult.text,
                 });
-                emit({
+                safeEmit({
                   type: "turn_completed",
                   turnId: input.turnId,
                   ...(lastText ? { finalText: lastText } : {}),
@@ -782,7 +922,7 @@ export class ByokApiDriver implements ProviderDriver {
                 if (turnAbort.signal.aborted || sessionState.closed) {
                   throw makeByokError("PROCESS_EXITED", "Turn aborted");
                 }
-                emit({
+                safeEmit({
                   type: "tool_call",
                   turnId: input.turnId,
                   toolCallId: tc.id,
@@ -793,7 +933,7 @@ export class ByokApiDriver implements ProviderDriver {
 
                 if (!effectiveGatewayUrl || !effectiveGatewayToken) {
                   const errMsg = "Workspace MCP gateway is not available";
-                  emit({
+                  safeEmit({
                     type: "tool_call",
                     turnId: input.turnId,
                     toolCallId: tc.id,
@@ -817,7 +957,7 @@ export class ByokApiDriver implements ProviderDriver {
                   tc,
                   turnAbort.signal,
                 );
-                emit({
+                safeEmit({
                   type: "tool_call",
                   turnId: input.turnId,
                   toolCallId: tc.id,
@@ -847,11 +987,12 @@ export class ByokApiDriver implements ProviderDriver {
               `BYOK tool loop exceeded maximum ${MAX_BYOK_TOOL_ROUNDS} rounds`,
             );
           } catch (err) {
-            // Roll back uncommitted turn messages so message alternation stays valid
+            // Roll back uncommitted turn messages and fallback summary so retry stays clean
             sessionState.history.length = historyCheckpoint;
+            sessionState.pendingFallbackSummary = prevFallbackSummary;
 
             if (turnAbort.signal.aborted || sessionState.closed) {
-              emit({
+              safeEmit({
                 type: "turn_interrupted",
                 turnId: input.turnId,
                 reason: sessionState.closed ? "session_closed" : "interrupted",
@@ -875,7 +1016,7 @@ export class ByokApiDriver implements ProviderDriver {
             const safeMessage = this.#sanitizeError(
               err instanceof Error ? err.message : String(err),
             );
-            emit({
+            safeEmit({
               type: "turn_failed",
               turnId: input.turnId,
               errorCode: errCode,
@@ -957,6 +1098,7 @@ export class ByokApiDriver implements ProviderDriver {
         method,
         params: rpcParams,
       }),
+      redirect: "error",
       signal,
     });
 
@@ -1334,6 +1476,7 @@ export class ByokApiDriver implements ProviderDriver {
         ...(tools.length > 0 ? { tools } : {}),
         messages,
       }),
+      redirect: "error",
       signal: params.signal,
     });
 
@@ -1361,6 +1504,11 @@ export class ByokApiDriver implements ProviderDriver {
     let outputTokens = 0;
     let cachedInputTokens = 0;
     let sawUsage = false;
+    let sawMessageStop = false;
+    const textEmitter = this.#createBufferedTextEmitter(
+      params.turnId,
+      params.emit,
+    );
 
     const blocksByIndex = new Map<
       number,
@@ -1383,7 +1531,9 @@ export class ByokApiDriver implements ProviderDriver {
         );
       }
 
-      if (type === "message_start") {
+      if (type === "message_stop") {
+        sawMessageStop = true;
+      } else if (type === "message_start") {
         const msg = ev["message"] as Record<string, unknown> | undefined;
         const u = msg?.["usage"] as Record<string, unknown> | undefined;
         if (u) {
@@ -1413,21 +1563,12 @@ export class ByokApiDriver implements ProviderDriver {
         const delta = (ev["delta"] ?? {}) as Record<string, unknown>;
         if (delta["type"] === "text_delta" && typeof delta["text"] === "string") {
           fullText += delta["text"];
-          params.emit({
-            type: "assistant_delta",
-            turnId: params.turnId,
-            delta: delta["text"],
-          });
+          textEmitter.push(delta["text"], false);
         } else if (
           delta["type"] === "thinking_delta" &&
           typeof delta["thinking"] === "string"
         ) {
-          params.emit({
-            type: "assistant_delta",
-            turnId: params.turnId,
-            delta: delta["thinking"],
-            reasoning: true,
-          });
+          textEmitter.push(delta["thinking"], true);
         } else if (
           delta["type"] === "input_json_delta" &&
           typeof delta["partial_json"] === "string"
@@ -1444,14 +1585,22 @@ export class ByokApiDriver implements ProviderDriver {
           const rawJson = blk.jsonParts.join("").trim();
           let args: Record<string, unknown> = {};
           if (rawJson) {
+            let parsed: unknown;
             try {
-              const parsed = JSON.parse(rawJson);
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                args = parsed as Record<string, unknown>;
-              }
+              parsed = JSON.parse(rawJson);
             } catch {
-              args = { _raw: rawJson };
+              throw makeByokError(
+                "PROTOCOL_ERROR",
+                `Malformed JSON arguments emitted for tool '${blk.name}'`,
+              );
             }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw makeByokError(
+                "PROTOCOL_ERROR",
+                `Tool '${blk.name}' arguments must be a JSON object`,
+              );
+            }
+            args = parsed as Record<string, unknown>;
           }
           finalizedToolCalls.push({
             id: blk.id,
@@ -1467,6 +1616,14 @@ export class ByokApiDriver implements ProviderDriver {
           if (typeof u["output_tokens"] === "number") outputTokens = u["output_tokens"];
         }
       }
+    }
+
+    textEmitter.flush();
+    if (!sawMessageStop) {
+      throw makeByokError(
+        "PROTOCOL_ERROR",
+        "STREAM_INTERRUPTED: Anthropic SSE stream closed before message_stop",
+      );
     }
 
     return {
@@ -1577,6 +1734,7 @@ export class ByokApiDriver implements ProviderDriver {
           messages,
           ...(tools.length > 0 ? { tools } : {}),
         }),
+        redirect: "error",
         signal: params.signal,
       },
     );
@@ -1605,6 +1763,11 @@ export class ByokApiDriver implements ProviderDriver {
     let outputTokens = 0;
     let cachedInputTokens = 0;
     let sawUsage = false;
+    let sawTerminalMarker = false;
+    const textEmitter = this.#createBufferedTextEmitter(
+      params.turnId,
+      params.emit,
+    );
 
     const toolCallsByIndex = new Map<
       number,
@@ -1612,7 +1775,11 @@ export class ByokApiDriver implements ProviderDriver {
     >();
 
     for await (const frame of parseSseStream(res.body)) {
-      if (!frame.data || frame.data === "[DONE]") continue;
+      if (!frame.data) continue;
+      if (frame.data === "[DONE]") {
+        sawTerminalMarker = true;
+        break;
+      }
       const chunk = JSON.parse(frame.data) as Record<string, unknown>;
       if (chunk["error"] && typeof chunk["error"] === "object") {
         const msg = String(
@@ -1642,15 +1809,17 @@ export class ByokApiDriver implements ProviderDriver {
       const choices = chunk["choices"];
       if (!Array.isArray(choices) || choices.length === 0) continue;
       const choice = (choices[0] ?? {}) as Record<string, unknown>;
+      if (
+        typeof choice["finish_reason"] === "string" &&
+        choice["finish_reason"].length > 0
+      ) {
+        sawTerminalMarker = true;
+      }
       const delta = (choice["delta"] ?? {}) as Record<string, unknown>;
 
       if (typeof delta["content"] === "string" && delta["content"].length > 0) {
         fullText += delta["content"];
-        params.emit({
-          type: "assistant_delta",
-          turnId: params.turnId,
-          delta: delta["content"],
-        });
+        textEmitter.push(delta["content"], false);
       }
 
       if (Array.isArray(delta["tool_calls"])) {
@@ -1683,20 +1852,36 @@ export class ByokApiDriver implements ProviderDriver {
       }
     }
 
+    textEmitter.flush();
+    if (!sawTerminalMarker) {
+      throw makeByokError(
+        "PROTOCOL_ERROR",
+        "STREAM_INTERRUPTED: OpenAI SSE stream closed before finish_reason or [DONE]",
+      );
+    }
+
     const sortedIndices = Array.from(toolCallsByIndex.keys()).sort((a, b) => a - b);
     const finalizedToolCalls: CanonicalToolCall[] = sortedIndices.map((idx) => {
       const acc = toolCallsByIndex.get(idx)!;
       const rawArgs = acc.argParts.join("").trim();
       let args: Record<string, unknown> = {};
       if (rawArgs) {
+        let parsed: unknown;
         try {
-          const parsed = JSON.parse(rawArgs);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            args = parsed as Record<string, unknown>;
-          }
+          parsed = JSON.parse(rawArgs);
         } catch {
-          args = { _raw: rawArgs };
+          throw makeByokError(
+            "PROTOCOL_ERROR",
+            `Malformed JSON arguments emitted for tool '${acc.name}'`,
+          );
         }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw makeByokError(
+            "PROTOCOL_ERROR",
+            `Tool '${acc.name}' arguments must be a JSON object`,
+          );
+        }
+        args = parsed as Record<string, unknown>;
       }
       return {
         id: acc.id,
@@ -1806,6 +1991,7 @@ export class ByokApiDriver implements ProviderDriver {
           ? { tools: [{ functionDeclarations }] }
           : {}),
       }),
+      redirect: "error",
       signal: params.signal,
     });
 
@@ -1833,6 +2019,11 @@ export class ByokApiDriver implements ProviderDriver {
     let outputTokens = 0;
     let cachedInputTokens = 0;
     let sawUsage = false;
+    let sawFinishReason = false;
+    const textEmitter = this.#createBufferedTextEmitter(
+      params.turnId,
+      params.emit,
+    );
     const toolCalls: CanonicalToolCall[] = [];
 
     for await (const frame of parseSseStream(res.body)) {
@@ -1863,6 +2054,12 @@ export class ByokApiDriver implements ProviderDriver {
       const candidates = chunk["candidates"];
       if (!Array.isArray(candidates) || candidates.length === 0) continue;
       const first = (candidates[0] ?? {}) as Record<string, unknown>;
+      if (
+        typeof first["finishReason"] === "string" &&
+        first["finishReason"].length > 0
+      ) {
+        sawFinishReason = true;
+      }
       const content = (first["content"] ?? {}) as Record<string, unknown>;
       const parts = content["parts"];
       if (!Array.isArray(parts)) continue;
@@ -1872,19 +2069,10 @@ export class ByokApiDriver implements ProviderDriver {
         const part = rawPart as Record<string, unknown>;
         if (typeof part["text"] === "string" && part["text"].length > 0) {
           if (part["thought"] === true) {
-            params.emit({
-              type: "assistant_delta",
-              turnId: params.turnId,
-              delta: part["text"],
-              reasoning: true,
-            });
+            textEmitter.push(part["text"], true);
           } else {
             fullText += part["text"];
-            params.emit({
-              type: "assistant_delta",
-              turnId: params.turnId,
-              delta: part["text"],
-            });
+            textEmitter.push(part["text"], false);
           }
         }
         if (part["functionCall"] && typeof part["functionCall"] === "object") {
@@ -1908,6 +2096,14 @@ export class ByokApiDriver implements ProviderDriver {
           });
         }
       }
+    }
+
+    textEmitter.flush();
+    if (!sawFinishReason) {
+      throw makeByokError(
+        "PROTOCOL_ERROR",
+        "STREAM_INTERRUPTED: Google Gemini SSE stream closed before finishReason",
+      );
     }
 
     return {

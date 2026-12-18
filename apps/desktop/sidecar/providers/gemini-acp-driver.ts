@@ -29,6 +29,7 @@ import {
 import {
   appendHostInlinedAttachmentsToPrompt,
   isPathContainedWithin,
+  isPathInsideDotGit,
   isSemverAtLeast,
   parseSemver,
   prepareHostReadAttachments,
@@ -368,6 +369,26 @@ function areToolLocationsContained(
     }
   }
   return true;
+}
+
+function hasDotGitToolLocation(
+  req: RequestPermissionRequest,
+  cwd: string,
+): boolean {
+  const locations = req.toolCall?.locations ?? [];
+  for (const loc of locations) {
+    if (typeof loc.path === "string" && isPathInsideDotGit(loc.path, cwd)) {
+      return true;
+    }
+  }
+  const rawInput = asRecord(req.toolCall?.rawInput);
+  for (const key of RAW_INPUT_PATH_KEYS) {
+    const val = rawInput[key];
+    if (typeof val === "string" && isPathInsideDotGit(val, cwd)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -1114,6 +1135,13 @@ export class GeminiAcpDriver implements ProviderDriver {
             return selectDenyOption(req);
           }
           if (!areToolLocationsContained(req, params.cwd)) {
+            return selectDenyOption(req);
+          }
+          if (
+            kind !== "read" &&
+            kind !== "search" &&
+            hasDotGitToolLocation(req, params.cwd)
+          ) {
             return selectDenyOption(req);
           }
         } else {

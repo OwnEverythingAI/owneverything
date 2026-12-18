@@ -1519,6 +1519,10 @@ export class ThreadHost {
       const probe = await inspectGitRepository(
         resolvedCwd,
         this.#grantedFolders,
+        {
+          allowOutsideRepoAsNonGit: true,
+          includeStatus: capabilityProfile === "code-execution",
+        },
       );
       envConfig["cwd"] = resolvedCwd;
       envConfig["isGitRepo"] = probe.isGitRepo;
@@ -1650,6 +1654,15 @@ export class ThreadHost {
     worktreeRemovalSkippedReason?: string;
     worktreeInspection?: WorktreeInspection;
   }> {
+    if (
+      options?.removeWorktree !== undefined &&
+      typeof options.removeWorktree !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "removeWorktree must be a boolean",
+      );
+    }
     return this.#enqueueThread(threadId, async () => {
       await this.#assertThreadPrincipalAccess(threadId);
       let worktreeRemovalSkippedReason: string | undefined;
@@ -1744,6 +1757,15 @@ export class ThreadHost {
     readonly environmentConfig?: Record<string, unknown>;
     readonly confirmEscalation?: boolean;
   }): Promise<{ thread: ThreadSummary; snapshot: ThreadSnapshot }> {
+    if (
+      params.confirmEscalation !== undefined &&
+      typeof params.confirmEscalation !== "boolean"
+    ) {
+      throw new SidecarRpcError(
+        "INVALID_ARGUMENT",
+        "confirmEscalation must be a boolean",
+      );
+    }
     return this.#enqueueThread(params.threadId, async () => {
       const snapshot = await this.#store.getThreadSnapshot(params.threadId);
       const thread = snapshot.thread;
@@ -1838,12 +1860,19 @@ export class ThreadHost {
         params.environmentKind !== "workspace-only" &&
         resolveSafeComparable(nextFolderRaw) !==
           resolveSafeComparable(currentFolderRaw);
+      const environmentKindChanged =
+        params.environmentKind !== thread.environmentKind;
       const isWidening = nextRank > currentRank;
 
-      if ((isWidening || folderChanged) && params.confirmEscalation !== true) {
+      if (
+        (isWidening ||
+          folderChanged ||
+          (environmentKindChanged && params.environmentKind !== "workspace-only")) &&
+        params.confirmEscalation !== true
+      ) {
         throw new SidecarRpcError(
           "ESCALATION_CONFIRMATION_REQUIRED",
-          "Explicit user confirmation is required to widen capability profile or switch folder",
+          "Explicit user confirmation is required to widen capability profile, change environment, or switch folder",
         );
       }
 
@@ -1855,6 +1884,34 @@ export class ThreadHost {
           ? { model: thread.environmentConfig["model"] }
           : {}),
       };
+
+      const prevRetained =
+        thread.environmentConfig["retainedWorktree"] &&
+        typeof thread.environmentConfig["retainedWorktree"] === "object"
+          ? (thread.environmentConfig["retainedWorktree"] as Record<
+              string,
+              unknown
+            >)
+          : null;
+      const leavingActiveWorktree =
+        thread.environmentKind === "git-worktree" &&
+        params.environmentKind !== "git-worktree" &&
+        !thread.environmentConfig["worktreeRemovedAt"] &&
+        typeof thread.environmentConfig["cwd"] === "string" &&
+        thread.environmentConfig["cwd"].trim().length > 0;
+      const retainedWorktreeMeta = leavingActiveWorktree
+        ? {
+            cwd: thread.environmentConfig["cwd"],
+            repoDir:
+              thread.environmentConfig["repoDir"] ??
+              thread.environmentConfig["cwd"],
+            branchName: thread.environmentConfig["branchName"] ?? null,
+            baseRef: thread.environmentConfig["baseRef"] ?? null,
+            managedWorktree: Boolean(
+              thread.environmentConfig["managedWorktree"],
+            ),
+          }
+        : prevRetained;
 
       let nextEnvConfig: Record<string, unknown>;
       let createdWorktreeInfo: {
@@ -1868,6 +1925,9 @@ export class ThreadHost {
           ...incomingCfg,
           cwd: "",
           isGitRepo: false,
+          ...(retainedWorktreeMeta
+            ? { retainedWorktree: retainedWorktreeMeta }
+            : {}),
         };
         delete nextEnvConfig["repoDir"];
         delete nextEnvConfig["repoRoot"];
@@ -1889,12 +1949,19 @@ export class ThreadHost {
         const probe = await inspectGitRepository(
           resolvedCwd,
           this.#grantedFolders,
+          {
+            allowOutsideRepoAsNonGit: true,
+            includeStatus: params.capabilityProfile === "code-execution",
+          },
         );
         nextEnvConfig = {
           ...candidateCfg,
           cwd: resolvedCwd,
           isGitRepo: probe.isGitRepo,
           ...(probe.repoRoot ? { repoRoot: probe.repoRoot } : {}),
+          ...(retainedWorktreeMeta
+            ? { retainedWorktree: retainedWorktreeMeta }
+            : {}),
         };
         delete nextEnvConfig["worktreeRemovedAt"];
         delete nextEnvConfig["managedWorktree"];
@@ -1910,37 +1977,59 @@ export class ThreadHost {
           );
         }
 
-        const canReuseCurrentWorktree =
+        const retainedCandidatePath =
+          prevRetained &&
+          typeof prevRetained["cwd"] === "string" &&
+          typeof prevRetained["repoDir"] === "string" &&
+          resolveSafeComparable(prevRetained["repoDir"]) === repoInfo.repoRoot
+            ? prevRetained["cwd"]
+            : null;
+        const reusableWorktreePath =
           thread.environmentKind === "git-worktree" &&
           !thread.environmentConfig["worktreeRemovedAt"] &&
           !folderChanged &&
           incomingCfg["createWorktree"] !== true &&
           typeof thread.environmentConfig["cwd"] === "string" &&
-          thread.environmentConfig["cwd"].trim().length > 0;
+          thread.environmentConfig["cwd"].trim().length > 0
+            ? String(thread.environmentConfig["cwd"])
+            : incomingCfg["createWorktree"] !== true
+              ? retainedCandidatePath
+              : null;
 
-        if (canReuseCurrentWorktree) {
+        let reusedWt: WorktreeInspection | null = null;
+        if (reusableWorktreePath) {
           const wtInspection = await inspectGrantedWorktree({
             repoDir: repoInfo.repoRoot,
-            worktreePath: String(thread.environmentConfig["cwd"]),
+            worktreePath: reusableWorktreePath,
             appDataDir: this.#appDataDir,
             threadId: params.threadId,
             grantedFolders: this.#grantedFolders,
-          });
-          if (!wtInspection.owned || !wtInspection.exists) {
+          }).catch(() => null);
+          if (wtInspection?.owned && wtInspection.exists) {
+            reusedWt = wtInspection;
+          } else if (thread.environmentKind === "git-worktree") {
             throw new PolicyError(
               "WORKTREE_REMOVED",
               "Existing worktree is no longer present or owned",
             );
           }
+        }
+
+        if (reusedWt) {
           nextEnvConfig = {
             ...thread.environmentConfig,
             ...preservedProviderAndModel,
             ...incomingCfg,
             repoDir: repoInfo.repoRoot,
-            cwd: wtInspection.worktreePath,
-            branchName: wtInspection.branchName,
+            cwd: reusedWt.worktreePath,
+            branchName: reusedWt.branchName,
+            managedWorktree:
+              thread.environmentKind === "git-worktree"
+                ? Boolean(thread.environmentConfig["managedWorktree"])
+                : Boolean(prevRetained?.["managedWorktree"]),
             isGitRepo: true,
           };
+          delete nextEnvConfig["retainedWorktree"];
         } else {
           const branchName =
             typeof incomingCfg["branchName"] === "string" &&
@@ -1981,6 +2070,7 @@ export class ThreadHost {
             isGitRepo: true,
           };
           delete nextEnvConfig["worktreeRemovedAt"];
+          delete nextEnvConfig["retainedWorktree"];
         }
       }
 
@@ -2020,13 +2110,37 @@ export class ThreadHost {
         await this.#closeActiveSession(activeSession, "manual");
       }
 
+      // Retire all prior active/idle provider sessions so A -> B -> A never resurrects an old remoteSessionId
+      const envChanged =
+        thread.executionPolicy.capabilityProfile !== nextPolicy.capabilityProfile ||
+        environmentKindChanged ||
+        folderChanged;
+      if (envChanged) {
+        const now = new Date().toISOString();
+        for (const ps of snapshot.providerSessions) {
+          if (ps.status !== "closed" && ps.status !== "broken") {
+            await this.#store
+              .upsertProviderSession({
+                ...ps,
+                status: "closed",
+                remoteSessionId: null,
+                updatedAt: now,
+              })
+              .catch(() => {});
+          }
+        }
+      }
+
       const updatedSnap = await this.#store.getThreadSnapshot(params.threadId);
       return { thread: updatedSnap.thread, snapshot: updatedSnap };
     });
   }
 
   async inspectRepo(folderPath: string): Promise<GitRepoInspection> {
-    return inspectGitRepository(folderPath, this.#grantedFolders);
+    return inspectGitRepository(folderPath, this.#grantedFolders, {
+      allowOutsideRepoAsNonGit: true,
+      includeStatus: true,
+    });
   }
 
   async #requireCodeExecutionGitCwd(threadId: string): Promise<{
@@ -3203,6 +3317,7 @@ export class ThreadHost {
     readonly providerId?: string;
     readonly model?: string | null;
     readonly effort?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -3228,6 +3343,7 @@ export class ThreadHost {
     readonly providerId?: string;
     readonly model?: string | null;
     readonly effort?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
     readonly executionPolicy?: ExecutionPolicy;
     readonly principalKind?: string;
     readonly triggerKind?: string;
@@ -3245,6 +3361,18 @@ export class ThreadHost {
       thread.id,
       thread.workspaceConnectionId,
     );
+
+    const requestedProfile =
+      params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
+    if (
+      requestedProfile !== undefined &&
+      requestedProfile !== thread.executionPolicy.capabilityProfile
+    ) {
+      throw new SidecarRpcError(
+        "ESCALATION_CONFIRMATION_REQUIRED",
+        "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
+      );
+    }
 
     const validatedAttachments = this.#validateSubmittedAttachments(
       params.threadId,
@@ -3276,9 +3404,17 @@ export class ThreadHost {
       };
     }
 
-    const rawPolicy = params.executionPolicy ?? thread.executionPolicy;
+    const rawPolicy: ExecutionPolicy = params.executionPolicy
+      ? {
+          ...params.executionPolicy,
+          capabilityProfile: thread.executionPolicy.capabilityProfile,
+        }
+      : thread.executionPolicy;
     const effectivePolicy: ExecutionPolicy = this.#clampCallerPolicy
-      ? clampExecutionPolicy(rawPolicy, rawPolicy.capabilityProfile)
+      ? clampExecutionPolicy(
+          rawPolicy,
+          thread.executionPolicy.capabilityProfile,
+        )
       : rawPolicy;
 
     if (
@@ -3905,6 +4041,17 @@ export class ThreadHost {
     let started: Awaited<ReturnType<typeof startNewSession>>;
     let fallbackHistorySummary: string | null =
       params.forceFreshFallbackSummary ?? null;
+    if (
+      fallbackHistorySummary === null &&
+      !resumeRemoteSessionId &&
+      params.snapshot.messages.length > 0 &&
+      params.snapshot.providerSessions.length > 0
+    ) {
+      const built = buildConversationResumeSummary(params.snapshot.messages);
+      if (built) {
+        fallbackHistorySummary = built;
+      }
+    }
     let resumedFromRemoteSessionId: string | null = resumeRemoteSessionId;
 
     try {
@@ -4545,9 +4692,29 @@ export class ThreadHost {
     readonly text: string;
     readonly attachments?: readonly ThreadAttachment[];
     readonly modelOverride?: string | null;
+    readonly capabilityProfile?: CapabilityProfile;
+    readonly executionPolicy?: ExecutionPolicy;
   }): Promise<{ readonly queuedInput: QueuedInput }> {
     return this.#enqueueThread(params.threadId, async () => {
-      await this.#assertThreadPrincipalAccess(params.threadId);
+      const thread = await this.#store.getThread(params.threadId);
+      if (!thread) {
+        throw new Error(`Thread not found: ${params.threadId}`);
+      }
+      await this.#assertThreadPrincipalAccess(
+        params.threadId,
+        thread.workspaceConnectionId,
+      );
+      const requestedProfile =
+        params.capabilityProfile ?? params.executionPolicy?.capabilityProfile;
+      if (
+        requestedProfile !== undefined &&
+        requestedProfile !== thread.executionPolicy.capabilityProfile
+      ) {
+        throw new SidecarRpcError(
+          "ESCALATION_CONFIRMATION_REQUIRED",
+          "Use thread.updateEnvironment with confirmEscalation to change capabilityProfile",
+        );
+      }
       const validatedAttachments = this.#validateSubmittedAttachments(
         params.threadId,
         params.attachments,

@@ -42,6 +42,20 @@ interface LocalCredentialsPayload {
   readonly ownerPassword?: string | null;
 }
 
+function assertOptionalBoolean(
+  value: unknown,
+  fieldName: string,
+): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new SidecarRpcError(
+      "INVALID_ARGUMENT",
+      `${fieldName} must be a boolean`,
+    );
+  }
+  return value;
+}
+
 type EmittableSidecarMessage =
   | SidecarOutboundMessage
   | {
@@ -803,12 +817,15 @@ async function main(): Promise<void> {
         case "thread.archive": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.archive" }>;
+          const archived = assertOptionalBoolean(c.params.archived, "archived");
+          const removeWorktree = assertOptionalBoolean(
+            c.params.removeWorktree,
+            "removeWorktree",
+          );
           const result = await host.archiveThread(
             c.params.threadId,
-            c.params.archived,
-            c.params.removeWorktree !== undefined
-              ? { removeWorktree: c.params.removeWorktree }
-              : undefined,
+            archived,
+            removeWorktree !== undefined ? { removeWorktree } : undefined,
           );
           emit({
             type: "response",
@@ -824,7 +841,14 @@ async function main(): Promise<void> {
             SidecarCommand,
             { method: "thread.updateEnvironment" }
           >;
-          const result = await host.updateEnvironment(c.params);
+          const confirmEscalation = assertOptionalBoolean(
+            c.params.confirmEscalation,
+            "confirmEscalation",
+          );
+          const result = await host.updateEnvironment({
+            ...c.params,
+            ...(confirmEscalation !== undefined ? { confirmEscalation } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1195,7 +1219,11 @@ async function main(): Promise<void> {
         case "thread.gitStage": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.gitStage" }>;
-          const result = await host.gitStage(c.params);
+          const all = assertOptionalBoolean(c.params.all, "all");
+          const result = await host.gitStage({
+            ...c.params,
+            ...(all !== undefined ? { all } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1207,7 +1235,11 @@ async function main(): Promise<void> {
         case "thread.gitUnstage": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "thread.gitUnstage" }>;
-          const result = await host.gitUnstage(c.params);
+          const all = assertOptionalBoolean(c.params.all, "all");
+          const result = await host.gitUnstage({
+            ...c.params,
+            ...(all !== undefined ? { all } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1222,7 +1254,14 @@ async function main(): Promise<void> {
             SidecarCommand,
             { method: "thread.gitRevertFile" }
           >;
-          const result = await host.gitRevertFile(c.params);
+          const includeUntracked = assertOptionalBoolean(
+            c.params.includeUntracked,
+            "includeUntracked",
+          );
+          const result = await host.gitRevertFile({
+            ...c.params,
+            ...(includeUntracked !== undefined ? { includeUntracked } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,
@@ -1252,7 +1291,11 @@ async function main(): Promise<void> {
             SidecarCommand,
             { method: "thread.worktree.remove" }
           >;
-          const result = await host.removeWorktree(c.params);
+          const force = assertOptionalBoolean(c.params.force, "force");
+          const result = await host.removeWorktree({
+            ...c.params,
+            ...(force !== undefined ? { force } : {}),
+          });
           emit({
             type: "response",
             id: cmdId,

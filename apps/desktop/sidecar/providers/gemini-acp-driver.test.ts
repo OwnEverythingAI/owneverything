@@ -1273,4 +1273,109 @@ rl.on("line", (line) => {
       await handle.close();
     }
   });
+
+  it("denies writes targeting .git/ (case-insensitive) in folder-write without prompting interaction_requested", async () => {
+    const base = makeTempDir("oe-gem-dotgit-");
+    const binDir = path.join(base, "bin");
+    const grantedCwd = path.join(base, "repo");
+    const capturePath = path.join(base, "cap.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(grantedCwd, ".git", "hooks"), { recursive: true });
+    fs.writeFileSync(path.join(grantedCwd, ".git", "config"), "[core]\n");
+
+    const dotGitConfig = path.join(grantedCwd, ".git", "config");
+    const dotGitHook = path.join(grantedCwd, ".GIT", "hooks", "post-checkout");
+
+    writeMockAgyBinary(
+      binDir,
+      `
+const capturePath = ${JSON.stringify(capturePath)};
+const outcomes = [];
+let promptId = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    outcomes.push({ id: msg.id, result: msg.result });
+    fs.writeFileSync(capturePath, JSON.stringify(outcomes));
+    if (msg.id === 1) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/request_permission",
+        params: {
+          sessionId: "agy-git-s1",
+          toolCall: { toolCallId: "tc-git-2", kind: "edit", title: "Write hook", locations: [{ path: ${JSON.stringify(dotGitHook)} }] },
+          options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+        }
+      }) + "\\n");
+    } else if (msg.id === 2) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: { loadSession: true }, agentInfo: { name: "agy", version: "1.6.0-mock" } }
+    }) + "\\n");
+  } else if (msg.method === "session/new") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "agy-git-s1" } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "session/request_permission",
+      params: {
+        sessionId: "agy-git-s1",
+        toolCall: { toolCallId: "tc-git-1", kind: "edit", title: "Edit git config", locations: [{ path: ${JSON.stringify(dotGitConfig)} }] },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+      }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const agyDriver = new GeminiAcpDriver({
+      kind: "agy",
+      sourceAgyAppDataDir: path.join(base, "none"),
+      sourceGeminiDir: path.join(base, "none"),
+    });
+    const events: DriverSessionEvent[] = [];
+    const handle = await agyDriver.startOrResumeSession(
+      {
+        sessionId: "ps-gem-git",
+        threadId: "th-gem-git",
+        capabilityProfile: "folder-write",
+        environmentKind: "granted-folder",
+        cwd: grantedCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      await handle.sendTurn({
+        turnId: "t-git",
+        prompt: "Write git",
+        executionPolicy: {
+          capabilityProfile: "folder-write",
+          workspaceAuthority: { read: "allow", internal_write: "allow", external_effect: "confirm", destructive: "confirm", admin: "confirm" },
+        },
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      assert.equal(events.some((e) => e.type === "interaction_requested"), false);
+      const outcomes = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{ id: number; result: { outcome: { optionId?: string } } }>;
+      assert.equal(outcomes.find((o) => o.id === 1)?.result.outcome.optionId, "deny");
+      assert.equal(outcomes.find((o) => o.id === 2)?.result.outcome.optionId, "deny");
+    } finally {
+      await handle.close();
+    }
+  });
 });

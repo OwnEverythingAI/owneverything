@@ -5682,6 +5682,47 @@ describe("Phase 5 NDJSON BYOK credentials and Git/Worktree RPCs", () => {
         true,
       );
 
+      // Non-boolean flags on destructive/escalation RPCs must fail closed with INVALID_ARGUMENT
+      const badConfirm = await sendRpc("bad-bool-1", "thread.updateEnvironment", {
+        threadId: "th-p5-ndjson",
+        capabilityProfile: "code-execution",
+        environmentKind: "git-worktree",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: "false",
+      });
+      assert.equal(badConfirm["ok"], false);
+      assert.equal(badConfirm["code"], "INVALID_ARGUMENT");
+
+      const badStageAll = await sendRpc("bad-bool-2", "thread.gitStage", {
+        threadId: "th-p5-ndjson",
+        all: "false",
+      });
+      assert.equal(badStageAll["ok"], false);
+      assert.equal(badStageAll["code"], "INVALID_ARGUMENT");
+
+      const badRevertFlag = await sendRpc("bad-bool-3", "thread.gitRevertFile", {
+        threadId: "th-p5-ndjson",
+        filePath: "main.ts",
+        includeUntracked: "false",
+      });
+      assert.equal(badRevertFlag["ok"], false);
+      assert.equal(badRevertFlag["code"], "INVALID_ARGUMENT");
+
+      const badForce = await sendRpc("bad-bool-4", "thread.worktree.remove", {
+        threadId: "th-p5-ndjson",
+        force: "false",
+      });
+      assert.equal(badForce["ok"], false);
+      assert.equal(badForce["code"], "INVALID_ARGUMENT");
+
+      const badArchiveWt = await sendRpc("bad-bool-5", "thread.archive", {
+        threadId: "th-p5-ndjson",
+        archived: true,
+        removeWorktree: "false",
+      });
+      assert.equal(badArchiveWt["ok"], false);
+      assert.equal(badArchiveWt["code"], "INVALID_ARGUMENT");
+
       const wtRemove = await sendRpc("wtr-1", "thread.worktree.remove", {
         threadId: "th-p5-ndjson",
       });

@@ -238,6 +238,7 @@ describe("ByokApiDriver", () => {
             'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"limit\\":3}"}}\n\n',
             'event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n',
             'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":20}}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
           ]);
         }
 
@@ -247,6 +248,7 @@ describe("ByokApiDriver", () => {
           'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"All done."}}\n\n',
           'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
           'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":12}}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
         ]);
       },
     });
@@ -489,11 +491,11 @@ describe("ByokApiDriver", () => {
 
         if (seenGoogleBodies.length === 1) {
           return makeSseResponse([
-            'data: {"candidates":[{"content":{"parts":[{"text":"Thinking step","thought":true},{"functionCall":{"name":"projects_list","args":{"status":"open"}},"thoughtSignature":"sig-xyz-999"}]}}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":10}}\n\n',
+            'data: {"candidates":[{"content":{"parts":[{"text":"Thinking step","thought":true},{"functionCall":{"name":"projects_list","args":{"status":"open"}},"thoughtSignature":"sig-xyz-999"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":10}}\n\n',
           ]);
         }
         return makeSseResponse([
-          'data: {"candidates":[{"content":{"parts":[{"text":"You have 2 open projects."}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":8}}\n\n',
+          'data: {"candidates":[{"content":{"parts":[{"text":"You have 2 open projects."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":8}}\n\n',
         ]);
       },
     });
@@ -685,12 +687,14 @@ describe("ByokApiDriver", () => {
               'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tc-create-ada","name":"crm_contact_create"}}\n\n',
               'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"name\\":\\"Ada\\"}"}}\n\n',
               'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
             ]);
           }
           return makeSseResponse([
             'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
             'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Created Ada."}}\n\n',
             'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
           ]);
         },
       });
@@ -781,6 +785,7 @@ describe("ByokApiDriver", () => {
           'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
           'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Recovered ok"}}\n\n',
           'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
         ]);
       },
     });
@@ -826,7 +831,8 @@ describe("ByokApiDriver", () => {
     await handle.interrupt();
     await waitUntil(() => events.some((e) => e.type === "turn_interrupted" && e.turnId === "t-abort"));
 
-    // Next turn after rollback MUST have only ONE user message (aborted prompt was rolled back!)
+    // Next turn after rollback MUST have only ONE user message (aborted prompt was rolled back,
+    // AND fallbackHistorySummary was restored so Turn 1 retry still sees it!)
     mode = "ok";
     await handle.sendTurn({
       turnId: "t-ok",
@@ -836,6 +842,8 @@ describe("ByokApiDriver", () => {
     await waitUntil(() => events.some((e) => e.type === "turn_completed" && e.turnId === "t-ok"));
     assert.equal(observedHistories[1]?.length, 1);
     assert.ok(String(observedHistories[1]?.[0]?.["content"]).includes("Clean prompt"));
+    assert.ok(String(observedHistories[1]?.[0]?.["content"]).includes("[Resumed conversation context]"));
+    assert.ok(String(observedHistories[1]?.[0]?.["content"]).includes("User: Hi\nAssistant: Hello!"));
     assert.ok(!String(observedHistories[1]?.[0]?.["content"]).includes("Aborted prompt"));
 
     // 3. 401 -> UNAUTHENTICATED + zero secret leak
@@ -876,6 +884,175 @@ describe("ByokApiDriver", () => {
 
     const pool = new SessionPool();
     await pool.close();
+    await handle.close();
+  });
+
+  it("enforces redirect:error, full event secret redaction across split deltas/tools, STREAM_INTERRUPTED EOF rollback, and malformed tool JSON rejection", async () => {
+    const base = makeTempDir("oe-byok-sec-");
+    const scratchCwd = path.join(base, "scratch");
+    fs.mkdirSync(scratchCwd, { recursive: true });
+
+    const anthSecret = "sk-ant-split-secret-token-7777";
+    const oaiSecret = "sk-openai-split-secret-8888";
+    const gemSecret = "AIzaGoogleSplitSecret9999";
+    const observedRedirects: Array<string | undefined> = [];
+    let mcpCalled = 0;
+
+    let scenario:
+      | "anth_incomplete_eof"
+      | "oai_incomplete_eof"
+      | "gem_incomplete_eof"
+      | "anth_bad_tool_json"
+      | "oai_bad_tool_json"
+      | "redact_split_and_tool" = "anth_incomplete_eof";
+
+    const driver = new ByokApiDriver({
+      initialCredentials: {
+        anthropic: anthSecret,
+        openai: oaiSecret,
+        google: gemSecret,
+      },
+      fetchFn: async (input, init) => {
+        observedRedirects.push(init?.redirect);
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+
+        if (url === "http://127.0.0.1:9111/mcp") {
+          const method = String(body["method"]);
+          if (method === "initialize") return Response.json({ jsonrpc: "2.0", id: body["id"], result: {} });
+          if (method === "tools/list") {
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body["id"],
+              result: { tools: [{ name: "echo_tool", description: "Echo", inputSchema: { type: "object" } }] },
+            });
+          }
+          if (method === "tools/call") {
+            mcpCalled += 1;
+            return Response.json({
+              jsonrpc: "2.0",
+              id: body["id"],
+              result: { isError: false, content: [{ type: "text", text: `Tool saw ${anthSecret}` }] },
+            });
+          }
+        }
+
+        if (scenario === "anth_incomplete_eof") {
+          return makeSseResponse([
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}\n\n',
+          ]);
+        }
+        if (scenario === "oai_incomplete_eof") {
+          return makeSseResponse([
+            'data: {"choices":[{"delta":{"content":"Partial OpenAI"}}]}\n\n',
+          ]);
+        }
+        if (scenario === "gem_incomplete_eof") {
+          return makeSseResponse([
+            'data: {"candidates":[{"content":{"parts":[{"text":"Partial Gemini"}]}}]}\n\n',
+          ]);
+        }
+        if (scenario === "anth_bad_tool_json") {
+          return makeSseResponse([
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t_bad","name":"echo_tool"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{bad_json"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        if (scenario === "oai_bad_tool_json") {
+          return makeSseResponse([
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c_bad","function":{"name":"echo_tool","arguments":"{not_json"}}]},"finish_reason":"tool_calls"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+
+        // redact_split_and_tool
+        const msgs = body["messages"] as Array<Record<string, unknown>>;
+        if (msgs.length === 1) {
+          return makeSseResponse([
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Key part 1: sk-ant-split-"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"secret-token-7777!"}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t_sec","name":"echo_tool"}}\n\n',
+            `event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":${JSON.stringify(JSON.stringify({ secret: anthSecret }))}}}\n\n`,
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        return makeSseResponse([
+          'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${JSON.stringify(`Final ${anthSecret}`)}}}\n\n`,
+          'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+          'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+        ]);
+      },
+    });
+
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "s-sec",
+        threadId: "th-sec",
+        fallbackHistorySummary: "Earlier context",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        gatewayUrl: "http://127.0.0.1:9111/mcp",
+        gatewayToken: "gw-sec-tok",
+        appDataDir: base,
+      },
+      (e) => events.push(e),
+    );
+
+    // 1. Incomplete SSE EOF across all 3 vendors throws STREAM_INTERRUPTED (turn_failed)
+    for (const [idx, s, model] of [
+      [1, "anth_incomplete_eof", "anthropic:claude-sonnet-4-5"],
+      [2, "oai_incomplete_eof", "openai:gpt-4.1"],
+      [3, "gem_incomplete_eof", "google:gemini-2.5-pro"],
+    ] as const) {
+      scenario = s;
+      const tid = `t-eof-${idx}`;
+      await handle.sendTurn({ turnId: tid, prompt: "Stream", model, executionPolicy: BUSINESS_POLICY });
+      await waitUntil(() => events.some((e) => e.type === "turn_failed" && e.turnId === tid));
+      const failEv = events.find((e) => e.type === "turn_failed" && e.turnId === tid);
+      assert.ok(failEv && failEv.type === "turn_failed" && failEv.errorMessage.includes("STREAM_INTERRUPTED"));
+    }
+
+    // 2. Malformed tool JSON fails turn cleanly without invoking MCP
+    for (const [idx, s, model] of [
+      [1, "anth_bad_tool_json", "anthropic:claude-sonnet-4-5"],
+      [2, "oai_bad_tool_json", "openai:gpt-4.1"],
+    ] as const) {
+      scenario = s;
+      const tid = `t-badjson-${idx}`;
+      await handle.sendTurn({ turnId: tid, prompt: "Call tool", model, executionPolicy: BUSINESS_POLICY });
+      await waitUntil(() => events.some((e) => e.type === "turn_failed" && e.turnId === tid));
+    }
+    assert.equal(mcpCalled, 0);
+
+    // 3. Full event redaction (split deltas + tool_call inputSummary/output + finalText)
+    scenario = "redact_split_and_tool";
+    await handle.sendTurn({
+      turnId: "t-redact",
+      prompt: "Echo",
+      model: "anthropic:claude-sonnet-4-5",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => events.some((e) => e.type === "turn_completed" && e.turnId === "t-redact"));
+
+    const serializedEvents = JSON.stringify(events);
+    assert.ok(!serializedEvents.includes(anthSecret));
+    assert.ok(!serializedEvents.includes(oaiSecret));
+    assert.ok(!serializedEvents.includes(gemSecret));
+    assert.ok(serializedEvents.includes("[REDACTED]"));
+
+    // All fetch() calls passed redirect: "error"
+    assert.ok(observedRedirects.length > 0);
+    assert.ok(observedRedirects.every((r) => r === "error"));
+
     await handle.close();
   });
 });

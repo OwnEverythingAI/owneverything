@@ -2,7 +2,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { PolicyError, isPathContainedWithin } from "./policy.ts";
-import { runGitCommand } from "./worktree.ts";
+import {
+  HARDENED_GIT_FLAGS,
+  buildHardenedGitEnv,
+  runGitCommand,
+} from "./worktree.ts";
 
 export const MAX_GIT_STATUS_FILES = 500;
 export const MAX_GIT_DIFF_BYTES = 524_288;
@@ -88,8 +92,7 @@ export function assertSafeRelativeGitPath(
   const segments = normalizedInput.split("/").filter((s) => s.length > 0);
   if (
     segments.length === 0 ||
-    segments.some((s) => s === "." || s === "..") ||
-    segments[0] === ".git"
+    segments.some((s) => s === "." || s === ".." || s.toLowerCase() === ".git")
   ) {
     throw new PolicyError(
       "INVALID_GIT_PATH",
@@ -147,17 +150,11 @@ function runCappedGitStdout(
   timeoutMs = 30_000,
 ): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean; totalBytes: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...args], {
+    const child = spawn("git", [...HARDENED_GIT_FLAGS, ...args], {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        PATH: process.env["PATH"] ?? "/usr/local/bin:/usr/bin:/bin",
-        HOME: process.env["HOME"] ?? cwd,
-        LANG: process.env["LANG"] ?? "en_US.UTF-8",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
-      },
+      env: buildHardenedGitEnv(cwd),
     });
     const chunks: Buffer[] = [];
     let totalBytes = 0;
@@ -261,10 +258,16 @@ export async function getThreadGitStatus(
     await Promise.all([
       runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]),
       runGitCommand(realCwd, ["symbolic-ref", "--short", "-q", "HEAD"]),
-      runGitCommand(realCwd, ["status", "--porcelain=v1", "-z"]),
-      runGitCommand(realCwd, ["diff", "--numstat", "--cached"]),
-      runGitCommand(realCwd, ["diff", "--numstat"]),
+      runGitCommand(realCwd, ["status", "--porcelain=v1", "-uall", "-z", "--", "."]),
+      runGitCommand(realCwd, ["diff", "--numstat", "--relative", "--cached", "--", "."]),
+      runGitCommand(realCwd, ["diff", "--numstat", "--relative", "--", "."]),
     ]);
+
+  const relCwdFromRoot = path.relative(repoRoot, realCwd).replace(/\\/g, "/");
+  const cwdPrefix =
+    relCwdFromRoot && relCwdFromRoot !== "." && !relCwdFromRoot.startsWith("..")
+      ? `${relCwdFromRoot}/`
+      : "";
 
   const headSha =
     headOut.code === 0 && headOut.stdout.trim() ? headOut.stdout.trim() : null;
@@ -296,6 +299,10 @@ export async function getThreadGitStatus(
         if (i < tokens.length) {
           i += 1;
         }
+      }
+      if (cwdPrefix) {
+        if (!filePath.startsWith(cwdPrefix)) continue;
+        filePath = filePath.slice(cwdPrefix.length);
       }
       if (!filePath) continue;
       if (files.length >= MAX_GIT_STATUS_FILES) {
@@ -502,8 +509,14 @@ export async function getThreadGitDiff(
       ? branchOut.stdout.trim()
       : null;
 
-  const baseArgs = ["diff", "--no-ext-diff", "--unified=3"];
-  const pathSuffix = relPath ? ["--", relPath] : [];
+  const baseArgs = [
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--relative",
+    "--unified=3",
+  ];
+  const pathSuffix = relPath ? ["--", relPath] : ["--", "."];
 
   let combinedStdout = "";
   let totalBytes = 0;
@@ -594,9 +607,12 @@ export async function stageThreadGitFiles(
   cwd: string,
   options: { readonly filePaths?: readonly string[]; readonly all?: boolean },
 ): Promise<{ readonly staged: boolean }> {
+  if (options.all !== undefined && typeof options.all !== "boolean") {
+    throw new PolicyError("INVALID_ARGUMENT", "all must be a boolean");
+  }
   const realCwd = fs.realpathSync(cwd);
-  if (options.all) {
-    const res = await runGitCommand(realCwd, ["add", "-A"]);
+  if (options.all === true) {
+    const res = await runGitCommand(realCwd, ["add", "-A", "--", "."]);
     if (res.code !== 0) {
       throw new PolicyError("GIT_STAGE_FAILED", res.stderr || "git add failed");
     }
@@ -619,12 +635,17 @@ export async function unstageThreadGitFiles(
   cwd: string,
   options: { readonly filePaths?: readonly string[]; readonly all?: boolean },
 ): Promise<{ readonly unstaged: boolean }> {
+  if (options.all !== undefined && typeof options.all !== "boolean") {
+    throw new PolicyError("INVALID_ARGUMENT", "all must be a boolean");
+  }
   const realCwd = fs.realpathSync(cwd);
   const headOut = await runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]);
   const hasHead = headOut.code === 0 && Boolean(headOut.stdout.trim());
 
-  if (options.all) {
-    const args = hasHead ? ["reset", "HEAD"] : ["rm", "-r", "--cached", "--", "."];
+  if (options.all === true) {
+    const args = hasHead
+      ? ["reset", "HEAD", "--", "."]
+      : ["rm", "-r", "--cached", "--", "."];
     const res = await runGitCommand(realCwd, args);
     if (res.code !== 0) {
       if (!hasHead && /did not match any files/i.test(res.stderr)) {
@@ -661,6 +682,16 @@ export async function revertThreadGitFile(
   cwd: string,
   options: { readonly filePath: string; readonly includeUntracked?: boolean },
 ): Promise<{ readonly reverted: boolean }> {
+  if (
+    options.includeUntracked !== undefined &&
+    typeof options.includeUntracked !== "boolean"
+  ) {
+    throw new PolicyError(
+      "INVALID_ARGUMENT",
+      "includeUntracked must be a boolean",
+    );
+  }
+  const includeUntracked = options.includeUntracked === true;
   const realCwd = fs.realpathSync(cwd);
   const relPath = assertSafeRelativeGitPath(realCwd, options.filePath);
 
@@ -685,7 +716,7 @@ export async function revertThreadGitFile(
   const worktreeStatus = firstEntry[1]!;
 
   if (indexStatus === "?" && worktreeStatus === "?") {
-    if (!options.includeUntracked) {
+    if (!includeUntracked) {
       throw new PolicyError(
         "REVERT_REQUIRES_CONFIRMATION",
         `Reverting untracked file "${relPath}" deletes it from disk; confirm with includeUntracked: true`,
@@ -707,7 +738,7 @@ export async function revertThreadGitFile(
   }
 
   if (indexStatus === "A") {
-    if (!options.includeUntracked) {
+    if (!includeUntracked) {
       throw new PolicyError(
         "REVERT_REQUIRES_CONFIRMATION",
         `Reverting newly added file "${relPath}" deletes it from disk; confirm with includeUntracked: true`,
@@ -738,12 +769,7 @@ export async function revertThreadGitFile(
     return { reverted: true };
   }
 
-  const headOut = await runGitCommand(realCwd, ["rev-parse", "--verify", "-q", "HEAD"]);
-  const hasHead = headOut.code === 0 && Boolean(headOut.stdout.trim());
-  const checkoutArgs = hasHead
-    ? ["checkout", "HEAD", "--", relPath]
-    : ["checkout", "--", relPath];
-  const res = await runGitCommand(realCwd, checkoutArgs);
+  const res = await runGitCommand(realCwd, ["checkout", "--", relPath]);
   if (res.code !== 0) {
     throw new PolicyError(
       "GIT_REVERT_FAILED",

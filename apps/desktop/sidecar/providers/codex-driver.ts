@@ -279,6 +279,34 @@ export function isPathContainedWithin(targetPath: string, rootDir: string): bool
   }
 }
 
+export function isPathInsideDotGit(targetPath: string, rootDir: string): boolean {
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    return false;
+  }
+  if (
+    targetPath
+      .split(/[/\\]+/)
+      .some((seg) => seg.trim().toLowerCase() === ".git")
+  ) {
+    return true;
+  }
+  try {
+    const resolvedRoot = fs.realpathSync(rootDir);
+    const candidate = path.isAbsolute(targetPath)
+      ? path.resolve(targetPath)
+      : path.resolve(resolvedRoot, targetPath);
+    const rel = path.relative(resolvedRoot, candidate);
+    if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+      return false;
+    }
+    return rel
+      .split(/[/\\]+/)
+      .some((seg) => seg.trim().toLowerCase() === ".git");
+  } catch {
+    return false;
+  }
+}
+
 const MAX_HOST_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_HOST_INLINE_TEXT_BYTES = 64 * 1024;
 const MAX_HOST_ATTACHMENTS_PER_TURN = 8;

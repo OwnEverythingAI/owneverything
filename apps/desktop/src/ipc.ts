@@ -466,16 +466,19 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
-  }): Promise<{ readonly ok: boolean }> {
-    return desktopThreadRpc<{ readonly ok: boolean }>("thread.gitStage", params);
+  }): Promise<{ readonly staged: readonly string[] }> {
+    return desktopThreadRpc<{ readonly staged: readonly string[] }>(
+      "thread.gitStage",
+      params,
+    );
   },
 
   threadGitUnstage(params: {
     readonly threadId: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
-  }): Promise<{ readonly ok: boolean }> {
-    return desktopThreadRpc<{ readonly ok: boolean }>(
+  }): Promise<{ readonly unstaged: readonly string[] }> {
+    return desktopThreadRpc<{ readonly unstaged: readonly string[] }>(
       "thread.gitUnstage",
       params,
     );
@@ -485,8 +488,8 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly filePath: string;
     readonly includeUntracked?: boolean;
-  }): Promise<{ readonly ok: boolean }> {
-    return desktopThreadRpc<{ readonly ok: boolean }>(
+  }): Promise<{ readonly reverted: string }> {
+    return desktopThreadRpc<{ readonly reverted: string }>(
       "thread.gitRevertFile",
       params,
     );
@@ -501,10 +504,13 @@ export const desktopIpc = {
   removeThreadWorktree(params: {
     readonly threadId: string;
     readonly force?: boolean;
-  }): Promise<{ readonly ok: boolean; readonly thread?: ThreadSummary }> {
+  }): Promise<{
+    readonly inspection: WorktreeInspection;
+    readonly thread: ThreadSummary;
+  }> {
     return desktopThreadRpc<{
-      readonly ok: boolean;
-      readonly thread?: ThreadSummary;
+      readonly inspection: WorktreeInspection;
+      readonly thread: ThreadSummary;
     }>("thread.worktree.remove", params);
   },
 
