@@ -4296,6 +4296,10 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
     let claimed = false;
     let step0Calls = 0;
     let step1Calls = 0;
+    let onLeaseLostSent: (() => void) | null = null;
+    const leaseLostSent = new Promise<void>((resolve) => {
+      onLeaseLostSent = resolve;
+    });
     const reports: Array<Record<string, unknown>> = [];
     const sockets = new Set<Socket>();
     const sseClients = new Set<http.ServerResponse>();
@@ -4363,7 +4367,11 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
             }
             if (action === "crm.contact.search") {
               step0Calls += 1;
-              await new Promise((r) => setTimeout(r, 140));
+              await Promise.race([
+                leaseLostSent,
+                new Promise((r) => setTimeout(r, 2_000)),
+              ]);
+              await new Promise((r) => setTimeout(r, 25));
               return replyOk({ items: [] });
             }
             if (action === "projects.task.list") {
@@ -4371,6 +4379,9 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
               return replyOk({ items: [] });
             }
             if (action === "automations.schedule.renewPairedLease") {
+              if (step0Calls === 0) {
+                return replyOk({ renewed: true });
+              }
               res.writeHead(409, { "content-type": "application/json" });
               res.end(
                 JSON.stringify({
@@ -4378,6 +4389,7 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
                   error: "Lease expired or taken over",
                 }),
               );
+              onLeaseLostSent?.();
               return;
             }
             if (action === "automations.schedule.reportPaired") {
@@ -4605,7 +4617,11 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
         [],
       );
       await runner1.wakeWorkspace("ws-noagent");
-      await waitUntil(async () => (await store1.listPausedCheckpoints()).length === 1);
+      await waitUntil(
+        async () =>
+          runner1.pausedCheckpointCount === 1 &&
+          (await store1.listPausedCheckpoints()).length === 1,
+      );
       const saved = await store1.listPausedCheckpoints();
       assert.equal(saved[0]!.approvalId, "appr-noagent-1");
       assert.equal(saved[0]!.wakeAgentId, null);
@@ -5069,7 +5085,11 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
         [],
       );
       await runner.wakeWorkspace("ws-norenew");
-      await waitUntil(async () => (await store.listPausedCheckpoints()).length === 1);
+      await waitUntil(
+        async () =>
+          runner.pausedCheckpointCount === 1 &&
+          (await store.listPausedCheckpoints()).length === 1,
+      );
 
       approvedUpstream = true;
       const wakePromise = runner.wakeWorkspace("ws-norenew");
@@ -5445,7 +5465,11 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
         token: "oe_user_local_rehyd",
       };
       runner.setLocalWorkspace(localCfg);
-      await waitUntil(async () => (await store.listPausedCheckpoints()).length === 1);
+      await waitUntil(
+        async () =>
+          runner.pausedCheckpointCount === 1 &&
+          (await store.listPausedCheckpoints()).length === 1,
+      );
       assert.equal(runner.pausedCheckpointCount, 1);
 
       // Simulate stop_local_workspace clearing in-memory local checkpoints
