@@ -12,11 +12,17 @@ import {
   hasCodePanelCapability,
   hasFolderGrant,
 } from "../types.ts";
-import { createCockpitStore, type CockpitTransport } from "./cockpitStore.ts";
+import {
+  createCockpitStore,
+  isAttentionThread,
+  type CockpitTransport,
+} from "./cockpitStore.ts";
 import type {
   LocalModeStatus,
+  ProviderUsageResult,
   QueuedInput,
   ThreadEvent,
+  ThreadSearchHit,
   ThreadSnapshot,
   ThreadStreamEvent,
   ThreadSubscribeResult,
@@ -1078,6 +1084,490 @@ describe("cockpitStore", () => {
       assert.match(
         store.getSnapshot().principalMismatchByThread["th_revoked"] ?? "",
         /PRINCIPAL_MISMATCH/,
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("identifies attention threads accurately via isAttentionThread", () => {
+    assert.equal(isAttentionThread(makeThread({ status: "idle", unreadCount: 0 })), false);
+    assert.equal(isAttentionThread(makeThread({ status: "running", unreadCount: 0 })), false);
+    assert.equal(isAttentionThread(makeThread({ status: "waiting_interaction" })), true);
+    assert.equal(isAttentionThread(makeThread({ pendingInteractionCount: 1 })), true);
+    assert.equal(isAttentionThread(makeThread({ status: "failed" })), true);
+    assert.equal(isAttentionThread(makeThread({ status: "unknown_outcome" })), true);
+    assert.equal(isAttentionThread(makeThread({ unreadCount: 2 })), true);
+    assert.equal(
+      isAttentionThread(
+        makeThread({ unreadCount: 2, archivedAt: "2026-12-18T01:00:00.000Z" }),
+      ),
+      false,
+    );
+  });
+
+  it("routes workspace_approval_link interactions strictly via desktop resolveApproval and syncs approvals", async () => {
+    const rpcCalls: string[] = [];
+    const resolveCalls: Array<{
+      workspaceId: string;
+      approvalId: string;
+      decision: string;
+      expectedVersion?: number;
+    }> = [];
+    const thread = makeThread({ id: "th_app", status: "waiting_interaction", pendingInteractionCount: 1 });
+    const snap: ThreadSnapshot = {
+      ...makeSnapshot(thread, 2),
+      interactions: [
+        {
+          id: "ix_ws_1",
+          threadId: "th_app",
+          turnId: "turn_1",
+          kind: "workspace_approval_link",
+          status: "pending",
+          title: "Send customer email",
+          payload: {
+            workspaceId: "ws_north",
+            approvalId: "apr_99",
+            canonicalAction: "email.send",
+            expectedVersion: 3,
+          },
+          resolution: null,
+          createdAt: "2026-12-18T00:00:00.000Z",
+          resolvedAt: null,
+        },
+      ],
+    };
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method) => {
+          rpcCalls.push(method);
+          return {};
+        },
+        {
+          resolveApproval: async (params) => {
+            resolveCalls.push(params);
+            return { ok: true };
+          },
+        },
+      ),
+    );
+
+    try {
+      store._applySnapshotForTest(snap);
+      await store.resolveInteraction({
+        threadId: "th_app",
+        interactionId: "ix_ws_1",
+        decision: "approve",
+      });
+
+      assert.equal(resolveCalls.length, 1);
+      assert.deepEqual(resolveCalls[0], {
+        workspaceId: "ws_north",
+        approvalId: "apr_99",
+        decision: "approve",
+        expectedVersion: 3,
+      });
+      assert.equal(rpcCalls.includes("thread.interaction.resolve"), false);
+      assert.equal(
+        store.getSnapshot().interactionsByThread["th_app"]?.[0]?.status,
+        "resolved",
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("captures unreadCutoffSeq before markRead, skips background markRead, and debounces/flushes scrollOffset", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const th1 = makeThread({ id: "th_1", lastSeq: 2, lastReadSeq: 2, unreadCount: 0 });
+    const th2 = makeThread({ id: "th_2", lastSeq: 5, lastReadSeq: 2, unreadCount: 3 });
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "thread.subscribe") {
+          const tid = String(params["threadId"]);
+          return {
+            subscriptionId: `sub_${tid}`,
+            snapshot: tid === "th_1" ? makeSnapshot(th1, 2) : makeSnapshot(th2, 5),
+            events: [],
+            gapDetected: false,
+          } satisfies ThreadSubscribeResult;
+        }
+        return {};
+      }),
+      { draftDebounceMs: 40 },
+    );
+
+    try {
+      store._applySnapshotForTest(makeSnapshot(th1, 2));
+      store._applySnapshotForTest({
+        ...makeSnapshot(th2, 5),
+        viewState: {
+          threadId: "th_2",
+          draftText: "",
+          lastReadSeq: 2,
+          scrollOffset: 240,
+          contextRailOpen: false,
+          updatedAt: "2026-12-18T00:00:00.000Z",
+        },
+      });
+
+      await store.selectThread("th_1");
+      // Background event arrives on th_2: must NOT auto-call thread.markRead.
+      store._injectStreamEventForTest({
+        type: "thread_event",
+        threadId: "th_2",
+        payload: {
+          threadId: "th_2",
+          seq: 6,
+          eventId: "ev_bg_6",
+          turnId: "turn_2",
+          providerSessionId: null,
+          kind: "turn_completed",
+          payload: {},
+          createdAt: "2026-12-18T00:05:00.000Z",
+        },
+      });
+      assert.equal(
+        rpcCalls.some(
+          (c) => c.method === "thread.markRead" && c.params["threadId"] === "th_2",
+        ),
+        false,
+      );
+
+      // Debounce scroll offset on th_1, then switch to th_2 before timer fires -> flushes immediately.
+      store.setScrollOffset("th_1", 180);
+      await store.selectThread("th_2");
+
+      const scrollFlushCall = rpcCalls.find(
+        (c) =>
+          c.method === "thread.setViewState" &&
+          c.params["threadId"] === "th_1" &&
+          c.params["scrollOffset"] === 180,
+      );
+      assert.ok(scrollFlushCall);
+      assert.equal(store.getSnapshot().unreadCutoffSeqByThread["th_2"], 2);
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.markRead" &&
+            c.params["threadId"] === "th_2" &&
+            c.params["lastReadSeq"] === 6,
+        ),
+      );
+
+      // Toggling context rail persists contextRailOpen via thread.setViewState.
+      store.setContextRailOpen("th_2", true);
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setViewState" &&
+            c.params["threadId"] === "th_2" &&
+            c.params["contextRailOpen"] === true,
+        ),
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("supports FTS search, lazy-thread scratch attachments, active-turns keep-awake, and rate-limit warning vs claude usage", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const hitThread = makeThread({
+      id: "th_hit",
+      workspaceConnectionId: "ws_other",
+      title: "Q4 Renewal Brief",
+      lastSeq: 1,
+      lastReadSeq: 1,
+    });
+    const searchHit: ThreadSearchHit = {
+      thread: hitThread,
+      matchKind: "message",
+      snippet: "...renewal brief ready for review...",
+    };
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "thread.search") {
+          return { results: [searchHit] };
+        }
+        if (method === "thread.create") {
+          const created = makeThread({
+            id: "th_lazy",
+            workspaceConnectionId: String(params["workspaceConnectionId"]),
+            title: String(params["title"] ?? "New thread"),
+          });
+          return { thread: created, snapshot: makeSnapshot(created, 0) };
+        }
+        if (method === "thread.subscribe") {
+          const tid = String(params["threadId"]);
+          const base = tid === "th_hit" ? hitThread : makeThread({ id: tid });
+          return {
+            subscriptionId: `sub_${tid}`,
+            snapshot: makeSnapshot(base, 1),
+            events: [],
+            gapDetected: false,
+          } satisfies ThreadSubscribeResult;
+        }
+        if (method === "thread.attachment.save") {
+          return {
+            attachment: {
+              id: "att_1",
+              name: String(params["name"]),
+              mimeType: String(params["mimeType"]),
+              byteLen: 12,
+              path: "/tmp/scratch/att_1.txt",
+            },
+          };
+        }
+        if (method === "provider.usage") {
+          const res: ProviderUsageResult = {
+            providerId: String(params["providerId"] ?? "claude"),
+            report: null,
+            snapshot: {
+              providerId: "claude",
+              status: "warning",
+              windows: [
+                {
+                  id: "5h",
+                  label: "5-hour window",
+                  window: "5h",
+                  remainingFraction: 0.15,
+                  usedPercent: 85,
+                  resetAt: "2026-12-18T05:00:00.000Z",
+                },
+              ],
+              updatedAt: "2026-12-18T01:00:00.000Z",
+            },
+            error: null,
+          };
+          return res;
+        }
+        return {};
+      }),
+    );
+
+    try {
+      // Search and jump across workspaces.
+      const hits = await store.searchThreads("renewal");
+      assert.equal(hits.length, 1);
+      await store.jumpToSearchHit(hits[0]!);
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_other");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "th_hit",
+      );
+
+      // Client validation rejects oversized or unsupported attachments.
+      await assert.rejects(
+        () =>
+          store.stageAttachment({
+            threadId: "th_hit",
+            name: "huge.pdf",
+            mimeType: "application/pdf",
+            byteLen: 6 * 1024 * 1024,
+            dataBase64: "AA==",
+          }),
+        /5 MiB/,
+      );
+      await assert.rejects(
+        () =>
+          store.stageAttachment({
+            threadId: "th_hit",
+            name: "bad.exe",
+            mimeType: "application/x-msdownload",
+            byteLen: 100,
+            dataBase64: "AA==",
+          }),
+        /Unsupported attachment type/,
+      );
+
+      // Lazy thread creation when staging on empty New thread composer.
+      const staged = await store.stageAttachment({
+        threadId: null,
+        workspaceConnectionId: "ws_other",
+        name: "notes.md",
+        mimeType: "",
+        byteLen: 12,
+        dataBase64: "SGVsbG8=",
+      });
+      assert.equal(staged.threadId, "th_lazy");
+      assert.equal(
+        store.getSnapshot().stagedAttachmentsByThread["th_lazy"]?.length,
+        1,
+      );
+
+      await store.sendTurn({
+        threadId: "th_lazy",
+        text: "Summarize notes",
+        attachments: [staged.attachment],
+      });
+      assert.equal(
+        store.getSnapshot().stagedAttachmentsByThread["th_lazy"]?.length,
+        0,
+      );
+
+      // Keep-awake active-turns state.
+      store.setActiveTurns({ activeTurnsCount: 2, keepAwakeActive: true });
+      assert.equal(store.getSnapshot().activeTurnsCount, 2);
+      assert.equal(store.getSnapshot().keepAwakeActive, true);
+
+      // allowed_warning must NEVER set errorCode = RATE_LIMITED.
+      store._injectStreamEventForTest({
+        type: "thread_event",
+        threadId: "th_lazy",
+        payload: {
+          threadId: "th_lazy",
+          seq: 2,
+          eventId: "ev_rl_warn",
+          turnId: "turn_2",
+          providerSessionId: null,
+          kind: "rate_limit_updated",
+          payload: {
+            status: "allowed_warning",
+            utilization: 0.86,
+            limitLabel: "five_hour",
+            resetsAt: "2026-12-18T05:00:00.000Z",
+          },
+          createdAt: "2026-12-18T01:00:00.000Z",
+        },
+      });
+      const warnState = store.getSnapshot().rateLimitByThread["th_lazy"];
+      assert.equal(warnState?.status, "allowed_warning");
+      assert.notEqual(warnState?.errorCode, "RATE_LIMITED");
+      assert.equal(warnState?.limitLabel, "five_hour");
+
+      // Claude usage query populates providerUsageById.
+      const claudeUsage = await store.refreshProviderUsage("claude");
+      assert.equal(claudeUsage?.snapshot?.windows[0]?.usedPercent, 85);
+      assert.equal(
+        store.getSnapshot().providerUsageById["claude"]?.snapshot?.status,
+        "warning",
+      );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("stages multiple files on an empty composer into a single lazy thread and flushes departing draft/scroll on jumpToSearchHit", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let attCounter = 0;
+    const departingThread = makeThread({
+      id: "th_depart",
+      workspaceConnectionId: "ws_north",
+      title: "Departing thread",
+    });
+    const hitThread = makeThread({
+      id: "th_dest",
+      workspaceConnectionId: "ws_other",
+      title: "Destination thread",
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(async (method, params) => {
+        rpcCalls.push({ method, params });
+        if (method === "thread.create") {
+          const created = makeThread({
+            id: "th_single_lazy",
+            workspaceConnectionId: String(params["workspaceConnectionId"]),
+            providerId: String(params["providerId"] ?? "codex"),
+          });
+          return { thread: created, snapshot: makeSnapshot(created, 0) };
+        }
+        if (method === "thread.subscribe") {
+          const tid = String(params["threadId"]);
+          const base =
+            tid === "th_depart"
+              ? departingThread
+              : tid === "th_dest"
+                ? hitThread
+                : makeThread({ id: tid });
+          return {
+            subscriptionId: `sub_${tid}`,
+            snapshot: makeSnapshot(base, 1),
+            events: [],
+            gapDetected: false,
+          } satisfies ThreadSubscribeResult;
+        }
+        if (method === "thread.attachment.save") {
+          attCounter += 1;
+          return {
+            attachment: {
+              id: `att_multi_${attCounter}`,
+              name: String(params["name"]),
+              mimeType: String(params["mimeType"]),
+              byteLen: 8,
+              path: `/tmp/scratch/att_multi_${attCounter}`,
+            },
+          };
+        }
+        return {};
+      }),
+      { draftDebounceMs: 40 },
+    );
+
+    try {
+      // 1. Multi-file empty-composer staging: simulate staging 3 files while capturing returned threadId.
+      let targetThreadId: string | null = null;
+      const files = [
+        { name: "a.txt", mimeType: "text/plain", byteLen: 8, dataBase64: "QQ==" },
+        { name: "b.md", mimeType: "text/markdown", byteLen: 8, dataBase64: "Qg==" },
+        { name: "c.json", mimeType: "application/json", byteLen: 8, dataBase64: "e30=" },
+      ];
+      for (const f of files) {
+        const res = await store.stageAttachment({
+          threadId: targetThreadId,
+          workspaceConnectionId: "ws_north",
+          providerId: "claude",
+          ...f,
+        });
+        if (!targetThreadId) targetThreadId = res.threadId;
+      }
+
+      const createCalls = rpcCalls.filter((c) => c.method === "thread.create");
+      assert.equal(createCalls.length, 1);
+      assert.equal(createCalls[0]?.params["providerId"], "claude");
+      assert.equal(targetThreadId, "th_single_lazy");
+      assert.equal(
+        store.getSnapshot().stagedAttachmentsByThread["th_single_lazy"]?.length,
+        3,
+      );
+
+      // 2. Cross-workspace jumpToSearchHit flushes departing thread's unsaved draft & scrollOffset.
+      store._applySnapshotForTest(makeSnapshot(departingThread, 1));
+      await store.selectThread("th_depart");
+      store.setDraft("th_depart", "Unsaved notes before Cmd+K");
+      store.setScrollOffset("th_depart", 310);
+
+      await store.jumpToSearchHit({
+        thread: hitThread,
+        matchKind: "title",
+        snippet: "Destination thread",
+      });
+
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setDraft" &&
+            c.params["threadId"] === "th_depart" &&
+            c.params["draftText"] === "Unsaved notes before Cmd+K",
+        ),
+      );
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setViewState" &&
+            c.params["threadId"] === "th_depart" &&
+            c.params["scrollOffset"] === 310,
+        ),
+      );
+      assert.equal(store.getSnapshot().activeWorkspaceId, "ws_other");
+      assert.equal(
+        store.getSnapshot().activeThreadIdByWorkspace["ws_other"],
+        "th_dest",
       );
     } finally {
       store._disposeTimers();

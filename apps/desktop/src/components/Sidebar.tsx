@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isAttentionThread } from "../store/cockpitStore.ts";
 import type {
   InlineView,
   LocalModeStatus,
@@ -24,9 +25,12 @@ export interface SidebarProps {
   readonly activeThreadId: string | null;
   readonly creatingThread: boolean;
   readonly refreshingConnections?: boolean;
+  readonly activeTurnsCount?: number;
+  readonly keepAwakeActive?: boolean;
   readonly onSelectWorkspace: (workspaceId: string) => void;
   readonly onRefreshConnections: () => void;
   readonly onOpenPairModal: () => void;
+  readonly onOpenSearch?: () => void;
   readonly onCreateThread: () => void;
   readonly onSelectThread: (threadId: string) => void;
   readonly onArchiveThread: (threadId: string) => void;
@@ -109,9 +113,12 @@ export function Sidebar({
   activeThreadId,
   creatingThread,
   refreshingConnections = false,
+  activeTurnsCount = 0,
+  keepAwakeActive = false,
   onSelectWorkspace,
   onRefreshConnections,
   onOpenPairModal,
+  onOpenSearch,
   onCreateThread,
   onSelectThread,
   onArchiveThread,
@@ -119,7 +126,18 @@ export function Sidebar({
   onSelectSubNav,
 }: SidebarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [filterMode, setFilterMode] = useState<"all" | "needs_you">("all");
   const sideRef = useRef<HTMLElement | null>(null);
+
+  const attentionCount = useMemo(
+    () => threads.filter(isAttentionThread).length,
+    [threads],
+  );
+  const visibleThreads = useMemo(
+    () =>
+      filterMode === "needs_you" ? threads.filter(isAttentionThread) : threads,
+    [filterMode, threads],
+  );
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -253,26 +271,62 @@ export function Sidebar({
 
       {activeInlineView === "threads" ? (
         <>
-          <button
-            type="button"
-            className="srow"
-            style={{ marginTop: 2 }}
-            disabled={creatingThread}
-            onClick={onCreateThread}
-          >
-            <span className="gl">
-              <CockpitIcon name="plus" size={15} />
-            </span>
-            <span className="tt">
-              {creatingThread ? "Creating thread..." : "New thread"}
-            </span>
-          </button>
+          <div className="side-actions">
+            <button
+              type="button"
+              className="srow"
+              style={{ marginTop: 2, flex: 1 }}
+              disabled={creatingThread}
+              onClick={onCreateThread}
+            >
+              <span className="gl">
+                <CockpitIcon name="plus" size={15} />
+              </span>
+              <span className="tt">
+                {creatingThread ? "Creating thread..." : "New thread"}
+              </span>
+            </button>
+            {onOpenSearch && (
+              <button
+                type="button"
+                className="side-search-btn"
+                title="Search threads (⌘K)"
+                aria-label="Search threads"
+                onClick={onOpenSearch}
+              >
+                ⌘K
+              </button>
+            )}
+          </div>
+
+          <div className="attn-tabs" role="tablist" aria-label="Filter threads">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filterMode === "all"}
+              className={`attn-tab ${filterMode === "all" ? "on" : ""}`}
+              onClick={() => setFilterMode("all")}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={filterMode === "needs_you"}
+              className={`attn-tab ${filterMode === "needs_you" ? "on" : ""}`}
+              onClick={() => setFilterMode("needs_you")}
+            >
+              {attentionCount > 0 ? `Needs you (${attentionCount})` : "Needs you"}
+            </button>
+          </div>
 
           <div className="slist" role="list" aria-label="Threads">
-            {threads.length === 0 ? (
-              <div className="shead">No threads yet</div>
+            {visibleThreads.length === 0 ? (
+              <div className="shead">
+                {filterMode === "needs_you" ? "All caught up" : "No threads yet"}
+              </div>
             ) : (
-              threads.map((thread) => {
+              visibleThreads.map((thread) => {
                 const isRunning =
                   thread.status === "running" || thread.status === "accepted";
                 const isWaiting =
@@ -362,6 +416,18 @@ export function Sidebar({
             ))}
           </div>
         </>
+      )}
+
+      {activeTurnsCount > 0 && (
+        <div className="side-foot" aria-live="polite">
+          <span className="awake-pill">
+            <span className="spin" aria-hidden="true" />
+            <span>
+              {activeTurnsCount} active turn{activeTurnsCount === 1 ? "" : "s"}
+              {keepAwakeActive === true ? " · Stay awake" : ""}
+            </span>
+          </span>
+        </div>
       )}
     </aside>
   );

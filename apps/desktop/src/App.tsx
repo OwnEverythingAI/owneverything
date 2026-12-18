@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { MoveToCloudModal } from "./MoveToCloudModal.tsx";
 import { ContextRail } from "./components/ContextRail.tsx";
 import { CockpitIcon, Rail, type WorkspaceModuleId } from "./components/Rail.tsx";
+import { SearchPalette } from "./components/SearchPalette.tsx";
 import { SettingsView } from "./components/SettingsView.tsx";
 import { Sidebar, buildWorkspaceOptions } from "./components/Sidebar.tsx";
 import { ThreadCanvas } from "./components/ThreadCanvas.tsx";
 import { desktopIpc, isTauriRuntime } from "./ipc.ts";
 import { cockpitStore } from "./store/cockpitStore.ts";
 import type {
+  ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   MigrateLocalToCloudResponse,
@@ -27,6 +29,7 @@ export function App() {
   const [subNavIndex, setSubNavIndex] = useState(0);
   const [showPairModal, setShowPairModal] = useState(false);
   const [showMoveToCloud, setShowMoveToCloud] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
   const [pairName, setPairName] = useState("");
   const [pairUrl, setPairUrl] = useState("https://workspace.example.com");
   const [pairToken, setPairToken] = useState("");
@@ -78,6 +81,13 @@ export function App() {
           }
         },
       ),
+      desktopIpc.listen<ActiveTurnsPayload>(
+        "desktop://active-turns",
+        (payload) => {
+          if (!active) return;
+          cockpitStore.setActiveTurns(payload);
+        },
+      ),
     ]).then((fns) => {
       if (!active) {
         for (const fn of fns) fn();
@@ -91,6 +101,24 @@ export function App() {
       for (const fn of unlisteners) fn();
     };
   }, [inTauri]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearch((prev) => !prev);
+      }
+    };
+    const onBeforeUnload = () => {
+      cockpitStore.flushPendingViewState();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, []);
 
   const workspaceOptions = useMemo(
     () =>
@@ -224,11 +252,14 @@ export function App() {
             refreshingConnections={
               state.operationsByKey["refresh:connections"]?.busy ?? false
             }
+            activeTurnsCount={state.activeTurnsCount}
+            keepAwakeActive={state.keepAwakeActive}
             onSelectWorkspace={(wsId) => void cockpitStore.selectWorkspace(wsId)}
             onRefreshConnections={() =>
               void cockpitStore.forceRefreshConnections()
             }
             onOpenPairModal={() => setShowPairModal(true)}
+            onOpenSearch={() => setShowSearch(true)}
             onCreateThread={() => {
               const firstAvailable = providers.find(
                 (p) => state.providerHealthById[p.id]?.available !== false,
@@ -305,6 +336,21 @@ export function App() {
                 ? (state.viewStateByThread[activeThread.id]?.draftText ?? "")
                 : ""
             }
+            scrollOffset={
+              activeThread
+                ? (state.viewStateByThread[activeThread.id]?.scrollOffset ?? 0)
+                : 0
+            }
+            unreadCutoffSeq={
+              activeThread
+                ? (state.unreadCutoffSeqByThread[activeThread.id] ?? null)
+                : null
+            }
+            stagedAttachments={
+              activeThread
+                ? (state.stagedAttachmentsByThread[activeThread.id] ?? [])
+                : []
+            }
             contextRailOpen={
               activeThread
                 ? Boolean(state.contextRailOpenByThread[activeThread.id])
@@ -341,22 +387,25 @@ export function App() {
                   threadId: created.id,
                   text: opts.initialText,
                   ...(opts.providerId ? { providerId: opts.providerId } : {}),
+                  ...(opts.attachments ? { attachments: opts.attachments } : {}),
                 });
               }
             }}
-            onSendTurn={async (text, providerId) => {
+            onSendTurn={async (text, providerId, attachments) => {
               if (!activeThread) return;
               await cockpitStore.sendTurn({
                 threadId: activeThread.id,
                 text,
                 ...(providerId ? { providerId } : {}),
+                ...(attachments ? { attachments } : {}),
               });
             }}
-            onEnqueueFollowUp={async (text) => {
+            onEnqueueFollowUp={async (text, attachments) => {
               if (!activeThread) return;
               await cockpitStore.enqueueFollowUp({
                 threadId: activeThread.id,
                 text,
+                ...(attachments ? { attachments } : {}),
               });
             }}
             onEditQueuedInput={async (inputId, text) => {
@@ -390,6 +439,32 @@ export function App() {
             onDraftChange={(draftText) => {
               if (!activeThread) return;
               cockpitStore.setDraft(activeThread.id, draftText);
+            }}
+            onScrollOffsetChange={(offset) => {
+              if (!activeThread) return;
+              cockpitStore.setScrollOffset(activeThread.id, offset);
+            }}
+            onStageAttachment={async (file) => {
+              const res = await cockpitStore.stageAttachment({
+                threadId:
+                  file.threadId !== undefined
+                    ? file.threadId
+                    : (activeThread?.id ?? null),
+                workspaceConnectionId: activeWorkspaceId,
+                ...(file.providerId ? { providerId: file.providerId } : {}),
+                name: file.name,
+                mimeType: file.mimeType,
+                byteLen: file.byteLen,
+                dataBase64: file.dataBase64,
+              });
+              return { threadId: res.threadId };
+            }}
+            onRemoveStagedAttachment={async (attachmentId) => {
+              if (!activeThread) return;
+              await cockpitStore.removeStagedAttachment(
+                activeThread.id,
+                attachmentId,
+              );
             }}
             onOpenExternalUrl={(url) => {
               void cockpitStore.openExternalUrl(url).catch((err) => {
@@ -631,6 +706,22 @@ export function App() {
         inTauri={inTauri}
         onClose={() => setShowMoveToCloud(false)}
         onCompleted={handleMigrationCompleted}
+      />
+
+      <SearchPalette
+        open={showSearch}
+        query={state.searchQuery}
+        results={state.searchResults}
+        searching={state.operationsByKey["threads:search"]?.busy ?? false}
+        error={state.operationsByKey["threads:search"]?.error ?? null}
+        workspacesById={state.workspacesById}
+        onSearch={(q) => void cockpitStore.searchThreads(q)}
+        onSelectHit={(hit) => {
+          setShowSearch(false);
+          cockpitStore.clearSearch();
+          void cockpitStore.jumpToSearchHit(hit);
+        }}
+        onClose={() => setShowSearch(false)}
       />
 
       <div

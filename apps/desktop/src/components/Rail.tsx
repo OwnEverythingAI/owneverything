@@ -5,7 +5,7 @@ export type WorkspaceModuleId =
   | "projects"
   | "support"
   | "inbox"
-  | "docs"
+  | "documents"
   | "memory";
 
 export type IconName =
@@ -30,6 +30,7 @@ export type IconName =
   | "branch"
   | "clip"
   | "archive"
+  | "search"
   | "agy"
   | "codex"
   | "claude"
@@ -75,6 +76,8 @@ const ICON_PATHS: Record<IconName, string> = {
   gemini:
     '<circle cx="8" cy="8" r="5.2"/><path d="M8 2.8v10.4M2.8 8h10.4"/>',
   fake: '<rect x="3.2" y="3.2" width="9.6" height="9.6" rx="2.2"/><circle cx="8" cy="8" r="1.6"/>',
+  search:
+    '<circle cx="7.2" cy="7.2" r="4.5"/><path d="m10.5 10.5 3.2 3.2"/>',
 };
 
 export function providerIconName(providerId: string | null | undefined): IconName {
@@ -128,7 +131,7 @@ const WORKSPACE_APPS: ReadonlyArray<{
   { id: "projects", label: "Projects", icon: "projects" },
   { id: "support", label: "Support", icon: "support" },
   { id: "inbox", label: "Inbox", icon: "inbox" },
-  { id: "docs", label: "Documents", icon: "docs" },
+  { id: "documents", label: "Documents", icon: "docs" },
 ];
 
 export function Rail({

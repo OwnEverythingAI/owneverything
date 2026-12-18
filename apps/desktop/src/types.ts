@@ -181,10 +181,28 @@ export type DriverErrorCode =
   | "BINARY_MISSING"
   | "UNAUTHENTICATED"
   | "UNSUPPORTED_PROFILE"
+  | "RESUME_FAILED"
   | "RATE_LIMITED"
   | "OVERLOADED"
   | "PROTOCOL_ERROR"
   | "PROCESS_EXITED";
+
+export interface ProviderUsageWindow {
+  readonly id: string;
+  readonly label: string;
+  readonly window: string;
+  readonly remainingFraction: number | null;
+  readonly usedPercent: number | null;
+  readonly resetAt: string | null;
+}
+
+export interface ProviderUsageSnapshot {
+  readonly providerId: string;
+  readonly status: "ok" | "warning" | "rate_limited" | "unavailable";
+  readonly windows: readonly ProviderUsageWindow[];
+  readonly note?: string | null;
+  readonly updatedAt: string;
+}
 
 export interface DriverHealth {
   readonly available: boolean;
@@ -241,6 +259,7 @@ export interface AgyUsageReport {
 export interface ProviderUsageResult {
   readonly providerId: string;
   readonly report: AgyUsageReport | null;
+  readonly snapshot?: ProviderUsageSnapshot | null;
   readonly error?: string | null;
 }
 
@@ -249,6 +268,20 @@ export interface ThreadRateLimitState {
   readonly errorMessage: string;
   readonly rateLimitResetAt: string | null;
   readonly providerId?: string;
+  readonly status?: "allowed" | "allowed_warning" | "rejected";
+  readonly utilization?: number | null;
+  readonly limitLabel?: string | null;
+}
+
+export interface ThreadSearchHit {
+  readonly thread: ThreadSummary;
+  readonly matchKind: "title" | "message" | "record";
+  readonly snippet: string;
+}
+
+export interface ActiveTurnsPayload {
+  readonly activeTurnsCount: number;
+  readonly keepAwakeActive: boolean;
 }
 
 export interface DriverCapabilities {
@@ -293,10 +326,11 @@ export type ToolExecutionStatus =
   | "pending_approval";
 
 export interface ThreadAttachment {
+  readonly id: string;
   readonly name: string;
-  readonly path?: string;
-  readonly mimeType?: string;
-  readonly sizeBytes?: number;
+  readonly mimeType?: string | null;
+  readonly byteLen?: number;
+  readonly path?: string | null;
 }
 
 export interface ThreadSummary {

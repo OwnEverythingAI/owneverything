@@ -21,6 +21,12 @@ const OVERRIDE_PROVIDER_IDS = [
   { id: "claude", label: "Claude Code CLI (claude)" },
 ] as const;
 
+const USAGE_PROVIDER_IDS = [
+  { id: "agy", label: "Antigravity (agy)" },
+  { id: "codex", label: "Codex (codex)" },
+  { id: "claude", label: "Claude Code (claude)" },
+] as const;
+
 export interface SettingsViewProps {
   readonly inTauri: boolean;
   readonly localStatus: LocalModeStatus | null;
@@ -51,7 +57,9 @@ export interface SettingsViewProps {
     overrides: ProviderOverridesMap,
   ) => Promise<ProviderOverridesMap>;
   readonly onProbeProviders: () => Promise<void>;
-  readonly onRefreshUsage: (providerId?: "agy" | "codex") => Promise<unknown>;
+  readonly onRefreshUsage: (
+    providerId?: "agy" | "codex" | "claude",
+  ) => Promise<unknown>;
   readonly onRefreshDeviceGrants: () => Promise<void>;
   readonly onGrantDeviceExecution: (params: {
     readonly workspaceId: string;
@@ -141,12 +149,13 @@ export function SettingsView({
   const overridesOp = operationsByKey["providers:overrides"];
   const probeOp = operationsByKey["providers:probe"];
   const connOp = operationsByKey["refresh:connections"];
-  const agyUsageOp = operationsByKey["providers:usage:agy"];
+  const anyUsageBusy = USAGE_PROVIDER_IDS.some(
+    (u) => operationsByKey[`providers:usage:${u.id}`]?.busy ?? false,
+  );
   const retryOp = operationsByKey["sidecar:retry"];
   const grantsListOp = operationsByKey["deviceGrants:list"];
   const grantsCreateOp = operationsByKey["deviceGrants:grant"];
 
-  const agyUsage = providerUsageById["agy"];
   const activeConnection = connections.find((c) => c.id === activeWorkspaceId);
 
   async function handleSaveOverrides(e: React.FormEvent) {
@@ -537,17 +546,15 @@ export function SettingsView({
           <button
             type="button"
             className="btn"
-            disabled={
-              !inTauri ||
-              (probeOp?.busy ?? false) ||
-              (agyUsageOp?.busy ?? false)
-            }
+            disabled={!inTauri || (probeOp?.busy ?? false) || anyUsageBusy}
             onClick={() => {
               void onProbeProviders();
-              void onRefreshUsage("agy");
+              for (const u of USAGE_PROVIDER_IDS) {
+                void onRefreshUsage(u.id);
+              }
             }}
           >
-            {probeOp?.busy || agyUsageOp?.busy
+            {probeOp?.busy || anyUsageBusy
               ? "Probing..."
               : "Probe providers & usage"}
           </button>
@@ -634,50 +641,153 @@ export function SettingsView({
           </div>
         </form>
 
-        {agyUsage && (
-          <div style={{ marginTop: 16 }}>
-            <div className="field-label" style={{ marginBottom: 6 }}>
-              Antigravity (agy) Quota Buckets
-            </div>
-            {agyUsage.error ? (
-              <div className="muted" style={{ color: "var(--warn)" }}>
-                {agyUsage.error}
-              </div>
-            ) : agyUsage.report && agyUsage.report.groups.length > 0 ? (
-              <div className="row-list">
-                {agyUsage.report.groups.map((group) => (
-                  <div
-                    key={group.name}
-                    className="item-row"
-                    style={{ flexDirection: "column", alignItems: "stretch" }}
-                  >
-                    <strong>{group.name}</strong>
-                    {group.description && (
-                      <div className="muted">{group.description}</div>
-                    )}
-                    <div className="quota-buckets">
-                      {group.buckets.map((bucket) => (
-                        <div key={bucket.id} className="quota-row">
-                          <span>
-                            {bucket.name} ({bucket.window})
-                          </span>
-                          <span className="mono">
-                            {Math.round(bucket.remainingFraction * 100)}% left
-                            {bucket.resetTime
-                              ? ` · resets ${new Date(bucket.resetTime).toLocaleString()}`
-                              : ""}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="muted">No active quota buckets reported.</div>
-            )}
+        <div style={{ marginTop: 18 }}>
+          <div className="field-label" style={{ marginBottom: 8 }}>
+            Provider Usage &amp; Rate-Limit Windows
           </div>
-        )}
+          <div className="row-list">
+            {USAGE_PROVIDER_IDS.map((entry) => {
+              const usage = providerUsageById[entry.id];
+              const usageBusy =
+                operationsByKey[`providers:usage:${entry.id}`]?.busy ?? false;
+              const snapshot = usage?.snapshot ?? null;
+              const statusBadge =
+                snapshot?.status === "rate_limited"
+                  ? "danger"
+                  : snapshot?.status === "warning"
+                    ? "warn"
+                    : snapshot?.status === "ok"
+                      ? "ok"
+                      : "";
+              return (
+                <div
+                  key={entry.id}
+                  className="item-row"
+                  style={{ flexDirection: "column", alignItems: "stretch" }}
+                >
+                  <div
+                    className="actions-inline"
+                    style={{ justifyContent: "space-between" }}
+                  >
+                    <div className="actions-inline">
+                      <strong>{entry.label}</strong>
+                      {snapshot && (
+                        <span className={`badge ${statusBadge}`}>
+                          {snapshot.status}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!inTauri || usageBusy}
+                      onClick={() => void onRefreshUsage(entry.id)}
+                    >
+                      {usageBusy ? "Refreshing..." : "Refresh"}
+                    </button>
+                  </div>
+
+                  {usage?.error && (
+                    <div className="muted" style={{ color: "var(--warn)" }}>
+                      {usage.error}
+                    </div>
+                  )}
+
+                  {snapshot?.note && (
+                    <div className="muted">{snapshot.note}</div>
+                  )}
+
+                  {snapshot && snapshot.windows.length > 0 ? (
+                    <div className="quota-buckets">
+                      {snapshot.windows.map((win) => {
+                        const usedPct =
+                          typeof win.usedPercent === "number"
+                            ? Math.max(0, Math.min(100, Math.round(win.usedPercent)))
+                            : typeof win.remainingFraction === "number"
+                              ? Math.max(
+                                  0,
+                                  Math.min(
+                                    100,
+                                    Math.round((1 - win.remainingFraction) * 100),
+                                  ),
+                                )
+                              : null;
+                        const fillTone =
+                          usedPct !== null && usedPct >= 95
+                            ? "danger"
+                            : usedPct !== null && usedPct >= 75
+                              ? "warn"
+                              : "ok";
+                        return (
+                          <div key={win.id} className="usage-window">
+                            <div className="quota-row">
+                              <span>
+                                {win.label} ({win.window})
+                              </span>
+                              <span className="mono">
+                                {usedPct !== null ? `${usedPct}% used` : "—"}
+                                {win.resetAt
+                                  ? ` · resets ${new Date(win.resetAt).toLocaleString()}`
+                                  : ""}
+                              </span>
+                            </div>
+                            {usedPct !== null && (
+                              <div className="usage-bar" aria-hidden="true">
+                                <div
+                                  className={`usage-fill ${fillTone}`}
+                                  style={{ width: `${usedPct}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : usage?.report && usage.report.groups.length > 0 ? (
+                    <div className="quota-buckets">
+                      {usage.report.groups.flatMap((group) =>
+                        group.buckets.map((bucket) => {
+                          const usedPct = Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              Math.round((1 - bucket.remainingFraction) * 100),
+                            ),
+                          );
+                          return (
+                            <div key={`${group.name}:${bucket.id}`} className="usage-window">
+                              <div className="quota-row">
+                                <span>
+                                  {group.name} · {bucket.name} ({bucket.window})
+                                </span>
+                                <span className="mono">
+                                  {Math.round(bucket.remainingFraction * 100)}% left
+                                  {bucket.resetTime
+                                    ? ` · resets ${new Date(bucket.resetTime).toLocaleString()}`
+                                    : ""}
+                                </span>
+                              </div>
+                              <div className="usage-bar" aria-hidden="true">
+                                <div
+                                  className={`usage-fill ${usedPct >= 95 ? "danger" : usedPct >= 75 ? "warn" : "ok"}`}
+                                  style={{ width: `${usedPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        }),
+                      )}
+                    </div>
+                  ) : !usage?.error ? (
+                    <div className="muted">
+                      {usage ? "No active quota windows reported." : "Not queried yet."}
+                    </div>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
     </div>
   );

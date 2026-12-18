@@ -1,6 +1,7 @@
 import { desktopIpc, isTauriRuntime } from "../ipc.ts";
 import {
   hasCodePanelCapability,
+  type ActiveTurnsPayload,
   type ApprovalWithWorkspace,
   type CapabilityProfile,
   type CliProbeResult,
@@ -28,6 +29,7 @@ import {
   type ThreadMessage,
   type ThreadRateLimitState,
   type ThreadRecord,
+  type ThreadSearchHit,
   type ThreadSnapshot,
   type ThreadStreamEvent,
   type ThreadSubscribeResult,
@@ -40,6 +42,63 @@ import {
   type WorkspaceSummary,
   type WorkspaceSyncStateEvent,
 } from "../types.ts";
+
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_TURN = 8;
+export const ALLOWED_ATTACHMENT_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "text/plain",
+  "text/markdown",
+  "text/csv",
+  "application/json",
+]);
+
+const EXTENSION_MIME_MAP: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".md": "text/markdown",
+  ".markdown": "text/markdown",
+  ".csv": "text/csv",
+  ".json": "application/json",
+};
+
+export function inferAttachmentMimeType(
+  name: string,
+  mimeType?: string | null,
+): string {
+  const normalized = (mimeType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (normalized && ALLOWED_ATTACHMENT_MIME_TYPES.has(normalized)) {
+    return normalized;
+  }
+  const lowerName = name.toLowerCase();
+  const dotIdx = lowerName.lastIndexOf(".");
+  if (dotIdx >= 0) {
+    const ext = lowerName.slice(dotIdx);
+    const mapped = EXTENSION_MIME_MAP[ext];
+    if (mapped) return mapped;
+  }
+  return normalized;
+}
+
+export function isAttentionThread(thread: ThreadSummary): boolean {
+  if (thread.archivedAt) return false;
+  return (
+    thread.status === "waiting_interaction" ||
+    thread.pendingInteractionCount > 0 ||
+    thread.status === "failed" ||
+    thread.status === "unknown_outcome" ||
+    thread.unreadCount > 0
+  );
+}
 
 export interface StreamingDeltaState {
   readonly turnId: string;
@@ -92,11 +151,20 @@ export interface CockpitState {
   >;
   readonly viewStateByThread: Readonly<Record<string, ThreadViewState>>;
   readonly lastSeqByThread: Readonly<Record<string, number>>;
+  readonly unreadCutoffSeqByThread: Readonly<Record<string, number | null>>;
+  readonly stagedAttachmentsByThread: Readonly<
+    Record<string, readonly ThreadAttachment[]>
+  >;
 
   readonly operationsByKey: Readonly<Record<string, OperationState>>;
   readonly activeInlineView: InlineView;
   readonly contextRailOpenByThread: Readonly<Record<string, boolean>>;
   readonly channelSubByThread: Readonly<Record<string, ChannelSubState | null>>;
+
+  readonly activeTurnsCount: number;
+  readonly keepAwakeActive: boolean;
+  readonly searchQuery: string;
+  readonly searchResults: readonly ThreadSearchHit[];
 
   readonly approvals: readonly ApprovalWithWorkspace[];
   readonly automations: readonly ScheduledJobWithWorkspace[];
@@ -208,10 +276,16 @@ function createInitialState(): CockpitState {
     providerSessionsByThread: {},
     viewStateByThread: {},
     lastSeqByThread: {},
+    unreadCutoffSeqByThread: {},
+    stagedAttachmentsByThread: {},
     operationsByKey: {},
     activeInlineView: "threads",
     contextRailOpenByThread: {},
     channelSubByThread: {},
+    activeTurnsCount: 0,
+    keepAwakeActive: false,
+    searchQuery: "",
+    searchResults: [],
     approvals: [],
     automations: [],
     runs: [],
@@ -355,6 +429,8 @@ export function createCockpitStore(
   const pendingDeltas = new Map<string, StreamingDeltaState>();
   const pendingDraftTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingDraftValues = new Map<string, string>();
+  const pendingScrollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const pendingScrollValues = new Map<string, number>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -665,24 +741,49 @@ export function createCockpitStore(
           break;
         }
         case "rate_limit_updated": {
+          const rawStatus = payload["status"];
+          const rlStatus =
+            rawStatus === "allowed" ||
+            rawStatus === "allowed_warning" ||
+            rawStatus === "rejected"
+              ? rawStatus
+              : undefined;
+          if (rlStatus === "allowed") {
+            rateLimit = null;
+            break;
+          }
           const resetAt =
             typeof payload["rateLimitResetAt"] === "string"
               ? payload["rateLimitResetAt"]
               : typeof payload["resetsAt"] === "string"
                 ? payload["resetsAt"]
                 : null;
+          const isWarning = rlStatus === "allowed_warning";
           const errMsg =
             typeof payload["errorMessage"] === "string"
               ? payload["errorMessage"]
-              : "Provider rate limit updated";
+              : isWarning
+                ? "Approaching provider usage limit"
+                : "Provider rate limit reached";
           const provId =
             typeof payload["providerId"] === "string"
               ? payload["providerId"]
               : undefined;
+          const utilization =
+            typeof payload["utilization"] === "number"
+              ? payload["utilization"]
+              : undefined;
+          const limitLabel =
+            typeof payload["limitLabel"] === "string"
+              ? payload["limitLabel"]
+              : undefined;
           rateLimit = {
-            errorCode: "RATE_LIMITED",
+            errorCode: isWarning ? "RATE_LIMIT_WARNING" : "RATE_LIMITED",
             errorMessage: errMsg,
             rateLimitResetAt: resetAt,
+            status: rlStatus ?? "rejected",
+            ...(utilization !== undefined ? { utilization } : {}),
+            ...(limitLabel !== undefined ? { limitLabel } : {}),
             ...(provId ? { providerId: provId } : {}),
           };
           break;
@@ -1008,13 +1109,52 @@ export function createCockpitStore(
     },
 
     setContextRailOpen(threadId: string, open: boolean) {
-      setState((prev) => ({
-        ...prev,
-        contextRailOpenByThread: {
-          ...prev.contextRailOpenByThread,
-          [threadId]: open,
-        },
-      }));
+      setState((prev) => {
+        const existingVs = prev.viewStateByThread[threadId];
+        return {
+          ...prev,
+          contextRailOpenByThread: {
+            ...prev.contextRailOpenByThread,
+            [threadId]: open,
+          },
+          ...(existingVs
+            ? {
+                viewStateByThread: {
+                  ...prev.viewStateByThread,
+                  [threadId]: {
+                    ...existingVs,
+                    contextRailOpen: open,
+                    updatedAt: new Date().toISOString(),
+                  },
+                },
+              }
+            : {}),
+        };
+      });
+      if (transport.isTauri()) {
+        void transport
+          .threadRpc("thread.setViewState", {
+            threadId,
+            contextRailOpen: open,
+          })
+          .catch(() => {});
+      }
+    },
+
+    setActiveTurns(payload: ActiveTurnsPayload) {
+      setState((prev) => {
+        if (
+          prev.activeTurnsCount === payload.activeTurnsCount &&
+          prev.keepAwakeActive === payload.keepAwakeActive
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          activeTurnsCount: payload.activeTurnsCount,
+          keepAwakeActive: payload.keepAwakeActive,
+        };
+      });
     },
 
     setSidecarStatus(status: SidecarStatusEvent) {
@@ -1309,7 +1449,7 @@ export function createCockpitStore(
     },
 
     async refreshProviderUsage(
-      providerId: "agy" | "codex" = "agy",
+      providerId: "agy" | "codex" | "claude" = "agy",
     ): Promise<ProviderUsageResult | null> {
       if (!transport.isTauri()) return null;
       return runOperation(`providers:usage:${providerId}`, async () => {
@@ -1414,6 +1554,15 @@ export function createCockpitStore(
     },
 
     async selectWorkspace(workspaceId: string): Promise<void> {
+      const prevWs = state.activeWorkspaceId;
+      const prevThreadId =
+        prevWs && prevWs !== workspaceId
+          ? state.activeThreadIdByWorkspace[prevWs]
+          : null;
+      if (prevThreadId) {
+        void actions.flushDraft(prevThreadId);
+        void actions.flushScrollOffset(prevThreadId);
+      }
       setState((prev) => ({
         ...prev,
         activeWorkspaceId: workspaceId,
@@ -1430,8 +1579,95 @@ export function createCockpitStore(
       }
     },
 
+    async searchThreads(
+      query: string,
+      workspaceConnectionId?: string,
+    ): Promise<readonly ThreadSearchHit[]> {
+      setState((prev) => ({
+        ...prev,
+        searchQuery: query,
+        ...(query.trim() ? {} : { searchResults: [] }),
+      }));
+      if (!query.trim()) {
+        return [];
+      }
+      if (!transport.isTauri()) {
+        return state.searchResults;
+      }
+      return runOperation("threads:search", async () => {
+        const res = await transport.threadRpc<{
+          results: ThreadSearchHit[];
+        }>("thread.search", {
+          query: query.trim(),
+          ...(workspaceConnectionId ? { workspaceConnectionId } : {}),
+          limit: 25,
+        });
+        const results = res.results ?? [];
+        setState((prev) => ({
+          ...prev,
+          searchResults: results,
+        }));
+        return results;
+      });
+    },
+
+    clearSearch() {
+      setState((prev) => ({
+        ...prev,
+        searchQuery: "",
+        searchResults: [],
+      }));
+    },
+
+    async jumpToSearchHit(hit: ThreadSearchHit): Promise<void> {
+      const prevWs = state.activeWorkspaceId;
+      const wsId = hit.thread.workspaceConnectionId;
+      const prevThreadId = prevWs ? state.activeThreadIdByWorkspace[prevWs] : null;
+      if (prevThreadId && prevThreadId !== hit.thread.id) {
+        void actions.flushDraft(prevThreadId);
+        void actions.flushScrollOffset(prevThreadId);
+      }
+      const ensureHitInState = () => {
+        setState((prev) => {
+          const nextThreadsById = {
+            ...prev.threadsById,
+            [hit.thread.id]: prev.threadsById[hit.thread.id] ?? hit.thread,
+          };
+          const existingIds = prev.threadIdsByWorkspace[wsId] ?? [];
+          const wsThreads = Array.from(new Set([...existingIds, hit.thread.id]))
+            .map((id) => nextThreadsById[id])
+            .filter((t): t is ThreadSummary => Boolean(t));
+          return {
+            ...prev,
+            activeWorkspaceId: wsId,
+            activeInlineView: "threads",
+            threadsById: nextThreadsById,
+            threadIdsByWorkspace: {
+              ...prev.threadIdsByWorkspace,
+              [wsId]: sortThreads(wsThreads),
+            },
+            activeThreadIdByWorkspace: {
+              ...prev.activeThreadIdByWorkspace,
+              [wsId]: hit.thread.id,
+            },
+          };
+        });
+      };
+
+      ensureHitInState();
+      if (transport.isTauri() && prevWs !== wsId) {
+        await Promise.allSettled([
+          actions.refreshThreads(wsId),
+          actions.refreshOperationalLists(wsId),
+        ]);
+        ensureHitInState();
+      }
+      await actions.selectThread(hit.thread.id);
+    },
+
     async selectThread(threadId: string): Promise<void> {
       const existingThread = state.threadsById[threadId];
+      const existingVs = state.viewStateByThread[threadId];
       const prevWs =
         existingThread?.workspaceConnectionId ?? state.activeWorkspaceId;
       const prevThreadId = prevWs
@@ -1439,7 +1675,17 @@ export function createCockpitStore(
         : null;
       if (prevThreadId && prevThreadId !== threadId) {
         void actions.flushDraft(prevThreadId);
+        void actions.flushScrollOffset(prevThreadId);
       }
+
+      const preOpenReadSeq =
+        existingVs?.lastReadSeq ?? existingThread?.lastReadSeq;
+      const preOpenLastSeq =
+        state.lastSeqByThread[threadId] ?? existingThread?.lastSeq ?? 0;
+      const initialCutoff =
+        preOpenReadSeq !== undefined && preOpenLastSeq > preOpenReadSeq
+          ? preOpenReadSeq
+          : null;
 
       if (existingThread) {
         setState((prev) => ({
@@ -1450,13 +1696,33 @@ export function createCockpitStore(
             ...prev.activeThreadIdByWorkspace,
             [existingThread.workspaceConnectionId]: threadId,
           },
+          unreadCutoffSeqByThread: {
+            ...prev.unreadCutoffSeqByThread,
+            [threadId]: initialCutoff,
+          },
         }));
       }
 
       if (!transport.isTauri()) return;
       await actions.subscribeThread(threadId);
-      const lastSeq = state.lastSeqByThread[threadId] ?? 0;
-      if (lastSeq > 0) {
+      const snapVs = state.viewStateByThread[threadId];
+      const snapThread = state.threadsById[threadId];
+      const baselineReadSeq =
+        preOpenReadSeq ?? snapVs?.lastReadSeq ?? snapThread?.lastReadSeq ?? 0;
+      const lastSeq =
+        state.lastSeqByThread[threadId] ?? snapThread?.lastSeq ?? 0;
+      const hasUnread =
+        lastSeq > baselineReadSeq || (snapThread?.unreadCount ?? 0) > 0;
+
+      setState((prev) => ({
+        ...prev,
+        unreadCutoffSeqByThread: {
+          ...prev.unreadCutoffSeqByThread,
+          [threadId]: lastSeq > baselineReadSeq ? baselineReadSeq : null,
+        },
+      }));
+
+      if (lastSeq > 0 && hasUnread) {
         await actions.markRead(threadId, lastSeq);
       }
     },
@@ -1661,7 +1927,7 @@ export function createCockpitStore(
               ...(params.model ? { model: params.model } : {}),
             },
           );
-          // Clear draft once accepted.
+          // Clear draft, unread divider, and staged attachments once accepted.
           setState((prev) => {
             const vs = prev.viewStateByThread[params.threadId];
             const nextVs = vs
@@ -1669,6 +1935,14 @@ export function createCockpitStore(
               : prev.viewStateByThread[params.threadId];
             return {
               ...prev,
+              unreadCutoffSeqByThread: {
+                ...prev.unreadCutoffSeqByThread,
+                [params.threadId]: null,
+              },
+              stagedAttachmentsByThread: {
+                ...prev.stagedAttachmentsByThread,
+                [params.threadId]: [],
+              },
               ...(nextVs
                 ? {
                     viewStateByThread: {
@@ -1726,6 +2000,10 @@ export function createCockpitStore(
           );
           setState((prev) => ({
             ...prev,
+            stagedAttachmentsByThread: {
+              ...prev.stagedAttachmentsByThread,
+              [params.threadId]: [],
+            },
             queuedInputsByThread: {
               ...prev.queuedInputsByThread,
               [params.threadId]: upsertById(
@@ -1807,6 +2085,105 @@ export function createCockpitStore(
       });
     },
 
+    async stageAttachment(params: {
+      readonly threadId: string | null;
+      readonly workspaceConnectionId?: string;
+      readonly providerId?: string;
+      readonly model?: string;
+      readonly name: string;
+      readonly mimeType?: string | null;
+      readonly byteLen: number;
+      readonly dataBase64: string;
+    }): Promise<{ readonly threadId: string; readonly attachment: ThreadAttachment }> {
+      if (params.byteLen > MAX_ATTACHMENT_BYTES) {
+        throw new Error(`Attachment "${params.name}" exceeds the 5 MiB limit.`);
+      }
+      const normalizedMime = inferAttachmentMimeType(
+        params.name,
+        params.mimeType,
+      );
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(normalizedMime)) {
+        throw new Error(
+          `Unsupported attachment type "${normalizedMime || "unknown"}" for "${params.name}".`,
+        );
+      }
+
+      let targetThreadId = params.threadId;
+      if (!targetThreadId) {
+        const wsId = params.workspaceConnectionId ?? state.activeWorkspaceId;
+        if (!wsId) {
+          throw new Error("Select a workspace before attaching files.");
+        }
+        const created = await actions.createThread({
+          workspaceConnectionId: wsId,
+          title: "New thread",
+          ...(params.providerId ? { providerId: params.providerId } : {}),
+          ...(params.model ? { model: params.model } : {}),
+        });
+        targetThreadId = created.id;
+      }
+
+      const existing = state.stagedAttachmentsByThread[targetThreadId] ?? [];
+      if (existing.length >= MAX_ATTACHMENTS_PER_TURN) {
+        throw new Error(
+          `You can attach up to ${MAX_ATTACHMENTS_PER_TURN} files per message.`,
+        );
+      }
+
+      return runOperation(
+        `attachment:save:${targetThreadId}`,
+        async () => {
+          const res = await transport.threadRpc<{
+            attachment: ThreadAttachment;
+          }>("thread.attachment.save", {
+            threadId: targetThreadId,
+            name: params.name,
+            mimeType: normalizedMime,
+            dataBase64: params.dataBase64,
+          });
+          setState((prev) => ({
+            ...prev,
+            stagedAttachmentsByThread: {
+              ...prev.stagedAttachmentsByThread,
+              [targetThreadId]: [
+                ...(prev.stagedAttachmentsByThread[targetThreadId] ?? []),
+                res.attachment,
+              ],
+            },
+          }));
+          return { threadId: targetThreadId, attachment: res.attachment };
+        },
+        { threadId: targetThreadId },
+      );
+    },
+
+    async removeStagedAttachment(
+      threadId: string,
+      attachmentId: string,
+    ): Promise<void> {
+      await runOperation(
+        `attachment:delete:${attachmentId}`,
+        async () => {
+          if (transport.isTauri()) {
+            await transport.threadRpc("thread.attachment.delete", {
+              threadId,
+              attachmentId,
+            });
+          }
+          setState((prev) => ({
+            ...prev,
+            stagedAttachmentsByThread: {
+              ...prev.stagedAttachmentsByThread,
+              [threadId]: (
+                prev.stagedAttachmentsByThread[threadId] ?? []
+              ).filter((a) => a.id !== attachmentId),
+            },
+          }));
+        },
+        { threadId },
+      );
+    },
+
     async resolveInteraction(params: {
       readonly threadId: string;
       readonly interactionId: string;
@@ -1814,9 +2191,99 @@ export function createCockpitStore(
       readonly input?: Record<string, unknown>;
       readonly note?: string;
     }): Promise<void> {
+      const interaction = (
+        state.interactionsByThread[params.threadId] ?? []
+      ).find((ix) => ix.id === params.interactionId);
+
       await runOperation(
         `interaction:${params.interactionId}`,
         async () => {
+          if (interaction?.kind === "workspace_approval_link") {
+            if (params.decision !== "approve" && params.decision !== "reject") {
+              throw new Error(
+                "Workspace approvals require an approve or reject decision.",
+              );
+            }
+            const payload = interaction.payload ?? {};
+            const workspaceId =
+              typeof payload["workspaceId"] === "string" &&
+              payload["workspaceId"].trim()
+                ? payload["workspaceId"]
+                : (state.threadsById[params.threadId]?.workspaceConnectionId ??
+                  "");
+            const approvalId =
+              typeof payload["approvalId"] === "string"
+                ? payload["approvalId"]
+                : "";
+            if (!workspaceId || !approvalId) {
+              throw new Error(
+                "Workspace approval card is missing workspaceId or approvalId.",
+              );
+            }
+            const matchingApproval = state.approvals.find(
+              (item) => item.approval.id === approvalId,
+            );
+            const expectedVersion =
+              typeof payload["expectedVersion"] === "number"
+                ? payload["expectedVersion"]
+                : matchingApproval?.approval.version;
+
+            await transport.resolveApproval({
+              workspaceId,
+              approvalId,
+              decision: params.decision,
+              ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+              ...(params.note ? { note: params.note } : {}),
+            });
+
+            setState((prev) => {
+              const list = (
+                prev.interactionsByThread[params.threadId] ?? []
+              ).map((ix) =>
+                ix.id === params.interactionId
+                  ? {
+                      ...ix,
+                      status: "resolved" as const,
+                      resolution: {
+                        decision: params.decision,
+                        ...(params.note ? { note: params.note } : {}),
+                      },
+                      resolvedAt: new Date().toISOString(),
+                    }
+                  : ix,
+              );
+              const pendingCount = list.filter(
+                (i) => i.status === "pending",
+              ).length;
+              const existingThread = prev.threadsById[params.threadId];
+              return {
+                ...prev,
+                approvals: prev.approvals.filter(
+                  (item) => item.approval.id !== approvalId,
+                ),
+                interactionsByThread: {
+                  ...prev.interactionsByThread,
+                  [params.threadId]: list,
+                },
+                ...(existingThread
+                  ? {
+                      threadsById: {
+                        ...prev.threadsById,
+                        [params.threadId]: {
+                          ...existingThread,
+                          pendingInteractionCount: pendingCount,
+                        },
+                      },
+                    }
+                  : {}),
+              };
+            });
+            await actions
+              .refreshOperationalLists(state.activeWorkspaceId ?? undefined)
+              .catch(() => {});
+            return;
+          }
+
           await transport.threadRpc("thread.interaction.resolve", {
             threadId: params.threadId,
             interactionId: params.interactionId,
@@ -1912,6 +2379,71 @@ export function createCockpitStore(
         void actions.flushDraft(threadId).catch(() => {});
       }, draftDebounceMs);
       pendingDraftTimers.set(threadId, timer);
+    },
+
+    async flushScrollOffset(threadId: string): Promise<void> {
+      const existingTimer = pendingScrollTimers.get(threadId);
+      if (existingTimer !== undefined) {
+        clearTimeout(existingTimer);
+        pendingScrollTimers.delete(threadId);
+      }
+      if (!pendingScrollValues.has(threadId)) return;
+      const scrollOffset = pendingScrollValues.get(threadId) ?? 0;
+      pendingScrollValues.delete(threadId);
+      if (!transport.isTauri()) return;
+      await transport.threadRpc("thread.setViewState", {
+        threadId,
+        scrollOffset,
+      });
+    },
+
+    setScrollOffset(threadId: string, scrollOffset: number): void {
+      const normalized = Math.max(0, Math.round(scrollOffset));
+      setState((prev) => {
+        const existing = prev.viewStateByThread[threadId];
+        return {
+          ...prev,
+          viewStateByThread: {
+            ...prev.viewStateByThread,
+            [threadId]: existing
+              ? {
+                  ...existing,
+                  scrollOffset: normalized,
+                  updatedAt: new Date().toISOString(),
+                }
+              : {
+                  threadId,
+                  draftText: "",
+                  lastReadSeq: prev.lastSeqByThread[threadId] ?? 0,
+                  scrollOffset: normalized,
+                  contextRailOpen: Boolean(
+                    prev.contextRailOpenByThread[threadId],
+                  ),
+                  updatedAt: new Date().toISOString(),
+                },
+          },
+        };
+      });
+      if (!transport.isTauri()) return;
+      pendingScrollValues.set(threadId, normalized);
+      const prevTimer = pendingScrollTimers.get(threadId);
+      if (prevTimer !== undefined) {
+        clearTimeout(prevTimer);
+      }
+      const timer = setTimeout(() => {
+        pendingScrollTimers.delete(threadId);
+        void actions.flushScrollOffset(threadId).catch(() => {});
+      }, draftDebounceMs);
+      pendingScrollTimers.set(threadId, timer);
+    },
+
+    flushPendingViewState(): void {
+      for (const tid of Array.from(pendingDraftValues.keys())) {
+        void actions.flushDraft(tid).catch(() => {});
+      }
+      for (const tid of Array.from(pendingScrollValues.keys())) {
+        void actions.flushScrollOffset(tid).catch(() => {});
+      }
     },
 
     async markRead(threadId: string, lastReadSeq: number): Promise<void> {
@@ -2077,6 +2609,11 @@ export function createCockpitStore(
       }
       pendingDraftTimers.clear();
       pendingDraftValues.clear();
+      for (const timer of pendingScrollTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingScrollTimers.clear();
+      pendingScrollValues.clear();
     },
   };
 

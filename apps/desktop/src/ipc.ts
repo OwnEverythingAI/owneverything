@@ -1,5 +1,6 @@
 import type { WorkspaceApproval } from "@owneverything/contracts";
 import type {
+  ActiveTurnsPayload,
   ApprovalNotificationEvent,
   ApprovalWithWorkspace,
   CliProbeResult,
@@ -10,10 +11,14 @@ import type {
   PairWorkspaceInput,
   PairedRunSummary,
   ProviderOverridesMap,
+  ProviderUsageResult,
   RunUpdateEvent,
   ScheduledJobWithWorkspace,
   SidecarStatusEvent,
+  ThreadAttachment,
+  ThreadSearchHit,
   ThreadStreamEvent,
+  ThreadViewState,
   WorkspaceRouteTarget,
   WorkspaceSummary,
   WorkspaceSyncStateEvent,
@@ -274,6 +279,62 @@ export const desktopIpc = {
     return desktopThreadRpc<T>(method, params, onEvent);
   },
 
+  setViewState(params: {
+    readonly threadId: string;
+    readonly draftText?: string;
+    readonly lastReadSeq?: number;
+    readonly scrollOffset?: number;
+    readonly contextRailOpen?: boolean;
+  }): Promise<{ readonly viewState: ThreadViewState }> {
+    return desktopThreadRpc<{ readonly viewState: ThreadViewState }>(
+      "thread.setViewState",
+      params,
+    );
+  },
+
+  searchThreads(params: {
+    readonly query: string;
+    readonly workspaceConnectionId?: string;
+    readonly includeArchived?: boolean;
+    readonly limit?: number;
+  }): Promise<{ readonly results: ThreadSearchHit[] }> {
+    return desktopThreadRpc<{ readonly results: ThreadSearchHit[] }>(
+      "thread.search",
+      params,
+    );
+  },
+
+  saveThreadAttachment(params: {
+    readonly threadId: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly dataBase64: string;
+  }): Promise<{ readonly attachment: ThreadAttachment }> {
+    return desktopThreadRpc<{ readonly attachment: ThreadAttachment }>(
+      "thread.attachment.save",
+      params,
+    );
+  },
+
+  deleteThreadAttachment(params: {
+    readonly threadId: string;
+    readonly attachmentId: string;
+  }): Promise<{ readonly ok: true }> {
+    return desktopThreadRpc<{ readonly ok: true }>(
+      "thread.attachment.delete",
+      params,
+    );
+  },
+
+  getProviderUsage(
+    providerId?: "agy" | "codex" | "claude",
+  ): Promise<ProviderUsageResult> {
+    return desktopThreadRpc<ProviderUsageResult>(
+      "provider.usage",
+      providerId ? { providerId } : {},
+    );
+  },
+
   listApprovals(workspaceId?: string): Promise<ApprovalWithWorkspace[]> {
     return invokeDesktop<ApprovalWithWorkspace[]>("desktop_list_approvals", {
       ...(workspaceId ? { workspaceId } : {}),
@@ -388,7 +449,8 @@ export const desktopIpc = {
       | "desktop://sync-state"
       | "desktop://invalidation"
       | "desktop://migration-progress"
-      | "desktop://sidecar-status",
+      | "desktop://sidecar-status"
+      | "desktop://active-turns",
     handler: (payload: T) => void,
   ): Promise<() => void> {
     if (!isTauriRuntime()) return () => {};
@@ -430,3 +492,4 @@ export type DesktopMigrationProgressHandler = (
   payload: MigrationProgressEvent,
 ) => void;
 export type DesktopSidecarStatusHandler = (payload: SidecarStatusEvent) => void;
+export type DesktopActiveTurnsHandler = (payload: ActiveTurnsPayload) => void;

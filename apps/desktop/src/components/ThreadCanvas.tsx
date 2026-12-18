@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  ALLOWED_ATTACHMENT_MIME_TYPES,
+  MAX_ATTACHMENTS_PER_TURN,
+  MAX_ATTACHMENT_BYTES,
+  inferAttachmentMimeType,
+  type StreamingDeltaState,
+} from "../store/cockpitStore.ts";
+import {
   getCapabilityBadgeLabel,
   hasCodePanelCapability,
   hasFolderGrant,
@@ -9,6 +16,7 @@ import {
   type EnvironmentKind,
   type OperationState,
   type QueuedInput,
+  type ThreadAttachment,
   type ThreadInteraction,
   type ThreadMessage,
   type ThreadRateLimitState,
@@ -17,7 +25,6 @@ import {
   type ThreadTurn,
   type ToolExecution,
 } from "../types.ts";
-import type { StreamingDeltaState } from "../store/cockpitStore.ts";
 import { CockpitIcon, providerIconName } from "./Rail.tsx";
 
 export interface ThreadCanvasProps {
@@ -34,6 +41,9 @@ export interface ThreadCanvasProps {
   readonly rateLimitState: ThreadRateLimitState | null;
   readonly principalMismatchError: string | null;
   readonly draftText: string;
+  readonly scrollOffset: number;
+  readonly unreadCutoffSeq: number | null;
+  readonly stagedAttachments: readonly ThreadAttachment[];
   readonly contextRailOpen: boolean;
   readonly providers: readonly DriverCapabilities[];
   readonly providerHealthById: Readonly<Record<string, DriverHealth>>;
@@ -46,9 +56,17 @@ export interface ThreadCanvasProps {
     environmentConfig?: Record<string, unknown>;
     providerId?: string;
     initialText?: string;
+    attachments?: readonly ThreadAttachment[];
   }) => Promise<void>;
-  readonly onSendTurn: (text: string, providerId?: string) => Promise<void>;
-  readonly onEnqueueFollowUp: (text: string) => Promise<void>;
+  readonly onSendTurn: (
+    text: string,
+    providerId?: string,
+    attachments?: readonly ThreadAttachment[],
+  ) => Promise<void>;
+  readonly onEnqueueFollowUp: (
+    text: string,
+    attachments?: readonly ThreadAttachment[],
+  ) => Promise<void>;
   readonly onEditQueuedInput: (inputId: string, text: string) => Promise<void>;
   readonly onReorderQueuedInput: (orderedIds: readonly string[]) => Promise<void>;
   readonly onCancelQueuedInput: (inputId: string) => Promise<void>;
@@ -59,8 +77,40 @@ export interface ThreadCanvasProps {
     input?: Record<string, unknown>,
   ) => Promise<void>;
   readonly onDraftChange: (draftText: string) => void;
+  readonly onScrollOffsetChange: (scrollOffset: number) => void;
+  readonly onStageAttachment: (file: {
+    readonly threadId?: string | null;
+    readonly providerId?: string;
+    readonly name: string;
+    readonly mimeType: string;
+    readonly byteLen: number;
+    readonly dataBase64: string;
+  }) => Promise<{ readonly threadId: string }>;
+  readonly onRemoveStagedAttachment: (attachmentId: string) => Promise<void>;
   readonly onOpenExternalUrl: (url: string) => void;
   readonly onOpenRecord: (record: ThreadRecord) => void;
+}
+
+function formatByteSize(bytes: number | undefined): string | null {
+  if (typeof bytes !== "number" || bytes <= 0) return null;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} KB`;
+  return `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`;
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = result.indexOf(",");
+      resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+    };
+    reader.onerror = () => {
+      reject(reader.error ?? new Error(`Failed to read "${file.name}"`));
+    };
+    reader.readAsDataURL(file);
+  });
 }
 
 function isSafeHttpsUrl(raw: string): boolean {
@@ -609,6 +659,9 @@ export function ThreadCanvas({
   rateLimitState,
   principalMismatchError,
   draftText,
+  scrollOffset,
+  unreadCutoffSeq,
+  stagedAttachments,
   contextRailOpen,
   providers,
   providerHealthById,
@@ -624,6 +677,9 @@ export function ThreadCanvas({
   onInterruptTurn,
   onResolveInteraction,
   onDraftChange,
+  onScrollOffsetChange,
+  onStageAttachment,
+  onRemoveStagedAttachment,
   onOpenExternalUrl,
   onOpenRecord,
 }: ThreadCanvasProps) {
@@ -634,12 +690,30 @@ export function ThreadCanvas({
   const [popMenu, setPopMenu] = useState<"model" | "attach" | null>(null);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState<string>("");
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
   const chatRef = useRef<HTMLDivElement | null>(null);
   const compRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const restoredThreadRef = useRef<string | null>(null);
+  const prevThreadIdRef = useRef<string | undefined>(thread?.id);
+  const wasNearBottomRef = useRef<boolean>(true);
+  const suppressScrollRef = useRef<boolean>(false);
 
   useEffect(() => {
+    const prevId = prevThreadIdRef.current;
+    prevThreadIdRef.current = thread?.id;
+    if (prevId === undefined && thread?.id !== undefined && draftText === "") {
+      return;
+    }
     setComposerValue(draftText);
   }, [thread?.id, draftText]);
+
+  useEffect(() => {
+    setAttachError(null);
+    restoredThreadRef.current = null;
+    wasNearBottomRef.current = true;
+  }, [thread?.id]);
 
   useEffect(() => {
     const firstAvailable = providers.find(
@@ -654,10 +728,41 @@ export function ThreadCanvas({
   }, [thread?.id, thread?.providerId, providers, providerHealthById]);
 
   useEffect(() => {
-    if (chatRef.current) {
-      chatRef.current.scrollTop = chatRef.current.scrollHeight;
+    const el = chatRef.current;
+    if (!el || !thread) return;
+
+    if (restoredThreadRef.current !== thread.id) {
+      restoredThreadRef.current = thread.id;
+      suppressScrollRef.current = true;
+      if (scrollOffset > 0) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.min(scrollOffset, maxTop);
+        wasNearBottomRef.current =
+          el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+      } else {
+        el.scrollTop = el.scrollHeight;
+        wasNearBottomRef.current = true;
+      }
+      requestAnimationFrame(() => {
+        suppressScrollRef.current = false;
+      });
+      return;
     }
-  }, [thread?.id, messages.length, streamingDelta?.text, interactions.length]);
+
+    if (wasNearBottomRef.current) {
+      suppressScrollRef.current = true;
+      el.scrollTop = el.scrollHeight;
+      requestAnimationFrame(() => {
+        suppressScrollRef.current = false;
+      });
+    }
+  }, [
+    thread?.id,
+    scrollOffset,
+    messages.length,
+    streamingDelta?.text,
+    interactions.length,
+  ]);
 
   useEffect(() => {
     if (!popMenu) return;
@@ -730,22 +835,99 @@ export function ThreadCanvas({
   );
 
   const activeQueued = queuedInputs.filter((q) => q.status === "queued");
+  const attachmentSaveBusy = thread
+    ? (operationsByKey[`attachment:save:${thread.id}`]?.busy ?? false)
+    : false;
+  const alternateHealthyProvider =
+    providers.find(
+      (p) =>
+        p.id !== activeProvider.id &&
+        providerHealthById[p.id]?.available !== false,
+    ) ?? null;
+  const firstUnreadIdx =
+    unreadCutoffSeq !== null
+      ? messages.findIndex((m) => m.seq > unreadCutoffSeq)
+      : -1;
+
+  function handleChatScroll() {
+    const el = chatRef.current;
+    if (!el || !thread || suppressScrollRef.current) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom <= 48;
+    wasNearBottomRef.current = nearBottom;
+    onScrollOffsetChange(nearBottom ? 0 : el.scrollTop);
+  }
+
+  async function handleFilesSelected(files: FileList | readonly File[]) {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    setAttachError(null);
+    let currentCount = stagedAttachments.length;
+    let targetThreadId: string | null = thread?.id ?? null;
+
+    for (const file of list) {
+      if (currentCount >= MAX_ATTACHMENTS_PER_TURN) {
+        setAttachError(
+          `Up to ${MAX_ATTACHMENTS_PER_TURN} files can be attached per message.`,
+        );
+        break;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        setAttachError(`"${file.name}" exceeds the 5 MiB limit.`);
+        continue;
+      }
+      const mimeType = inferAttachmentMimeType(file.name, file.type);
+      if (!ALLOWED_ATTACHMENT_MIME_TYPES.has(mimeType)) {
+        setAttachError(
+          `Unsupported file type for "${file.name}". Allowed: PNG, JPEG, WebP, GIF, PDF, TXT, MD, CSV, JSON.`,
+        );
+        continue;
+      }
+      try {
+        const dataBase64 = await readFileAsBase64(file);
+        const staged = await onStageAttachment({
+          threadId: targetThreadId,
+          providerId: activeProvider.id,
+          name: file.name,
+          mimeType,
+          byteLen: file.size,
+          dataBase64,
+        });
+        if (!targetThreadId && staged.threadId) {
+          targetThreadId = staged.threadId;
+        }
+        currentCount += 1;
+      } catch (err) {
+        setAttachError(
+          err instanceof Error ? err.message : `Failed to attach "${file.name}"`,
+        );
+      }
+    }
+  }
 
   async function handleSubmit() {
-    const text = composerValue.trim();
+    const rawValue = composerValue;
+    const text = rawValue.trim();
     if (!text) return;
-    setComposerValue("");
-    if (!thread) {
-      await onCreateThread({
-        providerId: activeProvider.id,
-        initialText: text,
-      });
-      return;
-    }
-    if (isRunning || thread.status === "waiting_interaction") {
-      await onEnqueueFollowUp(text);
-    } else {
-      await onSendTurn(text, activeProvider.id);
+    setAttachError(null);
+    wasNearBottomRef.current = true;
+    const attachmentsToSend =
+      stagedAttachments.length > 0 ? stagedAttachments : undefined;
+    try {
+      if (!thread) {
+        await onCreateThread({
+          providerId: activeProvider.id,
+          initialText: text,
+          ...(attachmentsToSend ? { attachments: attachmentsToSend } : {}),
+        });
+      } else if (isRunning || thread.status === "waiting_interaction") {
+        await onEnqueueFollowUp(text, attachmentsToSend);
+      } else {
+        await onSendTurn(text, activeProvider.id, attachmentsToSend);
+      }
+      setComposerValue("");
+    } catch {
+      setComposerValue((prev) => (prev ? prev : rawValue));
     }
   }
 
@@ -808,60 +990,88 @@ export function ThreadCanvas({
           </div>
         </div>
       ) : (
-        <div className="chat" ref={chatRef}>
+        <div className="chat" ref={chatRef} onScroll={handleChatScroll}>
           {thread.originKind !== "user" && thread.originRef && (
             <div className="origin">
               Started by the automation {thread.originRef}
             </div>
           )}
 
-          {messages.map((msg) => {
+          {messages.map((msg, msgIdx) => {
+            const dividerNode =
+              msgIdx === firstUnreadIdx ? (
+                <div
+                  key={`unread-divider-${msg.id}`}
+                  className="unread-divider"
+                  role="separator"
+                  aria-label="New messages"
+                >
+                  <span>New messages</span>
+                </div>
+              ) : null;
+
             if (msg.role === "user") {
               return (
-                <div key={msg.id} className="u">
-                  {msg.attachments.length > 0 && (
-                    <div className="att">
-                      <CockpitIcon name="clip" size={12} />
-                      {msg.attachments.map((a) => a.name).join(", ")}
-                    </div>
-                  )}
-                  <div className="bub">{msg.content.text ?? ""}</div>
+                <div key={msg.id}>
+                  {dividerNode}
+                  <div className="u">
+                    {msg.attachments.length > 0 && (
+                      <div className="att">
+                        {msg.attachments.map((a) => {
+                          const sz = formatByteSize(a.byteLen);
+                          return (
+                            <span key={a.id} className="att-chip">
+                              <CockpitIcon name="clip" size={12} />
+                              <span>{a.name}</span>
+                              {sz && <span className="att-sz">{sz}</span>}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div className="bub">{msg.content.text ?? ""}</div>
+                  </div>
                 </div>
               );
             }
 
             if (msg.role === "tool_summary") {
               return (
-                <ToolStepsRow
-                  key={msg.id}
-                  calls={
-                    msg.content.toolCalls ?? [
-                      {
-                        name: "tool",
-                        outputSummary:
-                          msg.content.preview ?? msg.content.text ?? "",
-                      },
-                    ]
-                  }
-                />
+                <div key={msg.id}>
+                  {dividerNode}
+                  <ToolStepsRow
+                    calls={
+                      msg.content.toolCalls ?? [
+                        {
+                          name: "tool",
+                          outputSummary:
+                            msg.content.preview ?? msg.content.text ?? "",
+                        },
+                      ]
+                    }
+                  />
+                </div>
               );
             }
 
             return (
-              <div key={msg.id} className="a">
-                {msg.content.toolCalls && msg.content.toolCalls.length > 0 && (
-                  <ToolStepsRow calls={msg.content.toolCalls} />
-                )}
-                <SafeMarkdown
-                  text={msg.content.text ?? msg.content.preview ?? ""}
-                  onOpenExternalUrl={onOpenExternalUrl}
-                />
-                {msg.content.truncated && (
-                  <div className="muted" style={{ marginTop: 4 }}>
-                    Output truncated ({msg.content.byteLen ?? 0} bytes stored on
-                    disk)
-                  </div>
-                )}
+              <div key={msg.id}>
+                {dividerNode}
+                <div className="a">
+                  {msg.content.toolCalls && msg.content.toolCalls.length > 0 && (
+                    <ToolStepsRow calls={msg.content.toolCalls} />
+                  )}
+                  <SafeMarkdown
+                    text={msg.content.text ?? msg.content.preview ?? ""}
+                    onOpenExternalUrl={onOpenExternalUrl}
+                  />
+                  {msg.content.truncated && (
+                    <div className="muted" style={{ marginTop: 4 }}>
+                      Output truncated ({msg.content.byteLen ?? 0} bytes stored on
+                      disk)
+                    </div>
+                  )}
+                </div>
               </div>
             );
           })}
@@ -933,19 +1143,57 @@ export function ThreadCanvas({
             </div>
           )}
 
-          {activeRateLimit && (
-            <div className="card ratelimit-card" role="status">
-              <div className="lab">
-                <span>Provider rate limit ({activeRateLimit.errorCode})</span>
-              </div>
-              <div className="ct">{activeRateLimit.errorMessage}</div>
-              {formattedResetTime && (
-                <div className="muted">
-                  Resets at <strong>{formattedResetTime}</strong>
+          {activeRateLimit &&
+            (activeRateLimit.status === "allowed_warning" ? (
+              <div className="card ratelimit-warning-card" role="status">
+                <div className="lab">
+                  <span>
+                    Approaching usage limit
+                    {activeRateLimit.limitLabel
+                      ? ` · ${activeRateLimit.limitLabel}`
+                      : ""}
+                  </span>
                 </div>
-              )}
-            </div>
-          )}
+                <div className="ct">{activeRateLimit.errorMessage}</div>
+                <div className="muted">
+                  {typeof activeRateLimit.utilization === "number"
+                    ? `${Math.round(activeRateLimit.utilization * 100)}% used`
+                    : null}
+                  {typeof activeRateLimit.utilization === "number" &&
+                  formattedResetTime
+                    ? " · "
+                    : null}
+                  {formattedResetTime
+                    ? `Resets at ${formattedResetTime}`
+                    : null}
+                </div>
+              </div>
+            ) : (
+              <div className="card ratelimit-card" role="alert">
+                <div className="lab">
+                  <span>Provider rate limit ({activeRateLimit.errorCode})</span>
+                </div>
+                <div className="ct">{activeRateLimit.errorMessage}</div>
+                {formattedResetTime && (
+                  <div className="muted">
+                    Resets at <strong>{formattedResetTime}</strong>
+                  </div>
+                )}
+                {alternateHealthyProvider && (
+                  <div className="acts" style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="btn p"
+                      onClick={() =>
+                        setSelectedProviderId(alternateHealthyProvider.id)
+                      }
+                    >
+                      Switch provider ({alternateHealthyProvider.displayName})
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
 
           {principalMismatchError && (
             <div className="card recovery-card" role="alert">
@@ -965,12 +1213,14 @@ export function ThreadCanvas({
             <div className="meta-refs">
               {records.map((rec) => (
                 <button
-                  key={`${rec.module}:${rec.entity}:${rec.recordId}`}
+                  key={`${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
                   type="button"
-                  className="ref"
+                  className="ref chip"
+                  title={`${rec.entity} · ${rec.label}`}
                   onClick={() => onOpenRecord(rec)}
                 >
-                  {rec.label}
+                  <span className="ref-entity">{rec.entity}</span>
+                  <span>{rec.label}</span>
                 </button>
               ))}
             </div>
@@ -1083,21 +1333,81 @@ export function ThreadCanvas({
           </div>
         )}
 
-        {sendError && (
+        {(sendError || attachError) && (
           <div
             className="muted"
             style={{ color: "var(--danger)", marginBottom: 6 }}
+            role="alert"
           >
-            {sendError}
+            {attachError ?? sendError}
           </div>
         )}
 
-        <div className="cbox">
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          accept="image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown,text/csv,application/json,.md,.csv,.json,.txt,.pdf,.png,.jpg,.jpeg,.webp,.gif"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            if (e.target.files) {
+              void handleFilesSelected(e.target.files);
+            }
+            e.target.value = "";
+          }}
+        />
+
+        <div
+          className={`cbox ${dragActive ? "drag" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={(e) => {
+            if (e.currentTarget === e.target) {
+              setDragActive(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragActive(false);
+            if (e.dataTransfer?.files?.length) {
+              void handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+        >
+          {stagedAttachments.length > 0 && (
+            <div className="staged-atts" aria-label="Staged attachments">
+              {stagedAttachments.map((att) => {
+                const sz = formatByteSize(att.byteLen);
+                return (
+                  <span key={att.id} className="staged-chip">
+                    <CockpitIcon name="clip" size={12} />
+                    <span className="staged-name" title={att.name}>
+                      {att.name}
+                    </span>
+                    {sz && <span className="att-sz">{sz}</span>}
+                    <button
+                      type="button"
+                      className="staged-rm"
+                      aria-label={`Remove ${att.name}`}
+                      onClick={() => void onRemoveStagedAttachment(att.id)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
+
           <textarea
             placeholder={
-              isRunning
-                ? `Queue a follow-up in ${workspaceName}...`
-                : `Ask anything about ${workspaceName}`
+              stagedAttachments.length > 0
+                ? `Add a message about ${stagedAttachments.length === 1 ? "this attachment" : "these attachments"}...`
+                : isRunning
+                  ? `Queue a follow-up in ${workspaceName}...`
+                  : `Ask anything about ${workspaceName}`
             }
             aria-label="Message"
             value={composerValue}
@@ -1106,6 +1416,16 @@ export function ThreadCanvas({
               setComposerValue(next);
               if (thread) {
                 onDraftChange(next);
+              }
+            }}
+            onPaste={(e) => {
+              const files = e.clipboardData?.files;
+              if (files && files.length > 0) {
+                const plain = e.clipboardData?.getData("text/plain") ?? "";
+                if (!plain) {
+                  e.preventDefault();
+                }
+                void handleFilesSelected(files);
               }
             }}
             onKeyDown={(e) => {
@@ -1128,6 +1448,17 @@ export function ThreadCanvas({
               }
             >
               <CockpitIcon name="plus" size={16} />
+            </button>
+
+            <button
+              type="button"
+              className="ib"
+              aria-label="Attach file"
+              title="Attach file (max 5 MiB)"
+              disabled={attachmentSaveBusy}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <CockpitIcon name="clip" size={15} />
             </button>
 
             <button
@@ -1260,6 +1591,22 @@ export function ThreadCanvas({
               role="menu"
               aria-label="Thread options"
             >
+              <button
+                type="button"
+                className="pi"
+                role="menuitem"
+                disabled={attachmentSaveBusy}
+                onClick={() => {
+                  setPopMenu(null);
+                  fileInputRef.current?.click();
+                }}
+              >
+                <span style={{ color: "var(--muted)" }}>
+                  <CockpitIcon name="clip" size={14} />
+                </span>
+                <span className="nm">Attach file...</span>
+              </button>
+              <div className="pdiv" />
               {grantedFolders.length === 0 ? (
                 <div
                   className="pi"

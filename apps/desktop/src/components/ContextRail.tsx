@@ -42,10 +42,11 @@ export function ContextRail({
               key={`${rec.workspaceId}:${rec.module}:${rec.entity}:${rec.recordId}`}
               type="button"
               className="cr"
+              title={`${rec.entity} · ${rec.label}`}
               onClick={() => onOpenRecord(rec)}
             >
-              <span className="nm">{rec.label}</span>
               <span className="ty">{rec.entity}</span>
+              <span className="nm">{rec.label}</span>
             </button>
           ))}
         </div>

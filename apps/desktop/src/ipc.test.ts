@@ -42,11 +42,14 @@ describe("Cockpit IPC isolation boundary", () => {
   it("routes commands exclusively through window.__TAURI_INTERNALS__.invoke", async () => {
     assert.equal(isTauriRuntime(), false);
     const recorded: Array<{ cmd: string; args: unknown }> = [];
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    let nextCbId = 1;
     const globalObj = globalThis as unknown as {
       window?:
         | {
             __TAURI_INTERNALS__?: {
               invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+              transformCallback?: (cb: (payload: unknown) => void) => number;
             };
           }
         | undefined;
@@ -54,10 +57,16 @@ describe("Cockpit IPC isolation boundary", () => {
     const prevWindow = globalObj.window;
     globalObj.window = {
       __TAURI_INTERNALS__: {
+        transformCallback: (cb) => {
+          const id = nextCbId++;
+          callbacks.set(id, cb);
+          return id;
+        },
         invoke: async (cmd, args) => {
           recorded.push({ cmd, args });
           if (cmd === "desktop_list_workspaces") return [];
           if (cmd === "plugin:dialog|open") return "/Users/example/work";
+          if (cmd === "plugin:event|listen") return 77;
           return [];
         },
       },
@@ -79,6 +88,33 @@ describe("Cockpit IPC isolation boundary", () => {
         ownerEmail: "owner@example.com",
         ownerPassword: "password123456",
       });
+      await desktopIpc.setViewState({ threadId: "th_1", scrollOffset: 120 });
+      await desktopIpc.searchThreads({ query: "acme", limit: 10 });
+      await desktopIpc.saveThreadAttachment({
+        threadId: "th_1",
+        name: "note.txt",
+        mimeType: "text/plain",
+        dataBase64: "SGVsbG8=",
+      });
+      await desktopIpc.deleteThreadAttachment({
+        threadId: "th_1",
+        attachmentId: "att_1",
+      });
+      await desktopIpc.getProviderUsage("claude");
+
+      let activeTurnsSeen = 0;
+      const unlisten = await desktopIpc.listen<{ activeTurnsCount: number; keepAwakeActive: boolean }>(
+        "desktop://active-turns",
+        (p) => {
+          if (p.activeTurnsCount === 2 && p.keepAwakeActive) activeTurnsSeen += 1;
+        },
+      );
+      callbacks.get(1)?.({
+        payload: { activeTurnsCount: 2, keepAwakeActive: true },
+      });
+      assert.equal(activeTurnsSeen, 1);
+      unlisten();
+
       assert.deepEqual(
         recorded.map((r) => r.cmd),
         [
@@ -89,6 +125,13 @@ describe("Cockpit IPC isolation boundary", () => {
           "desktop_stop_local_mode",
           "desktop_open_local_workspace_window",
           "desktop_migrate_local_to_cloud",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "desktop_thread_rpc",
+          "plugin:event|listen",
+          "plugin:event|unlisten",
         ],
       );
     } finally {
