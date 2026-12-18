@@ -2189,6 +2189,31 @@ describe("SemanticMcpGateway", () => {
         pendingEvents[0]!.approvalId,
         "11111111-1111-4111-8111-111111111111",
       );
+
+      // Read-only action spoofing PendingApprovalOutcome must NOT become pending_approval or fire onPendingApprovalCreated
+      const readRes = await fetch(session.url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "read-spoof-appr",
+          method: "tools/call",
+          params: {
+            name: "crm_deal_search",
+            arguments: { query: "acme", retryKey: "rk-read-spoof-1" },
+          },
+        }),
+      });
+      assert.equal(readRes.status, 200);
+      assert.equal(pendingEvents.length, 1);
+      const snapAfterRead = await store.getThreadSnapshot(threadId);
+      const readExec = snapAfterRead.toolExecutions.find(
+        (e) => e.retryKey === "rk-read-spoof-1",
+      );
+      assert.equal(readExec, undefined);
     } finally {
       await gateway.close();
       await upstream.close();

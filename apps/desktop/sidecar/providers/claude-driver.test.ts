@@ -153,7 +153,7 @@ describe("ClaudeCodeDriver", () => {
     assert.equal(bizOpts.strictMcpConfig, true);
     assert.equal(bizOpts.permissionMode, "default");
     assert.deepEqual(bizOpts.extraArgs, { restricted: null });
-    assert.deepEqual(bizOpts.allowedTools, ["mcp__owneverything__*"]);
+    assert.deepEqual(bizOpts.allowedTools, []);
     assert.ok(bizOpts.disallowedTools?.includes("Bash"));
     assert.ok(bizOpts.disallowedTools?.includes("Read"));
     assert.ok(bizOpts.disallowedTools?.includes("Edit"));
@@ -162,13 +162,27 @@ describe("ClaudeCodeDriver", () => {
     assert.deepEqual(readOpts.tools, ["Read", "Glob", "Grep"]);
     assert.deepEqual(readOpts.settingSources, []);
     assert.equal(readOpts.strictMcpConfig, true);
-    assert.deepEqual(readOpts.allowedTools, ["mcp__owneverything__*"]);
+    assert.deepEqual(readOpts.allowedTools, []);
     assert.ok(readOpts.disallowedTools?.includes("Write"));
     assert.ok(readOpts.disallowedTools?.includes("Bash"));
 
     const writeOpts = buildClaudeProfileSdkOptions("folder-write", true);
-    assert.deepEqual(writeOpts.tools, { type: "preset", preset: "claude_code" });
-    assert.deepEqual(writeOpts.allowedTools, ["mcp__owneverything__*"]);
+    assert.deepEqual(writeOpts.tools, [
+      "Read",
+      "Glob",
+      "Grep",
+      "Edit",
+      "Write",
+      "MultiEdit",
+      "NotebookEdit",
+    ]);
+    assert.ok(writeOpts.disallowedTools?.includes("Bash"));
+    assert.ok(writeOpts.disallowedTools?.includes("WebFetch"));
+    assert.deepEqual(writeOpts.allowedTools, []);
+
+    const execOpts = buildClaudeProfileSdkOptions("code-execution", true);
+    assert.deepEqual(execOpts.tools, { type: "preset", preset: "claude_code" });
+    assert.deepEqual(execOpts.allowedTools, []);
 
     for (const profile of [
       "business",
@@ -181,17 +195,15 @@ describe("ClaudeCodeDriver", () => {
         assert.ok(!opts.allowedTools?.includes("Read"));
         assert.ok(!opts.allowedTools?.includes("Glob"));
         assert.ok(!opts.allowedTools?.includes("Grep"));
-        assert.deepEqual(
-          opts.allowedTools,
-          hasMcp ? ["mcp__owneverything__*"] : [],
-        );
+        assert.deepEqual(opts.allowedTools, []);
       }
     }
 
-    const scrubbed = scrubClaudeSpawnEnv(
+    const scrubbedBusiness = scrubClaudeSpawnEnv(
       {
         PATH: "/usr/bin:/bin",
         HOME: "/Users/test",
+        SSH_AUTH_SOCK: "/tmp/ssh-agent.sock",
         ANTHROPIC_API_KEY: "sk-ant-ok",
         CLAUDE_CODE_USE_BEDROCK: "0",
         OWNEVERYTHING_LOCAL_MASTER_KEY: "leaked",
@@ -204,19 +216,31 @@ describe("ClaudeCodeDriver", () => {
       {
         resolvedPath: "/custom/bin",
         ledgerMarker: "oe-proc-test-123",
+        capabilityProfile: "business",
       },
     );
 
-    assert.equal(scrubbed["PATH"], "/custom/bin");
-    assert.equal(scrubbed["ANTHROPIC_API_KEY"], "sk-ant-ok");
-    assert.equal(scrubbed["CLAUDE_CODE_USE_BEDROCK"], "0");
-    assert.equal(scrubbed[OE_LEDGER_MARKER], "oe-proc-test-123");
-    assert.equal(scrubbed["OWNEVERYTHING_LOCAL_MASTER_KEY"], undefined);
-    assert.equal(scrubbed["PGPASSWORD"], undefined);
-    assert.equal(scrubbed["STRIPE_SECRET_KEY"], undefined);
-    assert.equal(scrubbed["OPENAI_API_KEY"], undefined);
-    assert.equal(scrubbed["GEMINI_API_KEY"], undefined);
-    assert.equal(scrubbed["DATABASE_URL"], undefined);
+    assert.equal(scrubbedBusiness["PATH"], "/custom/bin");
+    assert.equal(scrubbedBusiness["SSH_AUTH_SOCK"], undefined);
+    assert.equal(scrubbedBusiness["ANTHROPIC_API_KEY"], "sk-ant-ok");
+    assert.equal(scrubbedBusiness["CLAUDE_CODE_USE_BEDROCK"], "0");
+    assert.equal(scrubbedBusiness[OE_LEDGER_MARKER], "oe-proc-test-123");
+    assert.equal(scrubbedBusiness["OWNEVERYTHING_LOCAL_MASTER_KEY"], undefined);
+    assert.equal(scrubbedBusiness["PGPASSWORD"], undefined);
+    assert.equal(scrubbedBusiness["STRIPE_SECRET_KEY"], undefined);
+    assert.equal(scrubbedBusiness["OPENAI_API_KEY"], undefined);
+    assert.equal(scrubbedBusiness["GEMINI_API_KEY"], undefined);
+    assert.equal(scrubbedBusiness["DATABASE_URL"], undefined);
+
+    const scrubbedCodeExec = scrubClaudeSpawnEnv(
+      { SSH_AUTH_SOCK: "/tmp/ssh-agent.sock" },
+      {
+        resolvedPath: "/custom/bin",
+        ledgerMarker: "oe-proc-test-456",
+        capabilityProfile: "code-execution",
+      },
+    );
+    assert.equal(scrubbedCodeExec["SSH_AUTH_SOCK"], "/tmp/ssh-agent.sock");
   });
 
   it("enforces fail-closed canUseTool policy across business, folder-read, and folder-write profiles", async () => {
@@ -233,34 +257,48 @@ describe("ClaudeCodeDriver", () => {
       requestId: "req-1",
     };
 
-    // business allows ONLY mcp__owneverything__* when source is undefined or "sdk"
-    const bizAllowUndefinedSrc = await evaluateClaudeCanUseTool({
-      capabilityProfile: "business",
-      cwd,
-      toolName: "mcp__owneverything__crm_deal_search",
-      input: { query: "Acme" },
-      options: baseOpts,
-    });
-    assert.equal(bizAllowUndefinedSrc.behavior, "allow");
-
-    const bizAllowSdkSrc = await evaluateClaudeCanUseTool({
+    // business allows ONLY mcp__owneverything__* with verified initialize source "dynamic"
+    const bizAllowDynamic = await evaluateClaudeCanUseTool({
       capabilityProfile: "business",
       cwd,
       toolName: "mcp__owneverything__crm_deal_search",
       input: { query: "Acme" },
       options: {
         ...baseOpts,
-        mcpServer: { name: "owneverything", source: "sdk" },
+        mcpServer: { name: "owneverything", source: "dynamic" },
       },
     });
-    assert.equal(bizAllowSdkSrc.behavior, "allow");
+    assert.equal(bizAllowDynamic.behavior, "allow");
+
+    // Missing mcpServer / missing source / hasMcpServer=false MUST fail closed
+    const bizDenyMissingMcpServer = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "mcp__owneverything__crm_deal_search",
+      input: { query: "Acme" },
+      options: baseOpts,
+    });
+    assert.equal(bizDenyMissingMcpServer.behavior, "deny");
+
+    const bizDenyNoMcpSession = await evaluateClaudeCanUseTool({
+      capabilityProfile: "business",
+      cwd,
+      toolName: "mcp__owneverything__crm_deal_search",
+      input: { query: "Acme" },
+      hasMcpServer: false,
+      options: {
+        ...baseOpts,
+        mcpServer: { name: "owneverything", source: "dynamic" },
+      },
+    });
+    assert.equal(bizDenyNoMcpSession.behavior, "deny");
 
     for (const untrustedSource of [
       "plugin",
       "project",
       "user",
       "local",
-      "dynamic",
+      "sdk",
       "managed",
     ]) {
       const denied = await evaluateClaudeCanUseTool({
@@ -358,20 +396,64 @@ describe("ClaudeCodeDriver", () => {
     });
     assert.equal(editDeny.behavior, "deny");
 
-    // folder-write prompts for mutations and respects once vs session scope
-    const suggestions = [{ type: "setMode" as const, mode: "acceptEdits" as const, destination: "session" as const }];
+    // folder-write allows contained Edit behind confirmation, coerces session destination,
+    // and DENIES Bash or out-of-folder Edit without even prompting!
+    let promptedInFolderWriteDenied = false;
+    const folderWriteBashDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Bash",
+      input: { command: "rm -rf ." },
+      options: baseOpts,
+      requestInteraction: async () => {
+        promptedInFolderWriteDenied = true;
+        return { decision: "approve" };
+      },
+    });
+    assert.equal(folderWriteBashDeny.behavior, "deny");
+    assert.equal(promptedInFolderWriteDenied, false);
+
+    const folderWriteOutsideDeny = await evaluateClaudeCanUseTool({
+      capabilityProfile: "folder-write",
+      cwd,
+      toolName: "Edit",
+      input: { file_path: outsideFile },
+      options: baseOpts,
+      requestInteraction: async () => {
+        promptedInFolderWriteDenied = true;
+        return { decision: "approve" };
+      },
+    });
+    assert.equal(folderWriteOutsideDeny.behavior, "deny");
+    assert.equal(promptedInFolderWriteDenied, false);
+
+    const suggestions = [
+      {
+        type: "setMode" as const,
+        mode: "acceptEdits" as const,
+        destination: "userSettings" as const,
+      },
+    ];
+    let capturedFilePermReq: { title: string; payload: Record<string, unknown> } | null = null;
     const writeOnce = await evaluateClaudeCanUseTool({
       capabilityProfile: "folder-write",
       cwd,
       toolName: "Edit",
       input: { file_path: insideFile },
-      options: { ...baseOpts, suggestions },
-      requestInteraction: async () => ({
-        decision: "approve",
-        input: { scope: "once" },
-      }),
+      options: { ...baseOpts, suggestions, decisionReason: "Update notes" },
+      requestInteraction: async (req) => {
+        capturedFilePermReq = { title: req.title, payload: req.payload };
+        return {
+          decision: "approve",
+          input: { scope: "once" },
+        };
+      },
     });
     assert.equal(writeOnce.behavior, "allow");
+    assert.ok(capturedFilePermReq!.title.includes(insideFile));
+    assert.equal(capturedFilePermReq!.payload["filePath"], insideFile);
+    assert.equal(capturedFilePermReq!.payload["reason"], "Update notes");
+    assert.equal(capturedFilePermReq!.payload["cwd"], cwd);
     if (writeOnce.behavior === "allow") {
       assert.equal(writeOnce.updatedPermissions, undefined);
     }
@@ -389,21 +471,33 @@ describe("ClaudeCodeDriver", () => {
     });
     assert.equal(writeSession.behavior, "allow");
     if (writeSession.behavior === "allow") {
-      assert.deepEqual(writeSession.updatedPermissions, suggestions);
+      // Destination MUST be coerced from userSettings -> session
+      assert.deepEqual(writeSession.updatedPermissions, [
+        { type: "setMode", mode: "acceptEdits", destination: "session" },
+      ]);
     }
 
-    const writeRejected = await evaluateClaudeCanUseTool({
-      capabilityProfile: "folder-write",
+    // code-execution prompts for Bash with command preview fields in payload + descriptive title
+    let capturedBashReq: { title: string; payload: Record<string, unknown> } | null = null;
+    const execRejected = await evaluateClaudeCanUseTool({
+      capabilityProfile: "code-execution",
       cwd,
       toolName: "Bash",
-      input: { command: "rm -rf ." },
-      options: baseOpts,
-      requestInteraction: async () => ({
-        decision: "reject",
-        note: "Too risky",
-      }),
+      input: { command: "git status" },
+      options: { ...baseOpts, decisionReason: "Inspect repo" },
+      requestInteraction: async (req) => {
+        capturedBashReq = { title: req.title, payload: req.payload };
+        return {
+          decision: "reject",
+          note: "Too risky",
+        };
+      },
     });
-    assert.equal(writeRejected.behavior, "deny");
+    assert.equal(execRejected.behavior, "deny");
+    assert.ok(capturedBashReq!.title.includes("git status"));
+    assert.equal(capturedBashReq!.payload["command"], "git status");
+    assert.equal(capturedBashReq!.payload["toolName"], "Bash");
+    assert.equal(capturedBashReq!.payload["reason"], "Inspect repo");
   });
 
   it("streams partials, tool calls, rate_limit_updated + getUsageSnapshot, host-read attachments, and tracks child in ProcessLedger + SessionPool", async () => {
@@ -593,7 +687,11 @@ setTimeout(() => process.exit(0), 2500);
                 result: "Found Acme Deal.",
                 stop_reason: "end_turn",
                 total_cost_usd: 0.01,
-                usage: {},
+                usage: {
+                  input_tokens: 120,
+                  output_tokens: 45,
+                  cache_read_input_tokens: 30,
+                },
                 modelUsage: {},
                 permission_denials: [],
                 uuid: "00000000-0000-0000-0000-000000000006",
@@ -686,6 +784,7 @@ setTimeout(() => process.exit(0), 2500);
       {
         sessionId: "ps-claude-1",
         threadId: "th-claude-1",
+        workspaceConnectionId: "ws-conn-custom",
         capabilityProfile: "business",
         environmentKind: "workspace-only",
         cwd: scratchCwd,
@@ -789,6 +888,23 @@ setTimeout(() => process.exit(0), 2500);
         ),
       );
 
+      // Verify workspaceConnectionId is forwarded to SessionPool (not defaulted to "local")
+      assert.equal(
+        pool.getSession("ps-claude-1")?.workspaceConnectionId,
+        "ws-conn-custom",
+      );
+
+      // Verify turn_completed usage populated from SDKResultMessage
+      const completed1 = events.find(
+        (e) => e.type === "turn_completed" && e.turnId === "t-1",
+      );
+      assert.ok(completed1 && completed1.type === "turn_completed");
+      assert.deepEqual(completed1.usage, {
+        inputTokens: 120,
+        outputTokens: 45,
+        cachedInputTokens: 30,
+      });
+
       // Verify rate_limit_updated + getUsageSnapshot()
       assert.ok(
         events.some(
@@ -835,7 +951,13 @@ setTimeout(() => process.exit(0), 2500);
     fs.mkdirSync(scratchCwd, { recursive: true });
     writeMockClaudeBinary(binDir, "process.exit(0);");
 
-    let scenario: "resume_fail" | "unauth" | "rate_limit" | "fresh_ok" = "resume_fail";
+    let scenario:
+      | "resume_fail"
+      | "resume_rate_limit"
+      | "resume_loose_word"
+      | "unauth"
+      | "rate_limit"
+      | "fresh_ok" = "resume_fail";
     const seenPrompts: string[] = [];
 
     const fakeQueryFn = ({
@@ -865,6 +987,44 @@ setTimeout(() => process.exit(0), 2500);
                 permission_denials: [],
                 errors: ["No conversation found with session ID: stale-id"],
                 uuid: "00000000-0000-0000-0000-000000000010",
+                session_id: "stale-id",
+              } as unknown as SDKMessage;
+              return;
+            }
+            if (scenario === "resume_rate_limit") {
+              yield {
+                type: "result",
+                subtype: "error_during_execution",
+                duration_ms: 10,
+                duration_api_ms: 0,
+                is_error: true,
+                num_turns: 0,
+                stop_reason: null,
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                errors: ["API rate limit exceeded while trying to resume"],
+                uuid: "00000000-0000-0000-0000-000000000016",
+                session_id: "stale-id",
+              } as unknown as SDKMessage;
+              return;
+            }
+            if (scenario === "resume_loose_word") {
+              yield {
+                type: "result",
+                subtype: "error_during_execution",
+                duration_ms: 10,
+                duration_api_ms: 0,
+                is_error: true,
+                num_turns: 0,
+                stop_reason: null,
+                total_cost_usd: 0,
+                usage: {},
+                modelUsage: {},
+                permission_denials: [],
+                errors: ["Could not parse resume word in tool schema"],
+                uuid: "00000000-0000-0000-0000-000000000017",
                 session_id: "stale-id",
               } as unknown as SDKMessage;
               return;
@@ -1089,6 +1249,59 @@ setTimeout(() => process.exit(0), 2500);
       ),
     );
     await h4.close();
+
+    // 5. Precedence: RATE_LIMITED beats RESUME_FAILED, and loose "resume" text does not emit RESUME_FAILED
+    scenario = "resume_rate_limit";
+    const ev5: DriverSessionEvent[] = [];
+    const h5 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-res-rl",
+        threadId: "th-res-rl",
+        remoteSessionId: "stale-id",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev5.push(e),
+    );
+    await h5.sendTurn({
+      turnId: "t-res-rl",
+      prompt: "Hi",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev5.some((e) => e.type === "turn_failed"));
+    assert.ok(
+      ev5.some((e) => e.type === "turn_failed" && e.errorCode === "RATE_LIMITED"),
+    );
+    await h5.close();
+
+    scenario = "resume_loose_word";
+    const ev6: DriverSessionEvent[] = [];
+    const h6 = await driver.startOrResumeSession(
+      {
+        sessionId: "s-res-loose",
+        threadId: "th-res-loose",
+        remoteSessionId: "stale-id",
+        capabilityProfile: "business",
+        environmentKind: "workspace-only",
+        cwd: scratchCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => ev6.push(e),
+    );
+    await h6.sendTurn({
+      turnId: "t-res-loose",
+      prompt: "Hi",
+      executionPolicy: BUSINESS_POLICY,
+    });
+    await waitUntil(() => ev6.some((e) => e.type === "turn_failed"));
+    assert.ok(
+      ev6.some((e) => e.type === "turn_failed" && e.errorCode === "PROTOCOL_ERROR"),
+    );
+    await h6.close();
   });
 
   it("emits turn_failed (PROCESS_EXITED) instead of turn_interrupted on unexpected child exit even if close() runs on process_exited", async () => {

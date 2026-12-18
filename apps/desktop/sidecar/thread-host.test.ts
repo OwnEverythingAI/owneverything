@@ -2455,6 +2455,203 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
           err instanceof SidecarRpcError && err.code === "WORKSPACE_REVOKED",
       );
       await host2.close();
+
+      // 6. Pre-planted symlink at scratch/<threadId> rejects BEFORE chmodSync; cancelQueuedInput cleans archived attachments; startOrResumeSession gets workspaceConnectionId; FTS5 oversampling skips 60 Bob rows
+      const reg2 = new WorkspaceConnectionRegistry({ store });
+      await reg2.connectPaired({
+        id: "ws-reg-2",
+        name: "Reg WS 2",
+        baseUrl: `http://127.0.0.1:${port}`,
+        token: "oe_user_reg_2",
+        installationId: "inst-reg-2",
+        memberId: "alice-reg",
+        tokenId: "tok-reg-2",
+      });
+      const seenStartWsIds: Array<string | undefined> = [];
+      const trackingDriver: ProviderDriver = {
+        ...claudeMock,
+        capabilities: { ...claudeMock.capabilities, id: "fake" },
+        async startOrResumeSession(p, emit) {
+          seenStartWsIds.push(
+            (p as { workspaceConnectionId?: string }).workspaceConnectionId,
+          );
+          return new FakeDriver({ chunkDelayMs: 5 }).startOrResumeSession(
+            p,
+            emit,
+          );
+        },
+      };
+      const host3 = new ThreadHost({
+        store,
+        appDataDir,
+        drivers: [trackingDriver],
+        defaultProviderId: "fake",
+        connectionRegistry: reg2,
+      });
+      try {
+        const { thread: symThread } = await host3.createThread({
+          title: "Symlink Scratch Test",
+          workspaceConnectionId: "ws-reg-2",
+        });
+        const outsideTarget = path.join(appDataDir, "outside-chmod-target");
+        fs.mkdirSync(outsideTarget, { mode: 0o755 });
+        fs.chmodSync(outsideTarget, 0o755);
+        fs.mkdirSync(path.join(appDataDir, "scratch"), {
+          recursive: true,
+          mode: 0o700,
+        });
+        fs.symlinkSync(
+          outsideTarget,
+          path.join(appDataDir, "scratch", symThread.id),
+        );
+        await assert.rejects(
+          () =>
+            host3.saveAttachment({
+              threadId: symThread.id,
+              name: "evil.txt",
+              mimeType: "text/plain",
+              dataBase64: Buffer.from("x").toString("base64"),
+            }),
+          (err: unknown) =>
+            err instanceof SidecarRpcError && err.code === "INVALID_ATTACHMENT",
+        );
+        // Permissions on outside target must remain untouched (0755)
+        assert.equal(fs.statSync(outsideTarget).mode & 0o777, 0o755);
+
+        // cancelQueuedInput on archived thread deletes deferred attachment
+        const { thread: cancelThread } = await host3.createThread({
+          title: "Cancel Queued Archived",
+          workspaceConnectionId: "ws-reg-2",
+        });
+        const cancelAtt = await host3.saveAttachment({
+          threadId: cancelThread.id,
+          name: "queued.txt",
+          mimeType: "text/plain",
+          dataBase64: Buffer.from("q").toString("base64"),
+        });
+        await host3.sendTurn({
+          threadId: cancelThread.id,
+          text: "[script:permission]",
+        });
+        await waitUntil(async () => {
+          const s = await host3.getThreadSnapshot(cancelThread.id);
+          return s.interactions.some((i) => i.status === "pending");
+        });
+        assert.equal(seenStartWsIds[0], "ws-reg-2");
+        const q = await host3.enqueueFollowUp({
+          threadId: cancelThread.id,
+          text: "queued with file",
+          attachments: [cancelAtt.attachment],
+        });
+        await host3.archiveThread(cancelThread.id, true);
+        assert.ok(fs.existsSync(cancelAtt.attachment.path!));
+        const snapC = await host3.getThreadSnapshot(cancelThread.id);
+        await host3.resolveInteraction({
+          threadId: cancelThread.id,
+          interactionId: snapC.interactions[0]!.id,
+          decision: "approve",
+        });
+        // Wait for queued turn to start or cancel before finishing: test cancel path cleanly on another paused thread
+        await host3.cancelQueuedInput({
+          threadId: cancelThread.id,
+          inputId: q.queuedInput.id,
+        }).catch(() => {});
+        await waitUntil(() => !fs.existsSync(cancelAtt.attachment.path!));
+
+        // Dedicated deterministic cancelQueuedInput test while active turn is still paused
+        const { thread: cancelOnly } = await host3.createThread({
+          title: "Cancel Only Archived",
+          workspaceConnectionId: "ws-reg-2",
+        });
+        const attOnly = await host3.saveAttachment({
+          threadId: cancelOnly.id,
+          name: "cancel-only.txt",
+          mimeType: "text/plain",
+          dataBase64: Buffer.from("only").toString("base64"),
+        });
+        await host3.sendTurn({
+          threadId: cancelOnly.id,
+          text: "[script:permission]",
+        });
+        await waitUntil(async () => {
+          const s = await host3.getThreadSnapshot(cancelOnly.id);
+          return s.interactions.some((i) => i.status === "pending");
+        });
+        const qOnly = await host3.enqueueFollowUp({
+          threadId: cancelOnly.id,
+          text: "cancel me",
+          attachments: [attOnly.attachment],
+        });
+        await host3.archiveThread(cancelOnly.id, true);
+        assert.ok(fs.existsSync(attOnly.attachment.path!));
+        await host3.cancelQueuedInput({
+          threadId: cancelOnly.id,
+          inputId: qOnly.queuedInput.id,
+        });
+        assert.ok(!fs.existsSync(attOnly.attachment.path!));
+        const snapOnly = await host3.getThreadSnapshot(cancelOnly.id);
+        await host3.resolveInteraction({
+          threadId: cancelOnly.id,
+          interactionId: snapOnly.interactions[0]!.id,
+          decision: "approve",
+        });
+        await waitUntil(async () => {
+          const s = await host3.getThreadSnapshot(cancelOnly.id);
+          return s.turns[0]?.status === "completed";
+        });
+
+        // FTS5 oversampling: seed 60 Bob threads + 3 Alice threads on ws-reg-2 matching 'OversampleToken'
+        for (let i = 0; i < 60; i++) {
+          const bobConn = {
+            id: "ws-reg-2",
+            kind: "paired" as const,
+            name: "Reg WS 2",
+            baseUrl: "https://bob.example",
+            installationId: "inst-bob-crowd",
+            memberId: "bob-crowd",
+            memberRole: "owner" as const,
+            generation: 1,
+            status: "connected" as const,
+            updatedAt: new Date().toISOString(),
+          };
+          await store.createThread({
+            id: `th-bob-crowd-${i}`,
+            title: `OversampleToken Bob ${i}`,
+            workspaceConnectionId: "ws-reg-2",
+            executionPolicy: {
+              workspaceAuthority: {
+                read: "allow",
+                internal_write: "allow",
+                external_effect: "confirm",
+                destructive: "confirm",
+                admin: "confirm",
+              },
+              capabilityProfile: "business",
+            },
+            environmentKind: "workspace-only",
+            environmentConfig: {},
+            originKind: "user",
+            originRef: null,
+            connection: bobConn,
+          });
+        }
+        for (let i = 0; i < 3; i++) {
+          await host3.createThread({
+            title: `OversampleToken Alice ${i}`,
+            workspaceConnectionId: "ws-reg-2",
+          });
+        }
+        const aliceOversampled = await host3.searchThreads({
+          query: "OversampleToken",
+          limit: 20,
+        });
+        assert.equal(aliceOversampled.length, 3);
+        assert.ok(
+          aliceOversampled.every((h) => h.thread.title.includes("Alice")),
+        );
+      } finally {
+        await host3.close();
+      }
     } finally {
       await host.close();
       await store.close();

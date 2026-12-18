@@ -106,7 +106,12 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setShowSearch((prev) => !prev);
+        setShowSearch((prev) => {
+          if (prev) {
+            cockpitStore.clearSearch();
+          }
+          return !prev;
+        });
       }
     };
     const onBeforeUnload = () => {
@@ -340,6 +345,11 @@ export function App() {
               activeThread
                 ? (state.viewStateByThread[activeThread.id]?.scrollOffset ?? 0)
                 : 0
+            }
+            snapshotLoaded={
+              activeThread
+                ? Boolean(state.snapshotLoadedByThread[activeThread.id])
+                : false
             }
             unreadCutoffSeq={
               activeThread
@@ -721,7 +731,10 @@ export function App() {
           cockpitStore.clearSearch();
           void cockpitStore.jumpToSearchHit(hit);
         }}
-        onClose={() => setShowSearch(false)}
+        onClose={() => {
+          setShowSearch(false);
+          cockpitStore.clearSearch();
+        }}
       />
 
       <div

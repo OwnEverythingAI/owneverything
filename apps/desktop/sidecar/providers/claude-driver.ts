@@ -80,18 +80,28 @@ export const CLAUDE_BUSINESS_DISALLOWED_TOOLS: readonly string[] = [
   "TodoWrite",
 ];
 
-export const CLAUDE_FOLDER_READ_DISALLOWED_TOOLS: readonly string[] = [
+export const CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS: readonly string[] = [
   "Bash",
   "PowerShell",
-  "Edit",
-  "Write",
-  "MultiEdit",
-  "NotebookEdit",
   "WebFetch",
   "WebSearch",
   "Agent",
   "Task",
 ];
+
+export const CLAUDE_FOLDER_WRITE_TOOLS = new Set([
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "NotebookEdit",
+]);
+
+/**
+ * Empirically verified on Claude Code CLI 2.1.341 (`mcpServersDelivery: "initialize"`):
+ * HTTP MCP servers delivered in the `initialize` control handshake carry
+ * `options.mcpServer = { name: "owneverything", source: "dynamic" }`.
+ */
+export const VERIFIED_CLAUDE_INITIALIZE_MCP_SOURCE = "dynamic";
 
 export function isClaudeVersionSupported(
   version: SemverTuple,
@@ -253,6 +263,7 @@ export function scrubClaudeSpawnEnv(
     readonly resolvedPath: string;
     readonly ledgerMarker: string;
     readonly sourceHome?: string | undefined;
+    readonly capabilityProfile?: CapabilityProfile;
   },
 ): NodeJS.ProcessEnv {
   const scrubbed: NodeJS.ProcessEnv = {
@@ -266,6 +277,9 @@ export function scrubClaudeSpawnEnv(
   for (const [key, val] of Object.entries(rawEnv)) {
     if (val === undefined) continue;
     if (key === OE_LEDGER_MARKER) continue;
+    if (key === "SSH_AUTH_SOCK" && options.capabilityProfile === "business") {
+      continue;
+    }
     if (CLAUDE_ENV_FORBIDDEN_PREFIXES.some((prefix) => key.startsWith(prefix))) {
       continue;
     }
@@ -283,7 +297,7 @@ export function scrubClaudeSpawnEnv(
 
 export function buildClaudeProfileSdkOptions(
   capabilityProfile: CapabilityProfile,
-  hasMcpServer: boolean,
+  _hasMcpServer: boolean,
 ): Pick<
   ClaudeSdkOptions,
   | "tools"
@@ -299,7 +313,7 @@ export function buildClaudeProfileSdkOptions(
       return {
         tools: [],
         disallowedTools: [...CLAUDE_BUSINESS_DISALLOWED_TOOLS],
-        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        allowedTools: [],
         settingSources: [],
         strictMcpConfig: true,
         permissionMode: "default",
@@ -308,17 +322,31 @@ export function buildClaudeProfileSdkOptions(
     case "folder-read":
       return {
         tools: ["Read", "Glob", "Grep"],
-        disallowedTools: [...CLAUDE_FOLDER_READ_DISALLOWED_TOOLS],
-        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        disallowedTools: [
+          ...CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS,
+          "Edit",
+          "Write",
+          "MultiEdit",
+          "NotebookEdit",
+        ],
+        allowedTools: [],
         settingSources: [],
         strictMcpConfig: true,
         permissionMode: "default",
       };
     case "folder-write":
+      return {
+        tools: ["Read", "Glob", "Grep", "Edit", "Write", "MultiEdit", "NotebookEdit"],
+        disallowedTools: [...CLAUDE_FOLDER_WRITE_DISALLOWED_TOOLS],
+        allowedTools: [],
+        settingSources: [],
+        strictMcpConfig: true,
+        permissionMode: "default",
+      };
     case "code-execution":
       return {
         tools: { type: "preset", preset: "claude_code" },
-        allowedTools: hasMcpServer ? ["mcp__owneverything__*"] : [],
+        allowedTools: [],
         settingSources: [],
         strictMcpConfig: true,
         permissionMode: "default",
@@ -329,20 +357,21 @@ export function buildClaudeProfileSdkOptions(
 function isOwnEverythingMcpToolCall(
   toolName: string,
   options: Parameters<CanUseTool>[2],
+  hasMcpServer = true,
 ): boolean {
+  if (!hasMcpServer) {
+    return false;
+  }
   if (!toolName.startsWith("mcp__owneverything__")) {
     return false;
   }
-  if (options.mcpServer) {
-    if (options.mcpServer.name !== "owneverything") {
-      return false;
-    }
-    const src = options.mcpServer.source;
-    if (src !== undefined && src !== "sdk") {
-      return false;
-    }
+  if (!options.mcpServer) {
+    return false;
   }
-  return true;
+  return (
+    options.mcpServer.name === "owneverything" &&
+    options.mcpServer.source === VERIFIED_CLAUDE_INITIALIZE_MCP_SOURCE
+  );
 }
 
 function isPatternSafeForFolderScope(pattern: unknown): boolean {
@@ -387,12 +416,37 @@ function isReadOnlyFolderToolContained(
   return false;
 }
 
+function extractToolFilePath(input: Record<string, unknown>): string | undefined {
+  for (const key of ["file_path", "path", "notebook_path", "target_file"]) {
+    const val = input[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val;
+    }
+  }
+  return undefined;
+}
+
+function isWriteFolderToolContained(
+  toolName: string,
+  input: Record<string, unknown>,
+  options: Parameters<CanUseTool>[2],
+  cwd: string,
+): boolean {
+  if (options.blockedPath || !CLAUDE_FOLDER_WRITE_TOOLS.has(toolName)) {
+    return false;
+  }
+  const target = extractToolFilePath(input);
+  if (!target) return false;
+  return isPathContainedWithin(target, cwd);
+}
+
 export async function evaluateClaudeCanUseTool(params: {
   readonly capabilityProfile: CapabilityProfile;
   readonly cwd: string;
   readonly toolName: string;
   readonly input: Record<string, unknown>;
   readonly options: Parameters<CanUseTool>[2];
+  readonly hasMcpServer?: boolean;
   readonly requestInteraction?: (
     req: {
       readonly toolName: string;
@@ -403,8 +457,9 @@ export async function evaluateClaudeCanUseTool(params: {
   ) => Promise<DriverInteractionResolution>;
 }): Promise<PermissionResult> {
   const { capabilityProfile, cwd, toolName, input, options } = params;
+  const hasMcpServer = params.hasMcpServer ?? true;
 
-  if (isOwnEverythingMcpToolCall(toolName, options)) {
+  if (isOwnEverythingMcpToolCall(toolName, options, hasMcpServer)) {
     return { behavior: "allow", toolUseID: options.toolUseID };
   }
 
@@ -427,9 +482,19 @@ export async function evaluateClaudeCanUseTool(params: {
     };
   }
 
-  // folder-write / code-execution
   if (isReadOnlyFolderToolContained(toolName, input, options, cwd)) {
     return { behavior: "allow", toolUseID: options.toolUseID };
+  }
+
+  if (
+    capabilityProfile === "folder-write" &&
+    !isWriteFolderToolContained(toolName, input, options, cwd)
+  ) {
+    return {
+      behavior: "deny",
+      message: `Tool '${toolName}' or out-of-folder path is denied in folder-write profile`,
+      toolUseID: options.toolUseID,
+    };
   }
 
   if (!params.requestInteraction) {
@@ -440,17 +505,42 @@ export async function evaluateClaudeCanUseTool(params: {
     };
   }
 
+  const filePath = extractToolFilePath(input);
+  const command =
+    (toolName === "Bash" || toolName === "PowerShell") &&
+    typeof input["command"] === "string"
+      ? input["command"].slice(0, 500)
+      : undefined;
+  const pattern =
+    typeof input["pattern"] === "string" ? input["pattern"] : undefined;
+  const reason = options.decisionReason ?? options.title;
+  const title =
+    options.title ??
+    (command
+      ? `Run ${toolName}: ${command.slice(0, 120)}`
+      : filePath
+        ? `${toolName} ${filePath}`
+        : pattern
+          ? `${toolName} (${pattern})`
+          : `Allow ${toolName}`);
+
   const res = await params.requestInteraction({
     toolName,
-    title: options.title ?? `Allow ${toolName}`,
+    title,
     payload: {
       toolName,
-      input,
+      cwd,
+      ...(command !== undefined ? { command } : {}),
+      ...(filePath !== undefined ? { filePath } : {}),
+      ...(pattern !== undefined ? { pattern } : {}),
+      ...(reason !== undefined ? { reason, summary: reason } : {}),
       ...(options.blockedPath ? { blockedPath: options.blockedPath } : {}),
       ...(options.decisionReason
         ? { decisionReason: options.decisionReason }
         : {}),
       ...(options.displayName ? { displayName: options.displayName } : {}),
+      inputSummary: input,
+      input,
     },
     signal: options.signal,
   });
@@ -461,9 +551,13 @@ export async function evaluateClaudeCanUseTool(params: {
       options.suggestions &&
       !options.suppressAlwaysAllowRule
     ) {
+      const sessionScopedPermissions = options.suggestions.map((suggestion) => ({
+        ...suggestion,
+        destination: "session" as const,
+      }));
       return {
         behavior: "allow",
-        updatedPermissions: options.suggestions,
+        updatedPermissions: sessionScopedPermissions,
         toolUseID: options.toolUseID,
       };
     }
@@ -543,22 +637,6 @@ function classifyClaudeError(params: {
   const lower = combined.toLowerCase();
 
   if (
-    params.attemptingResume &&
-    !params.hadOutput &&
-    (lower.includes("no conversation found") ||
-      lower.includes("session not found") ||
-      lower.includes("session_not_found") ||
-      lower.includes("could not resume") ||
-      lower.includes("invalid session") ||
-      lower.includes("resume"))
-  ) {
-    return {
-      errorCode: "RESUME_FAILED",
-      errorMessage: combined || "Failed to resume Claude session",
-    };
-  }
-
-  if (
     params.assistantError === "authentication_failed" ||
     params.apiErrorStatus === 401 ||
     lower.includes("authentication_failed") ||
@@ -602,6 +680,23 @@ function classifyClaudeError(params: {
     return {
       errorCode: "OVERLOADED",
       errorMessage: combined || "Claude service temporarily overloaded",
+    };
+  }
+
+  if (
+    params.attemptingResume &&
+    !params.hadOutput &&
+    (lower.includes("no conversation found") ||
+      lower.includes("session not found") ||
+      lower.includes("session_not_found") ||
+      lower.includes("could not resume") ||
+      lower.includes("invalid session") ||
+      lower.includes("invalid resume") ||
+      lower.includes("session does not exist"))
+  ) {
+    return {
+      errorCode: "RESUME_FAILED",
+      errorMessage: combined || "Failed to resume Claude session",
     };
   }
 
@@ -790,6 +885,8 @@ export class ClaudeCodeDriver implements ProviderDriver {
     const binaryPath = health.binaryPath;
     const binaryCommandName = path.basename(binaryPath);
 
+    const workspaceConnectionId =
+      params.workspaceConnectionId?.trim() || this.#workspaceConnectionId;
     let closed = false;
     let closingIntentionally = false;
     let unexpectedExitInfo: {
@@ -870,6 +967,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
         resolvedPath,
         ledgerMarker,
         sourceHome: this.#sourceHome,
+        capabilityProfile: params.capabilityProfile,
       });
 
       const startedAtMs = Date.now();
@@ -1007,6 +1105,10 @@ export class ClaudeCodeDriver implements ProviderDriver {
       });
     };
 
+    let sessionHasMcpServer = Boolean(
+      params.gatewayUrl && params.gatewayToken && params.gatewayToken.trim(),
+    );
+
     const canUseTool: CanUseTool = async (toolName, input, options) => {
       return evaluateClaudeCanUseTool({
         capabilityProfile: params.capabilityProfile,
@@ -1014,6 +1116,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
         toolName,
         input,
         options,
+        hasMcpServer: sessionHasMcpServer,
         requestInteraction,
       });
     };
@@ -1218,10 +1321,36 @@ export class ClaudeCodeDriver implements ProviderDriver {
             typeof msg.result === "string" && msg.result.length > 0
               ? msg.result
               : current.accumulatedText || undefined;
+          const rawUsage = asRecord(
+            (msg as unknown as Record<string, unknown>)["usage"],
+          );
+          const inputTokens =
+            typeof rawUsage["input_tokens"] === "number"
+              ? rawUsage["input_tokens"]
+              : null;
+          const outputTokens =
+            typeof rawUsage["output_tokens"] === "number"
+              ? rawUsage["output_tokens"]
+              : null;
+          const cachedInputTokens =
+            typeof rawUsage["cache_read_input_tokens"] === "number"
+              ? rawUsage["cache_read_input_tokens"]
+              : undefined;
           emit({
             type: "turn_completed",
             turnId: current.turnId,
             ...(finalText !== undefined ? { finalText } : {}),
+            ...(inputTokens !== null && outputTokens !== null
+              ? {
+                  usage: {
+                    inputTokens,
+                    outputTokens,
+                    ...(cachedInputTokens !== undefined
+                      ? { cachedInputTokens }
+                      : {}),
+                  },
+                }
+              : {}),
           });
         } else {
           const msgRec = msg as unknown as Record<string, unknown>;
@@ -1267,6 +1396,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
       const gwUrl = input.gatewayUrl ?? params.gatewayUrl;
       const gwToken = input.gatewayToken ?? params.gatewayToken;
       const hasMcpServer = Boolean(gwUrl && gwToken && gwToken.trim());
+      sessionHasMcpServer = hasMcpServer;
       const mcpServers: Record<string, McpServerConfig> | undefined = hasMcpServer
         ? {
             owneverything: {
@@ -1603,7 +1733,7 @@ export class ClaudeCodeDriver implements ProviderDriver {
         sessionId: params.sessionId,
         threadId: params.threadId,
         providerId: this.capabilities.id,
-        workspaceConnectionId: this.#workspaceConnectionId,
+        workspaceConnectionId,
         handle,
         gatewayToken: params.gatewayToken ?? null,
       });

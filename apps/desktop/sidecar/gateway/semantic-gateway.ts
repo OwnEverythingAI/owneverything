@@ -2788,7 +2788,10 @@ export class SemanticMcpGateway {
         }
       }
 
-      const pendingApprovalId = extractPendingApprovalId(toolResult);
+      const pendingApprovalId =
+        resolvedMeta.riskTier !== "read"
+          ? extractPendingApprovalId(toolResult)
+          : null;
       if (pendingApprovalId) {
         await this.#store.updateToolExecution({
           id: executionId,

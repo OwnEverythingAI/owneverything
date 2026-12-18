@@ -405,6 +405,7 @@ interface ActiveTurnEntry {
 export class ThreadHost {
   readonly #store: ThreadStore;
   readonly #appDataDir: string;
+  readonly #scratchBaseDir: string;
   readonly #drivers = new Map<string, ProviderDriver>();
   readonly #defaultProviderId: string;
   readonly #streamFlushMs: number;
@@ -432,6 +433,7 @@ export class ThreadHost {
   constructor(options: ThreadHostOptions) {
     this.#store = options.store;
     this.#appDataDir = path.resolve(options.appDataDir);
+    this.#scratchBaseDir = path.join(this.#appDataDir, "scratch");
     this.#streamFlushMs = options.streamFlushMs ?? DEFAULT_STREAM_FLUSH_MS;
     this.#clampCallerPolicy = options.clampCallerPolicy ?? false;
     this.#hooks = options.hooks ?? {};
@@ -581,9 +583,91 @@ export class ThreadHost {
     void this.#maybeCleanupArchivedThreadAttachments(entry.threadId);
   }
 
-  #resolveThreadAttachmentsDir(threadId: string): string {
+  #assertVerifiedScratchBase(createIfMissing: boolean): string | null {
+    if (!fs.existsSync(this.#scratchBaseDir)) {
+      if (!createIfMissing) return null;
+      fs.mkdirSync(this.#scratchBaseDir, { recursive: true, mode: 0o700 });
+    }
+    const baseStat = fs.lstatSync(this.#scratchBaseDir);
+    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Scratch root directory must be a non-symlink directory",
+      );
+    }
+    if (createIfMissing && process.platform !== "win32") {
+      try {
+        fs.chmodSync(this.#scratchBaseDir, 0o700);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+    return fs.realpathSync(this.#scratchBaseDir);
+  }
+
+  #assertVerifiedThreadAttachmentsDir(
+    threadId: string,
+    createIfMissing: boolean,
+  ): string | null {
     const safeThreadId = assertSafePathSegment(threadId, "threadId");
-    return path.join(this.#appDataDir, "scratch", safeThreadId, ".attachments");
+    const realScratchBase = this.#assertVerifiedScratchBase(createIfMissing);
+    if (!realScratchBase) return null;
+
+    const threadScratchDir = path.join(realScratchBase, safeThreadId);
+    if (!fs.existsSync(threadScratchDir)) {
+      if (!createIfMissing) return null;
+      fs.mkdirSync(threadScratchDir, { mode: 0o700 });
+    }
+    const threadStat = fs.lstatSync(threadScratchDir);
+    if (threadStat.isSymbolicLink() || !threadStat.isDirectory()) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Thread scratch directory must be a non-symlink directory",
+      );
+    }
+    const realThreadScratch = fs.realpathSync(threadScratchDir);
+    if (path.relative(realScratchBase, realThreadScratch) !== safeThreadId) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Thread scratch directory escapes scratch root",
+      );
+    }
+    if (createIfMissing && process.platform !== "win32") {
+      try {
+        fs.chmodSync(realThreadScratch, 0o700);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+
+    const attachmentsDir = path.join(realThreadScratch, ".attachments");
+    if (!fs.existsSync(attachmentsDir)) {
+      if (!createIfMissing) return null;
+      fs.mkdirSync(attachmentsDir, { mode: 0o700 });
+    }
+    const attStat = fs.lstatSync(attachmentsDir);
+    if (attStat.isSymbolicLink() || !attStat.isDirectory()) {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment root directory must be a non-symlink directory",
+      );
+    }
+    const realAttachments = fs.realpathSync(attachmentsDir);
+    if (path.relative(realThreadScratch, realAttachments) !== ".attachments") {
+      throw new SidecarRpcError(
+        "INVALID_ATTACHMENT",
+        "Attachment root directory escapes thread scratch directory",
+      );
+    }
+    if (createIfMissing && process.platform !== "win32") {
+      try {
+        fs.chmodSync(realAttachments, 0o700);
+      } catch {
+        // ignore if unsupported
+      }
+    }
+
+    return realAttachments;
   }
 
   #validateSubmittedAttachments(
@@ -597,8 +681,11 @@ export class ThreadHost {
         `Too many attachments (max ${MAX_ATTACHMENTS_PER_THREAD_TURN} per turn)`,
       );
     }
-    const attachmentsDir = this.#resolveThreadAttachmentsDir(threadId);
-    if (!fs.existsSync(attachmentsDir)) {
+    const attachmentsDir = this.#assertVerifiedThreadAttachmentsDir(
+      threadId,
+      false,
+    );
+    if (!attachmentsDir) {
       throw new SidecarRpcError(
         "INVALID_ATTACHMENT",
         "Thread attachments directory does not exist",
@@ -653,16 +740,13 @@ export class ThreadHost {
     threadId: string,
     protectedRealPaths: ReadonlySet<string>,
   ): Promise<void> {
-    const attachmentsDir = this.#resolveThreadAttachmentsDir(threadId);
-    if (!fs.existsSync(attachmentsDir)) return;
-    let dirStat: fs.Stats;
+    let realRoot: string | null;
     try {
-      dirStat = fs.lstatSync(attachmentsDir);
+      realRoot = this.#assertVerifiedThreadAttachmentsDir(threadId, false);
     } catch {
       return;
     }
-    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
-    const realRoot = fs.realpathSync(attachmentsDir);
+    if (!realRoot) return;
     const entries = fs.readdirSync(realRoot, { withFileTypes: true });
     let keptAny = false;
     for (const entry of entries) {
@@ -1361,7 +1445,7 @@ export class ThreadHost {
     const [candidates, bindings] = await Promise.all([
       this.#store.searchThreads({
         ...params,
-        limit: Math.min(50, Math.max(requestedLimit * 2, 25)),
+        limit: Math.min(200, Math.max(requestedLimit * 4, 50)),
       }),
       this.#store.listThreadWorkspaceBindings(),
     ]);
@@ -1476,25 +1560,14 @@ export class ThreadHost {
         );
       }
 
-      const safeThreadId = assertSafePathSegment(params.threadId, "threadId");
-      const threadScratchDir = path.join(this.#appDataDir, "scratch", safeThreadId);
-      const attachmentsDir = path.join(threadScratchDir, ".attachments");
-      fs.mkdirSync(threadScratchDir, { recursive: true, mode: 0o700 });
-      fs.mkdirSync(attachmentsDir, { recursive: true, mode: 0o700 });
-      if (process.platform !== "win32") {
-        try {
-          fs.chmodSync(threadScratchDir, 0o700);
-          fs.chmodSync(attachmentsDir, 0o700);
-        } catch {
-          // ignore if unsupported
-        }
-      }
-
-      const dirStat = fs.lstatSync(attachmentsDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      const attachmentsDir = this.#assertVerifiedThreadAttachmentsDir(
+        params.threadId,
+        true,
+      );
+      if (!attachmentsDir) {
         throw new SidecarRpcError(
           "INVALID_ATTACHMENT",
-          "Attachment root directory must be a non-symlink directory",
+          "Failed to initialize thread attachments directory",
         );
       }
 
@@ -1502,6 +1575,13 @@ export class ThreadHost {
       const safeName = sanitizeAttachmentFilename(params.name, mimeType);
       const targetPath = path.join(attachmentsDir, `${attId}-${safeName}`);
       fs.writeFileSync(targetPath, decoded, { mode: 0o600, flag: "wx" });
+      const targetStat = fs.lstatSync(targetPath);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        throw new SidecarRpcError(
+          "INVALID_ATTACHMENT",
+          "Attachment file must be a regular non-symlink file",
+        );
+      }
       if (process.platform !== "win32") {
         try {
           fs.chmodSync(targetPath, 0o600);
@@ -1543,18 +1623,13 @@ export class ThreadHost {
         params.attachmentId,
         "attachmentId",
       );
-      const attachmentsDir = this.#resolveThreadAttachmentsDir(params.threadId);
-      if (!fs.existsSync(attachmentsDir)) {
+      const realRoot = this.#assertVerifiedThreadAttachmentsDir(
+        params.threadId,
+        false,
+      );
+      if (!realRoot) {
         return { ok: true as const };
       }
-      const dirStat = fs.lstatSync(attachmentsDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        throw new SidecarRpcError(
-          "INVALID_ATTACHMENT",
-          "Attachment root directory must be a non-symlink directory",
-        );
-      }
-      const realRoot = fs.realpathSync(attachmentsDir);
       const entries = fs.readdirSync(realRoot, { withFileTypes: true });
       for (const entry of entries) {
         if (
@@ -1581,6 +1656,7 @@ export class ThreadHost {
     readonly viaTool: string;
     readonly riskTier: RiskTier | string;
     readonly inputSummary: Record<string, unknown>;
+    readonly expectedVersion?: number | undefined;
   }): Promise<{ readonly interaction: ThreadInteraction }> {
     return this.#enqueueThread(params.threadId, async () => {
       const snap = await this.#store.getThreadSnapshot(params.threadId);
@@ -1609,6 +1685,9 @@ export class ThreadHost {
           riskTier: params.riskTier,
           inputSummary: params.inputSummary,
           sourceTurnId: params.sourceTurnId,
+          ...(params.expectedVersion !== undefined
+            ? { expectedVersion: params.expectedVersion }
+            : {}),
         },
         transitionTurnToWaiting: false,
       });
@@ -2357,25 +2436,27 @@ export class ThreadHost {
       await this.#store.upsertProviderSession(sessionRecord);
 
       try {
+        const startParams = {
+          sessionId,
+          threadId: params.thread.id,
+          workspaceConnectionId: params.thread.workspaceConnectionId,
+          remoteSessionId: remoteIdToTry,
+          ...(historySummary ? { fallbackHistorySummary: historySummary } : {}),
+          capabilityProfile: params.capabilityProfile,
+          environmentKind: params.thread.environmentKind,
+          cwd: desiredCwd,
+          model: params.model,
+          effort: params.effort,
+          gatewayUrl,
+          gatewayToken,
+          appDataDir: this.#appDataDir,
+          resolvedPath: this.#resolvedPath,
+          ...(this.#providerOverrides[params.providerId] !== undefined
+            ? { overridePath: this.#providerOverrides[params.providerId]! }
+            : {}),
+        };
         const handle = await params.driver.startOrResumeSession(
-          {
-            sessionId,
-            threadId: params.thread.id,
-            remoteSessionId: remoteIdToTry,
-            ...(historySummary ? { fallbackHistorySummary: historySummary } : {}),
-            capabilityProfile: params.capabilityProfile,
-            environmentKind: params.thread.environmentKind,
-            cwd: desiredCwd,
-            model: params.model,
-            effort: params.effort,
-            gatewayUrl,
-            gatewayToken,
-            appDataDir: this.#appDataDir,
-            resolvedPath: this.#resolvedPath,
-            ...(this.#providerOverrides[params.providerId] !== undefined
-              ? { overridePath: this.#providerOverrides[params.providerId]! }
-              : {}),
-          },
+          startParams,
           (event) => {
             void this.#enqueueThread(params.thread.id, () =>
               this.#handleDriverEvent(params.thread.id, sessionId, event),
@@ -3063,6 +3144,7 @@ export class ThreadHost {
       await this.#assertThreadPrincipalAccess(params.threadId);
       const res = await this.#store.cancelQueuedInput(params);
       this.#emitThreadEvent(res.event);
+      await this.#maybeCleanupArchivedThreadAttachments(params.threadId);
       return { ok: true as const };
     });
   }

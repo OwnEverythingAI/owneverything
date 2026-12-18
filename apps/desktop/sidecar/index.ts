@@ -1,3 +1,7 @@
+import type {
+  WorkspaceApproval,
+  WorkspaceApprovalPage,
+} from "@owneverything/contracts";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import readline from "node:readline";
@@ -16,6 +20,7 @@ import { type CliCommandOverrideMap, PairedRunner } from "./runner.ts";
 import { ThreadStore } from "./store/thread-store.ts";
 import { ThreadHost } from "./thread-host.ts";
 import {
+  type ApprovalWithWorkspace,
   DESKTOP_CLI_PRESETS,
   type DesktopCliPreset,
   type PairedWorkspaceConfig,
@@ -352,16 +357,35 @@ async function main(): Promise<void> {
               },
               async onPendingApprovalCreated(ev) {
                 if (!threadHost) return;
+                const client = connectionRegistry?.getClient(
+                  ev.workspaceConnectionId,
+                );
+                const approval = client
+                  ? await client
+                      .callAction<WorkspaceApproval>("workspace.approval.get", {
+                        id: ev.approvalId,
+                      })
+                      .catch(() => null)
+                  : null;
+                const approvalInputSummary =
+                  approval?.input &&
+                  typeof approval.input === "object" &&
+                  !Array.isArray(approval.input)
+                    ? (approval.input as Record<string, unknown>)
+                    : ev.inputSummary;
                 await threadHost.attachWorkspaceApprovalLink({
                   threadId: ev.threadId,
                   sourceTurnId: ev.turnId,
                   workspaceConnectionId: ev.workspaceConnectionId,
                   workspaceName: ev.workspaceName,
                   approvalId: ev.approvalId,
-                  canonicalAction: ev.canonicalAction,
+                  canonicalAction: approval?.action ?? ev.canonicalAction,
                   viaTool: ev.viaTool,
-                  riskTier: ev.riskTier,
-                  inputSummary: ev.inputSummary,
+                  riskTier: approval?.riskTier ?? ev.riskTier,
+                  inputSummary: approvalInputSummary,
+                  ...(typeof approval?.version === "number"
+                    ? { expectedVersion: approval.version }
+                    : {}),
                 });
               },
               onDiagnostic(message) {
@@ -1083,7 +1107,65 @@ async function main(): Promise<void> {
         }
         case "list_approvals": {
           const c = cmd as Extract<SidecarCommand, { method: "list_approvals" }>;
-          const result = await runner.listApprovals(c.params.workspaceId);
+          const targetWsId = c.params?.workspaceId;
+          let result: ApprovalWithWorkspace[];
+          if (
+            targetWsId &&
+            (targetWsId === "local" || !knownWorkspaceIds.has(targetWsId))
+          ) {
+            const conn = connectionRegistry?.getConnection(targetWsId);
+            const client = connectionRegistry?.getClient(targetWsId);
+            if (!conn || conn.status !== "connected" || !client) {
+              result = [];
+            } else {
+              const page = await client.callAction<WorkspaceApprovalPage>(
+                "workspace.approval.list",
+                { status: "pending", limit: 50 },
+              );
+              result = page.rows.map((approval) => ({
+                workspaceId: conn.id,
+                workspaceName: conn.name || "Local Mode",
+                approval,
+              }));
+            }
+          } else if (targetWsId) {
+            result = await runner.listApprovals(targetWsId);
+          } else {
+            const pairedApprovals = await runner.listApprovals();
+            const extraApprovals: ApprovalWithWorkspace[] = [];
+            if (connectionRegistry) {
+              for (const conn of connectionRegistry.listConnections()) {
+                if (
+                  knownWorkspaceIds.has(conn.id) ||
+                  conn.status !== "connected"
+                ) {
+                  continue;
+                }
+                const client = connectionRegistry.getClient(conn.id);
+                if (!client) continue;
+                try {
+                  const page = await client.callAction<WorkspaceApprovalPage>(
+                    "workspace.approval.list",
+                    { status: "pending", limit: 50 },
+                  );
+                  for (const approval of page.rows) {
+                    extraApprovals.push({
+                      workspaceId: conn.id,
+                      workspaceName: conn.name || "Local Mode",
+                      approval,
+                    });
+                  }
+                } catch (err) {
+                  logDiagnostic(
+                    `Local/registry approval list failed for ${conn.id}: ${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                  );
+                }
+              }
+            }
+            result = [...extraApprovals, ...pairedApprovals];
+          }
           emit({ type: "response", id: cmdId, ok: true, result });
           break;
         }
@@ -1100,6 +1182,17 @@ async function main(): Promise<void> {
                 `Workspace connection '${c.params.workspaceId}' is not connected`,
               );
             }
+            let expectedVersion = c.params.expectedVersion;
+            if (expectedVersion === undefined) {
+              const current = await client
+                .callAction<WorkspaceApproval>("workspace.approval.get", {
+                  id: c.params.approvalId,
+                })
+                .catch(() => null);
+              if (typeof current?.version === "number") {
+                expectedVersion = current.version;
+              }
+            }
             const action =
               c.params.decision === "approve"
                 ? "workspace.approval.approve"
@@ -1108,8 +1201,8 @@ async function main(): Promise<void> {
               action,
               {
                 id: c.params.approvalId,
-                ...(c.params.expectedVersion !== undefined
-                  ? { expectedVersion: c.params.expectedVersion }
+                ...(expectedVersion !== undefined
+                  ? { expectedVersion }
                   : {}),
                 ...(c.params.note ? { note: c.params.note } : {}),
               },

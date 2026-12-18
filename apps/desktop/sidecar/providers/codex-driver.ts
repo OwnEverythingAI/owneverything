@@ -424,12 +424,13 @@ export function prepareHostReadAttachments(
     const buf = fs.readFileSync(realFile);
     if (TEXT_ATTACHMENT_MIMES.has(mimeType)) {
       const truncated = buf.length > MAX_HOST_INLINE_TEXT_BYTES;
-      const body = (
+      const rawBody = (
         truncated ? buf.subarray(0, MAX_HOST_INLINE_TEXT_BYTES) : buf
       ).toString("utf8");
+      const safeBody = rawBody.replace(/<\/attached_file/gi, "<\\/attached_file");
       const suffix = truncated ? "\n...[truncated to 64 KiB]" : "";
       inlinedTextBlocks.push(
-        `<attached_file name="${escapeXmlAttr(att.name)}" mimeType="${escapeXmlAttr(mimeType)}">\n${body}${suffix}\n</attached_file>`,
+        `<attached_file name="${escapeXmlAttr(att.name)}" mimeType="${escapeXmlAttr(mimeType)}">\n${safeBody}${suffix}\n</attached_file>`,
       );
     } else if (IMAGE_ATTACHMENT_MIMES.has(mimeType)) {
       binaryAttachments.push({
@@ -2152,7 +2153,8 @@ export class CodexDriver implements ProviderDriver {
           sessionId: params.sessionId,
           threadId: params.threadId,
           providerId: this.capabilities.id,
-          workspaceConnectionId: this.#workspaceConnectionId,
+          workspaceConnectionId:
+            params.workspaceConnectionId?.trim() || this.#workspaceConnectionId,
           handle,
           gatewayToken: params.gatewayToken ?? null,
           childProcess: child.pid

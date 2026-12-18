@@ -1573,4 +1573,209 @@ describe("cockpitStore", () => {
       store._disposeTimers();
     }
   });
+
+  it("drops stale searchThreads responses on workspace switch/revocation, forwards approval expectedVersion from state.approvals, clears persisted draft on send/enqueue, and tracks snapshotLoadedByThread", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const resolveCalls: Array<{
+      workspaceId: string;
+      approvalId: string;
+      decision: string;
+      expectedVersion?: number;
+    }> = [];
+
+    let resolveSlowSearch!: (value: { results: ThreadSearchHit[] }) => void;
+    const thPre = makeThread({
+      id: "th_pre",
+      workspaceConnectionId: "ws_north",
+      title: "Pre-snapshot thread",
+    });
+
+    const store = createCockpitStore(
+      makeMockTransport(
+        async (method, params) => {
+          rpcCalls.push({ method, params });
+          if (method === "thread.search" && params["query"] === "secret") {
+            return new Promise((resolve) => {
+              resolveSlowSearch = resolve;
+            });
+          }
+          if (method === "thread.search") {
+            return { results: [] };
+          }
+          if (method === "thread.list") {
+            return { threads: [thPre] };
+          }
+          if (method === "thread.subscribe") {
+            return {
+              subscriptionId: "sub_pre",
+              snapshot: makeSnapshot(thPre, 1),
+              events: [],
+              gapDetected: false,
+            } satisfies ThreadSubscribeResult;
+          }
+          if (method === "thread.sendTurn") {
+            return {
+              turn: {
+                id: "turn_s1",
+                threadId: String(params["threadId"]),
+                providerSessionId: null,
+                turnSeq: 2,
+                status: "running",
+                principalKind: "owner",
+                triggerKind: "user",
+                errorCode: null,
+                errorMessage: null,
+                rateLimitResetAt: null,
+                startedAt: "2026-12-18T00:00:00.000Z",
+                finishedAt: null,
+              },
+              userMessage: {
+                id: "msg_s1",
+                threadId: String(params["threadId"]),
+                turnId: "turn_s1",
+                role: "user",
+                content: { text: String(params["text"]) },
+                attachments: [],
+                blobPath: null,
+                seq: 2,
+                finalized: true,
+                createdAt: "2026-12-18T00:00:00.000Z",
+                updatedAt: "2026-12-18T00:00:00.000Z",
+              },
+            };
+          }
+          if (method === "thread.enqueueFollowUp") {
+            return {
+              queuedInput: {
+                id: "qi_s1",
+                threadId: String(params["threadId"]),
+                position: 0,
+                text: String(params["text"]),
+                attachments: [],
+                modelOverride: null,
+                status: "queued",
+                createdAt: "2026-12-18T00:00:00.000Z",
+                updatedAt: "2026-12-18T00:00:00.000Z",
+              },
+            };
+          }
+          if (method === "connection.list") return { connections: [] };
+          return {};
+        },
+        {
+          listApprovals: async () => [
+            {
+              workspaceId: "ws_north",
+              workspaceName: "Northstar",
+              approval: {
+                id: "apr_sync_1",
+                version: 9,
+                status: "pending",
+                action: "crm.update",
+                riskTier: "external_effect",
+                stepTitle: "Update deal",
+                createdAt: "2026-12-18T00:00:00.000Z",
+                updatedAt: "2026-12-18T00:00:00.000Z",
+              } as never,
+            },
+          ],
+          resolveApproval: async (params) => {
+            resolveCalls.push(params);
+            return { ok: true };
+          },
+        },
+      ),
+      { draftDebounceMs: 60 },
+    );
+
+    try {
+      // 1. Stale in-flight search dropped on workspace switch.
+      const pendingSearch = store.searchThreads("secret");
+      await store.selectWorkspace("ws_other");
+      resolveSlowSearch({
+        results: [
+          {
+            thread: thPre,
+            matchKind: "title",
+            snippet: "Secret hit from old workspace",
+          },
+        ],
+      });
+      const dropped = await pendingSearch;
+      assert.deepEqual(dropped, []);
+      assert.equal(store.getSnapshot().searchResults.length, 0);
+      assert.equal(store.getSnapshot().searchQuery, "");
+
+      // Clear search on principal_revoked as well.
+      await store.searchThreads("anything");
+      store._injectStreamEventForTest({
+        type: "subscription_reset",
+        reason: "principal_revoked",
+        threadId: "th_rev",
+        subscriptionId: "sub_rev",
+      });
+      assert.equal(store.getSnapshot().searchQuery, "");
+
+      // 2. snapshotLoadedByThread is false after thread.list and true only after snapshot applies.
+      await store.refreshThreads("ws_north");
+      assert.equal(store.getSnapshot().snapshotLoadedByThread["th_pre"], undefined);
+      await store.subscribeThread("th_pre");
+      assert.equal(store.getSnapshot().snapshotLoadedByThread["th_pre"], true);
+
+      // 3. sendTurn and enqueueFollowUp clear persisted draft via thread.setDraft(..., "").
+      store.setDraft("th_pre", "Draft to send");
+      await store.sendTurn({ threadId: "th_pre", text: "Draft to send" });
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setDraft" &&
+            c.params["threadId"] === "th_pre" &&
+            c.params["draftText"] === "",
+        ),
+      );
+
+      rpcCalls.length = 0;
+      store.setDraft("th_pre", "Queued draft");
+      await store.enqueueFollowUp({ threadId: "th_pre", text: "Queued draft" });
+      assert.ok(
+        rpcCalls.some(
+          (c) =>
+            c.method === "thread.setDraft" &&
+            c.params["threadId"] === "th_pre" &&
+            c.params["draftText"] === "",
+        ),
+      );
+
+      // 4. workspace_approval_link forwards expectedVersion from state.approvals when omitted in payload.
+      await store.refreshOperationalLists("ws_north");
+      store._applySnapshotForTest({
+        ...makeSnapshot(thPre, 1),
+        interactions: [
+          {
+            id: "ix_apr_sync",
+            threadId: "th_pre",
+            turnId: "turn_1",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Update deal",
+            payload: {
+              workspaceId: "ws_north",
+              approvalId: "apr_sync_1",
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+      await store.resolveInteraction({
+        threadId: "th_pre",
+        interactionId: "ix_apr_sync",
+        decision: "approve",
+      });
+      assert.equal(resolveCalls[0]?.expectedVersion, 9);
+    } finally {
+      store._disposeTimers();
+    }
+  });
 });

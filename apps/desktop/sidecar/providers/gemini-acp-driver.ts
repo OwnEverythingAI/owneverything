@@ -1535,7 +1535,8 @@ export class GeminiAcpDriver implements ProviderDriver {
           sessionId: params.sessionId,
           threadId: params.threadId,
           providerId: this.capabilities.id,
-          workspaceConnectionId: this.#workspaceConnectionId,
+          workspaceConnectionId:
+            params.workspaceConnectionId?.trim() || this.#workspaceConnectionId,
           handle,
           gatewayToken: params.gatewayToken ?? null,
           childProcess: child.pid

@@ -106,6 +106,7 @@ export interface DriverInteractionResolution {
 export interface StartDriverSessionParams {
   readonly sessionId: string;
   readonly threadId: string;
+  readonly workspaceConnectionId?: string | null;
   readonly remoteSessionId?: string | null;
   readonly fallbackHistorySummary?: string | null;
   readonly capabilityProfile: CapabilityProfile;
@@ -152,6 +153,11 @@ export type DriverSessionEvent =
       readonly type: "turn_completed";
       readonly turnId: string;
       readonly finalText?: string;
+      readonly usage?: {
+        readonly inputTokens: number;
+        readonly outputTokens: number;
+        readonly cachedInputTokens?: number;
+      };
     }
   | {
       readonly type: "turn_interrupted";

@@ -150,6 +150,7 @@ export interface CockpitState {
     Record<string, readonly ProviderSession[]>
   >;
   readonly viewStateByThread: Readonly<Record<string, ThreadViewState>>;
+  readonly snapshotLoadedByThread: Readonly<Record<string, boolean>>;
   readonly lastSeqByThread: Readonly<Record<string, number>>;
   readonly unreadCutoffSeqByThread: Readonly<Record<string, number | null>>;
   readonly stagedAttachmentsByThread: Readonly<
@@ -275,6 +276,7 @@ function createInitialState(): CockpitState {
     toolExecutionsByThread: {},
     providerSessionsByThread: {},
     viewStateByThread: {},
+    snapshotLoadedByThread: {},
     lastSeqByThread: {},
     unreadCutoffSeqByThread: {},
     stagedAttachmentsByThread: {},
@@ -431,6 +433,7 @@ export function createCockpitStore(
   const pendingDraftValues = new Map<string, string>();
   const pendingScrollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingScrollValues = new Map<string, number>();
+  let searchRequestSeq = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -485,6 +488,13 @@ export function createCockpitStore(
             }
           : {}),
       }));
+      if (
+        errorCode === "PRINCIPAL_MISMATCH" ||
+        errorCode === "UNAUTHENTICATED" ||
+        message.toLowerCase().includes("auth_error")
+      ) {
+        actions.clearSearch();
+      }
       if (errorCode === "PRINCIPAL_MISMATCH") {
         actions.showToast(
           "Thread belongs to a different workspace principal (PRINCIPAL_MISMATCH)",
@@ -633,6 +643,10 @@ export function createCockpitStore(
       viewStateByThread: {
         ...prev.viewStateByThread,
         [tid]: snapshot.viewState,
+      },
+      snapshotLoadedByThread: {
+        ...prev.snapshotLoadedByThread,
+        [tid]: true,
       },
       lastSeqByThread: {
         ...prev.lastSeqByThread,
@@ -1071,7 +1085,9 @@ export function createCockpitStore(
             }
           : {}),
       }));
-      if (!isRevoked) {
+      if (isRevoked) {
+        actions.clearSearch();
+      } else {
         void actions.subscribeThread(threadId).catch(() => {
           // Subscription errors are recorded in operationsByKey.
         });
@@ -1162,9 +1178,17 @@ export function createCockpitStore(
     },
 
     applySyncStateEvent(ev: WorkspaceSyncStateEvent) {
+      let authRevoked = false;
       setState((prev) => {
         const ws = prev.workspacesById[ev.workspaceId];
         if (!ws) return prev;
+        if (
+          !ev.connected &&
+          ev.lastError &&
+          /revok|unauthoriz|auth_error|auth_required|401/i.test(ev.lastError)
+        ) {
+          authRevoked = true;
+        }
         return {
           ...prev,
           workspacesById: {
@@ -1178,6 +1202,9 @@ export function createCockpitStore(
           },
         };
       });
+      if (authRevoked) {
+        actions.clearSearch();
+      }
     },
 
     async initialize(): Promise<void> {
@@ -1323,6 +1350,13 @@ export function createCockpitStore(
             localStatus,
           };
         });
+        if (
+          connRes.connections.some(
+            (c) => c.status === "revoked" || c.status === "auth_required",
+          )
+        ) {
+          actions.clearSearch();
+        }
       });
     },
 
@@ -1371,6 +1405,13 @@ export function createCockpitStore(
             localStatus,
           };
         });
+        if (
+          connRes.connections.some(
+            (c) => c.status === "revoked" || c.status === "auth_required",
+          )
+        ) {
+          actions.clearSearch();
+        }
       });
     },
 
@@ -1563,6 +1604,7 @@ export function createCockpitStore(
         void actions.flushDraft(prevThreadId);
         void actions.flushScrollOffset(prevThreadId);
       }
+      actions.clearSearch();
       setState((prev) => ({
         ...prev,
         activeWorkspaceId: workspaceId,
@@ -1583,6 +1625,7 @@ export function createCockpitStore(
       query: string,
       workspaceConnectionId?: string,
     ): Promise<readonly ThreadSearchHit[]> {
+      const reqSeq = ++searchRequestSeq;
       setState((prev) => ({
         ...prev,
         searchQuery: query,
@@ -1602,21 +1645,33 @@ export function createCockpitStore(
           ...(workspaceConnectionId ? { workspaceConnectionId } : {}),
           limit: 25,
         });
+        if (reqSeq !== searchRequestSeq) {
+          return [];
+        }
         const results = res.results ?? [];
-        setState((prev) => ({
-          ...prev,
-          searchResults: results,
-        }));
+        setState((prev) => {
+          if (reqSeq !== searchRequestSeq) return prev;
+          return {
+            ...prev,
+            searchResults: results,
+          };
+        });
         return results;
       });
     },
 
     clearSearch() {
-      setState((prev) => ({
-        ...prev,
-        searchQuery: "",
-        searchResults: [],
-      }));
+      searchRequestSeq += 1;
+      setState((prev) => {
+        if (prev.searchQuery === "" && prev.searchResults.length === 0) {
+          return prev;
+        }
+        return {
+          ...prev,
+          searchQuery: "",
+          searchResults: [],
+        };
+      });
     },
 
     async jumpToSearchHit(hit: ThreadSearchHit): Promise<void> {
@@ -1928,6 +1983,12 @@ export function createCockpitStore(
             },
           );
           // Clear draft, unread divider, and staged attachments once accepted.
+          const postTimer = pendingDraftTimers.get(params.threadId);
+          if (postTimer !== undefined) {
+            clearTimeout(postTimer);
+            pendingDraftTimers.delete(params.threadId);
+          }
+          pendingDraftValues.delete(params.threadId);
           setState((prev) => {
             const vs = prev.viewStateByThread[params.threadId];
             const nextVs = vs
@@ -1953,6 +2014,14 @@ export function createCockpitStore(
                 : {}),
             };
           });
+          if (transport.isTauri()) {
+            await transport
+              .threadRpc("thread.setDraft", {
+                threadId: params.threadId,
+                draftText: "",
+              })
+              .catch(() => {});
+          }
           return res;
         },
         { threadId: params.threadId },
@@ -1998,20 +2067,48 @@ export function createCockpitStore(
                 : {}),
             },
           );
-          setState((prev) => ({
-            ...prev,
-            stagedAttachmentsByThread: {
-              ...prev.stagedAttachmentsByThread,
-              [params.threadId]: [],
-            },
-            queuedInputsByThread: {
-              ...prev.queuedInputsByThread,
-              [params.threadId]: upsertById(
-                prev.queuedInputsByThread[params.threadId] ?? [],
-                res.queuedInput,
-              ).sort((a, b) => a.position - b.position),
-            },
-          }));
+          const postTimer = pendingDraftTimers.get(params.threadId);
+          if (postTimer !== undefined) {
+            clearTimeout(postTimer);
+            pendingDraftTimers.delete(params.threadId);
+          }
+          pendingDraftValues.delete(params.threadId);
+          setState((prev) => {
+            const vs = prev.viewStateByThread[params.threadId];
+            const nextVs = vs
+              ? { ...vs, draftText: "", updatedAt: new Date().toISOString() }
+              : prev.viewStateByThread[params.threadId];
+            return {
+              ...prev,
+              stagedAttachmentsByThread: {
+                ...prev.stagedAttachmentsByThread,
+                [params.threadId]: [],
+              },
+              queuedInputsByThread: {
+                ...prev.queuedInputsByThread,
+                [params.threadId]: upsertById(
+                  prev.queuedInputsByThread[params.threadId] ?? [],
+                  res.queuedInput,
+                ).sort((a, b) => a.position - b.position),
+              },
+              ...(nextVs
+                ? {
+                    viewStateByThread: {
+                      ...prev.viewStateByThread,
+                      [params.threadId]: nextVs,
+                    },
+                  }
+                : {}),
+            };
+          });
+          if (transport.isTauri()) {
+            await transport
+              .threadRpc("thread.setDraft", {
+                threadId: params.threadId,
+                draftText: "",
+              })
+              .catch(() => {});
+          }
           return res.queuedInput;
         },
         { threadId: params.threadId },
@@ -2221,12 +2318,26 @@ export function createCockpitStore(
               );
             }
             const matchingApproval = state.approvals.find(
-              (item) => item.approval.id === approvalId,
+              (item) =>
+                item.workspaceId === workspaceId &&
+                item.approval.id === approvalId,
             );
-            const expectedVersion =
-              typeof payload["expectedVersion"] === "number"
+            let expectedVersion =
+              typeof payload["expectedVersion"] === "number" &&
+              Number.isFinite(payload["expectedVersion"])
                 ? payload["expectedVersion"]
                 : matchingApproval?.approval.version;
+            if (expectedVersion === undefined && transport.isTauri()) {
+              const fetched = await transport
+                .listApprovals(workspaceId !== "local" ? workspaceId : undefined)
+                .catch(() => [] as ApprovalWithWorkspace[]);
+              const fetchedMatch = fetched.find(
+                (item) =>
+                  item.workspaceId === workspaceId &&
+                  item.approval.id === approvalId,
+              );
+              expectedVersion = fetchedMatch?.approval.version;
+            }
 
             await transport.resolveApproval({
               workspaceId,
@@ -2490,6 +2601,7 @@ export function createCockpitStore(
     },
 
     async unpairWorkspace(workspaceId: string): Promise<void> {
+      actions.clearSearch();
       await runOperation(`unpair:${workspaceId}`, async () => {
         await transport.unpairWorkspace(workspaceId);
         await actions.refreshConnections();

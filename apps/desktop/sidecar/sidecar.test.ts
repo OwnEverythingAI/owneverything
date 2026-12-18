@@ -2562,10 +2562,118 @@ setTimeout(() => {
     }
   });
 
-  it("handles Phase 3 RPCs (thread.setViewState, thread.search, thread.attachment.save/delete, provider.usage, and Local Mode resolve_approval)", async () => {
+  it("handles Phase 3 RPCs (thread.setViewState, thread.search, thread.attachment.save/delete, provider.usage, and Local Mode list/resolve_approval)", async () => {
     const appDataDir = makeTempDir("oe-sidecar-p3-");
     const sockets = new Set<Socket>();
-    const approvalCalls: Array<{ action: string; id: string; idempotencyKey?: string }> = [];
+    const callsLogPath = path.join(appDataDir, "local-calls.json");
+    const localMigratePath = path.join(appDataDir, "mock-local-migrate.mjs");
+    const localServerPath = path.join(appDataDir, "mock-local-server.mjs");
+
+    fs.writeFileSync(localMigratePath, "process.exit(0);\n");
+    fs.writeFileSync(
+      localServerPath,
+      `
+import fs from "node:fs";
+import http from "node:http";
+
+const callsLogPath = ${JSON.stringify(callsLogPath)};
+const calls = [];
+const recordCall = (c) => {
+  calls.push(c);
+  fs.writeFileSync(callsLogPath, JSON.stringify(calls));
+};
+
+const server = http.createServer(async (req, res) => {
+  if (req.url === "/api/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", mode: "local" }));
+    return;
+  }
+  const chunks = [];
+  for await (const c of req) {
+    chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  }
+  const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  if (req.url === "/api/actions") {
+    if (body.action === "workspace.member.list" || body.action === "workspace.member.whoami") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ result: [{ id: "local-owner", name: "Owner", role: "owner" }] }));
+      return;
+    }
+    if (body.action === "workspace.approval.list") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        result: {
+          rows: [
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              agentId: "agent-local",
+              runId: null,
+              action: "crm.deal.update",
+              riskTier: "internal_write",
+              input: { id: "d-local" },
+              reason: "Needs approval",
+              status: "pending",
+              version: 3,
+              requestedAt: new Date().toISOString(),
+              resolvedBy: null,
+              resolvedAt: null,
+              resolutionNote: null,
+              executionReceiptKey: null,
+            },
+          ],
+          next: null,
+        },
+      }));
+      return;
+    }
+    if (body.action === "workspace.approval.get") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        result: {
+          id: String(body.input?.id ?? ""),
+          agentId: "agent-local",
+          runId: null,
+          action: "crm.deal.update",
+          riskTier: "internal_write",
+          input: { id: "d-local" },
+          reason: "Needs approval",
+          status: "pending",
+          version: 3,
+          requestedAt: new Date().toISOString(),
+          resolvedBy: null,
+          resolvedAt: null,
+          resolutionNote: null,
+          executionReceiptKey: null,
+        },
+      }));
+      return;
+    }
+    if (body.action === "workspace.approval.approve" || body.action === "workspace.approval.reject") {
+      recordCall({
+        action: body.action,
+        id: String(body.input?.id ?? ""),
+        expectedVersion: body.input?.expectedVersion,
+        idempotencyKey: body.idempotencyKey,
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        result: {
+          id: String(body.input?.id ?? ""),
+          status: "approved",
+          version: 4,
+        },
+      }));
+      return;
+    }
+  }
+  res.writeHead(404);
+  res.end();
+});
+server.listen(Number(process.env.PORT), process.env.HOST);
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+    );
 
     const mockServer = http.createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -2574,42 +2682,20 @@ setTimeout(() => {
       }
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as {
         action?: string;
-        input?: Record<string, unknown>;
-        idempotencyKey?: string;
       };
-      if (req.url === "/api/actions") {
-        if (body.action === "workspace.member.list") {
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              result: [{ id: "local-owner", name: "Owner", role: "owner" }],
-            }),
-          );
-          return;
-        }
-        if (
-          body.action === "workspace.approval.approve" ||
-          body.action === "workspace.approval.reject"
-        ) {
-          approvalCalls.push({
-            action: body.action,
-            id: String(body.input?.["id"] ?? ""),
-            ...(typeof body.idempotencyKey === "string"
-              ? { idempotencyKey: body.idempotencyKey }
-              : {}),
-          });
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(
-            JSON.stringify({
-              result: {
-                id: String(body.input?.["id"] ?? ""),
-                status: "approved",
-                version: 2,
-              },
-            }),
-          );
-          return;
-        }
+      if (req.url === "/api/actions" && body.action === "workspace.member.list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            result: [{ id: "paired-owner", name: "Paired", role: "owner" }],
+          }),
+        );
+        return;
+      }
+      if (req.url === "/api/actions" && body.action === "workspace.approval.list") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: { rows: [], next: null } }));
+        return;
       }
       res.writeHead(404);
       res.end();
@@ -2624,7 +2710,12 @@ setTimeout(() => {
     const sidecarEntry = path.resolve(import.meta.dirname, "index.ts");
     const child = spawn(process.execPath, [sidecarEntry], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, OWNEVERYTHING_ENABLE_FAKE_DRIVER: "1" },
+      env: {
+        ...process.env,
+        OWNEVERYTHING_ENABLE_FAKE_DRIVER: "1",
+        OWNEVERYTHING_LOCAL_MIGRATE_ENTRY: localMigratePath,
+        OWNEVERYTHING_LOCAL_SERVER_ENTRY: localServerPath,
+      },
     });
 
     const messages: Array<Record<string, unknown>> = [];
@@ -2663,7 +2754,17 @@ setTimeout(() => {
       });
       assert.equal(init["ok"], true);
 
-      // Register connected local workspace via store/connection seed in DB
+      const startedLocal = await sendRpc("slw-1", "start_local_workspace", {
+        databaseUrl: "postgres://local:local@127.0.0.1:5432/local",
+        authSecret: "super-secret-local-auth-token-at-least-32-chars",
+        agentEncryptionKey: Buffer.alloc(32, 3).toString("base64"),
+        localCredentials: {
+          installationId: "inst-local",
+          personalToken: "oe_local_tok_1",
+        },
+      });
+      assert.equal(startedLocal["ok"], true);
+
       const syncLocal = await sendRpc("c-sync", "connection.list", {});
       assert.equal(syncLocal["ok"], true);
 
@@ -2690,24 +2791,24 @@ setTimeout(() => {
         "codex",
       );
 
-      // Connect a workspace via sync_workspaces so connectionRegistry is connected
+      // Also connect a paired workspace
       const pairedFallback = await sendRpc("ws-add", "sync_workspaces", {
         workspaces: [
           {
-            id: "local-test-conn",
-            name: "Local Test",
+            id: "paired-test-conn",
+            name: "Paired Test",
             baseUrl: `http://127.0.0.1:${port}`,
-            token: "oe_user_local_fallback",
+            token: "oe_user_paired_fallback",
           },
         ],
         grantedFolders: [],
       });
       assert.equal(pairedFallback["ok"], true);
 
-      // Create thread & test thread.setViewState + thread.search + thread.attachment.save/delete
+      // Create thread on local & test thread.setViewState + thread.search + thread.attachment.save/delete
       const created = await sendRpc("th-c", "thread.create", {
         title: "Phase3 Sidecar Integration Needle",
-        workspaceConnectionId: "local-test-conn",
+        workspaceConnectionId: "local",
       });
       assert.equal(created["ok"], true);
       const threadId = (created["result"] as { thread: { id: string } }).thread.id;
@@ -2751,16 +2852,45 @@ setTimeout(() => {
       assert.equal(attDel["ok"], true);
       assert.ok(!fs.existsSync(att.path));
 
+      // Verify list_approvals supports "local" workspace directly and globally (without runner)
+      const listApprLocal = await sendRpc("la-local", "list_approvals", {
+        workspaceId: "local",
+      });
+      assert.equal(listApprLocal["ok"], true);
+      assert.equal(
+        (listApprLocal["result"] as Array<{ workspaceId: string; approval: { version: number } }>).length,
+        1,
+      );
+      assert.equal(
+        (listApprLocal["result"] as Array<{ workspaceId: string; approval: { version: number } }>)[0]!
+          .approval.version,
+        3,
+      );
+
+      const listApprAll = await sendRpc("la-all", "list_approvals", {});
+      assert.equal(listApprAll["ok"], true);
+      assert.ok(
+        (listApprAll["result"] as Array<{ workspaceId: string }>).some(
+          (item) => item.workspaceId === "local",
+        ),
+      );
+
+      // Omit expectedVersion -> resolve_approval on "local" fetches authoritative version via workspace.approval.get
       const resAppr = await sendRpc("ra-1", "resolve_approval", {
-        workspaceId: "local-test-conn",
+        workspaceId: "local",
         approvalId: "appr-local-1",
         decision: "approve",
-        expectedVersion: 1,
         note: "Looks good",
       });
       assert.equal(resAppr["ok"], true);
+      const approvalCalls = JSON.parse(fs.readFileSync(callsLogPath, "utf8")) as Array<{
+        action: string;
+        expectedVersion?: number;
+        idempotencyKey?: string;
+      }>;
       assert.equal(approvalCalls.length, 1);
       assert.equal(approvalCalls[0]!.action, "workspace.approval.approve");
+      assert.equal(approvalCalls[0]!.expectedVersion, 3);
       assert.equal(
         approvalCalls[0]!.idempotencyKey,
         "desktop-approval:appr-local-1:approve",

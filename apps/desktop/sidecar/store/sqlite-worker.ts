@@ -2559,9 +2559,9 @@ class SqliteWorkerEngine {
         const includeArchived = Boolean(params["includeArchived"]);
         const rawLimit = Number(params["limit"] ?? 20);
         const limit = Number.isFinite(rawLimit)
-          ? Math.max(1, Math.min(50, Math.floor(rawLimit)))
+          ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
           : 20;
-        const candidateLimit = Math.min(100, limit * 3);
+        const candidateLimit = Math.min(300, limit * 3);
 
         const candidates = new Map<
           string,

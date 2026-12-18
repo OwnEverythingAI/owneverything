@@ -42,6 +42,7 @@ export interface ThreadCanvasProps {
   readonly principalMismatchError: string | null;
   readonly draftText: string;
   readonly scrollOffset: number;
+  readonly snapshotLoaded: boolean;
   readonly unreadCutoffSeq: number | null;
   readonly stagedAttachments: readonly ThreadAttachment[];
   readonly contextRailOpen: boolean;
@@ -454,14 +455,32 @@ function InteractionCard({
           ? "Permission requested"
           : "Needs your input";
 
+  const inputObj =
+    payload["input"] &&
+    typeof payload["input"] === "object" &&
+    !Array.isArray(payload["input"])
+      ? (payload["input"] as Record<string, unknown>)
+      : null;
+  const pickStr = (v: unknown): string | null =>
+    typeof v === "string" && v.trim() ? v : null;
+
   const commandPreview =
-    typeof payload["command"] === "string"
-      ? payload["command"]
-      : typeof payload["commandPreview"] === "string"
-        ? payload["commandPreview"]
-        : null;
-  const previewText =
-    typeof payload["preview"] === "string" ? payload["preview"] : null;
+    pickStr(payload["command"]) ??
+    pickStr(payload["commandPreview"]) ??
+    pickStr(inputObj?.["command"]);
+  const filePath =
+    pickStr(payload["filePath"]) ??
+    pickStr(payload["file_path"]) ??
+    pickStr(payload["path"]) ??
+    pickStr(inputObj?.["file_path"]) ??
+    pickStr(inputObj?.["path"]) ??
+    pickStr(inputObj?.["notebook_path"]);
+  const patternVal =
+    pickStr(payload["pattern"]) ?? pickStr(inputObj?.["pattern"]);
+  const urlVal = pickStr(payload["url"]) ?? pickStr(inputObj?.["url"]);
+  const reasonVal = pickStr(payload["reason"]);
+  const toolLabel = pickStr(payload["toolName"]) ?? pickStr(payload["tool"]);
+  const previewText = pickStr(payload["preview"]);
 
   const kvRows: Array<[string, string]> = [];
   if (typeof payload["canonicalAction"] === "string") {
@@ -469,6 +488,20 @@ function InteractionCard({
   }
   if (typeof payload["viaTool"] === "string") {
     kvRows.push(["Via tool", payload["viaTool"]]);
+  } else if (toolLabel) {
+    kvRows.push(["Tool", toolLabel]);
+  }
+  if (filePath) {
+    kvRows.push(["File", filePath]);
+  }
+  if (patternVal) {
+    kvRows.push(["Pattern", patternVal]);
+  }
+  if (urlVal) {
+    kvRows.push(["URL", urlVal]);
+  }
+  if (reasonVal) {
+    kvRows.push(["Reason", reasonVal]);
   }
   if (typeof payload["riskTier"] === "string") {
     kvRows.push(["Risk tier", payload["riskTier"]]);
@@ -483,7 +516,9 @@ function InteractionCard({
     kvRows.push(["Details", payload["summary"]]);
   }
 
-  const inputSummaryRows = formatInputSummary(payload["inputSummary"]);
+  const inputSummaryRows = formatInputSummary(
+    payload["inputSummary"] ?? inputObj,
+  );
   const busy = opState?.busy ?? false;
 
   return (
@@ -500,7 +535,19 @@ function InteractionCard({
           {kvRows.map(([k, v]) => (
             <div key={k} style={{ display: "contents" }}>
               <dt>{k}</dt>
-              <dd className={k === "Action" || k === "Via tool" || k === "Retry key" ? "mono" : undefined}>
+              <dd
+                className={
+                  k === "Action" ||
+                  k === "Via tool" ||
+                  k === "Tool" ||
+                  k === "File" ||
+                  k === "Pattern" ||
+                  k === "URL" ||
+                  k === "Retry key"
+                    ? "mono"
+                    : undefined
+                }
+              >
                 {v}
               </dd>
             </div>
@@ -660,6 +707,7 @@ export function ThreadCanvas({
   principalMismatchError,
   draftText,
   scrollOffset,
+  snapshotLoaded,
   unreadCutoffSeq,
   stagedAttachments,
   contextRailOpen,
@@ -729,7 +777,7 @@ export function ThreadCanvas({
 
   useEffect(() => {
     const el = chatRef.current;
-    if (!el || !thread) return;
+    if (!el || !thread || !snapshotLoaded) return;
 
     if (restoredThreadRef.current !== thread.id) {
       restoredThreadRef.current = thread.id;
@@ -758,6 +806,7 @@ export function ThreadCanvas({
     }
   }, [
     thread?.id,
+    snapshotLoaded,
     scrollOffset,
     messages.length,
     streamingDelta?.text,
@@ -851,7 +900,7 @@ export function ThreadCanvas({
 
   function handleChatScroll() {
     const el = chatRef.current;
-    if (!el || !thread || suppressScrollRef.current) return;
+    if (!el || !thread || !snapshotLoaded || suppressScrollRef.current) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom <= 48;
     wasNearBottomRef.current = nearBottom;
