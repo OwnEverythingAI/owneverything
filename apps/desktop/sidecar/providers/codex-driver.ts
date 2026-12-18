@@ -307,6 +307,158 @@ export function isPathInsideDotGit(targetPath: string, rootDir: string): boolean
   }
 }
 
+function extractPathsFromUnifiedDiff(diffText: string): string[] {
+  const out: string[] = [];
+  const lines = diffText.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const gitDiffMatch = /^diff --git a\/(.+?)\s+b\/(.+)$/.exec(line);
+    if (gitDiffMatch) {
+      if (gitDiffMatch[1]) out.push(gitDiffMatch[1]);
+      if (gitDiffMatch[2]) out.push(gitDiffMatch[2]);
+      continue;
+    }
+    const plusMinusMatch = /^(?:\+\+\+|---)\s+(.+)$/.exec(line);
+    if (plusMinusMatch && plusMinusMatch[1]) {
+      let candidate = plusMinusMatch[1].trim().replace(/^"(.*)"$/, "$1");
+      if (candidate === "/dev/null") continue;
+      if (candidate.startsWith("a/") || candidate.startsWith("b/")) {
+        candidate = candidate.slice(2);
+      }
+      if (candidate) out.push(candidate);
+      continue;
+    }
+    const renameCopyMatch = /^(?:rename|copy)\s+(?:from|to)\s+(.+)$/.exec(line);
+    if (renameCopyMatch && renameCopyMatch[1]) {
+      const candidate = renameCopyMatch[1].trim().replace(/^"(.*)"$/, "$1");
+      if (candidate) out.push(candidate);
+      continue;
+    }
+    const applyPatchMatch =
+      /^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+)$/.exec(
+        line,
+      );
+    if (applyPatchMatch && applyPatchMatch[1]) {
+      const candidate = applyPatchMatch[1].trim();
+      if (candidate) out.push(candidate);
+    }
+  }
+  return out;
+}
+
+function collectPathsFromChangeValue(val: unknown, out: Set<string>): void {
+  if (!val) return;
+  if (typeof val === "string") {
+    if (val.trim()) out.add(val.trim());
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      collectPathsFromChangeValue(item, out);
+    }
+    return;
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    for (const key of [
+      "path",
+      "filePath",
+      "target_file",
+      "targetPath",
+      "move_path",
+      "movePath",
+      "new_path",
+      "newPath",
+      "old_path",
+      "oldPath",
+    ]) {
+      if (typeof rec[key] === "string" && rec[key].trim()) {
+        out.add(rec[key].trim());
+      }
+    }
+    for (const diffKey of ["diff", "unified_diff", "unifiedDiff", "patch"]) {
+      if (typeof rec[diffKey] === "string" && rec[diffKey].trim()) {
+        for (const p of extractPathsFromUnifiedDiff(rec[diffKey])) {
+          out.add(p);
+        }
+      }
+    }
+  }
+}
+
+function extractCodexFileApprovalPaths(
+  reqParams: Record<string, unknown>,
+  itemPaths?: readonly string[],
+): string[] {
+  const out = new Set<string>(itemPaths ?? []);
+  for (const key of [
+    "grantRoot",
+    "filePath",
+    "path",
+    "target_file",
+    "targetPath",
+    "move_path",
+    "movePath",
+    "new_path",
+    "old_path",
+  ]) {
+    const val = reqParams[key];
+    if (typeof val === "string" && val.trim()) {
+      out.add(val.trim());
+    }
+  }
+  for (const listKey of ["paths", "files"]) {
+    if (Array.isArray(reqParams[listKey])) {
+      collectPathsFromChangeValue(reqParams[listKey], out);
+    }
+  }
+  for (const mapOrListKey of ["changes", "fileChanges"]) {
+    const raw = reqParams[mapOrListKey];
+    if (Array.isArray(raw)) {
+      collectPathsFromChangeValue(raw, out);
+    } else if (raw && typeof raw === "object") {
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (k.trim()) out.add(k.trim());
+        collectPathsFromChangeValue(v, out);
+      }
+    }
+  }
+  for (const diffKey of ["patch", "diff", "unified_diff", "unifiedDiff"]) {
+    const raw = reqParams[diffKey];
+    if (typeof raw === "string" && raw.trim()) {
+      for (const p of extractPathsFromUnifiedDiff(raw)) {
+        out.add(p);
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+function isCodexFileWriteAllowedInFolderWrite(
+  reqParams: Record<string, unknown>,
+  cwd: string,
+  itemPaths?: readonly string[],
+): { readonly allowed: boolean; readonly reason?: string } {
+  const targets = extractCodexFileApprovalPaths(reqParams, itemPaths);
+  for (const target of targets) {
+    if (isPathInsideDotGit(target, cwd)) {
+      return {
+        allowed: false,
+        reason: "Writes inside .git/ are not permitted in folder-write profile",
+      };
+    }
+    if (!isPathContainedWithin(target, cwd)) {
+      return {
+        allowed: false,
+        reason:
+          "Writes outside granted folder are not permitted in folder-write profile",
+      };
+    }
+  }
+  return { allowed: true };
+}
+
 const MAX_HOST_ATTACHMENT_BYTES = 5 * 1024 * 1024;
 const MAX_HOST_INLINE_TEXT_BYTES = 64 * 1024;
 const MAX_HOST_ATTACHMENTS_PER_TURN = 8;
@@ -1127,6 +1279,7 @@ export class CodexDriver implements ProviderDriver {
       let latestRateLimitResetAt: string | null = null;
 
       const remoteToLocalTurnId = new Map<string, string>();
+      const pendingFileChangePathsByItemId = new Map<string, string[]>();
       const pendingRpc = new Map<
         number,
         {
@@ -1329,6 +1482,24 @@ export class CodexDriver implements ProviderDriver {
               sendServerResponse(msg.id, { decision: "decline" });
               return;
             }
+            const itemId =
+              typeof reqParams["itemId"] === "string"
+                ? reqParams["itemId"]
+                : "";
+            const trackedPaths = itemId
+              ? pendingFileChangePathsByItemId.get(itemId)
+              : undefined;
+            if (profile === "folder-write") {
+              const check = isCodexFileWriteAllowedInFolderWrite(
+                reqParams,
+                params.cwd,
+                trackedPaths,
+              );
+              if (!check.allowed) {
+                sendServerResponse(msg.id, { decision: "decline" });
+                return;
+              }
+            }
             const localTurnId = resolveLocalTurnId(reqParams["turnId"]);
             if (!localTurnId) {
               sendServerResponse(msg.id, { decision: "decline" });
@@ -1360,6 +1531,34 @@ export class CodexDriver implements ProviderDriver {
                 },
               });
               return;
+            }
+            if (profile === "folder-write") {
+              const itemId =
+                typeof reqParams["itemId"] === "string"
+                  ? reqParams["itemId"]
+                  : typeof reqParams["callId"] === "string"
+                    ? reqParams["callId"]
+                    : "";
+              const trackedPaths = itemId
+                ? pendingFileChangePathsByItemId.get(itemId)
+                : undefined;
+              const check = isCodexFileWriteAllowedInFolderWrite(
+                reqParams,
+                params.cwd,
+                trackedPaths,
+              );
+              if (!check.allowed) {
+                sendServerResponse(msg.id, {
+                  decision: {
+                    denied: {
+                      rejection:
+                        check.reason ??
+                        "File patch rejected by folder-write policy",
+                    },
+                  },
+                });
+                return;
+              }
             }
             const localTurnId = resolveLocalTurnId(reqParams["turnId"]);
             if (!localTurnId) {
@@ -1626,6 +1825,10 @@ export class CodexDriver implements ProviderDriver {
                 status: "started",
               });
             } else if (itemType === "fileChange") {
+              const tracked = extractCodexFileApprovalPaths(item);
+              if (tracked.length > 0) {
+                pendingFileChangePathsByItemId.set(itemId, tracked);
+              }
               emit({
                 type: "tool_call",
                 turnId: localTurnId,
@@ -1722,6 +1925,7 @@ export class CodexDriver implements ProviderDriver {
                     : {}),
               });
             } else if (itemType === "fileChange") {
+              pendingFileChangePathsByItemId.delete(itemId);
               const statusRaw = item["status"];
               const status =
                 statusRaw === "declined"
@@ -1803,6 +2007,7 @@ export class CodexDriver implements ProviderDriver {
             if (activeTurn && activeTurn.localTurnId === localTurnId) {
               activeTurn = null;
             }
+            pendingFileChangePathsByItemId.clear();
             return;
           }
 

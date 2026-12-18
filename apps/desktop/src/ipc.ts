@@ -466,8 +466,8 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
-  }): Promise<{ readonly staged: readonly string[] }> {
-    return desktopThreadRpc<{ readonly staged: readonly string[] }>(
+  }): Promise<{ readonly staged: boolean }> {
+    return desktopThreadRpc<{ readonly staged: boolean }>(
       "thread.gitStage",
       params,
     );
@@ -477,8 +477,8 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly filePaths?: readonly string[];
     readonly all?: boolean;
-  }): Promise<{ readonly unstaged: readonly string[] }> {
-    return desktopThreadRpc<{ readonly unstaged: readonly string[] }>(
+  }): Promise<{ readonly unstaged: boolean }> {
+    return desktopThreadRpc<{ readonly unstaged: boolean }>(
       "thread.gitUnstage",
       params,
     );
@@ -488,8 +488,8 @@ export const desktopIpc = {
     readonly threadId: string;
     readonly filePath: string;
     readonly includeUntracked?: boolean;
-  }): Promise<{ readonly reverted: string }> {
-    return desktopThreadRpc<{ readonly reverted: string }>(
+  }): Promise<{ readonly reverted: boolean }> {
+    return desktopThreadRpc<{ readonly reverted: boolean }>(
       "thread.gitRevertFile",
       params,
     );

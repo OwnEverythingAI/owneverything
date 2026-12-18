@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PolicyError, isPathContainedWithin } from "./policy.ts";
 import {
-  HARDENED_GIT_FLAGS,
+  buildHardenedGitArgs,
   buildHardenedGitEnv,
   runGitCommand,
 } from "./worktree.ts";
@@ -150,7 +150,7 @@ function runCappedGitStdout(
   timeoutMs = 30_000,
 ): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean; totalBytes: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...HARDENED_GIT_FLAGS, ...args], {
+    const child = spawn("git", buildHardenedGitArgs(cwd, args), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],

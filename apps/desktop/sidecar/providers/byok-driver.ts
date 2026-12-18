@@ -550,7 +550,7 @@ export class ByokApiDriver implements ProviderDriver {
     if (value && typeof value === "object") {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        out[k] = this.#sanitizeUnknown(v);
+        out[this.#sanitizeError(k)] = this.#sanitizeUnknown(v);
       }
       return out;
     }
@@ -567,6 +567,8 @@ export class ByokApiDriver implements ProviderDriver {
       case "tool_call":
         return {
           ...event,
+          toolCallId: this.#sanitizeError(event.toolCallId),
+          toolName: this.#sanitizeError(event.toolName),
           inputSummary: this.#sanitizeUnknown(event.inputSummary) as Record<
             string,
             unknown
@@ -911,14 +913,25 @@ export class ByokApiDriver implements ProviderDriver {
                 return;
               }
 
+              const sanitizedToolCalls: CanonicalToolCall[] =
+                vendorResult.toolCalls.map((tc) => ({
+                  ...tc,
+                  id: this.#sanitizeError(tc.id),
+                  name: this.#sanitizeError(tc.name),
+                  arguments: this.#sanitizeUnknown(tc.arguments) as Record<
+                    string,
+                    unknown
+                  >,
+                }));
+
               sessionState.history.push({
                 role: "assistant",
-                text: vendorResult.text,
-                toolCalls: vendorResult.toolCalls,
+                text: this.#sanitizeError(vendorResult.text),
+                toolCalls: sanitizedToolCalls,
               });
 
               const toolResults: CanonicalToolResult[] = [];
-              for (const tc of vendorResult.toolCalls) {
+              for (const tc of sanitizedToolCalls) {
                 if (turnAbort.signal.aborted || sessionState.closed) {
                   throw makeByokError("PROCESS_EXITED", "Turn aborted");
                 }
@@ -957,6 +970,7 @@ export class ByokApiDriver implements ProviderDriver {
                   tc,
                   turnAbort.signal,
                 );
+                const sanitizedOutput = this.#sanitizeError(callRes.text);
                 safeEmit({
                   type: "tool_call",
                   turnId: input.turnId,
@@ -965,13 +979,13 @@ export class ByokApiDriver implements ProviderDriver {
                   inputSummary: tc.arguments,
                   status: callRes.status,
                   ...(callRes.status === "succeeded"
-                    ? { output: callRes.text }
-                    : { error: callRes.text }),
+                    ? { output: sanitizedOutput }
+                    : { error: sanitizedOutput }),
                 });
                 toolResults.push({
                   toolCallId: tc.id,
                   name: tc.name,
-                  content: callRes.text,
+                  content: sanitizedOutput,
                   isError: callRes.status !== "succeeded",
                 });
               }
@@ -1193,14 +1207,20 @@ export class ByokApiDriver implements ProviderDriver {
     readonly text: string;
   }> {
     try {
+      const sanitizedName = this.#sanitizeError(tc.name);
+      const sanitizedId = this.#sanitizeError(tc.id);
+      const sanitizedArguments = this.#sanitizeUnknown(tc.arguments) as Record<
+        string,
+        unknown
+      >;
       const rpcResp = await this.#callGatewayJsonRpc(
         gatewayUrl,
         gatewayToken,
         "tools/call",
         {
-          name: tc.name,
-          arguments: tc.arguments,
-          _meta: { toolCallId: tc.id },
+          name: sanitizedName,
+          arguments: sanitizedArguments,
+          _meta: { toolCallId: sanitizedId },
         },
         signal,
       );

@@ -3295,6 +3295,56 @@ describe("Phase 5 ThreadHost worktree, escalation, and git inspection", () => {
       });
       assert.equal(subThread.thread.environmentConfig["isGitRepo"], false);
 
+      // 7. Already-closed session A with remoteSessionId MUST have remoteSessionId cleared on updateEnvironment (A -> B -> A)
+      const closedThread = await host.createThread({
+        id: "th-aba-closed",
+        workspaceConnectionId: "local",
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir },
+      });
+      await store.upsertProviderSession({
+        id: "ps-already-closed-a",
+        threadId: closedThread.thread.id,
+        providerId: "fake",
+        providerVersion: "1.0.0",
+        remoteSessionId: "rem-closed-a-must-clear",
+        model: null,
+        effort: null,
+        configGeneration: 1,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        cwd: fs.realpathSync(repoDir),
+        status: "closed",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+      await host.updateEnvironment({
+        threadId: closedThread.thread.id,
+        capabilityProfile: "folder-read",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: plainDir },
+        confirmEscalation: true,
+      });
+      const backToRepo = await host.updateEnvironment({
+        threadId: closedThread.thread.id,
+        capabilityProfile: "code-execution",
+        environmentKind: "granted-folder",
+        environmentConfig: { cwd: repoDir },
+        confirmEscalation: true,
+      });
+      assert.equal(
+        backToRepo.snapshot.providerSessions.every((ps) => ps.remoteSessionId === null),
+        true,
+      );
+      const countBeforeA2 = startedSessions.length;
+      await host.sendTurn({ threadId: closedThread.thread.id, text: "turn after A-B-A" });
+      await waitUntil(async () => {
+        const s = await host.getThreadSnapshot(closedThread.thread.id);
+        return s.turns[0]?.status === "completed";
+      });
+      assert.equal(startedSessions[countBeforeA2]!.remoteSessionId, null);
+
       await host.close();
     } finally {
       await store.close();

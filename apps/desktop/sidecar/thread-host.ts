@@ -2110,7 +2110,8 @@ export class ThreadHost {
         await this.#closeActiveSession(activeSession, "manual");
       }
 
-      // Retire all prior active/idle provider sessions so A -> B -> A never resurrects an old remoteSessionId
+      // Retire ALL prior provider sessions and clear every remoteSessionId so A -> B -> A
+      // cannot resurrect an old remoteSessionId regardless of prior status.
       const envChanged =
         thread.executionPolicy.capabilityProfile !== nextPolicy.capabilityProfile ||
         environmentKindChanged ||
@@ -2118,11 +2119,14 @@ export class ThreadHost {
       if (envChanged) {
         const now = new Date().toISOString();
         for (const ps of snapshot.providerSessions) {
-          if (ps.status !== "closed" && ps.status !== "broken") {
+          if (
+            ps.remoteSessionId !== null ||
+            (ps.status !== "closed" && ps.status !== "broken")
+          ) {
             await this.#store
               .upsertProviderSession({
                 ...ps,
-                status: "closed",
+                status: ps.status === "broken" ? "broken" : "closed",
                 remoteSessionId: null,
                 updatedAt: now,
               })
@@ -2136,10 +2140,13 @@ export class ThreadHost {
     });
   }
 
-  async inspectRepo(folderPath: string): Promise<GitRepoInspection> {
+  async inspectRepo(
+    folderPath: string,
+    options?: { readonly includeStatus?: boolean },
+  ): Promise<GitRepoInspection> {
     return inspectGitRepository(folderPath, this.#grantedFolders, {
       allowOutsideRepoAsNonGit: true,
-      includeStatus: true,
+      includeStatus: options?.includeStatus === true,
     });
   }
 

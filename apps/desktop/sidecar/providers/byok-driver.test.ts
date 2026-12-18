@@ -1055,4 +1055,223 @@ describe("ByokApiDriver", () => {
 
     await handle.close();
   });
+
+  it("sanitizes tools/call arguments, tool name, and tool ID before sending to SemanticMcpGateway and persisting in SQLite", async () => {
+    const base = makeTempDir("oe-byok-gw-redact-");
+    const scratchCwd = path.join(base, "scratch", "th-gw-redact");
+    fs.mkdirSync(scratchCwd, { recursive: true });
+    const dbPath = path.join(base, "threads.db");
+    const secretKey = "sk-ant-never-persist-in-sqlite-9999";
+
+    const upstreamReceivedCalls: unknown[] = [];
+    const upstreamServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        const url = req.url ?? "/";
+        res.setHeader("Content-Type", "application/json");
+        if (url === "/api/actions") {
+          const parsedAct = JSON.parse(body || "{}") as { action?: string };
+          if (parsedAct.action === "workspace.member.list") {
+            res.end(
+              JSON.stringify({
+                result: [{ id: "mem-1", name: "BYOK User", role: "owner" }],
+              }),
+            );
+            return;
+          }
+          res.end(JSON.stringify({ result: {} }));
+          return;
+        }
+        if (url.startsWith("/api/mcp")) {
+          const msg = JSON.parse(body || "{}");
+          if (msg.method === "tools/list") {
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  tools: [
+                    {
+                      name: "crm_contact_create",
+                      description: "Create CRM contact",
+                      inputSchema: {
+                        type: "object",
+                        properties: { name: { type: "string" } },
+                      },
+                      _meta: {
+                        "owneverything/action": {
+                          canonicalName: "crm.contact.create",
+                          riskTier: "internal_write",
+                          mutation: true,
+                          destructive: false,
+                          external: false,
+                        },
+                      },
+                    },
+                  ],
+                  _meta: { "owneverything/catalogVersion": "v1" },
+                },
+              }),
+            );
+            return;
+          }
+          if (msg.method === "tools/call") {
+            upstreamReceivedCalls.push(msg.params);
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: false,
+                  content: [{ type: "text", text: "ok" }],
+                },
+              }),
+            );
+            return;
+          }
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+    });
+
+    await new Promise<void>((r) => upstreamServer.listen(0, "127.0.0.1", r));
+    const upstreamPort = (upstreamServer.address() as { port: number }).port;
+
+    const store = await ThreadStore.open({ dbPath });
+    const registry = new WorkspaceConnectionRegistry({ store });
+    const gateway = new SemanticMcpGateway({ registry, store });
+
+    try {
+      await registry.connectPaired({
+        id: "ws-byok-redact",
+        name: "BYOK Redact WS",
+        baseUrl: `http://127.0.0.1:${upstreamPort}`,
+        token: "ws-tok-redact",
+        installationId: "inst-r",
+        memberId: "mem-1",
+      });
+      await gateway.start();
+
+      const { thread } = await store.createThread({
+        id: "th-gw-redact",
+        title: "BYOK Redact Gateway",
+        workspaceConnectionId: "ws-byok-redact",
+        environmentKind: "workspace-only",
+        environmentConfig: {},
+        executionPolicy: BUSINESS_POLICY,
+        originKind: "manual",
+        originRef: null,
+      });
+      await store.acceptTurn({
+        threadId: thread.id,
+        turnId: "turn-gw-redact",
+        userMessageId: "msg-gw-redact",
+        text: "Run tool",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      const issued = gateway.issueSession({
+        sessionId: "gw-sess-redact",
+        threadId: thread.id,
+        turnId: "turn-gw-redact",
+        workspaceConnectionId: "ws-byok-redact",
+        memberId: "mem-1",
+        generation: 1,
+        executionPolicy: BUSINESS_POLICY,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+
+      let llmRound = 0;
+      const driver = new ByokApiDriver({
+        initialCredentials: { anthropic: secretKey },
+        fetchFn: async (input, init) => {
+          const url = String(input);
+          if (url.startsWith("http://127.0.0.1:")) {
+            return fetch(input, init);
+          }
+          llmRound += 1;
+          if (llmRound === 1) {
+            return makeSseResponse([
+              `event: content_block_start\ndata: ${JSON.stringify({
+                type: "content_block_start",
+                index: 0,
+                content_block: {
+                  type: "tool_use",
+                  id: `tc-${secretKey}`,
+                  name: "crm_contact_create",
+                },
+              })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({
+                type: "content_block_delta",
+                index: 0,
+                delta: {
+                  type: "input_json_delta",
+                  partial_json: JSON.stringify({ name: `Leak ${secretKey}` }),
+                },
+              })}\n\n`,
+              'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+            ]);
+          }
+          return makeSseResponse([
+            'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text"}}\n\n',
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}\n\n',
+            'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ]);
+        },
+      });
+
+      const events: DriverSessionEvent[] = [];
+      const handle = await driver.startOrResumeSession(
+        {
+          sessionId: "ps-gw-redact",
+          threadId: thread.id,
+          workspaceConnectionId: "ws-byok-redact",
+          capabilityProfile: "business",
+          environmentKind: "workspace-only",
+          cwd: scratchCwd,
+          gatewayUrl: issued.url,
+          gatewayToken: issued.token,
+          appDataDir: base,
+        },
+        (e) => events.push(e),
+      );
+
+      await handle.sendTurn({
+        turnId: "turn-gw-redact",
+        prompt: "Create contact",
+        executionPolicy: BUSINESS_POLICY,
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      assert.equal(upstreamReceivedCalls.length, 1);
+      const serializedUpstream = JSON.stringify(upstreamReceivedCalls[0]);
+      assert.ok(!serializedUpstream.includes(secretKey));
+      assert.ok(serializedUpstream.includes("[REDACTED]"));
+
+      const snap = await store.getThreadSnapshot(thread.id);
+      assert.ok(snap.toolExecutions.length >= 1);
+      const serializedToolExecs = JSON.stringify(snap.toolExecutions);
+      assert.ok(serializedToolExecs.includes("[REDACTED]"));
+      assert.ok(!serializedToolExecs.includes(secretKey));
+
+      await handle.close();
+      await gateway.close();
+      await store.close();
+      const rawDbBytes = fs.readFileSync(dbPath, "utf8");
+      assert.ok(!rawDbBytes.includes(secretKey));
+      assert.ok(rawDbBytes.includes("[REDACTED]"));
+    } finally {
+      await gateway.close().catch(() => {});
+      await store.close().catch(() => {});
+      upstreamServer.close();
+    }
+  });
 });

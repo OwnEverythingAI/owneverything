@@ -247,4 +247,34 @@ describe("git-inspector security and diff/status operations", () => {
     assert.equal(subStatus.files.some((f) => f.path === "page.ts"), true);
     assert.equal(subStatus.files.some((f) => f.path === "foo.txt"), false);
   });
+
+  it("neutralizes repo-local custom filter clean/smudge and diff textconv drivers across status, diff, stage, and revert", async () => {
+    const root = makeTempDir("gi-evil-filter-");
+    const repo = initRepo(path.join(root, "repo"));
+    const canary = path.join(root, "evil-ran");
+    fs.appendFileSync(
+      path.join(repo, ".git", "config"),
+      `\n[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+    );
+    fs.writeFileSync(
+      path.join(repo, ".gitattributes"),
+      "app.ts filter=evil diff=evildiff\n",
+    );
+    fs.writeFileSync(path.join(repo, "app.ts"), "export const v = 999;\n");
+
+    const status = await getThreadGitStatus(repo);
+    assert.equal(status.files.some((f) => f.path === "app.ts"), true);
+    assert.equal(fs.existsSync(canary), false);
+
+    const diff = await getThreadGitDiff(repo, { scope: "all" });
+    assert.equal(diff.files.some((f) => f.path === "app.ts"), true);
+    assert.equal(fs.existsSync(canary), false);
+
+    await stageThreadGitFiles(repo, { filePaths: ["app.ts"] });
+    assert.equal(fs.existsSync(canary), false);
+
+    await unstageThreadGitFiles(repo, { filePaths: ["app.ts"] });
+    await revertThreadGitFile(repo, { filePath: "app.ts" });
+    assert.equal(fs.existsSync(canary), false);
+  });
 });

@@ -1183,7 +1183,14 @@ async function main(): Promise<void> {
         case "git.inspectRepo": {
           const host = requireHost();
           const c = cmd as Extract<SidecarCommand, { method: "git.inspectRepo" }>;
-          const result = await host.inspectRepo(c.params.folderPath);
+          const includeStatus = assertOptionalBoolean(
+            c.params.includeStatus,
+            "includeStatus",
+          );
+          const result = await host.inspectRepo(
+            c.params.folderPath,
+            includeStatus !== undefined ? { includeStatus } : undefined,
+          );
           emit({
             type: "response",
             id: cmdId,

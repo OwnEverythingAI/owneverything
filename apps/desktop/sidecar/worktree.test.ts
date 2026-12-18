@@ -379,4 +379,20 @@ describe("worktree & repository containment", () => {
       force: true,
     });
   });
+
+  it("neutralizes repo-local custom filter clean/smudge and diff drivers during inspectGitRepository", async () => {
+    const root = makeTempDir("wt-evil-filter-");
+    const repo = initRepo(path.join(root, "repo"));
+    const canary = path.join(root, "filter-canary");
+    fs.appendFileSync(
+      path.join(repo, ".git", "config"),
+      `\n[filter "evil"]\n\tclean = touch ${JSON.stringify(canary)} && cat\n\tsmudge = touch ${JSON.stringify(canary)} && cat\n\trequired = true\n[diff "evildiff"]\n\ttextconv = touch ${JSON.stringify(canary)} && cat\n`,
+    );
+    fs.writeFileSync(path.join(repo, ".gitattributes"), "* filter=evil diff=evildiff\n");
+    fs.writeFileSync(path.join(repo, "README.md"), "# modified\n");
+
+    const info = await inspectGitRepository(repo, [root]);
+    assert.equal(info.isGitRepo, true);
+    assert.equal(fs.existsSync(canary), false);
+  });
 });

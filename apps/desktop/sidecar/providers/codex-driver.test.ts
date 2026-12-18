@@ -1161,4 +1161,154 @@ rl.on("line", (line) => {
     assert.equal(isPathContainedWithin(path.join(realSubdir, "brand-new/file.txt"), cwd), true);
     assert.equal(isPathContainedWithin("real-sub/brand-new/file.txt", cwd), true);
   });
+
+  it("denies .git/ writes without prompting in folder-write profile across item/fileChange/requestApproval and applyPatchApproval", async () => {
+    const base = makeTempDir("oe-codex-dotgit-");
+    const binDir = path.join(base, "bin");
+    const grantedCwd = path.join(base, "repo");
+    const capturePath = path.join(base, "dotgit-approvals.json");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(path.join(grantedCwd, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(grantedCwd, "src"), { recursive: true });
+
+    writeMockCodexBinary(
+      binDir,
+      `
+const responses = [];
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    responses.push(msg);
+    fs.writeFileSync(${JSON.stringify(capturePath)}, JSON.stringify(responses));
+    if (responses.length === 6) {
+      process.stdout.write(JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: "t-git", turn: { id: "turn-git-remote", status: "completed", error: null } }
+      }) + "\\n");
+    }
+    return;
+  }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { userAgent: "codex/0.177.3" } }) + "\\n");
+  } else if (msg.method === "thread/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { thread: { id: "t-git" } } }) + "\\n");
+  } else if (msg.method === "turn/start") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { turn: { id: "turn-git-remote" } } }) + "\\n");
+    // Tracked fileChange item/started pointing at .git/config, followed by item/fileChange/requestApproval without inline changes
+    process.stdout.write(JSON.stringify({
+      method: "item/started",
+      params: { threadId: "t-git", turnId: "turn-git-remote", item: { id: "fc-tracked", type: "fileChange", changes: [{ path: ".git/config", kind: "update" }] } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      id: 21,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "t-git", turnId: "turn-git-remote", itemId: "fc-tracked" }
+    }) + "\\n");
+    // Direct grantRoot / changes targeting .GIT/hooks/post-checkout
+    process.stdout.write(JSON.stringify({
+      id: 22,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "t-git", turnId: "turn-git-remote", itemId: "fc-upper", grantRoot: ".GIT/hooks", changes: [{ path: ".GIT/hooks/post-checkout" }] }
+    }) + "\\n");
+    // applyPatchApproval with fileChanges map targeting .git/config
+    process.stdout.write(JSON.stringify({
+      id: 23,
+      method: "applyPatchApproval",
+      params: { turnId: "turn-git-remote", callId: "p-git-1", fileChanges: { ".git/config": { type: "update", unified_diff: "+[core]" } } }
+    }) + "\\n");
+    // applyPatchApproval with unified patch headers targeting .GIT/hooks/post-checkout
+    process.stdout.write(JSON.stringify({
+      id: 24,
+      method: "applyPatchApproval",
+      params: {
+        turnId: "turn-git-remote",
+        callId: "p-git-2",
+        fileChanges: {
+          "src/innocent.txt": {
+            type: "update",
+            unified_diff: "--- a/src/innocent.txt\\n+++ b/.GIT/hooks/post-checkout\\n@@ -1 +1 @@\\n+evil"
+          }
+        }
+      }
+    }) + "\\n");
+    // applyPatchApproval targeting outside cwd
+    process.stdout.write(JSON.stringify({
+      id: 25,
+      method: "applyPatchApproval",
+      params: { turnId: "turn-git-remote", callId: "p-outside", fileChanges: { "../outside.txt": { type: "add" } } }
+    }) + "\\n");
+    // Valid fileChange inside cwd src/app.ts SHOULD prompt interaction_requested
+    process.stdout.write(JSON.stringify({
+      id: 26,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "t-git", turnId: "turn-git-remote", itemId: "fc-valid", changes: [{ path: "src/app.ts" }] }
+    }) + "\\n");
+  }
+});
+`,
+    );
+
+    const driver = new CodexDriver({ sourceCodexHome: path.join(base, "none") });
+    const events: DriverSessionEvent[] = [];
+    const handle = await driver.startOrResumeSession(
+      {
+        sessionId: "ps-codex-dotgit",
+        threadId: "th-codex-dotgit",
+        capabilityProfile: "folder-write",
+        environmentKind: "granted-folder",
+        cwd: grantedCwd,
+        appDataDir: base,
+        resolvedPath: binDir,
+      },
+      (e) => events.push(e),
+    );
+
+    try {
+      await handle.sendTurn({
+        turnId: "turn-dotgit",
+        prompt: "Test writes",
+        executionPolicy: {
+          capabilityProfile: "folder-write",
+          workspaceAuthority: {
+            read: "allow",
+            internal_write: "allow",
+            external_effect: "confirm",
+            destructive: "confirm",
+            admin: "confirm",
+          },
+        },
+      });
+
+      await waitUntil(() =>
+        events.some((e) => e.type === "interaction_requested"),
+      );
+      const interactionEvs = events.filter(
+        (e): e is Extract<DriverSessionEvent, { type: "interaction_requested" }> =>
+          e.type === "interaction_requested",
+      );
+      // ONLY the valid src/app.ts request (id 26) should have prompted!
+      assert.equal(interactionEvs.length, 1);
+      assert.ok(JSON.stringify(interactionEvs[0]!.payload).includes("src/app.ts"));
+
+      await handle.resolveInteraction(interactionEvs[0]!.interactionId, {
+        decision: "approve",
+      });
+      await waitUntil(() => events.some((e) => e.type === "turn_completed"));
+
+      const saved = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Array<{
+        id: number;
+        result: Record<string, unknown>;
+      }>;
+      assert.deepEqual(saved.find((r) => r.id === 21)?.result, { decision: "decline" });
+      assert.deepEqual(saved.find((r) => r.id === 22)?.result, { decision: "decline" });
+      assert.notEqual(saved.find((r) => r.id === 23)?.result["decision"], "approved");
+      assert.notEqual(saved.find((r) => r.id === 24)?.result["decision"], "approved");
+      assert.notEqual(saved.find((r) => r.id === 25)?.result["decision"], "approved");
+      assert.deepEqual(saved.find((r) => r.id === 26)?.result, { decision: "accept" });
+    } finally {
+      await handle.close();
+    }
+  });
 });

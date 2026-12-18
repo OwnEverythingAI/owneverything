@@ -90,8 +90,146 @@ export const HARDENED_GIT_FLAGS = [
   "-c",
   "core.untrackedCache=false",
   "-c",
+  "diff.external=",
+  "-c",
+  "filter.lfs.clean=",
+  "-c",
+  "filter.lfs.smudge=",
+  "-c",
   "filter.lfs.process=",
+  "-c",
+  "filter.lfs.required=false",
 ] as const;
+
+function resolveRepoConfigFiles(cwd: string): string[] {
+  const configs: string[] = [];
+  const seen = new Set<string>();
+  const addConfig = (cfgPath: string) => {
+    try {
+      if (!fs.existsSync(cfgPath)) return;
+      const st = fs.statSync(cfgPath);
+      if (!st.isFile()) return;
+      const real = fs.realpathSync(cfgPath);
+      if (!seen.has(real)) {
+        seen.add(real);
+        configs.push(real);
+      }
+    } catch {
+      // ignore unreadable config paths
+    }
+  };
+
+  let cur = path.resolve(cwd);
+  try {
+    cur = fs.realpathSync(cur);
+  } catch {
+    return configs;
+  }
+
+  let gitDir: string | null = null;
+  for (let depth = 0; depth < 64; depth++) {
+    const dotGit = path.join(cur, ".git");
+    if (fs.existsSync(dotGit)) {
+      try {
+        const st = fs.statSync(dotGit);
+        if (st.isDirectory()) {
+          gitDir = fs.realpathSync(dotGit);
+          break;
+        }
+        if (st.isFile()) {
+          const text = fs.readFileSync(dotGit, "utf8");
+          const match = /^gitdir:\s*(.+)$/im.exec(text);
+          if (match?.[1]) {
+            const candidate = path.resolve(cur, match[1].trim());
+            if (fs.existsSync(candidate)) {
+              gitDir = fs.realpathSync(candidate);
+              break;
+            }
+          }
+        }
+      } catch {
+        break;
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+
+  if (!gitDir) return configs;
+  addConfig(path.join(gitDir, "config"));
+  addConfig(path.join(gitDir, "config.worktree"));
+
+  const commonDirFile = path.join(gitDir, "commondir");
+  if (fs.existsSync(commonDirFile)) {
+    try {
+      const commonRel = fs.readFileSync(commonDirFile, "utf8").trim();
+      if (commonRel) {
+        const commonDir = path.resolve(gitDir, commonRel);
+        addConfig(path.join(commonDir, "config"));
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return configs;
+}
+
+export function buildRepoDriverNeutralizationFlags(cwd: string): string[] {
+  const filters = new Set<string>(["lfs"]);
+  const diffs = new Set<string>();
+  const sectionRe =
+    /^\s*\[\s*(filter|diff)(?:\s+"([^"\r\n]+)"|\s+'([^'\r\n]+)'|\.([a-zA-Z0-9._-]+))\s*\]/gim;
+
+  for (const cfgPath of resolveRepoConfigFiles(cwd)) {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(cfgPath, "utf8");
+    } catch {
+      continue;
+    }
+    for (const m of raw.matchAll(sectionRe)) {
+      const sectionKind = m[1]!.toLowerCase();
+      const name = (m[2] ?? m[3] ?? m[4] ?? "").trim();
+      if (!name || /[\r\n\0=]/.test(name)) continue;
+      if (sectionKind === "filter") {
+        filters.add(name);
+      } else {
+        diffs.add(name);
+      }
+    }
+  }
+
+  const flags: string[] = [];
+  for (const name of filters) {
+    if (name === "lfs") continue;
+    flags.push(
+      "-c",
+      `filter.${name}.clean=`,
+      "-c",
+      `filter.${name}.smudge=`,
+      "-c",
+      `filter.${name}.process=`,
+      "-c",
+      `filter.${name}.required=false`,
+    );
+  }
+  for (const name of diffs) {
+    flags.push("-c", `diff.${name}.textconv=`, "-c", `diff.${name}.command=`);
+  }
+  return flags;
+}
+
+export function buildHardenedGitArgs(
+  cwd: string,
+  args: readonly string[],
+): string[] {
+  return [
+    ...HARDENED_GIT_FLAGS,
+    ...buildRepoDriverNeutralizationFlags(cwd),
+    ...args,
+  ];
+}
 
 export function buildHardenedGitEnv(cwd: string): NodeJS.ProcessEnv {
   return {
@@ -113,7 +251,7 @@ export function runGitCommand(
 ): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean }> {
   const maxStdoutBytes = 262_144;
   return new Promise((resolve, reject) => {
-    const child = spawn("git", [...HARDENED_GIT_FLAGS, ...args], {
+    const child = spawn("git", buildHardenedGitArgs(cwd, args), {
       cwd,
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],

@@ -529,6 +529,7 @@ export type SidecarCommand =
       readonly method: "git.inspectRepo";
       readonly params: {
         readonly folderPath: string;
+        readonly includeStatus?: boolean;
       };
     }
   | {

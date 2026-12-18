@@ -1133,7 +1133,7 @@ export function ThreadCanvas({
     setPendingEscalationConfirm(false);
     setEnvError(null);
     setEnvModalOpen(true);
-    if (initialFolder && initialProfile !== "business") {
+    if (initialFolder && initialProfile === "code-execution") {
       void probeFolderForModal(initialFolder);
     } else {
       setRepoInspection(null);
@@ -1150,7 +1150,12 @@ export function ThreadCanvas({
         if (envProfile === "business") {
           setEnvProfile("folder-read");
         }
-        void probeFolderForModal(picked);
+        if (envProfile === "code-execution") {
+          void probeFolderForModal(picked);
+        } else {
+          setRepoInspection(null);
+          setRepoInspectError(null);
+        }
       }
     } catch (err) {
       setEnvError(
@@ -2285,8 +2290,11 @@ export function ThreadCanvas({
                         onClick={() => {
                           setEnvProfile(mode.id);
                           setEnvError(null);
-                          if (mode.id !== "business" && envFolder) {
+                          if (mode.id === "code-execution" && envFolder) {
                             void probeFolderForModal(envFolder);
+                          } else {
+                            setRepoInspection(null);
+                            setRepoInspectError(null);
                           }
                         }}
                       >
@@ -2309,7 +2317,12 @@ export function ThreadCanvas({
                             onChange={(e) => {
                               const next = e.target.value;
                               setEnvFolder(next);
-                              void probeFolderForModal(next);
+                              if (envProfile === "code-execution" && next) {
+                                void probeFolderForModal(next);
+                              } else {
+                                setRepoInspection(null);
+                                setRepoInspectError(null);
+                              }
                             }}
                           >
                             <option value="">Select a folder…</option>
