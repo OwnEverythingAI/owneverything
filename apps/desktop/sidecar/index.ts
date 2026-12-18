@@ -148,6 +148,7 @@ async function main(): Promise<void> {
     string,
     Promise<ReturnType<WorkspaceConnectionRegistry["getConnection"]>>
   >();
+  const syncEventSeqByWorkspace = new Map<string, number>();
 
   const isManagedLocalRunningForOrigin = (baseUrl: string): boolean => {
     const ls = localRuntime.getStatus();
@@ -163,9 +164,8 @@ async function main(): Promise<void> {
       entry &&
       !isManagedLocalRunningForOrigin(entry.baseUrl)
     ) {
-      if (entry.status !== "offline" || connectionRegistry.getToken("local")) {
-        await connectionRegistry.markOffline("local", { clearToken: true });
-      }
+      pendingOfflineRefreshes.delete("local");
+      await connectionRegistry.markOffline("local", { clearToken: true });
       return connectionRegistry.getConnection("local") ?? null;
     }
     return connectionRegistry.refreshConnection(id);
@@ -178,7 +178,10 @@ async function main(): Promise<void> {
       return Promise.resolve(current ?? null);
     }
     if (wsId === "local" && !isManagedLocalRunningForOrigin(current.baseUrl)) {
-      return Promise.resolve(current);
+      pendingOfflineRefreshes.delete("local");
+      return connectionRegistry
+        .markOffline("local", { clearToken: true })
+        .catch(() => current);
     }
     const existing = pendingOfflineRefreshes.get(wsId);
     if (existing) return existing;
@@ -223,13 +226,19 @@ async function main(): Promise<void> {
         });
       },
       onSyncState(payload) {
+        const syncSeq =
+          (syncEventSeqByWorkspace.get(payload.workspaceId) ?? 0) + 1;
+        syncEventSeqByWorkspace.set(payload.workspaceId, syncSeq);
         const wasOfflineInRegistry =
           payload.connected &&
           connectionRegistry?.getConnection(payload.workspaceId)?.status ===
             "offline";
         if (wasOfflineInRegistry) {
           void refreshOfflineConnection(payload.workspaceId).then((rec) => {
-            if (rec?.status === "connected") {
+            if (
+              rec?.status === "connected" &&
+              syncEventSeqByWorkspace.get(payload.workspaceId) === syncSeq
+            ) {
               emit({
                 type: "event",
                 event: "sync_state",
@@ -1461,7 +1470,12 @@ async function main(): Promise<void> {
           ) {
             const conn = connectionRegistry?.getConnection(targetWsId);
             const client = connectionRegistry?.getClient(targetWsId);
-            if (!conn || conn.status !== "connected" || !client) {
+            const localValid =
+              targetWsId !== "local" ||
+              (conn !== null &&
+                conn !== undefined &&
+                isManagedLocalRunningForOrigin(conn.baseUrl));
+            if (!conn || conn.status !== "connected" || !client || !localValid) {
               result = [];
             } else {
               const page = await client.callAction<WorkspaceApprovalPage>(

@@ -1219,10 +1219,28 @@ describe("WorkspaceConnectionRegistry", () => {
       assert.equal(registry.getConnection("local")?.memberId, "mem-b");
       assert.equal(registry.getToken("local"), "oe_user_b");
 
-      // 5. Explicit Local Mode stop clears in-memory token so refreshConnection makes zero HTTP requests
-      await registry.markOffline("local", { clearToken: true });
+      // 5. Explicit Local Mode stop clears in-memory token AND invalidates an in-flight delayed 200 OK refresh
+      aBehavior = "offline";
+      bDefer = false;
+      await registry.connectLocal({
+        baseUrl: server.baseUrl,
+        personalToken: "oe_user_a",
+        installationId: "inst-loc",
+      });
       assert.equal(registry.getConnection("local")?.status, "offline");
       assert.equal(registry.getToken("local"), null);
+      aStarted = new Promise<void>((r) => {
+        aStartedResolve = r;
+      });
+      aBehavior = "defer_200";
+      const delayedLocalRefresh = registry.refreshConnection("local");
+      await aStarted;
+      await registry.markOffline("local", { clearToken: true });
+      aGate.release?.();
+      await delayedLocalRefresh;
+      assert.equal(registry.getConnection("local")?.status, "offline");
+      assert.equal(registry.getToken("local"), null);
+      assert.equal(registry.getClient("local"), null);
       const beforeRefreshRequests = requestCount;
       await registry.refreshConnection("local");
       assert.equal(requestCount, beforeRefreshRequests);

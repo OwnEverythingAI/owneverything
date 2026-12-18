@@ -643,6 +643,7 @@ export function createCockpitStore(
   let oauthStartInFlight = false;
   const enabledAppsSeqByWorkspace = new Map<string, number>();
   const attemptedEnabledAppsWhenConnected = new Set<string>();
+  const pendingRecoveryRetry = new Set<string>();
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1421,6 +1422,9 @@ export function createCockpitStore(
         }
         if (res?.attempted === false) {
           attemptedEnabledAppsWhenConnected.delete(workspaceId);
+          pendingRecoveryRetry.add(workspaceId);
+        } else {
+          pendingRecoveryRetry.delete(workspaceId);
         }
         const recoveredStatus = res?.connectionStatus ?? null;
         const hasApps = Array.isArray(res?.enabledApps);
@@ -1468,6 +1472,7 @@ export function createCockpitStore(
         }
       } catch {
         attemptedEnabledAppsWhenConnected.delete(workspaceId);
+        pendingRecoveryRetry.add(workspaceId);
         // Non-fatal: rail gracefully falls back to starter modules.
       }
     },
@@ -1530,6 +1535,7 @@ export function createCockpitStore(
       let shouldRefreshEnabledApps = false;
       if (!ev.connected) {
         attemptedEnabledAppsWhenConnected.delete(ev.workspaceId);
+        pendingRecoveryRetry.delete(ev.workspaceId);
       }
       setState((prev) => {
         const ws = prev.workspacesById[ev.workspaceId];
@@ -1540,6 +1546,7 @@ export function createCockpitStore(
         if (
           ev.connected &&
           ((ws && !wasConnected) ||
+            pendingRecoveryRetry.has(ev.workspaceId) ||
             (!hasEnabledApps &&
               !attemptedEnabledAppsWhenConnected.has(ev.workspaceId) &&
               (Boolean(ws) || ev.workspaceId === prev.activeWorkspaceId)))
@@ -1571,6 +1578,7 @@ export function createCockpitStore(
         actions.clearSearch();
       }
       if (shouldRefreshEnabledApps) {
+        pendingRecoveryRetry.delete(ev.workspaceId);
         attemptedEnabledAppsWhenConnected.add(ev.workspaceId);
         void actions.refreshWorkspaceEnabledApps(ev.workspaceId);
       }
@@ -1809,6 +1817,7 @@ export function createCockpitStore(
         }
         const appsTargetWs = connectionId ?? state.activeWorkspaceId;
         if (appsTargetWs) {
+          pendingRecoveryRetry.delete(appsTargetWs);
           attemptedEnabledAppsWhenConnected.delete(appsTargetWs);
           void actions.refreshWorkspaceEnabledApps(appsTargetWs);
         }
@@ -3351,6 +3360,7 @@ export function createCockpitStore(
             [summary.id]: "home",
           },
         }));
+        pendingRecoveryRetry.delete(summary.id);
         attemptedEnabledAppsWhenConnected.delete(summary.id);
         void actions.refreshWorkspaceEnabledApps(summary.id);
         await actions.refreshThreads(summary.id);
@@ -3372,6 +3382,7 @@ export function createCockpitStore(
           workspaceId,
           (enabledAppsSeqByWorkspace.get(workspaceId) ?? 0) + 1,
         );
+        pendingRecoveryRetry.delete(workspaceId);
         attemptedEnabledAppsWhenConnected.delete(workspaceId);
         await transport.unpairWorkspace(workspaceId);
         setState((prev) => {
@@ -3608,6 +3619,7 @@ export function createCockpitStore(
           // A newer OAuth flow B is already active; reconcile the older committed
           // workspace into state without clobbering flow B or stealing focus.
           if (ws) {
+            pendingRecoveryRetry.delete(ws.id);
             attemptedEnabledAppsWhenConnected.delete(ws.id);
             setState((prev) => ({
               ...prev,
@@ -3627,6 +3639,7 @@ export function createCockpitStore(
         oauthStartInFlight = false;
         const gen = oauthGeneration;
         if (ws) {
+          pendingRecoveryRetry.delete(ws.id);
           attemptedEnabledAppsWhenConnected.delete(ws.id);
         }
         setState((prev) => ({

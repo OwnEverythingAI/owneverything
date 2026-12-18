@@ -4094,6 +4094,51 @@ describe("cockpitStore", () => {
       });
       await new Promise((r) => setTimeout(r, 15));
       assert.equal(calls, 3);
+
+      // Even when enabledApps is ALREADY cached, a disconnect -> failed reconnect -> successful recovery
+      // retries once, reconciles connectionsById to connected, and updates cached apps.
+      recovered = false;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: false,
+        lastSyncAt: "2026-12-18T00:04:00Z",
+        lastError: "offline",
+      });
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:05:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 4);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "offline",
+      );
+
+      recovered = true;
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:06:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 5);
+      assert.equal(
+        store.getSnapshot().connectionsById["ws_recover"]?.status,
+        "connected",
+      );
+      // Steady-state heartbeat after recovery stays suppressed
+      store.applySyncStateEvent({
+        workspaceId: "ws_recover",
+        connected: true,
+        lastSyncAt: "2026-12-18T00:07:00Z",
+        lastError: null,
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(calls, 5);
     } finally {
       store._disposeTimers();
     }
