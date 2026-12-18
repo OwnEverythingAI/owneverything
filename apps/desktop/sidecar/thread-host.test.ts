@@ -25,6 +25,7 @@ import {
   computeAgentReceiptLookupHashes,
   computePersonalReceiptKey,
   computeReceiptLookupHashes,
+  sanitizeNotificationText,
 } from "./thread-host.ts";
 import type {
   StreamDeltaPayload,
@@ -2805,15 +2806,43 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
         threadId: scriptThread.id,
         turnId: "turn-proj-1",
         status: "completed",
-        finalText: `Done with Bearer secret_tok_abc123 and oe_run_supersecret999 and ${"x".repeat(200)}`,
+        finalText: `Done with Bearer secret_tok_abc123 and /Users/alice/secret/file.ts and ${"x".repeat(200)}`,
       });
 
       const compNotif = notifications.find((n) => n.kind === "completed");
       assert.ok(compNotif);
       assert.ok(compNotif.body.length <= 140);
       assert.ok(!compNotif.body.includes("secret_tok_abc123"));
-      assert.ok(!compNotif.body.includes("oe_run_supersecret999"));
-      assert.match(compNotif.body, /\[REDACTED\]/);
+      assert.ok(!compNotif.body.includes("Done with"));
+      assert.ok(!compNotif.body.includes("/Users/alice"));
+      assert.equal(compNotif.body, "Nightly Script completed.");
+
+      const sanitizedSample = sanitizeNotificationText(
+        "Failed Bearer tok_xyz at run (/Users/alice/src/index.ts:12:3) reading /tmp/secret.key",
+      );
+      assert.ok(!sanitizedSample.includes("tok_xyz"));
+      assert.ok(!sanitizedSample.includes("/Users/alice"));
+      assert.ok(!sanitizedSample.includes("/tmp/secret.key"));
+      assert.ok(!sanitizedSample.includes("index.ts:12:3"));
+
+      await host.beginProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-fail-notif",
+        prompt: "Failing run",
+      });
+      await host.finishProjectedTurn({
+        threadId: scriptThread.id,
+        turnId: "turn-proj-fail-notif",
+        status: "failed",
+        errorMessage:
+          "ENOENT /Users/alice/.ssh/id_rsa\n    at readSecret (/Users/alice/app.ts:42:5)",
+      });
+      const failNotif = notifications.find((n) => n.kind === "failed");
+      assert.ok(failNotif);
+      assert.ok(!failNotif.body.includes("id_rsa"));
+      assert.ok(!failNotif.body.includes("/Users/alice"));
+      assert.ok(!failNotif.body.includes("readSecret"));
+      assert.match(failNotif.body, /failed/i);
 
       // Manual follow-up on a "script" automation thread falls back to default interactive driver cleanly
       await host.sendTurn({
@@ -2822,7 +2851,7 @@ describe("Phase 3 ThreadHost features (viewState, FTS search, attachments, appro
       });
       await waitUntil(async () => {
         const s = await host.getThreadSnapshot(scriptThread.id);
-        return s.turns.length === 2 && s.turns[1]?.status === "completed";
+        return s.turns.length === 3 && s.turns[2]?.status === "completed";
       });
 
       // 3. Interrupt hook fires on projected turn and finishProjectedTurn never overwrites interrupted status

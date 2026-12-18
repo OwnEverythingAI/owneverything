@@ -285,6 +285,11 @@ export function sanitizeNotificationText(raw: string, maxLen = 140): string {
   const redacted = raw
     .replace(/\bBearer\s+[A-Za-z0-9._\-+=]+/gi, "Bearer [REDACTED]")
     .replace(/\b(?:oe_user_|oe_run_|sk-)[A-Za-z0-9._\-]{4,}/g, "[REDACTED]")
+    .replace(/\bat\s+[^\r\n]+(?:\([^)]*\)|:\d+:\d+)/g, "")
+    .replace(
+      /(?:[A-Za-z]:\\|\/(?:Users|home|var|tmp|etc|opt|usr|Volumes|private)\/)[^\s"'`<>]+/g,
+      "[path]",
+    )
     .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
@@ -2216,7 +2221,7 @@ export class ThreadHost {
         await this.#emitThreadNotification({
           kind: "attention",
           thread: snapshot.thread,
-          body: "Waiting for approval",
+          body: "Waiting for approval.",
         });
         return;
       }
@@ -2271,13 +2276,25 @@ export class ThreadHost {
         this.#emitThreadEvent(res.event);
       }
 
+      const semanticOrigin = snapshot.thread.originRef
+        ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+        : "";
+      const semanticBody =
+        params.status === "completed"
+          ? semanticOrigin
+            ? `${semanticOrigin} completed.`
+            : "Run completed."
+          : params.status === "unknown_outcome"
+            ? semanticOrigin
+              ? `${semanticOrigin} finished with an unverified outcome — open thread to inspect.`
+              : "Run finished with an unverified outcome — open thread to inspect."
+            : semanticOrigin
+              ? `${semanticOrigin} failed — open thread to inspect.`
+              : "Run failed — open thread to inspect.";
       await this.#emitThreadNotification({
         kind: params.status === "completed" ? "completed" : "failed",
         thread: snapshot.thread,
-        body:
-          params.status === "completed"
-            ? params.finalText || "Run completed"
-            : params.errorMessage || "Run failed",
+        body: semanticBody,
       });
 
       await this.#dispatchNextQueuedInput(threadId);
@@ -3366,7 +3383,10 @@ export class ThreadHost {
           await this.#emitThreadNotification({
             kind: "attention",
             thread: snapForNotice,
-            body: event.title,
+            body:
+              event.kind === "provider_permission"
+                ? "Permission requested — open thread to review."
+                : "Waiting for your response.",
           });
         }
         return;
@@ -3426,10 +3446,13 @@ export class ThreadHost {
           snapshot.thread.originKind === "schedule" ||
           snapshot.thread.originKind === "agent_run"
         ) {
+          const origin = snapshot.thread.originRef
+            ? sanitizeNotificationText(snapshot.thread.originRef, 60)
+            : "";
           await this.#emitThreadNotification({
             kind: "completed",
             thread: snapshot.thread,
-            body: event.finalText ?? "Completed",
+            body: origin ? `${origin} completed.` : "Run completed.",
           });
         }
         await this.#dispatchNextQueuedInput(threadId);
@@ -3559,7 +3582,7 @@ export class ThreadHost {
         await this.#emitThreadNotification({
           kind: "failed",
           thread: snapshot.thread,
-          body: event.errorMessage || "Turn failed",
+          body: "Turn failed — open thread to inspect.",
         });
         return;
       }

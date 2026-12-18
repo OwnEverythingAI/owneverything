@@ -448,6 +448,209 @@ fn is_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'=')
 }
 
+fn is_path_end_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+}
+
+fn consume_path_len(rest: &str) -> usize {
+    for (idx, ch) in rest.char_indices() {
+        if is_path_end_delimiter(ch) {
+            return idx;
+        }
+    }
+    rest.len()
+}
+
+fn match_stack_frame_len(rest: &str) -> Option<usize> {
+    if !rest.starts_with("at") {
+        return None;
+    }
+    let after_at = &rest[2..];
+    let ws_len = after_at
+        .char_indices()
+        .take_while(|(_, ch)| matches!(ch, ' ' | '\t'))
+        .last()
+        .map(|(idx, ch)| idx + ch.len_utf8())?;
+    let body = &after_at[ws_len..];
+
+    if body
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
+    {
+        let end = consume_path_len(body);
+        if end > 5 {
+            return Some(2 + ws_len + end);
+        }
+    }
+
+    let trimmed_prefix_len = if body.starts_with("async ") {
+        6
+    } else if body.starts_with("new ") {
+        4
+    } else {
+        0
+    };
+    let fn_and_rest = &body[trimmed_prefix_len..];
+
+    // Direct location without parens: `at /Users/...:10:2` or `at src/main.rs:42:5`
+    let first_tok_len = fn_and_rest
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace() || matches!(ch, ')' | ',' | ';'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(fn_and_rest.len());
+    if first_tok_len > 0 {
+        let tok = &fn_and_rest[..first_tok_len];
+        let looks_like_source_loc = (tok.contains('/') || tok.contains('\\'))
+            && tok.contains(':')
+            && tok.chars().any(|c| c.is_ascii_digit());
+        if looks_like_source_loc {
+            return Some(2 + ws_len + trimmed_prefix_len + first_tok_len);
+        }
+    }
+
+    // Standard `at <fn> (<location>)` frame
+    let mut fn_chars = fn_and_rest.char_indices();
+    let mut saw_fn_char = false;
+    let mut paren_start = None;
+    for (idx, ch) in &mut fn_chars {
+        if matches!(ch, '\n' | '\r') {
+            break;
+        }
+        if ch == '(' && saw_fn_char {
+            paren_start = Some(idx);
+            break;
+        }
+        if ch.is_whitespace() {
+            let after_ws = &fn_and_rest[idx..];
+            if saw_fn_char && after_ws.starts_with(" (") {
+                paren_start = Some(idx + 1);
+            }
+            break;
+        }
+        saw_fn_char = true;
+    }
+
+    if let Some(open_idx) = paren_start
+        && open_idx <= 120
+    {
+        let inside_and_after = &fn_and_rest[open_idx + 1..];
+        if let Some(close_rel) = inside_and_after
+            .char_indices()
+            .take_while(|(idx, ch)| *idx <= 256 && !matches!(ch, '\n' | '\r'))
+            .find(|(_, ch)| *ch == ')')
+            .map(|(idx, _)| idx)
+        {
+            let inside = &inside_and_after[..close_rel];
+            let looks_like_frame_loc = inside.contains('/')
+                || inside.contains('\\')
+                || inside.contains("file:")
+                || inside.contains("node:")
+                || inside.contains("<anonymous>")
+                || (inside.contains(':') && inside.chars().any(|c| c.is_ascii_digit()));
+            if looks_like_frame_loc {
+                return Some(2 + ws_len + trimmed_prefix_len + open_idx + 1 + close_rel + 1);
+            }
+        }
+    }
+
+    None
+}
+
+fn match_filesystem_path_len(rest: &str) -> Option<usize> {
+    const UNIX_PREFIXES: &[&str] = &[
+        "/Users/",
+        "/home/",
+        "/private/",
+        "/var/",
+        "/tmp/",
+        "/etc/",
+        "/opt/",
+        "/Library/",
+        "/Applications/",
+        "/Volumes/",
+        "/System/",
+        "/usr/",
+        "~/",
+    ];
+
+    let after_file_scheme = if rest
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://"))
+    {
+        (&rest[7..], 7usize)
+    } else {
+        (rest, 0usize)
+    };
+    let (candidate, scheme_len) = after_file_scheme;
+
+    let mut chars = candidate.chars();
+    let is_win_drive = matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(d), Some(':'), Some('\\' | '/')) if d.is_ascii_alphabetic()
+    );
+    let is_unc = candidate.starts_with("\\\\")
+        && candidate[2..]
+            .chars()
+            .next()
+            .is_some_and(|c| !c.is_whitespace() && c != '\\');
+    let is_unix_root = UNIX_PREFIXES.iter().any(|p| candidate.starts_with(p));
+    let is_slash_win_drive = scheme_len > 0
+        && candidate.starts_with('/')
+        && {
+            let mut c = candidate[1..].chars();
+            matches!(
+                (c.next(), c.next(), c.next()),
+                (Some(d), Some(':'), Some('/' | '\\')) if d.is_ascii_alphabetic()
+            )
+        };
+
+    if is_win_drive || is_unc || is_unix_root || is_slash_win_drive {
+        let path_len = consume_path_len(candidate);
+        if path_len > 0 {
+            return Some(scheme_len + path_len);
+        }
+    }
+
+    None
+}
+
+fn redact_stack_frames_and_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut prev_ch: Option<char> = None;
+
+    while i < input.len() {
+        let rest = &input[i..];
+        let at_word_start = prev_ch.is_none_or(char::is_whitespace);
+        if at_word_start && let Some(frame_len) = match_stack_frame_len(rest) {
+            out.push_str("[REDACTED]");
+            i += frame_len;
+            prev_ch = Some(']');
+            continue;
+        }
+
+        let at_path_boundary = prev_ch.is_none_or(|c| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '{' | '\'' | '"' | '=' | ',' | ':' | ';')
+        });
+        if at_path_boundary && let Some(path_len) = match_filesystem_path_len(rest) {
+            out.push_str("[REDACTED]");
+            i += path_len;
+            prev_ch = Some(']');
+            continue;
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_ch = Some(ch);
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
 fn redact_token_prefixes(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -495,9 +698,11 @@ fn redact_token_prefixes(input: &str) -> String {
 }
 
 pub fn sanitize_notification_body(raw: &str) -> String {
-    let mut collapsed = String::with_capacity(raw.len());
+    let without_frames_or_paths = redact_stack_frames_and_paths(raw);
+    let redacted = redact_token_prefixes(&without_frames_or_paths);
+    let mut collapsed = String::with_capacity(redacted.len());
     let mut last_was_space = false;
-    for ch in raw.chars() {
+    for ch in redacted.chars() {
         let normalized = if ch.is_control() || ch.is_whitespace() {
             ' '
         } else {
@@ -514,12 +719,11 @@ pub fn sanitize_notification_body(raw: &str) -> String {
         }
     }
     let trimmed = collapsed.trim();
-    let redacted = redact_token_prefixes(trimmed);
-    let char_count = redacted.chars().count();
+    let char_count = trimmed.chars().count();
     if char_count <= 140 {
-        redacted
+        trimmed.to_string()
     } else {
-        let mut clamped: String = redacted.chars().take(137).collect();
+        let mut clamped: String = trimmed.chars().take(137).collect();
         clamped.push_str("...");
         clamped
     }
@@ -531,6 +735,20 @@ fn dedup_ttl_for_key(key: &str) -> Duration {
     } else {
         NOTIFICATION_THREAD_COOLDOWN
     }
+}
+
+fn scoped_cooldown_key(kind: NotificationKind, key: &str) -> String {
+    if let Some(tid) = key.strip_prefix("thread:")
+        && !tid.starts_with("completed:")
+        && !tid.starts_with("alert:")
+    {
+        let category = match kind {
+            NotificationKind::Completed => "completed",
+            NotificationKind::Failed | NotificationKind::Attention => "alert",
+        };
+        return format!("thread:{category}:{tid}");
+    }
+    key.to_string()
 }
 
 pub fn should_dispatch_os_notification(
@@ -557,9 +775,10 @@ pub fn should_dispatch_os_notification(
 
     cooldowns.retain(|k, ts| now.saturating_duration_since(*ts) < dedup_ttl_for_key(k));
 
-    if let Some(key) = dedup_key.filter(|s| !s.is_empty()) {
-        if let Some(prev) = cooldowns.get(key)
-            && now.saturating_duration_since(*prev) < dedup_ttl_for_key(key)
+    if let Some(raw_key) = dedup_key.filter(|s| !s.is_empty()) {
+        let key = scoped_cooldown_key(kind, raw_key);
+        if let Some(prev) = cooldowns.get(&key)
+            && now.saturating_duration_since(*prev) < dedup_ttl_for_key(&key)
         {
             return false;
         }
@@ -573,7 +792,7 @@ pub fn should_dispatch_os_notification(
             };
             cooldowns.remove(&oldest_key);
         }
-        cooldowns.insert(key.to_string(), now);
+        cooldowns.insert(key, now);
     }
 
     true
@@ -589,6 +808,8 @@ fn clear_thread_notification_cooldowns(
     match thread_id {
         Some(tid) if !tid.is_empty() => {
             map.remove(&format!("thread:{tid}"));
+            map.remove(&format!("thread:completed:{tid}"));
+            map.remove(&format!("thread:alert:{tid}"));
         }
         _ => {
             map.retain(|k, _| !k.starts_with("thread:"));
@@ -3514,6 +3735,30 @@ mod tests {
         assert!(!utf8_clean.contains("secret_tok_999"));
         assert!(utf8_clean.contains("Bearer [REDACTED]"));
         assert!(utf8_clean.contains("“Task · build… — ✅”"));
+
+        // Filesystem paths (Unix/macOS/Windows) and JS/Rust stack frames are redacted
+        let paths_and_stack = concat!(
+            "Failed reading /Users/alice/.ssh/id_rsa and /private/var/folders/x/y/secret.db ",
+            "plus /tmp/run-1.log and C:\\Users\\alice\\AppData\\Local\\app.db\n",
+            "    at runTurn (file:///Users/alice/app/src/index.ts:42:9)\n",
+            "    at file:///private/tmp/worker.mjs:10:2\n",
+            "    at crates/host/src/main.rs:88:5"
+        );
+        let paths_clean = sanitize_notification_body(paths_and_stack);
+        assert!(!paths_clean.contains("/Users/alice"));
+        assert!(!paths_clean.contains("/private/var"));
+        assert!(!paths_clean.contains("/tmp/run-1"));
+        assert!(!paths_clean.contains("C:\\Users\\alice"));
+        assert!(!paths_clean.contains("runTurn"));
+        assert!(!paths_clean.contains("worker.mjs"));
+        assert!(!paths_clean.contains("main.rs:88"));
+        assert!(paths_clean.contains("Failed reading [REDACTED]"));
+
+        // Normal prose with "at" and parenthetical details stays intact
+        assert_eq!(
+            sanitize_notification_body("Stopped at step 2 (user cancelled)"),
+            "Stopped at step 2 (user cancelled)"
+        );
     }
 
     #[test]
@@ -3548,7 +3793,7 @@ mod tests {
             t0,
         ));
 
-        // Background dispatches, and 10s thread cooldown throttles repeats
+        // Background dispatches, and 10s thread cooldown throttles repeats within same category
         assert!(should_dispatch_os_notification(
             &default_prefs,
             NotificationKind::Completed,
@@ -3557,9 +3802,26 @@ mod tests {
             &mut cooldowns,
             t0,
         ));
+        // A failed notification 100ms after completed on the SAME thread must NOT be suppressed
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Failed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_millis(100),
+        ));
         assert!(!should_dispatch_os_notification(
             &default_prefs,
             NotificationKind::Completed,
+            false,
+            Some("thread:t1"),
+            &mut cooldowns,
+            t0 + Duration::from_secs(5),
+        ));
+        assert!(!should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Failed,
             false,
             Some("thread:t1"),
             &mut cooldowns,
@@ -3572,6 +3834,23 @@ mod tests {
             Some("thread:t1"),
             &mut cooldowns,
             t0 + Duration::from_secs(11),
+        ));
+        // Attention notification on a fresh thread is also independent of an earlier Completed notification
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Completed,
+            false,
+            Some("thread:t-attn"),
+            &mut cooldowns,
+            t0,
+        ));
+        assert!(should_dispatch_os_notification(
+            &default_prefs,
+            NotificationKind::Attention,
+            false,
+            Some("thread:t-attn"),
+            &mut cooldowns,
+            t0 + Duration::from_millis(100),
         ));
 
         // Approval dedup suppresses duplicate approvalId

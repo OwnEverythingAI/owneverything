@@ -789,11 +789,66 @@ describe("ThreadStore + SQLite worker", () => {
         priorOutputs: [],
       });
 
+      // Unrelated waiting_interaction turn on same thread MUST still appear in listStrandedTurns,
+      // while turn-scoped sourceTurnId workspace_approval_link turn stays excluded.
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-unrelated-wait",
+        userMessageId: "msg-s-unrel",
+        text: "Interactive waiting turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-unrelated-wait",
+        threadId: "th-sched-v5",
+        status: "waiting_interaction",
+      });
+      await store.acceptTurn({
+        threadId: "th-sched-v5",
+        turnId: "turn-linked-wait",
+        userMessageId: "msg-s-linked",
+        text: "Approval-linked turn",
+        attachments: [],
+        providerSessionId: null,
+        principalKind: "human",
+        triggerKind: "user_message",
+      });
+      await store.updateTurnStatus({
+        turnId: "turn-linked-wait",
+        threadId: "th-sched-v5",
+        status: "waiting_interaction",
+      });
+      await store.createInteraction({
+        id: "int-linked-wait",
+        threadId: "th-sched-v5",
+        turnId: null,
+        kind: "workspace_approval_link",
+        title: "Approval required",
+        payload: {
+          workspaceId: "ws-v5",
+          approvalId: "appr-linked-1",
+          sourceTurnId: "turn-linked-wait",
+        },
+      });
+
       const stranded = await store.listStrandedTurns();
       assert.equal(
         stranded.some((s) => s.turn.id === "turn-srun-2-s0"),
         false,
         "waiting_interaction turn with active paused_checkpoints row must be excluded from listStrandedTurns",
+      );
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-linked-wait"),
+        false,
+        "waiting_interaction turn matching workspace_approval_link sourceTurnId must be excluded",
+      );
+      assert.equal(
+        stranded.some((s) => s.turn.id === "turn-unrelated-wait"),
+        true,
+        "unrelated waiting_interaction turn on same thread must remain stranded for boot reconciliation",
       );
       assert.equal(
         stranded.some((s) => s.turn.id === "turn-arun-1"),

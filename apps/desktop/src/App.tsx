@@ -52,11 +52,15 @@ export function App() {
     void Promise.all([
       desktopIpc.listen<ApprovalNotificationEvent>(
         "desktop://approval-notification",
-        () => {
+        (payload) => {
           if (!active) return;
-          void cockpitStore.refreshOperationalLists(
-            cockpitStore.getSnapshot().activeWorkspaceId ?? undefined,
-          );
+          const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
+          if (payload?.workspaceId) {
+            void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
+          }
+          if (!payload?.workspaceId || payload.workspaceId === activeWs) {
+            void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
+          }
         },
       ),
       desktopIpc.listen<RunUpdateEvent>("desktop://run-update", () => {
@@ -72,11 +76,18 @@ export function App() {
           cockpitStore.applySyncStateEvent(payload);
         },
       ),
-      desktopIpc.listen("desktop://invalidation", () => {
-        if (!active) return;
-        const wsId = cockpitStore.getSnapshot().activeWorkspaceId ?? undefined;
-        void cockpitStore.refreshOperationalLists(wsId);
-      }),
+      desktopIpc.listen<{ readonly workspaceId?: string } | undefined>(
+        "desktop://invalidation",
+        (payload) => {
+          if (!active) return;
+          const activeWs = cockpitStore.getSnapshot().activeWorkspaceId;
+          if (payload?.workspaceId && payload.workspaceId !== activeWs) {
+            void cockpitStore.refreshWorkspaceApprovals(payload.workspaceId);
+            return;
+          }
+          void cockpitStore.refreshOperationalLists(activeWs ?? undefined);
+        },
+      ),
       desktopIpc.listen<SidecarStatusEvent>(
         "desktop://sidecar-status",
         (payload) => {
@@ -203,9 +214,16 @@ export function App() {
     () =>
       getTotalAttentionCount({
         threadsById: state.threadsById,
+        interactionsByThread: state.interactionsByThread,
+        approvalsByWorkspaceId: state.approvalsByWorkspaceId,
         approvals: state.approvals,
       }),
-    [state.threadsById, state.approvals],
+    [
+      state.threadsById,
+      state.interactionsByThread,
+      state.approvalsByWorkspaceId,
+      state.approvals,
+    ],
   );
 
   useEffect(() => {

@@ -106,15 +106,67 @@ export function isAttentionThread(thread: ThreadSummary): boolean {
 }
 
 export function getTotalAttentionCount(
-  state: Pick<CockpitState, "threadsById" | "approvals">,
+  state: Pick<
+    CockpitState,
+    "threadsById" | "interactionsByThread" | "approvalsByWorkspaceId" | "approvals"
+  >,
 ): number {
-  const pendingApprovals = state.approvals.filter(
-    (item) => item.approval.status === "pending",
-  ).length;
-  const attentionThreads = Object.values(state.threadsById).filter(
-    isAttentionThread,
-  ).length;
-  return pendingApprovals + attentionThreads;
+  const pendingApprovalKeys = new Set<string>();
+  for (const list of Object.values(state.approvalsByWorkspaceId)) {
+    for (const item of list) {
+      if (item.approval.status === "pending") {
+        pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
+      }
+    }
+  }
+  for (const item of state.approvals) {
+    if (item.approval.status === "pending") {
+      pendingApprovalKeys.add(`${item.workspaceId}:${item.approval.id}`);
+    }
+  }
+
+  let attentionThreads = 0;
+  for (const thread of Object.values(state.threadsById)) {
+    if (!isAttentionThread(thread)) continue;
+
+    const hasIndependentAttention =
+      thread.unreadCount > 0 ||
+      thread.status === "failed" ||
+      thread.status === "unknown_outcome";
+    if (hasIndependentAttention) {
+      attentionThreads += 1;
+      continue;
+    }
+
+    const pendingIx = (state.interactionsByThread[thread.id] ?? []).filter(
+      (ix) => ix.status === "pending",
+    );
+    const coveredSolelyByCountedApprovals =
+      pendingIx.length > 0 &&
+      pendingIx.every((ix) => {
+        if (ix.kind !== "workspace_approval_link") return false;
+        const payload = ix.payload ?? {};
+        const wsId =
+          typeof payload["workspaceId"] === "string" &&
+          payload["workspaceId"].trim()
+            ? payload["workspaceId"]
+            : thread.workspaceConnectionId;
+        const approvalId =
+          typeof payload["approvalId"] === "string"
+            ? payload["approvalId"]
+            : "";
+        return (
+          approvalId !== "" &&
+          pendingApprovalKeys.has(`${wsId}:${approvalId}`)
+        );
+      });
+
+    if (!coveredSolelyByCountedApprovals) {
+      attentionThreads += 1;
+    }
+  }
+
+  return pendingApprovalKeys.size + attentionThreads;
 }
 
 export interface StreamingDeltaState {
@@ -186,6 +238,9 @@ export interface CockpitState {
   readonly searchResults: readonly ThreadSearchHit[];
 
   readonly approvals: readonly ApprovalWithWorkspace[];
+  readonly approvalsByWorkspaceId: Readonly<
+    Record<string, readonly ApprovalWithWorkspace[]>
+  >;
   readonly automations: readonly ScheduledJobWithWorkspace[];
   readonly runs: readonly PairedRunSummary[];
   readonly grantedFolders: readonly string[];
@@ -320,6 +375,7 @@ function createInitialState(): CockpitState {
     searchQuery: "",
     searchResults: [],
     approvals: [],
+    approvalsByWorkspaceId: {},
     automations: [],
     runs: [],
     grantedFolders: [],
@@ -467,6 +523,7 @@ export function createCockpitStore(
   const pendingScrollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const pendingScrollValues = new Map<string, number>();
   let searchRequestSeq = 0;
+  let operationalListRequestSeq = 0;
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1260,6 +1317,7 @@ export function createCockpitStore(
         } else {
           await actions.refreshOperationalLists();
         }
+        await actions.refreshApprovalsAcrossWorkspaces().catch(() => {});
       });
     },
 
@@ -1594,21 +1652,91 @@ export function createCockpitStore(
       await transport.setAttentionBadge(count).catch(() => {});
     },
 
+    async refreshWorkspaceApprovals(workspaceId: string): Promise<void> {
+      if (!transport.isTauri()) return;
+      const fetched = await transport.listApprovals(workspaceId).catch(() => null);
+      if (!fetched) return;
+      const scoped = fetched.filter((a) => a.workspaceId === workspaceId);
+      setState((prev) => ({
+        ...prev,
+        approvalsByWorkspaceId: {
+          ...prev.approvalsByWorkspaceId,
+          [workspaceId]: scoped,
+        },
+        ...(prev.activeWorkspaceId === workspaceId ? { approvals: scoped } : {}),
+      }));
+    },
+
+    async refreshApprovalsAcrossWorkspaces(
+      workspaceIds?: readonly string[],
+    ): Promise<void> {
+      if (!transport.isTauri()) return;
+      const targets = Array.from(
+        new Set(workspaceIds ?? state.workspaceOrder),
+      ).filter(Boolean);
+      if (targets.length === 0) return;
+      await Promise.allSettled(
+        targets.map((wsId) => actions.refreshWorkspaceApprovals(wsId)),
+      );
+    },
+
     async refreshOperationalLists(workspaceId?: string): Promise<void> {
       if (!transport.isTauri()) return;
-      const filterId = workspaceId ?? undefined;
+      const filterId = workspaceId ?? state.activeWorkspaceId ?? undefined;
+      const reqSeq = ++operationalListRequestSeq;
       await runOperation("refresh:ops", async () => {
-        const [approvals, automations, runs] = await Promise.all([
+        const [rawApprovals, rawAutomations, rawRuns] = await Promise.all([
           transport.listApprovals(filterId).catch(() => []),
           transport.listAutomations(filterId).catch(() => []),
           transport.listRuns(filterId).catch(() => []),
         ]);
-        setState((prev) => ({
-          ...prev,
-          approvals,
-          automations,
-          runs,
-        }));
+
+        const approvals = filterId
+          ? rawApprovals.filter((a) => a.workspaceId === filterId)
+          : rawApprovals;
+        const automations = filterId
+          ? rawAutomations.filter((a) => a.workspaceId === filterId)
+          : rawAutomations;
+        const runs = filterId
+          ? rawRuns.filter((r) => r.workspaceId === filterId)
+          : rawRuns;
+
+        setState((prev) => {
+          const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
+          if (filterId) {
+            nextApprovalsByWs[filterId] = approvals;
+          } else {
+            const grouped: Record<string, ApprovalWithWorkspace[]> = {};
+            for (const item of approvals) {
+              const list = grouped[item.workspaceId] ?? [];
+              list.push(item);
+              grouped[item.workspaceId] = list;
+            }
+            for (const [wsId, list] of Object.entries(grouped)) {
+              nextApprovalsByWs[wsId] = list;
+            }
+          }
+
+          const isStale =
+            reqSeq !== operationalListRequestSeq ||
+            (filterId !== undefined &&
+              prev.activeWorkspaceId !== null &&
+              prev.activeWorkspaceId !== filterId);
+          if (isStale) {
+            return {
+              ...prev,
+              approvalsByWorkspaceId: nextApprovalsByWs,
+            };
+          }
+
+          return {
+            ...prev,
+            approvals,
+            approvalsByWorkspaceId: nextApprovalsByWs,
+            automations,
+            runs,
+          };
+        });
       });
     },
 
@@ -1707,11 +1835,19 @@ export function createCockpitStore(
       }
       if (prevWs !== targetWs) {
         actions.clearSearch();
+        operationalListRequestSeq += 1;
       }
       setState((prev) => ({
         ...prev,
         activeWorkspaceId: targetWs,
         activeInlineView: "threads",
+        ...(prevWs !== targetWs
+          ? {
+              approvals: prev.approvalsByWorkspaceId[targetWs] ?? [],
+              automations: [],
+              runs: [],
+            }
+          : {}),
         activeThreadIdByWorkspace: {
           ...prev.activeThreadIdByWorkspace,
           [targetWs]: threadId,
@@ -1829,9 +1965,13 @@ export function createCockpitStore(
         void actions.flushScrollOffset(prevThreadId);
       }
       actions.clearSearch();
+      operationalListRequestSeq += 1;
       setState((prev) => ({
         ...prev,
         activeWorkspaceId: workspaceId,
+        approvals: prev.approvalsByWorkspaceId[workspaceId] ?? [],
+        automations: prevWs === workspaceId ? prev.automations : [],
+        runs: prevWs === workspaceId ? prev.runs : [],
       }));
       if (transport.isTauri()) {
         await Promise.all([
@@ -2611,11 +2751,18 @@ export function createCockpitStore(
                 (i) => i.status === "pending",
               ).length;
               const existingThread = prev.threadsById[params.threadId];
+              const wsApprovals = (
+                prev.approvalsByWorkspaceId[workspaceId] ?? []
+              ).filter((item) => item.approval.id !== approvalId);
               return {
                 ...prev,
                 approvals: prev.approvals.filter(
                   (item) => item.approval.id !== approvalId,
                 ),
+                approvalsByWorkspaceId: {
+                  ...prev.approvalsByWorkspaceId,
+                  [workspaceId]: wsApprovals,
+                },
                 interactionsByThread: {
                   ...prev.interactionsByThread,
                   [params.threadId]: list,
@@ -2634,8 +2781,13 @@ export function createCockpitStore(
               };
             });
             await actions
-              .refreshOperationalLists(state.activeWorkspaceId ?? undefined)
+              .refreshOperationalLists(
+                state.activeWorkspaceId ?? workspaceId,
+              )
               .catch(() => {});
+            if (state.activeWorkspaceId && state.activeWorkspaceId !== workspaceId) {
+              void actions.refreshWorkspaceApprovals(workspaceId).catch(() => {});
+            }
             return;
           }
 
@@ -2852,6 +3004,17 @@ export function createCockpitStore(
       actions.clearSearch();
       await runOperation(`unpair:${workspaceId}`, async () => {
         await transport.unpairWorkspace(workspaceId);
+        setState((prev) => {
+          const nextApprovalsByWs = { ...prev.approvalsByWorkspaceId };
+          delete nextApprovalsByWs[workspaceId];
+          return {
+            ...prev,
+            approvalsByWorkspaceId: nextApprovalsByWs,
+            ...(prev.activeWorkspaceId === workspaceId
+              ? { approvals: [], automations: [], runs: [] }
+              : {}),
+          };
+        });
         await actions.refreshConnections();
       });
     },
@@ -2884,22 +3047,30 @@ export function createCockpitStore(
           decision,
           expectedVersion: item.approval.version,
         });
-        await actions.refreshOperationalLists(
-          state.activeWorkspaceId ?? undefined,
-        );
+        await actions.refreshOperationalLists(item.workspaceId);
+        if (state.activeWorkspaceId && state.activeWorkspaceId !== item.workspaceId) {
+          await actions.refreshOperationalLists(state.activeWorkspaceId);
+        }
       });
     },
 
     async startLocalMode(): Promise<void> {
       await runOperation("local:start", async () => {
         const next = await transport.startLocalMode();
+        operationalListRequestSeq += 1;
         setState((prev) => ({
           ...prev,
           localStatus: next,
           activeWorkspaceId: "local",
+          approvals: prev.approvalsByWorkspaceId["local"] ?? [],
+          automations: [],
+          runs: [],
         }));
         await actions.refreshConnections();
-        await actions.refreshThreads("local");
+        await Promise.all([
+          actions.refreshThreads("local"),
+          actions.refreshOperationalLists("local"),
+        ]);
       });
     },
 

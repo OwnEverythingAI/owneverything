@@ -1770,7 +1770,7 @@ describe("cockpitStore", () => {
       );
 
       // 4. Versionless workspace_approval_link must reject even when state.approvals holds a matching approval with a version.
-      await store.refreshOperationalLists("ws_north");
+      await store.selectWorkspace("ws_north");
       const listCallsBeforeResolve = listApprovalsCalls;
       assert.equal(store.getSnapshot().approvals.length, 1);
       store._applySnapshotForTest({
@@ -2184,6 +2184,7 @@ describe("cockpitStore", () => {
         {
           listApprovals: async (wsId) => {
             listFilters.push({ op: "approvals", wsId });
+            if (wsId === "local") return [];
             return [
               {
                 workspaceId: "ws_other",
@@ -2232,7 +2233,8 @@ describe("cockpitStore", () => {
         { op: "runs", wsId: "local" },
       ]);
 
-      // 2. Cross-workspace attention badge aggregation across ALL loaded threads + pending approvals.
+      // 2. Cross-workspace attention badge aggregation across ALL loaded threads + approvalsByWorkspaceId.
+      await store.refreshWorkspaceApprovals("ws_other");
       store._applySnapshotForTest(makeSnapshot(localThread, 1));
       store._applySnapshotForTest(makeSnapshot(autoThread, 1));
       const totalAttention = getTotalAttentionCount(store.getSnapshot());
@@ -2298,6 +2300,162 @@ describe("cockpitStore", () => {
         store.getSnapshot().notificationPrefs?.notifyOnCompletion,
         false,
       );
+    } finally {
+      store._disposeTimers();
+    }
+  });
+
+  it("isolates Local Mode operational lists, drops stale prior-workspace responses on switch, and deduplicates cross-workspace approval badge counts", async () => {
+    let resolveSlowPairedApprovals!: (value: never) => void;
+    let resolveSlowPairedAutomations!: (value: never) => void;
+    let resolveSlowPairedRuns!: (value: never) => void;
+
+    const pairedApproval = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      approval: {
+        id: "apr_cloud_1",
+        version: 2,
+        status: "pending",
+        action: "crm.send",
+        riskTier: "external_effect",
+        stepTitle: "Send note",
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      } as never,
+    };
+
+    const pairedSchedule = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      schedule: {
+        id: "sched_cloud_1",
+        name: "Cloud job",
+        enabled: true,
+        pausedAt: null,
+        pausedReason: null,
+        scheduleKind: "cron" as const,
+        cronExpression: "0 * * * *",
+        timeZone: "UTC",
+        runAt: null,
+        mode: "agent" as const,
+        executionTarget: "paired_desktop" as const,
+        ownerUserId: null,
+        agentId: "ag_1",
+        threadMode: "fresh" as const,
+        threadKey: null,
+        prompt: "Run",
+        scriptConfig: null,
+        nextRunAt: null,
+        lastRunAt: null,
+        lastOutcome: null,
+        responsibleMemberId: "mem_1",
+        version: 1,
+        createdAt: "2026-12-18T00:00:00.000Z",
+        updatedAt: "2026-12-18T00:00:00.000Z",
+      },
+    };
+
+    const pairedRun = {
+      workspaceId: "ws_cloud",
+      workspaceName: "Cloud Studio",
+      kind: "scheduled" as const,
+      id: "run_cloud_1",
+      title: "Cloud run",
+      status: "running",
+      target: "paired_desktop",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+      summary: null,
+      error: null,
+    };
+
+    const store = createCockpitStore(
+      makeMockTransport(async () => ({}), {
+        listApprovals: async (wsId) => {
+          if (wsId === "ws_cloud") {
+            return new Promise((resolve) => {
+              resolveSlowPairedApprovals = resolve;
+            });
+          }
+          return [];
+        },
+        listAutomations: async (wsId) => {
+          if (wsId === "ws_cloud") {
+            return new Promise((resolve) => {
+              resolveSlowPairedAutomations = resolve;
+            });
+          }
+          return [];
+        },
+        listRuns: async (wsId) => {
+          if (wsId === "ws_cloud") {
+            return new Promise((resolve) => {
+              resolveSlowPairedRuns = resolve;
+            });
+          }
+          return [];
+        },
+      }),
+    );
+
+    try {
+      // Seed active workspace as ws_cloud and kick off a slow operational list fetch.
+      const slowCloudRefresh = store.selectWorkspace("ws_cloud");
+      // Before ws_cloud responds, switch to "local".
+      await store.selectWorkspace("local");
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      // Late stale responses from ws_cloud arrive — must NOT overwrite local lists!
+      resolveSlowPairedApprovals([pairedApproval] as never);
+      resolveSlowPairedAutomations([pairedSchedule] as never);
+      resolveSlowPairedRuns([pairedRun] as never);
+      await slowCloudRefresh;
+
+      assert.equal(store.getSnapshot().activeWorkspaceId, "local");
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(store.getSnapshot().automations.length, 0);
+      assert.equal(store.getSnapshot().runs.length, 0);
+
+      // Background approvalsByWorkspaceId for ws_cloud counts toward badge WITHOUT leaking into state.approvals for "local",
+      // and a waiting_interaction thread linked to apr_cloud_1 is NOT double-counted!
+      assert.equal(
+        store.getSnapshot().approvalsByWorkspaceId["ws_cloud"]?.length,
+        1,
+      );
+      const linkedThread = makeThread({
+        id: "th_linked_cloud",
+        workspaceConnectionId: "ws_cloud",
+        status: "waiting_interaction",
+        pendingInteractionCount: 1,
+        unreadCount: 0,
+      });
+      store._applySnapshotForTest({
+        ...makeSnapshot(linkedThread, 2),
+        interactions: [
+          {
+            id: "ix_cloud_link",
+            threadId: "th_linked_cloud",
+            turnId: "turn_2",
+            kind: "workspace_approval_link",
+            status: "pending",
+            title: "Send note",
+            payload: {
+              workspaceId: "ws_cloud",
+              approvalId: "apr_cloud_1",
+              expectedVersion: 2,
+            },
+            resolution: null,
+            createdAt: "2026-12-18T00:00:00.000Z",
+            resolvedAt: null,
+          },
+        ],
+      });
+
+      assert.equal(store.getSnapshot().approvals.length, 0);
+      assert.equal(getTotalAttentionCount(store.getSnapshot()), 1);
     } finally {
       store._disposeTimers();
     }

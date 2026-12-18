@@ -2513,12 +2513,22 @@ class SqliteWorkerEngine {
                    EXISTS (
                      SELECT 1 FROM paused_checkpoints pc
                      WHERE pc.thread_id = t.thread_id
+                       AND json_valid(pc.checkpoint_json)
+                       AND json_extract(pc.checkpoint_json, '$.stepIndex') IS NOT NULL
+                       AND t.id = ('turn-' || pc.schedule_run_id || '-s' || json_extract(pc.checkpoint_json, '$.stepIndex'))
                    )
                    OR EXISTS (
                      SELECT 1 FROM interactions i
                      WHERE i.thread_id = t.thread_id
                        AND i.status = 'pending'
                        AND i.kind = 'workspace_approval_link'
+                       AND (
+                         i.turn_id = t.id
+                         OR (
+                           json_valid(i.payload_json)
+                           AND json_extract(i.payload_json, '$.sourceTurnId') = t.id
+                         )
+                       )
                    )
                  )
                )

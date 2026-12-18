@@ -548,11 +548,10 @@ async function main(): Promise<void> {
           });
           runner.setThreadHost(threadHost);
 
-          if (p.workspaces || p.grantedFolders) {
-            const workspaces = p.workspaces ?? [];
-            const grantedFolders = p.grantedFolders ?? [];
+          const workspaces = p.workspaces ?? [];
+          const grantedFolders = p.grantedFolders ?? [];
+          if (p.workspaces) {
             await syncConnections(workspaces);
-            await runner.syncWorkspaces(workspaces, grantedFolders);
           }
 
           const localStatus = localRuntime.getStatus();
@@ -565,10 +564,16 @@ async function main(): Promise<void> {
               ownerEmail: p.localCredentials?.ownerEmail ?? null,
               ownerPassword: p.localCredentials?.ownerPassword ?? null,
             });
-            registerLocalWithRunner();
           }
 
           await threadHost.reconcileOnBoot();
+
+          if (p.workspaces || p.grantedFolders) {
+            await runner.syncWorkspaces(workspaces, grantedFolders);
+          }
+          if (localStatus.running && localStatus.origin && connectionRegistry) {
+            registerLocalWithRunner();
+          }
 
           emit({
             type: "response",

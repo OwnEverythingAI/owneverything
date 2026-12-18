@@ -4875,4 +4875,601 @@ describe("PairedRunner pipeline lease loss & checkpoint regressions", () => {
       await new Promise<void>((r) => server.close(() => r()));
     }
   });
+
+  it("resumed checkpoint pipeline skips renewPairedLease even across wakeAll and completes with original leaseToken", async () => {
+    const appDataDir = makeTempDir("runner-cp-norenew-");
+    let claimed = false;
+    let approvedUpstream = false;
+    let renewCalls = 0;
+    let stepActionCalls = 0;
+    const reports: Array<Record<string, unknown>> = [];
+    const sockets = new Set<Socket>();
+    const sseClients = new Set<http.ServerResponse>();
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ok\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c.toString("utf8")));
+        req.on("end", () => {
+          void (async () => {
+            const body = JSON.parse(raw) as {
+              action?: string;
+              input?: Record<string, unknown>;
+            };
+            const action = body.action ?? "";
+            const replyOk = (payload: unknown) => {
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ result: payload }));
+            };
+            if (action === "workspace.approval.list") {
+              return replyOk({ rows: [], nextAfter: null });
+            }
+            if (action === "automations.schedule.claimPaired") {
+              if (!claimed) {
+                claimed = true;
+                return replyOk({
+                  runs: [
+                    {
+                      run: { id: "srun-norenew-1", leaseToken: "lt-orig-cp" },
+                      job: {
+                        id: "sched-norenew-1",
+                        name: "Checkpoint Resume NoRenew",
+                        mode: "script",
+                        threadMode: "persistent",
+                        scriptConfig: {
+                          steps: [
+                            {
+                              stepIndex: 0,
+                              title: "Approved Action",
+                              kind: "action",
+                              requiresApproval: true,
+                              spec: { action: "crm.contact.search", input: {} },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                });
+              }
+              return replyOk({ runs: [] });
+            }
+            if (action === "workspace.approval.requestCheckpoint") {
+              return replyOk({
+                status: "pending_approval",
+                approvalId: "appr-norenew-1",
+                version: 1,
+              });
+            }
+            if (action === "workspace.approval.get") {
+              if (!approvedUpstream) {
+                return replyOk({
+                  id: "appr-norenew-1",
+                  status: "pending",
+                  version: 1,
+                  action: "crm.contact.search",
+                });
+              }
+              return replyOk({
+                id: "appr-norenew-1",
+                status: "approved",
+                checkpointState: "ready_to_resume",
+                version: 2,
+                action: "crm.contact.search",
+              });
+            }
+            if (action === "workspace.approval.claimResume") {
+              return replyOk({
+                checkpoint: {
+                  stepIndex: 0,
+                  totalSteps: 1,
+                  workingDir: null,
+                  remainingSteps: [
+                    {
+                      stepIndex: 0,
+                      title: "Approved Action",
+                      kind: "action",
+                      spec: {
+                        action: "crm.contact.search",
+                        input: {},
+                        requiresApproval: true,
+                      },
+                    },
+                  ],
+                  resumeContext: {
+                    scheduleName: "Checkpoint Resume NoRenew",
+                    threadMode: "persistent",
+                    outputs: [],
+                  },
+                },
+              });
+            }
+            if (action === "automations.schedule.renewPairedLease") {
+              renewCalls += 1;
+              res.writeHead(409, { "content-type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  code: "CONFLICT",
+                  error: "Run is paused_approval, cannot renew lease",
+                }),
+              );
+              return;
+            }
+            if (action === "crm.contact.search") {
+              stepActionCalls += 1;
+              await new Promise((r) => setTimeout(r, 110));
+              return replyOk({ items: [] });
+            }
+            if (action === "automations.schedule.reportPaired") {
+              reports.push(body.input ?? {});
+              return replyOk({ status: "succeeded" });
+            }
+            if (action === "agents.paired.claimRun") {
+              return replyOk({ claim: null });
+            }
+            return replyOk({ ok: true });
+          })();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const reg = new WorkspaceConnectionRegistry({ store });
+    await reg.connectPaired({
+      id: "ws-norenew",
+      name: "NoRenew WS",
+      baseUrl,
+      token: "oe_user_norenew",
+      installationId: "inst-nr",
+      memberId: "mem-nr",
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: reg,
+    });
+    const runUpdates: Array<{ id: string; status: string }> = [];
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: reg,
+      leaseRenewIntervalMs: 25,
+      minBackoffMs: 250,
+      maxBackoffMs: 500,
+      hooks: {
+        onRunUpdate: (ev) => runUpdates.push({ id: ev.id, status: ev.status }),
+      },
+    });
+
+    try {
+      await runner.syncWorkspaces(
+        [{ id: "ws-norenew", name: "NoRenew WS", baseUrl, token: "oe_user_norenew" }],
+        [],
+      );
+      await runner.wakeWorkspace("ws-norenew");
+      await waitUntil(async () => (await store.listPausedCheckpoints()).length === 1);
+
+      approvedUpstream = true;
+      const wakePromise = runner.wakeWorkspace("ws-norenew");
+      await waitUntil(() => stepActionCalls === 1);
+      await runner.wakeAll();
+      await wakePromise;
+
+      await waitUntil(
+        () =>
+          reports.some((r) => r["exitCode"] === 0) &&
+          runUpdates.some((u) => u.id === "srun-norenew-1" && u.status === "succeeded"),
+      );
+      assert.equal(renewCalls, 0);
+      const doneReport = reports.find((r) => r["exitCode"] === 0)!;
+      assert.equal(doneReport["leaseToken"], "lt-orig-cp");
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const c of sseClients) c.end();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("aborts pipeline on user interrupt mid-action step and prevents subsequent step execution", async () => {
+    const appDataDir = makeTempDir("runner-pipe-interrupt-");
+    let claimed = false;
+    let step0Started = false;
+    let step1Calls = 0;
+    const reports: Array<Record<string, unknown>> = [];
+    const sockets = new Set<Socket>();
+    const sseClients = new Set<http.ServerResponse>();
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ok\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c.toString("utf8")));
+        req.on("end", () => {
+          void (async () => {
+            const body = JSON.parse(raw) as {
+              action?: string;
+              input?: Record<string, unknown>;
+            };
+            const action = body.action ?? "";
+            const replyOk = (payload: unknown) => {
+              if (res.writableEnded || res.destroyed) return;
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ result: payload }));
+            };
+            if (action === "workspace.approval.list") {
+              return replyOk({ rows: [], nextAfter: null });
+            }
+            if (action === "automations.schedule.claimPaired") {
+              if (!claimed) {
+                claimed = true;
+                return replyOk({
+                  runs: [
+                    {
+                      run: { id: "srun-pipe-int", leaseToken: "lt-pipe-int" },
+                      job: {
+                        id: "sched-pipe-int",
+                        name: "Interrupt Mid-Action Pipeline",
+                        mode: "script",
+                        threadMode: "persistent",
+                        scriptConfig: {
+                          steps: [
+                            {
+                              stepIndex: 0,
+                              title: "Slow Action",
+                              kind: "action",
+                              spec: { action: "crm.contact.search", input: {} },
+                            },
+                            {
+                              stepIndex: 1,
+                              title: "Follow-up Action",
+                              kind: "action",
+                              spec: { action: "projects.task.list", input: {} },
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  ],
+                });
+              }
+              return replyOk({ runs: [] });
+            }
+            if (action === "crm.contact.search") {
+              step0Started = true;
+              await new Promise((r) => setTimeout(r, 150));
+              return replyOk({ items: [] });
+            }
+            if (action === "projects.task.list") {
+              step1Calls += 1;
+              return replyOk({ items: [] });
+            }
+            if (action === "automations.schedule.reportPaired") {
+              reports.push(body.input ?? {});
+              return replyOk({ ok: true });
+            }
+            if (action === "agents.paired.claimRun") {
+              return replyOk({ claim: null });
+            }
+            return replyOk({ ok: true });
+          })();
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const reg = new WorkspaceConnectionRegistry({ store });
+    await reg.connectPaired({
+      id: "ws-pipe-int",
+      name: "PipeInt WS",
+      baseUrl,
+      token: "oe_user_pipe_int",
+      installationId: "inst-pi",
+      memberId: "mem-pi",
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: reg,
+    });
+    const runUpdates: Array<{ id: string; status: string }> = [];
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: reg,
+      minBackoffMs: 250,
+      maxBackoffMs: 500,
+      hooks: {
+        onRunUpdate: (ev) => runUpdates.push({ id: ev.id, status: ev.status }),
+      },
+    });
+
+    try {
+      await runner.syncWorkspaces(
+        [{ id: "ws-pipe-int", name: "PipeInt WS", baseUrl, token: "oe_user_pipe_int" }],
+        [],
+      );
+      const wakePromise = runner.wakeWorkspace("ws-pipe-int");
+      await waitUntil(() => step0Started);
+
+      const threadId = resolveScheduledProjectionThreadId({
+        workspaceId: "ws-pipe-int",
+        memberId: "mem-pi",
+        runId: "srun-pipe-int",
+        scheduleId: "sched-pipe-int",
+        threadMode: "persistent",
+      });
+      await host.interrupt(threadId);
+      await wakePromise;
+
+      await waitUntil(
+        () =>
+          reports.some((r) => r["exitCode"] === 1) &&
+          runUpdates.some((u) => u.id === "srun-pipe-int" && u.status === "failed"),
+      );
+      assert.equal(step1Calls, 0);
+      const snap = await host.getThreadSnapshot(threadId);
+      assert.equal(
+        snap.turns.find((t) => t.id === "turn-srun-pipe-int-s0")?.status,
+        "interrupted",
+      );
+      assert.equal(snap.turns.find((t) => t.id === "turn-srun-pipe-int-s1"), undefined);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const c of sseClients) c.end();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
+
+  it("rehydrates local paused_checkpoints from ThreadStore when Local Mode restarts", async () => {
+    const appDataDir = makeTempDir("runner-local-rehydrate-");
+    let claimed = false;
+    let approvedUpstream = false;
+    let stepCalls = 0;
+    const reports: Array<Record<string, unknown>> = [];
+    const sockets = new Set<Socket>();
+    const sseClients = new Set<http.ServerResponse>();
+
+    const server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (req.method === "GET" && url.pathname === "/api/events") {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(": ok\n\n");
+        sseClients.add(res);
+        req.on("close", () => sseClients.delete(res));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/api/actions") {
+        let raw = "";
+        req.on("data", (c) => (raw += c.toString("utf8")));
+        req.on("end", () => {
+          const body = JSON.parse(raw) as {
+            action?: string;
+            input?: Record<string, unknown>;
+          };
+          const action = body.action ?? "";
+          const replyOk = (payload: unknown) => {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ result: payload }));
+          };
+          if (action === "workspace.approval.list") {
+            return replyOk({ rows: [], nextAfter: null });
+          }
+          if (action === "automations.schedule.claimPaired") {
+            if (!claimed) {
+              claimed = true;
+              return replyOk({
+                runs: [
+                  {
+                    run: { id: "srun-local-rehyd", leaseToken: "lt-local-rehyd" },
+                    job: {
+                      id: "sched-local-rehyd",
+                      name: "Local Rehydrate Pipeline",
+                      mode: "script",
+                      threadMode: "persistent",
+                      scriptConfig: {
+                        steps: [
+                          {
+                            stepIndex: 0,
+                            title: "Local Gated Step",
+                            kind: "action",
+                            requiresApproval: true,
+                            spec: { action: "crm.contact.search", input: {} },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                ],
+              });
+            }
+            return replyOk({ runs: [] });
+          }
+          if (action === "workspace.approval.requestCheckpoint") {
+            return replyOk({
+              status: "pending_approval",
+              approvalId: "appr-local-rehyd",
+              version: 1,
+            });
+          }
+          if (action === "workspace.approval.get") {
+            if (!approvedUpstream) {
+              return replyOk({
+                id: "appr-local-rehyd",
+                status: "pending",
+                version: 1,
+                action: "crm.contact.search",
+              });
+            }
+            return replyOk({
+              id: "appr-local-rehyd",
+              status: "approved",
+              checkpointState: "ready_to_resume",
+              version: 2,
+              action: "crm.contact.search",
+            });
+          }
+          if (action === "workspace.approval.claimResume") {
+            return replyOk({
+              checkpoint: {
+                stepIndex: 0,
+                totalSteps: 1,
+                workingDir: null,
+                remainingSteps: [
+                  {
+                    stepIndex: 0,
+                    title: "Local Gated Step",
+                    kind: "action",
+                    spec: {
+                      action: "crm.contact.search",
+                      input: {},
+                      requiresApproval: true,
+                    },
+                  },
+                ],
+                resumeContext: {
+                  scheduleName: "Local Rehydrate Pipeline",
+                  threadMode: "persistent",
+                  outputs: [],
+                },
+              },
+            });
+          }
+          if (action === "crm.contact.search") {
+            stepCalls += 1;
+            return replyOk({ items: [] });
+          }
+          if (action === "automations.schedule.reportPaired") {
+            reports.push(body.input ?? {});
+            return replyOk({ status: "succeeded" });
+          }
+          if (action === "agents.paired.claimRun") {
+            return replyOk({ claim: null });
+          }
+          return replyOk({ ok: true });
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    server.on("connection", (s) => {
+      sockets.add(s);
+      s.on("close", () => sockets.delete(s));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === "object");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const store = await ThreadStore.open({
+      dbPath: path.join(appDataDir, "threads.db"),
+      blobsDir: path.join(appDataDir, "blobs"),
+    });
+    const reg = new WorkspaceConnectionRegistry({ store });
+    await reg.connectLocal({
+      baseUrl,
+      name: "Local Mode",
+      installationId: "inst-local-rehyd",
+      personalToken: "oe_user_local_rehyd",
+      memberId: "mem-local-rehyd",
+    });
+    const host = new ThreadHost({
+      store,
+      appDataDir,
+      drivers: [new FakeDriver()],
+      connectionRegistry: reg,
+    });
+    const runner = new PairedRunner({
+      store,
+      threadHost: host,
+      connectionRegistry: reg,
+      minBackoffMs: 250,
+      maxBackoffMs: 500,
+    });
+
+    try {
+      const localCfg = {
+        id: "local",
+        name: "Local Mode",
+        baseUrl,
+        token: "oe_user_local_rehyd",
+      };
+      runner.setLocalWorkspace(localCfg);
+      await waitUntil(async () => (await store.listPausedCheckpoints()).length === 1);
+      assert.equal(runner.pausedCheckpointCount, 1);
+
+      // Simulate stop_local_workspace clearing in-memory local checkpoints
+      runner.setLocalWorkspace(null);
+      assert.equal(runner.pausedCheckpointCount, 0);
+
+      // Approve while stopped, then reconnect Local Mode -> rehydrates and resumes
+      approvedUpstream = true;
+      runner.setLocalWorkspace(localCfg);
+      await waitUntil(
+        async () =>
+          stepCalls === 1 &&
+          reports.some((r) => r["exitCode"] === 0) &&
+          (await store.listPausedCheckpoints()).length === 0,
+      );
+      assert.equal(stepCalls, 1);
+    } finally {
+      await runner.close();
+      await host.close();
+      await store.close();
+      for (const c of sseClients) c.end();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+    }
+  });
 });

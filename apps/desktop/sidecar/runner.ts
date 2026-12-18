@@ -705,7 +705,7 @@ export class PairedRunner {
     rt: WorkspaceRuntime,
     kind: "schedule" | "agent",
     runId: string,
-    leaseToken: string | undefined,
+    leaseToken: string | null | undefined,
     fn: (leaseSignal: AbortSignal) => Promise<T>,
     options?: {
       readonly abortController?: AbortController | undefined;
@@ -750,8 +750,7 @@ export class PairedRunner {
             err.status === 410 ||
             err.status === 404 ||
             err.code === "CONFLICT" ||
-            err.code === "NOT_FOUND" ||
-            /conflict|lease|expired|skipped_offline|uncertain/i.test(err.message)
+            err.code === "NOT_FOUND"
           ) {
             leaseLost = true;
             leaseLossError = new PolicyError(
@@ -1103,6 +1102,24 @@ export class PairedRunner {
     this.#upsertWorkspaceRuntime(config);
   }
 
+  async #rehydrateWorkspaceCheckpoints(workspaceId: string): Promise<void> {
+    if (!this.#store) return;
+    try {
+      const entries = await this.#store.listPausedCheckpoints();
+      for (const entry of entries) {
+        if (entry.workspaceId === workspaceId) {
+          this.#pausedCheckpoints.set(entry.approvalId, entry);
+        }
+      }
+    } catch (err) {
+      this.#hooks.onDiagnostic?.(
+        `Failed to rehydrate paused checkpoints for ${workspaceId}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+
   #upsertWorkspaceRuntime(ws: PairedWorkspaceConfig): void {
     const prev = this.#workspaces.get(ws.id);
     if (
@@ -1145,6 +1162,12 @@ export class PairedRunner {
       queue: Promise.resolve(),
     };
     this.#workspaces.set(ws.id, runtime);
+
+    if (!prev && ws.id === "local" && this.#store) {
+      this.#enqueueWorkspaceWork(ws.id, async () => {
+        await this.#rehydrateWorkspaceCheckpoints("local");
+      });
+    }
 
     client.startEventStream({
       onHint: (hint) => {
@@ -1405,10 +1428,33 @@ export class PairedRunner {
       kind: "created",
     });
     void this.wakeWorkspace(params.workspaceId);
-    const threadId = await this.#findProjectedThreadId(params.workspaceId, {
+    let threadId = await this.#findProjectedThreadId(params.workspaceId, {
       scheduleRunId: run.id,
-      scheduleId: params.scheduleId,
     });
+    if (!threadId) {
+      const sched = await rt.client
+        .callAction<ScheduledJob>("automations.schedule.get", {
+          id: params.scheduleId,
+        })
+        .catch(() => null);
+      if (sched) {
+        if (sched.threadMode !== "fresh") {
+          const effectiveKey =
+            sched.threadKey?.trim() || `schedule:${params.scheduleId}`;
+          threadId =
+            (await this.#findProjectedThreadId(params.workspaceId, {
+              threadKey: effectiveKey,
+            })) ??
+            (await this.#findProjectedThreadId(params.workspaceId, {
+              scheduleId: params.scheduleId,
+            }));
+        }
+      } else {
+        threadId = await this.#findProjectedThreadId(params.workspaceId, {
+          threadKey: `schedule:${params.scheduleId}`,
+        });
+      }
+    }
     return { run, threadId };
   }
 
@@ -1864,6 +1910,7 @@ export class PairedRunner {
               : undefined,
           scheduleRunId: entry.scheduleRunId,
           leaseToken: entry.leaseToken,
+          renewLeaseToken: null,
           configVersion: resumedConfigVersion,
           threadMode: resumedThreadMode,
           threadKey: resumedThreadKey,
@@ -2395,6 +2442,7 @@ export class PairedRunner {
     readonly scheduleName?: string | undefined;
     readonly scheduleRunId: string;
     readonly leaseToken: string;
+    readonly renewLeaseToken?: string | null | undefined;
     readonly configVersion?: string | undefined;
     readonly threadMode?: string | null | undefined;
     readonly threadKey?: string | null | undefined;
@@ -2415,7 +2463,9 @@ export class PairedRunner {
         params.rt,
         "schedule",
         params.scheduleRunId,
-        params.leaseToken,
+        params.renewLeaseToken === undefined
+          ? params.leaseToken
+          : params.renewLeaseToken,
         (leaseSignal) =>
           this.#executePipelineSteps({
             ...params,
@@ -2509,6 +2559,17 @@ export class PairedRunner {
   }): Promise<void> {
     const outputs: string[] = [...(params.priorOutputs ?? [])];
     let lastExitCode = 0;
+    const pipelineAbortController = new AbortController();
+    const runSignal = params.signal
+      ? AbortSignal.any([
+          this.#abortController.signal,
+          pipelineAbortController.signal,
+          params.signal,
+        ])
+      : AbortSignal.any([
+          this.#abortController.signal,
+          pipelineAbortController.signal,
+        ]);
 
     const conn = this.#connectionRegistry?.getConnection(params.rt.config.id);
     const pipelineThreadId =
@@ -2585,7 +2646,7 @@ export class PairedRunner {
       const stepIndex = step.stepIndex ?? i;
       const stepTurnId = `turn-${params.scheduleRunId}-s${stepIndex}`;
 
-      if (params.signal?.aborted) {
+      if (runSignal.aborted) {
         const abortMsg = params.leaseState?.lost
           ? "Paired lease expired before step execution"
           : "Pipeline execution aborted";
@@ -2629,25 +2690,58 @@ export class PairedRunner {
 
       if (pipelineThreadId && this.#threadHost) {
         if (i === 0 && params.alreadyApprovedFirstStep) {
+          let resumeErr: unknown = null;
           const resumed = await this.#threadHost
             .resumeProjectedTurn({
               threadId: pipelineThreadId,
               turnId: stepTurnId,
               onInterrupt: () => {
                 stepAbort.abort();
+                pipelineAbortController.abort();
               },
             })
-            .catch(() => null);
+            .catch((err) => {
+              resumeErr = err;
+              return null;
+            });
           if (resumed?.resumed) {
             stepTurnSignal = resumed.abortController.signal;
             stepProjected = true;
             params.onStepProjected?.(pipelineThreadId, stepTurnId);
           } else {
-            const existingTurn = (
-              await this.#threadHost
-                .getThreadSnapshot(pipelineThreadId)
-                .catch(() => null)
-            )?.turns.find((t) => t.id === stepTurnId);
+            let snapErr: unknown = null;
+            const snap = await this.#threadHost
+              .getThreadSnapshot(pipelineThreadId)
+              .catch((err) => {
+                snapErr = err;
+                return null;
+              });
+            if (resumeErr !== null || snapErr !== null || !snap) {
+              const failMsg =
+                "Unable to verify resumed pipeline turn state; failing closed";
+              await params.rt.client
+                .callAction(
+                  "automations.schedule.reportPaired",
+                  {
+                    runId: params.scheduleRunId,
+                    leaseToken: params.leaseToken,
+                    ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                    exitCode: 1,
+                    error: failMsg,
+                  },
+                  `report-step-resume-err:${params.scheduleRunId}:${stepIndex}`,
+                )
+                .catch(() => {});
+              this.#hooks.onRunUpdate?.({
+                workspaceId: params.rt.config.id,
+                kind: "scheduled_run",
+                id: params.scheduleRunId,
+                status: "failed",
+                error: failMsg,
+              });
+              return;
+            }
+            const existingTurn = snap.turns.find((t) => t.id === stepTurnId);
             if (existingTurn) {
               const cancelMsg =
                 existingTurn.status === "interrupted"
@@ -2684,6 +2778,7 @@ export class PairedRunner {
                 triggerKind: "scheduled",
                 onInterrupt: () => {
                   stepAbort.abort();
+                  pipelineAbortController.abort();
                 },
               })
               .catch(() => null);
@@ -2703,6 +2798,7 @@ export class PairedRunner {
               triggerKind: "scheduled",
               onInterrupt: () => {
                 stepAbort.abort();
+                pipelineAbortController.abort();
               },
             })
             .catch(() => null);
@@ -2761,7 +2857,7 @@ export class PairedRunner {
           },
         };
 
-        if (params.signal?.aborted) {
+        if (runSignal.aborted || stepAbort.signal.aborted) {
           const abortMsg = params.leaseState?.lost
             ? "Paired lease expired before checkpoint request"
             : "Pipeline aborted before checkpoint request";
@@ -2881,9 +2977,8 @@ export class PairedRunner {
       }
 
       const stepComposedSignal = AbortSignal.any([
-        this.#abortController.signal,
+        runSignal,
         stepAbort.signal,
-        ...(params.signal ? [params.signal] : []),
         ...(stepTurnSignal ? [stepTurnSignal] : []),
       ]);
 
@@ -3000,6 +3095,43 @@ export class PairedRunner {
               id: params.scheduleRunId,
               status: "failed",
               error: errMsg,
+            });
+            return;
+          }
+          if (runSignal.aborted || stepAbort.signal.aborted) {
+            const abortMsg = params.leaseState?.lost
+              ? "Paired lease expired during script step"
+              : "Pipeline aborted during script step";
+            if (pipelineThreadId && this.#threadHost && stepProjected) {
+              await this.#threadHost
+                .finishProjectedTurn({
+                  threadId: pipelineThreadId,
+                  turnId: stepTurnId,
+                  status: "failed",
+                  ...(params.leaseState?.lost ? { errorCode: "LEASE_LOST" } : {}),
+                  errorMessage: abortMsg,
+                })
+                .catch(() => {});
+            }
+            await params.rt.client
+              .callAction(
+                "automations.schedule.reportPaired",
+                {
+                  runId: params.scheduleRunId,
+                  leaseToken: params.leaseToken,
+                  ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                  exitCode: 1,
+                  error: abortMsg,
+                },
+                `report-script-abort:${params.scheduleRunId}:${stepIndex}`,
+              )
+              .catch(() => {});
+            this.#hooks.onRunUpdate?.({
+              workspaceId: params.rt.config.id,
+              kind: "scheduled_run",
+              id: params.scheduleRunId,
+              status: "failed",
+              error: abortMsg,
             });
             return;
           }
@@ -3138,6 +3270,32 @@ export class PairedRunner {
             );
             return;
           }
+          if (runSignal.aborted || stepAbort.signal.aborted) {
+            const abortMsg = params.leaseState?.lost
+              ? "Paired lease expired during CLI step"
+              : "Pipeline aborted during CLI step";
+            await params.rt.client
+              .callAction(
+                "automations.schedule.reportPaired",
+                {
+                  runId: params.scheduleRunId,
+                  leaseToken: params.leaseToken,
+                  ...(params.approvalId ? { approvalId: params.approvalId } : {}),
+                  exitCode: 1,
+                  error: abortMsg,
+                },
+                `report-cli-abort:${params.scheduleRunId}:${stepIndex}`,
+              )
+              .catch(() => {});
+            this.#hooks.onRunUpdate?.({
+              workspaceId: params.rt.config.id,
+              kind: "scheduled_run",
+              id: params.scheduleRunId,
+              status: "failed",
+              error: abortMsg,
+            });
+            return;
+          }
           if (outcome.stdout.trim()) outputs.push(outcome.stdout.trim());
         } else if (step.kind === "action") {
           const actionName =
@@ -3157,8 +3315,9 @@ export class PairedRunner {
             actionName,
             step.spec["input"] ?? {},
             `step-action:${params.scheduleRunId}:${stepIndex}`,
+            stepComposedSignal,
           );
-          if (params.signal?.aborted) {
+          if (runSignal.aborted || stepAbort.signal.aborted) {
             const abortMsg = params.leaseState?.lost
               ? "Paired lease expired during action step"
               : "Pipeline aborted during action step";
