@@ -268,6 +268,49 @@ export const workspacePlugin: ServerPlugin = {
           .orderBy(user.id)
           .limit(input.limit),
     });
+    actions.register("workspace", {
+      name: "workspace.member.whoami",
+      description:
+        "Return the acting member's ID, live workspace role, organization ID, and Personal AI token ID.",
+      permission: "member:read",
+      mutation: false,
+      riskTier: "read",
+      personalAiCallable: true,
+      input: z.strictObject({}),
+      output: z.object({
+        memberId: z.string(),
+        role: z.enum(["owner", "editor", "viewer"]),
+        organizationId: z.string(),
+        tokenId: z.string().nullable(),
+      }),
+      authorize: liveMember,
+      handler: async (_input, ctx) => {
+        const [membership] = await ctx.tx
+          .select({ role: memberships.role })
+          .from(memberships)
+          .where(
+            and(
+              eq(memberships.organizationId, ctx.organizationId),
+              eq(memberships.userId, ctx.actor.id),
+            ),
+          );
+        if (!membership) {
+          throw new ActionError(
+            "FORBIDDEN",
+            "Current workspace membership is required",
+          );
+        }
+        return {
+          memberId: ctx.actor.id,
+          role: membership.role,
+          organizationId: ctx.organizationId,
+          tokenId:
+            ctx.actor.kind === "user"
+              ? (ctx.actor.personalAi?.tokenId ?? null)
+              : null,
+        };
+      },
+    });
     registerAgentCredentialActions(actions, bus);
     registerPersonalTokenActions(actions, bus);
     registerNotificationActions(actions, bus);

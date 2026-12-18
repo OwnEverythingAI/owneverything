@@ -49,6 +49,7 @@ test("workspace manifest declares core-owned shared-entity permissions", () => {
     [
       ["workspace.company.list", "customer:read", false],
       ["workspace.member.list", "member:read", false],
+      ["workspace.member.whoami", "member:read", false],
       ["workspace.agentCredential.list", "agent:manage", false],
       ["workspace.agentCredential.issue", "agent:manage", true],
       ["workspace.agentCredential.rotate", "agent:manage", true],

@@ -84,6 +84,7 @@ export const workspaceManifest: PluginManifest = {
   actions: [
     "workspace.company.list",
     "workspace.member.list",
+    "workspace.member.whoami",
     "workspace.app.list",
     "workspace.app.enable",
     "workspace.app.disable",
